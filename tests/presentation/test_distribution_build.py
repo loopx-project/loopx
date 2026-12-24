@@ -185,8 +185,12 @@ def test_root_wheel_ships_control_plane_policies_and_restores_via_cli(
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "web", "node_modules", "oar"),
     )
 
+    lark = Path("packages/loopx-lark/src")
+    shutil.copytree(ROOT / lark, checkout / lark)
     wheel_dir = tmp_path / "handoff-wheel"
     packaged = wheel(checkout, wheel_dir)
+    for module in (ROOT / lark).glob("*.ts"):
+        assert packaged["loopx/" + module.relative_to(ROOT).as_posix()] == module.read_bytes()
     for policy_rel in (
         "loopx/control_plane/domain_pack/external_event_ledger.ts",
         "loopx/control_plane/domain_pack/manifest.ts",
@@ -216,7 +220,9 @@ import sys
 import loopx
 from loopx.control_plane.domain_pack_manifest import validate_domain_pack_manifest
 from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.extensions.lark.provider import doctor_lark_provider
 
+doctor_lark_provider()
 assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
 invalid = validate_domain_pack_manifest({})
 assert not invalid["ok"] and any(v["code"] == "invalid_schema_version" for v in invalid["violations"])
@@ -284,6 +290,8 @@ def test_oar_session_host_survives_wheel_install_and_offline_sdist_rebuild(check
         Path("loopx/hosts/oar_client.py"),
         Path("loopx/hosts/oar_deadline.py"),
         Path("loopx/hosts/oar_distribution.py"),
+        Path("loopx/hosts/oar_error_details.py"),
+        Path("loopx/hosts/oar_guarded_turn.py"),
         plane / "__init__.py",
         plane / "runtime/__init__.py",
         plane / "runtime/file_paths.py",

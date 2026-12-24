@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { ExecutorModelEditor } from '../src/components/ExecutorModelEditor';
-import { readStewardModel, saveStewardModel, stewardPolicyEditable } from '../src/loopx/executor-model';
+import { clearExecutorModelCaches, readStewardModel, saveStewardModel, stewardPolicyEditable } from '../src/loopx/executor-model';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import { t } from '../src/i18n';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+afterEach(() => clearExecutorModelCaches());
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
@@ -212,5 +213,47 @@ test('a policy reverted between apply and readback surfaces as stale with a refr
   } finally {
     renderer?.unmount();
     fx.restore();
+  }
+});
+
+test('saving steward defaults broadcasts stewardDefaultsChanged for live alignment', async () => {
+  setLoopxHostId(null);
+  const fx = hubFixture(v1Record);
+  const dispatched: Event[] = [];
+  const storedItems: Array<[string, string]> = [];
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent(event: Event) { dispatched.push(event); return true; },
+      localStorage: { setItem(key: string, value: string) { storedItems.push([key, value]); } },
+    },
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ExecutorModelEditor, { hostId: null }));
+      await tick(); await tick();
+    });
+    const root = renderer!.root;
+    await act(async () => { fieldTrigger(root, t('effort.label')).props.onClick(); });
+    await act(async () => { radio(root, 'medium').props.onClick(); });
+    await act(async () => { findButton(root, t('actions.save')).props.onClick(); await tick(); await tick(); });
+
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0]!.type, 'loopx:steward-defaults-changed');
+    assert.deepEqual((dispatched[0] as CustomEvent).detail, {
+      hostId: null,
+      choice: { endpoint: 'codex', model: 'gpt-5', effort: 'medium' },
+    });
+    assert.equal(storedItems.length, 1);
+    assert.equal(storedItems[0]![0], 'loopx:steward-defaults-changed');
+  } finally {
+    renderer?.unmount();
+    fx.restore();
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
   }
 });

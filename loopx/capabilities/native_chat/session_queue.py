@@ -1,7 +1,7 @@
 """The existing same-Session FIFO, preparation and recovery consumer."""
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 import logging
 import math
@@ -539,20 +539,19 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 return
             with controller.lock:
                 controller.session_queue_wakeups.discard(session_id)
-            # An older generation can finish a Turn before dropping its
-            # cached native writer. Preserve the FIFO (including a recovered
-            # unstarted reservation) until that writer has actually exited.
-            if claims and cold_writer_busy(controller, refreshed):
-                if turn is not None or controller.store.queued_turns(session_id):
+            # An empty observation must not take the Session writer lock:
+            # opening the original steward needs its nonblocking read fence.
+            # A concurrent enqueue is covered by the wakeup check below.
+            if turn is not None or controller.store.queued_turns(session_id):
+                # Even a recovered reservation must wait for the old writer.
+                if claims and cold_writer_busy(controller, refreshed):
                     wakeup.wait(timeout=0.25)
                     continue
-                # Empty is a snapshot. A concurrent enqueue must go through
-                # the wakeup recheck below and a fresh writer check.
-            elif turn is None:
-                with (claims.claim() if claims else nullcontext(True)) as allowed:
-                    if not allowed:
-                        return
-                    turn = controller.store.claim_next_queued_turn(session_id)
+                if turn is None:
+                    with (claims.claim() if claims else nullcontext(True)) as allowed:
+                        if not allowed:
+                            return
+                        turn = controller.store.claim_next_queued_turn(session_id)
             if turn is None:
                 with (claims.claim() if claims else nullcontext(True)) as allowed:
                     if not allowed:
@@ -597,7 +596,11 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 existing.wait(timeout=0.25)
                 continue
             try:
-                with _acquire_steward_lane_slot(
+                local_turn: AbstractContextManager[None] = nullcontext()
+                if turn.get("origin") == "web" and current.get("steward_context"):
+                    from .conversation_binding_delivery import web_steward_turn
+                    local_turn = web_steward_turn(controller.store, session_id, turn_id)
+                with local_turn, _acquire_steward_lane_slot(
                     controller,
                     current,
                     turn,
@@ -641,6 +644,7 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                         turn_id=turn_id,
                         message=str(turn.get("message") or ""),
                         attachments=turn.get("attachments") or [],
+                        loopx_execution=turn.get("loopx_execution") is True,
                         adapter=adapter,
                         done_event=done_event,
                     )

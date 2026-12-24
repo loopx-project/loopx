@@ -68,6 +68,12 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _is_native_recovery_lease_unavailable(exc: BaseException) -> bool:
+    module = sys.modules.get("loopx.control_plane.turn_driver.codex_execution_preparation")
+    error_type = getattr(module, "NativeRecoveryLeaseUnavailable", None)
+    return isinstance(error_type, type) and isinstance(exc, error_type)
+
+
 def _saved_context_transport_failure(
     error: Exception, *, args: argparse.Namespace, receipt: dict[str, Any],
     recovery: dict[str, Any], reader_argv: list[str], source_unverified: bool = False,
@@ -172,7 +178,6 @@ def project_saved_context_capture(
     version = payload.get("schema_version")
     complete = version == COMPLETE_TURN_DECISION_VERSION
     publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext
-    recovery_lease_unavailable: tuple[type[BaseException], ...] = ()
 
     def authority_refusal(error: Exception) -> dict[str, Any]:
         return _saved_context_transport_failure(error, args=args, receipt=receipt,
@@ -195,14 +200,12 @@ def project_saved_context_capture(
 
     if prepared_claim is not None:
         from ..control_plane.turn_driver.codex_execution_preparation import (
-            NativeRecoveryLeaseUnavailable,
             guard_native_recovery_publication,
             require_native_recovery_lease,
         )
         from ..history import load_registry
         from ..paths import resolve_runtime_root
 
-        recovery_lease_unavailable = (NativeRecoveryLeaseUnavailable,)
         try:
             if not complete or registry_path is None:
                 raise ValueError("Native readiness recovery requires a bound complete Turn.")
@@ -260,13 +263,15 @@ def project_saved_context_capture(
                 if delivery_proof is not None and isinstance(navigation, dict):
                     delivery_proof["captured_payload"] = payload
                 return navigation
-        except recovery_lease_unavailable as exc:
-            return authority_refusal(exc)
         except (QuotaDecisionTransportError, OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
             if complete:
                 return _saved_context_transport_failure(exc, args=args, receipt=receipt,
                     recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
             # Historical readers keep their original fallback below.
+        except RuntimeError as exc:
+            if _is_native_recovery_lease_unavailable(exc):
+                return authority_refusal(exc)
+            raise
     try:
         from ..control_plane.turn_driver.codex_context import (
             NativePreparedSource, codex_context_directory, prepare_codex_context,
@@ -387,8 +392,6 @@ def project_saved_context_capture(
         mode, target = native_view["mode"], native_view.get("target")
         initial_reference = native_view.get("first_read_reference")
         native_view = model_context_reference(native_view, reader_argv=reader_argv)
-    except recovery_lease_unavailable as exc:
-        return authority_refusal(exc)
     except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         if not complete:
             raise
@@ -407,6 +410,10 @@ def project_saved_context_capture(
                 recovery=full_reference, reader_argv=reader_argv, source_unverified=complete and not native_prepared)
         # Off is inert; after native preparation an optional wire write can fall
         # back to the committed required view without leaving an older selector live.
+    except RuntimeError as exc:
+        if _is_native_recovery_lease_unavailable(exc):
+            return authority_refusal(exc)
+        raise
     result: dict[str, Any] = {"ok": True, "mode": mode, **reference, **({"target": target} if target else {}),
         "recovery": full_reference,
         "capture_sha256": args.capture_sha256,
@@ -423,8 +430,10 @@ def project_saved_context_capture(
             if delivery_proof is not None and isinstance(navigation, dict):
                 delivery_proof["captured_payload"] = payload
             return navigation
-    except recovery_lease_unavailable as exc:
-        return authority_refusal(exc)
+    except RuntimeError as exc:
+        if _is_native_recovery_lease_unavailable(exc):
+            return authority_refusal(exc)
+        raise
 
 
 def _handle_context_config(
@@ -486,6 +495,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
         native_context_event_eligible, native_execution_preparation_request,
         record_native_execution_preparation,
     )
+    from ..control_plane.turn_driver.native_context_profile import CODEX_APP_PREPARATION_SCENARIOS
     from ..control_plane.turn_driver.codex_execution_preparation import (
         LegacyNativePreparationCapture,
         NativeClaimRejected,
@@ -518,7 +528,10 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
             preparation_context = ""
             try:
                 workspace = Path(event.get("cwd") or "")
-                if workspace.is_absolute() and workspace.resolve() == Path.cwd().resolve():
+                # Reservation writes the session journal. A context reader
+                # must never mark an App claim as attempted.
+                if (scenario in CODEX_APP_PREPARATION_SCENARIOS and workspace.is_absolute()
+                        and workspace.resolve() == Path.cwd().resolve()):
                     request = native_execution_preparation_request(directory, event)
                 if request is not None:
                     if "claim_source_sha256" not in request or not request.get("turn_instance_id"):

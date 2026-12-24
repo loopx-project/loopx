@@ -73,7 +73,18 @@ def read_armed_goal(project_root) -> dict | None:
         d = json.loads(m.group(1))
     except Exception:
         return None
-    return d if isinstance(d, dict) and d.get("goal_id") else None
+    if not isinstance(d, dict):
+        return None
+    goal_id = d.get("goal_id")
+    agent_id = d.get("agent_id")
+    if not isinstance(goal_id, str) or not goal_id.strip():
+        return None
+    if agent_id is not None and (not isinstance(agent_id, str) or not agent_id.strip()):
+        return None
+    armed = {"goal_id": goal_id.strip()}
+    if isinstance(agent_id, str) and agent_id.strip():
+        armed["agent_id"] = agent_id.strip()
+    return armed
 
 
 def goal_context(cwd) -> dict | None:
@@ -81,27 +92,51 @@ def goal_context(cwd) -> dict | None:
 
     Returns goal_id, registry path, agent_id, write_scope (the goal's repo), and
     project_root — everything the hooks / MCP / statusline need. When the project
-    is armed (`.claude/loop.md` carries a `loopx:armed` marker), the marker's goal
-    is authoritative; otherwise we fall back to the first registry goal."""
+    is validly armed (`.claude/loop.md` carries a `loopx:armed` marker matching
+    a registered Goal and Agent), the marker's binding is authoritative;
+    otherwise we fall back to the registry's registered Goal/Agent without
+    adopting an unregistered agent from a broken marker."""
     root = project_root_for(cwd)
     armed = read_armed_goal(root) if root else None
+    if armed:
+        bound = resolve_goal_context(
+            cwd,
+            preferred_goal_id=armed.get("goal_id"),
+            preferred_agent_id=armed.get("agent_id"),
+            require_preferred_binding=True,
+        )
+        if bound is not None:
+            return bound
+        return resolve_goal_context(cwd, preferred_goal_id=armed.get("goal_id"))
+    return resolve_goal_context(cwd)
+
+
+def active_context(cwd) -> dict | None:
+    """goal_context for cwd, but only when goal-mode is validly armed; else None.
+
+    An ordinary native Claude `.claude/loop.md` (without a `loopx:armed` marker)
+    or a marker that does not bind a registered Goal and Agent stays disarmed.
+    """
+    if os.environ.get("LOOPX_GOAL_FORCE") == "1":
+        return goal_context(cwd)
+    root = project_root_for(cwd)
+    if not root:
+        return None
+    armed = read_armed_goal(root)
+    if not armed:
+        return None
     return resolve_goal_context(
         cwd,
-        preferred_goal_id=str((armed or {}).get("goal_id") or "") or None,
-        preferred_agent_id=str((armed or {}).get("agent_id") or "") or None,
+        preferred_goal_id=armed.get("goal_id"),
+        preferred_agent_id=armed.get("agent_id"),
+        require_preferred_binding=True,
     )
 
 
 def is_armed(project_root) -> bool:
-    """Armed = the project has a `.claude/loop.md` (loopx is driving), or forced."""
+    """Armed = `.claude/loop.md` carries a valid LoopX Goal+Agent binding, or forced."""
     if os.environ.get("LOOPX_GOAL_FORCE") == "1":
         return True
-    return bool(project_root) and loop_md_path(project_root).exists()
-
-
-def active_context(cwd) -> dict | None:
-    """goal_context for cwd, but only when goal-mode is armed; else None."""
-    ctx = goal_context(cwd)
-    if not ctx or not is_armed(ctx.get("project_root")):
-        return None
-    return ctx
+    if not project_root:
+        return False
+    return active_context(project_root) is not None

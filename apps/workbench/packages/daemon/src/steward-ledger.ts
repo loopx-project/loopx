@@ -217,14 +217,8 @@ export interface StewardLedgerDeps {
   loopx?: LoopxService;
   coreUrl?: URL | null;
   dataDir: string;
-  /** Opt-in flag for automatic child-task -> Main Conversation wake turns (defaults to `false`). */
-  wakeEnabled?: boolean;
-  wakeDebounceMs?: number;
-  wakeNow?: () => number;
-  wakeStartedAtMs?: number;
-  maxWakeStaleAgeMs?: number;
   feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
-  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
+  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now'>>;
 }
 
 export interface StewardLedgerReadOptions {
@@ -468,11 +462,6 @@ export class StewardLedgerService {
       manager: deps.manager,
       adapters: deps.adapters,
       loopx: deps.loopx,
-      wakeEnabled: deps.wakeEnabled,
-      wakeDebounceMs: deps.wakeDebounceMs,
-      wakeNow: deps.wakeNow,
-      wakeStartedAtMs: deps.wakeStartedAtMs,
-      maxWakeStaleAgeMs: deps.maxWakeStaleAgeMs,
     });
     this.supervision = new StewardSupervisionService({
       store: deps.store,
@@ -482,7 +471,7 @@ export class StewardLedgerService {
       ...deps.supervision,
     });
     this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
-    this.dispatch.setSupervisionWakePolicy(this.supervision);
+    this.dispatch.setSupervisionHooks(this.supervision);
     this.escalations = new StewardEscalationService({ store: deps.store, manager: deps.manager, dispatch: this.dispatch });
     this.escalations.reconcileInterrupted();
     this.inbox = new StewardInboxService({

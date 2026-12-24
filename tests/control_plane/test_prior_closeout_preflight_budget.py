@@ -29,6 +29,64 @@ from loopx.control_plane.quota.unsettled_host_turn import (
 DEVICE_ROOT = Path("/tmp/loopx-preflight-budget-fixture")
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("case", ["none", "open", "done", "blocked", "provider_failure", "missing_registry"])
+def test_recovery_reads_canonical_lifecycle_in_two_requests(tmp_path, monkeypatch, provider, case):
+    from test_quota_authority_settlement_journey import _source
+    from test_quota_settlement_cli import GOAL_ID, AGENT_ID, TODO_ID, TURN_ID
+    from loopx.rollout_event_log import build_rollout_event
+    from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+    from canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, runtime, registry, state, prefix = _source(
+        tmp_path, provider=provider, status=case if case in ("done", "blocked") else "open")
+    state.write_text(prefix)  # The canonical target is behind 35 other rows and absent from Markdown.
+    if case != "none":
+        event = build_rollout_event(goal_id=GOAL_ID, event_kind="quota_should_run", agent_id=AGENT_ID,
+            todo_id=TODO_ID, run_id=TURN_ID, status="normal_run", summary="closeout required",
+            details={"todo_id": TODO_ID, "closeout_required": True,
+                "settlement_effect_id": f"{GOAL_ID}:{AGENT_ID}:{TODO_ID}:{TURN_ID}"})
+        log = runtime / "goals" / GOAL_ID / "rollout-event-log.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(json.dumps(event) + "\n")
+    if case == "provider_failure":
+        for fence in (runtime / "authority-transition").rglob("legacy-writer-fence-*.json"):
+            fence.write_text("{broken")
+    if case in ("none", "missing_registry"):
+        registry.write_text('{"goals": []}')
+    before = {p: p.read_bytes() for p in runtime.rglob("*") if p.is_file()}
+    calls = []
+    request = effect_runtime.effect_runtime_request
+
+    def observed(method, params, **kwargs):
+        calls.append(method)
+        return request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", observed)
+    def recover():
+        return unsettled_host_turn.owed_host_turn_recovery(
+            registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID)
+
+    if case == "provider_failure":
+        with pytest.raises(LocalCoordinationAuthorityUnavailable):
+            recover()
+    elif case == "missing_registry":
+        with pytest.raises(ValueError, match="state file is required"):
+            recover()
+    else:
+        result = recover()
+        assert (result is not None) == (case == "open")
+        if result is not None:
+            assert result["prior_turn_instance_id"] == TURN_ID
+    assert calls == [PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD] + (
+        [] if case in ("none", "missing_registry") else [unsettled_host_turn.UNSETTLED_HOST_TURN_RECOVERY_METHOD])
+    # Provider reads may checkpoint WAL pages; receipts and intent remain unchanged.
+    assert all(path.read_bytes() == content for path, content in before.items()
+        if path.suffix not in (".sqlite", ".sqlite-wal", ".sqlite-shm")
+        and not path.name.endswith(("-wal", "-shm")))
+
+
 def _preflight(**overrides):
     kwargs = {
         "runtime_root": DEVICE_ROOT,
@@ -98,7 +156,7 @@ def test_a_lost_preflight_response_is_an_unknown_query_not_an_ambiguous_write():
 
 
 def test_native_preflight_carries_monitor_evidence_through_python_adapter(tmp_path):
-    """Real files and RPC; Python only supplies the exact current Todo fact."""
+    """Real files and RPC; native lifecycle reads share the recovery request."""
     goal, agent, turn, todo = "goal-fixture", "agent-fixture", "old-turn", "todo_monitor"
     goal_root = tmp_path / "goals" / goal
     (goal_root / "runs").mkdir(parents=True)
@@ -114,10 +172,15 @@ def test_native_preflight_carries_monitor_evidence_through_python_adapter(tmp_pa
             "effect_id": f"quota-monitor-poll:{goal}:{agent}:{turn}:todo:{todo}",
         },
     }) + "\n", encoding="utf-8")
+    from canonical_authority_fixture import initialize_canonical_source_fixture
+
+    state = tmp_path / "GOAL.md"
+    state.write_text("# Goal\n\n## Agent Todo\n\n- [ ] Observe the queue.\n"
+        f"  <!-- loopx:todo todo_id={todo} task_class=continuous_monitor status=open -->\n")
+    (tmp_path / "registry.json").write_text(json.dumps({"goals": [
+        {"id": goal, "repo": str(tmp_path), "state_file": str(state)}]}))
+    initialize_canonical_source_fixture(tmp_path, goal, state_path=state, provider="file")
     with (
-        patch.object(unsettled_host_turn, "_bound_todo_item", return_value={
-            "todo_id": todo, "task_class": "continuous_monitor", "status": "open",
-        }),
         patch(
             "loopx.control_plane.quota.monitor_poll.find_quota_monitor_poll_turn",
             side_effect=AssertionError("Python must not scan the run log again"),

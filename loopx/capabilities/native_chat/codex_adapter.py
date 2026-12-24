@@ -105,6 +105,7 @@ class CodexNetworkTaskGuard:
 
     launch: TurnGuard
     session: CodexChatAgentSession
+    full_access: bool = False
 
     @contextmanager
     def __call__(self) -> Iterator[None]:
@@ -161,6 +162,7 @@ class _HistoryStore(Protocol):
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
         expected_updated_at: str | None = None,
+        expected_agent_id: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -1284,11 +1286,12 @@ class CodexAppServerAdapter:
 
     def start_native_task_turn(
         self, message: str, event_sink: EventSink | None, policy: JsonDict, *,
+        attachments: list[JsonDict] | None = None,
         on_usage_observed: Callable[[JsonMap], None] | None = None,
         on_task_completed: Callable[[str, JsonMap | None], None] | None = None,
     ) -> JsonDict:
         """Transport one Core-admitted Task through its existing launch fence."""
-        return self.session.send(message, on_event=event_sink, _native_task=True,
+        return self.session.send(message, attachments=attachments or None, on_event=event_sink, _native_task=True,
                                  sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard,
                                  on_usage_observed=on_usage_observed,
                                  on_task_completed=on_task_completed)
@@ -1343,13 +1346,19 @@ class CodexAppServerAdapter:
 def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, message: str,
                           event_sink: EventSink, attachments: list[JsonDict]) -> JsonDict:
     """Keep attachment support and recovered source-route checks at the adapter."""
-    from ...chat.attachments import managed_image_runtime, require_text_document_route
+    from ...chat.attachments import managed_image_runtime, require_text_document_route, steward_image_runtime
     from ...chat.oar_chat_adapter import OarChatAdapter
+    from ...chat.providers import ClaudeCodeAdapter
+    from ...chat.steward_uploads import local_owner_steward, unbound_steward_channel
     from .antigravity_adapter import AntigravityAdapter
     require_text_document_route(session, attachments, origin=str(turn.get("origin") or "web"))
     if isinstance(adapter, OarChatAdapter):
-        if turn.get("origin") != "web" or managed_image_runtime(session) != adapter.runtime_id:
+        runtime = managed_image_runtime(session) or steward_image_runtime(session)
+        if turn.get("origin") != "web" or runtime != adapter.runtime_id:
             raise ValueError("Image input does not match this local managed conversation")
+        return adapter.start_turn_with_attachments(message, event_sink, attachments)
+    if (isinstance(adapter, ClaudeCodeAdapter) and turn.get("origin") == "web"
+            and (local_owner_steward(session) or unbound_steward_channel(session))):
         return adapter.start_turn_with_attachments(message, event_sink, attachments)
     if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError(
@@ -1434,17 +1443,19 @@ def prepare_native_turn_text(session: CodexChatAgentSession, user_message: str, 
     read_only_policy: JsonDict = {"type": "readOnly", "networkAccess": False}
     if native_task:
         network = isinstance(turn_start_guard, CodexNetworkTaskGuard) and turn_start_guard.session is session
+        full = isinstance(turn_start_guard, CodexNetworkTaskGuard) and network and turn_start_guard.full_access
         workspace_policy: JsonDict = {"type": "workspaceWrite", "writableRoots": [str(session.work_dir.resolve())],
                                       "networkAccess": network, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
         if (turn_start_guard is None or session._launch_guard is None or turn_start_guard is not session._launch_guard
                 or sandbox_policy is None or session.execution_mode
-                or not (_matches_policy(sandbox_policy, read_only_policy) or _matches_policy(sandbox_policy, workspace_policy))
+                or not (_matches_policy(sandbox_policy, {"type": "dangerFullAccess"}) if full else
+                        _matches_policy(sandbox_policy, read_only_policy) or _matches_policy(sandbox_policy, workspace_policy))
                 or session.read_only_review or session.project_context is not None
                 or session.permissions_profile is not None or session.sandbox != "read-only"):
             raise ValueError("native Task transport requires the original read-only Session, bound workspace policy and current host launch guard")
         # Refresh before acquiring the transport lock. The launch guard inside
         # the lock cannot issue another RPC on this same connection.
-        if network and sandbox_policy["networkAccess"] and _native_task_network_disabled(session):
+        if network and (full or sandbox_policy["networkAccess"]) and _native_task_network_disabled(session):
             raise ValueError("managed Codex network permission changed before launch")
     elif sandbox_policy is not None and not _matches_policy(sandbox_policy, read_only_policy):
         raise ValueError("an ordinary Chat Turn cannot install a native execution policy")

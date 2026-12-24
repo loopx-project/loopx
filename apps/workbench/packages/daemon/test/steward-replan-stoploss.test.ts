@@ -8,55 +8,7 @@ import {
   DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD,
   StewardDispatchService,
   evaluatePlanStopLoss,
-  type StewardTaskRecord,
 } from '../src/steward-dispatch.js';
-import {
-  formatMainWakeReport,
-  resolveMainWakeReplanGuidance,
-  type ResolvedMainWakeItem,
-} from '../src/steward-main-wake.js';
-
-function fakeTask(overrides: Partial<StewardTaskRecord> = {}): StewardTaskRecord {
-  const now = '2026-12-07T08:00:00Z';
-  return {
-    id: 'task_1',
-    planId: 'plan_alpha',
-    goalId: null,
-    parentGoalId: null,
-    parentThreadId: 'parent_1',
-    clientRequestId: null,
-    title: 'Implement slice',
-    prompt: 'Do work',
-    agent: 'codex',
-    model: null,
-    effort: null,
-    permissionMode: null,
-    requestedCwd: '/tmp/demo',
-    resolvedCwd: '/tmp/demo',
-    lockDir: '/tmp/demo',
-    workspaceMode: 'direct',
-    workspaceResolved: { mode: 'direct', path: '/tmp/demo', queued: false, queuedBehindTaskId: null, queuePosition: null },
-    status: 'failed',
-    threadId: 'thread_1',
-    lastTurnId: 'turn_1',
-    expectedLastTurnId: null,
-    hasExpectedLastTurnId: false,
-    queueSeq: 1,
-    resultSummary: null,
-    errorMessage: 'Build failed',
-    promotedGoalId: null,
-    promotedAt: null,
-    supervisionFenced: false,
-    returnRoute: { channel: 'main_conversation', parentThreadId: 'parent_1', originId: 'parent_1' },
-    mainWakeFingerprint: null,
-    mainWokenAt: null,
-    createdAt: now,
-    startedAt: now,
-    settledAt: now,
-    updatedAt: now,
-    ...overrides,
-  } as StewardTaskRecord;
-}
 
 test('evaluatePlanStopLoss trips only when terminal failures reach threshold and queued siblings exist', () => {
   assert.equal(DEFAULT_PLAN_FAILURE_STOP_LOSS_THRESHOLD, 2);
@@ -84,56 +36,6 @@ test('evaluatePlanStopLoss trips only when terminal failures reach threshold and
     { id: 't3', status: 'idle' },
   ]);
   assert.equal(noQueued.tripped, false);
-});
-
-test('resolveMainWakeReplanGuidance and formatMainWakeReport emit S4 replan_needed signals selectively', () => {
-  assert.deepEqual(resolveMainWakeReplanGuidance({ reason: 'needs_user_no_progress' }), {
-    replanNeeded: true,
-    replanTrigger: 'no_progress_loop',
-  });
-  assert.deepEqual(resolveMainWakeReplanGuidance({ reason: 'needs_user_escalated' }), {
-    replanNeeded: true,
-    replanTrigger: 'review_rework_exhausted',
-  });
-  assert.deepEqual(resolveMainWakeReplanGuidance({ reason: 'failed', replanNeeded: false }), {
-    replanNeeded: false,
-    replanTrigger: null,
-  });
-  assert.deepEqual(resolveMainWakeReplanGuidance({ reason: 'completed' }), {
-    replanNeeded: false,
-    replanTrigger: null,
-  });
-
-  const haltedItem: ResolvedMainWakeItem = {
-    task: fakeTask({ id: 'task_fail_2', title: 'Run verifier' }),
-    signal: {
-      reason: 'failed',
-      turnId: 'turn_2',
-      replanNeeded: true,
-      replanTrigger: 'cascading_plan_failures',
-      haltedSiblingTaskIds: ['task_q3', 'task_q4'],
-    },
-    fingerprint: 'failed:turn_2',
-    effectiveStatus: 'failed',
-    resultSummary: null,
-    errorMessage: 'permanent failure',
-  };
-  const report = formatMainWakeReport([haltedItem]);
-  assert.ok(report.text.includes('replanNeeded=true'));
-  assert.ok(report.text.includes('- replanNeeded: true'));
-  assert.ok(report.text.includes('- replanTrigger: cascading_plan_failures'));
-  assert.ok(report.text.includes('- haltedQueuedSiblings: task_q3, task_q4'));
-
-  const okItem: ResolvedMainWakeItem = {
-    task: fakeTask({ id: 'task_ok', status: 'idle' }),
-    signal: { reason: 'completed', turnId: 'turn_ok' },
-    fingerprint: 'completed:turn_ok',
-    effectiveStatus: 'completed',
-    resultSummary: 'Done',
-    errorMessage: null,
-  };
-  const okReport = formatMainWakeReport([okItem]);
-  assert.ok(!okReport.text.includes('replanNeeded'));
 });
 
 test('StewardDispatchService.tripPlanStopLoss halts only tripped plan siblings and preserves other plans in SQLite', () => {

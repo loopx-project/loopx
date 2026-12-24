@@ -8,11 +8,35 @@ they get names its own limits instead of implying presence it cannot see.
 
 from __future__ import annotations
 
-from ..agent_registry import load_goal_from_registry
-from ..control_plane.agents.directory import build_peer_agent_directory
-from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError
-from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
+from importlib import import_module
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "load_goal_from_registry": ("..agent_registry", "load_goal_from_registry"),
+    "build_peer_agent_directory": ("..control_plane.agents.directory", "build_peer_agent_directory"),
+    "explain_agent_routing": ("..control_plane.agents.directory", "explain_agent_routing"),
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "EffectRuntimeRemoteError": ("..control_plane.effect_runtime", "EffectRuntimeRemoteError"),
+    "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK": ("..status", "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK"),
+    "collect_status": ("..status", "collect_status"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 def register_agent_directory(subparsers, add_format):
@@ -26,9 +50,15 @@ def register_agent_directory(subparsers, add_format):
         "--agent-id",
         default=None,
         help=(
-            "The calling Agent. Supplying it proves membership against the Goal "
-            "registry; an unregistered caller receives a scope gap instead of rows."
+            "Check this ID against the Goal roster. A registered name alone "
+            "cannot authenticate a caller or authorize a change."
         ),
+    )
+    parser.add_argument(
+        "--routing-for",
+        metavar="ACTION_KIND",
+        help="Explain how the named Agent's profile ranks this action and how to change responsibilities. "
+             "Requires --agent-id. Reads the registry only and omits directory rows.",
     )
     parser.add_argument(
         "--cursor",
@@ -42,7 +72,7 @@ def register_agent_directory(subparsers, add_format):
 
 
 def handle_agent_directory(args, registry_path, runtime_root, print_payload, output_format):
-    goal = load_goal_from_registry(registry_path, args.goal_id)
+    goal = _lazy("load_goal_from_registry")(registry_path, args.goal_id)
     if not goal:
         payload = {
             "ok": False,
@@ -57,13 +87,21 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
         print_payload(payload, output_format(args), render_agent_directory)
         return 1
     try:
-        status_payload = collect_status(
+        if args.routing_for is not None:
+            if args.cursor is not None:
+                raise ValueError("--cursor applies only to peer listings")
+            payload = _lazy("explain_agent_routing")(
+                goal, agent_id=args.agent_id, action_kind=args.routing_for
+            )
+            print_payload(payload, output_format(args), render_agent_directory)
+            return 0
+        status_payload = _lazy("collect_status")(
             registry_path=registry_path,
             runtime_root_override=str(runtime_root) if runtime_root else args.runtime_root,
-            limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
+            limit=_lazy("AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK"),
             goal_id=args.goal_id,
         )
-        payload = build_peer_agent_directory(
+        payload = _lazy("build_peer_agent_directory")(
             status_payload,
             goal_id=args.goal_id,
             caller_agent_id=args.agent_id,
@@ -74,8 +112,8 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
         TypeError,
         OSError,
         KeyError,
-        EffectRuntimeRemoteError,
-        LocalCoordinationAuthorityUnavailable,
+        _lazy("EffectRuntimeRemoteError"),
+        _lazy("LocalCoordinationAuthorityUnavailable"),
     ) as exc:
         payload = {
             "ok": False,
@@ -91,6 +129,17 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
 def render_agent_directory(payload):
     if not payload.get("ok"):
         return f"Peer agent directory unavailable: {payload.get('error_code')} — {payload.get('reason')}"
+    if "ranking" in payload:
+        lines = [f"Routing for {payload['agent_id']} in {payload['goal_id']} · {payload['action_kind']}"]
+        if not payload["profile_considered"]:
+            lines.append("No usable profile for this ID.")
+        for lane, match in payload["ranking"].items():
+            lines.append(
+                f"- {lane} · {match['rank']} ({match['matched_field'] or 'no match'})"
+                f" · {match['rank_without_action_preferences']} without action preferences"
+            )
+        lines.extend(payload["guidance"].values())
+        return "\n".join(lines)
     row_count = payload.get("row_count") or 0
     omitted = payload.get("omitted_row_count") or 0
     registered = payload.get("registered_agent_count") or 0

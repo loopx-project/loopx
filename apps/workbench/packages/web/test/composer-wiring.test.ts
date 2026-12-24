@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 // strip under the box hid the model picker behind a 502 on a phone and put a silent handover where
 // a model switch was meant. This reads the wiring so a later change cannot quietly bring it back.
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+const styles = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
 const surface = readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
 const composerBlock = (() => {
   const start = app.indexOf('        /> : <Composer\n');
@@ -28,11 +29,12 @@ test('the new-thread agent picker offers only what this host can start, and a ne
   // agent inside that list, so a stale or uninstalled choice never reaches the hub as an agent id.
   assert.match(app, /<AgentPicker api=\{api\} agents=\{agents\} supports=\{draftMain \? loopAgentCapable : undefined\} teams=\{draftMain \? \[\] : teamDefinitions\}/, 'a loop narrows the picker the same way it hides the teams');
   assert.match(app, /const goalAgent = useCallback\(\(agent: AgentInfo\) => goalCaps\.some\(\(cap\) => cap\.agent === agent\.id && cap\.available\), \[goalCaps\]\);/, 'goal capability is the answer of the Goal service, per agent');
-  assert.match(app, /const loopAgentCapable = useCallback\(\(agent: AgentInfo\) => !goalCaps\.length \|\| goalAgent\(agent\), \[goalCaps\.length, goalAgent\]\);/, 'before that answer has loaded, every installed agent is offered');
+  assert.match(app, /const loopAgentCapable = useCallback\(\s*\(agent: AgentInfo\) => !goalCaps\.length \|\| goalCaps\.some\(\(cap\) => cap\.agent === agent\.id && canLaunchManagedGoal\(cap\)\),\s*\[goalCaps\],\s*\);/, 'before capabilities load every installed agent is offered; once loaded, a new loop only offers Core managed_runtime executors');
   assert.match(app, /selectDraftAgent\(offeredAgent\(a, draftAgent, draftMain \? loopAgentCapable : undefined\), a\);/, 'the kept draft agent is checked against what is offered once the machine answers');
   assert.match(app, /const kept = offeredAgent\(list, draftAgent, draftMain \? loopAgentCapable : undefined\);\n\s+if \(kept !== draftAgent\) selectDraftAgent\(kept, list\);/, 'a reloaded agent list moves a choice that is no longer offered');
   assert.match(app, /const kept = offeredAgent\(freshList, draftAgent, draftMain \? loopAgentCapable : undefined\);\n\s+if \(kept !== draftAgent\) selectDraftAgent\(kept, freshList\);/, 'so does the list after onboarding');
-  assert.match(app, /const capable = offeredAgent\(agents, draftAgent, loopAgentCapable\);\n\s+if \(capable && capable !== draftAgent\) pickAgent\(capable\);/, 'opening a new loop prefers the kept agent when it qualifies, else the first one that does');
+  assert.match(app, /pendingLoopAgent\.current = preferred \?\? draftAgent;\s+const capable = offeredAgent\(agents, pendingLoopAgent\.current, loopAgentCapable\);\s+if \(capable && capable !== draftAgent\) selectDraftAgent\(capable\);/, 'new Loops check the preferred instance against live availability without recording a fallback as a pick');
+  assert.match(app, /if \(draftMain\) \{\s+pendingLoopAgent\.current = id;\s+rememberLoopChoice\(id\);/, 'only a manual Loop pick updates the preferred instance');
   assert.match(app, /defaultAgent=\{goalCaps\.length \? offeredAgent\(agents, draftAgent, goalAgent\) : ''\}/, 'joining a Goal conversation names an installed, goal-capable agent or nothing');
   assert.doesNotMatch(app, /x\.id === draftAgent && !x\.hidden\) \? draftAgent/, 'no fallback keeps an agent merely because the hub still lists it');
 });
@@ -56,4 +58,11 @@ test('the phone keeps the unfocused pill whole and the viewport is followed on w
   assert.match(surface, /\.composer-box\.collapsed \{\n  border-radius: var\(--radius-pill\) !important;/, 'the unfocused pill keeps its own radius');
   assert.match(surface, /\.composer-slot::after \{\n  display: none !important;\n\}/, 'no gradient layer under the box on a phone');
   assert.match(surface, /@media \(max-height: 580px\) \{[\s\S]*\.loop-starter-card \{\n    height: 36px;/, 'a short viewport tightens the new-loop page');
+});
+
+test('collapsed phone composer matches expanded composer-bar inline padding so edge buttons never jump horizontally', () => {
+  const barRule = styles.match(/\.composer-bar\s*\{[^}]*\}/)?.[0] ?? '';
+  const collapsedRule = styles.match(/\.composer-box\.collapsed\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(barRule, /padding:\s*6px 8px 8px;/, 'expanded composer-bar uses 8px inline padding');
+  assert.match(collapsedRule, /padding:\s*4px 8px;/, 'collapsed composer pill matches 8px left/right padding');
 });

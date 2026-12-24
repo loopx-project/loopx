@@ -458,7 +458,7 @@ def observe_local_sessions_flow(
     )
     if row is None:
         raise ValueError("conversation binding is no longer authorized")
-    observation = dict(observe_fn(row["transport_ref"]))
+    observation = None if app_steward_entry else dict(observe_fn(row["transport_ref"]))
     store = controller.store
 
     def mentions_binding(session: BindingPayloadView) -> bool:
@@ -497,7 +497,7 @@ def observe_local_sessions_flow(
         {
             "current": current,
             "binding_id": binding_id,
-            "observation": observation,
+            **({"observation": observation} if observation is not None else {}),
             "available_projects": available,
             "sessions": [session_observation(session) for session in sessions],
             **({"app_steward_entry": True} if app_steward_entry else {}),

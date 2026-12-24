@@ -18,12 +18,12 @@ test('a Goal from the composer is created at once: a directory the core refuses 
         // What the core says: it refuses the directory, then takes the Goal but the creation fails, then all goes well.
         let mode = 'refused';
         const previews = [], applies = [];
-        await page.route('**/api/loopx/capabilities', route => route.fulfill({ json: { agents: [{ agent: 'codex', available: true, permissions: [{ id: 'read_only', available: true, isDefault: true }] }] } }));
+        await page.route('**/api/loopx/capabilities', route => route.fulfill({ json: { agents: [{ agent: 'codex', goalAgentId: 'codex', available: true, managedLaunch: {}, permissions: [{ id: 'read_only', available: true, isDefault: true }] }] } }));
         await page.route('**/api/loopx/workspaces', route => route.fulfill({ json: { workspaces: [{ ref: 'fixture-workspace', title: 'Review workspace', path: daemon.workdir }] } }));
         await page.route('**/api/loopx/launch/preview', route => {
           previews.push(route.request().postDataJSON());
           if (mode === 'refused') return route.fulfill({ status: 409, json: { error: '这个目录还没有授权', code: 'workspace_not_granted' } });
-          return route.fulfill({ json: { proposalId: 'proposal-fixture', goalId: 'goal-fixture', title: 'Review release', workspace: daemon.workdir, agent: 'codex', goalAgent: 'codex', permission: 'read_only' } });
+          return route.fulfill({ json: { proposalId: 'proposal-fixture', goalId: 'goal-fixture', title: 'Review release', workspace: daemon.workdir, agent: 'codex', goalAgent: 'codex', permission: 'read_only', executionOwner: 'core_turn' } });
         });
         await page.route('**/api/loopx/launch/apply', async route => {
           applies.push(route.request().postDataJSON());
@@ -75,8 +75,8 @@ test('a Goal from the composer is created at once: a directory the core refuses 
         assert.equal(await box.inputValue(), '', 'sent: the composer is clear for what comes next');
         assert.deepEqual(applies.map(body => body.proposalId), ['proposal-fixture', 'proposal-fixture'], 'the same proposal is confirmed');
         assert.equal(previews.length, 3, 'reviewed once from the composer, confirmed once more without a second review');
-        assert.deepEqual(previews[2], { agent: 'codex', cwd: daemon.workdir, permission: 'read_only', objective: draft }, 'the words as typed are what is reviewed');
-        assert.deepEqual(Object.keys(applies[0]).sort(), ['agent', 'permission', 'proposalId'], 'nothing else rides on a launch without pictures');
+        assert.deepEqual(previews[2], { agent: 'codex', cwd: daemon.workdir, permission: 'read_only', executionOwner: 'core_turn', objective: draft }, 'the words as typed are reviewed on Core managed_runtime');
+        assert.deepEqual(Object.keys(applies[0]).sort(), ['agent', 'executionOwner', 'permission', 'proposalId'], 'nothing else rides on a launch without pictures');
         const threads = await (await api(daemon, '/api/threads')).json();
         assert.equal(threads.length, goals + 1, 'one Goal, one conversation');
         assert.equal(threads[0].title, 'Review release');

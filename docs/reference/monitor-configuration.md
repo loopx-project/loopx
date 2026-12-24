@@ -83,6 +83,18 @@ timestamp parsing and provider IO remain live compatibility adapters.
 The internal planning request uses v3 for these clock facts while retaining v2
 route/handoff/closure behavior; existing v0/v1/v2 requests keep their input contracts.
 
+### One-time wakeups
+
+For a monitor with only `next_due_at`, a material observation at or after that
+time consumes the wakeup. The monitor stays open. To keep polling, supply
+`--next-due-at` or `--cadence` with the observation. An unchanged poll requires
+a next time or a valid cadence. An early material observation without a new
+schedule preserves the future wakeup.
+
+A peer's only claimed watch can appear in `stale_peer_watches` even if the
+peer checked it before the current due time. Verify readiness with the owner.
+The diagnostic grants no permission to poll or take over the watch.
+
 ### Original observation recovery
 
 An unmigrated Goal may read its exact historical Monitor business receipt and
@@ -164,6 +176,17 @@ writeback 与 capability 准入保留。缺口数量先于展示截断；其 pri
 
 内部 planning request 用 v3 承载时钟事实，保留 v2 的 route／handoff／closure 规则；
 已有 v0／v1／v2 请求保持原输入合同。
+
+### 单次唤醒
+
+如果巡检只设置了 `next_due_at`，到时或之后记录实质变化会清除这次唤醒时间，任务仍保持开放。
+要继续轮询，请在记录结果时指定 `--next-due-at` 或 `--cadence`。无变化时必须有下次检查时间
+或有效频率。提前记录实质变化且未指定新计划时，原定的未来唤醒时间保留。
+
+如果同伴只认领了一项观察任务，在本次应检查时间之前做过的巡检不会阻止该任务出现在
+`stale_peer_watches` 中。请向负责人核实就绪情况。该提示不授权代查或接管。
+
+### 恢复原始观察回执
 
 未迁移 Goal 可读取精确的旧 Monitor 业务回执并完成已准入的 quota 原事务；缺失
 业务证据时不能重做观察或新建 quota reservation。新的定向写入预览与执行仍须

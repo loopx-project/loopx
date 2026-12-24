@@ -7,14 +7,19 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.control_plane.collaboration.inbox import _root, acknowledge
 from loopx.control_plane.collaboration.peers import read_inbox, request, return_result
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="inbox-exact-req-rt-"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
 def inbox(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider=request.param)
     data = json.loads(registry.read_text())
     data["goals"][0]["coordination"]["registered_agents"] += ["reviewer", "third"]
@@ -122,7 +127,6 @@ def test_exact_read_does_not_deliver_unrelated_peer_results(inbox):
 def test_exact_read_keeps_source_goal_lifetime(tmp_path, monkeypatch):
     from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root = tmp_path / "registry.json", tmp_path / "runtime"
     with source_session_registry_transaction(registry, operation="create_fixture", create=lambda: {
         "profile_id": "source_session_v1",

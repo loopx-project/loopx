@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
+import {materializeQuotaRow, projectTodoQuotaPlanning} from "../../loopx/control_plane/todos/quota_selection.ts";
 
 import {
   buildDirectoryRollup,
@@ -13,6 +15,41 @@ import {
   LIMITATION_ROWS_TRUNCATED,
   projectedExecutionFacts,
 } from "../../loopx/control_plane/agents/directory_policy.ts";
+
+test("routing explains the quota rank without claiming a task or revealing other profile fields", () => {
+  const input = {operation: "routing", caller: "a", registered: true, resolved_goal: "demo",
+    action_kind: "check_docs", has_peers: true};
+  for (const avoid of [false, true]) for (const prefer of [false, true]) for (const byClass of [false, true]) {
+    const profile = {agent_id: "a", scope_summary: "private note",
+      preferred_action_kinds: prefer ? ["check_*"] : [], avoid_action_kinds: avoid ? ["check_docs"] : [],
+      default_task_classes: byClass ? ["advancement_task"] : []};
+    const packet = evaluateAgentDirectoryPolicy({...input, profile}).result as JsonObject;
+    const ranking = packet.ranking as JsonObject;
+    const shown = ranking.advancement_task as JsonObject;
+    const expected = avoid ? 2 : prefer || byClass ? 0 : 1;
+    assert.equal(shown.rank, expected);
+    assert.equal(shown.rank_without_action_preferences, byClass ? 0 : 1);
+    assert.equal(shown.matched_field, avoid ? "avoid_action_kinds" : prefer ? "preferred_action_kinds"
+      : byClass ? "default_task_classes" : null);
+    const item = {task_class: "advancement_task", action_kind: "check_docs"};
+    assert.equal(materializeQuotaRow(item, profile).profile_rank, expected);
+    assert.equal(projectTodoQuotaPlanning({schema_version: "todo_profile_rank_request_v0",
+      facts: {avoid, prefer, default_class: byClass}}).rank, expected);
+    assert.deepEqual(packet.authority, {authenticates_caller: false, writes: false, scheduler: false, grants: []});
+    assert.doesNotMatch(JSON.stringify(packet), /private note|check_\*|--execute/);
+    assert.ok(Buffer.byteLength(JSON.stringify(packet)) <= 2048);
+  }
+});
+
+test("routing never assumes a recipient or accepts another peer's profile", () => {
+  const input = {operation: "routing", caller: "a", registered: true, resolved_goal: "demo",
+    action_kind: "build", profile: null};
+  const packet = evaluateAgentDirectoryPolicy(input).result as JsonObject;
+  assert.match(String((packet.guidance as JsonObject).transfer), /retain the work/i);
+  assert.throws(() => evaluateAgentDirectoryPolicy({...input, profile: {agent_id: "b"}}));
+  assert.throws(() => evaluateAgentDirectoryPolicy({...input, registered: false}));
+  assert.throws(() => evaluateAgentDirectoryPolicy({...input, action_kind: "*"}));
+});
 
 test("projectedExecutionFacts returns null when facts were not collected and extracts rows otherwise", () => {
   assert.equal(projectedExecutionFacts({source_summary: {execution_facts_collected: false}}), null);

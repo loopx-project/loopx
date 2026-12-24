@@ -114,6 +114,8 @@ def append_explicit_delivery_refresh(root: Path, registry_path: Path) -> dict:
         "--format",
         "json",
         "refresh-state",
+        "--delivery-workspace-path",
+        str(root / "project"),
         "--goal-id",
         DELIVERY_GOAL_ID,
         "--classification",

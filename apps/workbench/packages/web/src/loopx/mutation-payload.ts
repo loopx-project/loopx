@@ -30,6 +30,8 @@ export interface TodoMutationRequest {
   note?: string | null;
   resumeWhen?: string | null;
   text?: string | null;
+  /** undefined preserves priority; null explicitly clears it. */
+  priority?: string | null;
   reviewBasis?: Record<string, unknown> | null;
   decision?: GateDecisionOutcome;
 }
@@ -136,6 +138,7 @@ export function buildTodoMutationPayload(
       params.operation = 'edit';
       if (agentId) params.agent_id = agentId;
       if (request.text?.trim()) params.text = request.text.trim();
+      if (request.priority !== undefined) params.priority = request.priority;
       if (note) params.note = note;
       if (request.reviewBasis) params.review_basis = request.reviewBasis;
       break;

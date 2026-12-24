@@ -118,6 +118,7 @@ def test_unchanged_monitor_attempt_yields_to_advancement() -> None:
     lane = guard["work_lane_contract"]
 
     assert lane["lane"] == "advancement_task"
+    assert "auxiliary_monitor_poll" not in lane
     assert lane["reason_codes"] == [
         "open_agent_todo",
         "due_monitor_context",
@@ -174,6 +175,45 @@ def test_due_monitor_preempts_lower_priority_advancement() -> None:
     assert lane["monitor_due_count"] == 1
     assert lane["selected_todo_id"]
     assert guard["recommended_action"] == "[P0] Monitor one overdue dependency."
+
+
+@pytest.mark.parametrize("boundary", [
+    {"action_kind": "private_monitor"},
+    {"result_hash": "private_boundary_no_authorized_read"},
+    {"next_due_at": "2099-01-01T00:00:00Z"},
+    {"required_capabilities": ["network"]},
+])
+def test_auxiliary_poll_cannot_promote_restricted_or_future_work(boundary) -> None:
+    items = _monitor_and_advancement()
+    items[0].update(todo_id="todo_ordinary", priority="P2", text="[P2] Check source.", **boundary)
+    guard = build_quota_should_run(
+        _status(agent_todo_items=items), goal_id=GOAL_ID,
+        available_capabilities=["shell"], turn_instance_id="turn-bounded-monitor",
+    )
+    lane = guard["work_lane_contract"]
+    assert lane["lane"] == "advancement_task"
+    assert "auxiliary_monitor_poll" not in lane
+    assert "auxiliary_monitor_poll" not in guard["interaction_contract"]["cli_channel"]
+
+
+@pytest.mark.parametrize(("watch_priority", "expected"), [
+    ("P0", "todo_watch"), ("P3", "todo_ordinary"),
+])
+def test_one_auxiliary_observation_follows_the_ranked_due_head(watch_priority, expected) -> None:
+    items = _monitor_and_advancement()
+    items[0].update(todo_id="todo_ordinary", priority="P2", text="[P2] Observe source.")
+    items.insert(1, {
+        **items[0], "index": 3, "todo_id": "todo_watch", "watch_only": "true",
+        "priority": watch_priority, "text": f"[{watch_priority}] Watch source.",
+    })
+    guard = build_quota_should_run(
+        _status(agent_todo_items=items), goal_id=GOAL_ID, turn_instance_id="turn-mixed-due",
+    )
+    lane = guard["work_lane_contract"]
+    assert lane["lane"] == "advancement_task"
+    poll = lane["auxiliary_monitor_poll"]
+    assert poll["selected_todo_id"] == expected
+    assert [item["todo_id"] for item in poll["monitor_due_items"]] == [expected]
 
 
 def test_due_watch_only_monitor_is_an_auxiliary_no_spend_route() -> None:

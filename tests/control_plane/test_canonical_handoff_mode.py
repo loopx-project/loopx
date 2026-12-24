@@ -104,6 +104,9 @@ def test_handoff_prepare_adopt_and_replay_keep_the_original_todo(canonical_mode)
         "--source-ref", "artifact:validation", family="handoff",
     )
     assert code == 0 and prepared["ok"] is True, prepared
+    code, source = cli("inspect", *args, "--session-id", "source-session", family="handoff")
+    assert code == 0 and source["note_state"] == "current" and source["can_adopt"] is False
+    assert "source session" in source["next_step"].lower()
     code, inspected = cli("inspect", *args, "--session-id", "target-session", family="handoff")
     assert code == 0 and inspected["can_adopt"] is True and inspected["todo_id"] == todo_id, inspected
     adoption = ["adopt", *args, "--session-id", "target-session", "--operation-id", "adopt-source",

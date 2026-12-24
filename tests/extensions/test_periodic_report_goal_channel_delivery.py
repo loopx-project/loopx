@@ -32,7 +32,7 @@ from loopx.extensions.lark.periodic_report_delivery import (
     GOAL_CHANNEL_DELIVERY_REQUEST_SCHEMA,
     deliver_periodic_report_to_goal_channel,
 )
-from loopx.extensions.lark.presentation.message_card import (
+from loopx.extensions.lark.ts_bridge import (
     build_lark_markdown_reply_card,
 )
 from loopx.capabilities.periodic_report.incremental import (

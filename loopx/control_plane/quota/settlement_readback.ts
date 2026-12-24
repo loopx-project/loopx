@@ -925,19 +925,10 @@ function spendResult(
   )]);
 }
 
-/** Historical completions recorded under a non-delivery successor_replan_required
- * Turn (closeout_required=false) never owed writeback or quota spend receipts.
- * Fail closed for any delivery-admitted, closeout-required, dispatched,
- * partially accounted, or unverified Turn so normal spend gates stay strict. */
-export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+function isLifecycleOnlySuccessorReplanAdmission(
   turnEvents: readonly JsonObject[],
   identity: SettlementIdentity,
   heartbeatReceipt: JsonObject | null,
-  completionEvent: JsonObject | null,
-  writebackEvent: JsonObject | null,
-  spendEvent: JsonObject | null,
-  writebackRun: JsonObject | null,
-  spendRun: JsonObject | null,
 ): boolean {
   if (identity.binding_kind !== "todo" || identity.todo_id === null) return false;
   const hbDetails = jsonObject(heartbeatReceipt?.details);
@@ -972,6 +963,24 @@ export function isHistoricalNonCloseoutSuccessorReplanCompletion(
       return false;
     }
   }
+  return true;
+}
+
+/** Historical completions recorded under a non-delivery successor_replan_required
+ * Turn (closeout_required=false) never owed writeback or quota spend receipts.
+ * Fail closed for any delivery-admitted, closeout-required, dispatched,
+ * partially accounted, or unverified Turn so normal spend gates stay strict. */
+export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+  turnEvents: readonly JsonObject[],
+  identity: SettlementIdentity,
+  heartbeatReceipt: JsonObject | null,
+  completionEvent: JsonObject | null,
+  writebackEvent: JsonObject | null,
+  spendEvent: JsonObject | null,
+  writebackRun: JsonObject | null,
+  spendRun: JsonObject | null,
+): boolean {
+  if (!isLifecycleOnlySuccessorReplanAdmission(turnEvents, identity, heartbeatReceipt)) return false;
   if (
     writebackEvent !== null ||
     spendEvent !== null ||
@@ -1483,7 +1492,7 @@ function owedPriorTurnFromSnapshot(
           heartbeat_reentry_guard: null,
         },
         snapshot,
-        false,
+        {nameOwedPriorTurn: false, priorCloseout: true},
       ), check, closeoutScope)?.missingReceipts
       : null;
     if (missingReceipts != null) {
@@ -1511,7 +1520,8 @@ function readPendingCloseoutFromRequest(
   // immutable snapshot and admitted owner. Maintenance Run classifications
   // cannot conceal the guard's debt or select another Agent's work.
   const result = readQuotaSettlementFromRequest({...request, turn_instance_id: turn,
-    pending_closeout: false, resolve_original_binding: true}, snapshot, request.turn_instance_id !== null);
+    pending_closeout: false, resolve_original_binding: true}, snapshot,
+    {nameOwedPriorTurn: request.turn_instance_id !== null, priorCloseout: true});
   const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
   const admission = jsonObject(result.native_child_admission);
   const originalReceipt = jsonObject(result.heartbeat_receipt);
@@ -1538,9 +1548,12 @@ function readPendingCloseoutFromRequest(
 function readQuotaSettlementFromRequest(
   request: ReadbackRequest,
   snapshot: QuotaSettlementReadbackSnapshot,
-  nameOwedPriorTurn = true,
-  matchedSpend?: MatchedSpendRecords,
-  includeOriginalPreparedReceipt = false,
+  {nameOwedPriorTurn = true, matchedSpend, includeOriginalPreparedReceipt, priorCloseout}: {
+    nameOwedPriorTurn?: boolean;
+    matchedSpend?: MatchedSpendRecords;
+    includeOriginalPreparedReceipt?: boolean;
+    priorCloseout?: boolean;
+  } = {},
 ): JsonObject {
   if (
     snapshot.runtimeRoot !== request.runtime_root ||
@@ -1651,6 +1664,12 @@ function readQuotaSettlementFromRequest(
     matchedSpend.run = spendRun;
     matchedSpend.receipt = spendEvent;
     matchedSpend.admissionSource = receiptDetails.quota_spend_source;
+  } else if (priorCloseout && spendRun !== null && spendEvent !== null) {
+    // Snapshot readers cannot open every historical debit artifact. Still
+    // reject explicit contradictions before a prior Turn can clear the gate.
+    // Exact reads below check the committed artifact under the accounting lock.
+    const conflict = admissionSpendConflict(receiptDetails.quota_spend_source, spendReceiptTerms(spendEvent));
+    if (conflict !== null) throw new EffectRuntimeRequestError(conflict, "malformed_settlement_state");
   }
   const completionEvent = findStepEvent(events, identity, "todo_complete");
   if (
@@ -1660,6 +1679,16 @@ function readQuotaSettlementFromRequest(
     throw new EffectRuntimeRequestError("completed lease takeover completion receipt mismatch", "malformed_settlement_state");
   }
   const supersedeEvent = findStepEvent(events, identity, "todo_supersede");
+  // This admission could retire the deferred Todo but could not execute it.
+  // Qualify only the exact committed lifecycle result, with no execution preparation.
+  const successorSupersedeWriteback = supersedeEvent?.status === "done" &&
+    optionalString(supersedeEvent.todo_id) === identity.todo_id &&
+    completionEvent === null &&
+    receiptDetails.should_run === true &&
+    receiptDetails.closeout_required === false &&
+    preparedLease === null &&
+    receiptDetails.prepared_lease_required !== true &&
+    isLifecycleOnlySuccessorReplanAdmission(events, identity, heartbeatReceipt);
   const executionLoss = writebackRun !== null && (
     writebackRun.classification === "execution_loss_closeout" ||
     writebackRun.execution_loss_closeout !== undefined || writebackRun.execution_loss_commit !== undefined ||
@@ -1930,6 +1959,7 @@ function readQuotaSettlementFromRequest(
     spend_event: includeRecords ? spendEvent : null,
     completion_event: includeRecords ? completionEvent : null,
     ...(includeRecords && supersedeEvent ? {supersede_event: supersedeEvent} : {}),
+    ...(successorSupersedeWriteback ? {successor_supersede_writeback: true} : {}),
     monitor_phase: monitorPhase,
     replay_phase: replayPhase,
     replan_execution_pending: replayPhase === "open" &&
@@ -1977,7 +2007,7 @@ export function settledTodoWritebackFromSnapshot(
     todo_id: identity.todo_id, turn_instance_id: identity.turn_instance_id,
     infer_turn_instance_id: false, allow_unbound_binding: false,
   });
-  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, {nameOwedPriorTurn: false});
   if (jsonObject(readback.progress)?.state !== "settled" ||
       readback.replay_phase !== "settled" || readback.monitor_phase === "settled") return null;
   const run = jsonObject(readback.writeback_run);
@@ -2007,7 +2037,7 @@ export async function schedulerReplanHasBlockedCloseout(
     tolerate_malformed_history: true,
   });
   const snapshot = await readQuotaSettlementSnapshot(rollout.runtimeRoot, rollout.goalId, rollout, true);
-  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, {nameOwedPriorTurn: false});
   const identity = jsonObject(jsonObject(jsonObject(readback.identity)?.result)?.value);
   const progress = jsonObject(readback.progress);
   return identity?.binding_kind === "autonomous_replan" && readback.replay_phase === "settled" &&
@@ -2018,10 +2048,9 @@ export async function schedulerReplanHasBlockedCloseout(
 export function readAdmittedQuotaSettlementFromSnapshot(
   value: unknown,
   snapshot: QuotaSettlementReadbackSnapshot,
-  options: {includeOriginalPreparedReceipt?: boolean} = {},
+  options: {includeOriginalPreparedReceipt?: boolean; priorCloseout?: boolean} = {},
 ): JsonObject {
-  return readQuotaSettlementFromRequest(decodeRequest(value), snapshot, true, undefined,
-    options.includeOriginalPreparedReceipt);
+  return readQuotaSettlementFromRequest(decodeRequest(value), snapshot, options);
 }
 
 /** Read under the parsed owner already admitted by the enclosing transaction. */
@@ -2031,8 +2060,7 @@ export function readQuotaSettlementForAdmittedOwnerFromSnapshot(
   snapshot: QuotaSettlementReadbackSnapshot,
   options: {includeOriginalPreparedReceipt?: boolean} = {},
 ): JsonObject {
-  return readQuotaSettlementFromRequest(decodeRequest(value, owner), snapshot, true, undefined,
-    options.includeOriginalPreparedReceipt);
+  return readQuotaSettlementFromRequest(decodeRequest(value, owner), snapshot, options);
 }
 
 export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
@@ -2075,7 +2103,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
           request.goal_id,
           undefined,
           request.tolerate_malformed_history,
-        ), true, matchedSpend);
+        ), {matchedSpend});
       const identity = jsonObject(jsonObject(jsonObject(result.identity)?.result)?.value);
       const receipt = spendReceiptTerms(matchedSpend.receipt);
       // Only exact readback opens its matched debit artifact. Check its
@@ -2116,9 +2144,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
         // An index row identifies the original debit, but does not provide its
         // terms. Check explicit receipt terms against the matching admission.
         const source = matchedSpend.admissionSource ?? undefined;
-        conflict = spendTermsConflict(
-          {slots: ORIGINAL_TURN_SPEND_SLOTS, source}, receipt, "the original Turn admission",
-        ) ?? (source === undefined && receipt.source !== undefined
+        conflict = admissionSpendConflict(source, receipt) ?? (source === undefined && receipt.source !== undefined
           ? "the original Turn admission has no verifiable billing source for the quota spend receipt"
           : null);
       }
@@ -2163,6 +2189,12 @@ function spendReceiptTerms(event: JsonObject | null): SpendTerms {
     slots: slots == null || slots === "" ? undefined : slots,
     source: source == null || source === "" ? undefined : source,
   };
+}
+
+function admissionSpendConflict(source: unknown, receipt: SpendTerms): string | null {
+  return spendTermsConflict(
+    {slots: ORIGINAL_TURN_SPEND_SLOTS, source: source ?? undefined}, receipt, "the original Turn admission",
+  );
 }
 
 function spendTermsConflict(

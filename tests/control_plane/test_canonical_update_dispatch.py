@@ -133,73 +133,69 @@ def test_ambiguous_cli_update_recovers_exact_receipt_without_another_write(
         return subprocess.run([sys.executable, *entry, *argv[1:]],
                               capture_output=True, text=True, encoding="utf-8", timeout=60)
 
-    try:
-        acquired = cli([*common, "task-lease", "acquire", "--goal-id", goal,
-                        "--todo-id", target, "--owner", "agent-a",
-                        "--idempotency-key", "update-proof", "--expected-version", "0"])
-        assert acquired.returncode == 0, acquired.stdout + acquired.stderr
-        lease = json.loads(acquired.stdout)["lease"]
-        before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
-        display = state.read_bytes()
-        dispatched = tmp_path / "dispatched.json"
-        # Inject response loss at the transport boundary, after the real typed
-        # owner has committed. The alternative represents an ambiguous request
-        # with no durable receipt; neither observation authorizes a new write.
-        script = (
-            "import json\nfrom pathlib import Path\n"
-            "from loopx.control_plane.todos import provider_update as adapter\n"
-            "from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous\n"
-            "from loopx.entrypoint import main\noriginal = adapter.effect_runtime_result\n"
-            "def lose_response(method, request, **kwargs):\n"
-            f"    result = original(method, request, **kwargs) if {commit!r} else None\n"
-            f"    Path({str(dispatched)!r}).write_text(json.dumps({{'request':request,'result':result}}), encoding='utf-8')\n"
-            "    raise EffectRuntimeResponseAmbiguous(method, timeout=kwargs['timeout'])\n"
-            "adapter.effect_runtime_result = lose_response\nraise SystemExit(main())\n"
-        )
-        update = [*common, "todo", "update", "--goal-id", goal, "--todo-id", target,
-                  "--agent-id", "agent-a", "--note", "Committed note 完整 🧭",
-                  "--task-lease-idempotency-key", "update-proof",
-                  "--task-lease-expected-version", str(lease["version"])]
-        if operation_id:
-            update += ["--update-operation-id", operation_id]
-        lost = cli(update, script=script)
-        assert lost.returncode == 1, lost.stdout + lost.stderr
-        observed = json.loads(dispatched.read_text(encoding="utf-8"))
-        current = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
-        inspected = cli([*common, "task-lease", "inspect", "--goal-id", goal, "--todo-id", target])
-        assert inspected.returncode == 0, inspected.stdout + inspected.stderr
-        assert json.loads(inspected.stdout)["lease"] == lease
-        if commit:
-            assert observed["result"]["status"] == "applied"
-            assert current["cursor"] == str(int(before["cursor"]) + 1)
-            assert current["todos"][0]["note"] == "Committed note 完整 🧭"
-        else:
-            assert current == before
-        # No projection is fabricated from an unverifiable response.
-        assert state.read_bytes() == display
-        failure = json.loads(lost.stdout)
-        assert failure["error_code"] == "runtime_response_ambiguous"
-        assert "missing receipt does not prove the original writer has stopped" in failure["error"]
-        assert failure["operation_id"] == observed["request"]["operation_id"]
-        if operation_id:
-            assert failure["operation_id"] == operation_id
-        else:
-            assert failure["operation_id"].startswith("todo-update:")
-        assert failure["recovery_command"] == [
-            *common, "todo", "receipt", "--goal-id", goal,
-            "--operation-id", failure["operation_id"],
-        ]
-        recovered = cli(failure["recovery_command"])
-        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
-        receipt = json.loads(recovered.stdout)
-        assert receipt["status"] == ("found" if commit else "missing")
-        if commit:
-            assert observed["result"]["original_receipt"] in receipt["receipts"]
-        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal) == current
-        assert state.read_bytes() == display
-    finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-                       capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
+    acquired = cli([*common, "task-lease", "acquire", "--goal-id", goal,
+                    "--todo-id", target, "--owner", "agent-a",
+                    "--idempotency-key", "update-proof", "--expected-version", "0"])
+    assert acquired.returncode == 0, acquired.stdout + acquired.stderr
+    lease = json.loads(acquired.stdout)["lease"]
+    before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
+    display = state.read_bytes()
+    dispatched = tmp_path / "dispatched.json"
+    # Inject response loss at the transport boundary, after the real typed
+    # owner has committed. The alternative represents an ambiguous request
+    # with no durable receipt; neither observation authorizes a new write.
+    script = (
+        "import json\nfrom pathlib import Path\n"
+        "from loopx.control_plane.todos import provider_update as adapter\n"
+        "from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous\n"
+        "from loopx.entrypoint import main\noriginal = adapter.effect_runtime_result\n"
+        "def lose_response(method, request, **kwargs):\n"
+        f"    result = original(method, request, **kwargs) if {commit!r} else None\n"
+        f"    Path({str(dispatched)!r}).write_text(json.dumps({{'request':request,'result':result}}), encoding='utf-8')\n"
+        "    raise EffectRuntimeResponseAmbiguous(method, timeout=kwargs['timeout'])\n"
+        "adapter.effect_runtime_result = lose_response\nraise SystemExit(main())\n"
+    )
+    update = [*common, "todo", "update", "--goal-id", goal, "--todo-id", target,
+              "--agent-id", "agent-a", "--note", "Committed note 完整 🧭",
+              "--task-lease-idempotency-key", "update-proof",
+              "--task-lease-expected-version", str(lease["version"])]
+    if operation_id:
+        update += ["--update-operation-id", operation_id]
+    lost = cli(update, script=script)
+    assert lost.returncode == 1, lost.stdout + lost.stderr
+    observed = json.loads(dispatched.read_text(encoding="utf-8"))
+    current = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
+    inspected = cli([*common, "task-lease", "inspect", "--goal-id", goal, "--todo-id", target])
+    assert inspected.returncode == 0, inspected.stdout + inspected.stderr
+    assert json.loads(inspected.stdout)["lease"] == lease
+    if commit:
+        assert observed["result"]["status"] == "applied"
+        assert current["cursor"] == str(int(before["cursor"]) + 1)
+        assert current["todos"][0]["note"] == "Committed note 完整 🧭"
+    else:
+        assert current == before
+    # No projection is fabricated from an unverifiable response.
+    assert state.read_bytes() == display
+    failure = json.loads(lost.stdout)
+    assert failure["error_code"] == "runtime_response_ambiguous"
+    assert "missing receipt does not prove the original writer has stopped" in failure["error"]
+    assert failure["operation_id"] == observed["request"]["operation_id"]
+    if operation_id:
+        assert failure["operation_id"] == operation_id
+    else:
+        assert failure["operation_id"].startswith("todo-update:")
+    assert failure["recovery_command"] == [
+        *common, "todo", "receipt", "--goal-id", goal,
+        "--operation-id", failure["operation_id"],
+    ]
+    recovered = cli(failure["recovery_command"])
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    receipt = json.loads(recovered.stdout)
+    assert receipt["status"] == ("found" if commit else "missing")
+    if commit:
+        assert observed["result"]["original_receipt"] in receipt["receipts"]
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal) == current
+    assert state.read_bytes() == display
 
 
 @pytest.fixture(params=["file", "sqlite"])

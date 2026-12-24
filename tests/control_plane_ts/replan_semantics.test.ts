@@ -423,6 +423,20 @@ test("linking an incoming delegation keeps its original Vision review settleable
   assert.equal(projectReplanSemantics({operation: "qualify", obligation: recovered,
     agent_vision: vision}).accepted, true);
   assert.throws(() => projectReplanSemantics({...recovery, guard_scoped: false}), /identity conflicts/);
+  const missing = {kind: "vision_checkpoint_missing"};
+  assert.equal(projectReplanSemantics({...request, obligation: {...source,
+    trigger_count: 3, triggers: [...source.triggers, missing]}}).review_source, null);
+  const first = {...source, triggers: [missing, delegation]};
+  const initial = projectReplanSemantics({...request, obligation: first}).review_source;
+  const restored = projectReplanSemantics({...recovery, receipt_review: initial}).obligation as JsonObject;
+  assert.deepEqual(restored.triggers, [missing,
+    {kind: delegation.kind, frontier_revision: delegation.frontier_revision}]);
+  assert.deepEqual(requiredSemanticOutcomes(restored), requiredSemanticOutcomes(first));
+  assert.equal(projectReplanSemantics({operation: "qualify", obligation: restored}).accepted, false);
+  for (const other of [{...missing, frontier_revision: "unexpected"}, {kind: "vision_successor_required"}]) {
+    assert.equal(projectReplanSemantics({...request, obligation: {...first,
+      triggers: [other, delegation]}}).review_source, null);
+  }
   for (const malformed of [
     {...delegation, agent_id: "different-agent"},
     {...delegation, frontier_revision: "unknown"},
@@ -837,6 +851,14 @@ test("a scoped ACK gives an unbound vision with as-needed or omitted policy a bo
   const gap = {kind: "vision_acceptance_gap", source: "latest_agent_vision",
     agent_id: "agent-a", generated_at: at};
   const deadline = "2026-08-13T02:00:00.000001Z";
+  for (const advancement_policy of [undefined, "as_needed", "repeat_until_closed"]) {
+    const peer = {...gap, agent_id: "agent-b", advancement_policy};
+    for (const acceptance_gaps of [[peer], [gap, peer]]) {
+      assert.equal(projectReplanSemantics({...request, acceptance_gaps}).acknowledged, false);
+    }
+    assert.equal(projectReplanSemantics({...request, acceptance_gaps: [{...gap, advancement_policy,
+      generated_at: "2026-08-13T01:00:00.000002Z"}]}).acknowledged, false);
+  }
   for (const acceptanceGap of [gap, {...gap, advancement_policy: null}, {...gap, advancement_policy: "as_needed"}]) {
     const scoped = {...request, acceptance_gaps: [acceptanceGap]};
     assert.deepEqual(projectReplanSemantics({...scoped, unbound_vision_observed_at: "2026-08-13T02:00:00Z"}), {
@@ -1546,7 +1568,47 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     agent_vision: continuing, bound_work_todo_id: "todo_sum", runnable_bound_todo_id: "todo_sum",
     open_runnable_advancement_count: 1,
     observation_delta: {delta_kinds: []}, ...overrides});
+  for (const outcome of ["continue", "no_change"]) {
+    const previous = {todo_id: "todo_sum", evidence_ref: "replan-decision-" + "1".repeat(24), path_delta: {outcome}};
+    const repeat = {obligation: {...point, replan_context: {...point.replan_context,
+      decision_followthrough: {previous_decision: previous}}}};
+    const replay = {previous_decision_ref: previous.evidence_ref, continuation_todo_id: "todo_sum",
+      evidence_ref: vision.path_delta.evidence_refs[0]};
+    for (const source of [undefined, {...replay, evidence_ref: "artifact:unrelated"},
+      {...replay, continuation_todo_id: "other"}, {...replay, previous_decision_ref: "old"}]) {
+      const refused = run({...repeat, stride_review_evidence: source,
+        observation_delta: {delta_kinds: ["new_surface"]}});
+      assert.equal(refused.accepted, false);
+      assert.deepEqual(refused.outcomes, ["new_surface"]);
+      assert.equal(refused.reason_code, "periodic_retention_requires_review");
+    }
+    assert.equal(run({...repeat, stride_review_evidence: replay}).accepted, true);
+    const reassess = {...strideDecision(), action: "verify", previous_review: {
+      reference_decision_ref: previous.evidence_ref, adoption: "unknown", information_gain: "unknown",
+      goal_gain: "unknown", evidence_refs: [], lesson: "Verify the missing result on the same task."}};
+    assert.equal(run({...repeat, agent_vision: {...continuing, periodic_review: {...periodic_review, review: true},
+      stride_decision: reassess}}).accepted, true);
+  }
   assert.equal(run().accepted, true);
+  const current = {...point.replan_context, context_id: "replan-context-" + "2".repeat(24)};
+  const changed = {obligation: {...point, replan_context: current},
+    observation_delta: {delta_kinds: ["new_surface"]}};
+  for (const review of [false, true]) {
+    const agent_vision = {...continuing, periodic_review: {...periodic_review, review},
+      ...(review ? {stride_decision: strideDecision()} : {})};
+    const refused = run({...changed, agent_vision});
+    assert.equal(refused.accepted, false);
+    assert.deepEqual(refused.satisfying_outcomes, []);
+    assert.equal(refused.periodic_review, undefined);
+    assert.equal(refused.reason_code, "stride_review_basis_mismatch");
+    const recovery = refused.context_recovery as JsonObject;
+    assert.equal(recovery.received_context_id, defaultContextId);
+    assert.deepEqual(recovery.replan_context, current);
+    assert.equal((recovery.stride_control as JsonObject).reference_context_id, current.context_id);
+  }
+  // A current stride cannot launder a choice made against a different basis.
+  assert.throws(() => run({agent_vision: {...continuing, stride_decision: strideDecision(),
+    periodic_review: {...periodic_review, review: true, reference_context_id: current.context_id}}}), /periodic_review/);
   assert.equal(run({agent_vision: {...continuing, periodic_review: undefined}}).accepted, false);
   assert.equal(run({agent_vision: {...continuing, periodic_review: {...periodic_review, review: true}}}).accepted, false);
   for (const change of [
@@ -1557,7 +1619,7 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     {obligation: {...point, triggers: [{kind: "workspace_guard_stall"}]}},
     {obligation: {...point, trigger_count: 2}},
     {obligation: {...point, omitted_trigger_kind_counts: {no_progress_streak: 1}}},
-    {obligation: {...point, replan_context: {context_id: "replan-context-" + "2".repeat(24)}}},
+    {obligation: {...point, replan_context: {}}},
     {obligation: {...point, obligation_id: "replan-2222222222222222"}},
   ]) assert.throws(() => run(change), /periodic_review/);
   for (const change of [
@@ -1565,4 +1627,114 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     {path_delta: {...vision.path_delta, outcome: "replan"}}, {path_delta: {outcome: "continue"}},
     {periodic_review: {...periodic_review, review: "false"}}, {periodic_review: {...periodic_review, reason: "extra"}},
   ]) assert.throws(() => run({agent_vision: {...continuing, ...change}}), /periodic_review/);
+});
+
+test("an executor-handoff review retains its admitted frontier revision and uses progress semantic exits", () => {
+  const selected = "replan-0000000000000009";
+  const kind = "executor_handoff_replan_required";
+  const oldRevision = "b".repeat(64);
+  const newRevision = "c".repeat(64);
+  const source = {
+    schema_version: "autonomous_replan_obligation_v0",
+    required: true,
+    obligation_id: selected,
+    agent_id: "reviewer",
+    trigger_count: 1,
+    triggers: [{kind, frontier_revision: oldRevision}],
+    stop_condition: "Stay in scope.",
+  };
+  assert.ok(requiredSemanticOutcomes(source).includes("new_runnable_successor"));
+  assert.ok(requiredSemanticOutcomes(source).includes("coverage_backed_no_followup"));
+  assert.ok(requiredSemanticOutcomes(source).includes("fresh_vision_path_outcome"));
+  assert.equal(requiredSemanticOutcomes(source).includes("capability_evidence_observed"), false);
+
+  const receipt = projectReplanSemantics({operation: "receipt_review_source", agent_id: "reviewer", obligation: source});
+  assert.deepEqual(receipt.review_source, {
+    kind,
+    trigger_checkpoints: oldRevision,
+    stop_condition: source.stop_condition,
+  });
+
+  const live = {
+    ...source,
+    obligation_id: "replan-000000000000000a",
+    triggers: [{kind, frontier_revision: newRevision}],
+  };
+  const request = {
+    operation: "receipt_bound_obligation",
+    guard_scoped: true,
+    selected_obligation_id: selected,
+    agent_id: "reviewer",
+    replay_phase: "open",
+    current_obligation: live,
+    transition_candidates: [],
+  };
+  const restored = projectReplanSemantics({...request, receipt_review: receipt.review_source});
+  assert.equal((restored.obligation as JsonObject).obligation_id, selected);
+  assert.deepEqual((restored.obligation as JsonObject).triggers, source.triggers);
+
+  const successor = {
+    operation: "receipt_bound_successor_review",
+    agent_id: "reviewer",
+    selected_obligation_id: selected,
+  };
+  assert.deepEqual(projectReplanSemantics({...successor, receipt_review: receipt.review_source}), restored);
+
+  for (const invalidRevision of ["not-a-sha256", "B".repeat(64), "b".repeat(64) + ":1"]) {
+    assert.throws(
+      () => projectReplanSemantics({
+        ...request,
+        receipt_review: {
+          kind,
+          stop_condition: source.stop_condition,
+          trigger_checkpoints: invalidRevision,
+        },
+      }),
+      /identity conflicts/,
+    );
+  }
+});
+
+test("handoff preserves v0 identity, explicit review and bounded executor history", () => {
+  const operation = "executor_handoff";
+  const receiver = {executor_id: "codex-cli", host: "codex-cli", runtime_id: null,
+    native_session_id: "初始🌍", bound_at: "2026-01-02T03:04:05Z"};
+  const ledger = {goal_id: "demo", agent_id: "reviewer", has_prior_work: false,
+    active_executor: {executor_id: "oar:pi"}, pending_cutover: {prior_transcript_path: "history.jsonl"},
+    cutover_history: Array.from({length: 16}, (_, index) => ({index})),
+    acknowledged_revisions: Array.from({length: 16}, (_, index) => String(index).padStart(64, "0"))};
+  const transfer = projectReplanSemantics({operation, event: "cutover", ledger, receiver,
+    prior_work: false, explicit_replan: true}).changes as JsonObject;
+  const revision = "9450e837de698b9c2b361b7031c0b1adde4ec5760ea4540e51f9f40fe83efa5e";
+  assert.deepEqual(transfer.pending_cutover, {
+    from_executor: "oar:pi", to_executor: "codex-cli", frontier_revision: revision,
+    cutover_at: receiver.bound_at, native_session_id: receiver.native_session_id,
+    prior_transcript_path: "history.jsonl", replan_required: true, orientation_acknowledged: false,
+  });
+  assert.deepEqual(transfer.cutover_history, [...ledger.cutover_history.slice(1),
+    {from_executor: "oar:pi", to_executor: "codex-cli", cutover_at: receiver.bound_at}]);
+  const active = {...ledger, ...transfer};
+  assert.deepEqual(projectReplanSemantics({operation, event: "pending", ledger: active}).review,
+    {agent_id: "reviewer", frontier_revision: revision});
+  const committed = projectReplanSemantics({operation, event: "observe", receiver, ledger: active,
+    turn_committed: true, triggers: [{kind: "executor_handoff_replan_required", frontier_revision: revision}]}).changes;
+  const acks = [...ledger.acknowledged_revisions.slice(1), revision];
+  assert.deepEqual(committed, {has_prior_work: true, acknowledged_revisions: acks, pending_cutover: null});
+  assert.equal(projectReplanSemantics({operation, event: "pending",
+    ledger: {...active, acknowledged_revisions: acks}}).review, null);
+});
+
+test("the first required Vision cannot discharge its obligation with another review's context", () => {
+  const current = {...obligation, replan_context: {context_id: defaultContextId}};
+  const qualify = (id: string) => projectReplanSemantics({operation: "qualify", obligation: current,
+    agent_vision: {...vision, stride_decision: strideDecision(defaultObligationId, id)}});
+  const foreign = "replan-context-" + "2".repeat(24);
+  const rejected = qualify(foreign);
+  assert.equal(rejected.accepted, false);
+  assert.equal(rejected.reason_code, "stride_review_basis_mismatch");
+  assert.deepEqual(rejected.satisfying_outcomes, []);
+  const recovery = rejected.context_recovery as JsonObject;
+  assert.equal(recovery.received_context_id, foreign);
+  assert.deepEqual(recovery.replan_context, current.replan_context);
+  assert.deepEqual(qualify(defaultContextId).satisfying_outcomes, ["fresh_vision_path_outcome"]);
 });

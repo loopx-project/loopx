@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
 } from "../capabilities/explore_context_delivery.ts";
-import { compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactRunnableCandidates, compactTodoContextSource, outcomeReadPlan, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -222,12 +222,11 @@ export function projectTurnBoundary(payload: JsonObject): JsonObject {
   if (Object.keys(adapter).length > 0) result.adapter = pickNonNull(adapter, ["kind", "status"]);
   // These are resolved restrictions, not display summaries. Preserve literal
   // paths, every clause and explicit empty lists; budget warnings cannot trim
-  // an approval requirement or turn a path into a different glob.
-  for (const field of ["write_scope", "available_capabilities", "requires_parent_approval", "guards"]) {
+  // a restriction or turn a path into a different glob.
+  for (const field of ["write_scope", "available_capabilities", "guards"]) {
     if (Array.isArray(source[field])) result[field] = structuredClone(source[field]);
   }
-  // Carry the already resolved approval from quota; dropping it leaves only
-  // the bootstrap approval requirement and strands authorized execution.
+  // Only active, scoped write approvals are carried forward.
   const approved = checkpointedBoundaryAuthority(source);
   if (approved) result.checkpointed_boundary_authority = approved;
   // Effective automation is already resolved for this Goal/Agent. Keep the
@@ -853,8 +852,16 @@ export function completeHostSource(request: JsonObject): {decision: JsonObject; 
   // admitted decision. Reuse the producer's projection, including writeback
   // and execution conditions, rather than maintaining a second field list.
   const projection = turnActionProjection(decision);
-  if (signature.source_hash !== canonicalHash(turnEnvelopeActionSignatureDocument(projection))) {
-    throw new EffectRuntimeRequestError("complete Turn executor projection differs from admitted source");
+  const expected = turnEnvelopeActionSignatureDocument(projection);
+  if (signature.source_hash !== canonicalHash(expected)) {
+    // Verify an already signed pre-upgrade envelope against the original
+    // decision. The retired field never enters the returned projection.
+    const legacy = object(decision.goal_boundary).requires_parent_approval;
+    if (!Array.isArray(legacy) || signature.source_hash !== canonicalHash({
+      ...expected, boundary: {...object(expected.boundary), requires_parent_approval: legacy},
+    })) {
+      throw new EffectRuntimeRequestError("complete Turn executor projection differs from admitted source");
+    }
   }
   return {decision, projection};
 }
@@ -992,9 +999,9 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     if (compactedSelected) thin.selected_todo = compactedSelected;
   }
 
+  const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
-  const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
   const precision = decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
     ? replanReadPrecision(decision, request.source_number_tokens) : undefined;
   const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request, precision);
@@ -1022,6 +1029,21 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const agent = jsonObject(interaction?.agent_channel);
   const work = jsonObject(agent?.work_context);
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
+  const selectedId = selectedWorkTodoId(decision);
+  const gate = jsonObject(thin.capability_gate);
+  if (!isReplanTurn && decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true
+      && agent?.must_attempt === true && agent.delivery_allowed === true && work?.complete === true
+      && selectedId && selectedId === selectedTodoRow?.todo_id
+      && gate && !Object.hasOwn(gate, "runnable_candidate_prose_pointer")
+      && isDeepStrictEqual(gate, decision.capability_gate)) {
+    const compact = compactRunnableCandidates(gate, selectedId);
+    if (compact && jsonByteLength(gate.runnable_candidates) - jsonByteLength(compact) > THIN_INLINE_SECTION_CAP_BYTES) {
+      const pointer = "/capability_gate/runnable_candidates";
+      recordOffload(pointer, gate.runnable_candidates);
+      thin.capability_gate = {...gate, runnable_candidates: compact, runnable_candidate_prose_pointer: pointer};
+    }
+  }
+
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
     if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0
@@ -1035,11 +1057,13 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       compactWork.source_count = origSources.length;
       compactWork.source_index = origSources.slice(0, THIN_SOURCE_INDEX_LIMIT).map((entry, index) => {
         const row = object(entry);
+        const address = {pointer: `${pointer}/${index}`};
         return {
           index,
           source: typeof row.source === "string" ? row.source : null,
           ...(typeof row.kind === "string" && row.kind ? {kind: row.kind} : {}),
-          pointer: `${pointer}/${index}`,
+          ...address,
+          ...outcomeReadPlan(decision, row, address),
           bytes: jsonByteLength(entry),
           sha256_16: sectionDigest16(entry),
         };
@@ -1073,7 +1097,11 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 2. Compact agent_todo_summary and user_todo_summary to actionable scalar counts.
   const origAgentSummary = jsonObject(decision.agent_todo_summary);
   if (origAgentSummary && Object.hasOwn(thin, "agent_todo_summary")) {
-    recordOffload("/agent_todo_summary", origAgentSummary);
+    const pointer = "/agent_todo_summary";
+    recordOffload(pointer, origAgentSummary);
+    // Keep the Quota signal discoverable without copying peer records into
+    // every prompt. A display sample may be shorter than the full count.
+    const watchCount = jsonObject(origAgentSummary.stale_peer_watches)?.count;
     const deferred = jsonObject(origAgentSummary.deferred_work_counts);
     const executableCount = typeof origAgentSummary.executable_count === "number"
       ? origAgentSummary.executable_count
@@ -1085,8 +1113,11 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       ...pickTyped(origAgentSummary, {schema_version: "string", open_count: "number", done_count: "number", total_count: "number"}),
       executable_count: executableCount,
       blocked_count: blockedCount,
+      ...(typeof watchCount === "number" && Number.isSafeInteger(watchCount) && watchCount > 0
+        ? {stale_peer_watches: {count: watchCount, diagnostic_only: true, pointer: `${pointer}/stale_peer_watches`}}
+        : {}),
       offloaded: true,
-      pointer: "/agent_todo_summary",
+      pointer,
     };
   }
   const origUserSummary = jsonObject(decision.user_todo_summary);
@@ -2107,7 +2138,15 @@ function turnExecutionContext(decision: JsonObject, projection: JsonObject): Jso
     task_orchestration_contract: projection.task_orchestration_contract};
   const sha256 = completeTaskTextSha256(decision, selectedWorkTodoId(work) ?? "");
   const preparation = object(decision.execution_preparation);
-  return {selected_todo: selectedWorkTodo(work), sha256,
+  // The compact action signature omits the write contract. Recover it
+  // from the same verified decision used by the launch comparison.
+  const selected = selectedWorkTodo(work), source = object(decision.selected_todo);
+  const scopes = typeof selected.todo_id === "string" && selected.todo_id === source.todo_id
+    ? selectedTodoRequiredWriteScopes(decision, selected.todo_id) : null;
+  const contract = scopes === null ? selected : {...selected,
+    ...(source.required_capabilities == null ? {} : {required_capabilities: source.required_capabilities}),
+    ...(Array.isArray(scopes) && scopes.length === 0 ? {} : {required_write_scopes: scopes})};
+  return {selected_todo: contract, sha256,
     selected_work_basis: selectedWorkLaunchBasis(decision, sha256),
     effective_action: decision.effective_action ?? null,
     writeback: object(projection.writeback),
@@ -2256,7 +2295,6 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
           request.source_number_tokens)
       : null;
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,
-      checkpointed_write_approval: checkpointedBoundaryAuthority(object(decision.goal_boundary)) !== null,
       execution_profile_present: Object.keys(object(decision.execution_profile)).length > 0,
       ordinary_work_segment_guidance: usesStandardOneStepWorkSegment(decision),
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),

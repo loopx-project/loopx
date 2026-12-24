@@ -387,6 +387,57 @@ def test_runtime_projection_diagnostics_bound_one_stalled_source_and_retry(
     assert second["counts"]["single_runtime"] == 2
 
 
+@pytest.mark.parametrize(("core_location", "loopx_location", "loopx_record", "conflict"), [
+    ("active", "active", "loopx/python_install_owner.py", True),
+    ("active", "active", "loopx-0.1.0.dist-info/METADATA", False),
+    ("active", "other", "loopx/python_install_owner.py", False),
+    ("other", "active", "loopx/python_install_owner.py", False),
+    (None, "active", "loopx/python_install_owner.py", False),
+])
+def test_doctor_rejects_overlapping_runtime_owners_only(
+    tmp_path, monkeypatch, core_location, loopx_location, loopx_record, conflict,
+):
+    from loopx import release_candidate
+
+    installed = {}
+    for name, location in (("loopx", loopx_location), ("loopx-core", core_location)):
+        if location is None:
+            continue
+        info = tmp_path / location / f"{name.replace('-', '_')}-0.1.0.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 0.1.0\n")
+        record = loopx_record if name == "loopx" else "loopx/python_install_owner.py"
+        (info / "RECORD").write_text(f"{record},,\n")
+        member = info.parent / record
+        if not member.exists():
+            member.parent.mkdir(parents=True, exist_ok=True)
+            member.write_text("# installed runtime\n")
+        installed[name] = PathDistribution(info)
+
+    def lookup(name):
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        return installed[name]
+
+    package = tmp_path / "active" / "loopx"
+    monkeypatch.setattr(python_install_owner, "__file__", str(package / "python_install_owner.py"))
+    monkeypatch.setattr(release_candidate, "__file__", str(package / "release_candidate.py"))
+    monkeypatch.setattr(python_install_owner, "distribution", lookup)
+    monkeypatch.setattr(release_candidate, "distribution", lookup)
+    companions, checks, fix = release_candidate.collect_companion_distribution_diagnostics()
+    assert companions == []
+    if conflict:
+        assert checks == [{
+            "id": "python_runtime_distribution_exclusive", "required": True, "ok": False,
+            "detail": "The ordinary loopx distribution and loopx-core own the same runtime files.",
+        }]
+        assert "separate clean environment" in fix
+        assert "Do not uninstall" in fix
+    else:
+        assert checks == []
+        assert fix is None
+
+
 def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -460,6 +460,7 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     capability_result = handle_capability_command(
         args,
         registry_path=registry_path,
+        registry_was_configured=registry_was_configured,
         runtime_root_arg=args.runtime_root,
         output_format=output_format,
         print_payload=print_payload,
@@ -753,14 +754,16 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     if lark_inbox_result is not None:
         return lark_inbox_result
 
+    from .cli_commands.pr_review import resolve_pr_review_runtime_root
+
     pr_review_result = handle_pr_review_command(
         args,
         registry_path=registry_path,
         output_format=output_format,
         print_payload=print_payload,
         runtime_root=(
-            effective_runtime_root(registry_path, args.runtime_root)
-            if args.command == "pr-review" and registry_path.exists()
+            resolve_pr_review_runtime_root(args, registry_path)
+            if args.command == "pr-review"
             else None
         ),
     )

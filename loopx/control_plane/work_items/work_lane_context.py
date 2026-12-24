@@ -141,6 +141,12 @@ def build_work_lane_context_contract(
         if advancement_allowed
         else []
     )
+    overdue = (agent_todo_summary or {}).get("overdue_monitor_turn")
+    catch_up = bool(
+        isinstance(overdue, dict) and first_preemptive_due_monitor and first_advancement
+        and overdue.get("todo_id") == first_preemptive_due_monitor.get("todo_id")
+        and overdue.get("after_todo_id") == first_advancement.get("todo_id")
+    )
     return build_work_lane_contract(
         progress_scope=progress_scope,
         external_poll_signal=bool(external_poll_signal),
@@ -154,8 +160,9 @@ def build_work_lane_context_contract(
         first_advancement=first_advancement,
         due_monitor_preempts_advancement=due_monitor_preempts_advancement(
             first_preemptive_due_monitor,
-            first_advancement=first_advancement,
+            first_advancement=first_advancement, catch_up=catch_up,
         ),
+        overdue_monitor_turn=catch_up,
         outcome_followthrough=(
             outcome_followthrough_hint(item, agent_todo_summary) if advancement_allowed else None
         ),

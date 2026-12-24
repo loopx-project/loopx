@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import plistlib
+import stat
 import sys
 import time
 from typing import Any, Literal, cast
@@ -162,8 +163,13 @@ def _safe_conversation_dir(brain_root: Path, thread_id: str) -> Path | None:
         return None
     candidate = brain_root / normalized
     try:
-        if candidate.is_symlink():
-            return None
+        # Path predicates can hide permission errors. A missing transcript
+        # still permits the live observation path, an unreadable one does not.
+        try:
+            if stat.S_ISLNK(candidate.lstat().st_mode):
+                return None
+        except FileNotFoundError:
+            pass
         resolved_candidate = Path(os.path.realpath(candidate))
     except OSError:
         return None

@@ -7,6 +7,7 @@ import test from "node:test";
 import { canonicalAuthoritySha256 } from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import {
+  CoordinationProjectionRead,
   indexCoordinationProjection,
   indexCoordinationProjectionTodos,
   coordinationTodoReadModel,
@@ -623,3 +624,41 @@ for (const native of [false, true]) {
       todo_read_model: coordinationTodoReadModel([], schema)}, head.goal_id), coordinationTodoReadModel([], schema));
   });
 }
+
+test("CoordinationProjectionRead uses full canonical hashing after either public index is exposed", () => {
+  const makeHead = (): JsonObject => {
+    const todo: JsonObject = {
+      schema_version: TODO_DOMAIN_ITEM_SCHEMA,
+      todo_id: "todo_exposed_read",
+      role: "agent",
+      status: "open",
+      done: false,
+      text: "Keep exposed index mutation fail-closed",
+      archive_state: "active",
+    };
+    const todos = [todo];
+    return {
+      goal_id: "exposed-goal",
+      todos,
+      leases: [],
+      todo_read_model: coordinationTodoReadModel(todos, TODO_DOMAIN_READ_RECORD_SCHEMA),
+    };
+  };
+  const cleanHead = makeHead();
+  const cleanRead = new CoordinationProjectionRead(cleanHead, "exposed-goal");
+  assert.deepEqual(cleanRead.validateTodoReadModel(), cleanHead.todo_read_model);
+
+  for (const entry of ["todoIndex", "coordinationIndex"] as const) {
+    const reorderedRead = new CoordinationProjectionRead(makeHead(), "exposed-goal");
+    const exposed = reorderedRead[entry].todos.get("todo_exposed_read")!;
+    const archiveState = exposed.archive_state;
+    delete exposed.archive_state;
+    exposed.archive_state = archiveState;
+    assert.deepEqual(reorderedRead.validateTodoReadModel(), makeHead().todo_read_model);
+
+    const mutatedRead = new CoordinationProjectionRead(makeHead(), "exposed-goal");
+    const mutated = mutatedRead[entry].todos.get("todo_exposed_read")!;
+    mutated.text = "mutated after index exposure";
+    assert.throws(() => mutatedRead.validateTodoReadModel(), /digest mismatch/);
+  }
+});
