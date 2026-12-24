@@ -63,7 +63,7 @@ export interface LarkStewardReportHealth {
 
 const STEWARD_PRESET_DEFAULTS = {
   'steward-portfolio-watch': 120,
-  'steward-delegation-followthrough': 720,
+  'steward-delegation-followthrough': 120,
   'steward-stalled-pr-followthrough': 1440,
 } as const;
 

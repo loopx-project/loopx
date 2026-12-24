@@ -262,6 +262,7 @@ def _read_delegation_snapshot(
     from ..manager_context.tracking import delegation_snapshot, query as tracking_query
 
     query_fn = cast(Callable[..., Mapping[str, object]], tracking_query)
+    snapshot_fn = cast(Callable[..., Mapping[str, object]], delegation_snapshot)
     actor_goal_id = str(actor.get("goal_id") or "")
     try:
         source_session_id = str(actor["session_id"])
@@ -276,11 +277,21 @@ def _read_delegation_snapshot(
             scoped_goals = [gid for gid in scope["goal_ids"] if scoped_goals is None or gid in scoped_goals]
         if scoped_goals is None:
             raw_goals = context.get("goals")
-            scoped_goals = [
-                str(row["goal_id"])
-                for row in (raw_goals if isinstance(raw_goals, Sequence) else [])
-                if isinstance(row, Mapping) and isinstance(row.get("goal_id"), str)
-            ]
+            if isinstance(raw_goals, Sequence) and not isinstance(raw_goals, (str, bytes)) and len(raw_goals) > 0:
+                scoped_goals = [
+                    str(row["goal_id"])
+                    for row in raw_goals
+                    if isinstance(row, Mapping) and isinstance(row.get("goal_id"), str)
+                ]
+            else:
+                from ...registry import load_registry
+
+                registered = load_registry(registry_path).get("goals")
+                scoped_goals = [
+                    str(row["id"])
+                    for row in (registered if isinstance(registered, Sequence) and not isinstance(registered, (str, bytes)) else [])
+                    if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+                ]
         target_goal_ids = sorted(
             {gid for gid in scoped_goals if isinstance(gid, str) and gid and (scope["kind"] == "owner_goal" or gid != actor_goal_id)}
         )
@@ -339,8 +350,8 @@ def _read_delegation_snapshot(
             "status": "ok",
             "truncated": matched > _MAX_DELEGATION_SCAN_ROWS,
             "observed_at": latest_observed_at,
-            **delegation_snapshot(items, {"scan_complete": scan_complete, "unreadable": unreadable},
-                                  context.get("goals", [])),
+            **snapshot_fn(items, {"scan_complete": scan_complete, "unreadable": unreadable},
+                          context.get("goals", [])),
         }
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return {
@@ -436,6 +447,98 @@ def _build_followup_successor_args(
         "--next-agent-priority",
         priority,
     ]
+
+
+def observe_steward_delegations_for_planning(
+    controller: StewardControllerProtocol,
+    *,
+    actor: Mapping[str, object],
+    session_scope_for_actor: _SessionScopeFn,
+    context: Mapping[str, object] | None = None,
+) -> dict[str, object] | None:
+    """Read-only planning-time delegation check reusing the single TS observer.
+
+    Runs only for managed Stewards during existing autonomous planning/replan
+    turns so unfinished delegations, interim remaining-work milestones, and
+    stalls are visible without adding a separate polling timer or model call.
+    """
+    runtime_root = controller.coordination_runtime_root
+    raw_registry_path = getattr(controller, "registry_path", None)
+    if not isinstance(raw_registry_path, Path) or not actor.get("session_id"):
+        return None
+    from .steward_monitor_scope import session_delegation_filter
+
+    session = controller.store.load_session(str(actor["session_id"]))
+    if not session or not session.get("channel_id") or session.get("status") == "closed":
+        return None
+    signal_scope: dict[str, object] = {
+        "schema_version": "steward_signal_monitor_scope_v0",
+        "include_portfolio": False,
+        "include_inbox": False,
+        "delegation_filter": dict(session_delegation_filter(runtime_root, session)),
+    }
+    observed_at = now_utc().isoformat()
+    delegation_snapshot = _read_delegation_snapshot(
+        controller=controller,
+        runtime_root=runtime_root,
+        registry_path=raw_registry_path,
+        actor=actor,
+        context=context or {},
+        signal_scope=signal_scope,
+        session_scope_for_actor=session_scope_for_actor,
+        observed_at=observed_at,
+    )
+    if delegation_snapshot is None:
+        return None
+    bindings = controller.project_contexts.conversation_bindings
+    observation = bindings._core(
+        "collaboration.steward.monitor.signal_observation",
+        {
+            "portfolio_observation": None,
+            "inbox_items": [],
+            "repository_snapshot": None,
+            "previous_hash": None,
+            "signal_scope": signal_scope,
+            "observed_at": observed_at,
+            "delegation_snapshot": delegation_snapshot,
+        },
+    )
+    if observation.get("observation_incomplete") is True:
+        return {"observation_incomplete": True}
+    summary = observation.get("delegation_summary")
+    buckets = observation.get("delegation_buckets")
+    if not isinstance(summary, Mapping) or not isinstance(buckets, Mapping):
+        return {"observation_incomplete": True}
+    total_tracked = int(summary.get("total_tracked") or 0)
+    unknown_count = int(summary.get("unknown_count") or 0)
+    if total_tracked == 0 and unknown_count == 0:
+        return None
+
+    def _bounded_rows(key: str) -> list[dict[str, object]]:
+        raw = buckets.get(key)
+        if not isinstance(raw, list):
+            return []
+        return [dict(row) for row in raw[:12] if isinstance(row, Mapping)]
+
+    raw_active = buckets.get("active_healthy")
+    interim_conclusions = [
+        dict(row)
+        for row in (raw_active if isinstance(raw_active, list) else [])
+        if isinstance(row, Mapping)
+        and row.get("has_remaining_work") is True
+        and row.get("skip_reason") != "await_return_delivery"
+        and isinstance(row.get("conclusion_keys"), list)
+        and len(row["conclusion_keys"]) > 0
+    ][:12]
+    return {
+        "observation_incomplete": False,
+        "observed_at": observed_at,
+        "summary": dict(summary),
+        "newly_concluded": _bounded_rows("newly_concluded"),
+        "interim_conclusions": interim_conclusions,
+        "stalled_unacknowledged": _bounded_rows("stalled_unacknowledged"),
+        "stalled_in_flight": _bounded_rows("stalled_in_flight"),
+    }
 
 
 def collect_signal_monitor(

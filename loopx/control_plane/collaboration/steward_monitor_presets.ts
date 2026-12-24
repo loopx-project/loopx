@@ -49,12 +49,12 @@ export const STEWARD_STANDARD_MONITOR_PRESETS: readonly StewardMonitorPresetDefi
     preset_id: STEWARD_DELEGATION_FOLLOWTHROUGH_PRESET_ID,
     target_key: STEWARD_DELEGATION_FOLLOWTHROUGH_PRESET_ID,
     default_enabled: false,
-    default_cadence_minutes: 720,
+    default_cadence_minutes: 120,
     watch_only: true,
     action_kind: "triage",
     required_capabilities: ["filesystem"],
     todo_text:
-      "Track outgoing delegations across authorized Goals (72h lookback): summarize newly concluded returns and follow up on delegations unacknowledged >=4h or in-flight >=12h without an open Owner user_gate (max 1 automatic nudge per stall phase).",
+      "Track outgoing delegations across authorized Goals (72h lookback): summarize newly concluded returns and interim remaining-work milestones, and follow up on delegations unacknowledged >=4h or in-flight >=12h without an open Owner user_gate (max 1 automatic nudge per stall phase).",
     requires_github_repositories: false,
   },
   {
@@ -208,13 +208,17 @@ function latestTimestampMicros(values: readonly unknown[]): bigint | null {
   return latest;
 }
 
+function isClosedLinkedTodoStatus(status: string): boolean {
+  return status === "done" || status === "completed" || status === "cancelled" || status === "superseded";
+}
+
 function hasOpenOwnerGate(rawLinkedTodos: unknown, agentId: string, linked = false): boolean {
   if (!Array.isArray(rawLinkedTodos)) return false;
   for (const entry of rawLinkedTodos) {
     const todo = jsonObject(entry);
     if (!todo) continue;
     const status = String(todo.status ?? "").trim().toLowerCase();
-    if (status === "done" || status === "completed" || status === "cancelled" || status === "superseded") {
+    if (isClosedLinkedTodoStatus(status)) {
       continue;
     }
     const taskClass = String(todo.task_class ?? "").trim().toLowerCase();
@@ -403,10 +407,25 @@ export function evaluateDelegationObservation(
       unknown++;
       continue;
     }
+    const work = {
+      has_remaining_work: hasRemainingWork,
+      conclusion_keys: conclusionKeys,
+      linked_todo_ids: linked.flatMap(todo => typeof todo?.todo_id === "string" ? [todo.todo_id] : []).slice(0, 12),
+      open_linked_todo_ids: linked
+        .flatMap(todo => {
+          if (typeof todo?.todo_id !== "string") return [];
+          const status = String(todo.status ?? "").trim().toLowerCase();
+          return isClosedLinkedTodoStatus(status) ? [] : [todo.todo_id];
+        })
+        .slice(0, 12),
+      evidence_refs: (Array.isArray(item.evidence_refs) ? item.evidence_refs : [])
+        .filter((ref): ref is string => typeof ref === "string").slice(0, 12),
+    };
     if (queuedReturn) {
       // The receiver already replied. Delivery is pending on the original
       // transport and cannot justify a new request, reminder or completion.
       buckets.active_healthy.push({
+        ...work,
         request_id: requestId, goal_id: goalId, agent_id: agentId, request_revision: requestRevision,
         bucket: "active_healthy", read_status: readStatus, decision_status: decisionStatus,
         inbox_state: inboxState, waiting_on_owner_user_gate: ownerUserGateOpen, stall_phase: null,
@@ -426,6 +445,7 @@ export function evaluateDelegationObservation(
         continue;
       }
       buckets.newly_concluded.push({
+        ...work,
         request_id: requestId,
         goal_id: goalId,
         agent_id: agentId,
@@ -433,7 +453,6 @@ export function evaluateDelegationObservation(
         decision_status: decisionStatus,
         inbox_state: inboxState || null,
         request_revision: requestRevision,
-        conclusion_keys: conclusionKeys,
         waiting_on_owner_user_gate: false,
         stall_phase: null,
         auto_nudge_eligible: false,
@@ -442,12 +461,6 @@ export function evaluateDelegationObservation(
       continue;
     }
 
-    const work = {
-      has_remaining_work: hasRemainingWork,
-      linked_todo_ids: linked.flatMap(todo => typeof todo?.todo_id === "string" ? [todo.todo_id] : []).slice(0, 12),
-      evidence_refs: (Array.isArray(item.evidence_refs) ? item.evidence_refs : [])
-        .filter((ref): ref is string => typeof ref === "string").slice(0, 12),
-    };
     const isAdopted = decisionStatus === "adopt" || decisionStatus === "adopted" || inboxState === "adopted";
     if (!isAdopted) {
       // A correction reopens assessment. Time spent waiting on the previous
@@ -488,6 +501,7 @@ export function evaluateDelegationObservation(
         });
       } else {
         buckets.active_healthy.push({
+          ...work,
           request_id: requestId,
           goal_id: goalId,
           agent_id: agentId,
@@ -546,6 +560,7 @@ export function evaluateDelegationObservation(
       });
     } else {
       buckets.active_healthy.push({
+        ...work,
         request_id: requestId,
         goal_id: goalId,
         agent_id: agentId,
@@ -572,6 +587,29 @@ export function evaluateDelegationObservation(
   buckets.stalled_unacknowledged.sort(compareBucketEntry);
   buckets.stalled_in_flight.sort(compareBucketEntry);
 
+  // Delivered interim conclusions carrying remaining_work stay in active_healthy
+  // so progress-stall semantics are preserved, while still surfacing once to the
+  // Steward via hashedBuckets without waiting for a 12h stall.
+  const interimConclusions = buckets.active_healthy
+    .filter(
+      (row) =>
+        row.has_remaining_work === true
+        && row.skip_reason !== "await_return_delivery"
+        && Array.isArray(row.conclusion_keys)
+        && row.conclusion_keys.length > 0,
+    )
+    .map((row) => ({
+      request_id: row.request_id,
+      goal_id: row.goal_id,
+      agent_id: row.agent_id,
+      request_revision: row.request_revision,
+      has_remaining_work: true,
+      conclusion_keys: row.conclusion_keys,
+      linked_todo_ids: row.linked_todo_ids,
+      open_linked_todo_ids: row.open_linked_todo_ids,
+      evidence_refs: row.evidence_refs,
+    }));
+
   const summary: JsonObject = {
     unknown_count: unknown,
     total_tracked:
@@ -581,6 +619,7 @@ export function evaluateDelegationObservation(
       + buckets.stalled_in_flight.length,
     newly_concluded_count: buckets.newly_concluded.length,
     active_healthy_count: buckets.active_healthy.length,
+    interim_conclusion_count: interimConclusions.length,
     stalled_unacknowledged_count: buckets.stalled_unacknowledged.length,
     stalled_in_flight_count: buckets.stalled_in_flight.length,
     circuit_breaker: {
@@ -597,6 +636,7 @@ export function evaluateDelegationObservation(
     hashedBuckets: {
       newly_concluded: buckets.newly_concluded,
       active_healthy: [],
+      interim_conclusions: interimConclusions,
       stalled_unacknowledged: buckets.stalled_unacknowledged.filter(row => row.auto_nudge_eligible),
       stalled_in_flight: buckets.stalled_in_flight.filter(row => row.auto_nudge_eligible),
     },

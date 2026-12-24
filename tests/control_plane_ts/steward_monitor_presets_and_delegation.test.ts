@@ -377,7 +377,7 @@ test("observeStewardSignalMonitor fails closed on transient delegation snapshot 
 test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos, skips silently when empty, honors 30..10080 bounds, and isolates custom monitors", () => {
   const {planInput, actor} = stewardFixture();
 
-  // Case 1: enable_standard_presets=true with top-level cadence_minutes=30 still assigns 120 / 720 / 1440 defaults to new presets.
+  // Case 1: enable_standard_presets=true with top-level cadence_minutes=30 still assigns 120 / 120 / 1440 defaults to new presets.
   const fullPlan = planStewardMonitor({
     ...planInput,
     cadence_minutes: 30,
@@ -397,7 +397,7 @@ test("planStewardMonitor standard 3-preset catalog derives dynamic GitHub repos,
     "steward-stalled-pr-followthrough",
   ]);
   assert.deepEqual(presets.map((p) => p.default_enabled), [true, false, true]);
-  assert.deepEqual(presets.map((p) => p.cadence_minutes), [120, 720, 1440]);
+  assert.deepEqual(presets.map((p) => p.cadence_minutes), [120, 120, 1440]);
   assert.deepEqual(presets.map((p) => p.planned_action), ["enable", "skip", "enable"]);
   const delegPreset = presets[1];
   assert.deepEqual(
@@ -552,7 +552,8 @@ test("observeStewardSignalMonitor keeps partial conclusion with remaining_work o
   };
 
   // 1. 5h after the partial conclusion (14h50m after adopt): progress clock uses the partial
-  //    conclusion timestamp, so the request stays active_healthy — NOT newly_concluded and NOT stalled.
+  //    conclusion timestamp, so the request stays active_healthy — NOT newly_concluded and NOT stalled,
+  //    while surfacing once via interim_conclusions so the Steward sees the milestone + remaining_work.
   const afterPartial = observeStewardSignalMonitor({
     signal_scope: scope,
     previous_hash: null,
@@ -561,13 +562,50 @@ test("observeStewardSignalMonitor keeps partial conclusion with remaining_work o
       status: "ok",
       observed_at: "2026-12-08T15:00:00Z",
       coverage: {scan_complete: true, unreadable: 0},
-      items: [partialDelegation],
+      items: [{
+        ...partialDelegation,
+        linked_todos: [
+          {todo_id: "todo_open_1", status: "open"},
+          {todo_id: "todo_done_1", status: "done"},
+        ],
+        evidence_refs: ["ev-partial-1"],
+      }],
     },
   });
   const s1 = afterPartial.delegation_summary as Record<string, unknown>;
   assert.equal(s1.newly_concluded_count, 0);
   assert.equal(s1.active_healthy_count, 1);
+  assert.equal(s1.interim_conclusion_count, 1);
   assert.equal(s1.stalled_in_flight_count, 0);
+  assert.equal(afterPartial.material_change, true);
+  const partialRow = (afterPartial.delegation_buckets as Record<string, Record<string, unknown>[]>).active_healthy[0];
+  assert.equal(partialRow.has_remaining_work, true);
+  assert.deepEqual(partialRow.conclusion_keys, ["conclusion:conclusion-00000001:1"]);
+  assert.deepEqual(partialRow.linked_todo_ids, ["todo_open_1", "todo_done_1"]);
+  assert.deepEqual(partialRow.open_linked_todo_ids, ["todo_open_1"]);
+  assert.deepEqual(partialRow.evidence_refs, ["ev-partial-1"]);
+
+  // 1b. Subsequent poll before stall with identical interim conclusion stays hash-stable (0 duplicate wakeups).
+  const afterPartialRepeat = observeStewardSignalMonitor({
+    signal_scope: scope,
+    previous_hash: afterPartial.result_hash,
+    observed_at: "2026-12-08T17:00:00Z",
+    delegation_snapshot: {
+      status: "ok",
+      observed_at: "2026-12-08T17:00:00Z",
+      coverage: {scan_complete: true, unreadable: 0},
+      items: [{
+        ...partialDelegation,
+        linked_todos: [
+          {todo_id: "todo_open_1", status: "open"},
+          {todo_id: "todo_done_1", status: "done"},
+        ],
+        evidence_refs: ["ev-partial-1"],
+      }],
+    },
+  });
+  assert.equal(afterPartialRepeat.result_hash, afterPartial.result_hash);
+  assert.equal(afterPartialRepeat.material_change, false);
 
   // 2. 13h after the partial conclusion (>=12h threshold): still open, now transitions to stalled_in_flight.
   const laterStalled = observeStewardSignalMonitor({
@@ -583,10 +621,12 @@ test("observeStewardSignalMonitor keeps partial conclusion with remaining_work o
   });
   const s2 = laterStalled.delegation_summary as Record<string, unknown>;
   assert.equal(s2.newly_concluded_count, 0);
+  assert.equal(s2.interim_conclusion_count, 0);
   assert.equal(s2.stalled_in_flight_count, 1);
   assert.equal(laterStalled.material_change, true);
 
-  // 3. Final conclusion settles the Inbox (inbox_state='settled', remaining_work absent) -> newly_concluded.
+  // 3. Final conclusion settles the Inbox (inbox_state='settled', remaining_work absent) -> newly_concluded
+  //    while still exposing open_linked_todo_ids and evidence_refs so Steward can verify acceptance gaps.
   const finalSettled = observeStewardSignalMonitor({
     signal_scope: scope,
     previous_hash: laterStalled.result_hash,
@@ -600,6 +640,11 @@ test("observeStewardSignalMonitor keeps partial conclusion with remaining_work o
         inbox_state: "settled",
         agenda: {step: "done"},
         remaining_work: undefined,
+        linked_todos: [
+          {todo_id: "todo_open_1", status: "open", title: "private title"},
+          {todo_id: "todo_done_1", status: "completed"},
+        ],
+        evidence_refs: ["ev-final-1"],
         return_replies: [
           ...partialDelegation.return_replies,
           {
@@ -615,6 +660,12 @@ test("observeStewardSignalMonitor keeps partial conclusion with remaining_work o
   const s3 = finalSettled.delegation_summary as Record<string, unknown>;
   assert.equal(s3.newly_concluded_count, 1);
   assert.equal(s3.stalled_in_flight_count, 0);
+  const concludedRow = (finalSettled.delegation_buckets as Record<string, Record<string, unknown>[]>).newly_concluded[0];
+  assert.equal(concludedRow.has_remaining_work, false);
+  assert.deepEqual(concludedRow.linked_todo_ids, ["todo_open_1", "todo_done_1"]);
+  assert.deepEqual(concludedRow.open_linked_todo_ids, ["todo_open_1"]);
+  assert.deepEqual(concludedRow.evidence_refs, ["ev-final-1"]);
+  assert.doesNotMatch(JSON.stringify(finalSettled), /private/);
 });
 
 
