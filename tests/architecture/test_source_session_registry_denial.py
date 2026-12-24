@@ -80,12 +80,7 @@ def _assert_direct_loader_functions(tree: ast.Module, expected: set[str]) -> Non
         node.name
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
-        and any(
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "load_project_registry"
-            for call in ast.walk(node)
-        )
+        and any(_calls_symbol(call, "load_project_registry") for call in ast.walk(node))
     }
     assert loader_functions == expected
 
@@ -113,6 +108,33 @@ def _assert_recreation_reader_is_location_only(tree: ast.Module) -> None:
     }
 
 
+def _calls_symbol(node: ast.AST, symbol: str) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == symbol:
+        return True
+    if isinstance(func, ast.Attribute) and func.attr == symbol:
+        return True
+    if (
+        isinstance(func, ast.Name)
+        and func.id in {"_resolve", "_lazy"}
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == symbol
+    ):
+        return True
+    if (
+        isinstance(func, ast.Name)
+        and func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == symbol
+    ):
+        return True
+    return False
+
+
 def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     callers: set[str] = set()
     for path in iter_python_sources(REPO_ROOT / "loopx"):
@@ -122,12 +144,7 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
         if source.isascii() and "load_project_registry" not in source:
             continue
         tree = parse_python_cached(path)
-        if any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "load_project_registry"
-            for node in ast.walk(tree)
-        ):
+        if any(_calls_symbol(node, "load_project_registry") for node in ast.walk(tree)):
             callers.add(path.relative_to(REPO_ROOT).as_posix())
 
     assert callers == DIRECT_LOADER_ALLOWLIST
@@ -185,7 +202,8 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
             _assert_recreation_reader_is_location_only(tree)
     for relative in callers - source_session_owners - metadata_readers.keys():
         source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        assert "require_runtime_compatible_project_registry(" in source, relative
+        tree = ast.parse(source)
+        assert any(_calls_symbol(node, "require_runtime_compatible_project_registry") for node in ast.walk(tree)), relative
     attached_owner = (REPO_ROOT / "loopx/attached_session.py").read_text(
         encoding="utf-8"
     )
