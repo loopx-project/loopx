@@ -432,3 +432,62 @@ def test_small_sample_historical_monotony_share_1_0_never_claims_avoided_or_form
     assert vliw_only["diversity_audit"]["monotony_avoided"] is True
     assert vliw_only["diversity_audit"]["diversity_gate_passed"] is True
     assert vliw_only["formal_abba"] is True
+
+
+def test_strict_boolean_flags_and_unrounded_monotony_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import benchmark.runtime.diversified_campaign_planner as planner_mod
+
+    catalog = load_golden_cases_catalog()
+    for kwargs in (
+        {"local_subscription_only": "false"},
+        {"formal_abba": "false"},
+        {"prefer_underexplored": "true"},
+    ):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            plan_diversified_campaign(catalog, **kwargs)  # type: ignore[arg-type]
+
+    # Exact unrounded check: 10000 / 20001 = 0.499975 rounds to 0.5000 at 4 decimals,
+    # yet 10000 * 2 < 20001 is strictly below 0.5 and MUST pass monotony_avoided.
+    synth_cases = [
+        {
+            "case_key": "edgebench:grid_turing_robot",
+            "benchmark_id": "edgebench",
+            "case_id": "grid_turing_robot",
+            "domain_axis": "systems_optimization",
+            "selection_role": "regression_sentinel",
+            "selection_index": i + 1,
+            "primary_metric": {"name": "score", "higher_is_better": True},
+        }
+        for i in range(10000)
+    ] + [
+        {
+            "case_key": f"suite_{i % 3}:case_{i}",
+            "benchmark_id": f"suite_{i % 3}",
+            "case_id": f"case_{i}",
+            "domain_axis": "compiler_scheduling",
+            "selection_role": "frontier",
+            "selection_index": 10000 + i + 1,
+            "primary_metric": {"name": "score", "higher_is_better": True},
+        }
+        for i in range(10001)
+    ]
+    monkeypatch.setattr(
+        planner_mod,
+        "select_benchmark_golden_cases",
+        lambda *_args, **_kwargs: {
+            "selected_cases": synth_cases,
+            "coverage_summary": {"regression_sentinel_included": True},
+        },
+    )
+    plan = plan_diversified_campaign(
+        catalog,
+        budget_tier="long_horizon",
+        max_cases=20001,
+        factors=("auto_fold_high_watermark",),
+        formal_abba=True,
+    )
+    assert plan["diversity_audit"]["historical_monotony_share"] == pytest.approx(0.5)
+    assert plan["diversity_audit"]["monotony_avoided"] is True
+    assert plan["formal_abba"] is True

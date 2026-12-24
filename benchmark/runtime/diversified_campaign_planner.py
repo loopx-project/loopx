@@ -61,6 +61,12 @@ def _require_positive_int(value: object, label: str) -> int:
     return value
 
 
+def _require_bool(value: object, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a boolean")
+    return value
+
+
 def load_golden_cases_catalog(catalog_path: Path | None = None) -> dict[str, Any]:
     """Load and validate a Golden Cases catalog JSON file."""
     path = DEFAULT_SEED_CATALOG_PATH if catalog_path is None else Path(catalog_path)
@@ -108,14 +114,17 @@ def plan_diversified_campaign(
     local_subscription_only: bool = True,
 ) -> dict[str, Any]:
     """Build a diversified multi-benchmark campaign & single-factor ABBA schedule."""
-    if not local_subscription_only:
+    local_only = _require_bool(local_subscription_only, "local_subscription_only")
+    formal_flag = _require_bool(formal_abba, "formal_abba")
+    prefer_underexplored_flag = _require_bool(prefer_underexplored, "prefer_underexplored")
+    if not local_only:
         raise ValueError(
             "local_subscription_only_required: external pay-per-token APIs and cloud compute are forbidden"
         )
     limit = _require_positive_int(max_cases, "max_cases")
     min_active = _require_non_negative_int(abba_slot_min_active_seconds, "abba_slot_min_active_seconds")
 
-    if formal_abba and budget_tier == "long_horizon" and min_active < FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS:
+    if formal_flag and budget_tier == "long_horizon" and min_active < FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS:
         raise ValueError(
             f"formal_long_horizon_active_floor_violation: formal long_horizon ABBA requires "
             f">={FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS}s pure active compute per slot, got {min_active}s"
@@ -132,7 +141,7 @@ def plan_diversified_campaign(
         signal_axes=signal_axes,
         include_roles=include_roles,
         exclude_cases=exclude_cases,
-        prefer_underexplored=prefer_underexplored,
+        prefer_underexplored=prefer_underexplored_flag,
         allow_unbalanced_diagnostic=False,
     )
 
@@ -159,10 +168,10 @@ def plan_diversified_campaign(
         if str(item["case_key"]) in _HISTORICAL_MONOTONY_KEYS
     ]
     monotony_share = round(len(monotony_hits) / float(len(selected_cases)), 4) if selected_cases else 0.0
-    monotony_avoided = monotony_share < 0.5
+    monotony_avoided = bool(selected_cases) and (len(monotony_hits) * 2 < len(selected_cases))
     diversity_gate_passed = (distinct_benchmark_count >= min_benchmarks) and monotony_avoided
 
-    if formal_abba and budget_tier != "smoke" and not monotony_avoided:
+    if formal_flag and budget_tier != "smoke" and not monotony_avoided:
         raise ValueError(
             f"diversity_gate_failed: historical monotony share {monotony_share:.2f} "
             f"({', '.join(sorted(monotony_hits))}) is >= 0.50; formal ABBA requires monotony_avoided=true "
@@ -170,7 +179,7 @@ def plan_diversified_campaign(
         )
 
     effective_formal_abba = bool(
-        formal_abba
+        formal_flag
         and budget_tier == "long_horizon"
         and diversity_gate_passed
         and min_active >= FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS
