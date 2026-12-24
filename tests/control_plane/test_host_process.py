@@ -620,3 +620,100 @@ for line in (sys.argv[1], sys.argv[1], '{"kind":"stdout","text":"diagnostic"}',
                 except queue.Empty:
                     pass
                 bridge.reader.join(timeout=.2)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink and process-group drain contract")
+def test_host_process_record_fails_closed_on_symlinks_directories_and_bool_returncodes(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.turn_driver.host_process_transport import (
+        HOST_PROCESS_RECORD_ENV,
+        HOST_PROCESS_RECORD_SCHEMA_VERSION,
+        HOST_PROCESS_SUPERVISES_HOST,
+        HOST_PROCESS_SUPERVISES_NESTED_HOST,
+        _begin_host_process_record,
+        _host_return_observed,
+        _write_host_process_record,
+        execution_host_drain,
+        host_process_supervisor_record,
+        prepare_host_process_record,
+    )
+    from loopx.file_lock import lock_holder_host_label
+
+    gone = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    gone.wait(timeout=10)
+    finished = {
+        "schema_version": HOST_PROCESS_RECORD_SCHEMA_VERSION,
+        "host": lock_holder_host_label(),
+        "supervises": HOST_PROCESS_SUPERVISES_HOST,
+        "supervision": "direct",
+        "phase": "finished",
+        "bridge_pid": gone.pid,
+        "process_group": gone.pid,
+    }
+    outside = tmp_path / "unrelated-finished.json"
+    outside.write_text(json.dumps(finished), encoding="utf-8")
+
+    # Live symlink at primary record must never be followed to certify drained.
+    record = tmp_path / "op.host.json"
+    record.symlink_to(outside)
+    assert execution_host_drain(record) == "unattributable"
+    with pytest.raises(ValueError, match="regular file"):
+        prepare_host_process_record(record)
+    with pytest.raises(ValueError, match="regular file"):
+        _write_host_process_record(record, finished)
+    assert record.is_symlink() and outside.exists()
+
+    # Dangling symlink at primary record must fail closed on read and prepare.
+    record.unlink()
+    record.symlink_to(tmp_path / "missing-target.json")
+    assert execution_host_drain(record) == "unattributable"
+    with pytest.raises(ValueError, match="regular file"):
+        prepare_host_process_record(record)
+    assert record.is_symlink()
+
+    # run_host_process must reject a symlinked record before launching the Host.
+    ran_marker = tmp_path / "host-ran"
+    with pytest.raises(ValueError, match="regular file"):
+        run_host_process(
+            [sys.executable, "-c", f"from pathlib import Path; Path({str(ran_marker)!r}).write_text('ran')"],
+            project=tmp_path,
+            input_text="",
+            timeout_seconds=5,
+            environment={**os.environ, HOST_PROCESS_RECORD_ENV: str(record)},
+        )
+    assert not ran_marker.exists()
+    assert record.is_symlink()
+
+    # Dangling symlink at leased supervisor record must make drain unattributable.
+    record.unlink()
+    record.write_text(json.dumps(finished), encoding="utf-8")
+    supervisor = host_process_supervisor_record(record)
+    supervisor.symlink_to(tmp_path / "missing-supervisor.json")
+    assert execution_host_drain(record) == "unattributable"
+
+    # Leased _begin_host_process_record validates both paths before writing either.
+    leased_owned = tmp_path / "leased.host.json"
+    leased_supervisor = host_process_supervisor_record(leased_owned)
+    leased_supervisor.symlink_to(tmp_path / "missing-leased-sup.json")
+    with pytest.raises(ValueError, match="regular file"):
+        _begin_host_process_record(
+            leased_supervisor,
+            record_value=str(leased_owned),
+            supervises=HOST_PROCESS_SUPERVISES_NESTED_HOST,
+            supervision="leased",
+            bridge_pid=os.getpid(),
+        )
+    assert not leased_owned.exists() and leased_supervisor.is_symlink()
+
+    # Directory at record path fails closed on read and write.
+    dir_record = tmp_path / "dir.host.json"
+    dir_record.mkdir()
+    assert execution_host_drain(dir_record) == "unattributable"
+    with pytest.raises(ValueError, match="regular file"):
+        prepare_host_process_record(dir_record)
+
+    # Boolean returncode values must not satisfy integer exit-code observation.
+    assert _host_return_observed({"output_complete": True, "outcome": "exited", "signal": None, "returncode": 0}) is True
+    assert _host_return_observed({"output_complete": True, "outcome": "exited", "signal": None, "returncode": True}) is False
+    assert _host_return_observed({"output_complete": True, "outcome": "exited", "signal": None, "returncode": False}) is False

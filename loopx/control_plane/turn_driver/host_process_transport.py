@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
-from ...file_lock import lock_holder_host_label
+from ...file_lock import lock_holder_host_label, write_json_atomic
 from ..effect_runtime import _node_executable
 from ..runtime.node_probe import node_typescript_flags
 from .host_bridge_transport import GuardedHostBridge
@@ -64,15 +64,14 @@ def host_process_drain_supported() -> bool:
     return hasattr(os, "killpg")
 
 
+def _require_regular_host_process_record_path(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("managed Host process record path must be a regular file")
+
+
 def _write_host_process_record(path: Path, record: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, separators=(",", ":"))
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    _require_regular_host_process_record_path(path)
+    write_json_atomic(path, record, indent=None, separators=(",", ":"))
 
 
 def prepare_host_process_record(record_path: Path) -> None:
@@ -81,6 +80,7 @@ def prepare_host_process_record(record_path: Path) -> None:
     The operation creator holds its dispatch lock. Retain any existing evidence;
     initialization must not erase a prior launch, including interrupted setup.
     """
+    _require_regular_host_process_record_path(record_path)
     if not record_path.exists():
         _write_host_process_record(record_path, {
             "schema_version": HOST_PROCESS_RECORD_SCHEMA_VERSION,
@@ -109,12 +109,36 @@ def host_process_supervisor_record(record_path: Path) -> Path:
 
 
 def _read_host_process_record(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink():
+        return {}
+    if not path.exists():
+        return None
+    if not path.is_file():
+        return {}
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        descriptor = os.open(path, flags)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
+    except OSError:
         return {}  # Unreadable evidence is different from an absent record.
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return {}
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            raw = handle.read()
+        record = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
     return record if isinstance(record, dict) else {}
 
 
@@ -149,7 +173,7 @@ def _host_process_drain(record: dict[str, Any] | None, *, supervises: str,
         return HOST_PROCESS_UNSUPPORTED_PLATFORM
     bridge, group = record.get("bridge_pid"), record.get("process_group")
     if record.get("phase") != "finished":
-        if not isinstance(bridge, int) or bridge <= 1:
+        if type(bridge) is not int or bridge <= 1:
             return HOST_PROCESS_UNATTRIBUTABLE
         bridge_present = _process_group_present(bridge)
         if bridge_present is None:
@@ -159,7 +183,7 @@ def _host_process_drain(record: dict[str, Any] | None, *, supervises: str,
     if group is None:
         # The supervisor left before reporting a group it may already have spawned.
         return HOST_PROCESS_UNATTRIBUTABLE if record.get("phase") == "launching" else HOST_PROCESS_DRAINED
-    if not isinstance(group, int) or group <= 1:
+    if type(group) is not int or group <= 1:
         return HOST_PROCESS_UNATTRIBUTABLE
     group_present = _process_group_present(group)
     if group_present is None:
@@ -251,6 +275,7 @@ def _begin_host_process_record(record_path: Path | None, *, record_value: str,
                                supervises: str, supervision: str, bridge_pid: int) -> dict[str, Any] | None:
     if record_path is None:
         return None
+    _require_regular_host_process_record_path(record_path)
     # Written before the request, so no Host exists that the record
     # does not name; a record that cannot be written launches nothing.
     record = {"schema_version": HOST_PROCESS_RECORD_SCHEMA_VERSION,
@@ -258,10 +283,12 @@ def _begin_host_process_record(record_path: Path | None, *, record_value: str,
               "supervises": supervises, "supervision": supervision, "bridge_pid": bridge_pid,
               "phase": "launching", "process_group": None}
     if supervises == HOST_PROCESS_SUPERVISES_NESTED_HOST:
+        owned_path = Path(record_value)
+        _require_regular_host_process_record_path(owned_path)
         # Positive evidence for a CLI that exits before starting its
         # Host. Missing evidence must never mean "not launched".
         # Both writes precede the request that can start the CLI.
-        _write_host_process_record(Path(record_value), {
+        _write_host_process_record(owned_path, {
             "schema_version": HOST_PROCESS_RECORD_SCHEMA_VERSION,
             "host": lock_holder_host_label(), "owner_pid": os.getpid(),
             "supervises": HOST_PROCESS_SUPERVISES_HOST, "supervision": "leased",
@@ -403,12 +430,12 @@ def run_host_process(
                 if event is None:
                     break
                 kind = event.get("kind")
-                if kind == "spawned" and isinstance(event.get("pid"), int):
+                if kind == "spawned" and type(event.get("pid")) is int:
                     if record is not None:
                         assert record_path is not None
                         group = event.get("process_group")
                         record.update(phase="spawned", host_pid=event["pid"],
-                                      process_group=group if isinstance(group, int) else None)
+                                      process_group=group if type(group) is int else None)
                         _write_host_process_record(record_path, record)
                     launch_deadline = None
                     launch_scope.close()
@@ -522,7 +549,7 @@ def _host_return_observed(result: dict[str, Any] | None) -> bool:
     return bool(result and result.get("output_complete") is True and (
         result.get("interrupt_returned") is True or (
             result.get("outcome") == "exited" and result.get("signal") is None
-            and isinstance(result.get("returncode"), int)
+            and type(result.get("returncode")) is int
         )
     ))
 
