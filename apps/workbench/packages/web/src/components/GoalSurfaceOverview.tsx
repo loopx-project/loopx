@@ -279,7 +279,11 @@ export function GoalSurfaceOverview({
     setLocalLiveTree(null);
   }, [scope]);
 
-  const baseTree = data.acceptanceTree ?? reader.tree;
+  const surfaceTree = data.acceptanceTree ?? null;
+  const detailTree = reader.tree ?? null;
+  const baseTree = surfaceTree && detailTree
+    ? (detailTree.revision > surfaceTree.revision ? detailTree : surfaceTree)
+    : (surfaceTree ?? detailTree);
   const tree = liveTree && liveTree.goalId === goal.goalId
     && (!baseTree || liveTree.tree.revision >= baseTree.revision)
     ? liveTree.tree

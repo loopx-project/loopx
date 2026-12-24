@@ -2260,7 +2260,7 @@ test('GoalSurfaceRenderer keeps resolved owner-gate collapsed across double refr
     };
     const api = new Api('');
     const currentDetail = detail({ goalId: 'g-double', title: 'Keep P95 under 180ms', status: 'pending_approval', waitingOn: 'owner' });
-    let surfaceTree = pendingTree;
+    let surfaceTree: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = pendingTree;
     context.mock.method(api, 'getGoalDetail', async () => structuredClone(currentDetail));
     context.mock.method(api, 'listStitchLoops', async () => []);
     context.mock.method(api, 'getGoalSurface', async () => ({
@@ -2316,7 +2316,7 @@ test('GoalSurfaceRenderer keeps resolved owner-gate collapsed across double refr
     try {
       let currentRefreshKey = 0;
       let renderer!: ReturnType<typeof create>;
-      const renderAt = (rk: number, treeProp = pendingTree) => React.createElement(GoalSurfaceRenderer, {
+      const renderAt = (rk: number, treeProp: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = pendingTree) => React.createElement(GoalSurfaceRenderer, {
         api,
         hostId: 'local',
         token: 'tok-owner',
@@ -2353,17 +2353,31 @@ test('GoalSurfaceRenderer keeps resolved owner-gate collapsed across double refr
       assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}: card stays collapsed after double refresh + stale cache`);
       assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 1, `${decision}: quiet confirmation persists across double refresh`);
 
-      // A genuinely newer revision (rev 5) with a new pending gate supersedes the resolved state cleanly.
-      surfaceTree = {
+      // Split-revision refresh: keep surfaceTree stale at rev 3 while ONLY reader.tree advances to rev 5
+      // with a new pending gate. The rev 4 quiet confirmation must yield to the newer rev 5 detail tree.
+      const detailRev5Tree: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = {
         ...pendingTree,
         revision: 5,
         pendingOwnerGate: { ...pendingTree.pendingOwnerGate, gateId: 'gate-new', reason: 'New gate at rev 5' },
       };
       currentRefreshKey += 1;
-      await act(async () => { renderer.update(renderAt(currentRefreshKey, surfaceTree)); });
+      await act(async () => { renderer.update(renderAt(currentRefreshKey, detailRev5Tree)); });
       await settle();
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 1, `${decision}: newer revision gate surfaces`);
+      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 1, `${decision}: newer detail revision gate surfaces even while surfaceTree stays stale at rev 3`);
       assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 0);
+
+      // Symmetric split-revision check: surfaceTree advances to rev 6 while reader.tree stays at rev 5.
+      surfaceTree = {
+        ...pendingTree,
+        revision: 6,
+        pendingOwnerGate: null,
+        milestoneStatus: 'in_progress',
+        activeTier: 'default_on',
+      };
+      currentRefreshKey += 1;
+      await act(async () => { renderer.update(renderAt(currentRefreshKey, detailRev5Tree)); });
+      await settle();
+      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}: newer rev 6 surfaceTree supersedes older rev 5 detailTree`);
       unmountAll();
     } finally {
       globalThis.fetch = realFetch;
