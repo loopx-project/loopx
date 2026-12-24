@@ -205,23 +205,26 @@ _ACTIVE_SWEEP_GUARD = threading.Lock()
 _ACTIVE_SWEEP_ROOTS: set[str] = set()
 
 
-def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None]:
+def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None, bool]:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(marker_path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
-        return fd, None
-    except PermissionError:
-        try:
-            fd = os.open(marker_path, os.O_RDONLY | nofollow)
-            return fd, None
-        except OSError as exc:
-            if getattr(exc, "errno", None) == errno.ELOOP:
-                return None, "unsafe_marker"
-            return None, "marker_unwritable"
+        return os.open(marker_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, 0o600), None, True
+    except FileExistsError:
+        pass
     except OSError as exc:
         if getattr(exc, "errno", None) == errno.ELOOP:
-            return None, "unsafe_marker"
-        return None, "marker_unwritable"
+            return None, "unsafe_marker", False
+        if not isinstance(exc, PermissionError):
+            return None, "marker_unwritable", False
+    try:
+        return os.open(marker_path, os.O_RDWR | nofollow), None, False
+    except PermissionError:
+        try:
+            return os.open(marker_path, os.O_RDONLY | nofollow), None, False
+        except OSError as exc:
+            return None, "unsafe_marker" if getattr(exc, "errno", None) == errno.ELOOP else "marker_unwritable", False
+    except OSError as exc:
+        return None, "unsafe_marker" if getattr(exc, "errno", None) == errno.ELOOP else "marker_unwritable", False
 
 
 def _set_marker_timestamp(fd: int, marker_path: Path, current_now: float) -> None:
@@ -255,7 +258,7 @@ def _acquire_sweep_lock(
     fd: int | None = None
     locked_fd = False
     try:
-        fd, open_error = _open_marker_fd(marker_path)
+        fd, open_error, created_marker = _open_marker_fd(marker_path)
         if fd is None:
             yield open_error or "marker_unwritable"
             return
@@ -289,7 +292,7 @@ def _acquire_sweep_lock(
             except OSError:
                 yield "marker_unreadable"
                 return
-            if min_sweep_interval_seconds > 0.0:
+            if not created_marker and min_sweep_interval_seconds > 0.0:
                 elapsed = current_now - locked_stat.st_mtime
                 interval = effective_sweep_interval(
                     marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,
