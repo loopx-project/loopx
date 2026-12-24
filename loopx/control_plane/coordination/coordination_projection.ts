@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { JsonObject } from "../effect_program.ts";
 import type {
   AuthorityStoreCommit,
@@ -16,7 +17,7 @@ import {
   TODO_CANONICAL_READ_RECORD_FIELDS,
   TODO_CANONICAL_READ_RECORD_SCHEMA,
 } from "./coordination_state_contract.ts";
-import {canonicalTodoRecord} from "./todo_presentation.ts";
+import {validateCanonicalTodoRecord} from "./todo_presentation.ts";
 
 export const COORDINATION_PROJECTION_MUTATION_EVENT_SCHEMA =
   "loopx_coordination_projection_mutation_event_v0";
@@ -192,12 +193,30 @@ export function validateCoordinationTodoReadModel(
   value: JsonObject,
   expectedGoalId: string,
 ): JsonObject {
-  return validateIndexedTodoReadModel(value, indexCoordinationProjectionTodos(value, expectedGoalId)).readModel;
+  return validateIndexedTodoReadModel(
+    value,
+    indexCoordinationProjectionTodos(value, expectedGoalId),
+    true,
+  ).readModel;
+}
+
+const CONTRACT_FIELDS_BYTES_CACHE = new WeakMap<readonly string[], Buffer>();
+
+function cachedContractFieldsBytes(fields: readonly string[]): Buffer {
+  let cached = CONTRACT_FIELDS_BYTES_CACHE.get(fields);
+  if (cached === undefined) {
+    cached = canonicalAuthorityBytes(fields);
+    if (Object.isFrozen(fields)) {
+      CONTRACT_FIELDS_BYTES_CACHE.set(fields, cached);
+    }
+  }
+  return cached;
 }
 
 function validateIndexedTodoReadModel(
   value: JsonObject,
   index: CoordinationTodoProjectionIndex,
+  freshlyCanonicalized = false,
 ): { readModel: JsonObject; historicalContract: HistoricalTodoContract | undefined } {
   const records = index.todo_ids.map((todoId) => index.todos.get(todoId)!);
   // Identity indexing already validates/copies every record and rejects duplicate
@@ -220,16 +239,19 @@ function validateIndexedTodoReadModel(
   if (readModel.todo_count !== records.length) {
     throw new AuthorityStoreProtocolError("coordination Todo read-model count mismatch");
   }
-  if (readModel.records_sha256 !== canonicalAuthoritySha256(records)) {
+  const recordsDigest = freshlyCanonicalized
+    ? createHash("sha256").update(JSON.stringify(records), "utf8").digest("hex")
+    : canonicalAuthoritySha256(records);
+  if (readModel.records_sha256 !== recordsDigest) {
     throw new AuthorityStoreProtocolError("coordination Todo read-model digest mismatch");
   }
   const fields = domain ? TODO_DOMAIN_RECORD_CONTRACT.fields : TODO_CANONICAL_READ_RECORD_FIELDS;
   // Contract revisions extended the v0 manifest without changing its schema.
   // Retain every released pre-extension shape for persisted heads.
   const declaredFields = canonicalAuthorityBytes(readModel.contract_fields);
-  const currentContract = declaredFields.equals(canonicalAuthorityBytes(fields));
+  const currentContract = declaredFields.equals(cachedContractFieldsBytes(fields));
   const historicalContract = currentContract ? undefined : historicalTodoContracts(fields)
-    .find((contract) => declaredFields.equals(canonicalAuthorityBytes(contract.fields)));
+    .find((contract) => declaredFields.equals(cachedContractFieldsBytes(contract.fields)));
   if (!currentContract && historicalContract === undefined) {
     throw new AuthorityStoreProtocolError("coordination Todo read-model field contract mismatch");
   }
@@ -237,7 +259,7 @@ function validateIndexedTodoReadModel(
     throw new AuthorityStoreProtocolError("coordination Todo record exceeds its historical field contract");
   }
   for (const [recordIndex, record] of records.entries()) {
-    canonicalTodoRecord(record, `coordination Todo read record ${recordIndex}`);
+    validateCanonicalTodoRecord(record, `coordination Todo read record ${recordIndex}`);
   }
   return { readModel, historicalContract };
 }
@@ -353,6 +375,7 @@ function indexCoordinationLeases(
  */
 export class CoordinationProjectionRead {
   private todos: CoordinationTodoProjectionIndex | undefined;
+  private todosExposed = false;
   private coordination: CoordinationProjectionIndex | undefined;
   private readonly head: JsonObject;
   private readonly goalId: string;
@@ -363,15 +386,19 @@ export class CoordinationProjectionRead {
   }
 
   get todoIndex(): CoordinationTodoProjectionIndex {
-    return this.todos ??= indexCoordinationProjectionTodos(this.head, this.goalId);
+    const index = this.todos ??= indexCoordinationProjectionTodos(this.head, this.goalId);
+    this.todosExposed = true;
+    return index;
   }
 
   get coordinationIndex(): CoordinationProjectionIndex {
-    return this.coordination ??= indexCoordinationLeases(this.head, this.todoIndex);
+    const index = this.todoIndex;
+    return this.coordination ??= indexCoordinationLeases(this.head, index);
   }
 
   validateTodoReadModel(): JsonObject {
-    return validateIndexedTodoReadModel(this.head, this.todoIndex).readModel;
+    const index = this.todos ??= indexCoordinationProjectionTodos(this.head, this.goalId);
+    return validateIndexedTodoReadModel(this.head, index, !this.todosExposed).readModel;
   }
 }
 
@@ -391,7 +418,7 @@ export function reduceCoordinationProjection(
   }
   const current = indexCoordinationProjection(value, expectedGoalId);
   const previous = value.todo_read_model === undefined
-    ? undefined : validateIndexedTodoReadModel(value, current);
+    ? undefined : validateIndexedTodoReadModel(value, current, true);
   const todos = new Map(current.todos);
   const leases = new Map(current.leases);
   const mutatedRecords = new Set<string>();

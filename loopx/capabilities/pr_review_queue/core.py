@@ -129,6 +129,18 @@ def _pr_snapshot(
         for key, value in snapshot.items()
         if key != "review_ready_age_hours"
     }
+    readiness_obs = item.get("merge_readiness_observation")
+    if (
+        action is None
+        and isinstance(readiness_obs, Mapping)
+        and readiness_obs.get("observation_state") == "transient_unknown_deferred"
+        and snapshot["merge_state"] in {"", "UNKNOWN"}
+    ):
+        prior_merge_state = str(
+            readiness_obs.get("prior_known_merge_state") or ""
+        ).strip().upper()
+        if prior_merge_state and prior_merge_state != "UNKNOWN":
+            fingerprint_snapshot["merge_state"] = prior_merge_state
     return snapshot | {"fingerprint": _fingerprint(fingerprint_snapshot)}
 
 

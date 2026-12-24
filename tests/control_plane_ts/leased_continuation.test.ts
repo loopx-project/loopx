@@ -66,6 +66,111 @@ async function patch(store: AuthorityStore, todoId: string, extra: JsonObject) {
     projection: head.head, mutations: [{kind: "todo_upsert", todo: {...todo, ...extra}}]}))).status, "applied");
 }
 
+async function idleHandoff(t: test.TestContext, provider: "file" | "sqlite", note?: string) {
+  const f = await fixture(t, provider);
+  if (note === undefined) assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
+  else await patch(f.store, f.base.todo_id, {note});
+  const path = join(f.root, "registry.json");
+  const registry = {agents: f.base.registered_agents};
+  const sha256 = canonicalAuthoritySha256(registry);
+  await writeFile(path, JSON.stringify(registry));
+  const artifact = join(f.root, "report.txt");
+  await writeFile(artifact, "Ready");
+  const request = {...f.base, action: "transfer", target_agent_id: "agent-b", operation_id: "send",
+    registry_source: {path, sha256}, expected_registry_sha256: sha256, artifacts: ["report.txt"],
+    expected_provider_revision: (await loaded(f.store)).provider_revision};
+  const release = async () => {
+    const result = await executeCanonicalTaskLeaseLifecycle(f.store, {operation: "release", goal_id: f.base.goal_id,
+      todo_id: f.base.todo_id, owner: f.base.agent_id, ...f.sourceProof, ttl_seconds: null,
+      registered_agents: f.base.registered_agents, now: new Date()});
+    assert.equal(result.status, "applied");
+    return {...request, expected_provider_revision: (await loaded(f.store)).provider_revision};
+  };
+  return {...f, artifact, request, release};
+}
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: idle handoff refuses a live execution, stale review, changed registration or note`, async t => {
+    const f = await idleHandoff(t, provider);
+    const busy = await loaded(f.store);
+    assert.equal((await executeTodoContinuation(f.store, f.request)).reason_code, "todo_lease_conflict");
+    assert.deepEqual(await loaded(f.store), busy);
+    const request = await f.release();
+    const before = await loaded(f.store);
+    assert.equal((await executeTodoContinuation(f.store, f.request)).reason_code, "provider_revision_mismatch");
+    for (const extra of [{agent_id: "agent-b", target_agent_id: "agent-a"}, {target_agent_id: "agent-a"},
+      {session_id: "other"}, {target_agent_id: "absent"}, {lease_proof: f.sourceProof},
+      {artifacts: ["missing.txt"]}, {context: {}}, {work_summary: "replace"}]) {
+      assert.equal((await executeTodoContinuation(f.store, {...request, ...extra})).ok, false);
+    }
+    const registry = await readFile(request.registry_source.path);
+    await writeFile(request.registry_source.path, "{}");
+    assert.equal((await executeTodoContinuation(f.store, request)).ok, false);
+    await writeFile(request.registry_source.path, registry);
+    assert.deepEqual(await loaded(f.store), before);
+    for (const change of [{text: "New requirements"}, {note: "Keep this ordinary note"}, {note: null}]) {
+      await patch(f.store, f.base.todo_id, change);
+      const head = await loaded(f.store);
+      const result = await executeTodoContinuation(f.store, {...request, expected_provider_revision: head.provider_revision});
+      assert.equal(result.reason_code, "continuation_not_ready");
+      assert.deepEqual(await loaded(f.store), head);
+    }
+  });
+
+  for (const fault of ["edit", "interrupt", "registration"]) {
+    test(`${provider}: idle handoff after sender preparation and ${fault}`, async t => {
+      const f = await idleHandoff(t, provider);
+      const request = await f.release();
+      const commit = f.store.commitAuthority.bind(f.store);
+      f.store.commitAuthority = async command => {
+        f.store.commitAuthority = commit;
+        const applied = await commit(command);
+        assert.equal(applied.status, "applied");
+        if (fault === "edit") await patch(f.store, f.base.todo_id, {text: "Competing revision"});
+        if (fault === "interrupt") await rm(f.artifact);
+        if (fault === "registration") await writeFile(request.registry_source.path, "{}");
+        return applied;
+      };
+      const refused = await executeTodoContinuation(f.store, request);
+      assert.equal(refused.ok, false);
+      assert.equal(refused.sender_prepared, true);
+      const pending = await loaded(f.store);
+      const index = indexCoordinationProjection(pending.head, f.base.goal_id);
+      assert.equal(index.todos.get(f.base.todo_id)?.claimed_by, "agent-a");
+      assert.equal(index.leases.get(f.base.todo_id)?.owner, "agent-a");
+      assert.equal(index.leases.get(f.base.todo_id)?.status, "active");
+      assert.equal((await executeTodoContinuation(f.store, {...request, operation_id: "different"})).ok, false);
+      if (fault !== "interrupt") {
+        assert.equal((await executeTodoContinuation(f.store, request)).ok, false);
+        assert.deepEqual(await loaded(f.store), pending);
+        return;
+      }
+      await writeFile(f.artifact, "Ready");
+      const moved = await executeTodoContinuation(f.store, request);
+      assert.equal((moved.result as JsonObject).status, "applied");
+      assert.doesNotMatch(JSON.stringify(moved), /idempotency_key|claim-|work_summary/u);
+      const head = await loaded(f.store);
+      const received = indexCoordinationProjection(head.head, f.base.goal_id);
+      const lease = received.leases.get(f.base.todo_id)!;
+      assert.equal(lease.owner, "agent-b");
+      assert.equal(received.todos.get(f.base.todo_id)?.claimed_by, "agent-b");
+      assert.match(String(lease.idempotency_key), /^claim-[a-f0-9]{64}$/u);
+      assert.equal(lease.version, Number(index.leases.get(f.base.todo_id)?.version) + 1);
+      const adopt = {...await f.adopt(), lease_proof: {idempotency_key: lease.idempotency_key, expected_version: lease.version}};
+      for (const extra of [{session_id: f.base.session_id}, {lease_proof: f.sourceProof}]) {
+        assert.equal((await executeTodoContinuation(f.store, {...adopt, ...extra})).ok, false);
+      }
+      assert.equal((await executeTodoContinuation(f.store, adopt)).current_authority_verified, true);
+      const final = await loaded(f.store);
+      await rm(f.artifact);
+      const replay = await executeTodoContinuation(f.store, request);
+      assert.equal((replay.result as JsonObject).status, "replayed");
+      assert.equal((replay.result as JsonObject).operation_id, (moved.result as JsonObject).operation_id);
+      assert.deepEqual(await loaded(f.store), final);
+    });
+  }
+}
+
 for (const provider of ["file", "sqlite"] as const) {
   test(`${provider}: a pinned inspection refuses a new revision without disclosing the next note`, async t => {
     const f = await fixture(t, provider);
@@ -205,6 +310,67 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.notEqual(replay.provider_revision, first.provider_revision);
     assert.equal((replay.result as JsonObject).provider_revision, first.provider_revision);
     assert.equal(((await executeTodoContinuation(f.store, adopt)).adoption as JsonObject).status, "replayed");
+  });
+
+  test(`${provider}: linked evidence review follows the private inspection step, never the transfer`, async t => {
+    const f = await fixture(t, provider);
+    const source = {...f.base, action: "inspect", lease_proof: f.sourceProof};
+    const inspect = (extra: JsonObject = {}) => executeTodoContinuation(f.store, {...source, ...extra});
+    const node = "question_original";
+    const plain = "Check the trial. Source refs and Explore in prose are not task links.";
+    await patch(f.store, f.base.todo_id, {note: plain, explore_result_node_refs: []});
+    assert.equal((await inspect()).evidence_review, undefined);
+    assert.equal((await inspect({draft: true})).evidence_review, undefined);
+
+    await patch(f.store, f.base.todo_id, {explore_result_node_refs: [node]});
+    const before = await loaded(f.store);
+    const initial = await inspect();
+    const draft = await inspect({draft: true});
+    assert.equal((initial.preview as JsonObject).next_action, "prepare_if_agreed");
+    assert.match(String(initial.evidence_review), /before.*prepar/i);
+    assert.match(String(initial.evidence_review), /explore_result_node_refs/);
+    assert.match(String(initial.evidence_review), /settlement/i);
+    assert.equal(draft.evidence_review, initial.evidence_review);
+    assert.deepEqual((draft.draft as JsonObject).context, {work_summary: plain});
+    assert.equal((await executeTodoContinuation(f.store, {...f.base, action: "inspect"})).evidence_review, undefined);
+    assert.equal((await inspect({target_agent_id: "agent-b"})).evidence_review, undefined);
+    assert.deepEqual(await loaded(f.store), before);
+
+    const prepared = await executeTodoContinuation(f.store, {...f.prepare,
+      expected_provider_revision: before.provider_revision, context: {work_summary: plain, source_refs: [node]}});
+    assert.equal(prepared.ok, true);
+    assert.equal(prepared.evidence_review, undefined);
+    assert.equal((await inspect()).evidence_review, undefined);
+    assert.equal((await f.inspect()).evidence_review, undefined);
+    assert.equal((await f.transfer()).status, "applied");
+    const transferred = await loaded(f.store);
+    const ready = await f.inspect();
+    assert.equal(ready.note_state, "current");
+    assert.equal(ready.can_adopt, true);
+    assert.equal((ready.preview as JsonObject).next_action, "review_adoption");
+    assert.deepEqual((ready.digest as JsonObject).source_refs, [node]);
+    assert.match(String(ready.evidence_review), /explore turn-context.*--result-node/);
+    assert.match(String(ready.evidence_review), /finding_id/);
+    assert.match(String(ready.evidence_review), /evidence_refs.*trial basis.*result/);
+    assert.doesNotMatch(JSON.stringify(ready.preview), /evidence_review|question_original|turn-context/);
+    assert.equal((await executeTodoContinuation(f.store,
+      {...f.receiver, action: "inspect", artifacts: ["missing"]})).evidence_review, undefined);
+    assert.deepEqual(await loaded(f.store), transferred);
+    const {registry} = await handoffCli(f);
+    const {stdout} = await executeFile(PYTHON, ["-m", "loopx.cli", "--registry", registry,
+      "--runtime-root", f.root, "handoff", "inspect", "--format", "digest", "--goal-id", "goal-a",
+      "--todo-id", f.base.todo_id, "--agent-id", "agent-b", "--session-id", "receiver",
+      "--workspace", f.root, "--task-lease-idempotency-key", f.receiverProof.idempotency_key,
+      "--task-lease-expected-version", String(f.receiverProof.expected_version)],
+      {env: {...process.env, PYTHONPATH: process.cwd()}, timeout: 60000});
+    assert.ok(stdout.includes(String(ready.evidence_review)));
+    assert.ok(stdout.includes(String(ready.next_step)));
+
+    await patch(f.store, f.base.todo_id, {explore_result_node_refs: [node, "question_added"]});
+    const stale = await f.inspect();
+    assert.equal(stale.note_state, "stale");
+    assert.equal(stale.can_adopt, false);
+    assert.doesNotMatch(String(stale.evidence_review), /--result-node/);
   });
 
   test(`${provider}: inspection distinguishes owner proof, context, environment and source session`, async t => {
@@ -399,8 +565,7 @@ test("concurrent canonical edits cannot be hidden by receipt-only adoption", asy
 });
 
 
-for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CLI delivers prepared and adopted current context`, async t => {
-  const f = await fixture(t, provider);
+async function handoffCli(f: Awaited<ReturnType<typeof fixture>>) {
   const state = join(f.root, "ACTIVE_GOAL_STATE.md"), registry = join(f.root, "registry.json");
   await writeFile(state, "---\ngoal_id: goal-a\n---\n\n# Workspace\n\n## Agent Todo\n");
   await writeFile(registry, JSON.stringify({common_runtime_root: f.root, goals: [{id: "goal-a", repo: f.root,
@@ -421,6 +586,32 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CL
   const handoff = (action: string, agent: string, session: string, extra: string[] = []) => run([
     "handoff", action, "--goal-id", "goal-a", "--todo-id", f.base.todo_id,
     "--agent-id", agent, "--session-id", session, "--workspace", f.root, ...extra]);
+  return {state, registry, run, handoff};
+}
+
+for (const provider of ["file", "sqlite"] as const) test(`${provider}: idle handoff via public CLI`, async t => {
+  const f = await idleHandoff(t, provider);
+  const {handoff} = await handoffCli(f);
+  await f.release();
+  const committed = await loaded(f.store);
+  const preview = await handoff("inspect", "agent-a", "source", ["--target-agent-id", "agent-b"]);
+  assert.equal(preview.provider_revision, committed.provider_revision);
+  assert.equal(preview.target_agent_id, "agent-b");
+  assert.equal(preview.digest, undefined);
+  assert.deepEqual(await loaded(f.store), committed);
+  const args = ["--target-agent-id", "agent-b", "--operation-id", "send-one",
+    "--expected-revision", preview.provider_revision, "--artifact", "report.txt"];
+  const sent = await handoff("transfer", "agent-a", "source", args);
+  assert.equal(sent.result.claimed_by, "agent-b");
+  assert.doesNotMatch(JSON.stringify(sent), /idempotency_key|claim-|work_summary/u);
+  const repeated = await handoff("transfer", "agent-a", "source", args);
+  assert.equal(repeated.result.operation_id, sent.result.operation_id);
+  assert.equal(repeated.result.status, "replayed");
+});
+
+for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CLI delivers prepared and adopted current context`, async t => {
+  const f = await fixture(t, provider);
+  const {state, registry, run, handoff} = await handoffCli(f);
   const sourceArgs = ["--task-lease-idempotency-key", f.sourceProof.idempotency_key,
     "--task-lease-expected-version", String(f.sourceProof.expected_version)];
   const prepareArgs = [...sourceArgs, "--operation-id", "cli-prepare",
@@ -539,3 +730,298 @@ for (const blocker of ["expired", "acceptance"]) test(`current ${blocker} hold d
   if (blocker === "acceptance") assert.equal(rejected.reason_code, "goal_acceptance_unbound");
   assert.equal((await f.store.readReceipt("adopt")).status, "found");
 });
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: reviewed draft preserves the selected owner's note and binds preparation to the review`, async t => {
+    const f = await fixture(t, provider);
+    const original = '  Line one\r\n"\\🧭\n ';
+    await patch(f.store, f.base.todo_id, {note: original});
+    const start = await loaded(f.store);
+    const inspect = {...f.base, lease_proof: f.sourceProof, action: "inspect", draft: true};
+    const run = (req: JsonObject) => executeTodoContinuation(f.store, req);
+    const preview = await run(inspect);
+    assert.equal(preview.ok, true);
+    assert.deepEqual((preview.draft as JsonObject).context, {work_summary: original});
+    assert.equal((preview.draft as JsonObject).failed_attempt_count, null);
+    assert.equal(preview.can_adopt, undefined);
+    for (const extra of [{agent_id: "agent-b"}, {lease_proof: undefined}, {target_agent_id: "agent-b"},
+      {context: {work_summary: "replace"}}, {context: {next_steps: [""]}}, {context: {agent_id: "agent-b"}}]) {
+      const request = JSON.parse(JSON.stringify({...inspect, ...extra}));
+      const denied = await run(request);
+      assert.equal(denied.ok, false);
+      assert.equal(denied.draft, undefined);
+    }
+    const context = {next_steps: ["Test the report"], files_touched: [{action: "edited", path: "report.txt"}],
+      approaches_tried: [{approach: "Export", reason: "Input missing", outcome: "failed"}]};
+    const path = join(f.root, "report.txt");
+    await writeFile(path, "ok");
+    const reviewed = await run({...inspect, context});
+    const draft = reviewed.draft as JsonObject;
+    assert.equal(draft.failed_attempt_count, 1);
+    assert.deepEqual(draft.recorded_outputs, {count: 1, ready: true});
+    assert.notEqual(draft.id, (preview.draft as JsonObject).id);
+    const prepare = {...f.prepare, context, draft_id: draft.id, expected_provider_revision: start.provider_revision};
+    for (const extra of [{draft_id: ""}, {session_id: "different"}, {context: {...context, next_steps: ["Publish"]}},
+      {expected_provider_revision: f.prepare.expected_provider_revision}, {draft_id: (preview.draft as JsonObject).id}]) {
+      assert.equal((await run({...prepare, ...extra})).ok, false);
+    }
+    await rm(path);
+    assert.equal((await run(prepare)).ok, false);
+    assert.deepEqual(await loaded(f.store), start);
+    assert.equal((await f.store.readReceipt("prepare")).status, "missing");
+    await writeFile(path, "ok");
+    const saved = await run(prepare);
+    assert.equal(saved.note_readback_verified, true);
+    const after = await loaded(f.store);
+    const rows = (h: typeof after) => indexCoordinationProjection(h.head, f.base.goal_id);
+    const read = await run({...f.base, action: "inspect", lease_proof: f.sourceProof});
+    assert.equal(read.claimed_by, "agent-a");
+    assert.deepEqual(JSON.parse(JSON.stringify(read.digest)), {...context, work_summary: original});
+    assert.equal((read.preview as JsonObject).failed_attempt_count, 1);
+    assert.equal((await run(inspect)).ok, false);
+    assert.equal(((await run(prepare)).result as JsonObject).status, "replayed");
+    assert.equal((await run({...prepare, operation_id: "different"})).ok, false);
+    assert.equal((await run({...prepare, expected_provider_revision: after.provider_revision})).ok, false);
+    assert.deepEqual(await loaded(f.store), after);
+    assert.deepEqual(rows(after).leases, rows(start).leases);
+    for (const [key, row] of rows(start).todos) {
+      if (key !== f.base.todo_id) assert.deepEqual(rows(after).todos.get(key), row);
+    }
+    await patch(f.store, f.base.todo_id, {text: "New requirements"});
+    assert.equal((await run(inspect)).ok, false);
+    assert.equal((await run(prepare)).ok, false);
+  });
+
+  test(`${provider}: reviewed draft refuses lossy conversions and stale plain notes`, async t => {
+    const f = await fixture(t, provider);
+    const request = {...f.base, action: "inspect", lease_proof: f.sourceProof, draft: true};
+    const draft = () => executeTodoContinuation(f.store, request);
+    for (const note of [" ", "🧭".repeat(1000) + "x", '{"kind":"other"}', '{broken']) {
+      await patch(f.store, f.base.todo_id, {note});
+      const head = await loaded(f.store);
+      assert.equal((await draft()).ok, false);
+      assert.deepEqual(await loaded(f.store), head);
+    }
+    await patch(f.store, f.base.todo_id, {note: "🧭".repeat(1000)});
+    const first = await draft();
+    assert.equal(first.ok, true);
+    await patch(f.store, f.base.todo_id, {note: "New note from another window"});
+    const after = await loaded(f.store);
+    const changed = await draft();
+    assert.notEqual((first.draft as JsonObject).id, (changed.draft as JsonObject).id);
+    const {context: _, ...prepare} = f.prepare;
+    for (const revision of [first.provider_revision, after.provider_revision]) {
+      assert.equal((await executeTodoContinuation(f.store, {...prepare, draft_id: (first.draft as JsonObject).id,
+        expected_provider_revision: revision})).ok, false);
+    }
+    assert.deepEqual(await loaded(f.store), after);
+  });
+
+  test(`${provider}: reviewed draft cannot recover an ordinary replacement or outlive its execution`, async t => {
+    const f = await fixture(t, provider);
+    await patch(f.store, f.base.todo_id, {note: "Keep this text"});
+    const inspect = {...f.base, action: "inspect", draft: true, lease_proof: f.sourceProof};
+    const review = await executeTodoContinuation(f.store, inspect);
+    const args = {...f.prepare, context: {work_summary: "Keep this text"}, expected_provider_revision: review.provider_revision};
+    assert.equal((await executeTodoContinuation(f.store, args)).ok, true);
+    const head = await loaded(f.store);
+    const collision = await executeTodoContinuation(f.store, {...args, draft_id: (review.draft as JsonObject).id});
+    assert.equal(collision.ok, false);
+    assert.equal((collision.result as JsonObject).reason_code, "coordination_operation_identity_mismatch");
+    assert.deepEqual(await loaded(f.store), head);
+    await patch(f.store, f.base.todo_id, {note: "Working again"});
+    const next = await executeTodoContinuation(f.store, inspect);
+    const released = await executeCanonicalTaskLeaseLifecycle(f.store, {operation: "release", goal_id: f.base.goal_id,
+      todo_id: f.base.todo_id, owner: f.base.agent_id, ...f.sourceProof, ttl_seconds: null,
+      registered_agents: f.base.registered_agents, now: new Date()});
+    assert.equal(released.status, "applied");
+    const idle = await loaded(f.store);
+    assert.equal((await executeTodoContinuation(f.store, inspect)).ok, false);
+    const stale = await executeTodoContinuation(f.store, {...f.base, action: "prepare", operation_id: "stale",
+      expected_provider_revision: next.provider_revision, draft_id: (next.draft as JsonObject).id, lease_proof: f.sourceProof});
+    assert.equal(stale.ok, false);
+    assert.deepEqual(await loaded(f.store), idle);
+  });
+
+  test(`${provider}: reviewed draft via public CLI needs an explicit summary for missing notes`, async t => {
+    const f = await fixture(t, provider);
+    const {handoff} = await handoffCli(f);
+    const proof = ["--task-lease-idempotency-key", f.sourceProof.idempotency_key,
+      "--task-lease-expected-version", String(f.sourceProof.expected_version)];
+    const start = await loaded(f.store);
+    assert.equal(indexCoordinationProjection(start.head, f.base.goal_id).todos.get(f.base.todo_id)!.note, undefined);
+    const file = join(f.root, "context.json");
+    const rejected = (args: string[]) => assert.rejects(handoff("inspect", "agent-a", "source", args), error =>
+      JSON.parse(String((error as {stdout: string}).stdout)).ok === false);
+    await rejected([...proof, "--draft"]);
+    await writeFile(file, JSON.stringify({work_summary: "Check the export", approaches_tried: []}));
+    const args = [...proof, "--from-context", file];
+    await rejected([...args, "--draft", "--target-agent-id", "agent-b"]);
+    const preview = await handoff("inspect", "agent-a", "source", [...args, "--draft"]);
+    assert.equal(preview.draft.context.work_summary, "Check the export");
+    assert.equal(preview.draft.failed_attempt_count, 0);
+    assert.deepEqual(await loaded(f.store), start);
+    const prepare = [...args, "--draft-id", preview.draft.id, "--expected-revision", preview.provider_revision,
+      "--operation-id", "confirm-draft"];
+    assert.equal((await handoff("prepare", "agent-a", "source", prepare)).note_readback_verified, true);
+    assert.equal((await handoff("prepare", "agent-a", "source", prepare)).result.status, "replayed");
+    const fresh = await handoff("inspect", "agent-a", "source", proof);
+    assert.equal(fresh.note_state, "current");
+    assert.equal(fresh.preview.failed_attempt_count, 0);
+    assert.equal(fresh.preview.source_session_matches, true);
+    assert.equal(fresh.digest.work_summary, "Check the export");
+  });
+}
+
+for (const provider of ["file", "sqlite"] as const) {
+  const original = "  Keep the first attempt.\r\n";
+  async function idleDraft(t: test.TestContext) {
+    const f = await idleHandoff(t, provider, original);
+    const {registry_source, expected_registry_sha256, artifacts} = f.request;
+    const base = {...f.base, idle: true, registry_source, expected_registry_sha256, artifacts,
+      context: {next_steps: ["Review the output"], files_touched: [{action: "created", path: "report.txt"}]}};
+    const run = (request: JsonObject) => executeTodoContinuation(f.store, request,
+      async () => { throw new Error("This task has no repository"); });
+    const inspect = {...base, action: "inspect", draft: true};
+    const confirm = (preview: JsonObject) => ({...base, action: "prepare", operation_id: "save-once",
+      expected_provider_revision: preview.provider_revision, draft_id: (preview.draft as JsonObject).id});
+    return {...f, run, inspectDraft: inspect, confirm};
+  }
+
+  test(`${provider}: idle draft plans without writing, then saves and releases in a single commit`, async t => {
+    const f = await idleDraft(t);
+    const start = await loaded(f.store);
+    const denied = await f.run(f.inspectDraft);
+    assert.equal(denied.ok, false);
+    assert.doesNotMatch(JSON.stringify(denied), /first attempt|idempotency_key|claim-/u);
+    assert.deepEqual(await loaded(f.store), start);
+    await f.release();
+    const before = await loaded(f.store);
+    const view = await f.run(f.inspectDraft);
+    assert.equal(view.ok, true, JSON.stringify(view));
+    assert.deepEqual((view.draft as JsonObject).context, {...f.inspectDraft.context, work_summary: original});
+    assert.doesNotMatch(JSON.stringify(view), /idempotency_key|claim-|registry_source/u);
+    const confirm = f.confirm(view);
+    for (const patch of [{session_id: "other"}, {agent_id: "agent-b"}, {context: {}},
+      {lease_proof: f.sourceProof}, {target_agent_id: "agent-b"}, {artifacts: []}]) {
+      assert.equal((await f.run({...confirm, ...patch})).ok, false);
+    }
+    const registry = await readFile(f.request.registry_source.path);
+    await writeFile(f.request.registry_source.path, "{}");
+    assert.equal((await f.run(confirm)).ok, false);
+    await writeFile(f.request.registry_source.path, registry);
+    await rm(f.artifact);
+    assert.equal((await f.run(confirm)).ok, false);
+    await writeFile(f.artifact, "Restored");
+    assert.deepEqual(await loaded(f.store), before);
+    const commit = f.store.commitAuthority.bind(f.store);
+    let writes = 0;
+    f.store.commitAuthority = async command => {
+      writes++;
+      const rows = indexCoordinationProjection(command.next_projection, f.base.goal_id);
+      assert.equal(rows.leases.get(f.base.todo_id)?.status, "released");
+      assert.notEqual(rows.todos.get(f.base.todo_id)?.note, original);
+      const result = await commit(command);
+      assert.equal(result.status, "applied");
+      const read = f.store.readReceipt.bind(f.store);
+      f.store.readReceipt = async () => {
+        f.store.readReceipt = read;
+        throw new Error("Receipt temporarily unavailable");
+      };
+      throw new Error("Lost acknowledgement");
+    };
+    const interrupted = await f.run(confirm);
+    assert.equal(interrupted.status, "ambiguous");
+    assert.deepEqual(interrupted.recovery, {operation_id: confirm.operation_id, retry_with_same_operation_id: true});
+    const after = await loaded(f.store);
+    const rows = indexCoordinationProjection(after.head, f.base.goal_id);
+    const previous = indexCoordinationProjection(before.head, f.base.goal_id);
+    const lease = rows.leases.get(f.base.todo_id)!;
+    assert.equal(lease.status, "released");
+    assert.equal(lease.owner, "agent-a");
+    assert.equal(lease.version, f.sourceProof.expected_version + 1);
+    assert.notEqual(lease.idempotency_key, f.sourceProof.idempotency_key);
+    const saved = rows.todos.get(f.base.todo_id)!;
+    assert.equal(saved.claimed_by, "agent-a");
+    assert.equal(JSON.parse(String(saved.note)).work_summary, original);
+    for (const [key, row] of previous.todos) if (key !== f.base.todo_id) {
+      assert.deepEqual(rows.todos.get(key), row);
+      assert.deepEqual(rows.leases.get(key), previous.leases.get(key));
+    }
+    const retry = await f.run(confirm);
+    assert.equal(retry.note_readback_verified, true, JSON.stringify(retry));
+    assert.equal((retry.result as JsonObject).status, "replayed");
+    assert.doesNotMatch(JSON.stringify(retry), /first attempt|idempotency_key|claim-/u);
+    assert.equal((await f.run({...confirm, operation_id: "different"})).ok, false);
+    assert.equal(writes, 1);
+    assert.deepEqual(await loaded(f.store), after);
+  });
+
+  test(`${provider}: idle draft loses a provider race without stranding a sender execution`, async t => {
+    const f = await idleDraft(t);
+    await f.release();
+    const before = await loaded(f.store);
+    const confirm = f.confirm(await f.run(f.inspectDraft));
+    const commit = f.store.commitAuthority.bind(f.store);
+    f.store.commitAuthority = async command => {
+      f.store.commitAuthority = commit;
+      await patch(f.store, f.base.todo_id, {note: "New instructions"});
+      return commit(command);
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await f.run(confirm);
+      assert.equal(result.ok, false);
+      assert.doesNotMatch(JSON.stringify(result), /New instructions|idempotency_key|claim-/u);
+      const index = indexCoordinationProjection((await loaded(f.store)).head, f.base.goal_id);
+      assert.equal(index.todos.get(f.base.todo_id)?.note, "New instructions");
+      assert.deepEqual(index.leases, indexCoordinationProjection(before.head, f.base.goal_id).leases);
+      assert.equal((await f.store.readReceipt(confirm.operation_id)).status, "missing");
+    }
+  });
+
+  test(`${provider}: idle draft respects the acceptance guard even for the original owner`, async t => {
+    const f = await idleDraft(t);
+    await f.release();
+    const confirm = f.confirm(await f.run(f.inspectDraft));
+    const result = await configureGoalAcceptance(f.store, {goal_id: f.base.goal_id, operation_id: "hold",
+      actor_agent_id: null, expected_provider_revision: confirm.expected_provider_revision as string,
+      document: {objective: "Review this item", non_goals: [], scope: {kind: "selected_work", todo_ids: [f.base.todo_id]},
+        criteria: [{id: "check", description: "Output verified", validation_argv: ["true"], validation_timeout_seconds: 10}],
+        bindings: []}});
+    assert.equal(result.status, "applied");
+    const before = await loaded(f.store);
+    const held = await f.run(f.inspectDraft);
+    assert.equal(held.reason_code, "goal_acceptance_unbound");
+    assert.equal(held.draft, undefined);
+    assert.equal((await f.run(confirm)).ok, false);
+    assert.deepEqual(await loaded(f.store), before);
+  });
+
+  test(`${provider}: idle draft via public CLI keeps transfer a separate review`, async t => {
+    const f = await idleDraft(t);
+    const {handoff} = await handoffCli(f);
+    await f.release();
+    const before = await loaded(f.store);
+    const inspect = (...args: string[]) => handoff("inspect", "agent-a", "source", args);
+    await assert.rejects(inspect("--idle"));
+    await assert.rejects(inspect("--draft"));
+    const view = await inspect("--idle", "--draft");
+    assert.equal(view.draft.context.work_summary, original);
+    assert.deepEqual(await loaded(f.store), before);
+    const args = ["--idle", "--draft-id", view.draft.id, "--expected-revision", view.provider_revision,
+      "--operation-id", "save-note"];
+    const saved = await handoff("prepare", "agent-a", "source", args);
+    assert.equal(saved.note_readback_verified, true);
+    assert.doesNotMatch(JSON.stringify(saved), /first attempt|idempotency_key|claim-/u);
+    assert.equal((await handoff("prepare", "agent-a", "source", args)).result.status, "replayed");
+    const next = await inspect("--target-agent-id", "agent-b");
+    assert.equal(next.preview.claimed_by, "agent-a");
+    assert.equal(next.provider_revision, saved.provider_revision);
+    assert.notEqual(next.provider_revision, view.provider_revision);
+    const move = (revision: string) => handoff("transfer", "agent-a", "source", [
+      "--target-agent-id", "agent-b", "--operation-id", "move-one", "--expected-revision", revision]);
+    await assert.rejects(move(view.provider_revision));
+    assert.equal((await move(next.provider_revision)).result.claimed_by, "agent-b");
+    await assert.rejects(handoff("prepare", "agent-a", "source", args));
+  });
+}

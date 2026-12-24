@@ -565,7 +565,7 @@ def test_saved_projection_wire_failure_keeps_committed_current_recovery(tmp_path
         assert "content" not in result and result["recovery"]["sha256"] == recovered_digest
         argv = shlex.split(wire["command"])
         code, page = _run_cli_subprocess(tmp_path / "absent.json", tmp_path / "absent-runtime",
-            *argv[argv.index("quota"):], cwd=tmp_path)
+            *argv[argv.index("quota"):], cwd=tmp_path, via_subprocess=True)
         assert code == 0 and page["offset"] == 0 and json.loads(page["content"]) == original
     recovered = Path(recovered_path).read_bytes()
     assert hashlib.sha256(recovered).hexdigest() == recovered_digest

@@ -13,7 +13,12 @@ export class ReportScheduleError extends Error {
 const object = (v: unknown): Configuration | null => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Configuration : null;
 const validDate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && Number(s.slice(0, 4)) > 0
   && Number.isFinite(Date.parse(`${s}T00:00:00Z`)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
-const days = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
+export const reportWeekdays = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
+function canonicalDays(value: string): string | null {
+  const selected = value.split(',');
+  if (!selected.length || new Set(selected).size !== selected.length || selected.some(day => !reportWeekdays.includes(day))) return null;
+  return reportWeekdays.filter(day => selected.includes(day)).join(',');
+}
 export function scheduleFields(config: Configuration): ScheduleFields | null {
   const s = object(config.schedule);
   if (Object.keys(config).some(k => !['enabled', 'profile_preset', 'route_ref', 'timezone', 'schedule', 'review_required'].includes(k))
@@ -29,18 +34,18 @@ export function scheduleFields(config: Configuration): ScheduleFields | null {
   if (!['DAILY', 'WEEKLY'].includes(r.FREQ) || (r.INTERVAL !== undefined && r.INTERVAL !== '1')
     || !/^\d{1,2}$/.test(r.BYHOUR ?? '') || Number(r.BYHOUR) > 23
     || !/^\d{1,2}$/.test(r.BYMINUTE ?? '0') || Number(r.BYMINUTE ?? 0) > 59
-    || (r.FREQ === 'DAILY' ? r.BYDAY !== undefined : !days.includes(r.BYDAY))
+    || (r.FREQ === 'DAILY' ? r.BYDAY !== undefined : !canonicalDays(r.BYDAY ?? ''))
     || (s.start_date !== undefined && (typeof s.start_date !== 'string' || !validDate(s.start_date)))) return null;
-  return { frequency: r.FREQ as ScheduleFields['frequency'], day: r.BYDAY ?? 'MO',
+  return { frequency: r.FREQ as ScheduleFields['frequency'], day: r.BYDAY ? canonicalDays(r.BYDAY)! : '',
     time: `${r.BYHOUR.padStart(2, '0')}:${(r.BYMINUTE ?? '0').padStart(2, '0')}`, startDate: String(s.start_date ?? '') };
 }
 export function changeReportSchedule(config: Configuration, fields: ScheduleFields): Configuration {
-  if (!scheduleFields(config) || !['DAILY', 'WEEKLY'].includes(fields.frequency) || !days.includes(fields.day)
+  if (!scheduleFields(config) || !['DAILY', 'WEEKLY'].includes(fields.frequency) || (fields.frequency === 'WEEKLY' && !canonicalDays(fields.day))
     || !/^([01]\d|2[0-3]):[0-5]\d$/.test(fields.time)
     || (fields.startDate && !validDate(fields.startDate))) throw new Error('Invalid report schedule');
   const [hour, minute] = fields.time.split(':').map(Number);
   const schedule = { ...object(config.schedule)! };
-  schedule.rrule = `FREQ=${fields.frequency}${fields.frequency === 'WEEKLY' ? `;BYDAY=${fields.day}` : ''};BYHOUR=${hour};BYMINUTE=${minute}`;
+  schedule.rrule = `FREQ=${fields.frequency}${fields.frequency === 'WEEKLY' ? `;BYDAY=${canonicalDays(fields.day)}` : ''};BYHOUR=${hour};BYMINUTE=${minute}`;
   if (fields.startDate) schedule.start_date = fields.startDate; else delete schedule.start_date;
   return { ...config, schedule };
 }

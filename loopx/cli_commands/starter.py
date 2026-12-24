@@ -1,36 +1,31 @@
 from __future__ import annotations
 
 import argparse
-import importlib
+from importlib import import_module
 from collections.abc import Callable
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ..control_plane.handoff.cross_runtime_impl_review import (
-        build_cross_runtime_impl_review_demo_packet,
-        render_cross_runtime_impl_review_demo_markdown,
-    )
-    from ..demo import (
-        render_demo_markdown,
-        run_demo,
-        validate_demo_directory_target,
-    )
-    from .starter_bootstrap import handle_starter_bootstrap_command
-    from .starter_bootstrap_registration import register_starter_bootstrap_commands
-
-DEFAULT_REQUIREMENT = "Implement a bounded user-visible change and produce verifier evidence."
-DEFAULT_VERIFIER = "project-specific smoke or test command"
-DEFAULT_IMPL_REVIEW_GOAL_ID = "cross-runtime-impl-review-demo"
-DEFAULT_IMPLEMENTER_AGENT_ID = "claude-code-impl"
-DEFAULT_REVIEWER_AGENT_ID = "codex-review"
-DEFAULT_DEMO_PROJECT = Path("/tmp/loopx-demo")
-DEFAULT_DEMO_GOAL_ID = "demo-goal"
-DEFAULT_DEMO_OBJECTIVE = "Keep this demo goal organized and verifiable."
-DEFAULT_DEMO_USER_TODO = "Decide whether this demo goal is worth wiring into a real project."
-DEFAULT_DEMO_AGENT_TODO = "Run one read-only project map before making any code changes."
-
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_IMPL_REVIEW_GOAL_ID": (
+        "..control_plane.handoff.cross_runtime_impl_review",
+        "DEFAULT_GOAL_ID",
+    ),
+    "DEFAULT_IMPLEMENTER_AGENT_ID": (
+        "..control_plane.handoff.cross_runtime_impl_review",
+        "DEFAULT_IMPLEMENTER_AGENT_ID",
+    ),
+    "DEFAULT_REQUIREMENT": (
+        "..control_plane.handoff.cross_runtime_impl_review",
+        "DEFAULT_REQUIREMENT",
+    ),
+    "DEFAULT_REVIEWER_AGENT_ID": (
+        "..control_plane.handoff.cross_runtime_impl_review",
+        "DEFAULT_REVIEWER_AGENT_ID",
+    ),
+    "DEFAULT_VERIFIER": (
+        "..control_plane.handoff.cross_runtime_impl_review",
+        "DEFAULT_VERIFIER",
+    ),
     "build_cross_runtime_impl_review_demo_packet": (
         "..control_plane.handoff.cross_runtime_impl_review",
         "build_cross_runtime_impl_review_demo_packet",
@@ -39,6 +34,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "..control_plane.handoff.cross_runtime_impl_review",
         "render_cross_runtime_impl_review_demo_markdown",
     ),
+    "DEFAULT_DEMO_AGENT_TODO": ("..demo", "DEFAULT_DEMO_AGENT_TODO"),
+    "DEFAULT_DEMO_GOAL_ID": ("..demo", "DEFAULT_DEMO_GOAL_ID"),
+    "DEFAULT_DEMO_OBJECTIVE": ("..demo", "DEFAULT_DEMO_OBJECTIVE"),
+    "DEFAULT_DEMO_PROJECT": ("..demo", "DEFAULT_DEMO_PROJECT"),
+    "DEFAULT_DEMO_USER_TODO": ("..demo", "DEFAULT_DEMO_USER_TODO"),
     "render_demo_markdown": ("..demo", "render_demo_markdown"),
     "run_demo": ("..demo", "run_demo"),
     "validate_demo_directory_target": ("..demo", "validate_demo_directory_target"),
@@ -53,24 +53,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _ensure_lazy_exports(*names: str) -> None:
-    module_cache: dict[str, Any] = {}
-    module_globals = globals()
-    for name in names:
-        if name in module_globals:
-            continue
-        module_name, attr_name = _LAZY_EXPORTS[name]
-        module = module_cache.get(module_name)
-        if module is None:
-            module = importlib.import_module(module_name, __package__)
-            module_cache[module_name] = module
-        module_globals[name] = getattr(module, attr_name)
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
 
 
 def __getattr__(name: str) -> Any:
-    if name in _LAZY_EXPORTS:
-        _ensure_lazy_exports(name)
-        return globals()[name]
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -83,8 +75,8 @@ PrintPayload = Callable[
 def register_starter_commands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    _ensure_lazy_exports("register_starter_bootstrap_commands")
-    register_starter_bootstrap_commands(subparsers)
+    _resolve("register_starter_bootstrap_commands")(subparsers)
+    default_demo_project = _resolve("DEFAULT_DEMO_PROJECT")
 
     demo_parser = subparsers.add_parser(
         "demo",
@@ -108,22 +100,22 @@ def register_starter_commands(
     )
     demo_parser.add_argument(
         "--requirement",
-        default=DEFAULT_REQUIREMENT,
+        default=_resolve("DEFAULT_REQUIREMENT"),
         help="Public-safe bounded requirement for impl-review packet mode.",
     )
     demo_parser.add_argument(
         "--implementer-agent-id",
-        default=DEFAULT_IMPLEMENTER_AGENT_ID,
+        default=_resolve("DEFAULT_IMPLEMENTER_AGENT_ID"),
         help="Agent id that would own the implementation todo.",
     )
     demo_parser.add_argument(
         "--reviewer-agent-id",
-        default=DEFAULT_REVIEWER_AGENT_ID,
+        default=_resolve("DEFAULT_REVIEWER_AGENT_ID"),
         help="Agent id that would own the review todo.",
     )
     demo_parser.add_argument(
         "--verifier",
-        default=DEFAULT_VERIFIER,
+        default=_resolve("DEFAULT_VERIFIER"),
         help="Verifier command or smoke label for the review verdict contract.",
     )
     demo_parser.add_argument(
@@ -133,25 +125,21 @@ def register_starter_commands(
     )
     demo_parser.add_argument(
         "--project",
-        default=str(DEFAULT_DEMO_PROJECT),
-        help=f"Disposable demo project directory. Defaults to {DEFAULT_DEMO_PROJECT}.",
+        default=str(default_demo_project),
+        help=f"Disposable demo project directory. Defaults to {default_demo_project}.",
     )
-    demo_parser.add_argument("--goal-id", default=DEFAULT_DEMO_GOAL_ID)
-    demo_parser.add_argument("--objective", default=DEFAULT_DEMO_OBJECTIVE)
-    demo_parser.add_argument("--user-todo", default=DEFAULT_DEMO_USER_TODO)
-    demo_parser.add_argument("--agent-todo", default=DEFAULT_DEMO_AGENT_TODO)
+    demo_parser.add_argument("--goal-id", default=_resolve("DEFAULT_DEMO_GOAL_ID"))
+    demo_parser.add_argument("--objective", default=_resolve("DEFAULT_DEMO_OBJECTIVE"))
+    demo_parser.add_argument("--user-todo", default=_resolve("DEFAULT_DEMO_USER_TODO"))
+    demo_parser.add_argument("--agent-todo", default=_resolve("DEFAULT_DEMO_AGENT_TODO"))
 
 
 def handle_demo_command(args: argparse.Namespace, print_payload: PrintPayload) -> int:
     if getattr(args, "demo_kind", None) == "impl-review":
-        _ensure_lazy_exports(
-            "build_cross_runtime_impl_review_demo_packet",
-            "render_cross_runtime_impl_review_demo_markdown",
-        )
         goal_id = args.goal_id
-        if goal_id == DEFAULT_DEMO_GOAL_ID:
-            goal_id = DEFAULT_IMPL_REVIEW_GOAL_ID
-        payload = build_cross_runtime_impl_review_demo_packet(
+        if goal_id == _resolve("DEFAULT_DEMO_GOAL_ID"):
+            goal_id = _resolve("DEFAULT_IMPL_REVIEW_GOAL_ID")
+        payload = _resolve("build_cross_runtime_impl_review_demo_packet")(
             preset=args.preset,
             dry_run=bool(args.dry_run),
             goal_id=goal_id,
@@ -161,14 +149,13 @@ def handle_demo_command(args: argparse.Namespace, print_payload: PrintPayload) -
             verifier=args.verifier,
             generated_at=args.generated_at,
         )
-        print_payload(payload, args.format, render_cross_runtime_impl_review_demo_markdown)
+        print_payload(
+            payload,
+            args.format,
+            _resolve("render_cross_runtime_impl_review_demo_markdown"),
+        )
         return 0 if payload.get("ok") else 1
 
-    _ensure_lazy_exports(
-        "render_demo_markdown",
-        "run_demo",
-        "validate_demo_directory_target",
-    )
     if getattr(args, "dry_run", False):
         payload = {
             "ok": False,
@@ -176,17 +163,18 @@ def handle_demo_command(args: argparse.Namespace, print_payload: PrintPayload) -
             "goal_id": args.goal_id,
             "error": "--dry-run is only supported with `loopx demo impl-review`",
         }
-        print_payload(payload, args.format, render_demo_markdown)
+        print_payload(payload, args.format, _resolve("render_demo_markdown"))
         return 1
 
     try:
+        validate_demo_directory_target = _resolve("validate_demo_directory_target")
         project_dir = validate_demo_directory_target(args.project, flag="--project")
         runtime_root_dir = (
             validate_demo_directory_target(args.runtime_root, flag="--runtime-root")
             if args.runtime_root is not None
             else None
         )
-        payload = run_demo(
+        payload = _resolve("run_demo")(
             project=project_dir,
             runtime_root=runtime_root_dir,
             goal_id=args.goal_id,
@@ -201,7 +189,7 @@ def handle_demo_command(args: argparse.Namespace, print_payload: PrintPayload) -
             "goal_id": args.goal_id,
             "error": str(exc),
         }
-    print_payload(payload, args.format, render_demo_markdown)
+    print_payload(payload, args.format, _resolve("render_demo_markdown"))
     return 0 if payload.get("ok") else 1
 
 
@@ -211,8 +199,7 @@ def handle_starter_command(
 ) -> int | None:
     if str(getattr(args, "command", "")) == "demo":
         return handle_demo_command(args, print_payload)
-    _ensure_lazy_exports("handle_starter_bootstrap_command")
-    bootstrap_result = handle_starter_bootstrap_command(args, print_payload)
+    bootstrap_result = _resolve("handle_starter_bootstrap_command")(args, print_payload)
     if bootstrap_result is not None:
         return bootstrap_result
     return None

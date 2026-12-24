@@ -232,6 +232,12 @@ function poll(existing: JsonObject, observation: JsonObject, reactivate: boolean
     if (target) metadata.target_key = target;
     if (cadence) metadata.cadence = cadence;
     if (due) metadata.next_due_at = due;
+    else if (!cadence) {
+      // A material result can consume a one-time wakeup. Omission in the
+      // metadata patch would leave the old deadline due on every later Turn.
+      const previousDue = timestampOrNull(existing.next_due_at);
+      if (previousDue !== null && previousDue <= observedAt) metadata.next_due_at = null;
+    }
   }
   return {metadata, transition: {monitor_effect_id: effectId || null, provider_replayed: replay,
     result_hash: resultHash, material_change: material, material_change_applied: advances,

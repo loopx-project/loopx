@@ -58,6 +58,10 @@ export function coreUrl(env: NodeJS.ProcessEnv = process.env): URL {
   return new URL(env.LOOPX_WORKBENCH_LOOPX_CORE_URL || env.LOOCHAT_LOOPX_CORE_URL || CORE_URL_DEFAULT);
 }
 
+export function localCore(core: URL) {
+  return core.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(core.hostname);
+}
+
 function proxiedWorkspaceRef(root: string): string {
   return `workspace-${createHash('sha256').update(root).digest('hex').slice(0, 12)}`;
 }
@@ -67,9 +71,13 @@ export function attachedHandoff(path: string) {
   return /^\/api\/loopx\/agent-handoff\/([^/]+)(\/managed-handoff)?$/.exec(path);
 }
 
+function isGoalResults(path: string | null): boolean {
+  return path !== null && /^\/api\/chat\/goal-results(?:[;/]|$)/.test(path);
+}
+
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
-export function isManagedHandoff(path: string | null): boolean {
-  return path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/handoff)\/*(?:;[^/]*)?$/.test(path);
+export function requiresLocalOwner(path: string | null): boolean {
+  return isGoalResults(path) || path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns))\/*(?:;[^/]*)?$/.test(path);
 }
 
 /** Match the same session upload routes and final parameters as Core. */
@@ -232,9 +240,12 @@ export function proxyToCore(
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     const canUseStewardUploads = (options?.stewardOperator ?? options?.localOwner) === true;
-    if (isManagedHandoff(path) && options?.localOwner !== true) {
+    const taskReturns = path === '/api/chat/todo/returns';
+    const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
+    const report = isGoalResults(path);
+    if (requiresLocalOwner(path) && (options?.localOwner !== true || invalidReturnRoute || (report && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: 'handoff_owner' }));
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report ? 'owner_required' : 'handoff_owner' }));
       resolve();
       return;
     }
@@ -251,7 +262,8 @@ export function proxyToCore(
     let uploadBodyBytes = 0;
     let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
-    if (canUseStewardUploads && attachmentRequest) headers['x-loopx-local-owner'] = '1';
+    if ((canUseStewardUploads && attachmentRequest) ||
+        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns))) headers['x-loopx-local-owner'] = '1';
     // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {

@@ -17,7 +17,13 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from tests.control_plane.test_quota_settlement_cli import (
     _run_cli, _spend_run_count, GOAL_ID, AGENT_ID,
 )
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "complete-turn-decision"):
+        yield
 
 
 def _valid_interaction():
@@ -610,7 +616,6 @@ def test_real_turn_preview_reaches_complete_codex_input(tmp_path, monkeypatch, p
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     from loopx.cli_commands import turn_run_once
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 

@@ -97,14 +97,29 @@ export function deliveryChecks(todos: { id?: unknown; todo_id?: unknown; text?: 
   return checks;
 }
 
+// Match StewardDispatchService.goalTasks before ranking or counting. Only Main routes
+// carry a binding lifetime. Match the pair, so a sibling cannot revive a stale route
+// and a legacy null instance only matches another null.
+// Keep promotion inside CASE so SQLite seeks by parent, not every unpromoted task.
+const owned = `CASE WHEN supervision_fenced <> 0 OR promoted_goal_id IS NOT NULL THEN 0
+  WHEN return_route_json IS NULL THEN 1 WHEN json_valid(return_route_json) THEN
+    coalesce(json_extract(return_route_json, '$.goalId'), $goal) = $goal
+    AND coalesce(json_extract(return_route_json, '$.parentThreadId'), parent_thread_id) IS parent_thread_id
+    AND (json_extract(return_route_json, '$.channel') IS NOT 'main_conversation'
+      OR json_array(parent_thread_id, json_extract(return_route_json, '$.goalInstanceId'))
+        IN (SELECT value FROM json_each($parents)))
+  END`;
+const byGoal = 'parent_goal_id = $goal';
+const byThread = 'parent_goal_id IS NULL AND parent_thread_id = $thread';
+const scoped = `(${byGoal} OR (${byThread})) AND ${owned}`;
+
 // Count the entire scoped set, even when an older running task falls outside the latest 20.
-// SQLite's indexed OR deduplicates a child which has both parent keys.
 const countsSql = (review: string) => `SELECT count(*) total, max(updated_at) updatedAt,
   count(*) FILTER (WHERE status = 'running') running,
   count(*) FILTER (WHERE status = 'completed') completed,
   count(*) FILTER (WHERE status = 'failed') failed,
   count(*) FILTER (WHERE ${review}) awaitingReview
-  FROM steward_tasks WHERE parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?) LIMIT 1`;
+  FROM steward_tasks WHERE ${scoped} LIMIT 1`;
 
 // Bound each ordered index walk before merging, then fetch text only for the winning rows.
 const fields = (review: string) => `SELECT id, title, status, agent, model, (${review}) AS awaitingReview,
@@ -112,9 +127,9 @@ const fields = (review: string) => `SELECT id, title, status, agent, model, (${r
   updated_at updatedAt, settled_at settledAt FROM steward_tasks`;
 const tasksSql = (review: string) => `${fields(review)} WHERE rowid IN (
     SELECT rid FROM (
-      SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE parent_goal_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 20)
+      SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE ${byGoal} AND ${owned} ORDER BY updated_at DESC, rowid DESC LIMIT 20)
       UNION
-      SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE parent_goal_id IS NULL AND parent_thread_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 20)
+      SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE ${byThread} AND ${owned} ORDER BY updated_at DESC, rowid DESC LIMIT 20)
     ) ORDER BY updated_at DESC, rid DESC LIMIT 20
   ) ORDER BY updated_at DESC, rowid DESC LIMIT 20`;
 
@@ -157,7 +172,7 @@ export class GoalProgressReader {
     return {
       counts: db.prepare(countsSql(review)),
       items: db.prepare(tasksSql(review)),
-      focus: db.prepare(`${fields(review)} WHERE (parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))
+      focus: db.prepare(`${fields(review)} WHERE ${scoped}
         AND (status = 'failed' OR ${review} OR status = 'running')
         ORDER BY CASE status WHEN 'failed' THEN 1 WHEN 'idle' THEN 2 ELSE 3 END, updated_at DESC, rowid DESC LIMIT 1`),
     };
@@ -179,10 +194,15 @@ export class GoalProgressReader {
     }
     const q = this.queries ??= this.prepare();
     if (!q) return progress;
-    const counts = q.counts.get(goalId, thread) as unknown as ExecutionCounts;
+    // Re-read the bindings even when the SQL statements are cached. Goal-scoped
+    // dispatches can have multiple parents, unlike a conversation transcript.
+    const parents = this.bindings?.entries().filter(([, b]) => b.goalId === goalId && !b.goalMissing)
+      .map(([id, b]) => [id, b.goalInstanceId ?? null]) ?? [];
+    const scope = { $goal: goalId, $thread: thread, $parents: JSON.stringify(parents) };
+    const counts = q.counts.get(scope) as unknown as ExecutionCounts;
     if (!counts.total) return progress;
     if (!detail) return { ...progress, executionTasks: { ...counts } };
-    const rows = q.items.all(goalId, thread) as unknown as ExecutionTask[];
+    const rows = q.items.all(scope) as unknown as ExecutionTask[];
     const sanitize = (row: ExecutionTask) => ({ ...row,
       awaitingReview: Boolean(row.awaitingReview),
       title: progressText(row.title, 180) || row.id,
@@ -193,7 +213,7 @@ export class GoalProgressReader {
     const omitted = counts.failed ? !items.some(item => item.status === 'failed')
       : counts.awaitingReview ? !items.some(item => item.awaitingReview)
       : counts.running && !items.some(item => item.status === 'running');
-    const focus = omitted && q.focus.get(goalId, thread) as unknown as ExecutionTask | undefined;
+    const focus = omitted && q.focus.get(scope) as unknown as ExecutionTask | undefined;
     return { ...progress, executionTasks: { ...counts, items, ...(focus && { focus: sanitize(focus) }) } };
   }
 }

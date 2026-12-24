@@ -323,26 +323,14 @@ def test_promoted_add_invokes_native_create_without_markdown_state(
 
 
 def test_concurrent_validated_create_publishes_only_the_canonical_winner(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     registry_path, runtime_root, _state_file = _promoted_create_fixture(tmp_path)
-    real_read = provider_create.read_canonical_todos_if_promoted
     barrier = Barrier(2)
-
-    def synchronized_read(**kwargs: object) -> dict[str, object] | None:
-        result = real_read(**kwargs)  # type: ignore[arg-type]
-        barrier.wait(timeout=10)
-        return result
-
-    monkeypatch.setattr(
-        provider_create,
-        "read_canonical_todos_if_promoted",
-        synchronized_read,
-    )
 
     def create(label: str, exit_code: int) -> tuple[str, object]:
         try:
+            barrier.wait(timeout=10)
             return (
                 "accepted",
                 add_goal_todo(
@@ -997,7 +985,7 @@ def test_promoted_terminal_retry_reuses_receipt_after_projection_crash(
     with pytest.raises(OSError, match="projection delivery crash"):
         complete_goal_todo(**request)
     assert runtime_calls == [
-        "coordination.local_authority.todo_snapshot",
+        "coordination.local_authority.todo_read",
         "coordination.local_authority.todo_terminal",
     ]
 
@@ -1010,9 +998,9 @@ def test_promoted_terminal_retry_reuses_receipt_after_projection_crash(
     assert replay["provider_status"] == "replayed"
     assert replay["idempotent_replay"] is True
     assert runtime_calls == [
-        "coordination.local_authority.todo_snapshot",
+        "coordination.local_authority.todo_read",
         "coordination.local_authority.todo_terminal",
-        "coordination.local_authority.todo_snapshot",
+        "coordination.local_authority.todo_read",
         "coordination.local_authority.todo_terminal",
         "coordination.local_authority.todo_snapshot",
         "coordination.local_authority.todo_snapshot",
@@ -1104,3 +1092,22 @@ def test_promoted_claim_protocol_failures_stay_unavailable(
         assert not isinstance(exc_info.value, ValueError)
         if failure_kind is not None:
             assert exc_info.value.code == reason_code
+
+
+@pytest.mark.parametrize("corruption", [
+    {"schema_version": "wrong"}, {"source_authority": "legacy"},
+    {"decision_read_from_provider": False}, {"legacy_fallback_used": True},
+    {"todo_id": "other"}, {"provider_revision": None}, {"cursor": ""},
+    {"status": "missing"}, {"todo": {"todo_id": "other"}}, {"todo": None},
+])
+def test_exact_todo_read_refuses_unproven_identity(monkeypatch, tmp_path, corruption):
+    from loopx.control_plane.coordination.coordination_state_contract_generated import (
+        LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA,
+    )
+    response = {"schema_version": LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA,
+                "status": "found", "todo_id": "todo_a", "todo": {"todo_id": "todo_a"},
+                "source_authority": "file_v0", "decision_read_from_provider": True,
+                "legacy_fallback_used": False, "provider_revision": "file:1", "cursor": "1"}
+    monkeypatch.setattr(local_authority_module, "effect_runtime_result", lambda *args, **kwargs: {**response, **corruption})
+    with pytest.raises(LocalCoordinationAuthorityUnavailable):
+        local_authority_module.read_canonical_todo(runtime_root=tmp_path, goal_id="goal-a", todo_id="todo_a")

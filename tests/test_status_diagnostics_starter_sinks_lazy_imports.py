@@ -76,45 +76,6 @@ print(json.dumps({
     assert probe["loaded_after_diagnose"] == []
 
 
-def test_starter_registration_defers_heavy_imports_and_matches_defaults() -> None:
-    probe = _run_probe(
-        """
-import argparse, json, sys
-import loopx.cli_commands.starter as starter_cli
-
-parser = argparse.ArgumentParser()
-sub = parser.add_subparsers(dest="command")
-starter_cli.register_starter_commands(sub)
-loaded = sorted(
-    name for name in (
-        "loopx.demo",
-        "loopx.cli_commands.starter_bootstrap",
-        "loopx.control_plane.handoff.cross_runtime_impl_review",
-        "loopx.status",
-    )
-    if name in sys.modules
-)
-from loopx import demo
-from loopx.control_plane.handoff import cross_runtime_impl_review as impl_review
-defaults_match = (
-    starter_cli.DEFAULT_REQUIREMENT == impl_review.DEFAULT_REQUIREMENT
-    and starter_cli.DEFAULT_VERIFIER == impl_review.DEFAULT_VERIFIER
-    and starter_cli.DEFAULT_IMPL_REVIEW_GOAL_ID == impl_review.DEFAULT_GOAL_ID
-    and starter_cli.DEFAULT_IMPLEMENTER_AGENT_ID == impl_review.DEFAULT_IMPLEMENTER_AGENT_ID
-    and starter_cli.DEFAULT_REVIEWER_AGENT_ID == impl_review.DEFAULT_REVIEWER_AGENT_ID
-    and starter_cli.DEFAULT_DEMO_PROJECT == demo.DEFAULT_DEMO_PROJECT
-    and starter_cli.DEFAULT_DEMO_GOAL_ID == demo.DEFAULT_DEMO_GOAL_ID
-    and starter_cli.DEFAULT_DEMO_OBJECTIVE == demo.DEFAULT_DEMO_OBJECTIVE
-    and starter_cli.DEFAULT_DEMO_USER_TODO == demo.DEFAULT_DEMO_USER_TODO
-    and starter_cli.DEFAULT_DEMO_AGENT_TODO == demo.DEFAULT_DEMO_AGENT_TODO
-)
-print(json.dumps({"loaded": loaded, "defaults_match": defaults_match}))
-"""
-    )
-    assert probe["loaded"] == []
-    assert probe["defaults_match"] is True
-
-
 def test_project_lifecycle_sinks_defers_heavy_imports() -> None:
     probe = _run_probe(
         """

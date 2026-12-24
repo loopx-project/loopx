@@ -5,19 +5,45 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 import hashlib
+import importlib
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from ..control_plane.quota.heartbeat_receipt import (
-    find_heartbeat_receipt,
-    heartbeat_receipt_view,
-)
-from ..control_plane.quota.settlement import QuotaSettlementReadback, read_heartbeat_settlement
-from ..history import load_registry
-from ..paths import resolve_runtime_root, validate_goal_id_path_segment
-from ..registry import find_registry_goal
-from ..rollout_event_log import rollout_event_log_path
-from ..turn_identity import normalize_turn_instance_id
+if TYPE_CHECKING:
+    from ..control_plane.quota.settlement import QuotaSettlementReadback
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "find_heartbeat_receipt": ("..control_plane.quota.heartbeat_receipt", "find_heartbeat_receipt"),
+    "heartbeat_receipt_view": ("..control_plane.quota.heartbeat_receipt", "heartbeat_receipt_view"),
+    "QuotaSettlementReadback": ("..control_plane.quota.settlement", "QuotaSettlementReadback"),
+    "read_heartbeat_settlement": ("..control_plane.quota.settlement", "read_heartbeat_settlement"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "validate_goal_id_path_segment": ("..paths", "validate_goal_id_path_segment"),
+    "find_registry_goal": ("..registry", "find_registry_goal"),
+    "rollout_event_log_path": ("..rollout_event_log", "rollout_event_log_path"),
+    "normalize_turn_instance_id": ("..turn_identity", "normalize_turn_instance_id"),
+}
+
+
+def _resolve(name: str) -> object:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> object:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 QUOTA_RECEIPT_READBACK_SCHEMA = "quota_receipt_readback_v0"
@@ -61,7 +87,7 @@ def _verified_settlement_projection(
         if isinstance(identity, Mapping)
         else ""
     )
-    settlement: QuotaSettlementReadback | None = read_heartbeat_settlement(
+    settlement: QuotaSettlementReadback | None = _resolve("read_heartbeat_settlement")(
         runtime_root,
         goal_id=goal_id,
         agent_id=agent_id,
@@ -131,7 +157,7 @@ def _verified_settlement_projection(
             "completion_receipt": None,
         }
     receipt_id = str(completion_ev.get("event_id") or "").strip() or turn_id
-    log_path = rollout_event_log_path(runtime_root, goal_id)
+    log_path = _resolve("rollout_event_log_path")(runtime_root, goal_id)
     if not log_path.is_file():
         return {
             "settlement_verified": False,
@@ -172,20 +198,20 @@ def read_quota_receipt(
     try:
         if not (args.goal_id and args.agent_id and args.turn_instance_id):
             raise ValueError("quota receipt requires --goal-id, --agent-id and --turn-instance-id")
-        goal_id = validate_goal_id_path_segment(args.goal_id)
-        turn_id = normalize_turn_instance_id(args.turn_instance_id)
+        goal_id = _resolve("validate_goal_id_path_segment")(args.goal_id)
+        turn_id = _resolve("normalize_turn_instance_id")(args.turn_instance_id)
         assert turn_id is not None
-        registry = load_registry(registry_path)
-        if find_registry_goal(registry, goal_id) is None:
+        registry = _resolve("load_registry")(registry_path)
+        if _resolve("find_registry_goal")(registry, goal_id) is None:
             raise ValueError("quota receipt requires a registered Goal")
-        runtime_root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
+        runtime_root = _resolve("resolve_runtime_root")(registry, runtime_root_arg, registry_path=registry_path)
         goal_ref = goal_ref_resolver()
-        event = find_heartbeat_receipt(
+        event = _resolve("find_heartbeat_receipt")(
             runtime_root, goal_id=goal_id, agent_id=args.agent_id, turn_instance_id=turn_id,
             goal_ref=goal_ref,
         )
         receipt_view = (
-            heartbeat_receipt_view(event, turn_instance_id=turn_id, status="committed")
+            _resolve("heartbeat_receipt_view")(event, turn_instance_id=turn_id, status="committed")
             if event is not None else None
         )
         payload.update(

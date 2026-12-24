@@ -93,7 +93,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       // periodic_review_due. Tolerant callers skip rollout/index IO whenever the
       // post-ACK window cannot reach the configured threshold.
       if (periodicCandidates.length < prepared.request.periodic) {
-        return finishReplanHistory(prepared, new Set());
+        return finishReplanHistory(prepared, new Map());
       }
     }
     const rolloutSnapshot = await readGoalRolloutEventSnapshot(runtimeRoot, goalId);
@@ -130,7 +130,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       admittedCandidates.length === 0 ||
       (tolerate && admittedCandidates.length < prepared.request.periodic)
     ) {
-      return finishReplanHistory(prepared, new Set());
+      return finishReplanHistory(prepared, new Map());
     }
     const snapshot = await readQuotaSettlementSnapshot(
       runtimeRoot,
@@ -138,7 +138,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       rolloutSnapshot,
       tolerate,
     );
-    const qualified = new Set<string>();
+    const qualified = new Map<string, string | null>();
     for (const candidate of admittedCandidates) {
       const settlement = readQuotaSettlementForAdmittedOwnerFromSnapshot({
         schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
@@ -157,7 +157,9 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       if (jsonObject(settlement.progress)?.state === "settled" &&
           settlement.replay_phase === "settled" && writebackRun !== null &&
           settlement.monitor_phase !== "settled" && !isSideEffectFreeArchival) {
-        qualified.add(candidate.key);
+        const identity = jsonObject(jsonObject(jsonObject(settlement.identity)?.result)?.value);
+        qualified.set(candidate.key, typeof identity?.todo_id === "string" && identity.todo_id === writebackRun.todo_id
+          ? identity.todo_id : null);
         if (tolerate && qualified.size >= prepared.request.periodic) {
           break;
         }

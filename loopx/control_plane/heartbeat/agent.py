@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from collections.abc import Mapping
 from typing import Any
 
 from ..agents.profile import AGENT_PROFILE_SCOPE_SUMMARY_MAX_CHARS
 from ..agents.runtime_model import PEER_AGENT_PROFILE_SCHEMA_VERSION
+
+
+def markdown_code_span(value: object) -> str:
+    """Wrap *value* in a CommonMark inline code span without splitting on backticks."""
+    text = str(value)
+    longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", text)), default=0)
+    fence = "`" * (longest_run + 1)
+    if (
+        text.startswith("`")
+        or text.endswith("`")
+        or (len(text) > 1 and text.startswith(" ") and text.endswith(" ") and text.strip())
+    ):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
 
 
 def normalize_agent_scope(value: Any) -> str | None:
@@ -124,6 +139,7 @@ def build_peer_identity_required_error(
     brief: bool,
     thin: bool,
     registered_agents: list[str],
+    policy_args: str = "",
 ) -> str:
     mode_arg = (
         " --thin"
@@ -138,11 +154,13 @@ def build_peer_identity_required_error(
     )
     base = (
         f"{cli_bin} heartbeat-prompt{mode_arg} "
-        f"--goal-id {shlex.quote(goal_id)}{active_state_arg}"
+        f"--goal-id {shlex.quote(goal_id)}{active_state_arg}{policy_args}"
     )
     examples = "; ".join(
-        f"`{base} --agent-id {shlex.quote(agent)} "
-        "--agent-scope 'peer task claims and leases'`"
+        markdown_code_span(
+            f"{base} --agent-id {shlex.quote(agent)} "
+            "--agent-scope 'peer task claims and leases'"
+        )
         for agent in registered_agents[:2]
     )
     return (

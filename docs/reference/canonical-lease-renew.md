@@ -444,6 +444,138 @@ wrong proof never becomes successful cleanup. Acquire/renew/transfer reject arch
 Todos and safe-integer generation exhaustion before writing. The generation
 check also protects the legacy path; release at that generation remains legal.
 
+### Review an ordinary note before preparing a handoff
+
+As the current owner, run `handoff inspect --draft` for one task. The draft
+contains local note text. Keep it private. Inspect does not write or acquire
+execution. For a hard lease, use the current proof in its original worktree.
+If execution has ended, use the explicit idle flow below or obtain new
+execution and review again with that proof. Never borrow a running session's lease.
+
+```bash
+task=(--goal-id example-goal --todo-id todo_work --agent-id agent-a --session-id source
+      --workspace . --task-lease-idempotency-key "$key" --task-lease-expected-version "$version")
+loopx --registry registry.json handoff inspect --format json "${task[@]}" --draft
+# Set revision and draft_id from provider_revision and draft.id after reviewing draft.context.
+loopx --registry registry.json handoff prepare --format json "${task[@]}" \
+  --draft-id "$draft_id" --expected-revision "$revision" --operation-id prepare-report
+```
+
+To include attempts, next steps or files, supply the same `--from-context`
+JSON file on both calls. The plain note becomes `work_summary` verbatim.
+For a missing note, supply that field explicitly. Conflicting summaries,
+whitespace-only or oversized notes (over 2,000 UTF-16 units), and records
+starting with an opening brace require manual review. Omitting attempts
+keeps the failure count unknown. An explicit empty list reports zero.
+Recorded created or edited outputs must be present at both checks.
+File checks establish availability only. The draft ID is a comparison
+value and grants no authority.
+
+Cancel by discarding the draft. Retry a lost response with the identical
+request while still authorized. For a changed revision or execution, inspect
+again. Verify the saved note before releasing execution. Review the new
+revision separately before transfer. Ordinary `prepare` without a draft ID
+keeps its explicit replacement behavior.
+
+原负责人先用 `handoff inspect --draft` 私下核对一项任务的原文、失败记录、
+下一步和产物。草稿只读，取消时直接丢弃。普通备注逐字保留，缺失时需明确提供
+`work_summary`。空白、超长、以左花括号开头或与输入冲突的备注需人工复核。
+两步使用同一份补充文件，未提供尝试记录时失败次数未知。确认准备只保存记录。
+硬租约已释放时可走下面的空闲流程，也可另获执行权再预览。保存后另行确认转交。
+省略草稿编号的原有准备命令仍可替换备注。
+
+When a task links Explore questions, the owner's full local inspection can
+include `evidence_review`. Before an agreed handoff, check the saved Todo's
+`explore_result_node_refs`. Adding a link after preparation changes the task
+facts. Review the new revision before preparing again. Keep the relevant
+question, original finding and both trial references in `source_refs`.
+Cite a finding recorded with `explore finding` at settlement without
+submitting the same attachment again.
+
+A `current` note can still predate newer results for the same question.
+If Explore is available, the receiving owner can use
+`loopx explore turn-context` with the same Goal and Todo, their own Agent
+and `--result-node` for the linked question. Find the original `finding_id`.
+Follow `result_page.next_command` as needed, restarting if the revision
+changes. Compare both the trial basis and result in `evidence_refs`. Two
+trials can share a failure. Leave missing or ambiguous matches unverified.
+Inspection reads no graph and grants no execution rights.
+
+已有 Explore 关联时，负责人可在本地完整检查中看到核对提示。约定交接后，
+先确认问题已写入任务的 `explore_result_node_refs`。准备后再增加关联会改变
+任务依据，需要复核新版本。用 `source_refs` 保留问题、原发现、试用依据和结果
+引用。结算时引用已记录的发现，避免再次提交同一附件。
+
+交接说明仍有效时，同一问题也可能有新结果。若 Explore 可用，接手的负责人
+可用自己的身份在原 Goal 和任务下按 `--result-node` 查询，找回原发现并核对
+后续记录。按返回的命令翻页，版本变化时重新读取。不同试用可能有相同的失败
+结果，需同时核对试用依据和结果。缺失或有歧义时保留未核实状态。检查本身
+不读取探索图，也不授予执行权。
+
+### Prepare one idle task
+
+For an open hard-lease task still assigned to you, use the original workspace.
+Omit lease proof and the receiver. Inspect checks whether a new execution is
+possible. Closing the preview leaves the task untouched.
+
+```bash
+idle=(--goal-id example-goal --todo-id todo_work --agent-id agent-a --session-id source
+      --workspace . --idle --from-context context.json)
+loopx --registry registry.json handoff inspect --format json "${idle[@]}" --draft
+# Review draft.context privately. Use draft.id and provider_revision from this inspection.
+loopx --registry registry.json handoff prepare --format json "${idle[@]}" \
+  --draft-id "$draft_id" --expected-revision "$revision" --operation-id save-once
+```
+
+Confirmation authorizes a fresh execution for that note only. One commit
+saves the note and records the new execution as released. An active execution
+blocks this path even when you hold it. If the response is lost, retry the
+identical request. Check `note_readback_verified`. Inspect again without
+`--idle` before choosing a receiver or authorizing a transfer. Registry and
+file checks are observations outside the provider transaction.
+
+任务仍归自己、处于开放状态且无人执行时，可在原工作区加 `--idle` 预览。
+不传执行凭据和接收人。明确确认后，系统只为保存说明申请一次新执行权，
+在同一笔提交中保存并释放。已有执行时不能借用。响应丢失用原参数重试，
+核对保存结果后去掉 `--idle`，重新查看，再单独确认转交。
+
+### Transfer one prepared task between turns
+
+A managed Turn can release execution while leaving an open Todo assigned.
+For a canonical `hard_lease` task with a current `handoff prepare` note,
+review the proposed receiver from the original session. Use the returned
+`provider_revision` as `$revision` only after checking the task and inputs.
+
+```bash
+loopx --registry registry.json handoff inspect --format json \
+  --goal-id example-goal --todo-id todo_work --agent-id agent-a \
+  --session-id source --target-agent-id agent-b --workspace . --artifact report.md
+loopx --registry registry.json handoff transfer --format json \
+  --goal-id example-goal --todo-id todo_work --agent-id agent-a \
+  --session-id source --target-agent-id agent-b --workspace . --artifact report.md \
+  --expected-revision "$revision" --operation-id send-report
+```
+
+The targeted preview returns a summary. Session identity records provenance.
+Transfer rejects active execution (even the sender's), caller-supplied proof,
+ineligible peers and absent, plain or stale notes. It first prepares a fresh
+execution for the existing claimant at the reviewed revision. A second commit
+moves the claim, note and lease together at exactly that preparation revision.
+File checks cover local availability of the listed inputs, without locking them.
+
+An interruption can leave the sender with a new lease. Inspect current ownership
+and retry the same request with the original arguments, workspace and registry.
+After a competing edit, resolve the outstanding lease and review again.
+A replay reports the historical transfer. The receiver must independently
+inspect and adopt in a different session with its own current execution proof.
+
+托管 Turn 结束时可能释放租约，同时保留任务认领。仅在原会话已明确准备好交接记录、
+任务无人执行时，先用上面的命令核对单项任务、接收人和列出的产物，再明确转交。
+普通备注、失效记录和活动租约都会阻止操作。第一步为原负责人取得新租约，第二步在
+该版本上一起转交认领、记录和租约。中断可能留下原负责人的租约。先检查归属，
+环境和登记未变时用原参数重试。若有并发修改，先处理剩余租约并重新复核。
+回放只证明曾转交，接收人仍需在另一会话用自己的当前执行证明检查并明确接收。
+
 ## Commit, retry and readback
 
 One provider CAS commits the lease projection, event and original receipt.

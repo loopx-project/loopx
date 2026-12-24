@@ -450,3 +450,45 @@ def test_attach_work_context_reuses_request_runtime_revision_across_calls(tmp_pa
     )
     assert len(rpc_methods) == first_call_count * 2
     assert fingerprint_calls == 2
+
+
+@pytest.mark.parametrize("with_tree", [False, True])
+def test_standalone_tree_reaches_selected_work_and_periodic_review(acceptance_goal, with_tree):
+    from loopx.control_plane.work_items.progress_observation import build_replan_context
+
+    project, _, acceptance, run = acceptance_goal
+    goal, agent = "goal-acceptance", "agent-a"
+
+    def guard(turn):
+        code, packet = run("quota", "should-run", "--goal-id", goal, "--agent-id", agent,
+            "--todo-id", "todo_export", "--runtime-profile", "generic_cli", "--turn-instance-id", turn,
+            "--context-delivery", "off", "--delta-delivery", "off")
+        assert code == 0, packet
+        channel = packet["interaction_contract"]["agent_channel"]
+        assert channel["delivery_allowed"] and channel["work_context"]["complete"]
+        return [source["content"]["goal_acceptance_contract"] for source in channel["work_context"]["sources"]
+                if source["source"] == "goal_acceptance"]
+
+    def review(contract):
+        return build_replan_context({"obligation_id": "replan-tree", "agent_id": agent,
+            "triggers": [{"kind": "periodic_review_due", "agent_id": agent}]},
+            goal_id=goal, agent_id=agent, newest_first_runs=[], goal_acceptance_contract=contract)
+
+    if not with_tree:
+        assert guard("without-tree") == []
+        return
+    code, before = acceptance("inspect")
+    assert code == 0, before
+    document = project / "tree.json"
+    document.write_text(json.dumps({"objective": "Deliver a correct export."}))
+    code, created = acceptance("bootstrap-tree", "--document", str(document), "--agent-id", agent, "--expected-provider-revision",
+        before["provider_revision"], "--operation-id", "bootstrap-independent-tree", "--execute")
+    assert code == 0, created
+    contract = created["goal_acceptance_contract"]
+    assert "acceptance_tree" in contract and not {"criteria", "goal_objective", "outcome_requirements"} & contract.keys()
+    assert guard("with-tree") == [contract]
+    current = review(contract)
+    assert current["core_goal"]["acceptance_contract"] == contract
+    assert current["context_id"] != review(None)["context_id"]
+    code, after = acceptance("inspect")
+    assert code == 0 and after["provider_revision"] == created["provider_revision"]

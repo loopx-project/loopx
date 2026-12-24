@@ -1325,7 +1325,7 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
-def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa: F811
+def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch):  # noqa: F811
     from test_chat_manager_model_adoption import configure
 
     store, runtime, provider, transport, binding, _, _ = steward
@@ -1379,11 +1379,49 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa:
     assert bindings.read() == stale
     store.update_turn(sid, queued_hold["turn_id"], status="interrupted")
 
+    # A private topic is a different thread under the same binding. It must
+    # remain usable without voting for the root's executor or losing its work.
+    topic_ref = "a" * 24
+    topic = store.create_session(
+        goal_id="loopx-manager", agent_id="codex", adapter_kind=session["adapter_kind"],
+        upstream_thread_id="historical-topic", executor_endpoint_id="codex",
+        channel_id=f"{session['channel_id']}.topic.{topic_ref}",
+        steward_context={**session["steward_context"], "topic_ref": topic_ref},
+    )
+    topic_id = topic["session_id"]
+    store.append_message(topic_id, role="user", text="Keep this topic separate")
+    queued, _ = store.create_queued_turn(
+        topic_id, client_turn_id="topic-before-adoption", message="Topic work", origin="web"
+    )
+    bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    store.update_turn(topic_id, queued["turn_id"], status="interrupted")
+    # Even work admitted while Core validates the snapshot must hold publication.
+    core = bindings._core
+
+    def enqueue_during_validation(*args, **kwargs):
+        result = core(*args, **kwargs)
+        store.create_queued_turn(
+            topic_id, client_turn_id="late-topic", message="New topic work", origin="web"
+        )
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "_core", enqueue_during_validation)
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    late, = store.queued_turns(topic_id)
+    store.update_turn(topic_id, late["turn_id"], status="interrupted")
+    topic_before = store.load_session(topic_id), store.messages(topic_id)
     bindings.reconcile_steward_executors()
     reconciled = bindings.read()
     reconciled_binding = next(row for row in reconciled["bindings"] if row["binding_id"] == binding["binding_id"])
     assert reconciled_binding["executor_endpoint_id"] == "codex"
     assert reconciled["revision"] == before["revision"] + 1
+    assert (store.load_session(topic_id), store.messages(topic_id)) == topic_before
+    assert {item["session_id"] for item in bindings.local_sessions(binding["binding_id"])} == {sid, topic_id}
+    bindings.reconcile_steward_executors()
+    assert bindings.read() == reconciled
 
 
 def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(
