@@ -8,6 +8,7 @@ import inspect
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -461,9 +462,11 @@ def run_tier0_differential(
     if include_cli_output_differential:
         completed = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(DIFFERENTIAL_SMOKE_PATH),
                 *(["--base-ref", base_ref] if base_ref else []),
+                "--main-ref",
+                main_ref,
             ],
             cwd=REPO_ROOT,
             check=False,

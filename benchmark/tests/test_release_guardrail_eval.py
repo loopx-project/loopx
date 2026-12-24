@@ -260,3 +260,18 @@ def test_ci95_crossing_zero_default_regression_and_strict_validation_fail_closed
     )
     assert p_blk.returncode == 2
     assert "candidate_not_frozen_rc:dev_main_unreleased" in p_blk.stdout
+
+    # 5. Statistically significant negative regression (95% CI strictly < 0) auto-blocks all gates
+    # even when default_path_regression_detected=False; non-string notes raises ValueError.
+    neg_bundle = _full_passing_bundle(candidate_status="frozen_rc")
+    neg_bundle["studies"][3]["paired_deltas"] = [-0.12, -0.10, -0.09, -0.11, -0.13, -0.08]  # type: ignore[index]
+    rep_neg = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(neg_bundle))
+    assert rep_neg.studies[3].statistically_negative_regression is True
+    assert "statistically_negative_regression" in rep_neg.studies[3].study_gaps
+    assert rep_neg.allowed_for_2_5_release_gate is False
+    assert rep_neg.allowed_for_7_2_uplift_claim is False
+    assert rep_neg.allowed_for_d2_under_5pct_control_tax_claim is False
+    assert "target_version_statistically_negative_regression" in rep_neg.release_2_5_blockers
+
+    with pytest.raises(ValueError, match="notes must be a string"):
+        PairedStudyRecord.from_mapping(dict(base_study, notes=123))

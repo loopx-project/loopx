@@ -218,6 +218,9 @@ class PairedStudyRecord:
             _require_finite_float(item, f"paired_deltas[{idx}]")
             for idx, item in enumerate(raw_deltas)
         )
+        raw_notes = raw.get("notes", "")
+        if not isinstance(raw_notes, str):
+            raise ValueError("notes must be a string")
         return cls(
             study_id=_require_safe_id(raw.get("study_id"), "study_id"),
             benchmark_name=_require_safe_id(raw.get("benchmark_name"), "benchmark_name"),
@@ -274,7 +277,7 @@ class PairedStudyRecord:
                 2,
                 "exploratory_reference_n",
             ),
-            notes=raw.get("notes", "") if isinstance(raw.get("notes", ""), str) else _require_non_empty_str(raw.get("notes"), "notes"),
+            notes=raw_notes,
         )
 
 
@@ -361,6 +364,7 @@ class StudyStatisticalSummary:
     control_plane_overhead_under_5pct: bool | None
     max_control_plane_overhead_ratio: float | None
     statistically_positive_uplift: bool
+    statistically_negative_regression: bool
     qualifies_for_target_version_external_uplift: bool
     qualifies_for_target_version_d2_under_5pct: bool
     default_path_regression_detected: bool
@@ -404,6 +408,7 @@ class StudyStatisticalSummary:
                 else round(self.max_control_plane_overhead_ratio, 6)
             ),
             "statistically_positive_uplift": self.statistically_positive_uplift,
+            "statistically_negative_regression": self.statistically_negative_regression,
             "qualifies_for_target_version_external_uplift": self.qualifies_for_target_version_external_uplift,
             "qualifies_for_target_version_d2_under_5pct": self.qualifies_for_target_version_d2_under_5pct,
             "default_path_regression_detected": self.default_path_regression_detected,
@@ -474,6 +479,13 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         and mean_d > 0.0
         and ci95_low > 0.0
     )
+    stat_neg = bool(
+        n >= 2
+        and mean_d is not None
+        and ci95_high is not None
+        and mean_d < 0.0
+        and ci95_high < 0.0
+    )
 
     gaps: list[str] = []
     if not study.evaluated_on_target_versions:
@@ -496,6 +508,8 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         gaps.append("incomplete_3d_control_plane_overhead")
     if study.default_path_regression_detected:
         gaps.append("default_path_regression_detected")
+    if stat_neg:
+        gaps.append("statistically_negative_regression")
     if n >= 2 and not stat_pos:
         gaps.append("ci95_not_strictly_positive")
 
@@ -508,6 +522,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         and study.complete_cost_measured
         and stat_pos
         and not study.default_path_regression_detected
+        and not stat_neg
     )
     qualifies_d2 = bool(
         study.cohort_kind == "external_public_benchmark"
@@ -518,6 +533,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         and study.complete_cost_measured
         and overhead_under_5pct is True
         and not study.default_path_regression_detected
+        and not stat_neg
     )
 
     return StudyStatisticalSummary(
@@ -546,6 +562,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         control_plane_overhead_under_5pct=overhead_under_5pct,
         max_control_plane_overhead_ratio=max_overhead,
         statistically_positive_uplift=stat_pos,
+        statistically_negative_regression=stat_neg,
         qualifies_for_target_version_external_uplift=qualifies_7_2,
         qualifies_for_target_version_d2_under_5pct=qualifies_d2,
         default_path_regression_detected=study.default_path_regression_detected,
@@ -655,6 +672,7 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
     )
 
     any_target_regression = any(s.default_path_regression_detected for s in target_studies)
+    any_target_stat_neg = any(s.statistically_negative_regression for s in target_studies)
     any_target_overhead_fail = any(
         s.control_plane_overhead_under_5pct is False for s in target_studies
     )
@@ -667,6 +685,8 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
         )
     if any_target_regression:
         blockers_7_2.append("target_version_default_path_regression_detected")
+    if any_target_stat_neg:
+        blockers_7_2.append("target_version_statistically_negative_regression")
 
     blockers_d2: list[str] = []
     if len(qual_d2) < 1:
@@ -675,6 +695,8 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
         blockers_d2.append("target_version_study_exceeded_5pct_control_plane_overhead")
     if any_target_regression:
         blockers_d2.append("target_version_default_path_regression_detected")
+    if any_target_stat_neg:
+        blockers_d2.append("target_version_statistically_negative_regression")
 
     allowed_7_2 = len(blockers_7_2) == 0
     allowed_d2 = len(blockers_d2) == 0
@@ -698,6 +720,8 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
         blockers_2_5.append("domain_d2_under_5pct_control_tax_not_established")
     if any_target_regression:
         blockers_2_5.append("target_version_default_path_regression_detected")
+    if any_target_stat_neg:
+        blockers_2_5.append("target_version_statistically_negative_regression")
 
     allowed_2_5 = len(blockers_2_5) == 0
 
