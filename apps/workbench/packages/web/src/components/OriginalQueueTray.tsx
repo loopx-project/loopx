@@ -74,6 +74,8 @@ export function useOriginalQueue({
   }
 
   // A promoted input has distinct POST and SSE ingress ids. Core keeps its original queued id.
+  // Match symmetrically across id / clientIngressId / messageId / queuedTurnId so out-of-order
+  // SSE `turn.steered` events and HTTP receipts collapse into one entry without losing content.
   function inserted(target: string, update: SteeringUpdate) {
     const queued = update.queuedTurnId;
     if (queued) {
@@ -82,12 +84,34 @@ export function useOriginalQueue({
     }
     setInsertions(previous => {
       const same = (row: SteeringUpdate) => row.turnId === target && Boolean(
-        (queued && row.queuedTurnId === queued) || (update.id && row.id === update.id)
-        || (update.messageId && row.messageId === update.messageId));
-      const prior = previous.find(same);
-      const next = { ...prior, ...update, turnId: target, messageId: update.messageId ?? prior?.messageId,
-        message: prior && !update.clientIngressId ? prior.message : update.message };
-      return prior ? previous.map(row => row === prior ? next : row) : [...previous, next];
+        (queued && row.queuedTurnId === queued)
+        || (update.messageId && row.messageId === update.messageId)
+        || (update.id && (row.id === update.id || row.clientIngressId === update.id))
+        || (update.clientIngressId && (row.clientIngressId === update.clientIngressId || row.id === update.clientIngressId)));
+      const matches = previous.filter(same);
+      const prior = matches[0];
+      const priorMessage = matches.map(row => row.message).find(text => text.trim()) ?? '';
+      const updateMessage = update.message.trim() ? update.message : '';
+      const priorImages = matches.map(row => row.images).find(imgs => imgs?.length);
+      const next: SteeringUpdate = {
+        ...prior,
+        ...update,
+        turnId: target,
+        id: prior?.id || update.id,
+        clientIngressId: update.clientIngressId ?? prior?.clientIngressId,
+        messageId: update.messageId ?? prior?.messageId,
+        queuedTurnId: queued ?? prior?.queuedTurnId,
+        message: updateMessage || priorMessage,
+        ...(update.images?.length ? { images: update.images } : priorImages?.length ? { images: priorImages } : {}),
+      };
+      if (!matches.length) return [...previous, next];
+      let replaced = false;
+      return previous.flatMap(row => {
+        if (!same(row)) return [row];
+        if (replaced) return [];
+        replaced = true;
+        return [next];
+      });
     });
   }
 
@@ -95,12 +119,23 @@ export function useOriginalQueue({
     const id = payload.client_ingress_id;
     if (typeof id !== 'string' || !id) return;
     const queued = typeof payload.queued_turn_id === 'string' ? payload.queued_turn_id : undefined;
-    const stored = queued && messageForTurn(queued);
+    const messageId = typeof payload.message_id === 'string' ? payload.message_id : undefined;
+    const stored = queued
+      ? messageForTurn(queued)
+      : latest.current.messages.find(row => row.role === 'user' && (
+        (messageId && row.id === messageId) || row.clientIngressId === id));
+    // Never substitute the delivery status string (`steerSent`) as user message text.
     const message = (typeof payload.message === 'string' && payload.message.trim())
-      || (stored && stored.text) || latest.current.turns.find(row => row.turnId === queued)?.preview
-      || t('loopx.original.steerSent');
-    inserted(target, { id, message, queuedTurnId: queued,
-      messageId: typeof payload.message_id === 'string' ? payload.message_id : undefined });
+      || (stored?.text?.trim() ? stored.text : '')
+      || (latest.current.turns.find(row => row.turnId === queued)?.preview?.trim() || '');
+    inserted(target, {
+      id,
+      clientIngressId: id,
+      message,
+      ...(stored?.images?.length ? { images: stored.images } : {}),
+      queuedTurnId: queued,
+      messageId,
+    });
   }
 
   async function change(turn: OriginalQueuedTurn, action: 'edit' | 'cancel' | 'steer', text?: string) {
@@ -158,9 +193,14 @@ export function useOriginalQueue({
     if (message.role !== 'user' || !id) return true;
     return !queuedIds.has(id) && !cancelled.has(id) && !(turnId && promoted.get(id) === turnId);
   });
-  const liveSteered = insertions.filter(update => update.turnId === turnId && !messages.some(message =>
-    message.role === 'user' && message.turnId === turnId && (message.id === update.messageId
-      || message.clientIngressId === update.id || (update.clientIngressId && message.clientIngressId === update.clientIngressId))));
+  const liveSteered = insertions.filter(update => update.turnId === turnId
+    && Boolean(update.message.trim() || update.images?.length)
+    && !visibleMessages.some(message =>
+      message.role === 'user' && (
+        (update.messageId && message.id === update.messageId)
+        || (message.turnId === turnId && (
+          message.clientIngressId === update.id
+          || (update.clientIngressId && message.clientIngressId === update.clientIngressId))))));
   const tray = (turns.length > 0 || error) && <OriginalQueueTray
     key={JSON.stringify([selected?.goalId, selected?.agentId, selected?.sessionId, selected?.instance,
       active, canReply, token, loopxApiPath('')])}
@@ -172,7 +212,7 @@ export function useOriginalQueue({
     steeringImages={!!steering?.images} busyTurnId={busy} error={error} readOnly={!canReply}
     messageForTurn={messageForTurn} onSteer={turn => { void change(turn, 'steer'); }}
     onEdit={(turn, text) => change(turn, 'edit', text)} onCancel={turn => { void change(turn, 'cancel'); }} />;
-  return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, promoted };
+  return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, insertions, promoted };
 }
 
 

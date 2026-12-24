@@ -1303,3 +1303,28 @@ test('single channels are one quiet line, and a batch that cannot say what it ho
   assert.equal(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }] }), null);
   assert.deepEqual(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }, { kind: 'person', text: '话' }] })!.parts, [{ kind: 'person', text: '话' }]);
 });
+
+test('same-turn turn.steered preserves chronological order, updates pre-steer tools in place, and emits one turn summary', () => {
+  seq = 0;
+  const tl = buildTimeline([
+    ev('turn.started', { text: 'Original prompt' }, 't1', '2026-10-10T00:00:00Z'),
+    ev('tool.start', { id: 'a', title: 'git status', kind: 'execute', status: 'in_progress' }, 't1', '2026-10-10T00:00:01Z'),
+    ev('turn.steered', { text: 'Check tests too' }, 't1', '2026-10-10T00:00:02Z'),
+    ev('tool.end', { id: 'a', status: 'completed' }, 't1', '2026-10-10T00:00:03Z'),
+    ev('tool.start', { id: 'b', title: 'npm test', kind: 'execute', status: 'in_progress' }, 't1', '2026-10-10T00:00:04Z'),
+    ev('tool.end', { id: 'b', status: 'completed' }, 't1', '2026-10-10T00:00:05Z'),
+    ev('message.delta', { text: 'All green.' }, 't1', '2026-10-10T00:00:06Z'),
+    ev('turn.done', {}, 't1', '2026-10-10T00:00:07Z'),
+  ]);
+  assert.deepEqual(
+    tl.items.map(item => item.kind === 'user' ? `user:${item.text}` : item.kind),
+    ['user:Original prompt', 'work', 'user:Check tests too', 'work', 'assistant', 'actions'],
+  );
+  const preWork = tl.items[1];
+  assert.ok(preWork?.kind === 'work');
+  assert.equal(preWork.steps[0]?.status, 'completed');
+  const postWork = tl.items[3];
+  assert.ok(postWork?.kind === 'work');
+  assert.deepEqual(postWork.steps.map(s => s.title), ['npm test']);
+  assert.equal(tl.items.filter(item => item.kind === 'actions').length, 1);
+});

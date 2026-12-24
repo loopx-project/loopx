@@ -177,6 +177,28 @@ export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null
   }));
 }
 
+export interface ManagerTurnSteer {
+  eventId?: string;
+  clientIngressId?: string;
+  messageId?: string;
+  queuedTurnId?: string;
+  message?: string;
+  createdAt?: string;
+}
+
+export interface ManagerTurnSegment {
+  steps: string[];
+  workSteps: ManagerWorkStep[];
+  earlierSteps?: boolean;
+  answer: string;
+  steered: ManagerTurnSteer;
+}
+
+export interface ManagerWorkSegment {
+  steps: ManagerWorkStep[];
+  steered?: ManagerTurnSteer;
+}
+
 export interface ManagerTurn {
   turnId: string;
   eventsPath: string;
@@ -185,6 +207,8 @@ export interface ManagerTurn {
   startedAt?: string;
   /** Local ISO timestamp when the turn reached a terminal or idle state. */
   endedAt?: string | null;
+  /** Prior live segments sealed by `turn.steered` events in SSE arrival order. */
+  segments?: ManagerTurnSegment[];
   /** Activity step labels in arrival order; the last one may still be running. */
   steps: string[];
   /** Bounded live-only Core step details; stored history remains authoritative. */
@@ -194,6 +218,107 @@ export interface ManagerTurn {
   /** The answer text accumulated from answer.delta events. */
   answer: string;
   error: string | null;
+}
+
+export interface SteeredInputLike {
+  id?: string;
+  clientIngressId?: string;
+  messageId?: string;
+  queuedTurnId?: string;
+  message?: string;
+  images?: ChatImage[];
+  turnId?: string | null;
+}
+
+function readTurnSteer(event: ManagerEvent): ManagerTurnSteer {
+  const payload = event.payload ?? {};
+  return {
+    ...(event.id ? { eventId: event.id } : {}),
+    ...(typeof payload.client_ingress_id === 'string' && payload.client_ingress_id
+      ? { clientIngressId: payload.client_ingress_id } : {}),
+    ...(typeof payload.message_id === 'string' && payload.message_id
+      ? { messageId: payload.message_id } : {}),
+    ...(typeof payload.queued_turn_id === 'string' && payload.queued_turn_id
+      ? { queuedTurnId: payload.queued_turn_id } : {}),
+    ...(typeof payload.message === 'string' && payload.message.trim()
+      ? { message: payload.message } : {}),
+    ...(event.createdAt ? { createdAt: event.createdAt } : {}),
+  };
+}
+
+export function sameTurnSteer(a: ManagerTurnSteer, b: ManagerTurnSteer): boolean {
+  if (a.clientIngressId && b.clientIngressId) return a.clientIngressId === b.clientIngressId;
+  if (a.messageId && b.messageId) return a.messageId === b.messageId;
+  if (a.queuedTurnId && b.queuedTurnId) return a.queuedTurnId === b.queuedTurnId;
+  if (a.eventId && b.eventId) return a.eventId === b.eventId;
+  return false;
+}
+
+function mergeTurnSteer(existing: ManagerTurnSteer, incoming: ManagerTurnSteer): ManagerTurnSteer {
+  return {
+    ...(existing.eventId || incoming.eventId ? { eventId: existing.eventId || incoming.eventId } : {}),
+    ...(existing.clientIngressId || incoming.clientIngressId ? { clientIngressId: existing.clientIngressId || incoming.clientIngressId } : {}),
+    ...(existing.messageId || incoming.messageId ? { messageId: existing.messageId || incoming.messageId } : {}),
+    ...(existing.queuedTurnId || incoming.queuedTurnId ? { queuedTurnId: existing.queuedTurnId || incoming.queuedTurnId } : {}),
+    ...(existing.message?.trim() ? { message: existing.message } : incoming.message?.trim() ? { message: incoming.message } : {}),
+    ...(existing.createdAt || incoming.createdAt ? { createdAt: existing.createdAt || incoming.createdAt } : {}),
+  };
+}
+
+export function isSteeredManagerMessage(
+  message: Pick<ManagerMessage, 'role' | 'origin' | 'clientIngressId' | 'id' | 'turnId'>,
+  promoted?: ReadonlySet<string> | ReadonlyMap<string, string>,
+): boolean {
+  return message.role === 'user'
+    && message.origin !== 'native_loopx'
+    && Boolean(
+      message.clientIngressId
+      || message.id.startsWith('steer-')
+      || (message.turnId && promoted?.has(message.turnId)),
+    );
+}
+
+/** True when a persisted user message matches a `turn.steered` SSE marker. */
+export function matchesSteeredMessage(message: ManagerMessage, steer: ManagerTurnSteer): boolean {
+  if (message.role !== 'user') return false;
+  if (steer.messageId && message.id === steer.messageId) return true;
+  if (steer.clientIngressId && message.clientIngressId === steer.clientIngressId) return true;
+  if (steer.queuedTurnId && message.turnId === steer.queuedTurnId) return true;
+  return false;
+}
+
+/** True when an optimistic/HTTP steering receipt matches a `turn.steered` SSE marker. */
+export function matchesSteeredUpdate(update: SteeredInputLike, steer: ManagerTurnSteer): boolean {
+  if (steer.clientIngressId && (update.clientIngressId === steer.clientIngressId || update.id === steer.clientIngressId)) return true;
+  if (steer.messageId && update.messageId === steer.messageId) return true;
+  if (steer.queuedTurnId && update.queuedTurnId === steer.queuedTurnId) return true;
+  return false;
+}
+
+/**
+ * Hydrate a `turn.steered` marker from stored history, then optimistic receipts, then inline
+ * payload. Never fabricates a delivery status string as user message content.
+ */
+export function resolveSteeredDisplay(
+  steer: ManagerTurnSteer,
+  messages: readonly ManagerMessage[],
+  updates: readonly SteeredInputLike[],
+): { key: string; steerId?: string; text: string; images?: ChatImage[]; hasContent: boolean } {
+  const stored = messages.find(message => matchesSteeredMessage(message, steer));
+  const local = updates.find(update => matchesSteeredUpdate(update, steer));
+  const steerId = steer.clientIngressId || local?.clientIngressId || local?.id || steer.messageId || steer.queuedTurnId || steer.eventId;
+  const images = stored?.images?.length ? stored.images : local?.images;
+  const text = (stored?.text?.trim() ? stored.text : '')
+    || (local?.message?.trim() ? local.message : '')
+    || (steer.message?.trim() ? steer.message : '');
+  const hasContent = Boolean(text || images?.length);
+  return {
+    key: steer.messageId || steer.clientIngressId || steer.queuedTurnId || steer.eventId || local?.id || 'steer',
+    ...(steerId ? { steerId } : {}),
+    text,
+    ...(images?.length ? { images } : {}),
+    hasContent,
+  };
 }
 
 export class ManagerError extends Error {
@@ -1297,6 +1422,33 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       // supplies the original start rather than the time the page opened.
       return event.createdAt && (!turn.startedAt || Date.parse(event.createdAt) < Date.parse(turn.startedAt))
         ? { ...turn, startedAt: event.createdAt } : turn;
+    case 'turn.steered': {
+      const steer = readTurnSteer(event);
+      const prior = turn.segments ?? [];
+      const existingIndex = prior.findIndex(segment => sameTurnSteer(segment.steered, steer));
+      if (existingIndex !== -1) {
+        const merged = mergeTurnSteer(prior[existingIndex]!.steered, steer);
+        return {
+          ...turn,
+          segments: prior.map((segment, index) => index === existingIndex ? { ...segment, steered: merged } : segment),
+        };
+      }
+      const sealed: ManagerTurnSegment = {
+        steps: turn.steps,
+        workSteps: turn.workSteps ?? [],
+        ...(turn.earlierSteps ? { earlierSteps: true } : {}),
+        answer: turn.answer,
+        steered: steer,
+      };
+      return {
+        ...turn,
+        segments: [...prior, sealed],
+        steps: [],
+        workSteps: [],
+        earlierSteps: undefined,
+        answer: '',
+      };
+    }
     case 'agent.phase': {
       const label = typeof payload.label === 'string' ? payload.label : '';
 
@@ -1305,11 +1457,50 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       // A distinct action separates a visible progress note from the next
       // answer. A status update or a chunk of tool output does not.
       if (!payload.step) return { ...turn, steps };
-      const actions = new Map(turn.workSteps?.map(step => [step.id, step]));
       const workWindow = new WorkStepWindow(LIVE_WORK_LIMIT, turn.workWindow);
+      const priorSegments = turn.segments;
+      if (!priorSegments?.length) {
+        const actions = new Map(turn.workSteps?.map(step => [step.id, step]));
+        const inserted = recordManagerWorkStep(actions, payload.step, turn.answer, workWindow);
+        return {
+          ...turn, steps, workSteps: [...actions.values()], workWindow,
+          answer: inserted ? '' : turn.answer,
+          ...(workWindow.partial ? { earlierSteps: true } : {}),
+        };
+      }
+      // Share one retention window across all segments so updates to a step that started
+      // before a steer stay in its original segment without cutting the post-steer answer.
+      const owner = new Map<string, number>();
+      const actions = new Map<string, ManagerWorkStep>();
+      priorSegments.forEach((segment, index) => {
+        for (const step of segment.workSteps) {
+          owner.set(step.id, index);
+          actions.set(step.id, step);
+        }
+      });
+      for (const step of turn.workSteps ?? []) {
+        owner.set(step.id, -1);
+        actions.set(step.id, step);
+      }
       const inserted = recordManagerWorkStep(actions, payload.step, turn.answer, workWindow);
+      const nextBuckets: ManagerWorkStep[][] = priorSegments.map(() => []);
+      const nextActive: ManagerWorkStep[] = [];
+      for (const step of actions.values()) {
+        const bucket = owner.get(step.id) ?? -1;
+        if (bucket >= 0 && bucket < nextBuckets.length) nextBuckets[bucket]!.push(step);
+        else nextActive.push(step);
+      }
+      const segments = priorSegments.map((segment, index) => ({
+        ...segment,
+        workSteps: nextBuckets[index]!,
+        ...(workWindow.partial && nextBuckets[index]!.length < segment.workSteps.length ? { earlierSteps: true } : {}),
+      }));
       return {
-        ...turn, steps, workSteps: [...actions.values()], workWindow,
+        ...turn,
+        segments,
+        steps,
+        workSteps: nextActive,
+        workWindow,
         answer: inserted ? '' : turn.answer,
         ...(workWindow.partial ? { earlierSteps: true } : {}),
       };
@@ -1323,13 +1514,13 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const response = payload.response as { message?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
       return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, answer }
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined, answer }
         : { ...turn, answer };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined };
     case 'turn.failed':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }
@@ -1349,6 +1540,8 @@ const TERMINAL_KINDS = new Set(['turn.completed', 'turn.failed', 'turn.interrupt
 export async function readManagerWork(token: string | undefined, sessionId: string, turnId: string, signal: AbortSignal) {
   const path = buildManagerTurnEventsPath(sessionId, turnId);
   const actions = new Map<string, ManagerWorkStep>();
+  const stepSegment = new Map<string, number>();
+  const steers: ManagerTurnSteer[] = [];
   let startedAt: string | undefined;
   let endedAt: string | undefined;
   let completed = false;
@@ -1357,18 +1550,19 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   let sawStructuredStep = false;
   let summary: ManagerEvent['stepOutcomes'];
   let pending = '';
-  const legacyPhases: Array<{ title: string; count: number }> = [];
+  const legacyPhases: Array<{ title: string; count: number; segment: number }> = [];
   const pushLegacyPhase = (rawLabel: string) => {
     const clean = rawLabel.trim().replace(/\s+/g, ' ');
     const key = clean.replace(/[.。…]+$/g, '').trim().toLowerCase();
     if (!key || STEWARD_NOISE_STATUS_LABELS.has(key)) return;
     const title = stripStewardStatusActorPrefix(clean).slice(0, 160);
     if (!title) return;
+    const segment = steers.length;
     const last = legacyPhases.at(-1);
-    if (last && last.title === title) {
+    if (last && last.segment === segment && last.title === title) {
       last.count += 1;
     } else if (legacyPhases.length < LIVE_WORK_LIMIT) {
-      legacyPhases.push({ title, count: 1 });
+      legacyPhases.push({ title, count: 1, segment });
     }
   };
   const workWindow = new WorkStepWindow(2048);
@@ -1377,6 +1571,18 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
     onEvent(event) {
       if (signal.aborted) return;
       if (event.kind === 'turn.started') startedAt ??= event.createdAt;
+      if (event.kind === 'turn.steered') {
+        const steer = readTurnSteer(event);
+        const existingIndex = steers.findIndex(prior => sameTurnSteer(prior, steer));
+        if (existingIndex !== -1) {
+          steers[existingIndex] = mergeTurnSteer(steers[existingIndex]!, steer);
+          return;
+        }
+        steers.push(steer);
+        // Pre-steer prose belongs before the steered user message, never to a post-steer step.
+        pending = '';
+        return;
+      }
       if (event.kind === 'answer.delta' && typeof event.payload.text === 'string') {
         const remaining = WORK_NOTE_LIMIT + 1 - pending.length;
         if (remaining > 0) pending += event.payload.text.slice(0, remaining);
@@ -1385,10 +1591,14 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
       if (event.kind === 'agent.phase') {
         if (event.payload.step && typeof event.payload.step === 'object') {
           sawStructuredStep = true;
+          const rawId = (event.payload.step as Record<string, unknown>).id;
+          const stepId = typeof rawId === 'string' ? rawId : '';
+          const existed = stepId !== '' && actions.has(stepId);
           if (recordManagerWorkStep(actions, event.payload.step, pending, workWindow)) {
             if (pending.length > WORK_NOTE_LIMIT) partial = true;
             pending = '';
           }
+          if (!existed && stepId !== '' && actions.has(stepId)) stepSegment.set(stepId, steers.length);
         } else if (!sawStructuredStep && typeof event.payload.label === 'string') {
           pushLegacyPhase(event.payload.label);
         }
@@ -1406,20 +1616,30 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   if (!completed || signal.aborted) throw new Error('Incomplete turn history');
   if (!sawStructuredStep && !actions.size && !summary?.count && legacyPhases.length > 0) {
     legacyPhases.forEach((entry, index) => {
+      const id = `phase-${index + 1}`;
       recordManagerWorkStep(actions, {
-        id: `phase-${index + 1}`,
+        id,
         kind: 'tool',
         state: terminalKind === 'turn.failed' && index === legacyPhases.length - 1 ? 'failed' : 'completed',
         title: entry.title,
         ...(entry.count > 1 ? { count: entry.count } : {}),
       }, '', workWindow);
+      if (actions.has(id)) stepSegment.set(id, entry.segment);
     });
   }
   const steps = [...actions.values()];
+  const segments: ManagerWorkSegment[] | undefined = steers.length > 0
+    ? Array.from({ length: steers.length + 1 }, (_, index) => ({
+        steps: steps.filter(step => (stepSegment.get(step.id) ?? 0) === index),
+        ...(index < steers.length ? { steered: steers[index]! } : {}),
+      }))
+    : undefined;
   const commandsAndTools = workActions(steps);
   if (steps.length || !summary?.count) summary = undefined;
   return {
-    steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
+    steps,
+    ...(segments ? { segments } : {}),
+    partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
     count: summary?.count ?? commandsAndTools.length,
     failed: summary?.failed ?? commandsAndTools.filter(step => step.state === 'failed').length,
   };
