@@ -71,9 +71,8 @@ _LAZY_STATUS_EXPORTS = {
 
 
 def _lazy_export(name: str) -> Any:
-    existing = globals().get(name)
-    if existing is not None:
-        return existing
+    if name in globals():
+        return globals()[name]
     target = _LAZY_STATUS_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

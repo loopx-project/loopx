@@ -40,3 +40,32 @@ def test_display_report_value_reexport_parity_and_identity_preservation() -> Non
     assert contract.display_report_value is paths.display_report_value
     sample = {"goal_id": "demo-goal", "items": [{"path": "docs/readme.md"}]}
     assert paths.display_report_value(sample) == sample
+
+
+def test_lazy_export_preserves_explicit_none_binding_without_restoring_checker(monkeypatch) -> None:
+    import pytest
+    from loopx import contract
+    from loopx.cli_commands import status as status_cli
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("underlying check_contract must not be called")
+
+    monkeypatch.setattr(contract, "check_contract", _boom)
+    # 1. Explicit None binding must stay None (never replaced with underlying checker).
+    monkeypatch.setattr(status_cli, "check_contract", None, raising=False)
+    assert status_cli._lazy_export("check_contract") is None
+    assert status_cli.check_contract is None
+
+    # 2. Explicit callable replacement is returned directly.
+    calls: list[str] = []
+    replacement = lambda *a, **kw: calls.append("called") or {"ok": True}
+    monkeypatch.setattr(status_cli, "check_contract", replacement, raising=False)
+    assert status_cli._lazy_export("check_contract") is replacement
+    assert status_cli.check_contract() == {"ok": True}
+    assert calls == ["called"]
+
+    # 3. Unbound name resolves lazily from target module.
+    monkeypatch.delattr(status_cli, "check_contract", raising=False)
+    assert status_cli._lazy_export("check_contract") is _boom
+    with pytest.raises(AssertionError, match="must not be called"):
+        status_cli.check_contract()
