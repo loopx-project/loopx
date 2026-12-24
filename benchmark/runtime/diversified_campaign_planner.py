@@ -180,29 +180,27 @@ def plan_diversified_campaign(
         (selection.get("coverage_summary") or {}).get("regression_sentinel_included", False)
     )
 
-    catalog_metrics: dict[str, Mapping[str, Any]] = {}
-    for raw_case in catalog.get("cases") or []:
-        if isinstance(raw_case, Mapping):
-            b_id = raw_case.get("benchmark_id")
-            c_id = raw_case.get("case_id")
-            pm = raw_case.get("primary_metric")
-            if isinstance(b_id, str) and isinstance(c_id, str) and isinstance(pm, Mapping):
-                catalog_metrics[f"{b_id}:{c_id}"] = pm
-
     abba_schedule: list[dict[str, Any]] = []
     if budget_tier != "smoke":
         block_active_seconds = min_active * len(ABBA_SLOT_SEQUENCE)
         block_index = 0
         for case in selected_cases:
             case_key = str(case["case_key"])
-            pm = catalog_metrics.get(case_key) or {}
-            pm_name = str(pm["name"]) if isinstance(pm.get("name"), str) else None
+            raw_pm = case.get("primary_metric")
+            pm = raw_pm if isinstance(raw_pm, Mapping) else {}
+            raw_pm_name = pm.get("name")
+            pm_name = raw_pm_name.strip() if isinstance(raw_pm_name, str) and raw_pm_name.strip() else None
             hib = pm.get("higher_is_better")
             score_polarity = (
                 "higher_is_better"
                 if hib is True
                 else ("lower_is_better" if hib is False else None)
             )
+            if effective_formal_abba and (pm_name is None or score_polarity is None):
+                raise ValueError(
+                    f"missing_primary_metric_or_score_polarity: selected formal case {case_key} "
+                    "must declare primary_metric.name and boolean primary_metric.higher_is_better"
+                )
             for factor_id in factor_tuple:
                 block_index += 1
                 abba_schedule.append(

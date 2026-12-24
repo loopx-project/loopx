@@ -324,3 +324,49 @@ def test_short_and_medium_tiers_align_top_level_formal_abba_with_diagnostic_bloc
     assert med_8h["formal_abba"] is False
     assert all(b["formal_eligible_policy"] == "diagnostic_only" for b in med_8h["abba_schedule"])
 
+
+def test_whitespace_padded_catalog_ids_preserve_primary_metric_and_score_polarity(tmp_path: Path) -> None:
+    catalog = json.loads(json.dumps(load_golden_cases_catalog()))
+    padded_found = False
+    for raw_case in catalog["cases"]:
+        if raw_case.get("case_id") == "vliw_kernel_optimization":
+            raw_case["benchmark_id"] = " edgebench "
+            raw_case["case_id"] = "vliw_kernel_optimization "
+            padded_found = True
+    assert padded_found is True
+
+    cat_path = tmp_path / "padded-catalog.json"
+    cat_path.write_text(json.dumps(catalog), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.diversified_campaign_planner",
+            "--catalog-json",
+            str(cat_path),
+            "--budget-tier",
+            "long_horizon",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    plan = json.loads(proc.stdout)
+    assert plan["formal_abba"] is True
+    vliw_blocks = [
+        b for b in plan["abba_schedule"] if b["case_key"] == "edgebench:vliw_kernel_optimization"
+    ]
+    assert len(vliw_blocks) == 4
+    assert all(b["primary_metric_name"] == "best_score" for b in vliw_blocks)
+    assert all(b["score_polarity"] == "lower_is_better" for b in vliw_blocks)
+    assert all(b["primary_metric_name"] is not None and b["score_polarity"] is not None for b in plan["abba_schedule"])
+
+    # Formal plan must fail closed if primary_metric direction is missing on a selected case.
+    broken_catalog = json.loads(json.dumps(load_golden_cases_catalog()))
+    for raw_case in broken_catalog["cases"]:
+        if raw_case.get("case_id") == "vliw_kernel_optimization":
+            raw_case["primary_metric"] = {"name": "best_score"}
+    with pytest.raises(ValueError, match=r"primary_metric requires.*higher_is_better"):
+        plan_diversified_campaign(broken_catalog, budget_tier="long_horizon", formal_abba=True)
