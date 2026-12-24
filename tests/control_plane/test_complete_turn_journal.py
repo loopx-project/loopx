@@ -321,3 +321,80 @@ def test_managed_retry_reads_complete_source_with_original_numbers(complete_jour
     plan["work_contract"]["future_measurements"][2] += 1
     with pytest.raises(ValueError, match="work_contract_invalid"):
         decide()
+
+
+def test_journal_store_rejects_path_traversal_symlinks_and_invalid_controller_locators(
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.turn_driver import journal_store as js
+
+    key = "sha256:" + "a" * 64
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+
+    # turn_journal_path must reject path traversal / invalid goal_id segments.
+    for bad_goal in ("", "..", "../escaped", "a/b", "/abs"):
+        with pytest.raises(ValueError):
+            js.turn_journal_path(tmp_path, goal_id=bad_goal, turn_key=key)
+
+    # load_turn_journal must fail closed on live symlinks, dangling symlinks, and directories.
+    outside = tmp_path / "outside-journal.json"
+    outside.write_text(
+        json.dumps({"schema_version": js.LOOPX_TURN_JOURNAL_SCHEMA_VERSION, "goal_id": "other"}),
+        encoding="utf-8",
+    )
+    jpath = js.turn_journal_path(tmp_path, goal_id="goal-a", turn_key=key)
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.symlink_to(outside)
+    with pytest.raises(ValueError, match="regular file"):
+        js.load_turn_journal(jpath)
+    # _turn_journal_goal_route also rejects symlinked journal leaves.
+    assert js._turn_journal_goal_route(jpath) is None
+    outside.unlink()
+    with pytest.raises(ValueError, match="regular file"):
+        js.load_turn_journal(jpath)
+    jpath.unlink()
+    jpath.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        js.load_turn_journal(jpath)
+    jpath.rmdir()
+    assert js.load_turn_journal(jpath) is None
+
+    # find_controller_turn and remember_controller_turn fail closed on symlinks and invalid payloads.
+    locator = js._controller_turn_locator("sess-1")
+    locator.parent.mkdir(parents=True, exist_ok=True)
+    outside_loc = tmp_path / "outside-loc.json"
+    outside_loc.write_text(
+        json.dumps({"goal_id": "goal-a", "agent_id": "agent-a", "turn_key": key}),
+        encoding="utf-8",
+    )
+    locator.symlink_to(outside_loc)
+    with pytest.raises(ValueError, match="regular file"):
+        js.find_controller_turn("sess-1")
+    with pytest.raises(ValueError, match="regular file"):
+        js.remember_controller_turn(jpath, "sess-1", goal_id="goal-a", agent_id="agent-a", turn_key=key)
+    assert locator.is_symlink() and outside_loc.exists()
+    outside_loc.unlink()
+    with pytest.raises(ValueError, match="regular file"):
+        js.find_controller_turn("sess-1")
+    locator.unlink()
+
+    # Invalid locator fields (path-traversal goal_id, bad turn_key, oversized file) fail closed.
+    for bad_payload in (
+        {"goal_id": "../escape", "agent_id": "agent-a", "turn_key": key},
+        {"goal_id": "goal-a", "agent_id": "agent-a", "turn_key": "not-a-turn-key"},
+    ):
+        locator.write_text(json.dumps(bad_payload), encoding="utf-8")
+        with pytest.raises(ValueError, match="locator is invalid"):
+            js.find_controller_turn("sess-1")
+    locator.write_text("x" * 4097, encoding="utf-8")
+    with pytest.raises(ValueError, match="locator is invalid"):
+        js.find_controller_turn("sess-1")
+    locator.unlink()
+
+    # Valid roundtrip still succeeds.
+    js.remember_controller_turn(jpath, "sess-1", goal_id="goal-a", agent_id="agent-a", turn_key=key)
+    assert js.find_controller_turn("sess-1") == {
+        "goal_id": "goal-a",
+        "agent_id": "agent-a",
+        "turn_key": key,
+    }

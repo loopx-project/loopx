@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
+import errno
 import json
 import hashlib
 import os
 import re
+import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_cross_runtime_file_lock, write_json_atomic
+from ...paths import validate_goal_id_path_segment
 from ...release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION, installed_source_runtime_identity
 from ..coordination.shadow_management import (
     runtime_artifact_lock_target,
@@ -37,17 +40,50 @@ LOOPX_TURN_JOURNAL_SCHEMA_VERSION = "loopx_turn_journal_v0"
 TURN_KEY_RE = re.compile(r"^sha256:(?P<digest>[0-9a-f]{64})$")
 
 
+def _require_regular_journal_path(path: Path, *, label: str) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"{label} must be a regular file")
+
+
+def _open_regular_journal_stream(path: Path, *, label: str) -> BinaryIO:
+    _require_regular_journal_path(path, label=label)
+    if os.name == "nt":
+        stream = open_binary_read_sharing_delete(path)
+        try:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(f"{label} must be a regular file")
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{label} must be a regular file") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def turn_journal_path(runtime_root: Path, *, goal_id: str, turn_key: str) -> Path:
+    safe_goal_id = validate_goal_id_path_segment(goal_id)
     match = TURN_KEY_RE.fullmatch(turn_key)
     if not match:
         raise ValueError("turn_key must be a sha256 digest")
-    return runtime_root / "goals" / goal_id / "turns" / f"{match.group('digest')}.json"
+    return runtime_root / "goals" / safe_goal_id / "turns" / f"{match.group('digest')}.json"
 
 
 def load_turn_journal(path: Path) -> dict[str, Any] | None:
     """Read one published snapshot while allowing the writer to replace it."""
     try:
-        with open_binary_read_sharing_delete(path) as stream:
+        with _open_regular_journal_stream(path, label="LoopX Turn journal path") as stream:
             data = stream.read()
     except FileNotFoundError:
         return None
@@ -70,26 +106,49 @@ def remember_controller_turn(
     journal_path: Path, session_id: str, *, goal_id: str, agent_id: str, turn_key: str,
 ) -> None:
     """Index only a previously published native Controller observation."""
+    safe_goal_id = validate_goal_id_path_segment(goal_id)
+    if (
+        not isinstance(session_id, str) or not session_id
+        or not isinstance(agent_id, str) or not agent_id
+        or not isinstance(turn_key, str) or not TURN_KEY_RE.fullmatch(turn_key)
+    ):
+        raise ValueError("Original Controller Turn locator is invalid")
     route = _turn_journal_goal_route(journal_path)
-    if route is None or route[1] != goal_id:
+    if route is None or route[1] != safe_goal_id:
         raise ValueError("Original Controller Turn route is invalid")
+    locator = _controller_turn_locator(session_id)
     with turn_runtime_artifact_mutation(journal_path):
+        _require_regular_journal_path(locator, label="Original Controller Turn locator")
         write_json_atomic(
-            _controller_turn_locator(session_id),
-            {"goal_id": goal_id, "agent_id": agent_id, "turn_key": turn_key},
+            locator,
+            {"goal_id": safe_goal_id, "agent_id": agent_id, "turn_key": turn_key},
             directory_mode=0o700, fsync_directory=True,
         )
 
 
 def find_controller_turn(session_id: str) -> dict[str, str] | None:
+    if not isinstance(session_id, str) or not session_id:
+        return None
     try:
-        with open_binary_read_sharing_delete(_controller_turn_locator(session_id)) as stream:
-            record = json.loads(stream.read(4096).decode("utf-8"))
+        with _open_regular_journal_stream(
+            _controller_turn_locator(session_id),
+            label="Original Controller Turn locator",
+        ) as stream:
+            raw = stream.read(4097)
     except FileNotFoundError:
         return None
-    if (not isinstance(record, dict) or set(record) != {"goal_id", "agent_id", "turn_key"}
-            or not all(isinstance(value, str) and value for value in record.values())):
+    if len(raw) > 4096:
         raise ValueError("Original Controller Turn locator is invalid")
+    record = json.loads(raw.decode("utf-8"))
+    if (not isinstance(record, dict) or set(record) != {"goal_id", "agent_id", "turn_key"}
+            or not all(isinstance(value, str) and value for value in record.values())
+            or not TURN_KEY_RE.fullmatch(record["turn_key"])):
+        raise ValueError("Original Controller Turn locator is invalid")
+    try:
+        if validate_goal_id_path_segment(record["goal_id"]) != record["goal_id"]:
+            raise ValueError("Original Controller Turn locator is invalid")
+    except ValueError as exc:
+        raise ValueError("Original Controller Turn locator is invalid") from exc
     return record
 
 
@@ -248,7 +307,10 @@ def journal_committed_effect_id(journal: Mapping[str, Any]) -> str | None:
 
 
 def _turn_journal_goal_route(path: Path) -> tuple[Path, str] | None:
-    resolved = path.expanduser().resolve()
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        return None
+    resolved = expanded.parent.resolve() / expanded.name
     turns_dir = resolved.parent
     goal_dir = turns_dir.parent
     goals_dir = goal_dir.parent
