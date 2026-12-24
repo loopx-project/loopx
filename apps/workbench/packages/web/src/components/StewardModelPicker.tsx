@@ -4,7 +4,13 @@ import { t } from '../i18n';
 import {
   bridgeExecutorOptions,
   bridgeModels,
+  invalidateStewardModelCache,
+  parseStewardDefaultsChangedDetail,
+  parseStewardDefaultsChangedStorage,
+  peekBridgeModels,
+  peekStewardModel,
   STEWARD_EXECUTOR_SCHEMA_V1,
+  stewardDefaultsChanged,
   type ModelChoice as StewardModelChoice,
   readStewardModel,
   saveStewardModel,
@@ -14,7 +20,7 @@ import {
 import { getLoopxHostId } from '../loopx/host-url';
 import { useIsNarrow } from '../hooks';
 import { EFFORT_LABELS } from '../permissions';
-import { IconCheck, IconChevron, IconChevronRight, IconEffortGauge, IconRefresh } from './icons';
+import { IconCheck, IconChevron, IconChevronRight, IconEffortGauge, IconRefresh, IconSearch } from './icons';
 import { EffortSlider } from './EffortSlider';
 import { Popover } from './Popover';
 
@@ -94,6 +100,8 @@ export function visibleStewardExecutors<T extends Pick<ExecutorOption, 'value' |
  * Compact Steward composer control. Machine defaults remain the source of truth for future
  * turns; Codex managed sessions can additionally apply model/effort to the current session.
  */
+const RECENT_REVISION_MS = 10_000;
+
 export function StewardModelPicker({
   token,
   hostId = getLoopxHostId(),
@@ -108,49 +116,159 @@ export function StewardModelPicker({
   onSavingChange,
   sessionSelection,
 }: Props) {
-  const [source, setSource] = useState<Settings | null>(null);
+  const sessionSelectionRef = useRef(sessionSelection);
+  sessionSelectionRef.current = sessionSelection;
+  const [source, setSource] = useState<Settings | null>(() => {
+    const cached = peekStewardModel(token, hostId);
+    return cached && knownSchema(cached.snapshot) ? cached.snapshot : null;
+  });
   const [executors, setExecutors] = useState<ExecutorOption[]>([]);
-  const [catalogs, setCatalogs] = useState<Record<string, ModelRow[]>>({});
+  const [catalogs, setCatalogs] = useState<Record<string, ModelRow[]>>(() => {
+    const cachedSource = peekStewardModel(token, hostId);
+    const validSource = cachedSource && knownSchema(cachedSource.snapshot) ? cachedSource.snapshot : null;
+    const endpoint = text(sessionSelection?.endpoint) || validSource?.config.executor_endpoint || '';
+    const cachedModels = endpoint ? peekBridgeModels(token, hostId, endpoint, projectRef) : null;
+    return endpoint && cachedModels ? { [endpoint]: cachedModels } : {};
+  });
   const [loadingEndpoint, setLoadingEndpoint] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [refresh, setRefresh] = useState<'pending' | 'failed' | null>(null);
+  const [refreshQuiet, setRefreshQuiet] = useState(false);
+  const [initialFailed, setInitialFailed] = useState(false);
   const [error, setError] = useState('');
   const [modelsError, setModelsError] = useState('');
   const [status, setStatus] = useState('');
   const [showModels, setShowModels] = useState(false);
+  const [query, setQuery] = useState('');
   const [preview, setPreview] = useState<string | null>();
   const narrow = useIsNarrow();
   const discovery = useRef<AbortController>();
+  const discoveryEndpoint = useRef<string | null>(null);
+  const discoveryPromise = useRef<Promise<ModelRow[] | undefined> | null>(null);
   const revision = useRef<AbortController>();
+  const revisionSeq = useRef(0);
+  const revisionKind = useRef<'initial' | 'open' | 'event' | null>(null);
+  const revisionPendingRef = useRef(false);
+  const lastFetchedAtRef = useRef<number>(peekStewardModel(token, hostId)?.storedAt ?? 0);
   const action = useRef<AbortController>();
   const standalone = adapters === undefined;
+
+  const refreshDefaults = useCallback((mode: 'initial' | 'open' | 'event') => {
+    revision.current?.abort();
+    const controller = revision.current = new AbortController();
+    const seq = ++revisionSeq.current;
+    revisionKind.current = mode;
+    if (mode === 'event') invalidateStewardModelCache(hostId);
+    if (mode === 'open') {
+      revisionPendingRef.current = true;
+      const recent = lastFetchedAtRef.current > 0 && (Date.now() - lastFetchedAtRef.current < RECENT_REVISION_MS);
+      setRefreshQuiet(recent);
+      setRefresh('pending');
+    } else {
+      setRefreshQuiet(false);
+    }
+    const forceRefresh = mode === 'open' || mode === 'event';
+    void readStewardModel(token, hostId, controller.signal, forceRefresh ? { forceRefresh: true } : undefined).then(latest => {
+      if (controller.signal.aborted || revisionSeq.current !== seq) return;
+      if (!knownSchema(latest)) {
+        if (mode === 'open') throw new Error('Unknown schema');
+        if (revision.current === controller) { revision.current = undefined; revisionKind.current = null; }
+        return;
+      }
+      if (revision.current === controller) { revision.current = undefined; revisionKind.current = null; }
+      lastFetchedAtRef.current = Date.now();
+      setInitialFailed(false);
+      setSource(latest);
+      if (mode === 'open' || mode === 'event' || revisionPendingRef.current) {
+        revisionPendingRef.current = false;
+        setRefreshQuiet(false);
+        setRefresh(null);
+        if (mode === 'event') {
+          setError(prev => prev === t('loopx.stewardModel.revisionRefreshFailed') ? '' : prev);
+        }
+      }
+    }).catch(() => {
+      if (controller.signal.aborted || revisionSeq.current !== seq) return;
+      if (revision.current === controller) { revision.current = undefined; revisionKind.current = null; }
+      if (mode === 'initial') setInitialFailed(true);
+      if (mode === 'open' || revisionPendingRef.current) {
+        revisionPendingRef.current = false;
+        setRefreshQuiet(false);
+        setRefresh('failed');
+        setError(t('loopx.stewardModel.revisionRefreshFailed'));
+      }
+    });
+  }, [token, hostId]);
 
   useLayoutEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    setSource(null);
+    const cached = peekStewardModel(token, hostId);
+    const validSource = cached && knownSchema(cached.snapshot) ? cached.snapshot : null;
+    lastFetchedAtRef.current = validSource ? cached!.storedAt : 0;
+    setInitialFailed(false);
+    setSource(validSource);
     setExecutors([]);
-    setCatalogs({});
+    const initialEndpoint = text(sessionSelectionRef.current?.endpoint) || validSource?.config.executor_endpoint || '';
+    const cachedModels = initialEndpoint ? peekBridgeModels(token, hostId, initialEndpoint, projectRef) : null;
+    setCatalogs(initialEndpoint && cachedModels ? { [initialEndpoint]: cachedModels } : {});
     setModelsError('');
     setLoadingEndpoint(null);
-    void readStewardModel(token, hostId, signal).then(data => {
-      if (!signal.aborted && knownSchema(data)) setSource(data);
-    }).catch(() => {}); // Older cores can still open and send without a picker.
+    discoveryEndpoint.current = null;
+    discoveryPromise.current = null;
+    refreshDefaults('initial'); // Older cores can still open and send without a picker.
     if (standalone && editable) void bridgeExecutorOptions(token, hostId, signal, localManager).then(rows => {
       if (!signal.aborted) setExecutors(rows);
     }).catch(() => {});
-    return () => { controller.abort(); discovery.current?.abort(); };
-  }, [token, hostId, projectRef, standalone, editable, localManager]);
+    return () => {
+      controller.abort();
+      revision.current?.abort();
+      revision.current = undefined;
+      revisionKind.current = null;
+      revisionPendingRef.current = false;
+      revisionSeq.current++;
+      discovery.current?.abort();
+      discovery.current = undefined;
+      discoveryEndpoint.current = null;
+      discoveryPromise.current = null;
+    };
+  }, [token, hostId, projectRef, standalone, editable, localManager, refreshDefaults]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const syncDefaults = (detail: ReturnType<typeof parseStewardDefaultsChangedDetail>) => {
+      if (!detail || (detail.hostId ?? null) !== (hostId ?? null) || action.current) return;
+      refreshDefaults('event');
+    };
+    const onChanged = (event: Event) => syncDefaults(parseStewardDefaultsChangedDetail((event as CustomEvent).detail));
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === stewardDefaultsChanged) syncDefaults(parseStewardDefaultsChangedStorage(event.newValue));
+    };
+    window.addEventListener(stewardDefaultsChanged, onChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(stewardDefaultsChanged, onChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [hostId, refreshDefaults]);
 
   useLayoutEffect(() => {
+    revisionPendingRef.current = false;
     setRefresh(null);
     setSaving(false);
     setError('');
     setStatus('');
     setPreview(undefined);
+    setQuery('');
     setShowModels(false);
     return () => {
-      revision.current?.abort();
+      if (revisionKind.current === 'open') {
+        revision.current?.abort();
+        revision.current = undefined;
+        revisionKind.current = null;
+        revisionPendingRef.current = false;
+        revisionSeq.current++;
+      }
       if (action.current) {
         action.current.abort();
         action.current = undefined;
@@ -159,23 +277,44 @@ export function StewardModelPicker({
     };
   }, [token, hostId, projectRef, sessionId, editable, standalone, onSavingChange]);
 
-  const fetchModels = useCallback(async (endpoint: string, force = false) => {
-    if (!force && catalogs[endpoint]) return catalogs[endpoint];
+  const fetchModels = useCallback((endpoint: string, force = false): Promise<ModelRow[] | undefined> => {
+    if (!force && catalogs[endpoint]) return Promise.resolve(catalogs[endpoint]);
+    if (!force && discovery.current && discoveryEndpoint.current === endpoint && discoveryPromise.current) {
+      return discoveryPromise.current;
+    }
     discovery.current?.abort();
     const controller = discovery.current = new AbortController();
+    discoveryEndpoint.current = endpoint;
     setLoadingEndpoint(endpoint);
     setModelsError('');
-    try {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
-      const rows = await bridgeModels(token, hostId, endpoint, projectRef, signal);
-      if (controller.signal.aborted) return;
-      setCatalogs(current => ({ ...current, [endpoint]: rows }));
-      return rows;
-    } catch (cause) {
-      if (!controller.signal.aborted) setModelsError(errorText(cause));
-    } finally {
-      if (!controller.signal.aborted) setLoadingEndpoint(null);
-    }
+    const request = (async (): Promise<ModelRow[] | undefined> => {
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+        const rows = await bridgeModels(
+          token,
+          hostId,
+          endpoint,
+          projectRef,
+          signal,
+          force ? { forceRefresh: true } : undefined,
+        );
+        if (controller.signal.aborted) return;
+        setCatalogs(current => ({ ...current, [endpoint]: rows }));
+        return rows;
+      } catch (cause) {
+        if (!controller.signal.aborted) setModelsError(errorText(cause));
+        return undefined;
+      } finally {
+        if (discovery.current === controller) {
+          discovery.current = undefined;
+          discoveryEndpoint.current = null;
+          discoveryPromise.current = null;
+          setLoadingEndpoint(null);
+        }
+      }
+    })();
+    discoveryPromise.current = request;
+    return request;
   }, [token, hostId, projectRef, catalogs]);
 
   // Derive on every render: deferred opens and tail refreshes can replace the session's
@@ -188,8 +327,28 @@ export function StewardModelPicker({
     if (choice?.model && choice.endpoint) void fetchModels(choice.endpoint);
   }, [choice?.endpoint, choice?.model, fetchModels]);
 
-  if (!source || !choice || !session) return null;
-  const revisionRefreshing = refresh === 'pending';
+  if (!source || !choice || !session) {
+    const knownEndpoint = text(sessionSelection?.endpoint);
+    const knownModel = text(sessionSelection?.model);
+    if (initialFailed || (!knownEndpoint && !knownModel)) return null;
+    const knownEffort = text(sessionSelection?.effort);
+    const pendingModels = knownEndpoint ? (catalogs[knownEndpoint] ?? []) : [];
+    const pendingModel = pendingModels.find(row => row.value === knownModel);
+    const pendingGauge = pendingModel?.efforts ?? [];
+    const pendingLevel = pendingGauge.includes(knownEffort)
+      ? (pendingGauge.indexOf(knownEffort) + 1) / pendingGauge.length
+      : null;
+    const pendingDialOnly = narrow && pendingGauge.length > 0;
+    const pendingTitle = [knownEndpoint, knownModel || t('pickers.defaultModel'), knownEffort].filter(Boolean).join(' · ');
+    const pendingClass = `tool-btn model-control-trigger steward-model-trigger picker-btn steward-model-readonly${pendingDialOnly ? ' dial-only' : ''}`;
+    return <span className={pendingClass} data-testid="steward-model-trigger-pending"
+      aria-busy="true" title={pendingTitle} aria-label={pendingTitle}>
+      {!pendingDialOnly && <span className="model-trigger-name">{pendingModel?.label || knownModel || knownEndpoint}</span>}
+      {pendingGauge.length > 0 && <span className="model-trigger-gauge"><IconEffortGauge size={narrow ? 20 : 17} level={pendingLevel} /></span>}
+      {editable && !narrow && <IconChevron size={13} open />}
+    </span>;
+  }
+  const revisionRefreshing = refresh === 'pending' && !refreshQuiet;
   const locked = busy || saving || !!refresh;
   const runAction = async (write: (signal: AbortSignal) => Promise<void>) => {
     if (locked || action.current || !editable) return;
@@ -226,6 +385,12 @@ export function StewardModelPicker({
         ? { selection_policy: 'flexible', eligible_endpoints: [...new Set([...(config.eligible_endpoints ?? []), next.endpoint])] }
         : undefined, signal);
     signal.throwIfAborted();
+    revision.current?.abort();
+    revision.current = undefined;
+    revisionKind.current = null;
+    revisionPendingRef.current = false;
+    revisionSeq.current++;
+    lastFetchedAtRef.current = Date.now();
     setSource(after);
 
     const sameSession = sessionId && !executorChanged;
@@ -273,6 +438,10 @@ export function StewardModelPicker({
   const availableExecutors = visibleStewardExecutors(
     [...new Set([...ids, choice.endpoint])].map(value => ({ value, available: ready.has(value) })), choice.endpoint);
   const models = catalogs[choice.endpoint] ?? [];
+  const normalizedQuery = models.length > 10 ? query.trim().toLowerCase() : '';
+  const filteredModels = normalizedQuery
+    ? models.filter(row => `${row.label} ${row.value}`.toLowerCase().includes(normalizedQuery))
+    : models;
   const selectedModel = models.find(row => row.value === choice.model);
   const levels = selectedModel?.efforts ?? [];
   const modelName = selectedModel?.label || choice.model || t('pickers.defaultModel');
@@ -311,19 +480,8 @@ export function StewardModelPicker({
       setStatus('');
       setModelsError('');
       setPreview(undefined);
-      revision.current?.abort();
-      const { signal } = revision.current = new AbortController();
-      setRefresh('pending');
-      void readStewardModel(token, hostId, signal).then(latest => {
-        if (signal.aborted) return;
-        if (!knownSchema(latest)) throw new Error('Unknown schema');
-        setSource(latest);
-        setRefresh(null);
-      }).catch(() => {
-        if (signal.aborted) return;
-        setRefresh('failed');
-        setError(t('loopx.stewardModel.revisionRefreshFailed'));
-      });
+      setQuery('');
+      refreshDefaults('open');
       void fetchModels(choice.endpoint);
     }}
     trigger={trigger}
@@ -331,24 +489,35 @@ export function StewardModelPicker({
     {close => showModels ? <>
       <div className="model-list-head">
         <button type="button" className="icon-btn model-back" data-testid="steward-model-back"
-          aria-label={t('pickers.backToEffort')} onClick={() => setShowModels(false)}>
+          aria-label={t('pickers.backToEffort')} onClick={() => { setQuery(''); setShowModels(false); }}>
           <IconChevron size={16} />
         </button>
-        <span>{t('pickers.chooseModel')}</span>
+        <span className="model-list-title">{t('pickers.chooseModel')}</span>
+        {choice.endpoint && (
+          <span className="steward-model-list-executor" data-testid="steward-model-list-executor"
+            title={choice.endpoint}>{choice.endpoint}</span>
+        )}
         <button type="button" className="icon-btn model-refresh" aria-label={t('pickers.refreshModels')}
           title={t('pickers.refreshModels')} disabled={locked}
           onClick={() => void fetchModels(choice.endpoint, true)}><IconRefresh size={15} /></button>
       </div>
       {modelsError && <p className="steward-model-error" role="alert">{modelsError}</p>}
       {loadingEndpoint === choice.endpoint && <p className="steward-model-hint">{t('common.loading')}</p>}
+      {models.length > 10 && (
+        <label className="pop-search">
+          <IconSearch size={15} />
+          <input data-testid="steward-model-search" aria-label={t('personal.searchModels')}
+            placeholder={t('personal.searchModels')} value={query} onChange={e => setQuery(e.target.value)} />
+        </label>
+      )}
       <div className="pop-scroll steward-model-list" aria-busy={loadingEndpoint === choice.endpoint}>
-        {models.map(row => {
+        {filteredModels.map(row => {
           const active = row.value === choice.model;
           return <button key={row.value} type="button" role="menuitemradio"
             className={`pop-item compact steward-model-row${active ? ' active' : ''}`}
             data-testid={`steward-model-option-${row.value}`}
             aria-checked={active} disabled={locked}
-            onClick={() => { changeModel(row); setPreview(undefined); setShowModels(false); }}>
+            onClick={() => { changeModel(row); setPreview(undefined); setQuery(''); setShowModels(false); }}>
             <span className="pop-item-text">
               <span className="pop-item-label">{row.label}</span>
               {row.label !== row.value && <span className="pop-item-hint">{row.value}</span>}
@@ -358,6 +527,8 @@ export function StewardModelPicker({
         })}
         {!modelsError && loadingEndpoint !== choice.endpoint && !models.length &&
           <p className="steward-model-hint">{t('pickers.noModels')}</p>}
+        {!modelsError && loadingEndpoint !== choice.endpoint && models.length > 0 && !filteredModels.length &&
+          <p className="steward-model-hint">{t('common.noMatch')}</p>}
       </div>
       {error && <p className="steward-model-error" role="alert">{error}</p>}
     </> : <div className="effort-card steward-effort-card">

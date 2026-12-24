@@ -198,6 +198,7 @@ class ManagedTurnAcceptancePlan:
     writes: ManagedTurnAcceptanceWrites
     dispatch_required: bool
     dispatch_reason: str | None
+    resumed_turn_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -407,6 +408,7 @@ def _decode_plan(value: object) -> ManagedTurnAcceptancePlan:
         ),
         dispatch_required=dispatch_kind == "required",
         dispatch_reason=str(dispatch_reason) if dispatch_kind == "not_required" else None,
+        resumed_turn_id=_required_string(value, "resumed_turn_id") if "resumed_turn_id" in value else None,
     )
 
 
@@ -418,9 +420,11 @@ def plan_managed_turn_acceptance(
     accepted_at: str, session: Mapping[str, object] | None, active_turn: Mapping[str, object] | None,
     matching_turn: Mapping[str, object] | None, turns: Sequence[Mapping[str, object]],
     messages: Sequence[Mapping[str, object]], queued_events: Sequence[Mapping[str, object]],
+    queued_resume: Mapping[str, object] | None = None,
 ) -> ManagedTurnAcceptancePlan:
     request = {
         "schema_version": CHAT_TURN_ACCEPTANCE_REQUEST_SCHEMA,
+        **({"queued_resume": dict(queued_resume)} if queued_resume is not None else {}),
         "request": {
             "session_id": session_id, "client_turn_id": client_turn_id,
             "execution_message_sha256": _text_digest(message), "display_message_sha256": _text_digest(display_message),

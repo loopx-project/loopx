@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openConversationUi, api, launchBrowser } from '../harness.mjs';
 
 let daemon, browser;
 before(async () => { daemon = await startDaemon(); browser = await launchBrowser(); });
@@ -15,7 +15,7 @@ test('renaming preserves caret, selection and focus through streamed task update
     const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, isMobile: mobile, hasTouch: mobile, colorScheme });
     try {
       const page = await context.newPage();
-      await openUi(page, daemon);
+      await openConversationUi(page, daemon);
       if (mobile) await page.locator('.menu-btn').click();
       await page.locator('.thread-title', { hasText: title }).first().click();
       const openRename = async () => {
@@ -37,7 +37,7 @@ test('renaming preserves caret, selection and focus through streamed task update
       await input.press('x');
       assert.equal(await input.inputValue(), '新的任务名x称', 'typing inserts at the preserved caret');
       await input.evaluate(el => el.setSelectionRange(1, 3));
-      await page.locator('.thread .work-body .step', { hasText: 'npm test' }).waitFor();
+      await page.locator('.thread .work-body .run-head', { hasText: '运行中' }).waitFor();
       assert.deepEqual(await selection(), [1, 3], 'tool updates preserve the user selection');
       const cancel = page.getByRole('button', { name: '取消', exact: true });
       await cancel.focus();

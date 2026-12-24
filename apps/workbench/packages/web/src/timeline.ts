@@ -352,7 +352,9 @@ export function channelRows(channel: TurnChannel, text: string): Array<{ kind: '
 
 export type Item =
   | { kind: 'handover-summary'; key: string; turnId: string; target: string; done: boolean; version: number }
-  | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean }
+  | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean;
+      /** A Goal permission auto-refusal: the timeline says what was blocked and how to allow it. */
+      readonlyRefusal?: boolean; permission?: string }
   | { kind: 'model-switch'; key: string; turnId: string; model: string; previous: string; reason: string }
   | { kind: 'quota-resume'; key: string; turnId: string | null; resetsAt?: string }
   | { kind: 'turn-retry'; key: string; turnId: string | null; attempt: number; max: number }
@@ -793,7 +795,11 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       running = !marker.done;
       continue;
     }
-    if (ev.type === 'agent.notice') { items.push({ kind: 'notice', key, turnId: turn, text: String(ev.data.text ?? ''), confirmation: Boolean(ev.data.confirmation) }); continue; }
+    if (ev.type === 'agent.notice') {
+      items.push({ kind: 'notice', key, turnId: turn, text: String(ev.data.text ?? ''), confirmation: Boolean(ev.data.confirmation),
+        ...(ev.data.readonlyRefusal === true ? { readonlyRefusal: true, ...(typeof ev.data.permission === 'string' ? { permission: ev.data.permission } : {}) } : {}) });
+      continue;
+    }
     if (ev.type === 'handover.model') { items.push({ kind: 'model-switch', key, turnId: turn, model: String(ev.data.model ?? ''), previous: String(ev.data.previous ?? ''), reason: String(ev.data.reason ?? 'near') }); continue; }
     if (ev.type === 'handover.resume') { items.push({ kind: 'quota-resume', key, turnId: turn, ...(ev.data.resetsAt ? { resetsAt: String(ev.data.resetsAt) } : {}) }); continue; }
     if (ev.type === 'turn.retry') { items.push({ kind: 'turn-retry', key, turnId: turn, attempt: Number(ev.data.attempt ?? 1) || 1, max: Number(ev.data.max ?? 1) || 1 }); continue; }
@@ -1429,15 +1435,10 @@ export function stepStatusLabel(step: Step): string {
 /** A call that has started and not come back yet. */
 export const stepActive = (step: Step) => step.status === 'in_progress' || step.status === 'pending';
 
-/**
- * A turn's work as it is laid out: what the agent said on the way, and between those remarks the
- * stretches of thinking and tool calls. A stretch of several calls is shown as one line that
- * counts them, so a long turn reads as what was said, not as every command that was run.
- */
+/** Only adjacent tools share a disclosure. Every other event keeps its place. */
 export type WorkSection =
-  | { kind: 'note'; key: string; text: string }
-  | Extract<WorkEntry, { kind: 'compaction' }>
-  | { kind: 'run'; key: string; entries: Extract<WorkEntry, { kind: 'thought' | 'step' }>[]; steps: Step[] };
+  | Exclude<WorkEntry, { kind: 'step' }>
+  | { kind: 'run'; key: string; steps: Step[] };
 
 export function compactionLabel(entry: Extract<WorkEntry, { kind: 'compaction' }>): string {
   switch (entry.status) {
@@ -1453,17 +1454,16 @@ export function compactionLabel(entry: Extract<WorkEntry, { kind: 'compaction' }
 export function workSections(entries: WorkEntry[]): WorkSection[] {
   const out: WorkSection[] = [];
   for (const entry of entries) {
-    if (entry.kind === 'note' || entry.kind === 'compaction') {
+    if (entry.kind !== 'step') {
       out.push(entry);
       continue;
     }
     let run = out[out.length - 1];
     if (run?.kind !== 'run') {
-      run = { kind: 'run', key: `run-${entry.kind === 'step' ? entry.step.id : entry.thought.key}`, entries: [], steps: [] };
+      run = { kind: 'run', key: `run-${entry.step.id}`, steps: [] };
       out.push(run);
     }
-    run.entries.push(entry);
-    if (entry.kind === 'step') run.steps.push(entry.step);
+    run.steps.push(entry.step);
   }
   return out;
 }

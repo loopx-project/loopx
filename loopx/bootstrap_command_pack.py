@@ -68,28 +68,9 @@ GUIDED_COMMAND_PACK_PROJECTION_SCHEMA_VERSION = (
 )
 HOST_SURFACE_SELECTION_SCHEMA_VERSION = "loopx_host_surface_selection_gate_v0"
 GOAL_CAPABILITY_ROUTE_SCHEMA_VERSION = "loopx_goal_capability_route_v0"
-START_GOAL_CAPABILITY_ROUTES = ("issue-fix",)
-START_GOAL_HOST_SURFACES = (
-    "codex-app",
-    "trae_app",
-    "codex-app-ssh",
-    "codex-ide-plugin",
-    "codex-cli-tui",
-    "claude-code",
-    "opencode",
-    "opencode2",
-    "traex-cli",
-    "pi",
-    "gemini-cli",
-    "cursor-agent",
-    "zcode",
-    "agy",
-    "antigravity-app",
-    "kiro-cli",
-    "deepseek-harness",
-    "deepseek-harness-native",
-    "shell",
-    "other-agent",
+from .start_goal_constants import (
+    START_GOAL_CAPABILITY_ROUTES as START_GOAL_CAPABILITY_ROUTES,
+    START_GOAL_HOST_SURFACES as START_GOAL_HOST_SURFACES,
 )
 DEFAULT_HOST_SURFACE_SELECTION_CHOICES = (
     "codex-app",

@@ -16,16 +16,25 @@ from loopx.control_plane.quota.host_poll_receipts import (
     read_host_worker_observations,
     record_host_poll_receipt,
 )
+from loopx.control_plane.testing.quota_fixtures import quota_status_payload
+from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+from loopx.quota import build_quota_should_run
 
 
 def terminal_decision() -> dict[str, Any]:
-    return {
-        "should_run": False,
-        "effective_action": "terminal_no_followup",
-        "goal_frontier_projection": {
-            "terminal_state": {"kind": "no_followup"},
-        },
-    }
+    parsed = parse_active_state_todos(
+        "## User Todo\n\n## Agent Todo\n\n"
+        "- [x] Validate the result.\n"
+        "  <!-- loopx:todo todo_id=todo_check status=done task_class=advancement_task "
+        "no_followup=true evidence=checks%20passed -->\n"
+    )
+    status = quota_status_payload(
+        goal_id="goal-1", status="done", recommended_action="",
+        user_todos=parsed["user_todos"], agent_todos=parsed["agent_todos"],
+    )
+    decision = build_quota_should_run(status, goal_id="goal-1")
+    assert decision["effective_action"] == "terminal_no_followup"
+    return decision
 
 
 def run_now_decision() -> dict[str, Any]:
@@ -85,6 +94,31 @@ def test_receipt_increments_poll_count_and_marks_terminal_stops(tmp_path: Path) 
     assert second["poll_count"] == 2
     assert second["expected_continuation"] is False
     assert second["last_decision_action"] == "terminal_no_followup"
+
+
+def test_only_validated_terminal_evidence_ends_polling(tmp_path: Path) -> None:
+    goal = {"id": "goal-1"}
+    state_path = tmp_path / "goal.md"
+    path = receipt_path_for_goal(goal, state_path)
+    assert path is not None
+    decision = terminal_decision()
+    frontier = decision["goal_frontier_projection"]
+    sources = frontier["source_completeness"]
+
+    def with_sources(**changes: str | None) -> dict[str, Any]:
+        return {**frontier, "source_completeness": {**sources, **changes}}
+
+    for invalid in (
+        {"ok": False},
+        {"goal_frontier_projection": {"terminal_state": {"kind": "no_followup"}}},
+        {"goal_frontier_projection": {**frontier, "replan_required": True}},
+        {"goal_frontier_projection": with_sources(agent_todos="invalid")},
+        {"goal_frontier_projection": with_sources(goal_acceptance="unverified")},
+        {"goal_frontier_projection": with_sources(goal_acceptance=None)},
+    ):
+        record_host_poll_receipt(goal, state_path, agent_id="agent-1", decision={**decision, **invalid})
+        saved = read_host_poll_receipt(path)
+        assert saved is not None and saved["expected_continuation"] is True, invalid
 
 
 def test_read_receipt_rejects_foreign_schemas(tmp_path: Path) -> None:

@@ -1,34 +1,53 @@
 from __future__ import annotations
 
+import importlib
 import os
 import re
 import shlex
 from pathlib import Path
 from typing import Any
 
-from .command_invocation import loopx_cli_argv
-from .control_plane.projects.identity import default_goal_id
-from .control_plane.projects.registry_codec import load_registry
-from .paths import (
-    registered_goal_state_file,
-    rel_or_abs,
-    resolve_runtime_root,
-    shell_selected_global_registry,
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "loopx_cli_argv": (".command_invocation", 'loopx_cli_argv'),
+    "default_goal_id": (".control_plane.projects.identity", 'default_goal_id'),
+    "load_registry": (".control_plane.projects.registry_codec", 'load_registry'),
+    "registered_goal_state_file": (".paths", 'registered_goal_state_file'),
+    "rel_or_abs": (".paths", 'rel_or_abs'),
+    "resolve_runtime_root": (".paths", 'resolve_runtime_root'),
+    "shell_selected_global_registry": (".paths", 'shell_selected_global_registry'),
+    "AGENT_LANE_PROGRESS_SCOPE": (".control_plane.progress_scope", 'AGENT_LANE_PROGRESS_SCOPE'),
+    "GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT": (".control_plane.scheduler.execution_context", 'GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT'),
+    "SchedulerRuntimeProfile": (".control_plane.scheduler.execution_context", 'SchedulerRuntimeProfile'),
+    "render_scheduler_execution_args": (".control_plane.scheduler.execution_context", 'render_scheduler_execution_args'),
+    "scheduler_runtime_profile_for_execution_context": (".control_plane.scheduler.execution_context", 'scheduler_runtime_profile_for_execution_context'),
+    "normalize_required_capabilities": (".control_plane.todos.contract", 'normalize_required_capabilities'),
+    "install_contract": (".install_contract", None),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise KeyError(name)
+    module_name, attr_name = target
+    module = importlib.import_module(module_name, __package__)
+    return module if attr_name is None else getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+from .start_goal_constants import (
+    DEFAULT_HANDOFF_ADAPTER_KIND as DEFAULT_HANDOFF_ADAPTER_KIND,
+    DEFAULT_HANDOFF_ADAPTER_STATUS as DEFAULT_HANDOFF_ADAPTER_STATUS,
 )
-from .control_plane.progress_scope import AGENT_LANE_PROGRESS_SCOPE
-from .control_plane.scheduler.execution_context import (
-    GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT,
-    SchedulerRuntimeProfile,
-    render_scheduler_execution_args,
-    scheduler_runtime_profile_for_execution_context,
-)
-from .control_plane.todos.contract import normalize_required_capabilities
-from . import install_contract
 
 DEFAULT_HANDOFF_OBJECTIVE = "<OBJECTIVE_FROM_GOAL_DOC>"
 DEFAULT_HANDOFF_DOMAIN = "<DOMAIN>"
-DEFAULT_HANDOFF_ADAPTER_KIND = "read_only_project_map_v0"
-DEFAULT_HANDOFF_ADAPTER_STATUS = "connected-read-only"
 DEFAULT_HANDOFF_NEXT_PROBE = "(omit --next-probe until a read-only pre-tick command exists)"
 CODEX_CLI_VISIBLE_SCHEDULER_CONTEXT = {
     "host_surface": "codex_cli",
@@ -52,7 +71,7 @@ def shell_arg_for_host(value: str) -> str:
     """Quote one argument for the shell that will run the generated command."""
 
     if _is_windows_host() and not _SHELL_SAFE_ARGUMENT.fullmatch(value):
-        return install_contract.powershell_literal(value)
+        return _lazy("install_contract").powershell_literal(value)
     return shell_arg(value)
 
 
@@ -65,7 +84,7 @@ def render_optional_cli_arg(flag: str, value: str | None) -> str:
 def host_command(value: str) -> str:
     """Render an executable as the first token of a host-shell command."""
 
-    return install_contract.host_command_name(value)
+    return _lazy("install_contract").host_command_name(value)
 
 
 def render_turn_bootstrap(*, value: str = "<current_time_iso>") -> str:
@@ -82,7 +101,7 @@ def render_cli_command_prefix(
     runtime_root: str | Path | None = None,
     registry_path: str | Path | None = None,
 ) -> str:
-    argv = loopx_cli_argv(None if cli_bin == "loopx" else cli_bin)
+    argv = _lazy("loopx_cli_argv")(None if cli_bin == "loopx" else cli_bin)
     prefix = " ".join(
         [host_command(argv[0]), *(shell_arg_for_host(arg) for arg in argv[1:])]
     )
@@ -96,7 +115,8 @@ def render_cli_command_prefix(
 def _render_global_registry_arg(runtime_root: str | Path | None) -> str:
     if runtime_root is not None:
         return ""
-    return f"--registry {shell_selected_global_registry()} "
+    global_registry = _lazy("shell_selected_global_registry")()
+    return f"--registry {global_registry} "
 
 
 def render_goal_start_bootstrap_command(
@@ -152,12 +172,12 @@ def shell_arg_or_placeholder(value: str) -> str:
 def render_available_capability_args(values: Any) -> str:
     return "".join(
         f" --available-capability {shell_arg_for_host(capability)}"
-        for capability in normalize_required_capabilities(values)
+        for capability in _lazy("normalize_required_capabilities")(values)
     )
 
 
 def render_cli_preflight(*, cli_bin: str = "loopx") -> str:
-    return install_contract.doctor_preflight_command(cli_bin=cli_bin)
+    return _lazy("install_contract").doctor_preflight_command(cli_bin=cli_bin)
 
 
 def render_codex_cli_install_preflight(
@@ -165,7 +185,7 @@ def render_codex_cli_install_preflight(
     cli_bin: str = "loopx",
     doctor_agent_type: str | None = None,
 ) -> str:
-    return install_contract.codex_cli_install_preflight(
+    return _lazy("install_contract").codex_cli_install_preflight(
         cli_bin=cli_bin,
         doctor_agent_type=doctor_agent_type,
     )
@@ -186,13 +206,13 @@ def render_quota_guard_command(
     include_shared_registry: bool = True,
 ) -> str:
     if not heartbeat_turn_receipt and agent_id and (
-        runtime_profile == SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE.value
+        runtime_profile == _lazy("SchedulerRuntimeProfile").CODEX_APP_SSH_VISIBLE.value
         or (
             runtime_profile is None
-            and scheduler_runtime_profile_for_execution_context(
+            and _lazy("scheduler_runtime_profile_for_execution_context")(
                 scheduler_execution_context
             )
-            is SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE
+            is _lazy("SchedulerRuntimeProfile").CODEX_APP_SSH_VISIBLE
         )
     ):
         begin_turn = True
@@ -202,7 +222,7 @@ def render_quota_guard_command(
         )
     agent_arg = f" --agent-id {shell_arg(agent_id)}" if agent_id else ""
     capability_args = render_available_capability_args(available_capabilities)
-    scheduler_args = render_scheduler_execution_args(
+    scheduler_args = _lazy("render_scheduler_execution_args")(
         runtime_profile=runtime_profile,
         scheduler_execution_context=scheduler_execution_context,
     )
@@ -329,7 +349,7 @@ def render_heartbeat_prompt_command(
     agent_arg = f" --agent-id {shell_arg(agent_id)}" if agent_id else ""
     scope_arg = f" --agent-scope {shell_arg(agent_scope)}" if agent_id else ""
     capability_args = render_available_capability_args(available_capabilities)
-    scheduler_args = render_scheduler_execution_args(
+    scheduler_args = _lazy("render_scheduler_execution_args")(
         runtime_profile=runtime_profile,
         scheduler_execution_context=scheduler_execution_context,
     )
@@ -367,7 +387,7 @@ def render_heartbeat_prompt_json_command(
     agent_arg = f" --agent-id {shell_arg(agent_id)}" if agent_id else ""
     scope_arg = f" --agent-scope {shell_arg(agent_scope)}" if agent_id else ""
     capability_args = render_available_capability_args(available_capabilities)
-    scheduler_args = render_scheduler_execution_args(
+    scheduler_args = _lazy("render_scheduler_execution_args")(
         runtime_profile=runtime_profile,
         scheduler_execution_context=scheduler_execution_context,
     )
@@ -439,23 +459,23 @@ def build_new_project_prompt(
 ) -> dict[str, Any]:
     project_text = str(project.expanduser())
     goal_doc_text = str(goal_doc.expanduser())
-    resolved_goal_id = goal_id or default_goal_id(project)
+    resolved_goal_id = goal_id or _lazy("default_goal_id")(project)
     resolved_objective = objective or DEFAULT_HANDOFF_OBJECTIVE
     resolved_domain = domain or DEFAULT_HANDOFF_DOMAIN
     resolved_next_probe = next_probe or DEFAULT_HANDOFF_NEXT_PROBE
     project_registry_path = project.expanduser() / ".loopx" / "registry.json"
     existing_registry = (
-        load_registry(project_registry_path)
+        _lazy("load_registry")(project_registry_path)
         if project_registry_path.is_file()
         else None
     )
     declared_runtime_root = (
-        str(resolve_runtime_root(existing_registry, registry_path=project_registry_path))
+        str(_lazy("resolve_runtime_root")(existing_registry, registry_path=project_registry_path))
         if isinstance(existing_registry, dict) and existing_registry.get("common_runtime_root")
         else None
     )
-    active_state_path = Path(rel_or_abs(
-        registered_goal_state_file(project.expanduser(), resolved_goal_id, existing_registry),
+    active_state_path = Path(_lazy("rel_or_abs")(
+        _lazy("registered_goal_state_file")(project.expanduser(), resolved_goal_id, existing_registry),
         project.expanduser(),
     )).as_posix()
     allowed_domains = allowed_domains or []
@@ -479,7 +499,7 @@ def build_new_project_prompt(
         resolved_goal_id,
         runtime_root=declared_runtime_root,
         scheduler_execution_context=(
-            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
+            _lazy("GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT")
         ),
     )
     quota_spend_command = render_quota_spend_command(resolved_goal_id, runtime_root=declared_runtime_root)
@@ -555,7 +575,7 @@ def build_codex_cli_bootstrap_message(
     cli_bin: str,
 ) -> dict[str, Any]:
     resolved_project = str(project.expanduser())
-    resolved_goal_id = goal_id or default_goal_id(project)
+    resolved_goal_id = goal_id or _lazy("default_goal_id")(project)
     connect_command = render_codex_cli_bootstrap_connect_command(
         project=resolved_project,
         goal_id=resolved_goal_id,
@@ -601,13 +621,13 @@ def build_codex_cli_bootstrap_message(
         resolved_goal_id,
         cli_bin=cli_bin,
         agent_id=agent_id,
-        progress_scope=AGENT_LANE_PROGRESS_SCOPE if agent_id else None,
+        progress_scope=_lazy("AGENT_LANE_PROGRESS_SCOPE") if agent_id else None,
     )
     progress_refresh_command = render_accountable_progress_refresh_command(
         resolved_goal_id,
         cli_bin=cli_bin,
         agent_id=agent_id,
-        progress_scope=AGENT_LANE_PROGRESS_SCOPE if agent_id else None,
+        progress_scope=_lazy("AGENT_LANE_PROGRESS_SCOPE") if agent_id else None,
     )
     first_run_validation_checklist = [
         f"{cli_bin} doctor passed after PyPI install repair or an existing install",

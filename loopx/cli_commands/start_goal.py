@@ -24,28 +24,9 @@ if TYPE_CHECKING:
     from ..control_plane.runtime.node_probe import node_probe_remediation
     from ._host_thread import current_host_thread_id
 
-START_GOAL_CAPABILITY_ROUTES = ("issue-fix",)
-START_GOAL_HOST_SURFACES = (
-    "codex-app",
-    "trae_app",
-    "codex-app-ssh",
-    "codex-ide-plugin",
-    "codex-cli-tui",
-    "claude-code",
-    "opencode",
-    "opencode2",
-    "traex-cli",
-    "pi",
-    "gemini-cli",
-    "cursor-agent",
-    "zcode",
-    "agy",
-    "antigravity-app",
-    "kiro-cli",
-    "deepseek-harness",
-    "deepseek-harness-native",
-    "shell",
-    "other-agent",
+from ..start_goal_constants import (
+    START_GOAL_CAPABILITY_ROUTES as START_GOAL_CAPABILITY_ROUTES,
+    START_GOAL_HOST_SURFACES as START_GOAL_HOST_SURFACES,
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {

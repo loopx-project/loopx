@@ -11,6 +11,19 @@ export async function openPopoverTrigger(ui: ReactTestRenderer, testId: string) 
   return trigger;
 }
 
+export async function openOriginalTools(ui: ReactTestRenderer, optional = false) {
+  const testId = ui.root.findAllByProps({ 'data-testid': 'original-plus-btn' }).length
+    ? 'original-plus-btn'
+    : ui.root.findAllByProps({ 'data-testid': 'original-standalone-plus-btn' }).length
+      ? 'original-standalone-plus-btn'
+      : null;
+  if (!testId) {
+    if (optional) return null;
+    assert.fail('missing original + Popover trigger');
+  }
+  return openPopoverTrigger(ui, testId);
+}
+
 export async function openStewardPlus(ui: ReactTestRenderer) {
   return openPopoverTrigger(ui, 'steward-plus-btn');
 }

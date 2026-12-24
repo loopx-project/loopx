@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { t } from '../i18n';
 import {
-  bridgeExecutorOptions, bridgeModels, readStewardExecutorCatalog, readStewardModel, saveStewardModel,
+  bridgeExecutorOptions, bridgeModels, notifyStewardDefaultsChanged, readStewardExecutorCatalog, readStewardModel, saveStewardModel,
   stewardPolicyEditable, validateStewardPool, type ExecutorOption, type StewardExecutorCatalog,
 } from '../loopx/executor-model';
 import { connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
@@ -216,6 +216,7 @@ export function ExecutorModelEditor(props: EditorProps) {
         if (getLoopxHostId() === hostId) {
           setSource(next);
           setSaved(label);
+          notifyStewardDefaultsChanged(hostId, { endpoint, model, effort });
         }
       }
     } catch (err) {

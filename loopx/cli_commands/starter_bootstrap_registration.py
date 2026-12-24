@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import argparse
 
+from ..start_goal_constants import (
+    DEFAULT_HANDOFF_ADAPTER_KIND as DEFAULT_HANDOFF_ADAPTER_KIND,
+    DEFAULT_HANDOFF_ADAPTER_STATUS as DEFAULT_HANDOFF_ADAPTER_STATUS,
+)
 from .start_goal import (
     START_GOAL_HOST_SURFACES,
     add_capability_route_argument,
     register_start_goal_command,
 )
-
-DEFAULT_HANDOFF_ADAPTER_KIND = "read_only_project_map_v0"
-DEFAULT_HANDOFF_ADAPTER_STATUS = "connected-read-only"
 
 
 def register_starter_bootstrap_commands(subparsers: argparse._SubParsersAction) -> None:

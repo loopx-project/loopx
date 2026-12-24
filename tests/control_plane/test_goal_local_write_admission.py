@@ -3,6 +3,7 @@
 import json
 import subprocess
 
+from canonical_authority_fixture import managed_module_sqlite_runtime
 import pytest
 
 from loopx.control_plane.agents.workspace_guard import (
@@ -12,6 +13,12 @@ from loopx.control_plane.coordination.configuration import _prove_write_scope_co
 from loopx.control_plane.quota.settlement_workspace_causality import (
     project_goal_write_scopes,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "goal-local-write-admission"):
+        yield
 
 
 def declaration():
@@ -86,7 +93,6 @@ def test_real_cli_local_write_guard_replay_and_causal_settlement(
 ):
     from canonical_authority_fixture import (
         initialize_canonical_authority,
-        isolate_sqlite_runtime,
     )
     from test_quota_settlement_cli import (
         _write_fixture,
@@ -103,8 +109,6 @@ def test_real_cli_local_write_guard_replay_and_causal_settlement(
         parse_active_state_todos,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     goal = config["goals"][0]

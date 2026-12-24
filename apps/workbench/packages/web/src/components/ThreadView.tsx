@@ -5,7 +5,7 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
-import { HistoryMore, ResourceStatus, RUN_FOLD_MIN, WorkRun } from './WorkTimeline';
+import { HistoryMore, ResourceStatus, WorkRun, useWorkDisclosure } from './WorkTimeline';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { normalizeUserQuestions } from '../user-questions';
 import { ApiError, type AgentInfo, type Api } from '../api';
@@ -78,7 +78,6 @@ import {
   type NoteImage,
   type Step,
   type Thought,
-  type WorkSection,
 } from '../timeline';
 import { VoiceCloud } from './VoiceOrb';
 import { Lightbox, type LightboxImage } from './Lightbox';
@@ -86,7 +85,7 @@ import { ImageStrip } from './ImageStrip';
 import { ImageQuoteOverlay, PictureQuotes } from './NoteImageThumb';
 import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
-import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
+import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconShield, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 
@@ -381,6 +380,17 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;
         case 'handover-summary': return <HandoverSummary key={item.key} item={item} />;
         case 'notice': {
+          // A Goal permission refusal names what was blocked and states the permission in force,
+          // so a settled turn never reads as a stuck chat. Only a level that can still be raised
+          // points at the permission selector: at full access the selector has nothing higher,
+          // and when the level is unknown the line says the fact and stops there.
+          if (item.readonlyRefusal) {
+            const level = item.permission === 'read_only' || item.permission === 'workspace_auto' || item.permission === 'full_access'
+              ? t(`loopx.goal.perm.${item.permission}`) : '';
+            const raisable = !!level && item.permission !== 'full_access';
+            return <div key={item.key} className="agent-notice" data-readonly-refusal="true"><IconShield size={14} />
+              <span>{t('turns.readonlyRefused', item.text, level)}{raisable && <> · {t('turns.readonlyRefused.hint')}</>}</span></div>;
+          }
           const title = item.confirmation ? item.text.replace(new RegExp(`^${PERSONAL_CONFIRMATION_TEXT}[：:]?`), '') : item.text;
           // In her own conversation a matter to confirm is looked at on the desk, among the new finds.
           const go = onOpenFinds ? <button type="button" className="agent-notice-link" onClick={onOpenFinds}>{t('personal.openFinds')}</button> : <a href="#/todos">{t('personal.openPlans')}</a>;
@@ -1717,27 +1727,11 @@ function WorkGroup({
   onOpenGallery: (images: LightboxImage[], index: number) => void;
   thoughtLive?: boolean;
 }) {
-  // Open while the turn runs so progress is visible. Stopped turns stay open:
-  // their interrupted thoughts are the user's history, not a completed work summary.
-  const [open, setOpen] = useState(item.stopped || (!item.done && !item.deferred));
-  // Collapse once a normal turn finishes; stopped turns keep their interrupted record visible.
-  useEffect(() => {
-    if (item.stopped) setOpen(true);
-    else if (item.done) setOpen(false);
-  }, [item.done, item.stopped]);
-  // A turn still running when the thread is opened starts folded, its steps not yet fetched, so the
-  // page draws first. Then it opens: what is going on now is what the thread was opened to see.
-  useEffect(() => {
-    if (item.done || !item.deferred) return;
-    const frame = requestAnimationFrame(() => setOpen(true));
-    return () => cancelAnimationFrame(frame);
-    // Once, on arrival: folding it again by hand is left alone.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const running = !item.done;
+  const { open, toggle } = useWorkDisclosure(running, item.stopped, !!item.deferred);
   const resource = useHistoryResource<HistoryWork>('work', item.deferred, open);
   // While the turn runs, continuation pages follow on their own — what is going on now is what
   // the thread was opened to see. Finished turns keep the manual button: old work loads on demand.
-  const running = !item.done;
   useEffect(() => {
     if (!running || !open) return;
     if (resource.value?.nextCursor == null || resource.loading || resource.error) return;
@@ -1760,27 +1754,25 @@ function WorkGroup({
       }),
     [entries, roots, item.files, item.images],
   );
-  const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
+  const active = running && entries.some(e => e.kind === 'step' && stepActive(e.step));
   const incomplete = !!item.deferred && (!loaded || resource.value?.nextCursor != null);
-  const busy = activeSteps.length > 0 || incomplete;
+  const busy = active || incomplete;
   useEffect(() => {
     activity.set(item.turnId, item.key, running && busy);
     return () => { activity.set(item.turnId, item.key, false); };
   }, [activity, item.turnId, item.key, running, busy]);
-  const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
   return (
     <div className="row work">
-      <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+      <button className="work-toggle" onClick={toggle} aria-expanded={open}>
         <WorkLabel item={item} busy={busy} activity={activity} />
-        {count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
-        {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
+        {(running || open) && count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
         <IconChevron size={14} open={open} />
       </button>
       {foldImages.length > 0 && (
         <ImageStrip paths={foldImages} roots={roots} load={loadFile} onOpenGallery={onOpenGallery} variant="fold" />
       )}
       {open && (
-        <div className="work-body">
+        <div key={item.stopped ? 'stopped' : 'work'} className="work-body">
           <ResourceStatus resource={resource} />
           {sections.map((section, i) =>
             section.kind === 'note' ? (
@@ -1790,9 +1782,12 @@ function WorkGroup({
                 <IconCompact size={18} />
                 <span>{compactionLabel(section)}</span>
               </div>
+            ) : section.kind === 'thought' ? (
+              <ThinkingBlock key={section.thought.key} thought={section.thought} live={thoughtLive && i === sections.length - 1} defaultOpen={!!item.stopped} />
             ) : (
-              // Only the trailing thought stretch (with no answer emitted after it yet) is live; any still-running tool stays visible across sections.
-              <StepRun key={section.key} run={section} live={thoughtLive && i === sections.length - 1} running={running} roots={roots} fold={!item.stopped} openThoughts={!!item.stopped} />
+              <WorkRun key={section.key} steps={section.steps}>
+                {() => section.steps.map(step => <StepRow key={step.id} step={step} roots={roots} />)}
+              </WorkRun>
             ),
           )}
           {!running && <ResourceMore resource={resource} />}
@@ -1874,41 +1869,6 @@ function ThinkingWindow({ paragraphs }: { paragraphs: string[] }) {
         ))}
       </div>
     </div>
-  );
-}
-
-/**
- * A stretch of thinking and tool calls between two things the agent said. Several calls fold into
- * one line that counts them by kind ("explored 2 files, searched 1 time"), the way Codex does, and open to
- * the calls themselves. In a run that is still going on, what is in flight stays on screen as
- * itself; only what is over is folded.
- */
-function StepRun({ run, live, running = live, roots, fold, openThoughts = false }: { run: Extract<WorkSection, { kind: 'run' }>; live: boolean; running?: boolean; roots: string[]; fold: boolean; openThoughts?: boolean }) {
-  const last = run.entries.length - 1;
-  const inFlight = (i: number) => {
-    const entry = run.entries[i];
-    return entry.kind === 'step' ? running && stepActive(entry.step) : live && i === last;
-  };
-  const row = (i: number) => {
-    const entry = run.entries[i];
-    return entry.kind === 'thought' ? (
-      <ThinkingBlock key={entry.thought.key} thought={entry.thought} live={live && i === last} defaultOpen={openThoughts} />
-    ) : (
-      <StepRow key={entry.step.id} step={entry.step} roots={roots} />
-    );
-  };
-  const indexes = run.entries.map((_, i) => i);
-  const over = indexes.filter((i) => !inFlight(i));
-  const overSteps = over.map((i) => run.entries[i]).flatMap((e) => (e.kind === 'step' ? [e.step] : []));
-  // A stopped turn already has the outer Codex-style disclosure. Opening it should reveal the
-  // work directly instead of making interrupted thoughts and calls look as though they vanished.
-  if (!fold || overSteps.length < RUN_FOLD_MIN) return <>{indexes.map(row)}</>;
-
-  return (
-    <>
-      <WorkRun steps={overSteps}>{() => over.map(row)}</WorkRun>
-      {indexes.filter(inFlight).map(row)}
-    </>
   );
 }
 

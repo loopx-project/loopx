@@ -31,6 +31,8 @@ export interface ChatUpload {
 
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
+  /** The history endpoint binds these uncharged stops to the original receipt. */
+  waitReason?: 'wait' | 'no_typed_host_result' | 'missing_host_execution_evidence' | 'unsupported_host_result_kind';
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   images?: ChatImage[];
@@ -40,6 +42,10 @@ export interface ManagerMessage {
   text: string;
   createdAt: string | null;
   turnId: string | null;
+  /** Present when Core records ingress provenance on a steered user row. */
+  clientIngressId?: string;
+  /** Cancelled queued input remains in Core's journal but is not delivered chat. */
+  queueInputCancelled?: boolean;
 }
 
 // Core supplies the audience-checked replies on the original message. Display
@@ -133,6 +139,11 @@ export interface ManagerSessionSnapshot {
   modelSettings?: {
     selection: ModelChoice;
     observed: ModelChoice;
+    allocation?: {
+      executorEndpoint: string;
+      configuredEndpoint: string | null;
+      allocationReason?: string;
+    };
     supported: boolean;
     original: boolean;
     runtimeProfile?: StewardRuntimeProfile;
@@ -333,7 +344,8 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
 
 function modelFields(choice?: ModelChoice) {
   return choice ? {
-    agent_id: choice.endpoint, agent_model_id: choice.model,
+    agent_id: choice.endpoint,
+    ...(choice.model && { agent_model_id: choice.model }),
     ...(choice.effort && { agent_reasoning_effort: choice.effort }),
   } : {};
 }
@@ -1026,8 +1038,18 @@ function managerModelSettings(session: Record<string, unknown>) {
     ? managerRuntimeProfile({ runtime }) : null;
   const model = text(session.requested_agent_model_id) || observed.model;
   const effort = text(session.requested_agent_reasoning_effort) || (model === observed.model ? observed.effort : '');
+  const rawAllocation = objectRow(session.manager_executor_allocation);
+  const allocationEndpoint = text(rawAllocation.executor_endpoint);
+  const allocationConfigured = text(rawAllocation.configured_endpoint);
+  const allocationReason = text(rawAllocation.allocation_reason);
+  const allocation = allocationEndpoint ? {
+    executorEndpoint: allocationEndpoint,
+    configuredEndpoint: allocationConfigured || null,
+    ...(allocationReason && { allocationReason }),
+  } : undefined;
   return {
     selection: { endpoint, model, effort }, observed,
+    ...(allocation && { allocation }),
     ...(runtimeProfile && { runtimeProfile }),
     ...(steering && { steering }),
     supported: session.model_settings_supported === true,
@@ -1148,9 +1170,15 @@ export function parseManagerHistory(raw: unknown, {
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
     if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length)) continue;
+    const reason = record.wait_reason;
+    const waitReason = role === 'agent' && record.origin == null && typeof record.turn_id === 'string'
+      && record.turn_id && record.message_id === `managed.${record.turn_id}.completed`
+      && (reason === 'wait' || reason === 'no_typed_host_result' || reason === 'missing_host_execution_evidence'
+        || reason === 'unsupported_host_result_kind') ? reason : undefined;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(waitReason && { waitReason }),
       ...(delegations.length ? {delegations} : {}),
       ...(images.length ? { images } : {}),
       ...(uploads.length ? { uploads } : {}),
@@ -1158,6 +1186,9 @@ export function parseManagerHistory(raw: unknown, {
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
+      ...(typeof record.client_ingress_id === 'string' && record.client_ingress_id
+        ? { clientIngressId: record.client_ingress_id } : {}),
+      ...(record.queue_input_cancelled === true ? { queueInputCancelled: true as const } : {}),
     });
   }
   return out;

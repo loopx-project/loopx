@@ -1,8 +1,12 @@
+import { GoalTodoEdit, type TaskEditDraftSlot } from './GoalTodoEdit';
+import { getLoopxHostId } from '../loopx/host-url';
+import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
+import { TodoResumeCondition } from './TodoResumeCondition';
 import { IconChevron } from './icons';
-import { useContext, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   classifyTodoScopeError,
@@ -153,15 +157,31 @@ function actionSummary(kind: TodoMutationKind, detail: TodoDetail, decision?: st
 
 type TaskSummary = Pick<Task, 'text' | 'evidence' | 'note' | 'reviewMaterials' | 'status'>;
 
+// Collapse wire metadata in the existing evidence view. This is display only.
+function continuationSummary(value: string) {
+  if (!value.trimStart().startsWith('{')) return;
+  try {
+    const entry = JSON.parse(value);
+    if (entry?.kind === 'loopx-explicit-continuation' && typeof entry.work_summary === 'string') {
+      return entry.work_summary.trim();
+    }
+  } catch { /* Free-form notes are displayed verbatim. */ }
+}
+
 function Evidence({ task }: { task: TaskSummary }) {
   const actions = useContext(GoalItemActions);
   const materials = task.reviewMaterials ?? [];
+  const summary = task.note && continuationSummary(task.note);
   return <>
-    {[...new Set([task.evidence, task.note])].map(value => value?.trim() && <p key={value} className="goal-todo-inspector-text">
+    {[...new Set([task.evidence, task.note])].map(value => value?.trim() && (
+      summary && value === task.note ? <details key={value} className="goal-todo-inspector-text">
+        <summary>{summary}</summary>
+        <p>{value}</p>
+      </details> : <p key={value} className="goal-todo-inspector-text">
       {splitAtRefs(value, findMessageRefs(value), ref => !!ref.url || !!actions).map((part, i) =>
         typeof part === 'string' ? part : <GoalArtifact key={i} onOpenFile={actions?.openFile}
           item={{ label: part.text, href: part.url ?? part.text, kind: part.url ? 'link' : 'file' }} />)}
-    </p>)}
+    </p>))}
     {materials.length > 0 && <div className="goal-artifacts">
       {materials.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
     </div>}
@@ -190,6 +210,7 @@ export function GoalTodoInspector({
   todoId,
   role,
   readOnly = false,
+  editContext = null,
   allowMonitorRunNow = false,
   availableAgents,
   hasExplicitRegisteredAgents = false,
@@ -197,6 +218,7 @@ export function GoalTodoInspector({
   sharedMonitorRun,
   onClose,
   onMutated,
+  navigation,
   onSelectTodo,
 }: {
   token: string | undefined;
@@ -205,6 +227,7 @@ export function GoalTodoInspector({
   todoId: string;
   role?: TaskRole;
   readOnly?: boolean;
+  editContext?: string | null;
   allowMonitorRunNow?: boolean;
   availableAgents: string[];
   hasExplicitRegisteredAgents?: boolean;
@@ -212,6 +235,7 @@ export function GoalTodoInspector({
   sharedMonitorRun?: SharedMonitorRunProps;
   onClose: () => void;
   onMutated: () => void;
+  navigation?: ReactNode;
   onSelectTodo?: (nextTodoId: string, nextRole?: TaskRole) => void;
 }) {
   const scopeKey = `${goalId}:${todoId}:${role ?? ''}`;
@@ -228,6 +252,12 @@ export function GoalTodoInspector({
     sharedOutcomeBaselineRef.current = currentSharedOutcomeSeq;
   }
   const selectionEpoch = selectionEpochRef.current;
+  const draftHost = getLoopxHostId();
+  // The selected inspector owns plain input across transient editor unmounts, never across selections.
+  const draftKey = JSON.stringify([token, draftHost, scopeKey, selectionEpoch, editContext, readOnly]);
+  const draftOwner = useRef({ key: draftKey, slot: { current: null } as TaskEditDraftSlot });
+  if (draftOwner.current.key !== draftKey) draftOwner.current = { key: draftKey, slot: { current: null } };
+  const editDraft = draftOwner.current.slot;
   const actionTokenRef = useRef(0);
   const mountedRef = useRef(true);
   const mountAbortRef = useRef<AbortController | null>(null);
@@ -235,6 +265,7 @@ export function GoalTodoInspector({
   const [detailState, setDetailState] = useState<{ scopeKey: string; selectionEpoch: number; data: TodoDetail; refreshKey: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorState, setErrorState] = useState<{ scopeKey: string; selectionEpoch: number; message: string } | null>(null);
+  const [transfer, setTransfer] = useState<{ epoch: number; busy: boolean; owner?: string; preparedBy?: string }>();
   const [reloadNonce, setReloadNonce] = useState(0);
   const [pendingState, setPendingState] = useState<{ scopeKey: string; selectionEpoch: number; action: PendingActionState } | null>(null);
   const [runReceipt, setRunReceipt] = useState<{ scopeKey: string; selectionEpoch: number; seq: number; message: string } | null>(null);
@@ -545,6 +576,7 @@ export function GoalTodoInspector({
         <button type="button" className="goal-task-btn" onClick={handleClose}>{t('loopx.tasks.inspector.close')}</button>
       </header>
 
+      {navigation}
       {showLoading ? <p className="goal-task-empty" role="status">{t('common.loading')}</p> : null}
       {activeRunReceipt && !pending && (
         <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail?.todoId}>
@@ -578,6 +610,9 @@ export function GoalTodoInspector({
             </>}
           </div>
 
+          {token && !refreshing && !pending && detail.goalId === goalId && detail.todoId === todoId &&
+            <TaskReturns task={detail} token={token} onRefresh={() => setReloadNonce(n => n + 1)} />}
+
           <dl className="goal-todo-inspector-meta">
             <div><dt>{t('loopx.tasks.owner')}</dt><dd>{detail.role === 'user' ? t('loopx.tasks.you') : detail.owner ?? t('loopx.tasks.unassigned')}</dd></div>
             {detail.taskClass ? <div><dt>{t('loopx.tasks.class')}</dt><dd>{formatTaskClassLabel(detail.taskClass)}</dd></div> : null}
@@ -586,9 +621,19 @@ export function GoalTodoInspector({
             {detail.completedAt ? <div><dt>{t('loopx.tasks.inspector.completedAt')}</dt><dd>{detail.completedAt}</dd></div> : null}
           </dl>
 
+          {transfer?.epoch === selectionEpoch && transfer.preparedBy && detail.owner === transfer.preparedBy &&
+            <p className="goal-task-run-receipt" role="status">{t('loopx.handoff.noteSaved', transfer.preparedBy)}</p>}
+          {transfer?.epoch === selectionEpoch && transfer.owner && detail.owner === transfer.owner &&
+            <p className="goal-task-run-receipt" role="status">{t('loopx.handoff.sentTask', transfer.owner)}</p>}
           {!readOnly && !pending && token && hasExplicitRegisteredAgents && detail.goalId === goalId &&
             <TaskHandoffReview detail={detail} agents={availableAgents} token={token}
-              onRefresh={() => setReloadNonce(n => n + 1)} />}
+              onRefresh={() => setReloadNonce(n => n + 1)} onTransfer={(busy, target, preparedBy) => {
+                if (mountedRef.current && selectionEpochRef.current === selectionEpoch && scopeKeyRef.current === scopeKey) {
+                  setTransfer({ epoch: selectionEpoch, busy, owner: target, preparedBy });
+                  if (target || preparedBy) setReloadNonce(n => n + 1);
+                }
+                if (target || preparedBy) onMutated();
+              }} />}
 
           {(detail.taskClass === 'continuous_monitor' || detail.cadence || detail.nextDueAt || detail.lastCheckedAt || detail.targetKey) ? (
             <section className="goal-todo-inspector-section" data-inspector-section="monitor">
@@ -693,24 +738,31 @@ export function GoalTodoInspector({
               {detail.completionValidationSha256 ? (
                 <div><dt>{t('loopx.tasks.inspector.validationSha')}</dt><dd><code>{detail.completionValidationSha256.slice(0, 12)}</code></dd></div>
               ) : null}
+              {detail.completionValidationHistory.map((entry, idx) => (
+                <div key={idx}>
+                  <dt>{t('loopx.tasks.inspector.ruleChange')} <code>{entry.revision ?? t('common.unknown')}</code></dt>
+                  {entry.actorAgentId ? <dd>{t('loopx.tasks.inspector.ruleEditedBy', entry.actorAgentId)}</dd> : null}
+                  {entry.at ? <dd>{Number.isFinite(Date.parse(entry.at)) ? formatDateTime(entry.at) : entry.at}</dd> : null}
+                  {entry.sha256 && entry.sha256 !== detail.completionValidationSha256 ? (
+                    <dd><code>{entry.sha256.slice(0, 12)}</code></dd>
+                  ) : null}
+                </div>
+              ))}
             </dl>
-            {detail.completionValidationHistory.length > 0 ? (
-              <ul className="goal-todo-inspector-list">
-                {detail.completionValidationHistory.map((entry, idx) => (
-                  <li key={`${idx}:${entry.revision ?? entry.sha256 ?? idx}`}>
-                    {entry.revision ? <code>{entry.revision}</code> : null}{' '}
-                    {entry.status ?? ''}{' '}
-                    {entry.at ?? ''}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
           </details>
 
           {showActions ? (
-            <section className="goal-todo-inspector-section goal-todo-inspector-actions">
+            <section className="goal-todo-inspector-section goal-todo-inspector-actions"
+              ref={node => { if (node) node.inert = transfer?.epoch === selectionEpoch && transfer.busy; }}>
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
+                {editContext && !readOnly && !refreshing && detail.role === 'agent' && detail.taskClass === 'advancement_task'
+                  && detail.state !== 'done' && detail.archiveState === 'active' && <GoalTodoEdit
+                    key={`${token}:${scopeKey}:${selectionEpoch}:${editContext}`} contextId={editContext} token={token} goalId={goalId} detail={detail}
+                    draft={editDraft}
+                    agentId={defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents)}
+                    disabled={Boolean(pending || sharedMonitorRun?.busy) || noRegisteredAgents}
+                    onSaved={() => { setReloadNonce(n => n + 1); onMutated(); }} />}
                 {canRunMonitorNow ? (
                   <button
                     type="button"
@@ -789,7 +841,11 @@ export function GoalTodoInspector({
                     </label>
                   ) : null}
 
-                  {pending.kind === 'defer' ? (
+                  {pending.kind === 'defer' && detail.role === 'user' ? (
+                    <TodoResumeCondition key={scopeKey} value={pending.resumeWhen} disabled={pending.busy}
+                      taskIds={knownTaskIds.filter(id => id !== detail.todoId)}
+                      onChange={resumeWhen => setPendingForSession(scopeKey, selectionEpoch, prev => (prev ? { ...prev, resumeWhen, error: null, gate: null } : prev))} />
+                  ) : pending.kind === 'defer' ? (
                     <label className="goal-task-field">
                       <span>{t('loopx.tasks.field.resumeWhen')}</span>
                       <input

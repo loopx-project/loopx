@@ -1,4 +1,4 @@
-import { handoffDestinations, permissionRequest, knownPermission, modelValue, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { handoffDestinations, permissionRequest, knownPermission, modelValue, preparedContinuationState, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 export type { HandoffDestination } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import {
   buildManagerTurnEventsPath,
@@ -30,6 +30,9 @@ export interface OriginalConversation {
   executorId?: string | null;
   modelId?: string;
   effort?: string;
+  requestedModelId?: string;
+  requestedEffort?: string;
+  modelSettingsSupported?: boolean;
   subscriptionSlot?: string;
   unrestricted?: { confirmed: boolean };
   requiredMode?: PermissionMode | null;
@@ -193,6 +196,13 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     status: typeof row.status === 'string' ? row.status : null,
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
     ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
+    ...(modelValue(row.requested_agent_model_id) ? { requestedModelId: row.requested_agent_model_id } : {}),
+    ...(modelValue(row.requested_agent_reasoning_effort) ? { requestedEffort: row.requested_agent_reasoning_effort } : {}),
+    ...(row.model_settings_supported === true
+      ? { modelSettingsSupported: true }
+      : row.model_settings_supported === false
+        ? { modelSettingsSupported: false }
+        : {}),
     ...(validSubscriptionSlot(row.subscription_slot)
       ? { subscriptionSlot: row.subscription_slot } : {}),
     executorId: typeof row.executor_endpoint_id === 'string' && row.executor_endpoint_id.trim()
@@ -248,7 +258,7 @@ export async function readManagedDirectory(
   const rows = result.sessions.map((row: unknown): OriginalConversation => {
     if (!matches(row, goalId, agentId, instance)) throw new Error('Invalid session identity');
     const parsed = parseOriginalRow(row, goalId, agentId, instance);
-    if (sessionId && sessionId === parsed.sessionId && row.continue_goal === true) parsed.continueGoal = true;
+    if (row.continue_goal === true) parsed.continueGoal = true;
     const permission = row.managed_permission;
     if (sessionId && sessionId === parsed.sessionId && object(permission)
       && permission.required_mode === 'unrestricted_explicit') {
@@ -272,14 +282,72 @@ export async function managedSidebarGoals(token: string, signal: AbortSignal) {
     ? [{ goalId: goal.id, title: goal.display_name, registeredAgents: undefined }] : []);
 }
 
+interface SidebarIndexFlight {
+  controller: AbortController;
+  promise: Promise<Row>;
+  waiters: number;
+}
+
+const sidebarIndexInflight = new Map<string, SidebarIndexFlight>();
+
+function fetchSidebarIndex(goalId: string, token: string, signal: AbortSignal): Promise<Row> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+  }
+  const key = JSON.stringify([token, goalId]);
+  let entry = sidebarIndexInflight.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, controller.signal, null, 'low');
+    entry = { controller, promise, waiters: 0 };
+    sidebarIndexInflight.set(key, entry);
+    const created = entry;
+    promise.finally(() => {
+      if (sidebarIndexInflight.get(key) === created) sidebarIndexInflight.delete(key);
+    }).catch(() => undefined);
+  }
+  const active = entry;
+  active.waiters += 1;
+  let settled = false;
+  return new Promise<Row>((resolve, reject) => {
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      active.waiters -= 1;
+      if (active.waiters <= 0) {
+        if (sidebarIndexInflight.get(key) === active) sidebarIndexInflight.delete(key);
+        active.controller.abort(signal.reason);
+      }
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    active.promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        active.waiters -= 1;
+        resolve(value);
+      },
+      err => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        active.waiters -= 1;
+        reject(err);
+      },
+    );
+  });
+}
+
 /** A general list is a hint only. The registered directory owns membership and incarnation. */
 export async function managedSidebarSessions(
-  goalId: string, members: readonly string[] | undefined, bound: ReadonlySet<string>, token: string, signal: AbortSignal,
+  goalId: string, members: readonly string[] | undefined, token: string, signal: AbortSignal,
   onVerified?: (sessions: OriginalConversation[]) => void,
 ) {
   // A member can exhaust its own request, never the time budget of a sibling.
   const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const index = await get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, requestSignal(), null, 'low');
+  const index = await fetchSidebarIndex(goalId, token, requestSignal());
   if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
     throw new Error('Invalid session index');
   }
@@ -287,7 +355,7 @@ export async function managedSidebarSessions(
   for (const item of index.sessions) {
     if (!object(item) || typeof item.managed_agent_id !== 'string' || !item.managed_agent_id.trim()
         || (members && !members.includes(item.managed_agent_id))
-        || typeof item.session_id !== 'string' || !item.session_id || bound.has(item.session_id)
+        || typeof item.session_id !== 'string' || !item.session_id
         || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
     const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
     ids.add(item.session_id);
@@ -353,12 +421,12 @@ export async function originalHistory(target: OriginalConversation, token: strin
 export async function readOriginalHistory(
   target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null,
   onSession?: (session: OriginalConversation) => void,
-  page?: { limit: number; cursor?: string },
+  page?: { limit: number; cursor?: string; turnId?: string },
 ) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
   const endpoint = loopxApiPath(base);
   // An explicit executor or subscription must still be checked before requesting history.
-  const opening = !page?.cursor && previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
+  const opening = !page?.turnId && !page?.cursor && previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
   const { rows: current, history } = await readManagedDirectory(target.goalId, target.agentId, token, signal,
     undefined, target.sessionId, opening ? target.instance : undefined, page?.limit);
   signal.throwIfAborted();
@@ -375,15 +443,24 @@ export async function readOriginalHistory(
     return null;
   }
   // Legacy directories that ignore the inline preference keep their original full read.
-  const query = page && !opening ? `?${managerHistoryQuery(page)}` : '';
+  const params = page && !opening ? managerHistoryQuery(page) : null;
+  if (page?.turnId) params?.set('turn_id', page.turnId);
+  const query = params ? `?${params}` : '';
   const detail = `${base}/${encodeURIComponent(target.sessionId)}`;
   // Only a rejected tail preference can fall back to the same verified session.
   // A bad cursor must never substitute a full transcript for an earlier page.
-  const legacy = query && !page?.cursor ? detail : undefined;
+  const legacy = query && !page?.cursor && !page?.turnId ? detail : undefined;
   const snapshot = opening && history !== undefined
     ? history : await get(detail + query, token, signal, getLoopxHostId(), 'high', legacy);
   if (!object(snapshot) || snapshot.ok !== true || snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
+  if (page?.turnId && (!object(snapshot.message_page) || snapshot.message_page.turn_id !== page.turnId)) {
+    throw new OriginalSessionUnavailableError('Turn selection was not confirmed');
+  }
+  const input = page?.turnId ? snapshot.messages.filter(message => object(message)
+    && message.role === 'user' && message.turn_id === page.turnId && message.queue_input_cancelled !== true) : [];
+  const queuedInput = input.length === 1 && object(input[0]) && typeof input[0].text === 'string'
+    ? { text: input[0].text, revision: input[0].queue_input_revision ?? 0 } : null;
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
   const observed = parseOriginalRow(snapshot.session, target.goalId, target.agentId, target.instance);
   if (endpoint !== loopxApiPath(base) || observed.executorId !== row.executorId || observed.subscriptionSlot !== row.subscriptionSlot
@@ -400,6 +477,7 @@ export async function readOriginalHistory(
   // Legacy image support allows an ordinary image turn, never a live steer by itself.
   const imagesEnabled = snapshot.session.input_images === true || snapshot.session.steering_images === true;
   return {
+    queuedInput,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
     imagesEnabled, steering: sessionSteering(snapshot.session),
     messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: imagesEnabled }),
@@ -641,14 +719,201 @@ export async function handoffModels(goalId: string, destination: HandoffDestinat
   return models;
 }
 
+export interface ManagedModelOption {
+  id: string;
+  label: string;
+  efforts: string[];
+}
+
+const EXECUTOR_CATALOG_CACHE_MAX = 32;
+const EXECUTOR_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedExecutorCatalog {
+  models: ManagedModelOption[] | null;
+  expiresAt: number;
+}
+
+const executorCatalogCache = new Map<string, CachedExecutorCatalog>();
+
+function tokenCacheScope(token: string | undefined): string {
+  const raw = token ?? '';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${raw.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function executorCatalogCacheKey(
+  goalId: string,
+  executorId: string,
+  token: string | undefined,
+  sessionId?: string,
+): string {
+  return `${getLoopxHostId() ?? ''}\0${tokenCacheScope(token)}\0${goalId}\0${executorId}\0${sessionId ?? ''}`;
+}
+
+function cloneCatalog(models: ManagedModelOption[] | null): ManagedModelOption[] | null {
+  return models ? models.map(item => ({ ...item, efforts: [...item.efforts] })) : null;
+}
+
+function writeExecutorCatalogCache(key: string, models: ManagedModelOption[] | null): void {
+  if (executorCatalogCache.has(key)) executorCatalogCache.delete(key);
+  else if (executorCatalogCache.size >= EXECUTOR_CATALOG_CACHE_MAX) {
+    const oldest = executorCatalogCache.keys().next().value;
+    if (oldest !== undefined) executorCatalogCache.delete(oldest);
+  }
+  executorCatalogCache.set(key, { models: cloneCatalog(models), expiresAt: Date.now() + EXECUTOR_CATALOG_CACHE_TTL_MS });
+}
+
+/** Synchronously read a fresh cached executor catalog without triggering network discovery. */
+export function peekExecutorModelCatalog(
+  goalId: string,
+  executorId: string,
+  token: string | undefined,
+  sessionId?: string,
+): ManagedModelOption[] | null | undefined {
+  if (!modelValue(executorId)) return undefined;
+  const key = executorCatalogCacheKey(goalId, executorId, token, sessionId);
+  const entry = executorCatalogCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    executorCatalogCache.delete(key);
+    return undefined;
+  }
+  return cloneCatalog(entry.models);
+}
+
+export function invalidateExecutorModelCatalog(
+  goalId: string,
+  executorId: string,
+  token: string | undefined,
+  sessionId?: string,
+): void {
+  if (!modelValue(executorId)) return;
+  executorCatalogCache.delete(executorCatalogCacheKey(goalId, executorId, token, sessionId));
+}
+
+export function clearExecutorModelCatalogCache(): void {
+  executorCatalogCache.clear();
+}
+
+/**
+ * Fetch model choices strictly for the session's current executor.
+ * Never probes capabilities or lists other executors.
+ */
+export async function fetchExecutorModelCatalog(
+  goalId: string,
+  executorId: string,
+  token: string,
+  signal: AbortSignal,
+  sessionId?: string,
+  options?: { forceRefresh?: boolean },
+): Promise<ManagedModelOption[] | null> {
+  if (!modelValue(executorId)) throw new ManagedDirectoryChanged();
+  const key = executorCatalogCacheKey(goalId, executorId, token, sessionId);
+  if (!options?.forceRefresh) {
+    const entry = executorCatalogCache.get(key);
+    if (entry) {
+      if (Date.now() < entry.expiresAt) {
+        executorCatalogCache.delete(key);
+        executorCatalogCache.set(key, entry);
+        return cloneCatalog(entry.models);
+      }
+      executorCatalogCache.delete(key);
+    }
+  }
+  const rows = await managedModelRows(goalId, executorId, token, signal, sessionId);
+  signal.throwIfAborted();
+  if (!rows) {
+    writeExecutorCatalogCache(key, null);
+    return null;
+  }
+  const models: ManagedModelOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!object(row)) throw new ManagedDirectoryChanged();
+    const id = row.value;
+    const levels = row.reasoning_efforts;
+    if (!modelValue(id) || seen.has(id) || (levels !== undefined && (!Array.isArray(levels) || !levels.every(modelValue)))) {
+      throw new ManagedDirectoryChanged();
+    }
+    seen.add(id);
+    models.push({
+      id,
+      label: modelValue(row.label) ? row.label : id,
+      efforts: [...new Set<string>(levels ?? [])],
+    });
+  }
+  writeExecutorCatalogCache(key, models);
+  return cloneCatalog(models);
+}
+
+/**
+ * Persist a same-executor model/effort choice for the session's next turn.
+ * Validates readback so the UI never claims success for an unconfirmed write.
+ */
+export async function saveManagedModelSettings(
+  row: OriginalConversation,
+  choice: { model: string; effort?: string | null },
+  token: string,
+  signal: AbortSignal,
+): Promise<OriginalConversation> {
+  signal.throwIfAborted();
+  if (!row.modelSettingsSupported || !modelValue(row.executorId) || !modelValue(choice.model)
+    || !row.updatedAt || !row.updatedAt.trim()
+    || (choice.effort != null && !modelValue(choice.effort))) {
+    throw new ManagedDirectoryChanged();
+  }
+  const response = await fetch(loopxApiPath(`${base}/${encodeURIComponent(row.sessionId)}/model-settings`), {
+    method: 'POST',
+    signal,
+    redirect: 'error',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_model_id: choice.model,
+      agent_reasoning_effort: choice.effort ?? null,
+      expected_agent_id: row.executorId,
+      if_session_updated_at: row.updatedAt,
+    }),
+  });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const result: unknown = await response.json();
+  signal.throwIfAborted();
+  if (!object(result) || result.ok !== true
+    || !matches(result.session, row.goalId, row.agentId, row.instance)
+    || result.session.session_id !== row.sessionId
+    || result.session.agent_id !== row.executorId
+    || result.session.executor_endpoint_id !== row.executorId
+    || result.session.requested_agent_model_id !== choice.model
+    || (choice.effort != null && result.session.requested_agent_reasoning_effort !== choice.effort)) {
+    throw new ManagedDirectoryChanged();
+  }
+  const parsed = parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
+  if (row.unrestricted && result.session.managed_permission == null) {
+    parsed.unrestricted = row.unrestricted;
+  }
+  if (row.requiredMode !== undefined && parsed.requiredMode === undefined) {
+    parsed.requiredMode = row.requiredMode;
+  }
+  return parsed;
+}
+
 /** Discovery may open a temporary adapter. Only request it for an explicit picker action. */
 async function managedModelRows(
-  goalId: string, executorId: string, token: string | undefined, signal: AbortSignal,
+  goalId: string, executorId: string, token: string | undefined, signal: AbortSignal, sessionId?: string,
 ): Promise<unknown[] | null> {
   const res = await fetch(loopxApiPath('/api/loopx/api/chat/agent-model-options'), {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ goal_id: goalId, agent_id: executorId }),
+    body: JSON.stringify({
+      goal_id: goalId,
+      agent_id: executorId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   const data: unknown = await res.json();
   if (!res.ok || !object(data) || data.ok !== true || data.schema_version !== 'loopx_chat_agent_model_options_v1'
@@ -808,6 +1073,12 @@ export async function startManagedSession(params: {
 export async function verifyManagedLaunch(
   created: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, activated = false,
 ): Promise<string> {
+  return (await verifyManagedBinding(created, unrestricted, token, signal, activated)).updatedAt;
+}
+
+async function verifyManagedBinding(
+  created: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, activated: boolean,
+) {
   const { goalId, agentId, sessionId, updatedAt } = created;
   if (!updatedAt?.trim() || created.status !== 'ready' || created.activeTurnId) throw new ManagedDirectoryChanged();
   const endpoint = loopxApiPath(base);
@@ -823,7 +1094,7 @@ export async function verifyManagedLaunch(
     || (unrestricted ? current.unrestricted?.confirmed !== true : !!current.unrestricted)) {
     throw new ManagedDirectoryChanged();
   }
-  return updatedAt;
+  return { current, updatedAt };
 }
 
 /** Confirm the exact receiver even when the first write's reply was lost.
@@ -854,15 +1125,51 @@ function matchesContinuation(reply: Row, target: OriginalConversation): boolean 
     && typeof reply.continue_goal === 'boolean';
 }
 
+async function nativeControl(target: OriginalConversation, token: string | undefined, signal: AbortSignal) {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn?${new URLSearchParams({ agent_id: target.agentId })}`;
+  const res = await get(path, token, signal);
+  return matchesContinuation(res, target) && typeof res.available === 'boolean' ? res : null;
+}
+
+// A conflict alone cannot diagnose a missing checkout. Only offer the separate Core
+// check for an unchanged, paused member. Core decides whether a checkout is needed.
+export async function canPrepareHandoffTree(source: OriginalConversation, token: string, signal: AbortSignal) {
+  if (!managedHandoffSource(source) || source.continueGoal || source.requiredMode !== 'workspace_write') return false;
+  const control = await nativeControl(source, token, signal);
+  signal.throwIfAborted();
+  if (getLoopxHostId() || control?.available !== true || control.continue_goal !== false
+    || control.can_prepare_continuation !== true || !Array.isArray(control.registered_agents)
+    || !control.registered_agents.every(id => typeof id === 'string' && id.trim())
+    || !control.registered_agents.includes(source.agentId) || new Set(control.registered_agents).size < 2) return false;
+  const { current } = await verifyManagedBinding(source, false, token, signal, false);
+  return !getLoopxHostId() && current.requiredMode === source.requiredMode;
+}
+
+export async function prepareHandoffTree(source: OriginalConversation, token: string, signal: AbortSignal) {
+  if (!(await canPrepareHandoffTree(source, token, signal)) || getLoopxHostId()) throw new ManagedDirectoryChanged();
+  signal.throwIfAborted();
+  const response = await fetch(`${base}/${encodeURIComponent(source.sessionId)}/native-turn`, {
+    method: 'POST', signal, redirect: 'error',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent_id: source.agentId, prepare_continuation: true }),
+  });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const result: unknown = await response.json();
+  if (!object(result) || result.ok !== true || result.session_id !== source.sessionId
+    || result.managed_agent_id !== source.agentId || result.can_guard_launch !== true
+    || !object(result.continuation) || !preparedContinuationState(result.continuation.state)
+    || result.continuation.independent_worktree !== true
+    || !(await canPrepareHandoffTree(source, token, signal))) throw new ManagedDirectoryChanged();
+}
+
 /** Inspect governed `loopx turn` availability and continuation settings for one Core session. */
 export async function inspectManagedTurn(
   target: OriginalConversation,
   token: string | undefined,
   signal: AbortSignal,
 ): Promise<ManagedTurnControlState | null> {
-  const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn?${new URLSearchParams({ agent_id: target.agentId })}`;
-  const res = await get(path, token, signal);
-  if (!matchesContinuation(res, target) || typeof res.available !== 'boolean') return null;
+  const res = await nativeControl(target, token, signal);
+  if (!res) return null;
   const replyRoutes = normalizeRouteList(res.reply_route, res.reply_routes);
   const observed = res.continuation;
   const timestamp = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v < 8.64e15 ? v : null;
@@ -879,7 +1186,7 @@ export async function inspectManagedTurn(
       action: typeof observed.action === 'string' ? observed.action : null,
     } : null;
   return {
-    available: res.available,
+    available: res.available === true,
     reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
     continueGoal: res.continue_goal === true,
     ...(res.can_prepare_continuation === true ? { canPrepare: true } : {}),
@@ -1062,6 +1369,199 @@ export async function configureManagedContinuation(
   };
 }
 
+export interface OriginalQueuedTurnMutationReceipt {
+  action: string | null;
+  operationId: string | null;
+  inputRevision: number | null;
+  status: string | null;
+}
+
+export interface OriginalQueuedTurn {
+  turnId: string;
+  createdAt: string | null;
+  origin: string | null;
+  preview: string;
+  characterCount: number;
+  attachmentCount: number;
+  steering: unknown;
+  inputRevision: number;
+  inputMutationAllowed: boolean;
+  mutation: OriginalQueuedTurnMutationReceipt | null;
+}
+
+function nonNegativeInteger(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
+function parseQueuedMutation(value: unknown): OriginalQueuedTurnMutationReceipt | null {
+  if (!object(value)) return null;
+  return {
+    action: typeof value.action === 'string' ? value.action : null,
+    operationId: typeof value.operation_id === 'string' ? value.operation_id : null,
+    inputRevision: typeof value.input_revision === 'number'
+      ? nonNegativeInteger(value.input_revision) : null,
+    status: typeof value.status === 'string' ? value.status : null,
+  };
+}
+
+/** Parse one row from Core's persisted `GET .../queue` projection. */
+export function parseOriginalQueuedTurn(value: unknown): OriginalQueuedTurn {
+  if (!object(value) || typeof value.turn_id !== 'string' || !value.turn_id.trim()) {
+    throw new Error('Invalid queued turn');
+  }
+  return {
+    turnId: value.turn_id.trim(),
+    createdAt: typeof value.created_at === 'string' ? value.created_at : null,
+    origin: typeof value.origin === 'string' ? value.origin : null,
+    preview: typeof value.preview === 'string' ? value.preview : '',
+    characterCount: nonNegativeInteger(value.character_count),
+    attachmentCount: nonNegativeInteger(value.attachment_count),
+    steering: value.steering ?? null,
+    inputRevision: nonNegativeInteger(value.input_revision),
+    inputMutationAllowed: value.input_mutation_allowed === true && nonNegativeInteger(value.input_revision, -1) >= 0,
+    mutation: parseQueuedMutation(value.mutation),
+  };
+}
+
+/** Read the durable FIFO queue. Older Cores without this endpoint answer 404. */
+export async function readOriginalQueue(
+  target: OriginalConversation,
+  token: string | undefined,
+  signal: AbortSignal,
+) {
+  const result = await get(`${base}/${encodeURIComponent(target.sessionId)}/queue`, token, signal);
+  if (result.session_id !== target.sessionId) {
+    throw new Error('Queued turn session identity mismatch');
+  }
+  if (!Array.isArray(result.turns)) throw new Error('Invalid queued turn list');
+  const turns = result.turns.map(parseOriginalQueuedTurn);
+  const activeTurnId = typeof result.active_turn_id === 'string' && result.active_turn_id.trim()
+    ? result.active_turn_id.trim() : null;
+  return { activeTurnId, turns };
+}
+
+/** An edit starts from the complete, revision-matched input, never its queue preview. */
+export async function readOriginalQueuedInput(
+  target: OriginalConversation, turn: OriginalQueuedTurn, token: string | undefined, signal: AbortSignal,
+): Promise<string> {
+  const snapshot = await readOriginalHistory(target, token, signal, undefined, undefined,
+    { limit: 200, turnId: turn.turnId });
+  signal.throwIfAborted();
+  const input = snapshot?.queuedInput;
+  if (!turn.inputMutationAllowed || !input || input.revision !== turn.inputRevision
+    || Array.from(input.text).length !== turn.characterCount) {
+    throw new Error('Queued input changed or is unavailable');
+  }
+  return input.text;
+}
+
+export class OriginalQueueMutationError extends Error {
+  constructor(message: string, readonly status: number, readonly errorCode: string | null = null) {
+    super(message);
+    this.name = 'OriginalQueueMutationError';
+  }
+}
+
+async function postQueueAction(
+  target: OriginalConversation,
+  token: string | undefined,
+  path: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<Row> {
+  const res = await fetch(loopxApiPath(path), {
+    method: 'POST',
+    signal,
+    headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true) {
+    const code = object(payload) && typeof payload.error_code === 'string' && payload.error_code.trim()
+      ? payload.error_code.trim() : null;
+    const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim() : 'Could not update queued message';
+    throw new OriginalQueueMutationError(message, res.status, code);
+  }
+  if (payload.session_id !== target.sessionId) {
+    throw new Error('Queued turn session identity mismatch');
+  }
+  return payload;
+}
+
+export interface OriginalQueuedInputMutation {
+  operationId: string;
+  expectedRevision: number;
+  action: 'edit' | 'cancel';
+  /** Required for edit. Never sent for cancel. */
+  message?: string;
+}
+
+/** Edit or cancel one persisted queued input under its optimistic concurrency revision. */
+export async function mutateOriginalQueuedTurn(
+  target: OriginalConversation,
+  token: string | undefined,
+  turnId: string,
+  mutation: OriginalQueuedInputMutation,
+  signal: AbortSignal,
+) {
+  if (!mutation.operationId.trim() || !Number.isSafeInteger(mutation.expectedRevision)
+    || mutation.expectedRevision < 0
+    || (mutation.action === 'edit' && !(mutation.message ?? '').trim())
+    || (mutation.action === 'cancel' && mutation.message !== undefined)) {
+    throw new Error('Invalid queued input mutation');
+  }
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/${encodeURIComponent(turnId)}/input`;
+  const body: Record<string, unknown> = {
+    operation_id: mutation.operationId,
+    expected_revision: mutation.expectedRevision,
+    action: mutation.action,
+  };
+  // Core rejects a cancel request that contains a `message` key, even when empty.
+  if (mutation.action === 'edit') body.message = mutation.message;
+  const payload = await postQueueAction(target, token, path, body, signal);
+  if (payload.queued_turn_id !== turnId || payload.operation_id !== mutation.operationId
+    || payload.action !== mutation.action || payload.status !== 'applied'
+    || payload.input_revision !== mutation.expectedRevision + 1) {
+    throw new Error('Unconfirmed queue mutation receipt');
+  }
+  return { inputRevision: mutation.expectedRevision + 1 };
+}
+
+export interface OriginalQueuedSteerResult {
+  queuedTurnId: string;
+  targetTurnId: string;
+  clientIngressId: string;
+  status: string;
+  messageId?: string;
+}
+
+/** Promote a queued row into the exact active turn without removing it from Core's durable FIFO first. */
+export async function steerOriginalQueuedTurn(
+  target: OriginalConversation,
+  token: string | undefined,
+  queuedTurnId: string,
+  request: { targetTurnId: string; clientIngressId: string },
+  signal: AbortSignal,
+): Promise<OriginalQueuedSteerResult> {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/${encodeURIComponent(queuedTurnId)}/steer`;
+  const payload = await postQueueAction(target, token, path, {
+    target_turn_id: request.targetTurnId,
+    client_ingress_id: request.clientIngressId,
+  }, signal);
+  if (payload.queued_turn_id !== queuedTurnId || payload.turn_id !== request.targetTurnId
+    || payload.client_ingress_id !== request.clientIngressId || payload.status !== 'delivered') {
+    throw new Error('Unconfirmed queue steering receipt');
+  }
+  return {
+    queuedTurnId,
+    targetTurnId: request.targetTurnId,
+    clientIngressId: request.clientIngressId,
+    status: payload.status,
+    ...(typeof payload.message_id === 'string' && payload.message_id ? { messageId: payload.message_id } : {}),
+  };
+}
+
 export class OriginalSteerRefused extends Error {}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
@@ -1073,7 +1573,7 @@ export async function steerOriginalTurn(
   clientIngressId: string,
   signal: AbortSignal,
   attachments?: ChatImage[],
-): Promise<{ turnId: string; status: string; created: boolean }> {
+): Promise<{ turnId: string; status: string; created: boolean; clientIngressId: string; messageId?: string }> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/turns/${encodeURIComponent(turnId)}/steer`;
   const res = await fetch(loopxApiPath(path), {
     method: 'POST',
@@ -1096,7 +1596,13 @@ export async function steerOriginalTurn(
       payload.client_ingress_id !== clientIngressId || payload.status !== 'delivered') {
     throw new Error('Unconfirmed steering receipt');
   }
-  return { turnId, status: payload.status, created: payload.created !== false };
+  return {
+    turnId,
+    status: payload.status,
+    created: payload.created !== false,
+    clientIngressId,
+    ...(typeof payload.message_id === 'string' && payload.message_id ? { messageId: payload.message_id } : {}),
+  };
 }
 
 export interface OriginalOarStatus {

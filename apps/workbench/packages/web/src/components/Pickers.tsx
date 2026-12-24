@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { isFastSpeed, type AgentInfo, type Api, type DraftModelPreference, type ModelOption } from '../api';
+import { isFastSpeed, type AgentInfo, type Api, type DraftModelPreference, type MemberDefault, type ModelOption } from '../api';
 import { usageSummary, type Usage, type UsageSample } from '../timeline';
 import { usageSampleParts, type UsagePart } from '../loopx/context-usage';
 import { compactTokens, ContextTotals, percentLabel } from './SessionStats';
 import { EFFORT_LABELS, PERMISSION_LABELS, PERMISSION_ORDER, permissionHint } from '../permissions';
-import { AgentMark, ContextRing, IconBolt, IconEffortGauge, IconCompress, IconList, IconChevronRight, IconRefresh, IconCheck, IconChevron, IconFolder, IconHand, IconPlus, IconShield, IconShieldAlert, IconSparkle, IconWorktree } from './icons';
+import { AgentMark, ContextRing, IconBolt, IconEffortGauge, IconCompress, IconList, IconChevronRight, IconRefresh, IconCheck, IconChevron, IconFolder, IconHand, IconPlus, IconSearch, IconShield, IconShieldAlert, IconSparkle, IconWorktree } from './icons';
 import { Popover } from './Popover';
 import { EffortSlider } from './EffortSlider';
 import { AgentQuota } from './AgentQuota';
@@ -85,6 +85,34 @@ export function PermissionPicker({ modes, value, onChange, canAsk, openSignal, q
       )}
     </Popover>
   );
+}
+
+/** The model and thinking effort for one instance's members: a quiet mark until something is chosen. */
+export function MemberModel({ agent, models, value, permission, part, onNeed, onChange, onPermission }: {
+  agent: AgentInfo; models: ModelOption[]; value: MemberDefault; onNeed: (agent: string, refresh?: boolean) => void; onChange: (value: MemberDefault) => void;
+  /** The level in force, and how to change it; left out where the agent has no levels. */
+  permission?: string; onPermission?: (mode: string) => void;
+  /** One half only, drawn as the composer's own control rather than a quiet line: a member's box sits like the lead's. */
+  part?: 'permission' | 'model';
+}) {
+  useEffect(() => { if (part !== 'permission') onNeed(agent.id); }, [agent.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const efforts = agent.capabilities.effortLevels ?? [];
+  const quiet = part ? undefined : agent.label;
+  return (<>
+    {part !== 'model' && permission && onPermission && <PermissionPicker quietFor={quiet} modes={agent.capabilities.permissionModes} value={permission} canAsk={agent.capabilities.approvals ?? true} onChange={onPermission} />}
+    {part !== 'permission' && <ModelPicker
+      quietFor={quiet}
+      catalog={agent.capabilities.modelCatalog}
+      models={models}
+      model={value.model}
+      efforts={efforts}
+      effort={value.effort}
+      onOpen={() => onNeed(agent.id, true)}
+      // An effort the newly picked model does not take goes back to the default with it.
+      onModel={(model) => onChange({ ...value, model, effort: value.effort && effortsForModel(models, model, efforts).includes(value.effort) ? value.effort : null })}
+      onEffort={(effort) => onChange({ ...value, effort })}
+    />}
+  </>);
 }
 
 interface ModelProps {
@@ -344,27 +372,40 @@ function ModelControl({ models, model, efforts, effort, onModel, onEffort, speed
   const canAccelerate = Boolean(fastSpeed && standardSpeed);
   const accelerated = speeds.some(s => s.id === speed && isFastSpeed(s));
   const [showModels, setShowModels] = useState(levels.length === 0 && !canAccelerate);
+  const [query, setQuery] = useState('');
   const [preview, setPreview] = useState<string | null | undefined>(undefined);
   const impliedEffort = !effort && model && selectedModel && selectedModel.id !== model && model.startsWith(selectedModel.id + '-') ? model.slice(selectedModel.id.length + 1) : null;
   const effectiveEffort = effort ?? impliedEffort;
   const selected = effectiveEffort && levels.includes(effectiveEffort) ? effectiveEffort : null;
   const shown = preview === undefined ? selected : preview;
   const checkedModel = model === AGENT_DEFAULT ? null : (selectedModel && model !== null ? selectedModel.id : model);
+  const normalizedQuery = models.length > 10 ? query.trim().toLowerCase() : '';
+  const rows = showModels ? modelRows(models, now) : [];
+  const filteredRows = normalizedQuery
+    ? rows.filter((row) => `${row.label} ${row.value ?? ''} ${row.hint ?? ''}`.toLowerCase().includes(normalizedQuery))
+    : rows;
   return showModels ? (
     <>
       <div className="model-list-head">
-        {(levels.length > 0 || canAccelerate) && <button type="button" className="icon-btn model-back" aria-label={t('pickers.backToEffort')} onClick={() => setShowModels(false)}><IconChevron size={16} /></button>}
+        {(levels.length > 0 || canAccelerate) && <button type="button" className="icon-btn model-back" aria-label={t('pickers.backToEffort')} onClick={() => { setQuery(''); setShowModels(false); }}><IconChevron size={16} /></button>}
         <span>{t('pickers.chooseModel')}</span>
         {onOpen && <button type="button" className="icon-btn model-refresh" aria-label={t('pickers.refreshModels')} title={t('pickers.refreshModels')} onClick={onOpen}><IconRefresh size={15} /></button>}
       </div>
+      {models.length > 10 && (
+        <label className="pop-search">
+          <IconSearch size={15} />
+          <input aria-label={t('personal.searchModels')} placeholder={t('personal.searchModels')} value={query} onChange={(e) => setQuery(e.target.value)} />
+        </label>
+      )}
       <div className="pop-scroll">
-        {modelRows(models, now).map((row) => (
+        {filteredRows.map((row) => (
           <button key={row.value ?? 'default'} type="button" role="menuitemradio" aria-checked={row.value === checkedModel} className="pop-item compact"
-            onClick={() => { onModel(row.value); setPreview(undefined); setShowModels(false); }}>
+            onClick={() => { onModel(row.value); setPreview(undefined); setQuery(''); setShowModels(false); }}>
             <span className="pop-item-text"><span className="pop-item-label">{row.label}</span><span className="pop-item-hint">{row.hint}</span></span>
             {row.value === checkedModel && <span className="pop-item-check"><IconCheck size={16} /></span>}
           </button>
         ))}
+        {normalizedQuery && filteredRows.length === 0 && <p className="pop-note">{t('common.noMatch')}</p>}
       </div>
     </>
   ) : (
