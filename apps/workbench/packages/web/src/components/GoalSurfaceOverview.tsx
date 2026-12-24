@@ -229,6 +229,8 @@ export function GoalSurfaceOverview({
   data,
   gateResolved: controlledGateResolved,
   onGateResolvedChange,
+  liveTree: controlledLiveTree,
+  onLiveTreeChange,
   onChanged,
   children,
 }: {
@@ -240,6 +242,8 @@ export function GoalSurfaceOverview({
   data: GoalSurfaceDataModel;
   gateResolved?: boolean;
   onGateResolvedChange?: (resolved: boolean) => void;
+  liveTree?: { goalId: string; tree: AcceptanceTreeView } | null;
+  onLiveTreeChange?: (next: { goalId: string; tree: AcceptanceTreeView } | null) => void;
   onChanged?: () => void;
   children: ReactNode;
 }) {
@@ -248,7 +252,12 @@ export function GoalSurfaceOverview({
   const [source, setSource] = useState(false);
   const [basis, setBasis] = useState(false);
   const [batch, setBatch] = useState(0);
-  const [liveTree, setLiveTree] = useState<{ goalId: string; tree: AcceptanceTreeView } | null>(null);
+  const [localLiveTree, setLocalLiveTree] = useState<{ goalId: string; tree: AcceptanceTreeView } | null>(null);
+  const liveTree = controlledLiveTree !== undefined ? controlledLiveTree : localLiveTree;
+  const setLiveTree = (next: { goalId: string; tree: AcceptanceTreeView } | null) => {
+    setLocalLiveTree(next);
+    onLiveTreeChange?.(next);
+  };
   const [gateBusy, setGateBusy] = useState(false);
   const [gateError, setGateError] = useState('');
   const [localGateResolved, setLocalGateResolved] = useState(false);
@@ -267,7 +276,7 @@ export function GoalSurfaceOverview({
     setGateBusy(false);
     setGateError('');
     setLocalGateResolved(false);
-    setLiveTree(null);
+    setLocalLiveTree(null);
   }, [scope]);
 
   const baseTree = data.acceptanceTree ?? reader.tree;
@@ -278,6 +287,7 @@ export function GoalSurfaceOverview({
   useEffect(() => {
     if (liveTree && liveTree.goalId === goal.goalId && baseTree && baseTree.revision > liveTree.tree.revision) {
       setLiveTree(null);
+      if (baseTree.pendingOwnerGate) setGateResolved(false);
     }
   }, [liveTree, baseTree, goal.goalId]);
 
@@ -413,6 +423,9 @@ export function GoalSurfaceOverview({
           <IconClose size={13} />
         </button>
       </p>
+    )}
+    {gateError && !decision && (
+      <p className="gs-decision-error" data-testid="gs-decision-error" role="alert">{gateError}</p>
     )}
     {decision ? (
       <section className="gs-focus">

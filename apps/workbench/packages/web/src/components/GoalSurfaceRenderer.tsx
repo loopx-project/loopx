@@ -13,6 +13,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Reac
 import { GoalReaderMenu } from './GoalReaderMenu';
 import { GoalDispatchOverview } from './GoalDispatchedAgentsStrip';
 import { CoreSummary, GoalSurfaceOverview, type GoalSurfaceReader } from './GoalSurfaceOverview';
+import type { AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalConversationsList } from './GoalConversationsList';
 import { GoalSource } from './GoalHome';
 import { Popover } from './Popover';
@@ -172,13 +173,16 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [stage, setStage] = useState<GoalSurfaceStage | null>(null);
   const [current, setCurrent] = useState<GoalSurfaceStage>('explore');
   const [revision, setRevision] = useState(0);
-  const [snapshot, setSnapshot] = useState<{ refreshKey: number; actionRefreshKey?: number; load: Load } | null>(null);
+  const [snapshot, setSnapshot] = useState<{ refreshKey: number; actionRefreshMax?: number; load: Load } | null>(null);
   const [generation, setGeneration] = useState<GoalSurfaceDocument['generation']>();
   const [agent, setAgent] = useState<string>();
   const generating = generation?.status === 'generating';
   const flight = useRef<AbortController | null>(null);
   const lastEvent = useRef(surfaceEvent);
-  const load = snapshot?.refreshKey === refreshKey || snapshot?.actionRefreshKey === refreshKey || generating ? snapshot?.load : null;
+  const withinActionRefresh = snapshot?.actionRefreshMax != null
+    && refreshKey >= snapshot.refreshKey
+    && refreshKey <= snapshot.actionRefreshMax;
+  const load = snapshot?.refreshKey === refreshKey || withinActionRefresh || generating ? snapshot?.load : null;
   const [reading, setReading] = useState(false);
   const [more, setMore] = useState(false);
   const [exploring, setExploring] = useState(false);
@@ -190,6 +194,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [outcome, setOutcome] = useState<{ actionId: AllowedSurfaceActionId; ok: boolean; message: string } | null>(null);
   const [confirming, setConfirming] = useState<{ actionId: AllowedSurfaceActionId; payload?: Record<string, unknown> } | null>(null);
   const [gateResolved, setGateResolved] = useState(false);
+  const [resolvedTree, setResolvedTree] = useState<{ goalId: string; tree: AcceptanceTreeView } | null>(null);
   const panelId = useId();
   const mountedRef = useRef(true);
   const scopeRef = useRef({ hostKey, goalId });
@@ -219,6 +224,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     setOutcome(null);
     setConfirming(null);
     setGateResolved(false);
+    setResolvedTree(null);
   }, [hostKey, goalId]);
 
   useEffect(() => {
@@ -234,6 +240,9 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       }
       setSnapshot(before => {
         const last = before?.load;
+        const actionRefreshMax = before?.actionRefreshMax != null && refreshKey < before.actionRefreshMax
+          ? before.actionRefreshMax
+          : undefined;
         // Keep one distinct, validated Explore observation for local inspection only.
         if (load.kind === 'ready' && load.exploration && last?.kind === 'ready' && last.exploration
           && last.hostKey === hostKey && last.goalId === goalId && !last.unobserved && !load.unobserved) {
@@ -245,10 +254,10 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
             const previous = same ? last.previous : {
               goal: from.goal, evidence: from.evidence ?? [], metric: from.metric ?? null, loop: from.loop ?? null,
             };
-            return { refreshKey, load: { ...load, previous } };
+            return { refreshKey, ...(actionRefreshMax != null ? { actionRefreshMax } : {}), load: { ...load, previous } };
           }
         }
-        return { refreshKey, load };
+        return { refreshKey, ...(actionRefreshMax != null ? { actionRefreshMax } : {}), load };
       });
       setReading(false);
     };
@@ -511,7 +520,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       // GoalDetails bumps its version once for this mutation. A new read replaces the snapshot
       // (including this exception), and any further external version still hides stale data.
       if (liveScopeRef.current.refreshKey === refreshKey) {
-        setSnapshot(last => last?.refreshKey === refreshKey ? { ...last, actionRefreshKey: refreshKey + 1 } : last);
+        setSnapshot(last => last?.refreshKey === refreshKey ? { ...last, actionRefreshMax: refreshKey + 1 } : last);
       }
       onChanged();
     }
@@ -611,9 +620,15 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       data={liveData}
       gateResolved={gateResolved}
       onGateResolvedChange={setGateResolved}
+      liveTree={resolvedTree}
+      onLiveTreeChange={setResolvedTree}
       onChanged={() => {
         if (onChanged && liveScopeRef.current.refreshKey === refreshKey) {
-          setSnapshot(last => last?.refreshKey === refreshKey ? { ...last, actionRefreshKey: refreshKey + 1 } : last);
+          setSnapshot(last => {
+            if (!last) return last;
+            if (last.refreshKey !== refreshKey && (last.actionRefreshMax == null || refreshKey > last.actionRefreshMax)) return last;
+            return { ...last, actionRefreshMax: Math.max(last.actionRefreshMax ?? 0, refreshKey + 2) };
+          });
         }
         reload();
         onChanged?.();

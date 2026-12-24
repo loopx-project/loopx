@@ -1556,3 +1556,118 @@ test('HTTP cross-stage A -> B -> A reactive re-authorization recovers on the sam
   assert.equal(calls.length, 4);
   assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
 });
+
+test('proxied Core acceptance mutation invalidates Stitch Loop 5s detailCache immediately', async t => {
+  let revision = 3;
+  let pendingGate: { gate_id: string; reason: string } | null = { gate_id: 'gate-p95', reason: 'Review threshold' };
+  const core = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url?.startsWith('/api/chat/goal-acceptance')) {
+        revision = 4;
+        pendingGate = null;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        goal_id: 'g-cache',
+        provider_revision: `rev-${revision}`,
+        goal_acceptance_contract: {
+          acceptance_tree: {
+            schema_version: 'loopx_goal_acceptance_tree_v0',
+            goal_id: 'g-cache',
+            revision,
+            objective: 'Keep P95 under 180ms',
+            capability_profile: { active_tier: pendingGate ? 'owner_gated' : 'default_on' },
+            gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed' }],
+            metrics: [],
+            pending_owner_gate: pendingGate,
+          },
+        },
+      }));
+    });
+  });
+  servers.push(core);
+  await new Promise<void>(resolve => core.listen(0, '127.0.0.1', resolve));
+  const coreEndpoint = new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`);
+
+  const dataDir = join(scratch, `cache-inval-${++count}`);
+  const loops = new ProductLoopsService({ dataDir });
+  services.push(loops);
+  const manager = {
+    subscribe: () => () => {},
+    personal: { settings: () => ({ agent: 'local', model: 'b' }) },
+    listAgents: async () => [],
+    listModels: async () => [],
+  } as unknown as ThreadManager;
+
+  let detailLoads = 0;
+  const server = createHttpServer({
+    manager,
+    loops,
+    coreUrl: coreEndpoint,
+    goalDetailLoader: async (goalId) => {
+      detailLoads += 1;
+      return {
+        title: 'Keep P95 under 180ms',
+        status: pendingGate ? 'pending_approval' : 'active',
+        acceptanceRead: true,
+        goal_acceptance_contract: {
+          acceptance_tree: {
+            schema_version: 'loopx_goal_acceptance_tree_v0',
+            goal_id: goalId,
+            revision,
+            objective: 'Keep P95 under 180ms',
+            capability_profile: { active_tier: pendingGate ? 'owner_gated' : 'default_on' },
+            gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed' }],
+            metrics: [],
+            pending_owner_gate: pendingGate,
+          },
+        },
+      };
+    },
+    trusted: false,
+    token: 'tok-owner',
+    webDir: null,
+    version: 'test',
+  });
+  servers.push(server);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const auth = { Authorization: 'Bearer tok-owner', 'Content-Type': 'application/json' };
+
+  // 1. First read populates the 5s detailCache with revision 3 + pending owner gate.
+  const first = await (await fetch(`${base}/api/loopx/goal-surfaces/g-cache`, { headers: auth })).json() as any;
+  assert.equal(detailLoads, 1);
+  assert.equal(first.dataModel.acceptanceTree.revision, 3);
+  assert.equal(first.dataModel.acceptanceTree.pendingOwnerGate.gateId, 'gate-p95');
+
+  // 2. Immediate second read hits the 5s cache (no extra loader call).
+  const cached = await (await fetch(`${base}/api/loopx/goal-surfaces/g-cache`, { headers: auth })).json() as any;
+  assert.equal(detailLoads, 1);
+  assert.equal(cached.dataModel.acceptanceTree.revision, 3);
+
+  // 3. Unauthenticated POST is still rejected (401) and does not mutate Core or clear pending gate.
+  const unauth = await fetch(`${base}/api/loopx/api/chat/goal-acceptance`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal_id: 'g-cache', action: 'resolve-tree-gate', document: { decision: 'approve' } }),
+  });
+  assert.equal(unauth.status, 401);
+  assert.equal(revision, 3);
+
+  // 4. Authenticated owner-gate POST mutates Core and immediately invalidates detailCache.
+  const mutated = await fetch(`${base}/api/loopx/api/chat/goal-acceptance`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ goal_id: 'g-cache', action: 'resolve-tree-gate', expected_provider_revision: 'rev-3', document: { decision: 'approve' } }),
+  });
+  assert.equal(mutated.status, 200);
+
+  // 5. Immediate surface read within the 5s window sees revision 4 with pendingOwnerGate=null.
+  const fresh = await (await fetch(`${base}/api/loopx/goal-surfaces/g-cache`, { headers: auth })).json() as any;
+  assert.equal(detailLoads, 2, 'detailCache must be invalidated after proxied Core acceptance write');
+  assert.equal(fresh.dataModel.acceptanceTree.revision, 4);
+  assert.equal(fresh.dataModel.acceptanceTree.pendingOwnerGate, null);
+});

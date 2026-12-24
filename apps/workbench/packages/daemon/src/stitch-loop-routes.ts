@@ -151,8 +151,23 @@ function parseStitchLoopPath(path: string): LoopPath | null {
   throw new HttpError(404, 'Unknown loop route');
 }
 
-export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
+export type StitchLoopRouter = ((
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  method: string,
+) => Promise<boolean>) & {
+  invalidateGoalDetail: (goalId?: string) => void;
+};
+
+export function createStitchLoopRouter(deps: StitchLoopRouterDeps): StitchLoopRouter {
   const detailCache = new Map<string, { at: number; value: unknown }>();
+  let detailCacheEpoch = 0;
+  function invalidateGoalDetail(goalId?: string): void {
+    detailCacheEpoch += 1;
+    if (goalId) detailCache.delete(goalId);
+    else detailCache.clear();
+  }
   const { generator } = deps;
   if (generator) {
     deps.loops?.setReactiveHook(goalId => generator.maybeGenerateReactive(goalId, deps.activeStreamClients, loadGoalDetail));
@@ -164,13 +179,14 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     const cached = stage === 'review' ? undefined : detailCache.get(goalId);
     if (cached && Date.now() - cached.at < 5_000) return cached.value;
     if (cacheOnly) return undefined;
+    const startEpoch = detailCacheEpoch;
     try {
       const timeout = deps.goalDetailTimeoutMs ?? 2_500;
       const detail = await Promise.race([
         Promise.resolve().then(() => deps.goalDetailLoader!(goalId)),
         new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeout).unref?.()),
       ]);
-      if (stage !== 'review' && detail !== undefined) {
+      if (stage !== 'review' && detail !== undefined && detailCacheEpoch === startEpoch) {
         if (detailCache.size >= 200) detailCache.delete(detailCache.keys().next().value ?? '');
         detailCache.set(goalId, { at: Date.now(), value: detail });
       }
@@ -497,7 +513,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     deps.sendJson(res, 200, response);
   }
 
-  return async function handleStitchLoopRoutes(
+  const router = (async function handleStitchLoopRoutes(
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
@@ -548,5 +564,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       });
       return true;
     }
-  };
+  }) as StitchLoopRouter;
+  router.invalidateGoalDetail = invalidateGoalDetail;
+  return router;
 }

@@ -739,7 +739,11 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method !== 'GET' || core !== '/status.json' || url.search || !authCtx.isPermanentToken
         || endpoint?.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.username || endpoint.password
         || typeof key !== 'string' || !/^[a-f0-9-]{36}$/.test(key) || directoryReads.has(key) || directoryReads.size >= 64) {
-        return proxyToCore(req, res, core, url.search, endpoint, options);
+        await proxyToCore(req, res, core, url.search, endpoint, options);
+        if (method !== 'GET' && method !== 'HEAD' && res.statusCode >= 200 && res.statusCode < 400) {
+          stitchLoopRouter.invalidateGoalDetail(url.searchParams.get('goal_id') ?? undefined);
+        }
+        return;
       }
       // Observe the same bounded JSON used for titles without holding up the
       // proxy. On disconnect, malformed, oversized or failed responses, let
