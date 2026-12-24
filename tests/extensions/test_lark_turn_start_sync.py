@@ -1835,3 +1835,47 @@ def test_multi_route_parallel_prefetch_dedupes_whoami_and_falls_back_on_stale_cu
     )
     assert stale_receipt["ok"] is True
     assert refetch_calls == 1
+
+
+def test_resolve_parallel_fetch_workers_defaults_caps_and_fails_closed() -> None:
+    assert turn_start_sync_module.TURN_START_PARALLEL_FETCH_WORKERS == 12
+    assert turn_start_sync_module.MAX_TURN_START_PARALLEL_FETCH_WORKERS == 16
+    assert (
+        turn_start_sync_module._resolve_parallel_fetch_workers(
+            max_fetch_workers=None,
+            policy={},
+            runner=subprocess.run,
+        )
+        == 12
+    )
+    assert (
+        turn_start_sync_module._resolve_parallel_fetch_workers(
+            max_fetch_workers=None,
+            policy={},
+            runner=lambda *args, **kwargs: subprocess.CompletedProcess(args=[], returncode=0),
+        )
+        == 1
+    )
+    assert (
+        turn_start_sync_module._resolve_parallel_fetch_workers(
+            max_fetch_workers=None,
+            policy={"max_fetch_workers": 8},
+            runner=subprocess.run,
+        )
+        == 8
+    )
+    assert (
+        turn_start_sync_module._resolve_parallel_fetch_workers(
+            max_fetch_workers=99,
+            policy={},
+            runner=subprocess.run,
+        )
+        == 16
+    )
+    for invalid in (True, False, 0, -2, "4"):
+        with pytest.raises(ValueError, match="max_fetch_workers must be a positive integer"):
+            turn_start_sync_module._resolve_parallel_fetch_workers(
+                max_fetch_workers=invalid,  # type: ignore[arg-type]
+                policy={},
+                runner=subprocess.run,
+            )

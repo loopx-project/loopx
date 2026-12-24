@@ -65,7 +65,26 @@ SYNC_SCHEMA_VERSION = "lark_turn_start_inbox_sync_v0"
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 SOURCE_FINGERPRINT_PATTERN = re.compile(r"^sha256:([0-9a-f]{24})$")
 TURN_START_REACTION_ATTEMPT_LIMIT = 3
-TURN_START_PARALLEL_FETCH_WORKERS = 6
+TURN_START_PARALLEL_FETCH_WORKERS = 12
+MAX_TURN_START_PARALLEL_FETCH_WORKERS = 16
+
+
+def _resolve_parallel_fetch_workers(
+    *,
+    max_fetch_workers: int | None,
+    policy: Mapping[str, Any],
+    runner: Runner,
+) -> int:
+    raw = (
+        max_fetch_workers
+        if max_fetch_workers is not None
+        else policy.get("max_fetch_workers")
+    )
+    if raw is None:
+        return TURN_START_PARALLEL_FETCH_WORKERS if runner is subprocess.run else 1
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError("max_fetch_workers must be a positive integer")
+    return min(raw, MAX_TURN_START_PARALLEL_FETCH_WORKERS)
 
 
 class _ProfileAppIdCache:
@@ -1057,10 +1076,10 @@ def _dispatch_route_receipts(
                 TURN_START_REACTION_ATTEMPT_LIMIT
             )
             profile_app_id_cache = _ProfileAppIdCache()
-            effective_workers = (
-                max(1, int(max_fetch_workers))
-                if max_fetch_workers is not None
-                else (TURN_START_PARALLEL_FETCH_WORKERS if runner is subprocess.run else 1)
+            effective_workers = _resolve_parallel_fetch_workers(
+                max_fetch_workers=max_fetch_workers,
+                policy=policy,
+                runner=runner,
             )
             prefetched_pages = _prefetch_route_pages(
                 config=config,
