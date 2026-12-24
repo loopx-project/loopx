@@ -1704,12 +1704,15 @@ implementation fixture。只有旧 authority 仍可执行，或 versioned compat
 window 仍需 differential proof 时才保留 characterization corpus；引入时必须记录
 删除触发条件。
 
-Prior-host-Turn recovery 保留为完整事务的后续迁移：receipt 选择、精确 Todo
-lifecycle 读取、settlement 验证与 recovery/continuation 决策需要一起迁移，才能
-退出 Python coordinator。本次读取边界修复复用 `todo list --todo-id` 获取生命周期
-证据，避免展示截断让已关闭的 Turn 持续进入 recovery；关闭规则保持不变，不增加
-leaf RPC，也不将其计为已完成的 Stage 2B cutover。后续迁移需要保留大量无关 Todo、
-provider 失败、身份冲突及同 Turn 无扣额恢复的验证。
+Prior-host-Turn recovery 现在在 TypeScript 内组合 canonical 精确 Todo 读取与
+recovery reduction，替换独立 reducer RPC 和 Python binding fact 转换；receipt
+选择与 settlement 验证继续复用既有 TS owner。36 条 Todo 的 File/SQLite 对照中，
+债务查询从三次跨运行时请求降为两次，空查询仍为一次。Python registry/source
+resolver 保留在 preflight 与 native recovery 之间，维持 Goal 缺失、strict registry
+及无候选短路语义。整个 coordinator 尚未退休：来源解析、admission/append fencing、
+有界归档及公开投影仍有 Python caller。后续退出需要共享 typed source provider 并
+迁移剩余 caller，不能新增 recovery 专用 registry 实现。后续仍须保留 provider
+失败、身份冲突、精确生命周期和同 Turn 无扣额恢复验证；本次有界组合不关闭 Stage 2B。
 
 当前实现状态：Stage 1、bounded Stage 2A proof 与已交付的 Stage 2B cutover 已就位：
 

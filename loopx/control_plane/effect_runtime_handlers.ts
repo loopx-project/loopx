@@ -464,8 +464,8 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./quota/unsettled_host_turn_recovery.ts"), ({preflightPriorHostTurnCloseout}) => preflightPriorHostTurnCloseout),
     ],
     [
-      "quota.unsettled_host_turn_recovery.reduce",
-      lazyHandler(() => import("./quota/unsettled_host_turn_recovery.ts"), ({reduceUnsettledHostTurnRecovery}) => reduceUnsettledHostTurnRecovery),
+      "quota.unsettled_host_turn_recovery.read",
+      lazyHandler(() => import("./quota/unsettled_host_turn_recovery.ts"), ({readUnsettledHostTurnRecovery}) => readUnsettledHostTurnRecovery),
     ],
     ["turn.measure_ordinary_tokens", lazyHandler(() => import("./measure-adapter.ts"), ({measure}) => measure)],
     ["quota.turn_envelope.evaluate", lazyHandler(() => import("./quota/turn_envelope.ts"), ({evaluateTurnEnvelope}) => evaluateTurnEnvelope)],
