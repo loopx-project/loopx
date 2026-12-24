@@ -71,7 +71,7 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
   assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
   assert.equal(report.findings.length, 0);
   assert.equal(report.packId, "loopx-self-host");
-  assert.ok(report.activeLeafCount >= 20);
+  assert.ok(report.activeLeafCount >= 32);
   assert.equal(report.externalPackBindings.length, 1);
   assert.equal(
     report.externalPackBindings[0]?.status,
@@ -88,7 +88,7 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
   );
 });
 
-test("canonical pack binds the 14 active leaves for SYS-4, J01/02/04/05/07/10, and B02", () => {
+test("canonical pack binds the 12 active leaves for SYS-4, J01/02/04/05/07/10, and B02", () => {
   const nodesById = new Map(
     [
       ...LOOPX_VERIFY_TREE_PACK.systemInvariants,
@@ -104,7 +104,7 @@ test("canonical pack binds the 14 active leaves for SYS-4, J01/02/04/05/07/10, a
   }> = [
     {
       nodeId: "SYS-4",
-      id: "leaf-verifier-gate-same-generation-fold",
+      id: "leaf-verifier-gate-same-ref-fold",
       runner: "pytest_release_invariant",
       path: "tests/control_plane/test_semantic_unit_fold_hooks.py",
     },
@@ -170,19 +170,7 @@ test("canonical pack binds the 14 active leaves for SYS-4, J01/02/04/05/07/10, a
     },
     {
       nodeId: "B02",
-      id: "leaf-b02-fm2-switch-decision-proof",
-      runner: "tsc",
-      path: "tests/control_plane_ts/quantitative_research_operators.test.ts",
-    },
-    {
-      nodeId: "B02",
-      id: "leaf-b02-fm3-proxy-yardstick-inversion",
-      runner: "tsc",
-      path: "tests/control_plane_ts/quantitative_research_operators.test.ts",
-    },
-    {
-      nodeId: "B02",
-      id: "leaf-b02-fm4-counterfactual-tau-b-uplift",
+      id: "leaf-b02-quantitative-research-operators",
       runner: "tsc",
       path: "tests/control_plane_ts/quantitative_research_operators.test.ts",
     },
@@ -208,6 +196,7 @@ test("canonical pack binds the 14 active leaves for SYS-4, J01/02/04/05/07/10, a
     path.dirname(fileURLToPath(import.meta.url)),
     "../..",
   );
+  // Pin the two named J02 stop-fence regressions inside the broader queue preparation suite.
   const stopSource = readFileSync(
     path.join(repoRoot, "tests/test_chat_queue_preparation.py"),
     "utf-8",
