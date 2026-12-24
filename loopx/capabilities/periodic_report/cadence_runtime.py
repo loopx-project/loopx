@@ -2,25 +2,64 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 import shlex
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...agent_registry import registered_agent_ids_for_goal
-from ...control_plane.capability_hooks import (
-    TURN_START_HOOK_RESULT_SCHEMA_VERSION,
-    TurnStartHookRegistration,
-)
-from ...history import load_registry
-from ...registry import find_registry_goal
-from .cadence_journal import admit_cadence_window, read_cadence_journal
-from .machine_defaults import (
-    resolve_active_goal_periodic_report_subscription,
-    select_goal_periodic_report_executor,
-)
-from .machine_store import read_periodic_report_machine_defaults
-from .runtime_hooks import extend_cadence_turn_start_dispatch as extend_cadence_turn_start_dispatch
-from .runtime_hooks import periodic_report_cadence_hooks as periodic_report_cadence_hooks
+if TYPE_CHECKING:
+    from ...control_plane.capability_hooks import TurnStartHookRegistration
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": ("loopx.agent_registry", "registered_agent_ids_for_goal"),
+    "TURN_START_HOOK_RESULT_SCHEMA_VERSION": (
+        "loopx.control_plane.capability_hooks",
+        "TURN_START_HOOK_RESULT_SCHEMA_VERSION",
+    ),
+    "TurnStartHookRegistration": ("loopx.control_plane.capability_hooks", "TurnStartHookRegistration"),
+    "load_registry": ("loopx.history", "load_registry"),
+    "find_registry_goal": ("loopx.registry", "find_registry_goal"),
+    "admit_cadence_window": ("loopx.capabilities.periodic_report.cadence_journal", "admit_cadence_window"),
+    "read_cadence_journal": ("loopx.capabilities.periodic_report.cadence_journal", "read_cadence_journal"),
+    "resolve_active_goal_periodic_report_subscription": (
+        "loopx.capabilities.periodic_report.machine_defaults",
+        "resolve_active_goal_periodic_report_subscription",
+    ),
+    "select_goal_periodic_report_executor": (
+        "loopx.capabilities.periodic_report.machine_defaults",
+        "select_goal_periodic_report_executor",
+    ),
+    "read_periodic_report_machine_defaults": (
+        "loopx.capabilities.periodic_report.machine_store",
+        "read_periodic_report_machine_defaults",
+    ),
+    "extend_cadence_turn_start_dispatch": (
+        "loopx.capabilities.periodic_report.runtime_hooks",
+        "extend_cadence_turn_start_dispatch",
+    ),
+    "periodic_report_cadence_hooks": (
+        "loopx.capabilities.periodic_report.runtime_hooks",
+        "periodic_report_cadence_hooks",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def build_periodic_report_cadence_hooks(
@@ -30,13 +69,13 @@ def build_periodic_report_cadence_hooks(
 ) -> tuple[TurnStartHookRegistration, ...]:
     # Prefer the frozen reporter for unfinished work. Registration reordering
     # must not make its recovery hook disappear or elect a second reporter.
-    reporters = registered_agent_ids_for_goal(goal)
+    reporters = _resolve("registered_agent_ids_for_goal")(goal)
     if not reporters:
         return ()
-    journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    journal = _resolve("read_cadence_journal")(runtime_root=runtime_root, goal_id=goal_id)
     pending_reporter = (journal["window"]["agent_id"]
         if journal and journal["publication"] is None else reporters[0])
-    election = select_goal_periodic_report_executor(
+    election = _resolve("select_goal_periodic_report_executor")(
         reporting_agent_id=pending_reporter, eligible_agent_ids=reporters)
     if agent_id != election["selected_agent_id"]:
         return ()
@@ -46,24 +85,24 @@ def build_periodic_report_cadence_hooks(
 
         def resolve_current_subscription():
             nonlocal current_reporters
-            current_goal = find_registry_goal(load_registry(registry_path), goal_id)
-            current_subscription = resolve_active_goal_periodic_report_subscription(
-                current_goal, read_periodic_report_machine_defaults(runtime_root))
+            current_goal = _resolve("find_registry_goal")(_resolve("load_registry")(registry_path), goal_id)
+            current_subscription = _resolve("resolve_active_goal_periodic_report_subscription")(
+                current_goal, _resolve("read_periodic_report_machine_defaults")(runtime_root))
             if current_subscription is None:
                 return None
-            current_reporters = registered_agent_ids_for_goal(current_goal)
+            current_reporters = _resolve("registered_agent_ids_for_goal")(current_goal)
             if not current_reporters or agent_id not in current_reporters:
                 return None
-            current_journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+            current_journal = _resolve("read_cadence_journal")(runtime_root=runtime_root, goal_id=goal_id)
             reporter = (current_journal["window"]["agent_id"]
                 if current_journal and current_journal["publication"] is None else current_reporters[0])
-            selected = select_goal_periodic_report_executor(
+            selected = _resolve("select_goal_periodic_report_executor")(
                 reporting_agent_id=reporter, eligible_agent_ids=current_reporters)
             if selected["selected_agent_id"] != agent_id:
                 return None
             return current_subscription
 
-        admission = admit_cadence_window(runtime_root=runtime_root, goal_id=goal_id,
+        admission = _resolve("admit_cadence_window")(runtime_root=runtime_root, goal_id=goal_id,
             agent_id=agent_id, subscription=subscription, now=now or datetime.now(timezone.utc),
             subscription_resolver=resolve_current_subscription)
         window = admission["window"]
@@ -80,7 +119,7 @@ def build_periodic_report_cadence_hooks(
                 runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id)
         )
         return {
-            "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
+            "schema_version": _resolve("TURN_START_HOOK_RESULT_SCHEMA_VERSION"),
             "hook_id": "periodic_report.cadence", "capability_id": "periodic-report",
             "phase": "turn_start", "status": "unavailable" if conflict else "observed" if actionable else "empty",
             "observation_count": int(actionable),
@@ -91,7 +130,7 @@ def build_periodic_report_cadence_hooks(
             "error_code": error_code,
         }
 
-    return (TurnStartHookRegistration(
+    return (_resolve("TurnStartHookRegistration")(
         hook_id="periodic_report.cadence", capability_id="periodic-report",
         requested_read_scope=("periodic_report_subscription", "periodic_report_publication_cursor"),
         requested_write_scope=("owner_private_inbox",), producer=produce,

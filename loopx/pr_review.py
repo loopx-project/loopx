@@ -50,11 +50,13 @@ from .capabilities.pr_review_queue.review_contract import (
 )
 from .capabilities.pr_review_queue.repository_profile import (
     REPOSITORY_REVIEW_PROFILE_PATH,
+    area_classification,
     is_behavior_bearing_areas,
     match_profile_file_area,
     pr_touches_review_profile,
     resolve_pr_base_review_profile,
 )
+from .capabilities.pr_review_queue.review_contract import is_test_or_example_path
 from .control_plane.runtime.time import now_utc_iso
 from .presentation.markdown import as_dict as _as_dict
 from .presentation.markdown import as_list as _as_list
@@ -490,12 +492,18 @@ def _files(
             continue
         if not path:
             continue
+        area_name = _file_area(path, repository_profile=repository_profile)
         entry: dict[str, object] = {
             "path": _redact_text(path, limit=180),
-            "area": _file_area(path, repository_profile=repository_profile),
+            "area": area_name,
             "additions": additions,
             "deletions": deletions,
         }
+        if (
+            area_classification(area_name, repository_profile) == "test_or_example"
+            or is_test_or_example_path(path)
+        ):
+            entry["is_test_or_example"] = True
         if change_type:
             entry["change_type"] = change_type
         if previous_path:
@@ -830,6 +838,30 @@ def _risk_notes(pr: dict[str, Any], files: list[dict[str, Any]], *, wait_for_ci:
     return notes
 
 
+def _slow_lane_anti_entropy_notes(risk_lane_info: Mapping[str, object]) -> list[str]:
+    if risk_lane_info.get("risk_lane") != "slow_lane":
+        return []
+    checklist = risk_lane_info.get("anti_entropy_review_checklist")
+    if not isinstance(checklist, list):
+        return []
+    notes = [
+        "[Slow-Lane Anti-Entropy Review] Complete all four advisory checks against the diff and "
+        "existing repository owners outside the diff. Include an Anti-Entropy Verification section "
+        "listing each checklist id as PASS (with concrete path evidence) or FINDING (with file:line); "
+        "do not skip an item or mark PASS without searching existing owners."
+    ]
+    for raw in checklist:
+        if not isinstance(raw, Mapping):
+            continue
+        item_id = str(raw.get("id") or "").strip()
+        label = str(raw.get("label") or "").strip()
+        instruction = str(raw.get("instruction") or "").strip()
+        if not (item_id and label and instruction):
+            continue
+        notes.append(f"[Slow-Lane Anti-Entropy:{item_id}] {label}: {instruction}")
+    return notes
+
+
 def _review_depth(files: list[dict[str, Any]]) -> str:
     areas = {str(item.get("area") or "") for item in files}
     if "product_runtime" in areas:
@@ -1116,6 +1148,7 @@ def _normalize_pr(
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
     in_flight_overlaps: Sequence[Mapping[str, object]] = (),
+    anti_entropy_review: bool = False,
 ) -> dict[str, Any]:
     repository_profile = resolve_pr_base_review_profile(
         pr,
@@ -1184,6 +1217,7 @@ def _normalize_pr(
         "paths": [str(entry.get("path") or "") for entry in files],
         "in_flight_overlaps": overlap_rows,
         "escalation_texts": escalation_texts,
+        "anti_entropy_review": anti_entropy_review,
     })
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
@@ -1196,6 +1230,7 @@ def _normalize_pr(
             "[P1 Architecture Bloat] Exceeds +1,500 additions with del/add < 0.15; "
             "escalate to redline slow lane and veto parallel controllers or avoidable additive bloat."
         )
+    risk_notes.extend(_slow_lane_anti_entropy_notes(risk_lane_info))
     if governance_profile_change:
         risk_notes.append(
             f"Governance contract change: modifies {REPOSITORY_REVIEW_PROFILE_PATH}; "
@@ -1248,6 +1283,18 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        **(
+            {
+                "test_or_example_file_count": sum(
+                    1 for entry in files if entry.get("is_test_or_example") is True
+                ),
+                "non_test_file_count": sum(
+                    1 for entry in files if entry.get("is_test_or_example") is not True
+                ),
+            }
+            if files
+            else {}
+        ),
         **({"repository_review_profile": repository_profile} if repository_profile is not None else {}),
         **({"governance_profile_change": True} if governance_profile_change else {}),
         "pr_body_visual_evidence": assess_pr_body_visual_evidence(
@@ -1328,6 +1375,7 @@ def build_pr_review_packet(
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     reviewer_model_family: str | None = None,
     risk_lane_filter: str | None = None,
+    anti_entropy_review: bool = False,
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
@@ -1360,6 +1408,7 @@ def build_pr_review_packet(
             reviewer_model_family=reviewer_model_family,
             private_verify_tree_mount=private_verify_tree_mount,
             repository_profiles=repository_profiles,
+            anti_entropy_review=anti_entropy_review,
             in_flight_overlaps=overlaps_by_pr.get(
                 (
                     str(item.get("repository") or repository or "").strip().casefold(),
@@ -1568,6 +1617,7 @@ def build_pr_review_packet(
             "source": source,
             "reviewer_login": reviewer_login,
             "review_priority": normalized_priority.value,
+            **({"anti_entropy_review": True} if anti_entropy_review else {}),
             "fresh_audit_exact_heads": sorted(requested_fresh_audits),
             "target_exact_heads": sorted(requested_targets),
             "include": [

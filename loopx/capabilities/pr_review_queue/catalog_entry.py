@@ -19,6 +19,7 @@ PR_REVIEW_MODULES = (
     f"{__package__}.merge_readiness",
     f"{__package__}.model_coverage",
     f"{__package__}.multirepo_scan",
+    f"{__package__}.private_verify_tree",
     f"{__package__}.readiness_observation",
     f"{__package__}.repository_experience",
     f"{__package__}.repository_profile",

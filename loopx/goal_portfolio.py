@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+from functools import wraps
+from importlib import import_module
 import json
 import re
 from collections import Counter
@@ -14,24 +16,79 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .agent_registry import registered_agent_ids_for_goal
-from .control_plane.effect_runtime import effect_runtime_request_scope
-from .control_plane.goals.activation import goal_activation_state
-from .control_plane.goals.contract_health import (
-    CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
-    CONTRACT_ERROR_SCOPE_GOAL,
-    CONTRACT_ERROR_SCOPE_GOALS,
-    contract_error_views,
-    project_contract_health_for_goal,
-)
-from .control_plane.goals.goal_ref_validation import exact_goal_ref
-from .control_plane.quota.decision_summary import goal_missing_state_blocker
-from .control_plane.quota.should_run import build_quota_should_run
-from .control_plane.runtime.read_scope_cache import portfolio_read_cache_scope
-from .global_todos import _classify_goal_todos
-from .history import decode_registry_snapshot
-from .paths import resolve_runtime_root
-from .status import collect_status
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": (
+        ".agent_registry",
+        "registered_agent_ids_for_goal",
+    ),
+    "effect_runtime_request_scope": (
+        ".control_plane.effect_runtime",
+        "effect_runtime_request_scope",
+    ),
+    "goal_activation_state": (
+        ".control_plane.goals.activation",
+        "goal_activation_state",
+    ),
+    "CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION": (
+        ".control_plane.goals.contract_health",
+        "CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION",
+    ),
+    "CONTRACT_ERROR_SCOPE_GOAL": (
+        ".control_plane.goals.contract_health",
+        "CONTRACT_ERROR_SCOPE_GOAL",
+    ),
+    "CONTRACT_ERROR_SCOPE_GOALS": (
+        ".control_plane.goals.contract_health",
+        "CONTRACT_ERROR_SCOPE_GOALS",
+    ),
+    "contract_error_views": (
+        ".control_plane.goals.contract_health",
+        "contract_error_views",
+    ),
+    "project_contract_health_for_goal": (
+        ".control_plane.goals.contract_health",
+        "project_contract_health_for_goal",
+    ),
+    "exact_goal_ref": (".control_plane.goals.goal_ref_validation", "exact_goal_ref"),
+    "goal_missing_state_blocker": (
+        ".control_plane.quota.decision_summary",
+        "goal_missing_state_blocker",
+    ),
+    "build_quota_should_run": (
+        ".control_plane.quota.should_run",
+        "build_quota_should_run",
+    ),
+    "portfolio_read_cache_scope": (
+        ".control_plane.runtime.read_scope_cache",
+        "portfolio_read_cache_scope",
+    ),
+    "_classify_goal_todos": (".global_todos", "_classify_goal_todos"),
+    "decode_registry_snapshot": (".history", "decode_registry_snapshot"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "collect_status": (".status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def _lazy_effect_runtime_request_scope(func: Any) -> Any:
+    @wraps(func)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        with _resolve("effect_runtime_request_scope")():
+            return func(*args, **kwargs)
+
+    return wrapped
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # A caller that asked for Goal lifecycle evidence always gets an answer. Either
 # the projection the status collector already derived (carrying its own
@@ -81,7 +138,7 @@ def _goal_instance_id(goal: dict[str, Any]) -> str | None:
     if "goal_instance_id" not in goal:
         return None
     try:
-        return exact_goal_ref(
+        return _resolve("exact_goal_ref")(
             str(goal.get("id") or ""),
             str(goal.get("goal_instance_id") or ""),
         )["goal_instance_id"]
@@ -175,23 +232,26 @@ def _scoped_contract_failed_goal_ids(
     if not isinstance(diagnostics, list) or not diagnostics:
         return None
     validated: list[dict[str, Any]] = []
+    schema_version = _resolve("CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION")
+    scope_goal = _resolve("CONTRACT_ERROR_SCOPE_GOAL")
+    scope_goals = _resolve("CONTRACT_ERROR_SCOPE_GOALS")
     for raw in diagnostics:
         if not isinstance(raw, Mapping):
             return None
-        if raw.get("schema_version") != CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION:
+        if raw.get("schema_version") != schema_version:
             return None
         message = raw.get("message")
         if not isinstance(message, str) or not message.strip():
             return None
         scope = raw.get("scope")
-        if scope == CONTRACT_ERROR_SCOPE_GOAL:
+        if scope == scope_goal:
             goal_id = raw.get("goal_id")
             if (
                 not isinstance(goal_id, str)
                 or goal_id.strip() not in registered_goal_ids
             ):
                 return None
-        elif scope == CONTRACT_ERROR_SCOPE_GOALS:
+        elif scope == scope_goals:
             goal_ids = raw.get("goal_ids")
             if (
                 not isinstance(goal_ids, list)
@@ -206,7 +266,7 @@ def _scoped_contract_failed_goal_ids(
         else:
             return None
         validated.append(dict(raw))
-    views = contract_error_views(validated)
+    views = _resolve("contract_error_views")(validated)
     if views["global_errors"] or not views["errors"]:
         return None
     raw_global_errors = contract.get("global_errors")
@@ -255,7 +315,7 @@ def _goal_source_health_ok(
         return True
     if not shared_status_used or scoped_failed_goal_ids is None:
         return False
-    if goal_missing_state_blocker(status, goal_id=goal_id) is not None:
+    if _resolve("goal_missing_state_blocker")(status, goal_id=goal_id) is not None:
         return False
     if goal_id in scoped_failed_goal_ids:
         return False
@@ -263,7 +323,9 @@ def _goal_source_health_ok(
     if not isinstance(contract, Mapping):
         return False
     return (
-        project_contract_health_for_goal(dict(contract), goal_id=goal_id).get("ok")
+        _resolve("project_contract_health_for_goal")(
+            dict(contract), goal_id=goal_id
+        ).get("ok")
         is True
     )
 
@@ -283,7 +345,7 @@ def _read_goal(
     scoped_failed_goal_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     goal_id = goal["id"]
-    agents = registered_agent_ids_for_goal(goal)
+    agents = _resolve("registered_agent_ids_for_goal")(goal)
     row: dict[str, Any] = {
         "goal_id": goal_id,
         "host_id": _identity(goal.get("host_id")),
@@ -313,13 +375,14 @@ def _read_goal(
         status = (
             shared_status
             if shared_status is not None
-            else collect_status(
+            else _resolve("collect_status")(
                 registry_path=registry_path,
                 runtime_root_override=runtime_root_override,
                 limit=8,
                 goal_id=goal_id,
             )
         )
+        build_quota_should_run = _resolve("build_quota_should_run")
         if include_goal_attention:
             from .capabilities.manager_context.goal_attention import read_goal_attention
 
@@ -371,11 +434,12 @@ def _read_goal(
             shared_status_used=shared_status is not None,
             scoped_failed_goal_ids=scoped_failed_goal_ids,
         )
+        classify_goal_todos = _resolve("_classify_goal_todos")
         for agent_id in agents[:8]:
             quota = (initial_quota if include_goal_attention and agent_id == agents[0]
                      else build_quota_should_run(status, goal_id=goal_id, agent_id=agent_id))
             warnings: list[dict[str, Any]] = []
-            todos = _classify_goal_todos(quota, goal_id=goal_id, warnings=warnings)
+            todos = classify_goal_todos(quota, goal_id=goal_id, warnings=warnings)
             row["warnings"].extend(w["reason_code"] for w in warnings)
             conflict |= any(
                 w["reason_code"] == "conflicting_readiness_projection" for w in warnings
@@ -477,7 +541,10 @@ def _read_goal_in_worker(
     shared_status: dict[str, Any] | None,
     source_versions_before: dict[str, str | None] | None,
 ) -> dict[str, Any]:
-    with effect_runtime_request_scope(), portfolio_read_cache_scope(isolated=True):
+    with (
+        _resolve("effect_runtime_request_scope")(),
+        _resolve("portfolio_read_cache_scope")(isolated=True),
+    ):
         return _read_goal(
             goal,
             registry_path=registry_path,
@@ -611,7 +678,7 @@ def _collect_goal_rows(
 def registry_semantic_revision(registry_path: Path, raw: bytes) -> str | None:
     """Hash registry content excluding benign global-sync heartbeat timestamps."""
     try:
-        registry = decode_registry_snapshot(registry_path, raw)
+        registry = _resolve("decode_registry_snapshot")(registry_path, raw)
         goals = registry.get("goals")
         if not isinstance(goals, list):
             return None
@@ -633,7 +700,7 @@ def registry_semantic_revision(registry_path: Path, raw: bytes) -> str | None:
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
-@effect_runtime_request_scope()
+@_lazy_effect_runtime_request_scope
 def build_goal_portfolio(
     *,
     registry_path: Path,
@@ -665,7 +732,7 @@ def build_goal_portfolio(
         raise ValueError("collection time must include a timezone")
     try:
         registry_bytes = registry_path.read_bytes()
-        registry = decode_registry_snapshot(registry_path, registry_bytes)
+        registry = _resolve("decode_registry_snapshot")(registry_path, registry_bytes)
         raw_goals = registry["goals"]
         if not isinstance(raw_goals, list):
             raise ValueError("registry goals must be a list")
@@ -685,6 +752,7 @@ def build_goal_portfolio(
         raise ValueError("requested Goal IDs must be safe exact identifiers")
     selected = sorted(requested & inventory.keys())
     activation = {}
+    goal_activation_state = _resolve("goal_activation_state")
     for goal_id in selected:
         try:
             activation[goal_id] = goal_activation_state(inventory[goal_id]).value
@@ -694,10 +762,10 @@ def build_goal_portfolio(
                and activation[g] == "stopped" and counts[g] == 1}
     inspected = [g for g in selected if g not in stopped]
     positions = {g: i for i, g in enumerate(inspected)}
-    runtime_root = resolve_runtime_root(
+    runtime_root = _resolve("resolve_runtime_root")(
         registry, runtime_root_override, registry_path=registry_path
     )
-    with portfolio_read_cache_scope():
+    with _resolve("portfolio_read_cache_scope")():
         # One authoritative collection for a fully authorized global inventory.
         # Restricted/limited reads stay scoped before collection, never read-all/filter-later.
         shared_status = None
@@ -710,7 +778,7 @@ def build_goal_portfolio(
         ):
             before = {g: _source_versions(inventory[g], runtime_root) for g in inspected}
             try:
-                shared_status = collect_status(
+                shared_status = _resolve("collect_status")(
                     registry_path=registry_path,
                     runtime_root_override=runtime_root_override,
                     limit=max(8, len(inspected)),

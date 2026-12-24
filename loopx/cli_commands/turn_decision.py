@@ -244,6 +244,7 @@ def _build_turn_decision(
     turn_instance_id: str | None,
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
+    automatic_todo_ids: tuple[str, ...] = (),
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
     receipt_bound_todo_id: str | None = None,
@@ -285,6 +286,7 @@ def _build_turn_decision(
             reuse_fresh_canonical_snapshot=True,
             inline_goal_source=True,
             available_capabilities=args.available_capabilities,
+            automatic_todo_ids=automatic_todo_ids if requested_action_todo_id is None else (),
             include_scheduler_detail=False,
             codex_app_current_rrule=None,
             route_source=TURN_DECISION_ROUTE_SOURCE,
@@ -411,6 +413,13 @@ class FreshTurnDecisionOwner:
             return decision
 
 
+def resolve_turn_read(
+    read_owner: Callable[[], FreshTurnDecisionOwner],
+) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
+    """Refresh only a rejected read. Keep the owner that produced the accepted decision."""
+    return read_live_quota_snapshot(read_owner(), lambda owner: owner.resolve(), read_owner)
+
+
 def build_fresh_turn_decision_owner(
     args: argparse.Namespace,
     *,
@@ -419,6 +428,7 @@ def build_fresh_turn_decision_owner(
     runtime_root_arg: str | None,
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
+    automatic_todo_ids: tuple[str, ...] = (),
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
@@ -480,6 +490,7 @@ def build_fresh_turn_decision_owner(
                 turn_instance_id=turn_instance_id,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 turn_context_projector=turn_context_projector,
+                automatic_todo_ids=automatic_todo_ids,
                 goal_ref=goal_ref, request_subject=request_subject,
                 receipt_bound_todo_id=selection.receipt_bound_todo_id,
                 receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
@@ -711,16 +722,10 @@ def build_fresh_envelope_for_managed_step(
     """
 
     with effect_runtime_request_scope():
-        owner = build_fresh_turn_decision_owner(
-            args,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            runtime_root_arg=runtime_root_arg,
-        )
-        return compose_turn_decision(
-            owner.resolve(),
-            scheduler_execution_context=owner.scheduler_execution_context,
-        )
+        owner, decision = resolve_turn_read(lambda: build_fresh_turn_decision_owner(
+            args, registry_path=registry_path, runtime_root=runtime_root, runtime_root_arg=runtime_root_arg,
+        ))
+        return compose_turn_decision(decision, scheduler_execution_context=owner.scheduler_execution_context)
 
 
 __all__ = [
@@ -730,4 +735,5 @@ __all__ = [
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",
+    "resolve_turn_read",
 ]

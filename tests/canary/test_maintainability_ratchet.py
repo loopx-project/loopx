@@ -8,10 +8,12 @@ import subprocess
 from loopx.canary.maintainability_ratchet import (
     MODULE_LINE_LIMIT,
     MODULE_METRIC_BASELINE_SCHEMA_VERSION,
+    REVIEWED_MAINTAINABILITY_EXCEPTIONS,
     build_control_plane_maintainability_report,
     collect_dependency_debt,
     collect_module_metric_findings,
     collect_oversized_decision_functions,
+    collect_ratchet_slack,
     diff_scoped_module_ceiling_violations,
     evaluate_maintainability_findings,
     module_metric_baseline,
@@ -47,7 +49,31 @@ def test_current_repository_debt_is_reviewed_without_line_count_pins() -> None:
         REPOSITORY_ROOT / "loopx" / "canary" / "module_metric_baseline.json"
     )
     assert "lines" not in baseline["loopx/canary/planner.py"]
-    assert baseline["loopx/heartbeat_prompt.py"]["lines"] == 1199
+    assert baseline["loopx/heartbeat_prompt.py"]["lines"] <= 175
+    assert (
+        REVIEWED_MAINTAINABILITY_EXCEPTIONS["compatibility_facade:loopx.quota"][
+            "metric_ceilings"
+        ]["package_reexport_count"]
+        <= 47
+    )
+    assert (
+        REVIEWED_MAINTAINABILITY_EXCEPTIONS["compatibility_facade:loopx.quota"][
+            "metric_ceilings"
+        ]["source_module_count"]
+        <= 19
+    )
+    assert (
+        REVIEWED_MAINTAINABILITY_EXCEPTIONS["compatibility_facade:loopx.status"][
+            "metric_ceilings"
+        ]["package_reexport_count"]
+        <= 100
+    )
+    assert (
+        REVIEWED_MAINTAINABILITY_EXCEPTIONS["compatibility_facade:loopx.status"][
+            "metric_ceilings"
+        ]["source_module_count"]
+        <= 46
+    )
     for relative_path, ceilings in baseline.items():
         if ceilings.get("lines", MODULE_LINE_LIMIT) > MODULE_LINE_LIMIT:
             assert module_metrics(REPOSITORY_ROOT / relative_path)["lines"] > (
@@ -860,3 +886,76 @@ def test_build_report_parses_each_module_including_status_at_most_once(
     assert report["ok"] is True
     assert counts[str(pkg / "status.py")] == 1
     assert all(count <= 1 for count in counts.values())
+
+
+def test_collect_ratchet_slack_reports_stale_line_and_facade_ceilings(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    repo = tmp_path / "repo"
+    pkg = repo / "loopx"
+    (pkg / "canary").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "shrunk.py").write_text("\n".join(["x = 1"] * 40) + "\n", encoding="utf-8")
+    (pkg / "tight.py").write_text("\n".join(["x = 1"] * 40) + "\n", encoding="utf-8")
+    (pkg / "type_only.py").write_text("x = 1\n", encoding="utf-8")
+    (pkg / "quota.py").write_text(
+        "from loopx.shrunk import x\n",
+        encoding="utf-8",
+    )
+    (pkg / "status.py").write_text(
+        "from loopx.shrunk import x\nfrom loopx.tight import x as y\n",
+        encoding="utf-8",
+    )
+    _write_baseline(
+        repo,
+        {
+            "loopx/shrunk.py": {"lines": 200, "any_count": 0, "dict_any_count": 0},
+            "loopx/tight.py": {"lines": 55, "any_count": 0, "dict_any_count": 0},
+            "loopx/type_only.py": {"any_count": 0, "dict_any_count": 0},
+            "loopx/missing.py": {"lines": 500, "any_count": 0, "dict_any_count": 0},
+        },
+    )
+    baseline_path = repo / "loopx" / "canary" / "module_metric_baseline.json"
+    exceptions = {
+        "compatibility_facade:loopx.quota": {
+            "reason": "test facade",
+            "retirement_plan": "shrink",
+            "metric_ceilings": {"package_reexport_count": 5, "source_module_count": 1},
+        },
+        "compatibility_facade:loopx.status": {
+            "reason": "test facade",
+            "retirement_plan": "shrink",
+            "metric_ceilings": {"package_reexport_count": 2, "source_module_count": 2},
+        },
+    }
+
+    slack = collect_ratchet_slack(
+        repo,
+        min_line_slack=100,
+        baseline_path=baseline_path,
+        reviewed_exceptions=exceptions,
+    )
+    assert slack == [
+        {
+            "category": "module_metric_baseline_slack",
+            "path": "loopx/shrunk.py",
+            "metric": "lines",
+            "actual": 40,
+            "ceiling": 200,
+            "slack": 160,
+        },
+        {
+            "category": "reviewed_exception_slack",
+            "id": "compatibility_facade:loopx.quota",
+            "path": "loopx/quota.py",
+            "metric": "package_reexport_count",
+            "actual": 1,
+            "ceiling": 5,
+            "slack": 4,
+        },
+    ]
+
+    with pytest.raises(ValueError, match="min_line_slack"):
+        collect_ratchet_slack(repo, min_line_slack=0, baseline_path=baseline_path)

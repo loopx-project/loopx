@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { originalConversations, type OriginalConversation } from './original-conversations';
 
 export type GoalInlineTurnSource = 'auto_turn' | 'co_create';
-export type GoalInlineTurnStatus = 'running' | 'completed' | 'verified' | 'needs_user' | 'paused' | 'failed' | 'queued' | 'cancelled' | 'idle' | 'user_intervened';
+export type GoalInlineTurnStatus = 'running' | 'completed' | 'verified' | 'repair_required' | 'replan_required' | 'needs_user' | 'paused' | 'failed' | 'queued' | 'cancelled' | 'idle' | 'user_intervened';
 
 interface GoalPermissions {
   threadId?: string;
@@ -98,6 +98,7 @@ type Snapshot = {
   legacy?: boolean;
   budget: Partial<GoalQuotaBudgetSnapshot>;
   turns: DisplayTurn[];
+  coverage?: GoalInlineTurnsCoverage;
 };
 
 function legacySnapshot(detail: Awaited<ReturnType<Api['getGoalDetail']>> | null,

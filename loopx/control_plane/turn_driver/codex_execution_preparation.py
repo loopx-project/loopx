@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 from ...command_invocation import command_argv, current_loopx_cli_argv
 from ...turn_identity import mint_turn_instance_id, normalize_turn_instance_id
-from ..quota.execution_preparation import native_preparation_workspace
+from .native_context_profile import CODEX_APP_PREPARATION_SCENARIOS
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
 from ..content_digest import BARE_SHA256_PATTERN
 
@@ -53,6 +53,8 @@ class NativeClaimRejected(ValueError):
 
 
 def _original_claim_workspace(binding: object) -> Path:
+    from ..quota.execution_preparation import native_preparation_workspace
+
     if not isinstance(binding, Mapping) or not isinstance(binding.get("path"), str):
         raise ValueError("Invalid original native preparation workspace")
     workspace = Path(binding["path"])
@@ -712,7 +714,7 @@ def codex_execution_preparation_readback_context(
     if (
         ready_capture is None
         and request.get("readback_only") is True
-        and scenario in {"codex_app_heartbeat", "codex_app_ssh_goal"}
+        and scenario in CODEX_APP_PREPARATION_SCENARIOS
         and context_directory is not None
         and (session_directory := Path(context_directory)).is_absolute()
         and operation_id == native_claim_operation_id(request)
@@ -848,7 +850,7 @@ def execute_codex_execution_preparation(
         or registry_path.resolve() != registry_path
         or not runtime_root.is_absolute()
         or runtime_root.resolve() != runtime_root
-        or scenario not in {"codex_app_heartbeat", "codex_app_ssh_goal"}
+        or scenario not in CODEX_APP_PREPARATION_SCENARIOS
     ):
         raise ValueError("invalid Codex execution-preparation request")
     workspace = Path(cwd)

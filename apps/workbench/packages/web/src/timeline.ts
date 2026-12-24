@@ -352,7 +352,9 @@ export function channelRows(channel: TurnChannel, text: string): Array<{ kind: '
 
 export type Item =
   | { kind: 'handover-summary'; key: string; turnId: string; target: string; done: boolean; version: number }
-  | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean }
+  | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean;
+      /** A Goal permission auto-refusal: the timeline says what was blocked and how to allow it. */
+      readonlyRefusal?: boolean; permission?: string }
   | { kind: 'model-switch'; key: string; turnId: string; model: string; previous: string; reason: string }
   | { kind: 'quota-resume'; key: string; turnId: string | null; resetsAt?: string }
   | { kind: 'turn-retry'; key: string; turnId: string | null; attempt: number; max: number }
@@ -793,7 +795,11 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       running = !marker.done;
       continue;
     }
-    if (ev.type === 'agent.notice') { items.push({ kind: 'notice', key, turnId: turn, text: String(ev.data.text ?? ''), confirmation: Boolean(ev.data.confirmation) }); continue; }
+    if (ev.type === 'agent.notice') {
+      items.push({ kind: 'notice', key, turnId: turn, text: String(ev.data.text ?? ''), confirmation: Boolean(ev.data.confirmation),
+        ...(ev.data.readonlyRefusal === true ? { readonlyRefusal: true, ...(typeof ev.data.permission === 'string' ? { permission: ev.data.permission } : {}) } : {}) });
+      continue;
+    }
     if (ev.type === 'handover.model') { items.push({ kind: 'model-switch', key, turnId: turn, model: String(ev.data.model ?? ''), previous: String(ev.data.previous ?? ''), reason: String(ev.data.reason ?? 'near') }); continue; }
     if (ev.type === 'handover.resume') { items.push({ kind: 'quota-resume', key, turnId: turn, ...(ev.data.resetsAt ? { resetsAt: String(ev.data.resetsAt) } : {}) }); continue; }
     if (ev.type === 'turn.retry') { items.push({ kind: 'turn-retry', key, turnId: turn, attempt: Number(ev.data.attempt ?? 1) || 1, max: Number(ev.data.max ?? 1) || 1 }); continue; }
