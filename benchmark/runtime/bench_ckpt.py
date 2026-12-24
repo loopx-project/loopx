@@ -714,6 +714,15 @@ def pack_bench_ckpt(
         raise ValueError("task_id must be a valid non-empty identifier")
     if not isinstance(stage, str) or not _SAFE_TOKEN_RE.fullmatch(stage):
         raise ValueError("stage must be a valid non-empty identifier")
+    if (
+        isinstance(elapsed_wall_seconds, bool)
+        or not isinstance(elapsed_wall_seconds, (int, float))
+        or not math.isfinite(float(elapsed_wall_seconds))
+        or float(elapsed_wall_seconds) < 0.0
+    ):
+        raise ValueError("elapsed_wall_seconds must be a finite non-negative number")
+    if isinstance(effective_turns, bool) or not isinstance(effective_turns, int) or effective_turns < 0:
+        raise ValueError("effective_turns must be a non-negative integer")
     if active_compute_seconds is not None:
         if (
             isinstance(active_compute_seconds, bool)
@@ -964,10 +973,28 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
             )
 
     paired_elig = metadata.get("paired_eligibility")
-    paired_eligible = paired_elig.get("paired_eligible", True) if isinstance(paired_elig, dict) else True
-    paired_ineligible_reason = (
+    if paired_elig is not None and not isinstance(paired_elig, dict):
+        raise ValueError("paired_eligibility in manifest must be a JSON object when present")
+    raw_paired_eligible = paired_elig.get("paired_eligible", True) if isinstance(paired_elig, dict) else True
+    if not isinstance(raw_paired_eligible, bool):
+        raise ValueError(
+            f"Invalid paired_eligibility.paired_eligible in manifest (expected bool): {raw_paired_eligible!r}"
+        )
+    paired_eligible = raw_paired_eligible
+    raw_ineligible_reason = (
         paired_elig.get("paired_ineligible_reason") if isinstance(paired_elig, dict) else None
     )
+    if raw_ineligible_reason is not None and (
+        not isinstance(raw_ineligible_reason, str) or not raw_ineligible_reason.strip()
+    ):
+        raise ValueError(
+            f"Invalid paired_eligibility.paired_ineligible_reason in manifest: {raw_ineligible_reason!r}"
+        )
+    paired_ineligible_reason = raw_ineligible_reason.strip() if isinstance(raw_ineligible_reason, str) else None
+    if paired_ineligible_reason is not None and paired_eligible:
+        raise ValueError(
+            "Contradictory paired_eligibility in manifest: paired_eligible=true with paired_ineligible_reason set"
+        )
     raw_polarity = paired_elig.get("score_polarity") if isinstance(paired_elig, dict) else None
     if raw_polarity is not None and raw_polarity not in _SCORE_POLARITIES:
         raise ValueError(f"Invalid paired_eligibility.score_polarity in manifest: {raw_polarity!r}")

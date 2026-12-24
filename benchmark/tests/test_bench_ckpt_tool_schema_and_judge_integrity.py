@@ -663,3 +663,84 @@ def test_frozen_judge_digest_ignores_cwd_shadow_file_for_relative_scorer_argumen
     assert qual["passed"] is True
     assert qual["frozen_judge_verified"] is True
     assert qual["frozen_judge_digest"] == sealed["frozen_judge_digest"]
+
+
+def test_pack_rejects_invalid_wall_time_and_effective_turns(tmp_path: Path) -> None:
+    fx = _build_fixture(tmp_path, score_value=1.0)
+    for bad_wall in (float("nan"), float("inf"), -1.0, True):
+        with pytest.raises(ValueError, match="elapsed_wall_seconds must be a finite non-negative number"):
+            pack_bench_ckpt(
+                destination=tmp_path.resolve() / f"bad_wall_{type(bad_wall).__name__}",
+                task_id="bad_wall_test",
+                stage="mid",
+                workspace=fx["workspace"],
+                external_state=fx["external_state"],
+                rollout_path=fx["rollout"],
+                turn_id="turn-2",
+                seq=2,
+                loopx_state=fx["loopx_state"],
+                scorer_argv=fx["scorer_argv"],
+                elapsed_wall_seconds=bad_wall,  # type: ignore[arg-type]
+                active_compute_seconds=5.0,
+            )
+
+    for bad_turns in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="effective_turns must be a non-negative integer"):
+            pack_bench_ckpt(
+                destination=tmp_path.resolve() / f"bad_turns_{type(bad_turns).__name__}",
+                task_id="bad_turns_test",
+                stage="mid",
+                workspace=fx["workspace"],
+                external_state=fx["external_state"],
+                rollout_path=fx["rollout"],
+                turn_id="turn-2",
+                seq=2,
+                loopx_state=fx["loopx_state"],
+                scorer_argv=fx["scorer_argv"],
+                effective_turns=bad_turns,  # type: ignore[arg-type]
+            )
+
+
+def test_verify_fails_closed_on_non_bool_or_contradictory_paired_eligibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import benchmark.runtime.bench_ckpt as bench_ckpt_mod
+
+    fx = _build_fixture(tmp_path, score_value=1.0)
+    checkpoint = tmp_path.resolve() / "elig_tamper_ckpt"
+    sealed = pack_bench_ckpt(
+        destination=checkpoint,
+        task_id="elig_tamper_test",
+        stage="mid",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+    )
+    manifest_path = checkpoint / "checkpoint.json"
+    orig_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Bypass TS sha256 check to exercise verify_bench_ckpt's semantic paired_eligibility guard directly.
+    monkeypatch.setattr(
+        bench_ckpt_mod,
+        "effect_runtime_result",
+        lambda *_args, **_kwargs: {"integrity_verified": True},
+    )
+
+    # 1. String "false" MUST NOT coerce via bool("false") -> True.
+    bad_str = json.loads(json.dumps(orig_manifest))
+    bad_str["point_metadata"]["paired_eligibility"]["paired_eligible"] = "false"
+    manifest_path.write_text(json.dumps(bad_str), encoding="utf-8")
+    with pytest.raises(ValueError, match="paired_eligibility.paired_eligible"):
+        verify_bench_ckpt(checkpoint, expected_sha256=sealed["checkpoint_sha256"])
+
+    # 2. Contradictory paired_eligible=True with paired_ineligible_reason set MUST fail closed.
+    bad_contra = json.loads(json.dumps(orig_manifest))
+    bad_contra["point_metadata"]["paired_eligibility"]["paired_eligible"] = True
+    bad_contra["point_metadata"]["paired_eligibility"]["paired_ineligible_reason"] = "score_already_saturated"
+    manifest_path.write_text(json.dumps(bad_contra), encoding="utf-8")
+    with pytest.raises(ValueError, match="Contradictory paired_eligibility"):
+        verify_bench_ckpt(checkpoint, expected_sha256=sealed["checkpoint_sha256"])
