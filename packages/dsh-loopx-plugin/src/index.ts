@@ -101,6 +101,7 @@ export type {
   ContinuationAdmissionAction,
   ContinuationAdmissionDecision,
   ContinuationAdmissionRequest,
+  ExpectedWaitOwner,
   RegisterWaitInput,
   WaitBindingStatus,
 } from './wait-ownership.ts'

@@ -1019,40 +1019,26 @@ export class LoopXContinuationDriver {
   }
 
   /**
-   * Settle a bound host background job and, for completion wakeups, run single-wakeup
-   * admission before requesting a continuation evaluation on the idle session.
+   * Settle a bound host background job and run single-wakeup admission through the
+   * registry (covering settled, cancelled, and failed outcomes uniformly) before
+   * requesting a continuation evaluation on the idle session.
    */
   settleBackgroundJobWait(
     agent: Agent,
     jobId: string,
     outcome: Exclude<WaitBindingStatus, 'running'> = 'settled',
     context: {
-      readonly selectedTodoId?: string | null
-      readonly receiptId?: string | null
-      readonly hasIndependentExecutableTodo?: boolean
-      readonly hasOwedSettlementOrReplan?: boolean
+      readonly selectedTodoId?: string | null | undefined
+      readonly receiptId?: string | null | undefined
+      readonly generation?: number | null | undefined
+      readonly hasIndependentExecutableTodo?: boolean | undefined
+      readonly hasOwedSettlementOrReplan?: boolean | undefined
     } = {},
   ): ContinuationAdmissionDecision {
     const state = this.stateFor(agent)
     const sessionId = String(agent.id)
     const ownerStop = Boolean(retainedState(agent, agent.session).goalBarPaused)
       || state.pauseAfterTurnError
-    if (outcome !== 'settled') {
-      const settled = this.waitRegistry.settleJob(jobId, outcome, sessionId)
-      const decision = this.waitRegistry.evaluateContinuationAdmission({
-        sessionId,
-        selectedTodoId: context.selectedTodoId ?? settled?.todoId ?? null,
-        receiptId: context.receiptId ?? settled?.receiptId ?? null,
-        ownerStop,
-        hasIndependentExecutableTodo: context.hasIndependentExecutableTodo ?? false,
-        hasOwedSettlementOrReplan: context.hasOwedSettlementOrReplan ?? false,
-        source: 'native_completion',
-      })
-      if (decision.shouldRun && agent.status === 'idle' && !state.pauseAfterTurnError) {
-        this.requestEvaluation(state)
-      }
-      return decision
-    }
     const decision = this.waitRegistry.evaluateContinuationAdmission({
       sessionId,
       selectedTodoId: context.selectedTodoId ?? null,
@@ -1062,6 +1048,8 @@ export class LoopXContinuationDriver {
       hasOwedSettlementOrReplan: context.hasOwedSettlementOrReplan ?? false,
       source: 'native_completion',
       wakeupJobId: jobId,
+      wakeupOutcome: outcome,
+      wakeupGeneration: context.generation ?? null,
     })
     if (decision.shouldRun && agent.status === 'idle' && !state.pauseAfterTurnError) {
       this.requestEvaluation(state)
@@ -1075,8 +1063,8 @@ export class LoopXContinuationDriver {
     selectedTodoId: string | null,
     receiptId: string | null = null,
     options: {
-      readonly hasIndependentExecutableTodo?: boolean
-      readonly hasOwedSettlementOrReplan?: boolean
+      readonly hasIndependentExecutableTodo?: boolean | undefined
+      readonly hasOwedSettlementOrReplan?: boolean | undefined
     } = {},
   ): ContinuationAdmissionDecision {
     const state = this.stateFor(agent)

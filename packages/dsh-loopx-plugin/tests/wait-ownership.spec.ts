@@ -333,4 +333,178 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
     expect(siblingDone.shouldRun).toBe(true)
     expect(siblingDone.blockingJobIds).toEqual([])
   })
+
+  it('protects a reused jobId wait from delayed completion, cancellation, or bare replay of the prior registration', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    const firstReg = registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j' })
+
+    const firstDone = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(firstDone.action).toBe('run_now')
+    expect(firstDone.shouldRun).toBe(true)
+
+    // Replay before re-registration is deduplicated.
+    const dupBeforeReuse = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(dupBeforeReuse.action).toBe('skip_duplicate_wakeup')
+    expect(dupBeforeReuse.shouldRun).toBe(false)
+
+    // Re-register the same jobId 'j' on t2/r2 in the same session.
+    const secondReg = registry.register({ sessionId: 's1', todoId: 't2', receiptId: 'r2', jobId: 'j' })
+    expect(secondReg.generation).toBeGreaterThan(firstReg.generation)
+
+    // 1) Delayed completion replay carrying stale (t1, r1) must NOT clear t2/r2.
+    const staleReplay = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(staleReplay.action).toBe('skip_duplicate_wakeup')
+    expect(staleReplay.shouldRun).toBe(false)
+
+    // 2) Delayed cancel/fail replay carrying stale (t1, r1) or stale generation must NOT clear t2/r2.
+    expect(registry.settleJob('j', 'cancelled', { sessionId: 's1', todoId: 't1', receiptId: 'r1' })).toBeNull()
+    expect(registry.settleJob('j', 'failed', { sessionId: 's1', generation: firstReg.generation })).toBeNull()
+
+    // 3) Ambiguous bare wakeup (no todoId/receiptId/generation) after reuse must NOT clear t2/r2.
+    const bareAmbiguous = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: null,
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(bareAmbiguous.action).toBe('skip_duplicate_wakeup')
+    expect(bareAmbiguous.shouldRun).toBe(false)
+
+    // Verify t2/r2 remains actively blocked on 'j'.
+    const checkLive = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't2',
+      receiptId: 'r2',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'driver',
+    })
+    expect(checkLive.action).toBe('wait_for_owned_job')
+    expect(checkLive.shouldRun).toBe(false)
+    expect(checkLive.blockingJobIds).toEqual(['j'])
+
+    // 4) Delivering the current registration's completion releases t2/r2 exactly once.
+    const secondDone = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't2',
+      receiptId: 'r2',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(secondDone.action).toBe('run_now')
+    expect(secondDone.shouldRun).toBe(true)
+    expect(secondDone.blockingJobIds).toEqual([])
+
+    const secondDup = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't2',
+      receiptId: 'r2',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(secondDup.action).toBe('skip_duplicate_wakeup')
+    expect(secondDup.shouldRun).toBe(false)
+  })
+
+  it('supports same-work jobId reuse disambiguated by monotonic generation and rejects mismatched identity', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    const gen1 = registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j' })
+    const done1 = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+      wakeupGeneration: gen1.generation,
+    })
+    expect(done1.action).toBe('run_now')
+
+    const gen2 = registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j' })
+    expect(gen2.generation).toBeGreaterThan(gen1.generation)
+
+    // Stale generation 1 or mismatched never-registered todo must NOT clear gen2.
+    const staleGen1 = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+      wakeupGeneration: gen1.generation,
+    })
+    expect(staleGen1.action).toBe('skip_duplicate_wakeup')
+    expect(staleGen1.shouldRun).toBe(false)
+
+    const wrongOwner = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't-unmatched',
+      receiptId: 'r-unmatched',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(wrongOwner.action).toBe('wait_for_owned_job')
+    expect(wrongOwner.shouldRun).toBe(false)
+    expect(wrongOwner.blockingJobIds).toEqual(['j'])
+
+    // Exact generation 2 settles gen2 cleanly.
+    const done2 = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+      wakeupGeneration: gen2.generation,
+    })
+    expect(done2.action).toBe('run_now')
+    expect(done2.shouldRun).toBe(true)
+    expect(registry.liveBlockingJobs('s1', 't1', 'r1')).toEqual([])
+  })
 })
