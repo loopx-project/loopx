@@ -147,6 +147,8 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   includeGateItems = false, snapshot?: JsonObject): JsonObject {
   const request = requireJsonObject(value, "quota selection");
   const available = request.available === undefined ? undefined : requireStringArray(request.available, "available");
+  const excludedCatchUp = new Set(request.monitor_catch_up_exclusions === undefined
+    ? [] : requireStringArray(request.monitor_catch_up_exclusions, "monitor_catch_up_exclusions"));
   const source = rows(request.items, available, observedAt), active = rows(request.active_items, available, observedAt), activeExecutable = rows(request.active_executable_items, available, observedAt);
   const agent = optionalNonEmptyString(request.agent_id, "agent_id");
   const userMode = requireBoolean(request.user_gate_scope, "user_gate_scope");
@@ -209,17 +211,22 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   let catchUp: Row | undefined;
   if (agent && !userMode && first && first.priority > 0 && !first.missing.length &&
       deliveredAt !== null && history.previous_delivery_todo_id && first.payload.todo_id === history.previous_delivery_todo_id &&
-      head && head.priority >= first.priority) {
-    const excluded = new Set(requireStringArray(request.monitor_catch_up_exclusions ?? [], "monitor_catch_up_exclusions"));
+      head) {
+    let lead: Row | undefined;
     for (const row of ordinaryDue) {
       if (bucket(row, agent) !== bucket(head, agent) || row.profileRank !== head.profileRank) break;
-      if (excluded.has(String(row.payload.todo_id))) continue;
+      if (excludedCatchUp.has(String(row.payload.todo_id))) continue;
+      if (!lead) {
+        lead = row;
+        if (lead.priority < first.priority) break;
+      }
       if (row.payload.todo_id && needsCheck(row) && Number(deliveredAt) / 1e6 >= row.schedule!.dueAt! &&
           (!catchUp || row.schedule!.dueAt! < catchUp.schedule!.dueAt!)) catchUp = row;
     }
-    if (catchUp && catchUp !== head) {
-      ordinaryDue.splice(ordinaryDue.indexOf(catchUp), 1);
-      ordinaryDue.unshift(catchUp);
+    const promoted = catchUp ?? (lead && lead.priority < first.priority ? lead : undefined);
+    if (promoted && promoted !== head) {
+      ordinaryDue.splice(ordinaryDue.indexOf(promoted), 1);
+      ordinaryDue.unshift(promoted);
     }
   }
   // Gap presentation keeps source priority/index order, independent of the

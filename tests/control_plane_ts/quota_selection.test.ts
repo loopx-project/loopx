@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
+import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import { projectQuotaSelection, projectTodoQuotaPlanning } from "../../loopx/control_plane/todos/quota_selection.ts";
 import { productionScaleCoordinationFixture } from "./production_scale_coordination_fixture.ts";
 import {projectAdvancementFrontier} from "../../loopx/control_plane/todos/frontier_revision.ts";
@@ -342,6 +343,53 @@ test("due-time fairness retains claim, profile and priority ranks, with stable t
     "preferred-profile", "higher-priority", "later", "first-index", "tie-b", "tie-a",
     "older", "lower-priority", "ordinary-profile", "unclaimed",
   ]);
+});
+
+test("overdue monitor catch-up evaluates urgency from the first non-excluded peer in the leading bucket", () => {
+  const observed_at = 200_000;
+  const monitor_history = {previous_delivery_todo_id: "work", delivered_at: "1970-01-03T00:00:00Z"};
+  const work = row("work", {claim: "agent-a", priority: 1, index: 1, required: [], targets: [], due_at: null, expires_at: null});
+  const monitor = (id: string, fields: JsonObject = {}) => row(id, {
+    task_class: "continuous_monitor", claim: "agent-a", priority: 2, index: 2,
+    due_at: 100, expires_at: null, required: [], targets: [], ...fields,
+  });
+  const run = (monitors: JsonObject[], exclusions: string[] = []) => projectQuotaSelection(request([work, ...monitors], {
+    available: [], monitor_history, monitor_catch_up_exclusions: exclusions,
+  }), observed_at);
+
+  const restrictedP0 = run([
+    monitor("restricted-p0", {priority: 0, index: 2, due_at: 50}),
+    monitor("eligible-p2", {priority: 2, index: 3, due_at: 100}),
+  ], ["restricted-p0"]);
+  assert.deepEqual(ids((restrictedP0.lanes as JsonObject).non_watch_only_monitor_due_items), ["eligible-p2", "restricted-p0"]);
+  assert.deepEqual((restrictedP0.claim_visibility as JsonObject).overdue_monitor_turn, {todo_id: "eligible-p2", after_todo_id: "work"});
+
+  const executableP0 = run([
+    monitor("urgent-p0", {priority: 0, index: 2, due_at: 200}),
+    monitor("eligible-p2", {priority: 2, index: 3, due_at: 100}),
+  ]);
+  assert.deepEqual(ids((executableP0.lanes as JsonObject).non_watch_only_monitor_due_items), ["urgent-p0", "eligible-p2"]);
+  assert.equal((executableP0.claim_visibility as JsonObject).overdue_monitor_turn, undefined);
+
+  const restrictedThenUrgent = run([
+    monitor("restricted-p0", {priority: 0, index: 2, due_at: 50}),
+    monitor("urgent-p0", {priority: 0, index: 3, due_at: 200}),
+    monitor("eligible-p2", {priority: 2, index: 4, due_at: 100}),
+  ], ["restricted-p0"]);
+  assert.deepEqual(ids((restrictedThenUrgent.lanes as JsonObject).non_watch_only_monitor_due_items), ["urgent-p0", "restricted-p0", "eligible-p2"]);
+  assert.equal((restrictedThenUrgent.claim_visibility as JsonObject).overdue_monitor_turn, undefined);
+
+  const crossBucket = run([
+    monitor("restricted-p0", {priority: 0, index: 2, due_at: 50}),
+    monitor("unclaimed-p2", {claim: null, priority: 2, index: 3, due_at: 100}),
+  ], ["restricted-p0"]);
+  assert.equal((crossBucket.claim_visibility as JsonObject).overdue_monitor_turn, undefined);
+
+  for (const bad of [null, "restricted-p0", [123]]) {
+    assert.throws(() => projectQuotaSelection(request([work], {
+      available: [], monitor_catch_up_exclusions: bad,
+    }), observed_at), EffectRuntimeRequestError);
+  }
 });
 
 test("an older date grants no eligibility and unsupported providers have no due lane", () => {
