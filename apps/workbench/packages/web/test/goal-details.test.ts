@@ -12,6 +12,7 @@ import { legacyGoalRoute, type GoalSection } from '../src/loopx/goal-navigation'
 import { goalReaderHash, syncGoalReaderSection } from '../src/loopx/goals-page';
 import type { Thread } from '../src/api';
 import { t } from '../src/i18n';
+import { openOriginalTools } from './popover-test-utils';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -413,6 +414,7 @@ test('directReader auto-focuses external runs only for unbound Goals with real s
     assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.original.title'));
     assert.match(JSON.stringify(renderer!.toJSON()), /Remote cron run ok/);
 
+    await openOriginalTools(renderer!);
     const selection = renderer!.root.findByProps({ className: 'original-selection' });
     assert.deepEqual(selection.findAllByType('time').map(node => node.props.dateTime),
       ['2026-12-08T09:00:00Z', '2026-12-08T09:55:00Z']);

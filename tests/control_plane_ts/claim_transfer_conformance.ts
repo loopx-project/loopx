@@ -126,7 +126,8 @@ export function registerClaimTransferConformance(provider: string, factory: Auth
 
   test(`${provider} claim transfer lost acknowledgement and CAS conflict recover without split ownership`, async t => {
     const {store, contender, request} = await setup(t);
-    const losing = await execute(store, request, async () => {
+    const reviewed = {...request, expected_provider_revision: (await loaded(store)).provider_revision};
+    const losing = await execute(store, reviewed, async () => {
       const current = await loaded(contender);
       const todo = (current.head.todos as JsonObject[]).find(row => row.todo_id === request.todo_id)!;
       assert.equal((await contender.commitAuthority(prepareCoordinationProjectionCommit({goal_id: "goal-a", operation_id: "competing-edit",
@@ -137,18 +138,24 @@ export function registerClaimTransferConformance(provider: string, factory: Auth
     const afterConflict = await loaded(store);
     assert.equal((afterConflict.head.todos as JsonObject[]).find(row => row.todo_id === request.todo_id)!.claimed_by, "agent-a");
     assert.equal((afterConflict.head.leases as JsonObject[]).find(row => row.todo_id === request.todo_id)!.owner, "agent-a");
+    assert.equal((await execute(store, reviewed)).reason_code, "provider_revision_mismatch");
+    assert.deepEqual(await loaded(store), afterConflict);
+    const refreshed = {...request, expected_provider_revision: afterConflict.provider_revision};
     const uncertain: AuthorityStore = {storeIdentity: () => store.storeIdentity(), loadAuthority: () => store.loadAuthority(),
       readReceipt: id => store.readReceipt(id), scanCommitted: (...args) => store.scanCommitted(...args),
       commitAuthority: async commit => {
         assert.equal((await store.commitAuthority(commit)).status, "applied");
         throw new Error("lost acknowledgement");
       }};
-    const recovered = await execute(uncertain, request);
+    const recovered = await execute(uncertain, refreshed);
     assert.equal(recovered.status, "recovered");
     const after = await loaded(contender);
     assert.equal(after.cursor, "3");
     assert.equal((after.head.todos as JsonObject[]).find(row => row.todo_id === request.todo_id)!.note, "Concurrent source decision");
-    assert.equal((await execute(contender, request)).status, "replayed");
+    assert.equal((await execute(contender, refreshed)).status, "replayed");
+    for (const changed of [reviewed, request]) {
+      assert.equal((await execute(contender, changed)).reason_code, "coordination_operation_identity_mismatch");
+    }
     assert.deepEqual(await loaded(store), after);
   });
   test(`${provider} same owner handover advances execution without fabricating a claim edit`, async t => {

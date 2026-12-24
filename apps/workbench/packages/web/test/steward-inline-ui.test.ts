@@ -1413,7 +1413,7 @@ test('StewardInlineCards renders 1-click relogin for auth_expired alerts (termin
       return { id: 'login-1', status: 'waiting', url: 'https://example.test/oauth' };
     },
     agentLogin: async () => ({ id: 'login-1', status: 'success' }),
-    stewardDismissAlert: async (threadId: string, opts?: { resumeAuthFence?: boolean }) => {
+    stewardDismissAlert: async (threadId: string, opts?: { expectedAlertId?: string; resumeAuthFence?: boolean }) => {
       dismissCalls.push({ threadId, opts });
       return { threadId, dismissed: true, resumedLoopScopeKey: 'goal:test' };
     },
@@ -1467,7 +1467,7 @@ test('StewardInlineCards renders 1-click relogin for auth_expired alerts (termin
       card.findByProps({ 'data-testid': 'supervision-alert-relogin-resume-btn' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(dismissCalls, [{ threadId: 'th-pi', opts: { resumeAuthFence: true } }]);
+    assert.deepEqual(dismissCalls, [{ threadId: 'th-pi', opts: { expectedAlertId: 'alert:th-pi:t1', resumeAuthFence: true } }]);
     assert.equal(changed, 1);
 
     // 3. Wizard relogin mode starts inline AgentLoginPanel via api.startAgentLogin.
@@ -1506,6 +1506,82 @@ test('StewardInlineCards renders 1-click relogin for auth_expired alerts (termin
       await tick();
     });
     assert.deepEqual(wizardCalls, ['claude']);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('StewardInlineCards passes expectedAlertId on Stop/Dismiss and reloads without dismissing on 409/404', async () => {
+  const { ApiError } = await import('../src/api.js');
+  const interruptCalls: Array<{ threadId: string; expectedAlertId?: string }> = [];
+  const dismissCalls: Array<{ threadId: string; opts?: { expectedAlertId?: string; resumeAuthFence?: boolean } }> = [];
+  let changed = 0;
+
+  const fakeApi = {
+    stewardInterruptAgent: async (threadId: string, expectedAlertId?: string) => {
+      interruptCalls.push({ threadId, expectedAlertId });
+      throw new ApiError('supervision_alert_changed', {}, 409);
+    },
+    stewardDismissAlert: async (threadId: string, opts?: { expectedAlertId?: string; resumeAuthFence?: boolean }) => {
+      dismissCalls.push({ threadId, opts });
+      throw new ApiError('supervision_alert_not_found', {}, 404);
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardInlineCards, {
+          api: fakeApi,
+          onChanged: () => {
+            changed += 1;
+          },
+          cards: [
+            {
+              id: 'alert:th-loop:no_progress:turn-1',
+              kind: 'supervision_alert',
+              alertKind: 'no_progress',
+              threadId: 'th-loop',
+              threadTitle: 'Loop Worker',
+              turnId: 'turn-1',
+              summary: '连续 5 次重复动作无进展',
+              detail: 'Bash',
+              retryCount: 0,
+              detectedAt: '2026-12-22T08:00:00Z',
+              agentId: 'codex',
+              agentLabel: 'Codex',
+              reloginMode: null,
+            },
+          ],
+        }),
+      );
+      await tick();
+    });
+
+    const card = renderer!.root.findByProps({ 'data-alert-kind': 'no_progress' });
+    const buttons = card.findAllByType('button');
+    const stopBtn = buttons[0]!;
+    const dismissBtn = buttons[1]!;
+
+    // 1. Stale Stop -> 409 reloads alert via onChanged and never calls dismiss.
+    await act(async () => {
+      stopBtn.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(interruptCalls, [{ threadId: 'th-loop', expectedAlertId: 'alert:th-loop:no_progress:turn-1' }]);
+    assert.equal(dismissCalls.length, 0);
+    assert.equal(changed, 1);
+
+    // 2. Stale Dismiss -> 404 reloads alert via onChanged with exact expectedAlertId.
+    await act(async () => {
+      dismissBtn.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(dismissCalls, [
+      { threadId: 'th-loop', opts: { expectedAlertId: 'alert:th-loop:no_progress:turn-1' } },
+    ]);
+    assert.equal(changed, 2);
   } finally {
     await act(async () => renderer?.unmount());
   }

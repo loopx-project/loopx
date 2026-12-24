@@ -90,6 +90,17 @@ test("receiver advice keeps assessment, linked work and return distinct", () => 
     assert.equal(project({ recorded_decision: decision, kind: "awaiting_conclusion" })[0].step, "return_answer");
   }
   assert.equal(project({ evidence_unavailable: true })[0].step, "recover_evidence");
+  const handoff = {kind: "awaiting_conclusion", recorded_decision: "adopt",
+    linked_todos: [{todo_id: "todo_delivery", status: "open", handoff_confirmed: true}]};
+  for (const source of [{}, {source_kind: "peer"}]) {
+    for (const status of ["changed", "unavailable", "outside_workspace", "unknown"]) {
+      const blocked = project({...handoff, ...source, input_statuses: [status]})[0];
+      assert.equal(blocked.step, "recover_evidence");
+      assert.equal(blocked.answer_owed, true);
+    }
+    assert.equal(project({...handoff, ...source, input_statuses: ["available", "too_large"]})[0].step, "review_request_work");
+  }
+  assert.equal(project({...handoff, input_statuses: null})[0].step, "recover_evidence");
   const evidence = "sha256:" + "a".repeat(64);
   assert.deepEqual(project({ evidence_refs: [evidence] })[0].evidence_refs, [evidence]);
   assert.throws(() => project({ evidence_refs: ["/private/report"] }), /opaque SHA256/);

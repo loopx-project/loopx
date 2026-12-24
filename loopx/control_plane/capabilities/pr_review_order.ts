@@ -35,7 +35,7 @@ export function prReviewOrder(value: unknown): PrReviewOrder {
 /** v0 persisted preferences remain readable; new writes use only review_order. */
 export function normalizePrReviewConfiguration(value: unknown, allowAgents: boolean): JsonObject {
   const raw = requireJsonObject(value, "PR review configuration");
-  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", "repositories", ...(allowAgents ? ["agent_orders"] : [])]);
+  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", "repositories", "anti_entropy_review", ...(allowAgents ? ["agent_orders"] : [])]);
   for (const key of Object.keys(raw)) if (!allowed.has(key)) fail(`unsupported pull_request_review field: ${key}`);
   const result: JsonObject = {};
   if (Object.hasOwn(raw, "owner_logins")) result.owner_logins = ownerLogins(raw.owner_logins);
@@ -43,6 +43,10 @@ export function normalizePrReviewConfiguration(value: unknown, allowAgents: bool
   if (Object.hasOwn(raw, "wait_for_ci")) {
     if (typeof raw.wait_for_ci !== "boolean") throw new EffectRuntimeRequestError("wait_for_ci must be a boolean", "pr_review_configuration_type");
     result.wait_for_ci = raw.wait_for_ci;
+  }
+  if (Object.hasOwn(raw, "anti_entropy_review")) {
+    if (typeof raw.anti_entropy_review !== "boolean") throw new EffectRuntimeRequestError("anti_entropy_review must be a boolean", "pr_review_configuration_type");
+    result.anti_entropy_review = raw.anti_entropy_review;
   }
   if (Object.hasOwn(raw, "review_priority")) {
     if (Object.hasOwn(raw, "review_order")) fail("review_order and legacy review_priority cannot be combined");
@@ -106,6 +110,13 @@ export function prReviewConfiguration(request: JsonObject): JsonObject {
   }
   if (Object.hasOwn(goal ?? {}, "repositories") || Object.hasOwn(machine, "repositories")) {
     config.repositories = goal?.repositories ?? machine.repositories;
+  }
+  // Anti-entropy review toggle is independent of legacy direction/CI overrides.
+  // An omitted Goal toggle continues to inherit the live machine setting.
+  if (Object.hasOwn(goal ?? {}, "anti_entropy_review") || Object.hasOwn(machine, "anti_entropy_review")) {
+    config.anti_entropy_review = Object.hasOwn(goal ?? {}, "anti_entropy_review")
+      ? goal!.anti_entropy_review
+      : machine.anti_entropy_review;
   }
   const orders = requireJsonObject(config.agent_orders ?? {}, "agent_orders");
   if (!Array.isArray(request.registered_agents) || request.registered_agents.some(id => typeof id !== "string")) return fail("complete registered_agents required");

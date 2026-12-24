@@ -299,8 +299,10 @@ test("only open advancement projects hints; blocked cause is bounded and public 
 test("explicit handoff notes route to inspection without embedding private history", () => {
   for (const size of [1, 280, 1024]) {
     const detail = "private" + "x".repeat(size);
-    for (const content of [{rationale: detail}, {work_summary: detail,
-      approaches_tried: [{approach: "discarded", outcome: "failed", reason: "not for display"}]}]) {
+    const history = {work_summary: detail,
+      approaches_tried: [{approach: "discarded", outcome: "failed", reason: "not for display"}]};
+    for (const content of [{rationale: detail}, {rationale: detail, source_refs: ["record:source-only"]},
+      history, {...history, source_refs: ["record:outcome", "record:basis"]}]) {
       const note = JSON.stringify({source_session: "original-session", ...content, todo_facts: "old",
         kind: "loopx-explicit-continuation"});
       const item = {todo_id: "todo_original", text: "Review the source", status: "open", task_class: "advancement_task",
@@ -309,8 +311,8 @@ test("explicit handoff notes route to inspection without embedding private histo
       const hint = result.continuation_hint as string;
       assert.ok(hint.length <= 140); // planning horizon limit
       for (const part of ["loopx handoff inspect", "--goal-id", "--todo-id", "--agent-id", "--session-id",
-        "note_state=current", "digest.approaches_tried"]) assert.ok(hint.includes(part), part);
-      assert.doesNotMatch(JSON.stringify(result), /private|original-session|discarded|not for display|todo_facts|loopx-explicit/);
+        "note_state=current", "digest.approaches_tried", "digest.source_refs"]) assert.ok(hint.includes(part), part);
+      assert.doesNotMatch(JSON.stringify(result), /private|original-session|discarded|not for display|todo_facts|loopx-explicit|record:/);
       assert.equal(display(item).continuation_hint, hint);
       assert.equal(handoff({handoff: {note}}).continuation_hint, hint);
       assert.equal(handoff({...item, suggested_next_action: "Check the result"}).continuation_hint, "Check the result");

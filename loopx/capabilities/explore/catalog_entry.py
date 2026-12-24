@@ -22,8 +22,7 @@ EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
         "goal-scoped questions, hypotheses, experiments, findings, and result projections"
     ),
     "user_value": (
-        "Keep exploration outcomes queryable and attributable instead of leaving them "
-        "only in chat or a presentation sink."
+        "Find prior results and their sources. Compare scores and costs for two runs from the same checkpoint."
     ),
     "entry_command": "loopx explore summary --goal-id <goal-id> --format json",
     "commands": [
@@ -49,6 +48,14 @@ EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
                 "available to you. Check applicability and follow graph.result_page.next_command for more."
             ),
             "write_boundary": _READ_CONTEXT,
+        },
+        {
+            "command": "loopx explore counterfactual-eval --document <pairs.json> --strict-identification --format json",
+            "purpose": (
+                "Compare recorded runs from the same checkpoint. Check complete_marginal_costs.missing_pair_counts "
+                "before interpreting cost deltas. See examples/explore-checkpoint-pair.example.json in the source tree."
+            ),
+            "write_boundary": "read-only local evaluation with a ready provider, no runs started or findings written",
         },
         {
             "command": "loopx explore finding --goal-id <goal-id> --title <finding> --evidence-ref <ref> --format json",

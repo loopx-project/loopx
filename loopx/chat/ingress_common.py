@@ -1,18 +1,17 @@
 """Shared Zero-Any schema, validation, and protocol contracts for Chat ingress."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Set as AbstractSet
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
 from .attachments import (
-    _local_owner_steward,
     normalize_local_chat_attachments,
     validate_chat_turn_envelope,
 )
-from .steward_uploads import normalize_upload_ids
+from .steward_uploads import local_owner_steward, normalize_upload_ids
 
 if TYPE_CHECKING:
     from .runtime import ChatRuntimeController
@@ -106,9 +105,9 @@ def local_turn_input(
 ) -> tuple[str, str | None, list[dict[str, object]]]:
     """Validate the complete local submission before admission or durable queueing."""
     validate_chat_turn_envelope(body)
-    if set(body) - {"message", "client_turn_id", "attachments", "uploads", "delivery", "if_session_updated_at"}:
+    if set(body) - {"message", "client_turn_id", "attachments", "uploads", "delivery", "if_session_updated_at", "resume_queued_turn_id"}:
         raise ValueError("unknown turn field")
-    local_steward = _local_owner_steward(session)
+    local_steward = local_owner_steward(session)
     if "uploads" in body and not local_steward:
         raise ValueError("file uploads require a local-owner Steward conversation")
     upload_ids = normalize_upload_ids(body.get("uploads")) if local_steward else []
@@ -121,12 +120,49 @@ def local_turn_input(
         or session.get("steward_context") is not None or session.get("project_context") is not None
     ):
         raise ValueError("a turn precondition requires a direct managed member message")
+    if "resume_queued_turn_id" in body:
+        turn_id, client_id = body["resume_queued_turn_id"], body.get("client_turn_id")
+        if (not version or not isinstance(turn_id, str) or len(turn_id) != 32
+                or any(c not in "0123456789abcdef" for c in turn_id)
+                or not isinstance(client_id, str) or not 0 < len(client_id) <= 160
+                or client_id != "".join(client_id.split()) or not isinstance(body.get("message"), str)
+                or "attachments" in body or "uploads" in body or "delivery" in body):
+            raise ValueError("Queued recovery requires the original text, both Turn IDs and the session version.")
     message = str(body.get("message") or "").strip()
     attachments = normalize_local_chat_attachments(session, body.get("attachments"), local_controller=local_controller)
     # Local Steward attachments have already passed the image-only validator.
     if not message and not (local_steward and attachments) and not upload_ids:
         raise ValueError("message is required unless images or uploaded files are attached")
     return message, version if isinstance(version, str) else None, attachments
+
+
+def queued_resume_facts(
+    turn_id: str, client_id: str, expected_updated_at: str | None,
+    session: Mapping[str, object] | None, matching: Mapping[str, object] | None,
+    turns: Sequence[Mapping[str, object]], messages: Sequence[Mapping[str, object]],
+    events: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    """Project locked ingress facts without sending native identifiers or message text."""
+    if not session or not expected_updated_at or session.get("updated_at") != expected_updated_at:
+        raise ChatTurnPreconditionFailed("chat session changed before recovery")
+    turn = matching or {}
+    return {
+        "turn_id": turn_id,
+        "session_mode": session.get("session_mode"),
+        "adapter_kind": session.get("adapter_kind"),
+        "managed_member": bool(session.get("managed_agent_id")),
+        "last_error_code": session.get("last_error_code"),
+        "continue_goal": session.get("continue_goal"),
+        "queued_count": sum(t.get("status") == "queued" for t in turns),
+        "client_count": sum(t.get("client_turn_id") == client_id for t in turns),
+        "event_count": len(events),
+        "message_count": sum(m.get("turn_id") == turn.get("turn_id") for m in messages),
+        "has_files": bool(turn.get("attachments") or turn.get("uploads")),
+        "execution": {k: turn.get(k) is not None for k in (
+            "started_at", "first_event_at", "completed_at", "upstream_turn_id", "response", "error_code", "error",
+        )},
+        "delta_count": turn.get("delta_count"),
+    }
 
 
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:

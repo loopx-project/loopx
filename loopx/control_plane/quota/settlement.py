@@ -197,6 +197,23 @@ class QuotaSettlementReadback:
     legacy_claim_only_admission: bool = False
     native_inbox_directory_matches: bool | None = None
 
+    def pending_writeback_for(self, identity: SettlementIdentity) -> bool:
+        """Only an open original receipt with no partial or terminal delivery."""
+        return (self.identity.failure is None and self.identity.value == identity
+                and self.replay_phase is ReceiptBoundReplayPhase.OPEN
+                and all(item is None for item in (
+                    self.writeback_run, self.writeback_event, self.spend_run, self.spend_event,
+                    self.completion_event, self.supersede_event,
+                )))
+
+    def pending_spend_for(self, identity: SettlementIdentity) -> bool:
+        """One confirmed delivery and no debit or partial debit for this exact Turn."""
+        return (self.identity.value == identity and self.delivery.failure is None and self.writeback.failure is None
+                and (self.writeback_run or {}).get("settlement_identity") == identity.as_dict()
+                and self.replay_phase is ReceiptBoundReplayPhase.SETTLEMENT_PENDING
+                and self.spend.failure is not None and self.spend.failure.kind is SettlementFailureKind.RECEIPT_MISSING
+                and self.spend_run is None and self.spend_event is None)
+
 
 def render_owed_host_command(argv: list[str]) -> str:
     return render_host_cli_command(argv)

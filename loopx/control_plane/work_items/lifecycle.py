@@ -1,9 +1,83 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+import json
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from enum import Enum
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Callable, Optional, cast
 
+from ..effect_runtime import effect_runtime_result
+
+WORK_ITEM_LIFECYCLE_METHOD = "work_item.lifecycle.evaluate"
+WORK_ITEM_LIFECYCLE_REQUEST_SCHEMA = "work_item_lifecycle_policy_request_v0"
+WORK_ITEM_LIFECYCLE_RESULT_SCHEMA = "work_item_lifecycle_policy_result_v0"
 
 CompactProjection = Callable[[Any], Optional[dict[str, Any]]]
+
+
+def _wire_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return _wire_value(value.value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(key): _wire_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_wire_value(item) for item in value]
+    return value
+
+
+_history_lookup: ContextVar[Callable[[str, str], Any] | None] = ContextVar(
+    "lifecycle_history_lookup", default=None
+)
+
+
+@contextmanager
+def lifecycle_history_scope() -> Iterator[None]:
+    """Share identical pure policy reads only while formatting one history."""
+    @lru_cache(maxsize=128)
+    def lookup(operation: str, key: str) -> Any:
+        return _call_policy(operation, json.loads(key))
+
+    token = _history_lookup.set(lookup)
+    try:
+        yield
+    finally:
+        _history_lookup.reset(token)
+        lookup.cache_clear()
+
+
+def _history_policy(operation: str, payload: dict[str, Any]) -> Any:
+    lookup = _history_lookup.get()
+    if lookup is None:
+        return _call_policy(operation, payload)
+    key = json.dumps(payload, separators=(",", ":"))
+    if len(key) > 4096:
+        return _call_policy(operation, payload)
+    result = lookup(operation, key)
+    return list(result) if isinstance(result, list) else result
+
+
+def _call_policy(operation: str, payload: dict[str, Any]) -> Any:
+    response = effect_runtime_result(
+        WORK_ITEM_LIFECYCLE_METHOD,
+        {
+            "schema_version": WORK_ITEM_LIFECYCLE_REQUEST_SCHEMA,
+            "operation": operation,
+            **payload,
+        },
+    )
+    if (
+        not isinstance(response, Mapping)
+        or response.get("schema_version") != WORK_ITEM_LIFECYCLE_RESULT_SCHEMA
+    ):
+        raise RuntimeError(
+            "TypeScript work_item.lifecycle.evaluate returned an invalid response"
+        )
+    return response.get("result")
 
 
 def ordered_lifecycle_flags(
@@ -11,15 +85,15 @@ def ordered_lifecycle_flags(
     *,
     lifecycle_priority: tuple[str, ...],
 ) -> list[str]:
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for flag in flags:
-        if not flag or flag in seen:
-            continue
-        seen.add(flag)
-        deduped.append(flag)
-    priority = {phase: index for index, phase in enumerate(lifecycle_priority)}
-    return sorted(deduped, key=lambda phase: priority.get(phase, len(priority)))
+    if not flags:
+        return []
+    return cast(
+        list[str],
+        _call_policy(
+            "ordered_flags",
+            {"flags": list(flags), "lifecycle_priority": list(lifecycle_priority)},
+        ),
+    )
 
 
 def primary_lifecycle_phase(
@@ -28,8 +102,43 @@ def primary_lifecycle_phase(
     lifecycle_priority: tuple[str, ...],
     fallback: str = "registered",
 ) -> str:
-    ordered = ordered_lifecycle_flags(flags, lifecycle_priority=lifecycle_priority)
-    return ordered[0] if ordered else fallback
+    if not flags:
+        return fallback
+    return cast(
+        str,
+        _history_policy(
+            "primary_phase",
+            {
+                "flags": list(flags),
+                "lifecycle_priority": list(lifecycle_priority),
+                "fallback": fallback,
+            },
+        ),
+    )
+
+
+def _run_inputs(
+    run: dict[str, Any] | None,
+    compact_human_reward: CompactProjection,
+    compact_operator_gate: CompactProjection,
+    compact_controller_readiness: CompactProjection,
+    *,
+    run_key: str = "run",
+) -> dict[str, Any]:
+    if run is None:
+        return {}
+    # The TS policy inspects project_map's record shape, never its contents.
+    return {
+        run_key: {
+            "classification": _wire_value(run.get("classification")),
+            "project_map": {} if isinstance(run.get("project_map"), Mapping) else None,
+        },
+        "human_reward": _wire_value(compact_human_reward(run.get("human_reward"))),
+        "operator_gate": _wire_value(compact_operator_gate(run.get("operator_gate"))),
+        "controller_readiness": _wire_value(
+            compact_controller_readiness(run.get("controller_readiness"))
+        ),
+    }
 
 
 def run_lifecycle_flags(
@@ -42,36 +151,18 @@ def run_lifecycle_flags(
 ) -> list[str]:
     if not isinstance(run, dict):
         return []
-
-    flags: list[str] = []
-    classification = str(run.get("classification") or "")
-    if classification == "state_refreshed":
-        flags.append("refreshed")
-    elif classification == "read_only_project_map" or isinstance(run.get("project_map"), dict):
-        flags.append("mapped")
-    elif classification:
-        flags.append("adapter_inspected")
-    else:
-        flags.append("run_recorded")
-
-    if compact_human_reward(run.get("human_reward")):
-        flags.append("reward_judged")
-
-    operator_gate = compact_operator_gate(run.get("operator_gate"))
-    if operator_gate:
-        if operator_gate.get("decision") == "approve":
-            flags.append("operator_approved")
-        else:
-            flags.append("operator_gated")
-
-    readiness = compact_controller_readiness(run.get("controller_readiness"))
-    if readiness:
-        if readiness.get("decision_advisor_ready") or readiness.get("write_controller_ready"):
-            flags.append("controller_ready")
-        elif readiness.get("read_only_observer_ready") or readiness.get("classification"):
-            flags.append("controller_gated")
-
-    return ordered_lifecycle_flags(flags, lifecycle_priority=lifecycle_priority)
+    return cast(
+        list[str],
+        _history_policy(
+            "run_flags",
+            {
+                "lifecycle_priority": list(lifecycle_priority),
+                **_run_inputs(
+                    run, compact_human_reward, compact_operator_gate, compact_controller_readiness,
+                ),
+            },
+        ),
+    )
 
 
 def run_lifecycle_phase(
@@ -82,16 +173,19 @@ def run_lifecycle_phase(
     compact_operator_gate: CompactProjection,
     compact_controller_readiness: CompactProjection,
 ) -> str:
-    return primary_lifecycle_phase(
-        run_lifecycle_flags(
-            run,
-            lifecycle_priority=lifecycle_priority,
-            compact_human_reward=compact_human_reward,
-            compact_operator_gate=compact_operator_gate,
-            compact_controller_readiness=compact_controller_readiness,
+    if not isinstance(run, dict):
+        return "run_recorded"
+    return cast(
+        str,
+        _call_policy(
+            "run_phase",
+            {
+                "lifecycle_priority": list(lifecycle_priority),
+                **_run_inputs(
+                    run, compact_human_reward, compact_operator_gate, compact_controller_readiness,
+                ),
+            },
         ),
-        lifecycle_priority=lifecycle_priority,
-        fallback="run_recorded",
     )
 
 
@@ -105,35 +199,21 @@ def goal_lifecycle_fields(
     compact_operator_gate: CompactProjection,
     compact_controller_readiness: CompactProjection,
 ) -> dict[str, Any]:
-    if current_run:
-        flags = run_lifecycle_flags(
-            current_run,
-            lifecycle_priority=lifecycle_priority,
-            compact_human_reward=compact_human_reward,
-            compact_operator_gate=compact_operator_gate,
-            compact_controller_readiness=compact_controller_readiness,
-        )
-        return {
-            "lifecycle_phase": primary_lifecycle_phase(
-                flags,
-                lifecycle_priority=lifecycle_priority,
-            ),
-            "lifecycle_flags": flags,
-        }
-
-    adapter_status = str(goal.get("adapter_status") or "")
-    status = str(goal.get("status") or "")
-    if adapter_status in connected_adapter_statuses:
-        flags = ["connected"]
-    elif "planned" in status or adapter_status == "planned":
-        flags = ["planned"]
-    else:
-        flags = ["registered"]
-    flags = ordered_lifecycle_flags(flags, lifecycle_priority=lifecycle_priority)
-    return {
-        "lifecycle_phase": primary_lifecycle_phase(
-            flags,
-            lifecycle_priority=lifecycle_priority,
+    return cast(
+        dict[str, Any],
+        _call_policy(
+            "goal_fields",
+            {
+                "goal": _wire_value({key: goal.get(key) for key in ("adapter_status", "status")}),
+                "lifecycle_priority": list(lifecycle_priority),
+                "connected_adapter_statuses": sorted(connected_adapter_statuses),
+                **_run_inputs(
+                    current_run if isinstance(current_run, dict) and current_run else None,
+                    compact_human_reward,
+                    compact_operator_gate,
+                    compact_controller_readiness,
+                    run_key="current_run",
+                ),
+            },
         ),
-        "lifecycle_flags": flags,
-    }
+    )
