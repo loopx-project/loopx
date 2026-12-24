@@ -1934,7 +1934,7 @@ export function StewardConversation({
                 if (typeof closest === 'function' && [
                   '.steward-permission-trigger', '.steward-permission-panel',
                   '.steward-model-trigger', '.steward-model-panel', '.usage-trigger',
-                ].some(selector => closest(selector))) return;
+                ].some(selector => closest.call(target, selector))) return;
                 leaving.current?.();
                 leaving.current = null;
                 setFocused(true);
