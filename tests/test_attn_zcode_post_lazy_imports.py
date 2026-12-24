@@ -79,3 +79,94 @@ def test_attn_zcode_post_lazy_getattr_exports_resolve() -> None:
     assert callable(goal_attention_projection.latest_run)
     assert callable(bridge.load_goal_from_registry)
     assert callable(post_commit.sync_project_registry_to_global)
+
+
+def test_post_commit_usage_booking_honors_falsy_injected_callables_and_none_defaults(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from contextlib import ExitStack
+    from loopx.refresh_state import post_commit
+
+    class FalsyRecorder(list):
+        def __call__(self, *args, **kwargs):
+            self.append((args, kwargs))
+
+    default_calls: list[tuple[str, tuple, dict]] = []
+    monkeypatch.setattr(
+        post_commit,
+        "book_codex_session_usage",
+        lambda *a, **kw: default_calls.append(("book", a, kw)),
+    )
+    monkeypatch.setattr(
+        post_commit,
+        "ingest_usage_into_run_record",
+        lambda *a, **kw: default_calls.append(("ingest", a, kw)),
+    )
+
+    # Falsy (empty-list subclass) callables must be invoked rather than falling back to defaults.
+    falsy_book = FalsyRecorder()
+    assert not bool(falsy_book)
+    with ExitStack() as stack:
+        post_commit.book_refresh_usage_if_requested(
+            usage_booking_guard=stack,
+            runs_dir=tmp_path,
+            record={},
+            index_record={},
+            payload={},
+            index_path=tmp_path / "index.jsonl",
+            normalized_agent_id="agent-a",
+            dry_run=True,
+            usage_codex_session=tmp_path / "session.jsonl",
+            usage_measurement=None,
+            book_codex_session_usage_fn=falsy_book,
+        )
+    assert len(falsy_book) == 1
+    assert default_calls == []
+
+    falsy_ingest = FalsyRecorder()
+    assert not bool(falsy_ingest)
+    with ExitStack() as stack:
+        post_commit.book_refresh_usage_if_requested(
+            usage_booking_guard=stack,
+            runs_dir=tmp_path,
+            record={},
+            index_record={},
+            payload={},
+            index_path=tmp_path / "index.jsonl",
+            normalized_agent_id="agent-a",
+            dry_run=True,
+            usage_codex_session=None,
+            usage_measurement={"input_tokens": 10},
+            ingest_usage_into_run_record_fn=falsy_ingest,
+        )
+    assert len(falsy_ingest) == 1
+    assert default_calls == []
+
+    # Omitted (None) callables still fall back to the resolved module defaults.
+    with ExitStack() as stack:
+        post_commit.book_refresh_usage_if_requested(
+            usage_booking_guard=stack,
+            runs_dir=tmp_path,
+            record={},
+            index_record={},
+            payload={},
+            index_path=tmp_path / "index.jsonl",
+            normalized_agent_id="agent-a",
+            dry_run=True,
+            usage_codex_session=tmp_path / "session.jsonl",
+            usage_measurement=None,
+        )
+    with ExitStack() as stack:
+        post_commit.book_refresh_usage_if_requested(
+            usage_booking_guard=stack,
+            runs_dir=tmp_path,
+            record={},
+            index_record={},
+            payload={},
+            index_path=tmp_path / "index.jsonl",
+            normalized_agent_id="agent-a",
+            dry_run=True,
+            usage_codex_session=None,
+            usage_measurement={"input_tokens": 10},
+        )
+    assert [kind for kind, _, _ in default_calls] == ["book", "ingest"]

@@ -236,12 +236,20 @@ def attach_refresh_usage_to_projections(
                     operation="refresh-state-usage-booking",
                 )
             )
-        book_fn = book_codex_session_usage_fn or _resolve("book_codex_session_usage")
+        book_fn = (
+            book_codex_session_usage_fn
+            if book_codex_session_usage_fn is not None
+            else _resolve("book_codex_session_usage")
+        )
         book_fn(
             record, usage_codex_session, index_path, index_record=index_record
         )
     elif usage_measurement is not None:
-        ingest_fn = ingest_usage_into_run_record_fn or _resolve("ingest_usage_into_run_record")
+        ingest_fn = (
+            ingest_usage_into_run_record_fn
+            if ingest_usage_into_run_record_fn is not None
+            else _resolve("ingest_usage_into_run_record")
+        )
         ingest_fn(
             record, dict(usage_measurement), index_record=index_record
         )
