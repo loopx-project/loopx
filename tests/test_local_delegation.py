@@ -12,7 +12,11 @@ from contextlib import contextmanager
 from threading import Event, get_ident
 
 import pytest
-from managed_effect_runtime_fixture import stop_disposable_effect_runtimes
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    inherit_implicit_tokenizer_cache,
+    stop_disposable_effect_runtimes,
+)
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -65,20 +69,48 @@ print(json.dumps(build_result(request, {'result_kind':'validated_progress', 'cla
 '''
 
 
+_DELEGATION_MODULE_SQLITE_RUNTIME = pytest.StashKey[Path]()
+
+
+def _retire_delegation_runtime(runtime_root: Path, original_run) -> None:
+    # Reap in the spawning parent: a cleanup subprocess cannot retire its
+    # sibling's zombie. The shared helper authenticates the publication path
+    # inside this private root, independent of later routing monkeypatches.
+    with pytest.MonkeyPatch.context() as cleanup:
+        cleanup.setattr(subprocess, "run", original_run)
+        captured = capture_disposable_effect_runtimes(runtime_root)
+        stop_disposable_effect_runtimes(runtime_root, captured)
+
+
+def _delegation_sqlite_runtime_root(tmp_path: Path, request) -> tuple[Path, bool]:
+    """Share one disposable SQLite Effect runtime per pytest module; keep direct calls per-case."""
+    node = getattr(request, "node", None)
+    getparent = getattr(node, "getparent", None)
+    getfixturevalue = getattr(request, "getfixturevalue", None)
+    module_node = getparent(pytest.Module) if callable(getparent) else None
+    if module_node is None or not callable(getfixturevalue):
+        return tmp_path, False
+
+    runtime_tmp = module_node.stash.get(_DELEGATION_MODULE_SQLITE_RUNTIME, None)
+    if runtime_tmp is None:
+        tmp_path_factory = getfixturevalue("tmp_path_factory")
+        prefix = f"delegation-sqlite-{Path(module_node.name).stem[:24]}"
+        runtime_tmp = tmp_path_factory.mktemp(prefix)
+        inherit_implicit_tokenizer_cache(runtime_tmp)
+        original_run = subprocess.run  # Tests may replace the shared module before teardown.
+        module_node.addfinalizer(lambda: _retire_delegation_runtime(runtime_tmp, original_run))
+        module_node.stash[_DELEGATION_MODULE_SQLITE_RUNTIME] = runtime_tmp
+    return runtime_tmp, True
+
+
 @pytest.fixture(params=["file", "sqlite"])
 def service(tmp_path, request, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    # Each case owns a private server. Do not accumulate five-minute idle
-    # runtimes across the delegation suite, including failed setup/test cases.
-    original_run = subprocess.run  # Tests may replace the shared module before teardown.
-    def retire_runtime():
-        # Reap in the spawning parent: a cleanup subprocess cannot retire its
-        # sibling's zombie. The shared helper authenticates the publication path
-        # inside this private root, independent of later routing monkeypatches.
-        with pytest.MonkeyPatch.context() as cleanup:
-            cleanup.setattr(subprocess, "run", original_run)
-            stop_disposable_effect_runtimes(tmp_path)
-    request.addfinalizer(retire_runtime)
+    runtime_tmp, shared_by_module = _delegation_sqlite_runtime_root(tmp_path, request)
+    isolate_sqlite_runtime(runtime_tmp, monkeypatch)
+    if not shared_by_module:
+        # Direct per-case invocations own a private server and retire it at teardown.
+        original_run = subprocess.run  # Tests may replace the shared module before teardown.
+        request.addfinalizer(lambda: _retire_delegation_runtime(runtime_tmp, original_run))
     root = tmp_path / "team"
     demo.prepare(root, provider=request.param)
     fixture(root)
@@ -204,6 +236,56 @@ def test_delegation_fixture_retires_runtime_after_setup_failure(tmp_path, monkey
         for finalize in reversed(finalizers):
             finalize()
         assert _serving_runtime_identity() is None
+    finally:
+        restart_effect_runtime()
+
+
+def test_delegation_fixture_shares_and_retires_module_runtime_on_teardown(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from types import SimpleNamespace
+    from loopx.control_plane.effect_runtime import (
+        _pid_is_alive, _runtime_dir, _serving_runtime_identity, restart_effect_runtime, effect_runtime_result,
+    )
+
+    module_finalizers = []
+    module_node = SimpleNamespace(
+        name="test_shared_delegation_module.py",
+        stash=pytest.Stash(),
+        addfinalizer=module_finalizers.append,
+    )
+    case_a, case_b = tmp_path / "case-a", tmp_path / "case-b"
+    case_a.mkdir()
+    case_b.mkdir()
+
+    def make_request():
+        return SimpleNamespace(
+            param="sqlite",
+            node=SimpleNamespace(getparent=lambda kind: module_node if kind is pytest.Module else None),
+            getfixturevalue=lambda name: tmp_path_factory if name == "tmp_path_factory" else None,
+            addfinalizer=lambda fn: pytest.fail("module-shared runtime should register module finalizer"),
+        )
+
+    try:
+        with monkeypatch.context() as patch_a:
+            root_a, _ = service.__wrapped__(case_a, make_request(), patch_a)
+            dir_a = _runtime_dir()
+            pid_a = effect_runtime_result("runtime.ping", {})["pid"]
+        with monkeypatch.context() as patch_b:
+            root_b, _ = service.__wrapped__(case_b, make_request(), patch_b)
+            dir_b = _runtime_dir()
+            pid_b = effect_runtime_result("runtime.ping", {})["pid"]
+            assert root_a != root_b
+            assert dir_a == dir_b
+            assert pid_a == pid_b
+            assert len(module_finalizers) == 1
+            with monkeypatch.context() as mocked_calls:
+                mocked_calls.setattr(subprocess, "run", lambda *args, **kwargs:
+                                     pytest.fail("module teardown must retain its original runner"))
+                for finalize in reversed(module_finalizers):
+                    finalize()
+            assert _serving_runtime_identity() is None
+            assert not _pid_is_alive(pid_a)
     finally:
         restart_effect_runtime()
 
