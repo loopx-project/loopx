@@ -669,3 +669,61 @@ def test_quoted_loopx_command_is_detected_without_misclassifying_quoted_semicolo
     assert is_control_plane_tool_call("exec", "python3 -c 'print(\"x; loopx status\")'") is False
     assert is_control_plane_tool_call("exec", 'grep "; loopx" notes.txt') is False
 
+
+def test_shell_comment_preserves_newline_boundary_for_following_loopx_command(
+    tmp_path: Path,
+) -> None:
+    # 1. Prepending `echo ready # note\n` before each of the 3 loopx commands in
+    # heavy_control_plane MUST keep all 3 attributed and exit 2 on --fail-on-overhead-exceeded.
+    records = _synthetic_rollout_records(heavy_control_plane=True)
+    commented_records: list[dict[str, object]] = []
+    cp_rewritten = 0
+    for rec in records:
+        copied = json.loads(json.dumps(rec))
+        payload = copied.get("payload")
+        if (
+            copied.get("type") == "response_item"
+            and isinstance(payload, dict)
+            and payload.get("type") == "custom_tool_call"
+            and isinstance(payload.get("input"), str)
+            and payload["input"].startswith("loopx ")
+        ):
+            payload["input"] = "echo ready # note\n" + payload["input"]
+            cp_rewritten += 1
+        commented_records.append(copied)
+    assert cp_rewritten == 3
+
+    rollout_path = tmp_path / "comment_heavy.jsonl"
+    rollout_path.write_text("\n".join(_jsonl(commented_records)) + "\n", encoding="utf-8")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.rollout_cost_overhead",
+            "--rollout",
+            str(rollout_path),
+            "--fail-on-overhead-exceeded",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 2
+    rep = json.loads(proc.stdout)
+    ovh = rep["control_plane_overhead"]
+    assert ovh["control_plane_tool_calls"] == 3
+    assert ovh["control_plane_tool_overhead_ratio"] > 0.05
+    assert ovh["control_plane_wall_overhead_ratio"] > 0.05
+    assert ovh["under_limit"] is False
+
+    # 2. Comment text itself remains ignored, and quoted `# ... \nloopx` stays quoted (not a command).
+    assert is_control_plane_tool_call("exec", "echo ready # note\nloopx status") is True
+    assert is_control_plane_tool_call("exec", "# header comment\nloopx status") is True
+    assert is_control_plane_tool_call("exec", "echo ready # loopx status\npython3 solve.py") is False
+    assert is_control_plane_tool_call("exec", 'echo "ready # note\nloopx status"') is False
+    assert is_control_plane_tool_call("exec", "echo 'ready # note\nloopx status'") is False

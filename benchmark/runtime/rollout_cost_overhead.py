@@ -196,9 +196,41 @@ _UV_RUN_VALUE_FLAGS = frozenset(
 _PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "-Q"})
 
 
+class _CommentNewlineRetainingReader:
+    """Minimal stream adapter so shlex comments stop before trailing newlines."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._pos = 0
+
+    def read(self, size: int = -1) -> str:
+        if size < 0:
+            out = self._text[self._pos :]
+            self._pos = len(self._text)
+            return out
+        end = self._pos + size
+        out = self._text[self._pos : end]
+        self._pos = min(end, len(self._text))
+        return out
+
+    def readline(self) -> str:
+        nl = self._text.find("\n", self._pos)
+        if nl == -1:
+            out = self._text[self._pos :]
+            self._pos = len(self._text)
+            return out
+        out = self._text[self._pos : nl]
+        self._pos = nl
+        return out
+
+
 def _split_shell_command_segments(command_text: str) -> list[list[str]] | None:
     """Tokenize shell text with POSIX quoting while preserving command boundaries."""
-    lexer = shlex.shlex(command_text, posix=True, punctuation_chars=";&|()\n")
+    lexer = shlex.shlex(
+        _CommentNewlineRetainingReader(command_text),
+        posix=True,
+        punctuation_chars=";&|()\n",
+    )
     lexer.whitespace = " \t\r"
     lexer.commenters = "#"
     try:
