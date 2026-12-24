@@ -737,3 +737,85 @@ def test_sub_nanoscale_score_drift_fails_strict_zero_delta_without_rounding(
     assert tolerant_report["reverification"]["score_parity_ok"] is True
     assert tolerant_report["reverification"]["score_spread"] > 0.0
 
+
+def test_single_repeat_marks_score_parity_unverified_and_blocks_gate(
+    tmp_path: Path,
+) -> None:
+    cand_dir = tmp_path / "cand"
+    judge_dir = tmp_path / "judge"
+    cand_dir.mkdir()
+    judge_dir.mkdir()
+    (cand_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    (judge_dir / "judge.py").write_text(
+        "import json\nprint(json.dumps({'score': 42.0, 'passed': True}))\n",
+        encoding="utf-8",
+    )
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+
+    # 1. --repeats 1 succeeds diagnostically (records score [42.0]) but MUST NOT certify parity or exit 0.
+    proc_one = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.frozen_judge_reverify",
+            "--candidate-workspace",
+            str(cand_dir),
+            "--judge-root",
+            str(judge_dir),
+            "--judge-relpath",
+            "judge.py",
+            "--repeats",
+            "1",
+            "--",
+            sys.executable,
+            "judge.py",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc_one.returncode == 2
+    rep_one = json.loads(proc_one.stdout)
+    assert rep_one["passed"] is False
+    assert rep_one["reverification"]["all_passes_ok"] is True
+    assert rep_one["reverification"]["scores"] == [42.0]
+    assert rep_one["reverification"]["score_spread"] is None
+    assert rep_one["reverification"]["score_parity_ok"] is None
+    assert "insufficient_samples_for_score_parity" in rep_one["failure_reasons"]
+    # Markdown rendering must also handle None spread/parity cleanly.
+    md = render_frozen_judge_reverify_markdown(rep_one)
+    assert "insufficient_samples_for_score_parity" in md
+
+    # 2. --repeats 2 with identical scores certifies score_parity_ok=True, passed=True, exit 0.
+    proc_two = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.frozen_judge_reverify",
+            "--candidate-workspace",
+            str(cand_dir),
+            "--judge-root",
+            str(judge_dir),
+            "--judge-relpath",
+            "judge.py",
+            "--repeats",
+            "2",
+            "--",
+            sys.executable,
+            "judge.py",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc_two.returncode == 0, proc_two.stderr
+    rep_two = json.loads(proc_two.stdout)
+    assert rep_two["passed"] is True
+    assert rep_two["reverification"]["scores"] == [42.0, 42.0]
+    assert rep_two["reverification"]["score_spread"] == 0.0
+    assert rep_two["reverification"]["score_parity_ok"] is True

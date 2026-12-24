@@ -610,12 +610,17 @@ def reverify_with_frozen_judge(
         failure_reasons.append("judge_mutated_during_run")
 
     all_passes_ok = len(pass_results) == repeats and all(p["ok"] for p in pass_results)
+    successful_scores = [p["score"] for p in pass_results if p["ok"] and p["score"] is not None]
     score_spread: float | None = (
-        (max(scores) - min(scores)) if len(scores) >= 1 else None
+        (max(scores) - min(scores)) if len(scores) >= 2 else None
     )
     score_parity_ok: bool | None
     if not judge_digest_ok:
         score_parity_ok = None
+    elif len(successful_scores) < 2:
+        score_parity_ok = None
+        if all_passes_ok:
+            failure_reasons.append("insufficient_samples_for_score_parity")
     elif not all_passes_ok or score_spread is None:
         score_parity_ok = False
     else:
