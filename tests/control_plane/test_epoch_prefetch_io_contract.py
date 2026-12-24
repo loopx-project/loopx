@@ -262,3 +262,211 @@ def test_file_and_sqlite_mirror_persistence_healing_and_conflict(
     )
     assert conflict.conflict is True
     assert conflict.record is None
+
+
+def test_todo_unit_settlement_dual_store_fails_closed_on_corruption_and_symlinks(tmp_path: Path) -> None:
+    """Corrupt JSON, non-mapping JSON, corrupt SQLite, or symlinks fail closed instead of crashing or overwriting."""
+    from loopx.control_plane.turn_driver import todo_unit_settlement as tus
+
+    scope_key = "turn_unit:goal-a:agent-a"
+    file_path = tmp_path / "semantic_unit_fold" / "state.json"
+    sqlite_path = tmp_path / "turn_prefetch_state.sqlite"
+    valid_state = {
+        "schema_version": tus.SEMANTIC_UNIT_STORE_SCHEMA,
+        "scope_key": scope_key,
+        "anchors": {},
+        "folds": {},
+        "latest_committed_fold": None,
+    }
+
+    # Baseline round-trip & 0600 permissions via kernel atomic writer.
+    tus._save_store_state(file_path, sqlite_path, scope_key, valid_state)
+    assert (file_path.stat().st_mode & 0o777) == 0o600
+    loaded, conflict = tus._read_store_state(file_path, sqlite_path, scope_key)
+    assert conflict is False
+    assert loaded == valid_state
+
+    # 1. Non-mapping JSON in file store must fail closed (never silently overwrite from SQLite).
+    file_path.write_text("[]", encoding="utf-8")
+    loaded, conflict = tus._read_store_state(file_path, sqlite_path, scope_key)
+    assert (loaded, conflict) == ({}, True)
+    assert file_path.read_text(encoding="utf-8") == "[]"
+
+    # 2. Truncated/invalid JSON in file store must fail closed without raising.
+    file_path.write_text("{truncated", encoding="utf-8")
+    assert tus._read_store_state(file_path, sqlite_path, scope_key) == ({}, True)
+
+    # 3. Symlinked file store must fail closed.
+    target = tmp_path / "real.json"
+    target.write_text(json.dumps(valid_state), encoding="utf-8")
+    file_path.unlink()
+    file_path.symlink_to(target)
+    assert tus._read_store_state(file_path, sqlite_path, scope_key) == ({}, True)
+    file_path.unlink()
+
+    # 4. Corrupt state_json row inside SQLite must fail closed without raising.
+    tus._save_store_state(file_path, sqlite_path, scope_key, valid_state)
+    with sqlite3.connect(sqlite_path) as conn:
+        conn.execute(
+            "UPDATE semantic_unit_fold_records SET state_json = ? WHERE scope_key = ?",
+            ("{bad-json", scope_key),
+        )
+        conn.commit()
+    assert tus._read_store_state(file_path, sqlite_path, scope_key) == ({}, True)
+
+    # 5. Corrupt SQLite DB file must fail closed without raising.
+    sqlite_path.write_bytes(b"not a valid sqlite database")
+    assert tus._read_store_state(file_path, sqlite_path, scope_key) == ({}, True)
+
+    # 6. Symlinked SQLite DB must fail closed.
+    real_db = tmp_path / "real.sqlite"
+    sqlite_path.unlink()
+    tus._write_sqlite_state(real_db, scope_key, valid_state)
+    sqlite_path.symlink_to(real_db)
+    assert tus._read_store_state(file_path, sqlite_path, scope_key) == ({}, True)
+
+
+def test_quiet_turn_store_rejects_symlinks_and_serializes_concurrent_reads_and_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quiet-Turn File+SQLite reads and post-settlement commits serialize under lock and reject symlinks."""
+    import threading
+    from loopx.control_plane.turn_driver import quiet_turn_store as qts
+
+    scope_key = "codex_context:goal-a:agent-a"
+    quiet_file = tmp_path / "quiet_turn_state.json"
+    sqlite_path = tmp_path / "epoch_prefetch.sqlite"
+
+    # Symlinked file store and symlinked SQLite store both fail closed as state_corrupt.
+    real_file = tmp_path / "real_quiet.json"
+    real_file.write_text(
+        json.dumps({"scope_key": scope_key, "state_digest": "digest-1"}), encoding="utf-8",
+    )
+    quiet_file.symlink_to(real_file)
+    meta_symlink_file = qts.resolve_quiet_turn_metadata(
+        scope_key=scope_key,
+        file_path=quiet_file,
+        sqlite_path=sqlite_path,
+        enabled=True,
+        current_state_digest="digest-1",
+        record_if_changed=False,
+    )
+    assert meta_symlink_file.get("state_corrupt") is True
+    assert meta_symlink_file.get("corrupt_stores") == ["file"]
+    assert meta_symlink_file.get("skipped") is False
+    quiet_file.unlink()
+
+    real_db = tmp_path / "real_quiet.sqlite"
+    qts.commit_quiet_turn_state(
+        scope_key=scope_key,
+        file_path=None,
+        sqlite_path=real_db,
+        state_digest="digest-1",
+    )
+    sqlite_path.symlink_to(real_db)
+    meta_symlink_db = qts.resolve_quiet_turn_metadata(
+        scope_key=scope_key,
+        file_path=quiet_file,
+        sqlite_path=sqlite_path,
+        enabled=True,
+        current_state_digest="digest-1",
+        record_if_changed=False,
+    )
+    assert meta_symlink_db.get("state_corrupt") is True
+    assert meta_symlink_db.get("corrupt_stores") == ["sqlite"]
+    assert meta_symlink_db.get("skipped") is False
+    sqlite_path.unlink()
+
+    # Concurrent hook writes and post-settlement commits across File+SQLite must never split-brain.
+    goal_root = tmp_path / "goals" / "goal-a"
+    journal_path = goal_root / "turns" / "turn-1.json"
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    plan = {
+        "goal_id": "goal-a",
+        "transaction": {"agent_id": "agent-a", "turn_key": "sha256:" + "a" * 64},
+        "route": {"kind": "wait", "would_invoke_host": False},
+        "work_contract": {"must_attempt": False, "quiet_noop_allowed": True},
+    }
+    settled = {"ok": True, "status": "committed"}
+
+    # Verify commit_turn_quiet_state_after_success acquires exclusive_file_lock on target.file_path.
+    locked_paths: list[Path] = []
+    orig_lock = qts.exclusive_file_lock
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def spy_lock(path: Path, *args, **kwargs):
+        locked_paths.append(Path(path))
+        with orig_lock(path, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(qts, "exclusive_file_lock", spy_lock)
+    monkeypatch.setattr(epoch_prefetch, "exclusive_file_lock", spy_lock)
+
+    qts.commit_turn_quiet_state_after_success(
+        settled=settled,
+        epoch_metadata={"quiet_turn": {"enabled": True, "skipped": False}},
+        plan=plan,
+        journal_path=journal_path,
+        goal_id="goal-a",
+        settlement_lineage={"agent_id": "agent-a"},
+        options={"quiet_turn": {"enabled": True, "current_state_digest": "digest-init"}},
+    )
+    assert any(p.parent == goal_root / "quiet_turn" for p in locked_paths)
+
+    locked_paths.clear()
+    _ep, quiet_meta, _req = epoch_prefetch.prepare_turn_epoch_context(
+        plan=plan,
+        request={"turn_key": "sha256:" + "a" * 64},
+        journal_path=journal_path,
+        goal_id="goal-a",
+        agent_id="agent-a",
+        turn_key="sha256:" + "a" * 64,
+        project=tmp_path,
+        quiet_turn={"enabled": True, "current_state_digest": "digest-init"},
+    )
+    assert quiet_meta is not None and quiet_meta.get("state_conflict") is not True
+    assert any(p.parent == goal_root / "quiet_turn" for p in locked_paths)
+
+    # Multi-thread concurrent hook updates must remain conflict-free.
+    hook_dir = tmp_path / "hook-dir"
+    hook_dir.mkdir(mode=0o700)
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            for step in range(8):
+                qts.resolve_codex_context_quiet_turn_hook(
+                    hook_name="Stop",
+                    state={"goal_id": "goal-a", "agent_id": "agent-a"},
+                    event={
+                        "quiet_turn": {
+                            "enabled": True,
+                            "quiet_noop_allowed": True,
+                            "must_attempt": False,
+                            "current_state_digest": f"digest-{idx}-{step}",
+                        }
+                    },
+                    recovery=None,
+                    root_dir=hook_dir,
+                )
+        except BaseException as exc:  # pragma: no cover - surfaced via assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    final_meta = qts.resolve_quiet_turn_metadata(
+        scope_key="codex_context:goal-a:agent-a",
+        file_path=hook_dir / "quiet_turn_state.json",
+        sqlite_path=hook_dir / "epoch_prefetch.sqlite",
+        enabled=True,
+        current_state_digest="digest-final",
+        record_if_changed=False,
+    )
+    assert final_meta.get("state_conflict") is not True
+    assert final_meta.get("state_corrupt") is not True

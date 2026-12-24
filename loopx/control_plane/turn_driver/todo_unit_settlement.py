@@ -6,11 +6,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import sqlite3
 
-from ...file_lock import exclusive_file_lock
+from ...file_lock import exclusive_file_lock, write_json_atomic
 from ..quota.turn_envelope import (
     build_settlement_fold_eval_request,
     compute_covered_exploratory_digests,
@@ -181,11 +180,7 @@ def _ensure_sqlite_table(connection: sqlite3.Connection) -> None:
 
 
 def _write_file_state(file_path: Path, state: Mapping[str, object]) -> None:
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = file_path.with_name(f".{file_path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(json.dumps(dict(state), ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, file_path)
+    write_json_atomic(file_path, dict(state), mode=0o600, indent=2, sort_keys=True)
 
 
 def _write_sqlite_state(sqlite_path: Path, scope_key: str, state: Mapping[str, object]) -> None:
@@ -215,22 +210,36 @@ def _write_sqlite_state(sqlite_path: Path, scope_key: str, state: Mapping[str, o
 
 
 def _read_store_state(file_path: Path, sqlite_path: Path, scope_key: str) -> tuple[dict[str, object], bool]:
-    """Read File & SQLite semantic-unit state; fail closed on conflicting digests."""
+    """Read File & SQLite semantic-unit state; fail closed on corruption or conflicting digests."""
     file_state: dict[str, object] | None = None
-    if file_path.exists():
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
-        if isinstance(raw, Mapping):
-            file_state = _as_dict(raw)
+    if file_path.exists() or file_path.is_symlink():
+        if file_path.is_symlink() or not file_path.is_file():
+            return {}, True
+        try:
+            raw = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return {}, True
+        if not isinstance(raw, Mapping):
+            return {}, True
+        file_state = _as_dict(raw)
     sqlite_state: dict[str, object] | None = None
-    if sqlite_path.exists():
-        with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
-            _ensure_sqlite_table(conn)
-            row = conn.execute(
-                "SELECT state_json, state_sha256 FROM semantic_unit_fold_records WHERE scope_key = ?",
-                (scope_key,),
-            ).fetchone()
+    if sqlite_path.exists() or sqlite_path.is_symlink():
+        if sqlite_path.is_symlink() or not sqlite_path.is_file():
+            return {}, True
+        try:
+            with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
+                _ensure_sqlite_table(conn)
+                row = conn.execute(
+                    "SELECT state_json, state_sha256 FROM semantic_unit_fold_records WHERE scope_key = ?",
+                    (scope_key,),
+                ).fetchone()
+        except (sqlite3.Error, OSError):
+            return {}, True
         if row is not None:
-            parsed = json.loads(row[0])
+            try:
+                parsed = json.loads(row[0])
+            except (TypeError, ValueError, RecursionError):
+                return {}, True
             if isinstance(parsed, Mapping) and _sha256_text(_stable_json(parsed)) == row[1]:
                 sqlite_state = _as_dict(parsed)
             else:
@@ -240,10 +249,16 @@ def _read_store_state(file_path: Path, sqlite_path: Path, scope_key: str) -> tup
             return {}, True
         return file_state, False
     if file_state is not None:
-        _write_sqlite_state(sqlite_path, scope_key, file_state)
+        try:
+            _write_sqlite_state(sqlite_path, scope_key, file_state)
+        except (sqlite3.Error, OSError):
+            return {}, True
         return file_state, False
     if sqlite_state is not None:
-        _write_file_state(file_path, sqlite_state)
+        try:
+            _write_file_state(file_path, sqlite_state)
+        except OSError:
+            return {}, True
         return sqlite_state, False
     return {
         "schema_version": SEMANTIC_UNIT_STORE_SCHEMA,
@@ -636,10 +651,7 @@ def _write_immutable_completion_source_file(
     receipts_dir.mkdir(parents=True, exist_ok=True)
     receipt_path = receipts_dir / f"{_sha256_text(turn_key)}.json"
     if not receipt_path.exists():
-        tmp = receipt_path.with_name(f".{receipt_path.name}.tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(dict(completion_record), ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, receipt_path)
+        write_json_atomic(receipt_path, dict(completion_record), mode=0o600, indent=2, sort_keys=True)
     return {"path": str(receipt_path), "sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest()}
 
 

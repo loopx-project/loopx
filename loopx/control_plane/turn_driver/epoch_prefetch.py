@@ -1060,20 +1060,21 @@ def prepare_turn_epoch_context(
             goal_state_root=goal_state_root,
             effective_quiet=effective_quiet,
         )
-        # Never commit digest before Turn settlement succeeds; inspect read-only here.
-        quiet_meta = resolve_quiet_turn_metadata(
-            scope_key=target.scope_key,
-            file_path=target.file_path,
-            sqlite_path=target.sqlite_path,
-            enabled=True,
-            quiet_noop_allowed=target.quiet_noop_allowed,
-            must_attempt=target.must_attempt,
-            state_changed=target.state_changed,
-            current_state_digest=target.state_digest,
-            record_if_changed=False,
-            work_contract=target.work_contract,
-            turn_envelope=target.turn_envelope,
-        )
+        # Never commit digest before Turn settlement succeeds; inspect read-only under lock.
+        with exclusive_file_lock(target.file_path):
+            quiet_meta = resolve_quiet_turn_metadata(
+                scope_key=target.scope_key,
+                file_path=target.file_path,
+                sqlite_path=target.sqlite_path,
+                enabled=True,
+                quiet_noop_allowed=target.quiet_noop_allowed,
+                must_attempt=target.must_attempt,
+                state_changed=target.state_changed,
+                current_state_digest=target.state_digest,
+                record_if_changed=False,
+                work_contract=target.work_contract,
+                turn_envelope=target.turn_envelope,
+            )
 
     prefetch_receipt: dict[str, Any] | None = None
     updated_request = dict(request)
