@@ -16,6 +16,7 @@
   "coordination.local_authority.todo_read",
   "todo.context.page",
   "todo.markdown.render",
+  "todo.user_gate.evaluate",
   "work_item.context.project",
   "work_item.yardstick.presentation",
   "work_item.lifecycle.evaluate",

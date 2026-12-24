@@ -382,6 +382,7 @@ export function createEffectRuntimeHandlers(
     ],
     ["todo.context.page", lazyHandler(() => import("./todos/context_projection.ts"), ({projectTodoContextPage}) => projectTodoContextPage)],
     ["todo.markdown.render", lazyHandler(() => import("./todos/markdown_policy.ts"), ({evaluateTodoMarkdownRender}) => evaluateTodoMarkdownRender)],
+    ["todo.user_gate.evaluate", lazyHandler(() => import("./todos/user_gate_policy.ts"), ({evaluateTodoUserGatePolicy}) => evaluateTodoUserGatePolicy)],
     ["manager.discovery.project", lazyHandler(() => import("../capabilities/manager_context/discovery_projection.ts"), ({projectAgentDiscovery}) => projectAgentDiscovery)],
     ["work_item.task_graph.status", lazyHandler(() => import("./work_items/task_graph.ts"), ({projectStatusTaskGraph}) => projectStatusTaskGraph)],
     ["work_item.task_graph.goal_topology", lazyHandler(() => import("./work_items/task_graph.ts"), ({projectGoalTaskMap}) => projectGoalTaskMap)],
