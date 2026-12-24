@@ -1965,7 +1965,39 @@ button.goal-task-session { padding-inline: 7px; }
 .original-queue-tray .queue-strict-note {
   padding: 1px 6px 0; color: var(--faint); font-size: 10.5px; line-height: 1.45;
 }
-.original-queue-tray .original-queue-error { margin: 2px 4px 0; }
+/* Calm hairline status/error notice aligned flush with the composer frame. */
+.original-queue-notice {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 8px; padding: 7px 8px 7px 11px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface); color: var(--text);
+  font-size: 12.5px; line-height: 1.45;
+}
+.original-queue-notice + .original-composer { margin-top: 7px; }
+.original-queue-tray .original-queue-notice { margin: 4px 0 0; }
+.original-queue-notice.is-info {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--muted) 6%, var(--surface));
+}
+.original-queue-notice.is-error {
+  border-color: color-mix(in srgb, var(--danger) 24%, var(--border));
+  background: color-mix(in srgb, var(--danger) 6%, var(--surface));
+}
+.original-queue-notice-icon {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  color: var(--muted);
+}
+.original-queue-notice.is-error .original-queue-notice-icon { color: var(--danger); }
+.original-queue-notice-text {
+  flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;
+}
+.original-queue-notice-dismiss {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 999px;
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.original-queue-notice-dismiss:hover { background: var(--hover); color: var(--text); }
+.original-queue-notice-dismiss:focus-visible { outline: 2px solid var(--focus, var(--border-strong)); outline-offset: 1px; }
 
 /* Steered input is its own right-aligned user turn, never nested in thinking steps. */
 .original-steered-list { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 14px; }
@@ -1983,6 +2015,8 @@ button.goal-task-session { padding-inline: 7px; }
   .original-queue-tray .queue-attachments { padding-inline: 4px; font-size: 9.5px; }
   .original-queue-tray .queue-now,
   .original-queue-tray .queue-remove { min-height: 32px; }
+  .original-queue-notice { padding: 6px 6px 6px 10px; font-size: 12px; }
+  .original-queue-notice-dismiss { width: 30px; height: 30px; }
   .original-steered-badge { font-size: 10px; }
 }
 @media (max-width: 640px) {

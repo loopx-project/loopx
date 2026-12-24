@@ -618,3 +618,189 @@ test('cancelled input reads cannot reopen an editor or write', async ctx => {
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-edit-input': 'true' }).length, 0);
   assert.equal(env.posts.length, 0);
 });
+
+test('resolveOriginalQueueNotice maps raw Core queue error codes to owner-language notices and never leaks snake_case', async () => {
+  const { resolveOriginalQueueNotice } = await import('../src/components/OriginalQueueTray');
+  const { OriginalQueueMutationError } = await import('../src/loopx/original-conversations');
+
+  const alreadyStartedCancel = resolveOriginalQueueNotice(
+    new OriginalQueueMutationError('queue_turn_already_started', 409, 'queue_turn_already_started'),
+    'cancel',
+  );
+  assert.equal(alreadyStartedCancel.tone, 'info');
+  assert.equal(alreadyStartedCancel.code, 'queue_turn_already_started');
+  assert.equal(alreadyStartedCancel.text, t('loopx.original.queueAlreadyStarted'));
+  assert.doesNotMatch(alreadyStartedCancel.text, /queue_turn_already_started/);
+
+  const alreadyStartedSteer = resolveOriginalQueueNotice(
+    new Error('queue_turn_already_started'),
+    'steer',
+  );
+  assert.equal(alreadyStartedSteer.tone, 'info');
+  assert.equal(alreadyStartedSteer.text, t('loopx.original.queueAlreadyStartedSteer'));
+
+  const mismatch = resolveOriginalQueueNotice(
+    new OriginalQueueMutationError('live_steering_turn_mismatch', 409, 'live_steering_turn_mismatch'),
+    'steer',
+  );
+  assert.equal(mismatch.tone, 'info');
+  assert.equal(mismatch.text, t('loopx.original.queueTurnChanged'));
+
+  const revConflict = resolveOriginalQueueNotice(
+    new OriginalQueueMutationError('queue_input_revision_conflict', 409, 'queue_input_revision_conflict'),
+    'edit',
+  );
+  assert.equal(revConflict.tone, 'info');
+  assert.equal(revConflict.text, t('loopx.original.queueRevisionConflict'));
+
+  const closed = resolveOriginalQueueNotice(
+    new OriginalQueueMutationError('session_closed', 409, 'session_closed'),
+    'cancel',
+  );
+  assert.equal(closed.tone, 'error');
+  assert.equal(closed.text, t('loopx.original.queueSessionClosed'));
+
+  const unknownCode = resolveOriginalQueueNotice(
+    new OriginalQueueMutationError('some_future_raw_code', 409, 'some_future_raw_code'),
+    'cancel',
+  );
+  assert.equal(unknownCode.tone, 'error');
+  assert.equal(unknownCode.text, t('loopx.original.queueActionFailed'));
+  assert.doesNotMatch(unknownCode.text, /some_future_raw_code/);
+});
+
+test('queue_turn_already_started renders a calm dismissible localized notice when queue empties and auto-clears after turn completion', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalQueueTray } = await import('../src/components/OriginalQueueTray');
+  Object.assign(globalThis, { React });
+
+  let dismissed = false;
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalQueueTray, {
+      turns: [],
+      activeTurnId: null,
+      steeringSupported: true,
+      canSteer: false,
+      steeringImages: true,
+      busyTurnId: null,
+      notice: {
+        text: t('loopx.original.queueAlreadyStarted'),
+        tone: 'info',
+        code: 'queue_turn_already_started',
+      },
+      onDismissNotice: () => { dismissed = true; },
+      messageForTurn: () => undefined,
+      loadInput: async () => '',
+      onSteer: () => {},
+      onEdit: async () => false,
+      onCancel: () => {},
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const noticeEl = ui.root.findByProps({ 'data-original-queue-notice': 'true' });
+  assert.equal(noticeEl.props.role, 'status');
+  assert.equal(noticeEl.props['data-notice-tone'], 'info');
+  assert.equal(noticeEl.props['data-notice-code'], 'queue_turn_already_started');
+  assert.equal(textOf(noticeEl), t('loopx.original.queueAlreadyStarted'));
+  assert.doesNotMatch(textOf(noticeEl), /queue_turn_already_started/);
+
+  const dismissBtn = ui.root.findByProps({ 'data-queue-notice-dismiss': 'true' });
+  await act(async () => { dismissBtn.props.onClick(); });
+  assert.equal(dismissed, true);
+
+  // Full hook flow: 409 queue_turn_already_started shows localized notice and clears on dismiss.
+  const raceEnv = await mountConversation(ctx, {
+    queue: [queueRow('q-1', 'Race queued text', 2)],
+    queueInputGate: Promise.resolve(Response.json(
+      { ok: false, error: 'queue_turn_already_started', error_code: 'queue_turn_already_started' },
+      { status: 409 },
+    )),
+  });
+  await raceEnv.act(async () => {
+    raceEnv.ui.root.findByProps({ 'data-queue-cancel': 'true' }).props.onClick();
+    await raceEnv.flush(); await raceEnv.flush();
+  });
+  const liveNotice = raceEnv.ui.root.findByProps({ 'data-original-queue-notice': 'true' });
+  assert.equal(liveNotice.props.role, 'status');
+  assert.equal(textOf(liveNotice), t('loopx.original.queueAlreadyStarted'));
+  assert.doesNotMatch(textOf(liveNotice), /queue_turn_already_started/);
+  await raceEnv.act(async () => {
+    raceEnv.ui.root.findByProps({ 'data-queue-notice-dismiss': 'true' }).props.onClick();
+  });
+  assert.equal(raceEnv.ui.root.findAllByProps({ 'data-original-queue-notice': 'true' }).length, 0);
+});
+
+test('useOriginalQueue auto-clears stale queue notice once the active turn finishes and queue is empty', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useOriginalQueue } = await import('../src/components/OriginalQueueTray');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true, value: new URL('http://127.0.0.1:8796/'),
+  });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  let queueRows: QueueRow[] = [queueRow('q-1', 'Queued message about to start', 1)];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST' && url.includes('/queue/q-1/input')) {
+      queueRows = [];
+      return Response.json(
+        { ok: false, error: 'queue_turn_already_started', error_code: 'queue_turn_already_started' },
+        { status: 409 },
+      );
+    }
+    if (url.endsWith('/queue')) {
+      return Response.json({ ok: true, session_id: 'second', active_turn_id: activeTurnId, turns: queueRows });
+    }
+    return Response.json({ ok: true });
+  });
+
+  const selected = {
+    goalId: 'goal', agentId: 'writer', sessionId: 'second', instance: 'lifetime',
+    updatedAt: '2026-12-24T08:00:00Z', status: 'busy', executorId: 'codex',
+  };
+
+  function Harness({ activeTurn }: { activeTurn: { turnId: string; status: string } | null }) {
+    const q = useOriginalQueue({
+      selected, active: true, token: 'tok', canReply: true,
+      activeTurn: activeTurn as Parameters<typeof useOriginalQueue>[0]['activeTurn'],
+      steering: { images: true }, messages: [], onEdit: () => {},
+    });
+    return React.createElement('div', null, q.tray);
+  }
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(Harness, { activeTurn: { turnId: activeTurnId, status: 'running' } }));
+  });
+  const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  for (let i = 0; i < 6; i += 1) {
+    await act(async () => { await flush(); });
+    if (ui.root.findAllByProps({ 'data-queue-cancel': 'true' }).length) break;
+  }
+  ctx.after(() => act(() => ui.unmount()));
+
+  // Clicking cancel triggers 409 queue_turn_already_started and queue empties -> localized notice visible while running.
+  await act(async () => {
+    ui.root.findByProps({ 'data-queue-cancel': 'true' }).props.onClick();
+    await flush(); await flush(); await flush();
+  });
+  const noticeWhileRunning = ui.root.findByProps({ 'data-original-queue-notice': 'true' });
+  assert.equal(textOf(noticeWhileRunning), t('loopx.original.queueAlreadyStarted'));
+
+  // Active turn completes (activeTurn -> null) -> stale notice automatically clears.
+  await act(async () => {
+    ui.update(React.createElement(Harness, { activeTurn: null }));
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ 'data-original-queue-notice': 'true' }).length, 0);
+});
