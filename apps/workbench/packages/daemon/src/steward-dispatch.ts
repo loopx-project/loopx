@@ -662,16 +662,40 @@ export class StewardDispatchService {
     return task;
   }
 
-  markTaskReworkRunning(taskId: string, turnId: string | null): StewardTaskRecord | null {
-    const task = this.getTask(taskId);
-    if (!task) return null;
-    const now = new Date().toISOString();
-    task.status = 'running';
-    if (turnId) task.lastTurnId = turnId;
-    task.settledAt = null;
-    task.updatedAt = now;
-    this.updateTask(task);
-    return task;
+  // Bind the child before turn.started. A fast worker can settle before startTurn resolves.
+  async sendSupervisedTurn(
+    taskId: string,
+    input: { threadId: string; message: string; expectedLastTurnId: string | null },
+    beforeStart: (turnId: string) => void,
+    taskHint?: StewardTaskRecord,
+  ): Promise<string> {
+    let candidate: string | undefined;
+    try {
+      const sent = await this.agentSend(input, turnId => {
+        const task = this.latestTaskForThread(input.threadId);
+        if (!input.expectedLastTurnId || task?.id !== taskId || task.lastTurnId !== input.expectedLastTurnId ||
+            (task.status !== 'failed' && task.status !== 'idle')) {
+          throw new HttpError(409, 'user_intervened');
+        }
+        // ThreadManager holds the same SQLite transaction for the expected-turn guard,
+        // supervision budget, task binding, session admission and turn.started event.
+        beforeStart(turnId);
+        task.status = 'running';
+        task.lastTurnId = turnId;
+        task.settledAt = null;
+        task.updatedAt = new Date().toISOString();
+        this.updateTask(task);
+        candidate = turnId;
+      }, taskHint);
+      if (!candidate || sent.turnId !== candidate) throw new HttpError(409, 'user_intervened');
+      return candidate;
+    } catch (err) {
+      // A lost response is a successful send only for this exact committed start.
+      if (!candidate || !this.deps.store.listTurnEvents(input.threadId, candidate).some(e => e.type === 'turn.started')) {
+        throw err;
+      }
+      return candidate;
+    }
   }
 
   dispose(): void {
@@ -2921,7 +2945,7 @@ export class StewardDispatchService {
   }
 
   /** Send a direct follow-up message to an existing Workbench thread with optional concurrency fence. */
-  async agentSend(input: StewardAgentSendInput, beforeStart?: () => void, task?: StewardTaskRecord): Promise<StewardAgentSendResult> {
+  async agentSend(input: StewardAgentSendInput, beforeStart?: (turnId: string) => void, task?: StewardTaskRecord): Promise<StewardAgentSendResult> {
     const threadId = (input.threadId ?? '').trim();
     const message = (input.message ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
@@ -2948,7 +2972,7 @@ export class StewardDispatchService {
       queue: input.queue === true,
       ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
     }, undefined, false, undefined, admission ? (turnId) => {
-      beforeStart?.();
+      beforeStart?.(turnId);
       admission(turnId);
     } : beforeStart);
     return {
