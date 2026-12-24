@@ -985,6 +985,12 @@ def _open_writeback_lock_timeout_unsettled(
         return False
 
 
+def _choice_needs_progress(execution: Mapping[str, Any]) -> bool:
+    """Fetch evidence for the controller, which alone decides whether a stop can clear."""
+    return ("status" not in execution or execution.get("result_kind") in ("repair_required", "validation_failed")
+            or _is_quota_exhausted_native(execution))
+
+
 def progress_after_failed_choice(
     controller: Any, store: Any, actor: Mapping[str, Any], choices: Mapping[str, str], operation: str,
     turn: Mapping[str, Any], following: Mapping[str, Any] | None, *, index: ManagedHistory | None = None,
@@ -995,12 +1001,12 @@ def progress_after_failed_choice(
     tid = selection.get("todo_id") if isinstance(selection, Mapping) else None
     if not isinstance(tid, str) or tid not in choices:
         return None
-    if index is not None and failed.get("status") == "failed":
-        return _progress_after_wait(store, actor, tid, turn, following, controller=controller, index=index)
-    if index is not None and (failed.get("result_kind") == "repair_required" or "status" not in failed):
+    if index is not None and _choice_needs_progress(failed):
         progress = _indexed_progress(store, actor, tid, turn, following, controller, index, revision=choices[tid])
         if progress:
             return progress
+    if index is not None and failed.get("status") == "failed":
+        return _progress_after_wait(store, actor, tid, turn, following, controller=controller, index=index)
     key = failed.get("resume_turn_key")
     obs = failed.get("journal_observation")
     absent_journal = obs == {"scope": "original_turn", "status": "unavailable"}
@@ -1063,8 +1069,8 @@ def task_stop_observation(
     *, latest: bool = False,
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
-    needs_window = ("status" not in execution or execution.get("result_kind") == "wait"
-                    or needs_settlement_journal(execution) or _is_quota_exhausted_native(execution))
+    needs_window = (_choice_needs_progress(execution) or execution.get("result_kind") == "wait"
+                    or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
     proof = _journal_observation(controller, actor, turn, execution)
@@ -1135,7 +1141,7 @@ def _journal_observation(
                 return None
             facts.update(planned_todo=selected.get("todo_id"), has_usage=journal.get("host_attempt_usage", {}) != {},
                          settlement_matches="settlement_result" in journal)
-        if watch or review or bound_gap or execution.get("result_kind") == "host_failure":
+        if watch or review or bound_gap or execution.get("result_kind") in ("host_failure", "validation_failed"):
             facts.update(
                 host=journal["host"],
                 attempt=journal["host_attempt_count"],
@@ -1530,8 +1536,7 @@ def held_choice_ids(
         operation = advancement_operation(turn.get("client_turn_id"), base)
         if not operation or not _owned_execution(owner, turn, operation, choices):
             continue
-        if (controller is not None and ("status" not in execution or execution.get("result_kind") == "repair_required"
-                                        or _is_quota_exhausted_native(execution))
+        if (controller is not None and _choice_needs_progress(execution)
                 and _indexed_progress(store, actor, tid, turn, None, controller, index, revision=choices[tid])):
             continue
         if (controller is not None

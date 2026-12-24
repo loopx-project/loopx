@@ -737,6 +737,26 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       {settlement_result: {ok: true}}, {effects: {...zero, scheduler_acknowledged: true}}])
       assert.deepEqual(checkWait(observed, {...run, ...bad}), [held]);
   }
+  // The work host ran, but its response never passed the result contract.
+  // A fresh bound window may reassess the work, never reuse the invalid reply.
+  const invalid = {...refused, result_kind: "validation_failed", failed_phase: "validation",
+    completed_phases: ["host_execute", "typed_result"]};
+  const {host_failure: _unusedFailure, ...priorChoice} = makeChoiceCheck(null, hostFailure).execution;
+  const rejected = {...priorChoice, host: {kind: "old", executable: "built-in"}, result_kind: invalid.result_kind,
+    effects: zero, mode: "run_once", resume_turn_key: invalid.turn_key, receipt: invalid,
+    validation_stage: "host_result_contract"};
+  const rejectedProof = {...observed, receipt: invalid, host: rejected.host, attempt: 1,
+    completed_phases: invalid.completed_phases, validation_stage: rejected.validation_stage,
+    has_result: false, has_attempted_effect: false, inspection: {...inspection, journal_status: "failed"}};
+  assert.deepEqual(checkWait(rejectedProof, rejected), [{resume_todo_id: identity.todo_id}]);
+  for (const bad of [{observed_at_ms: due - 1}, {attempt: 2}, {automatic: false}, {has_result: true},
+    {has_attempted_effect: true}, {validation_stage: "task_postcondition"}, {task_validation: {}},
+    {host_failure: hostFailure}, {request_instance: "wrong"}, {journal_host: "another"},
+    {inspection: {...rejectedProof.inspection, recorded_effects: {...zero, state_written: true}}}])
+    assert.deepEqual(checkWait({...rejectedProof, ...bad}, rejected), [held]);
+  for (const bad of [{error_code: "quota_exhausted"}, {settlement_result: {}}, {validation: {ok: false}},
+    {turn_start_capability_hook_dispatch: dispatch}, {resume_turn_key: "wrong"}])
+    assert.deepEqual(checkWait(rejectedProof, {...rejected, ...bad}), [held]);
   const choiceRes = controllerRequest({
     operation: "scheduled_followup",
     decision: choiceDecision,
