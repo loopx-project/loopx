@@ -39,6 +39,47 @@ _REGISTRY_READ_CACHE: OrderedDict[tuple[str, str, int, int, int, int, int], dict
 T = TypeVar("T")
 
 
+def _cache_key_from_stat(
+    mode: str, expanded: Path, st: os.stat_result
+) -> tuple[str, str, int, int, int, int, int]:
+    return (
+        mode,
+        str(expanded),
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
+
+
+def _read_bytes_with_verified_stat(path: Path) -> tuple[bytes, os.stat_result | None]:
+    with path.open("rb") as handle:
+        before = os.fstat(handle.fileno())
+        raw = handle.read()
+        after = os.fstat(handle.fileno())
+    if (
+        before.st_dev == after.st_dev
+        and before.st_ino == after.st_ino
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_ctime_ns == after.st_ctime_ns
+        and before.st_size == after.st_size
+        and len(raw) == after.st_size
+    ):
+        return raw, after
+    return raw, None
+
+
+def _store_cached_registry(
+    cache_key: tuple[str, str, int, int, int, int, int], payload: dict[str, Any]
+) -> None:
+    with _REGISTRY_READ_CACHE_LOCK:
+        _REGISTRY_READ_CACHE[cache_key] = clone_json_value(payload)
+        _REGISTRY_READ_CACHE.move_to_end(cache_key)
+        while len(_REGISTRY_READ_CACHE) > _REGISTRY_READ_CACHE_MAX_ENTRIES:
+            _REGISTRY_READ_CACHE.popitem(last=False)
+
+
 class ProjectRegistryError(ValueError):
     """Base error for an invalid or unsafe project registry operation."""
 
@@ -206,27 +247,20 @@ def load_project_registry(path: Path) -> dict[str, Any]:
 
     expanded = path.expanduser()
     st = expanded.stat()
-    cache_key = (
-        "project_registry",
-        str(expanded),
-        st.st_dev,
-        st.st_ino,
-        st.st_mtime_ns,
-        st.st_ctime_ns,
-        st.st_size,
-    )
+    lookup_key = _cache_key_from_stat("project_registry", expanded, st)
     with _REGISTRY_READ_CACHE_LOCK:
-        cached = _REGISTRY_READ_CACHE.get(cache_key)
+        cached = _REGISTRY_READ_CACHE.get(lookup_key)
         if cached is not None:
-            _REGISTRY_READ_CACHE.move_to_end(cache_key)
+            _REGISTRY_READ_CACHE.move_to_end(lookup_key)
             return clone_json_value(cached)
-    payload = _read_document(expanded).payload
+    raw, verified_stat = _read_bytes_with_verified_stat(expanded)
+    payload = _decode_document(raw).payload
     _require_current_goal_activation(payload)
-    with _REGISTRY_READ_CACHE_LOCK:
-        _REGISTRY_READ_CACHE[cache_key] = clone_json_value(payload)
-        _REGISTRY_READ_CACHE.move_to_end(cache_key)
-        while len(_REGISTRY_READ_CACHE) > _REGISTRY_READ_CACHE_MAX_ENTRIES:
-            _REGISTRY_READ_CACHE.popitem(last=False)
+    if verified_stat is not None:
+        _store_cached_registry(
+            _cache_key_from_stat("project_registry", expanded, verified_stat),
+            payload,
+        )
     return payload
 
 
@@ -280,26 +314,22 @@ def load_registry(
         st = expanded.stat()
     except FileNotFoundError:
         return {}
-    cache_key = (
-        "registry",
-        str(expanded),
-        st.st_dev,
-        st.st_ino,
-        st.st_mtime_ns,
-        st.st_ctime_ns,
-        st.st_size,
-    )
+    lookup_key = _cache_key_from_stat("registry", expanded, st)
     with _REGISTRY_READ_CACHE_LOCK:
-        cached = _REGISTRY_READ_CACHE.get(cache_key)
+        cached = _REGISTRY_READ_CACHE.get(lookup_key)
         if cached is not None:
-            _REGISTRY_READ_CACHE.move_to_end(cache_key)
+            _REGISTRY_READ_CACHE.move_to_end(lookup_key)
             return clone_json_value(cached)
-    payload = decode_registry_snapshot(expanded, expanded.read_bytes())
-    with _REGISTRY_READ_CACHE_LOCK:
-        _REGISTRY_READ_CACHE[cache_key] = clone_json_value(payload)
-        _REGISTRY_READ_CACHE.move_to_end(cache_key)
-        while len(_REGISTRY_READ_CACHE) > _REGISTRY_READ_CACHE_MAX_ENTRIES:
-            _REGISTRY_READ_CACHE.popitem(last=False)
+    try:
+        raw, verified_stat = _read_bytes_with_verified_stat(expanded)
+    except FileNotFoundError:
+        return {}
+    payload = decode_registry_snapshot(expanded, raw)
+    if verified_stat is not None:
+        _store_cached_registry(
+            _cache_key_from_stat("registry", expanded, verified_stat),
+            payload,
+        )
     return payload
 
 
