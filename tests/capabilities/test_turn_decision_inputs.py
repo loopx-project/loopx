@@ -6,6 +6,7 @@ import pytest
 
 from loopx.capabilities.native_chat.managed_goal_continuation import _bound_continuation_decision
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.quota import live_decision
 from tests.capabilities.test_research_composition_gate import AGENT, GOAL, activate, fixture as research_fixture
 
@@ -22,8 +23,11 @@ def test_attached_and_managed_selection_read_the_same_current_gap(fixture, compo
                "--text", "Check an independent item.", "--execute")["todo_id"]
     turn = "fixture-selection"
     scope = ["--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", turn, "--todo-id", task]
-    controller = SimpleNamespace(registry_path=registry, coordination_runtime_root=runtime, store=None)
-    actor = {"goal_id": GOAL, "agent_id": AGENT, "workspace_path": str(registry.parent)}
+    controller = SimpleNamespace(
+        registry_path=registry, coordination_runtime_root=runtime, store=ChatSessionStore(runtime),
+    )
+    actor = {"goal_id": GOAL, "agent_id": AGENT, "workspace_path": str(registry.parent),
+             "session_id": "new-session"}
     # The creation check exposes a boolean. Observe its real decision before the
     # native entry reduces it, without replacing any providers or admission.
     created = []

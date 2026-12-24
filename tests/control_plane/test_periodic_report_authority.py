@@ -6,7 +6,7 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from loopx.capabilities.periodic_report.project_progress_snapshot import (
     build_project_progress_snapshot,
@@ -20,9 +20,13 @@ GOAL = "report-authority"
 STAGE = "2026-09-21T12:00:00Z"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "periodic-rpt-auth-rt-"):
+        yield
+
+
 def workspace(tmp_path, monkeypatch, provider, *, empty=False, decision=False):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / "state.md"
     text = (
         "# Report fixture\n\n## Agent Todo\n"

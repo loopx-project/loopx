@@ -301,8 +301,12 @@ def test_captured_replan_preserves_scoped_memory_without_trusting_reader_locatio
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("advice", [False, True])
+def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypatch, provider, advice):
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
+    if advice:
+        call_progress_cli(fixture, "configure-goal", "--goal-id", GOAL,
+                          "--capability-improvement-mode", "bounded", "--capability-max-trials", "0", "--execute")
     capture = tmp_path / "capture"
     scope = ("--codex-app", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", TURN)
     delivery = ("--context-delivery", "on", "--delta-delivery", "off")
@@ -325,7 +329,16 @@ def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypa
             page = read_stage(shlex.split(page["next_command"]))
 
     def review_for(body):
-        fields = {row["pointer"]: row["value"] for row in json.loads(body)["selections"]}
+        fields = selected_context_values(body)
+        address = "/interaction_contract/agent_context"
+        if advice:
+            context = source["interaction_contract"]["agent_context"]
+            assert context["scope"] == {"goal_id": GOAL, "agent_id": AGENT, "todo_id": TODO}
+            assert context["authority"] == "guidance_only"
+            assert context["contributions"][0]["facts"]["reason_code"] == "no_goal_gap"
+            assert fields[address] == context
+        else:
+            assert address not in fields
         assert fields["/heartbeat_receipt"] == source["heartbeat_receipt"]
         assert "/replan_action_packet/planning_guidance" not in fields
         return shlex.split(fields["/replan_action_packet/review"])

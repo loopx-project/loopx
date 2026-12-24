@@ -14,7 +14,8 @@ from typing import Any
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
 from ..effect_runtime import EffectRuntimeConflict
-from ..quota.spend_commit import QuotaRunIndexConflict
+from ..quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
+from ..todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..effect_program import (
     SettlementStepKind,
     interpret_turn_result_packet,
@@ -38,7 +39,14 @@ from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
 )
-from .decision_capture import LocalChatHostRunner, StagedTurnDecisionCapture, stage_turn_decision_capture
+from .decision_capture import (
+    MAX_HOST_RESULT_CORRECTIONS,
+    RESULT_KIND_GUIDANCE,
+    InvalidCorrectionFormat,
+    LocalChatHostRunner,
+    StagedTurnDecisionCapture,
+    stage_turn_decision_capture,
+)
 from .epoch_prefetch import (
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
@@ -75,6 +83,8 @@ from .host_candidate import (
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    spend_launch_bound_result_fields,
+    spend_launch_bound_readback_errors,
     validate_turn_preview_request,
 )
 from .host_binding import (
@@ -309,6 +319,7 @@ def validate_loopx_turn_host_result(
             "type": "string", "maxLength": HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS,
         }
     allowed_fields = HOST_RESULT_FIELDS | subagent.subagent_host_result_fields(plan) | set(optional_fields)
+    allowed_fields = allowed_fields | spend_launch_bound_result_fields(plan)
     if from_journal:
         allowed_fields = allowed_fields | {"agent_vision", "progress_observation", "replan_successor"}
     unknown = sorted(set(result) - allowed_fields)
@@ -316,6 +327,7 @@ def validate_loopx_turn_host_result(
         errors.append("unsupported host result fields: " + ", ".join(unknown))
     if result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION:
         errors.append("unsupported host result schema_version")
+    errors.extend(spend_launch_bound_readback_errors(plan, result))
 
     transaction = (
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
@@ -763,6 +775,113 @@ def _host_request_finalizer(
     )
 
 
+def _host_wait_classification(result: Mapping[str, Any]) -> object:
+    # Material results may legitimately describe work on a fallback of the same name.
+    return result.get("classification") if result.get("result_kind") == LoopXTurnResultKind.WAIT.value else None
+
+
+def _correct_host_result(
+    validation_plan: Mapping[str, Any],
+    request: Mapping[str, Any],
+    result: Mapping[str, Any],
+    validation: dict[str, Any],
+    host_runner: LocalChatHostRunner,
+    *,
+    completion_lifecycle_configured: bool,
+) -> dict[str, Any]:
+    def can_correct(candidate: Mapping[str, Any]) -> bool:
+        return candidate.get("turn_key") == request.get("turn_key") and (
+            completion_lifecycle_configured or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
+        )
+
+    unsupported_result_kind = _host_wait_classification(result) == "unsupported_host_result_kind"
+    if (
+        (validation.get("ok") and not unsupported_result_kind)
+        or host_runner.remediate_contract is None
+        or not can_correct(result)
+    ):
+        return validation
+    # Keep the original failure (or normalized wait) until a correction passes.
+    rejected = result
+    reason = RESULT_KIND_GUIDANCE if unsupported_result_kind else "; ".join(
+        validation.get("errors") or ["host result validation failed"]
+    )
+    for attempt in range(1, MAX_HOST_RESULT_CORRECTIONS + 1):
+        guidance = host_result_contract_retry_remediation({
+            "plan": validation_plan,
+            "validation_stage": "host_result_contract",
+            "reason": reason,
+        })
+        if not guidance:
+            break
+        prompt = f"Correction {attempt}/{MAX_HOST_RESULT_CORRECTIONS}. {guidance}"
+        try:
+            corrected = host_runner.remediate_contract(request, rejected, prompt)
+        except InvalidCorrectionFormat as error:
+            reason = str(error)
+            continue
+        except Exception:  # noqa: BLE001 - transport and admission failures are terminal
+            break
+        if not isinstance(corrected, Mapping) or not can_correct(corrected):
+            break
+        rejected = corrected
+        if _host_wait_classification(corrected) in ("unsupported_host_result_kind", "no_typed_host_result"):
+            reason = f"Return a complete JSON object. {RESULT_KIND_GUIDANCE}"
+            continue
+        revalidated = validate_loopx_turn_host_result(
+            validation_plan,
+            corrected,
+            completion_lifecycle_configured=completion_lifecycle_configured,
+            from_journal=False,
+        )
+        if revalidated.get("ok"):
+            return revalidated
+        reason = "; ".join(revalidated.get("errors") or ["host result validation failed"])
+    return validation
+
+
+def _failed_host_observation(
+    plan: Mapping[str, Any],
+    host_observation: Mapping[str, Any],
+    *,
+    journal: dict[str, Any],
+    persist_journal: JournalPersist,
+    effects: dict[str, bool],
+    outcome_unknown: bool,
+    pinned_session: str | None,
+    rejected_launch: str | None,
+) -> dict[str, Any]:
+    if outcome_unknown:
+        # A lost response is ambiguous after the original input was
+        # captured for a receipt-capable Host. Leave the durable intent
+        # in progress so even an explicit retry cannot dispatch again.
+        pending = {**journal, "reason": "Original Host outcome is unknown; resume the original Turn."}
+        return execution_payload(plan, pending, execute=True, replayed=False, effects=effects)
+    failure = _host_failure(
+        plan,
+        completed_phases=[],
+        failed_phase="host_execute",
+        reason=str(host_observation.get("reason") or "host execution failed"),
+    )
+    record_failed_host_stage_journal(
+        journal, reason=failure["reason"], receipt=failure["receipt"],
+        result_kind=failure["receipt"]["result_kind"],
+        failure_kind=str(host_observation.get("failure_kind") or "unknown"),
+        recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
+        native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
+        persist_journal=persist_journal,
+    )
+    terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
+    if rejected_launch is not None:
+        terminal["error_code"] = rejected_launch
+    elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
+        terminal["error_code"] = host_observation["error_code"]
+    reset_seconds = host_observation.get("quota_reset_seconds")
+    if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+        terminal["quota_reset_seconds"] = reset_seconds
+    return terminal
+
+
 def _host_result_stage(
     plan: Mapping[str, Any],
     request: Mapping[str, Any],
@@ -893,36 +1012,11 @@ def _host_result_stage(
         spawn_failed = host_observation.get("process_outcome") == "spawn_failed"
         effects["host_invoked"] = rejected_launch is None and not spawn_failed
         if not host_observation.get("ok"):
-            if dispatch_captured and not spawn_failed:
-                # A lost response is ambiguous after the original input was
-                # captured for a receipt-capable Host. Leave the durable intent
-                # in progress so even an explicit retry cannot dispatch again.
-                pending = {**journal, "reason": "Original Host outcome is unknown; resume the original Turn."}
-                return None, [], execution_payload(plan, pending, execute=True, replayed=False, effects=effects)
-            failure = _host_failure(
-                plan,
-                kind=LoopXTurnResultKind.HOST_FAILURE,
-                completed_phases=[],
-                failed_phase="host_execute",
-                reason=str(host_observation.get("reason") or "host execution failed"),
+            return None, [], _failed_host_observation(
+                plan, host_observation, journal=journal, persist_journal=persist_journal, effects=effects,
+                outcome_unknown=dispatch_captured and not spawn_failed,
+                pinned_session=pinned_session, rejected_launch=rejected_launch,
             )
-            record_failed_host_stage_journal(
-                journal, reason=failure["reason"], receipt=failure["receipt"],
-                result_kind=failure["receipt"]["result_kind"],
-                failure_kind=str(host_observation.get("failure_kind") or "unknown"),
-                recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
-                native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
-                persist_journal=persist_journal,
-            )
-            terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
-            if rejected_launch is not None:
-                terminal["error_code"] = rejected_launch
-            elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
-                terminal["error_code"] = host_observation["error_code"]
-            reset_seconds = host_observation.get("quota_reset_seconds")
-            if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
-                terminal["quota_reset_seconds"] = reset_seconds
-            return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):
             stored_session_digest = value.native_session_sha256
@@ -941,36 +1035,19 @@ def _host_result_stage(
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=from_journal,
         )
-    if (
-        not validation.get("ok")
-        and not from_journal
-        and isinstance(host_runner, LocalChatHostRunner)
-        and host_runner.remediate_contract is not None
-        and isinstance(result, Mapping)
-    ):
-        remediation = host_result_contract_retry_remediation({
-            "plan": validation_plan,
-            "validation_stage": "host_result_contract",
-            "reason": "; ".join(validation.get("errors") or ["host result validation failed"]),
-        })
-        if remediation:
-            try:
-                remediated = host_runner.remediate_contract(request, result, remediation)
-            except Exception:  # noqa: BLE001 - fail closed to original contract failure
-                remediated = None
-            if (
-                isinstance(remediated, Mapping)
-                and remediated.get("turn_key") == result.get("turn_key")
-            ):
-                revalidated = validate_loopx_turn_host_result(
-                    validation_plan,
-                    remediated,
-                    completion_lifecycle_configured=completion_lifecycle_configured,
-                    from_journal=False,
-                )
-                if revalidated.get("ok"):
-                    result = dict(remediated)
-                    validation = revalidated
+    if not from_journal and isinstance(host_runner, LocalChatHostRunner) and isinstance(result, Mapping):
+        validation = _correct_host_result(
+            validation_plan, request, result, validation, host_runner,
+            completion_lifecycle_configured=completion_lifecycle_configured,
+        )
+    # Keep the bound readback as its own typed fact: the caller that settles
+    # the hold needs to know whether this launch proved it applied the bound,
+    # separately from whether the Host started and what usage it reported.
+    if isinstance(validation_plan.get("spend_launch_bound"), Mapping):
+        journal["spend_launch_bound_readback"] = (
+            "rejected" if spend_launch_bound_readback_errors(validation_plan, result or {})
+            else "accepted"
+        )
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
@@ -1221,19 +1298,21 @@ def _typed_settlement_stage(
             return invoke_result_effect(completion_writeback, result, effect_ref)
         return invoke_result_effect(writeback, result, effect_ref)
 
+    spend_refusal: dict[str, str] = {}
+
     def spend_effect(effect_ref: str) -> Mapping[str, Any]:
+        spend_refusal.clear()
+        expected = transaction_plan["settlement_plan"]["identity"]
         try:
-            return invoke_turn_effect(spend, effect_ref)
+            reply = invoke_turn_effect(spend, effect_ref)
         except QuotaRunIndexConflict as exc:
-            # A failed run-index precondition proves this spend did not commit.
-            # Project it as a settlement rejection; ambiguous provider errors
-            # must remain prepared for readback and recovery.
-            return {
-                "ok": False,
-                "appended": False,
-                "reason": str(exc),
-                "reason_code": exc.reason_code,
-            }
+            identity = exc.settlement_identity
+            if identity is not None and identity.as_dict() == expected and effect_ref == identity.effect_id + "#quota_spend":
+                spend_refusal.update(error_code=exc.reason_code, effect_ref=effect_ref)
+            return {"ok": False, "appended": False, "reason": str(exc), "reason_code": exc.reason_code}
+        if stale_spend_preview(reply, expected, effect_ref):
+            spend_refusal.update(error_code=StaleCanonicalQuotaSourceError.code, effect_ref=effect_ref)
+        return reply
 
     blocked = result.get("delivery_outcome") == "outcome_gap" and "quota_spend" not in completed_phases
     tail_step = (
@@ -1314,14 +1393,17 @@ def _typed_settlement_stage(
             reason=failure["reason"],
             receipt=failure["receipt"],
         )
+        # Every attempt replaces settlement_result. A budget refusal after
+        # a failed recovery must never inherit a previous writer's conflict.
+        if result_kind != LoopXTurnResultKind.QUOTA_SPEND_FAILED:
+            spend_refusal.clear()
+        if spend_refusal:
+            journal["settlement_result"]["failure"].update(spend_refusal)
         persist_journal(journal)
-        return execution_payload(
-            plan,
-            journal,
-            execute=True,
-            replayed=False,
-            effects=effects,
-        )
+        execution = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
+        if spend_refusal:
+            execution["error_code"] = spend_refusal["error_code"]
+        return execution
 
     settlement_state = settlement_result.value
     if settlement_state is None:

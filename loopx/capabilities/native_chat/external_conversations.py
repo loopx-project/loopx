@@ -209,7 +209,11 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         elif turn.get("status") == "failed" and session.get("agent_id") == "codex":
             # Native history cannot see a newer request that is still in the FIFO.
             # Read the Core receipt when the source journal has not settled yet.
-            later_equivalent = later_equivalent_source_input(row, read_source_controls, store.turn_for_client)
+            later_equivalent = later_equivalent_source_input(
+                row, read_source_controls, store.turn_for_client,
+                delivered_match=(result_review_evidence.delivered_reply_matcher(store, session, turn)
+                    if turn.get("error_code") == "server_restarted" and session.get("steward_context") else None),
+            )
         from ...chat.manager import steward_machine_defaults
         recovery_row = {key: value for key, value in row.items() if key != "attachments"}
         review_preparation = None

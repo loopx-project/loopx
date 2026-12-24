@@ -337,6 +337,11 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Supporting outcomes preserve cumulative requirements
     through the existing Goal authority. Installed/model adoption and comparative
     benefit remain unqualified; declarations do not grant execution authority.
+- [Evidence-driven Goal Frontier and Agent Vision v0](goal-frontier-evidence-and-vision-v0.md)
+  ([中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only. Existing Vision and replan behavior remains in place.
+  - **Current boundary:** Separate equivalent decision cleanup from tree-driven
+    feedback and strategy changes. Real next-Turn behavior and cost remain unqualified.
 - [Goal Direction Baseline v0](goal-direction-baseline-v0.md)
   ([中文版](goal-direction-baseline-v0.zh-CN.md))
   - **Delivery on `main`:** M1's provider-neutral, Agent-scoped read model and
@@ -368,6 +373,21 @@ Paired diffs do not certify translation accuracy.
     orphan resolution and product acceptance remain held. A codec or partial
     owner inventory grants no activation, and R6 and D1–D3 retain their own gates.
 
+- [LoopX Anti-Entropy Governance — General-Purpose TypeScript SDLC Capability and Unified Convergence Route v0](anti-entropy-governance-v0.md)
+  ([中文版](anti-entropy-governance-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; M0 offline evidence is complete, with no
+    runtime gate or governance loop shipped and no blind test executed.
+  - **Current boundary:** Positions anti-entropy governance as a general-purpose
+    TypeScript `SDLC Capability` unifying `anti_entropy`, `change_quality`, and
+    pre-work deduplication through one engine plus project-configurable
+    architecture boundaries. `loopx` is the first pilot in shadow/observe-only
+    mode; Tier 2 semantic architecture review and shift-left requirement, design,
+    and pre-work checks roll out first, with architecture violations primary and
+    LOC secondary (anti-gaming red line: never cut tests, security checks, or
+    permission constraints). TypeScript deterministic checks stay experimental
+    shadow telemetry, not a blocking gate; promotion requires the §12 independent
+    blind-test protocol and its Maintainer Decision Checklist, both still open.
+
 ## Planning, Research, And Adaptive Intelligence
 
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
@@ -395,8 +415,10 @@ Paired diffs do not certify translation accuracy.
 
 - [Goal-scoped Capability Portfolio and Connector Lifecycle v0](goal-scoped-capability-portfolio-v0.md)
   ([中文版](goal-scoped-capability-portfolio-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal; catalog, Agent-context hooks and connector
-    inventory are prerequisites rather than a shipped portfolio.
+  - **Delivery on `main`:** Read-only inspection and bounded advice are available.
+    The [proposed journey](goal-scoped-capability-portfolio-v0.md#how-an-agent-finds-another-way-to-meet-a-requirement)
+    covers method discovery and changing responsibilities across managed Turn
+    and attached quota.
   - **Current boundary:** Existing Goal enablement activates supported capability
     behavior without a second Portfolio opt-in. Direct work needs no DAG or
     adoption record; material dependencies use bounded composition. Policy stays

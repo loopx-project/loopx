@@ -35,10 +35,10 @@ from loopx.extensions.lark import (
     event_collector,
     event_collector_routes,
     event_inbox,
-    goal_channel_delivery_contract,
     goal_channel_operation,
     goal_channel_transport,
     identity_shapes,
+    inbox_reply,
     reviewer_notification,
     team_plan_confirmation,
 )
@@ -134,10 +134,7 @@ SHAPE_CONSUMERS: dict[str, tuple[ModuleType, str]] = {
         "require_card_callback_identity",
     ),
     "loopx/extensions/lark/event_collector.py": (event_collector, "LARK_CHAT_ID_PATTERN"),
-    "loopx/extensions/lark/goal_channel_delivery_contract.py": (
-        goal_channel_delivery_contract,
-        "LARK_CHAT_ID_PATTERN",
-    ),
+    "loopx/extensions/lark/inbox_reply.py": (inbox_reply, "LARK_APP_ID_PATTERN"),
     "loopx/extensions/lark/event_collector_routes.py": (
         event_collector_routes,
         "LARK_CHAT_ID_PATTERN",
@@ -616,7 +613,6 @@ def test_inbox_callers_still_receive_one_object_through_the_chain() -> None:
 # The application id reaches most of its callers through the transport hub, so the
 # identity assertion is the wiring proof that none of them kept a private copy.
 APP_ID_CALLERS = (
-    "bot_scopes",
     "goal_channel_setup",
     "goal_channel_runtime",
     "goal_channel_blocked_notice",
@@ -634,14 +630,6 @@ def test_every_app_id_caller_holds_the_owners_object(name: str) -> None:
     # the pattern text matched.
     module = __import__(f"loopx.extensions.lark.{name}", fromlist=["APP_ID_PATTERN"])
     assert module.APP_ID_PATTERN is identity_shapes.LARK_APP_ID_PATTERN, name
-
-
-def test_the_delivery_contract_holds_the_owners_object_too() -> None:
-    # It had its own anchored compile of the same body rather than a hub import.
-    assert (
-        goal_channel_delivery_contract.LARK_APP_ID_PATTERN
-        is identity_shapes.LARK_APP_ID_PATTERN
-    )
 
 
 @pytest.mark.parametrize(

@@ -299,3 +299,106 @@ def test_original_progress_summary_is_a_bounded_typed_host_field():
                    {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
                    {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
         assert _original_summary({"host_result": {**host, **change}}, "same") is None
+
+
+def test_interval_wait_renders_distinct_non_failure_feedback_and_reprojects_saved_failure_copy():
+    result = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "interval_wait",
+        "error_code": "interval_wait",
+        "admission": {"admitted": False, "reason": "minimum_interval_wait"},
+        "effects": {"host_invoked": False, "state_written": False},
+    }
+    expected = "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
+    assert incomplete_turn_feedback(result) == expected
+    assert "本轮执行失败" not in incomplete_turn_feedback(result)
+
+    stale_saved = "本轮执行失败。本次调用未调用执行器，未写回任务状态。"
+    rows = [
+        {
+            "turn_id": "t-wait",
+            "session_id": "s1",
+            "role": "agent",
+            "text": stale_saved,
+            "message_id": "managed.t-wait.completed",
+        }
+    ]
+    turn = {
+        "turn_id": "t-wait",
+        "session_id": "s1",
+        "origin": "native_loopx",
+        "loopx_execution": True,
+        "status": "completed",
+        "response": {"message": stale_saved, "native_loopx": result},
+    }
+    projected = project_native_turn_feedback(rows, "s1", lambda _s, _t: turn)
+    assert projected[0]["text"] == expected
+
+
+@pytest.mark.parametrize("reason, phrase", [
+    ("no_typed_host_result", "可核验"),
+    ("missing_host_execution_evidence", "工作证据"),
+    ("unsupported_host_result_kind", "结果类型"),
+    ("other_private_reason", "已暂停"),
+])
+def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reason, phrase):
+    import json
+
+    from loopx.capabilities.native_chat import managed_progress
+    from loopx.control_plane.effect_program import SettlementIdentity
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    key = "sha256:" + "1" * 64
+    identity = SettlementIdentity("goal", "agent", "todo", "instance")
+    actor = {"session_id": "s", "goal_id": "goal", "goal_instance_id": "generation", "agent_id": "agent"}
+    session = dict(actor, managed_agent_id="agent")
+    store = SimpleNamespace(load_session=lambda _: session)
+    monkeypatch.setattr(managed_progress, "native_goal_source", lambda *_: (tmp_path, tmp_path))
+    receipt = {"status": "stopped", "result_kind": "wait", "turn_key": key,
+               "lineage": {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}}
+    result = {**receipt, "schema_version": "loopx_turn_execution_v0", "ok": True, "receipt": receipt,
+              "quota_slot_spend_count": 0, "resume_turn_key": key, "effects": {"quota_spent": False}}
+    message = incomplete_turn_feedback(result)
+    turn = {"turn_id": "t", "session_id": "s", "origin": "native_loopx", "loopx_execution": True,
+            "status": "completed", "_automatic_continuation": True,
+            "loopx_request": {"actor": actor, "host": "test", "turn_instance_id": "instance"},
+            "response": {"native_loopx": result, "message": message}}
+    host = {"schema_version": "loopx_turn_result_v0", "turn_key": key, "result_kind": "wait",
+            "classification": reason, "next_action": "private action"}
+    journal = {**receipt, "schema_version": "loopx_turn_journal_v0", "receipt": receipt,
+               "host": {"kind": "test"}, "host_result": host,
+               "plan": {"goal_ref": {"goal_instance_id": "generation"},
+                        "transaction": {"settlement_plan": {"identity": identity.as_dict()}}}}
+    path = turn_journal_path(tmp_path, goal_id="goal", turn_key=key)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(journal))
+    row = {"role": "agent", "message_id": "managed.t.completed", "turn_id": "t", "text": message}
+
+    def project(**changes):
+        return project_native_turn_feedback([{**row, "wait_reason": "forged", **changes}], "s",
+                                            lambda *_: turn, store=store, controller=object())[0]
+
+    view = project()
+    assert view["wait_reason"] == ("wait" if phrase == "已暂停" else reason)
+    assert phrase in view["text"] and "private" not in str(view)
+    event = {"kind": "turn.completed", "payload": {"response": turn["response"]}}
+    replay = project_native_terminal_feedback(event, turn, "s", "t", store=store, controller=object())
+    assert replay["payload"]["response"]["message"] == view["text"]
+    assert event["payload"]["response"]["message"] == message
+    assert "wait_reason" not in project(origin="native_loopx")
+    assert "wait_reason" not in project(role="user")
+    turn["response"]["message"] = "An actual answer"
+    assert project(text="An actual answer")["text"] == "An actual answer"
+    turn["response"]["message"] = message
+    for obj, field, value in [(session, "managed_agent_id", "other"), (actor, "goal_instance_id", "new"),
+                              (result, "quota_slot_spend_count", 1), (result["effects"], "quota_spent", True),
+                              (receipt["lineage"], "todo_id", "another"), (host, "turn_key", "different"),
+                              (journal, "receipt", {}), (journal, "status", "committed")]:
+        original = obj[field]
+        obj[field] = value
+        path.write_text(json.dumps(journal))
+        assert project() == row
+        obj[field] = original
+    path.unlink()
+    assert project() == row

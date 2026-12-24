@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from loopx.extensions.lark.event_inbox import (
     load_lark_event_inbox_config,
     project_lark_event_inbox_urgency,
 )
-from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+from loopx.extensions.lark.inbox_reply import read_verified_reply_receipt, record_verified_reply_receipt
 
 
 def _init_inbox(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -93,6 +94,11 @@ def test_cleanup_failed_turn_acks_message_when_sent_verified_reply_receipt_exist
         provider_receipt="sha256:" + "a" * 64,
         reply_message_id="om_reply_verified01",
     ) is True
+    ledger = inbox_cfg["inbox_path"] / "replies" / "receipts.json"
+    if sys.platform != "win32":
+        assert ledger.stat().st_mode & 0o777 == 0o600
+    readback = read_verified_reply_receipt(inbox_cfg, msg_id)
+    assert readback["status"] == "sent_verified" and readback["acknowledged"] is False
     assert project_lark_event_inbox_urgency(project=project, config_path=cfg_path)["reply_due"] is True
 
     sid = "a" * 32

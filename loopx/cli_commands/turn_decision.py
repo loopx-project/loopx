@@ -25,7 +25,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
-from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
+from ..control_plane.quota.live_decision import build_live_quota_should_run_decision, read_live_quota_snapshot
 from ..control_plane.capability_hooks import TurnStartContextProjector
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.error_codes import TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE
@@ -244,6 +244,7 @@ def _build_turn_decision(
     turn_instance_id: str | None,
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
+    automatic_todo_ids: tuple[str, ...] = (),
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
     receipt_bound_todo_id: str | None = None,
@@ -282,8 +283,10 @@ def _build_turn_decision(
     ) -> dict[str, Any]:
         decision = build_live_quota_should_run_decision(
             status_payload,
+            reuse_fresh_canonical_snapshot=True,
             inline_goal_source=True,
             available_capabilities=args.available_capabilities,
+            automatic_todo_ids=automatic_todo_ids if requested_action_todo_id is None else (),
             include_scheduler_detail=False,
             codex_app_current_rrule=None,
             route_source=TURN_DECISION_ROUTE_SOURCE,
@@ -410,6 +413,13 @@ class FreshTurnDecisionOwner:
             return decision
 
 
+def resolve_turn_read(
+    read_owner: Callable[[], FreshTurnDecisionOwner],
+) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
+    """Refresh only a rejected read. Keep the owner that produced the accepted decision."""
+    return read_live_quota_snapshot(read_owner(), lambda owner: owner.resolve(), read_owner)
+
+
 def build_fresh_turn_decision_owner(
     args: argparse.Namespace,
     *,
@@ -418,6 +428,7 @@ def build_fresh_turn_decision_owner(
     runtime_root_arg: str | None,
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
+    automatic_todo_ids: tuple[str, ...] = (),
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
@@ -479,6 +490,7 @@ def build_fresh_turn_decision_owner(
                 turn_instance_id=turn_instance_id,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 turn_context_projector=turn_context_projector,
+                automatic_todo_ids=automatic_todo_ids,
                 goal_ref=goal_ref, request_subject=request_subject,
                 receipt_bound_todo_id=selection.receipt_bound_todo_id,
                 receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
@@ -489,6 +501,26 @@ def build_fresh_turn_decision_owner(
             requested_todo_id=selection.requested_todo_id, request_subject=request_subject,
             receipt_bound_todo_id=selection.receipt_bound_todo_id,
         )
+
+
+def _launch_quota_decision(
+    args: argparse.Namespace, *, registry_path: Path, runtime_root: Path,
+    goal_id: str, agent_id: str, **binding: Any,
+) -> dict[str, Any]:
+    """A changed snapshot invalidates the launch read, never the caller's original binding."""
+    def status() -> dict[str, Any]:
+        return collect_turn_status_payload(args, registry_path=registry_path, runtime_root_arg=str(runtime_root))
+
+    def decide(snapshot: dict[str, Any]) -> dict[str, Any]:
+        return build_live_quota_should_run_decision(
+            snapshot, available_capabilities=args.available_capabilities, include_scheduler_detail=False,
+            codex_app_current_rrule=None, reuse_fresh_canonical_snapshot=True, **binding,
+            **live_admission_inputs(
+                registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+            ),
+        )
+
+    return read_live_quota_snapshot(status(), decide, status)[1]
 
 
 def current_turn_host_launch_decision(
@@ -517,11 +549,8 @@ def current_turn_host_launch_decision(
     # A fresh dispatch has no causal cutoff. An earlier observation for its
     # ID cannot exclude a host attempt that started while the plan waited.
     with effect_runtime_request_scope():
-        current = build_live_quota_should_run_decision(
-            collect_turn_status_payload(args, registry_path=registry_path,
-                                        runtime_root_arg=str(runtime_root)),
-            available_capabilities=args.available_capabilities, include_scheduler_detail=False,
-            codex_app_current_rrule=None,
+        current = _launch_quota_decision(
+            args, registry_path=registry_path, runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
             route_source=TURN_DECISION_ROUTE_SOURCE,
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
@@ -530,10 +559,6 @@ def current_turn_host_launch_decision(
             turn_instance_id=None if fresh_dispatch else identity.turn_instance_id,
             turn_start_hook_dispatch=turn_start_hook_dispatch,
             workspace_path=Path(args.project).expanduser().resolve(), goal_ref=goal_ref,
-            **live_admission_inputs(
-                registry_path=registry_path, runtime_root=runtime_root,
-                goal_id=identity.goal_id, agent_id=identity.agent_id,
-            ),
         )
         current = _attach_request_settlement(current, registry_path=registry_path,
             runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
@@ -665,19 +690,14 @@ def current_heartbeat_host_launch_decision(
             if (not held.get("event_id") or current_receipt.get("event_id") != held.get("event_id")
                     or current_receipt.get("settlement_identity") != held.get("settlement_identity")):
                 raise FirstPartyHostRuntimeRejected("heartbeat_launch_original_binding_changed")
-        current = build_live_quota_should_run_decision(
-            collect_turn_status_payload(args, registry_path=registry_path, runtime_root_arg=str(runtime_root)),
-            available_capabilities=args.available_capabilities,
-            include_scheduler_detail=False, codex_app_current_rrule=None,
+        current = _launch_quota_decision(
+            args, registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
             scheduler_execution_context=scheduler_execution_context_for_runtime_profile("generic_cli"),
             operator_inbox_urgency_projector=build_lark_operator_inbox_urgency_projector(runtime_root_arg=runtime_root),
             receipt_bound_todo_id=selection.receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
             retained_action_selection_todo_id=selection.retained_todo_id_for_decision,
             turn_instance_id=original_turn, workspace_path=project, goal_ref=goal_ref,
-            **live_admission_inputs(
-                registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
-            ),
         )
         # Initial heartbeat/planning has not chosen an action yet. Its generic
         # prompt asks the Host to consume the current decision after launch. A
@@ -702,16 +722,10 @@ def build_fresh_envelope_for_managed_step(
     """
 
     with effect_runtime_request_scope():
-        owner = build_fresh_turn_decision_owner(
-            args,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            runtime_root_arg=runtime_root_arg,
-        )
-        return compose_turn_decision(
-            owner.resolve(),
-            scheduler_execution_context=owner.scheduler_execution_context,
-        )
+        owner, decision = resolve_turn_read(lambda: build_fresh_turn_decision_owner(
+            args, registry_path=registry_path, runtime_root=runtime_root, runtime_root_arg=runtime_root_arg,
+        ))
+        return compose_turn_decision(decision, scheduler_execution_context=owner.scheduler_execution_context)
 
 
 __all__ = [
@@ -721,4 +735,5 @@ __all__ = [
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",
+    "resolve_turn_read",
 ]

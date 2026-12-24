@@ -106,6 +106,7 @@ def assert_status_agent_lane_next_action_projection(root: Path) -> None:
             "items": [
                 {
                     "goal_id": goal_id,
+                    "handoff_mode": "soft_claim",
                     "status": "primary_route_active",
                     "waiting_on": "codex",
                     "severity": "action",

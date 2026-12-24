@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from ...file_lock import exclusive_file_lock
@@ -19,6 +20,7 @@ from .conversation_binding_contracts import (
     ResolvedBindingDict,
     session_observation,
 )
+from .conversation_binding_flows import find_binding_row
 
 
 def app_steward_target_flow(
@@ -88,6 +90,86 @@ def app_steward_session_flow(
         return fresh
 
 
+# Carry only the claimed queue identity through adapter preparation and execution.
+# Never cache an audience grant or change the provider-facing session_context.
+_web_turn: ContextVar[tuple[BindingSessionStoreProtocol, str, str] | None] = ContextVar(
+    "web_steward_turn", default=None
+)
+
+
+@contextmanager
+def web_steward_turn(store: BindingSessionStoreProtocol, session_id: str, turn_id: str) -> Iterator[None]:
+    token = _web_turn.set((store, session_id, turn_id))
+    try:
+        yield
+    finally:
+        _web_turn.reset(token)
+
+
+ResolveContext = Callable[
+    [BindingPayloadView, BindingPayloadView, BindingPayloadView | None, BindingPayloadView],
+    BindingPayload,
+]
+
+
+def _web_source(saved: BindingPayloadView) -> BindingPayload:
+    return {
+        "source_ref": saved["source_ref"],
+        "sender_ref": saved["operator_ref"],
+        "private_human_message": False,
+        "origin": "web",
+        "session_context": saved,
+        **({"topic_ref": saved["topic_ref"]} if saved.get("topic_ref") else {}),
+    }
+
+
+def _local_lobby(
+    saved: BindingPayloadView,
+    store: BindingSessionStoreProtocol,
+    sid: str,
+    read: Callable[[], BindingStateDict],
+    resolve: ResolveContext,
+    *,
+    turn_id: str | None = None,
+) -> ResolvedBindingDict | None:
+    if saved.get("kind") != "bound_steward" or "topic_ref" in saved:
+        return None
+    current = read()
+    binding_id = str(saved["binding_id"])
+    if current.get("app_steward_binding_id") != binding_id:
+        return None
+    row = find_binding_row(current, binding_id)
+    if row is None:
+        raise ValueError("conversation binding is no longer authorized")
+    fresh = store.load_session(sid)
+    if not fresh or fresh.get("session_id") != sid:
+        raise KeyError("chat session was not found")
+    if turn_id is not None:
+        turn = store.load_turn(sid, turn_id)
+        if (fresh.get("active_turn_id") != turn_id or not turn or turn.get("session_id") != sid
+                or turn.get("turn_id") != turn_id or turn.get("origin") != "web"):
+            raise ValueError("local steward Turn identity changed")
+    return ResolvedBindingDict(resolve(current, row, None, {
+        **_web_source(saved), "app_steward_entry": True, "session": session_observation(fresh),
+    }))
+
+
+def local_steward_runtime(
+    controller: BindingControllerProtocol | None,
+    saved: BindingPayloadView,
+    session: BindingPayloadView | None,
+    read: Callable[[], BindingStateDict],
+    resolve: ResolveContext,
+) -> ResolvedBindingDict | None:
+    active = _web_turn.get()
+    if not active or controller is None or controller.store is not active[0]:
+        return None
+    store, sid, tid = active
+    if session is not None and session.get("session_id") != sid:
+        return None
+    return _local_lobby(saved, store, sid, read, resolve, turn_id=tid)
+
+
 @contextmanager
 def input_context_flow(
     *,
@@ -99,21 +181,20 @@ def input_context_flow(
     session_source_fn: Callable[[BindingPayloadView], BindingPayload],
     resolve_source_fn: Callable[..., ResolvedBindingDict],
     read_fn: Callable[[], BindingStateDict],
-    resolve_observed_fn: Callable[
-        [BindingPayloadView, BindingPayloadView, BindingPayloadView, BindingPayloadView],
-        BindingPayload,
-    ],
+    resolve_observed_fn: ResolveContext,
+    local_turn: bool = False,
     lock_fn: LockFn = exclusive_file_lock,
 ) -> Iterator[BindingPayload]:
     if origin == "web":
-        source: BindingPayload = {
-            "source_ref": saved["source_ref"],
-            "sender_ref": saved["operator_ref"],
-            "private_human_message": False,
-            "origin": "web",
-            "session_context": saved,
-            **({"topic_ref": saved["topic_ref"]} if saved.get("topic_ref") else {}),
-        }
+        # Delivery reads web-origin input too. Only the queue can request
+        # local admission. Keep the grant fence through publication.
+        if local_turn and session.get("steward_context"):
+            with lock_fn(bindings_path, operation="admit_bound_input"):
+                local = _local_lobby(saved, store, str(session["session_id"]), read_fn, resolve_observed_fn)
+                if local is not None:
+                    yield local
+                    return
+        source = _web_source(saved)
     elif origin in {"lark", "external"}:
         source = session_source_fn(saved)
     else:
@@ -126,20 +207,7 @@ def input_context_flow(
     )
     with lock_fn(bindings_path, operation="admit_bound_input"):
         current = read_fn()
-        raw_bindings = current.get("bindings")
-        binding_rows = raw_bindings if isinstance(raw_bindings, list) else []
-        if (
-            next(
-                (
-                    row
-                    for row in binding_rows
-                    if isinstance(row, Mapping)
-                    and row.get("binding_id") == saved["binding_id"]
-                ),
-                None,
-            )
-            != observed["binding"]
-        ):
+        if find_binding_row(current, str(saved["binding_id"])) != observed["binding"]:
             raise ValueError("conversation binding changed before input admission")
         # The provider observation may have waited. Re-read canonical
         # identity under the binding fence before Core authorizes input.

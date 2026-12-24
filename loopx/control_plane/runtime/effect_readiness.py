@@ -49,6 +49,7 @@ class EffectReadinessHooks:
     runtime_identity_from_info: Callable[
         [Mapping[str, object] | None], dict[str, object] | None
     ]
+    avoid_shared_start: Callable[[], bool] = lambda: False
 
 
 def runtime_identity_from_info(
@@ -156,20 +157,20 @@ def collect_effect_runtime_readiness(
     stdio_identity: dict[str, object] | None = None
     fingerprint = ""
     try:
-        use_stdio = hooks.uses_stdio()
+        explicit_stdio = use_stdio = hooks.uses_stdio()
         fingerprint = hooks.runtime_fingerprint()
         locator_read_diagnostic: str | None = None
-        if use_stdio:
-            stdio_live, stdio_identity = hooks.stdio_identity(fingerprint)
-            if stdio_live:
-                recorded_pid_alive = True
-        else:
+        if not use_stdio:
             (
                 locator_state,
                 recorded_pid_alive,
                 locator_read_diagnostic,
                 locator_info,
             ) = hooks.inspect_locator(fingerprint)
+            use_stdio = locator_info is None and hooks.avoid_shared_start()
+        if use_stdio:
+            stdio_live, stdio_identity = hooks.stdio_identity(fingerprint)
+            recorded_pid_alive = True if stdio_live else None
     except EffectRuntimeHostPermissionError as exc:
         locator_state = "invalid"
         if ready:
@@ -196,11 +197,14 @@ def collect_effect_runtime_readiness(
         if ready:
             runtime_diagnostic_code = locator_read_diagnostic or runtime_diagnostic_code
 
+    # The next launch probe and the retained process are separate observations.
+    # Preserve the existing owner's identity even when the caller cannot launch
+    # Node; this is diagnostic evidence, not readiness or a successful deep probe.
+    runtime_identity = (
+        stdio_identity if stdio_live else hooks.runtime_identity_from_info(locator_info)
+    )
     if ready:
         runtime_state = "running" if stdio_live or locator_info is not None else "stopped"
-        runtime_identity = (
-            stdio_identity if stdio_live else hooks.runtime_identity_from_info(locator_info)
-        )
     runtime_lifecycle: dict[str, object] = {
         "schema_version": EFFECT_RUNTIME_LIFECYCLE_SCHEMA_VERSION,
         "management": "on_demand_managed",
@@ -226,6 +230,16 @@ def collect_effect_runtime_readiness(
             transport_recommendation
             or probe.recommended_action
             or "Repair the packaged LoopX runtime, then rerun `loopx doctor --deep`."
+        )
+    if not probe.ready and runtime_identity is not None:
+        restart_action = (
+            "After repairing the selected Node, start the next invocation to use it."
+            if use_stdio else
+            "After repairing the selected Node, run `loopx doctor --restart-runtime` to use it."
+        )
+        recommended_action = (
+            f"{recommended_action} The already running Effect runtime retains its Node/SQLite pair. "
+            f"{restart_action}"
         )
     result: dict[str, object] = {
         "schema_version": EFFECT_RUNTIME_READINESS_SCHEMA_VERSION,
@@ -260,15 +274,22 @@ def collect_effect_runtime_readiness(
     except RuntimeError as exc:
         probe_error = exc
 
-    if use_stdio:
+    post_probe_diagnostic: str | None = None
+    if explicit_stdio:
         recorded_pid_alive = hooks.stdio_alive()
-        post_probe_diagnostic: str | None = None
     else:
-        (
-            locator_state,
-            recorded_pid_alive,
-            post_probe_diagnostic,
-        ) = hooks.locator_after_probe(fingerprint)
+        # A shared daemon may have appeared or retired during the two RPCs.
+        locator_state, recorded_pid_alive, post_probe_diagnostic = hooks.locator_after_probe(fingerprint)
+        if locator_state == "valid":
+            use_stdio = False
+        elif locator_state == "missing":
+            use_stdio = hooks.avoid_shared_start()
+        runtime_lifecycle["idle_shutdown"] = not use_stdio
+        if use_stdio:
+            runtime_lifecycle["transport"] = "stdio"
+            recorded_pid_alive, runtime_identity = hooks.stdio_identity(fingerprint)
+        else:
+            runtime_lifecycle.pop("transport", None)
 
     if probe_error is not None:
         raw_probe_code = getattr(probe_error, "diagnostic_code", None)

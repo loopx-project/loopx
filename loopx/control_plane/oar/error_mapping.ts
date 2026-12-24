@@ -9,7 +9,7 @@
  * `ModelConfirmationError`).
  */
 import { failureAdvice, type FailureAdvice } from "@botiverse/oar/observe";
-import type { FailureClass, TurnOutcome } from "@botiverse/oar";
+import { ResumeCwdError, type FailureClass, type TurnOutcome } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 
@@ -65,6 +65,29 @@ const RESUMABLE_FAILURE_CLASSES = new Set<FailureClass>([
   "provider",
   "runtime_exited",
 ]);
+
+const RESUME_CWD_REASONS = new Set([
+  "not_listed",
+  "other_cwd",
+  "cwd_unreported",
+  "listing_unavailable",
+]);
+
+function resumeCwdReason(record: Record<string, unknown>): string | undefined {
+  // OAR's ResumeCwdError keeps `name = "UnsupportedOptionError"` and exposes
+  // its discriminator as `reason`. Also accept a serialized details.reason
+  // object so older host boundaries do not turn this into message guessing.
+  const details = record.details;
+  const nested = details && typeof details === "object"
+    ? (details as Record<string, unknown>)
+    : undefined;
+  const reasons = [record.reason, record.resume_cwd_reason, nested?.reason, nested?.resume_cwd_reason]
+    .filter(value => value !== undefined);
+  if (!reasons.length) return undefined;
+  const [reason] = reasons;
+  return typeof reason === "string" && RESUME_CWD_REASONS.has(reason) && reasons.every(value => value === reason)
+    ? reason : "listing_unavailable";
+}
 
 const INVALIDATING_FAILURE_CLASSES = new Set<FailureClass>([
   "model_unavailable",
@@ -148,10 +171,26 @@ export function normalizeOarError(error: unknown): EffectRuntimeRequestError {
           : "oar_session_unavailable",
     );
   }
-  if (name === "ResumeCwdError") {
+  const resumeReason = resumeCwdReason(record);
+  if (
+    error instanceof ResumeCwdError
+    || name === "ResumeCwdError"
+    || (name === "UnsupportedOptionError" && record.option === "cwd" && resumeReason !== undefined)
+  ) {
+    // In @botiverse/oar >= 0.145 ResumeCwdError intentionally retains the
+    // UnsupportedOptionError name. Its cwd option plus typed reason is the
+    // stable discriminator; never classify a generic cwd option error here.
+    const reason = resumeReason ?? "other_cwd";
+    const code = reason === "not_listed"
+      ? "oar_resume_cwd_unlisted"
+      : reason === "listing_unavailable" || reason === "cwd_unreported"
+        ? "oar_resume_cwd_unverified"
+        : "oar_resume_cwd_mismatch";
     return new EffectRuntimeRequestError(
-      err.message || "OAR resume cwd does not match saved session",
-      "oar_resume_cwd_mismatch",
+      err.message || "OAR could not confirm the saved resume directory",
+      code,
+      undefined,
+      reason,
     );
   }
   if (name === "UnsupportedOptionError") {

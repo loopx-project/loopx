@@ -44,10 +44,6 @@
           "docs/**",
           "examples/**",
           "src/adapters/**"
-        ],
-        "requires_parent_approval": [
-          "publish",
-          "production-action"
         ]
       },
       "next_probe": "python3 scripts/project-pre-tick.py --format json --save-run",

@@ -35,7 +35,9 @@ def waiting_member(steward, tmp_path, monkeypatch, request):
     original = finish(runtime, first)
     assert original["response"]["native_loopx"]["result_kind"] == "wait"
     assert tick() is None
-    assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "retained_wait"
+    waiting = continuation.continuation_status(runtime, store.load_session(sid))
+    assert waiting["state"] == "scheduled" and waiting["next_eligible_at_ms"] > waiting["checked_at_ms"]
+    assert "task_read_only" not in waiting
     incoming = _deliver(runtime, actor)
     before = capture.stat().st_size
     def launches():
@@ -50,6 +52,11 @@ def waiting_member(steward, tmp_path, monkeypatch, request):
 @pytest.mark.parametrize("waiting_member", ["file", "sqlite"], indirect=True)
 def test_new_intake_preserves_the_previous_automatic_wait(steward, waiting_member):
     _, actor, tick, incoming, launches = waiting_member
+    # An unclaimed task visible to the Goal but excluded from this member's
+    # work must not make the two views of the waiting task disagree.
+    cli(steward[1], "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+        "--text", "Verify independently.", "--action-kind", "validate",
+        "--excluded-agent", actor["agent_id"], "--execute")
     review = tick()
     assert review and review["client_turn_id"].startswith("managed.replan.")
     assert review["loopx_request"]["idle_delegation"]["frontier_revision"] == incoming + ":1"

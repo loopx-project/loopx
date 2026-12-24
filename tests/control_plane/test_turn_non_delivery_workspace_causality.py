@@ -130,12 +130,18 @@ def test_multi_agent_turn_run_once_non_delivery_todo_settles_in_primary_git_chec
     from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
-    from tests.control_plane.test_quota_settlement_cli import AGENT_ID, GOAL_ID, _write_fixture
+    from tests.control_plane.test_quota_settlement_cli import AGENT_ID, GOAL_ID, _spend_run_count, _write_fixture
 
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
+    # A checkout without an origin can legitimately settle as a local Goal.
+    # Give both operations the same repository identity, without network I/O.
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://example.invalid/team/project.git"],
+        cwd=project, check=True,
+    )
     subprocess.run(
         ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--quiet", "--allow-empty", "-m", "init"],
         cwd=project,
@@ -253,8 +259,16 @@ def test_multi_agent_turn_run_once_non_delivery_todo_settles_in_primary_git_chec
     assert run_out["effects"]["state_written"] is True
     assert run_out["effects"]["quota_spent"] is True
 
-    # Negative guard: a code-writing Todo in the same 2-agent primary checkout still fails closed
-    # at durable_writeback because it requires an independent git worktree.
+    assert run_out["receipt"]["lineage"]["todo_id"] == report_todo_id
+    settled = read_heartbeat_settlement(
+        runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=report_todo_id,
+        turn_instance_id=f"turn-ma-report-{provider}",
+    )
+    assert settled is not None and settled.spend_event is not None
+    assert settled.workspace_causality and settled.workspace_causality["requirement"] == "not_required"
+    assert _spend_run_count(runtime) == 1
+
+    # The same checkout still blocks a repository write before launching a host.
     rc_code, code_todo = _run_entrypoint(
         [
             *base,
@@ -323,3 +337,7 @@ def test_multi_agent_turn_run_once_non_delivery_todo_settles_in_primary_git_chec
     )
     assert rc_code_run != 0 and code_run_out.get("ok") is False, code_run_out
     assert code_run_out.get("status") != "committed", code_run_out
+    assert code_run_out["error_code"] == "agent_workspace_repair", code_run_out
+    for effect in ("host_invoked", "state_written", "quota_spent"):
+        assert code_run_out["effects"][effect] is False
+    assert _spend_run_count(runtime) == 1

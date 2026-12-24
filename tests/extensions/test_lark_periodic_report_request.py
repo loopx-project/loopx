@@ -54,12 +54,9 @@ def test_lark_adapter_binds_only_agent_selected_source_without_text_classificati
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     selected = "om_selected"
-    (inbox / f"{selected}.json").write_text(
-        json.dumps(
-            _event(selected, "I wrote a weekly report; let's discuss its format.")
-        ),
-        encoding="utf-8",
-    )
+    event = _event(selected, "I wrote a weekly report; let's discuss its format.")
+    event["create_time"] = "1788670800123"
+    (inbox / f"{selected}.json").write_text(json.dumps(event), encoding="utf-8")
     (inbox / "om_other.json").write_text(
         json.dumps(_event("om_other", "请生成周报")),
         encoding="utf-8",
@@ -90,6 +87,15 @@ def test_lark_adapter_binds_only_agent_selected_source_without_text_classificati
         ),
     )
 
+    rpc = periodic_report_request._call_ts_periodic_report
+    forwarded = []
+
+    def capture(payload):
+        if "event" in payload:
+            forwarded.append(payload["event"])
+        return rpc(payload)
+
+    monkeypatch.setattr(periodic_report_request, "_call_ts_periodic_report", capture)
     receipt = periodic_report_request.bind_lark_periodic_report_source(
         registry_path=tmp_path / "registry.json",
         runtime_root=tmp_path / "runtime",
@@ -98,6 +104,10 @@ def test_lark_adapter_binds_only_agent_selected_source_without_text_classificati
         source_ref=selected,
     )
 
+    # Before the TS migration, the pending receipt already committed six
+    # fractional digits to its digest. Even trailing zeroes matter at settle.
+    assert receipt["observed_at"] == "2026-09-06T05:00:00.123000Z"
+    assert receipt["source_digest"] == "sha256:adc750f5b38ab9013700b699b01d23f266259d29e42e9b524a969db3013d5b14"
     assert receipt["source_ref"] == selected
     assert receipt["raw_content_returned"] is False
     assert "content" not in receipt
@@ -112,6 +122,8 @@ def test_lark_adapter_binds_only_agent_selected_source_without_text_classificati
     )
     assert settled["status"] == "settled"
     assert ack_calls == [[selected]]
+    assert len(forwarded) == 2
+    assert all("content" not in item and "sender_id" not in item for item in forwarded)
 
 
 def test_lark_adapter_classifies_identity_drift_as_terminal_without_ack(
@@ -700,9 +712,18 @@ def test_lark_request_context_resolves_registered_agent_inbox(
     assert str(context["binding_revision"]).startswith("sha256:")
 
 
-def test_lark_request_timestamp_accepts_provider_epoch_and_rejects_naive() -> None:
-    assert periodic_report_request._observed_at("1788670800000") == (
-        "2026-09-06T05:00:00Z"
-    )
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("1788670800", "2026-09-06T05:00:00Z"),
+    ("1788670800000", "2026-09-06T05:00:00Z"),
+    ("1788670800001", "2026-09-06T05:00:00.001000Z"),
+    ("2026-09-06T13:00:00.000001+08:00", "2026-09-06T05:00:00.000001Z"),
+    ("2026-09-06T05:00:00.123456Z", "2026-09-06T05:00:00.123456Z"),
+])
+def test_lark_request_preserves_observation_precision(raw, expected):
+    assert periodic_report_request._observed_at(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["2026-09-06T05:00:00", "2026-02-29T05:00:00Z", "2026-02-28T24:00:00Z"])
+def test_lark_request_rejects_ambiguous_or_invalid_observation(raw):
     with pytest.raises(ValueError, match="source timestamp is invalid"):
-        periodic_report_request._observed_at("2026-09-06T05:00:00")
+        periodic_report_request._observed_at(raw)

@@ -272,7 +272,7 @@ Repair 必须改变 machine-visible frontier，例如：
 
 ### 6. Apply workspace guard
 
-检查 task repository、required write scopes、worktree/branch boundary。Workspace 不匹配时，内核可以允许 workspace repair，但不能假装 normal delivery 已经合法。
+检查 task repository 和 worktree/branch boundary。Workspace 不匹配时，内核可以允许 workspace repair，但不能假装 normal delivery 已经合法。
 
 ### 7. Resolve frontier 与 continuation
 
@@ -540,14 +540,14 @@ workspace_guard = build_agent_workspace_guard(
 
 这一段的阅读顺序不能倒置：
 
-1. `goal_boundary` 先给出允许的 scope 和 orchestration；
+1. `goal_boundary` 先给出分工范围和编排信息；
 2. work lane 决定当前是在 advancement、monitor 还是特殊 inbox lane；
 3. capability gate 判断候选是否可运行；
 4. workspace guard 判断“即使能运行，当前地点能否交付”。
 
 ### 2. Repair 分支覆盖普通 delivery
 
-接下来两个 projection repair 很关键：
+检查状态投影是否需要修复。
 
 ```python
 projection_gap_repair = build_state_projection_gap_repair_hint(
@@ -564,15 +564,9 @@ if projection_gap_repair:
     self_repair_allowed = True
     normal_delivery_allowed = False
     recovery_allowed = False
-
-boundary_projection_repair = build_boundary_projection_repair_hint(...)
-if boundary_projection_repair:
-    self_repair_allowed = True
-    normal_delivery_allowed = False
-    recovery_allowed = False
 ```
 
-原因是：如果 prose 与 structured todo、或 todo 与 write boundary 已经矛盾，继续产品交付只会把错误状态放大。此时 `should_run` 仍可能为真，但 `effective_action` 必须变成 repair。
+执行记录和结构化待办矛盾时，先修复状态投影。任务目录和 Goal 目录不同仍可正常推进。目录用于分工与冲突检查，执行权限由 Loop 设置与宿主决定。
 
 ### 3. Guard precedence 要从赋值看，不要只读注释
 

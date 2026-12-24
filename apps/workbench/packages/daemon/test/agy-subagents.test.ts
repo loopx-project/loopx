@@ -45,13 +45,15 @@ function writeRecords(path: string, records: unknown[]) {
   writeFileSync(path, records.map(record => JSON.stringify(record)).join('\n') + '\n');
 }
 
+const creationNotice = 'The subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response.';
+
 function invokeRecord(step: number, id = childId, role: unknown = JSON.stringify('P1/P2 Fixer'), typeName: unknown = JSON.stringify('self')) {
   return [
     { step_index: step, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: stamp(step), tool_calls: [
       { name: 'invoke_subagent', args: { Role: role, TypeName: typeName, Prompt: JSON.stringify('SYNTHETIC_PROMPT_SENTINEL') } },
     ] },
     { step_index: step + 1, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: stamp(step + 1), content:
-      `Created At: ${stamp(step)}\nCompleted At: ${stamp(step + 1)}\nCreated the following subagent:\n{\n  "conversationId": "${id}",\n  "logAbsoluteUri": "https://synthetic.invalid/log"\n}` },
+      `Created At: ${stamp(step)}\nCompleted At: ${stamp(step + 1)}\nCreated the following subagent:\n{\n  "conversationId": "${id}",\n  "logAbsoluteUri": "https://synthetic.invalid/log"\n}\n${creationNotice}` },
   ];
 }
 
@@ -79,6 +81,10 @@ test('shared subagent labels and AGY result parsing redact paths and accept only
   }
   const output = `Created At: ${stamp(1)}\nCompleted At: ${stamp(2)}\nCreated the following subagent:\n{\n  "conversationId": "${childId}"\n}`;
   assert.equal(conversationIdOf(output), childId);
+  assert.equal(conversationIdOf(`${output}\r\n${creationNotice}`), childId);
+  for (const extra of ['unrelated text', JSON.stringify({ conversationId: childId2 }), 'conversationId: unrelated-01']) {
+    assert.equal(conversationIdOf(`${output}\n${extra}\n${creationNotice}`), undefined);
+  }
   assert.equal(conversationIdOf('I saw conversationId: bad-01'), undefined);
   assert.equal(conversationIdOf({ conversationId: '/Users/example' }), undefined);
   assert.equal(conversationIdOf({ conversation_id: 'tiny' }), undefined);
@@ -193,7 +199,7 @@ test('conversation summaries only settle a running child when their timestamp is
   mkdirSync(f.storeDir, { recursive: true });
   const db = new DatabaseSync(dbPath);
   try {
-    db.exec(`CREATE TABLE conversation_summaries (
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE conversation_summaries (
       parent_conversation_id TEXT, conversation_id TEXT, status TEXT, killed INTEGER,
       not_fully_idle INTEGER, step_count INTEGER, last_modified_time TEXT
     )`);
@@ -205,15 +211,20 @@ test('conversation summaries only settle a running child when their timestamp is
         (parent_conversation_id, conversation_id, status, killed, not_fully_idle, step_count, last_modified_time)
         VALUES (?, ?, ?, ?, ?, ?, ?)`).run(parentId, childId, status, killed, notFullyIdle, stepCount, modified);
     };
+    put('CASCADE_RUN_STATUS_IDLE', 0, 0, 2, stamp(3));
+    db.prepare('UPDATE conversation_summaries SET parent_conversation_id = ?').run(childId2);
+    assert.equal((await observeAgySubagents(f.storeDirs, parentId))[0]!.status, 'running');
+    put('CASCADE_RUN_STATUS_RUNNING', 0, 1, 2, stamp(3));
+    assert.equal((await observeAgySubagents(f.storeDirs, parentId))[0]!.status, 'running');
+    // Only the WAL changes. Neither the parent transcript nor the main DB file advances.
     put('CASCADE_RUN_STATUS_RUNNING', 1, 1, 2, stamp(4));
     assert.equal((await observeAgySubagents(f.storeDirs, parentId))[0]!.status, 'cancelled');
     put('CASCADE_RUN_STATUS_IDLE', 0, 0, 2, stamp(4));
-    clearAgySubagentObserverCache();
     assert.equal((await observeAgySubagents(f.storeDirs, parentId))[0]!.status, 'completed');
-    put('CASCADE_RUN_STATUS_RUNNING', 0, 1, 2, stamp(1));
+    assert.equal(agySubagentObserverCacheStats().parses, 1);
+    put('CASCADE_RUN_STATUS_IDLE', 0, 0, 2, stamp(1));
     appendTool(records, 3, 'send_message', { Recipient: JSON.stringify(childId), Message: 'revive' }, { createdAt: stamp(4) });
     writeRecords(f.transcript, records);
-    clearAgySubagentObserverCache();
     assert.equal((await observeAgySubagents(f.storeDirs, parentId))[0]!.status, 'running');
   } finally { db.close(); f.close(); }
 });

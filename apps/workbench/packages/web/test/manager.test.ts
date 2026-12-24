@@ -232,6 +232,7 @@ test('parseManagerActiveTurn parses active_turn and session.active_turn_id while
 test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surface activeTurn alongside messages', async t => {
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return Response.json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       return new Response(JSON.stringify({ session_id: 'mgr-1' }));
     }
@@ -548,4 +549,14 @@ test('only outstanding receipts in the same Goal and current history page need r
   assert.equal(hasPendingGoalReturns(done, 'preview'), false);
   assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
   assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);
+});
+
+test('only original managed replies can carry a known pause reason', () => {
+  const row = { role: 'agent', text: 'summary', message_id: 'managed.a.completed', turn_id: 'a',
+    wait_reason: 'missing_host_execution_evidence' };
+  const messages = parseManagerHistory([row, { ...row, turn_id: 'b' }, { ...row, role: 'user' },
+    { ...row, origin: 'native_loopx' }, { ...row, wait_reason: 'other' },
+    { ...row, wait_reason: undefined, text: '本轮等待后续执行条件。' }]);
+  assert.deepEqual(messages.map(m => m.waitReason),
+    ['missing_host_execution_evidence', undefined, undefined, undefined, undefined, undefined]);
 });

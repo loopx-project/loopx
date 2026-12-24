@@ -1,65 +1,118 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import os
 import shlex
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..cli_runtime import (
-    _handle_registry_inspection_command,
-    _register_registry_inspection_commands,
-    _standalone_core,
-)
-from ..command_invocation import cli_option_args, explicit_global_cli_argv, pin_cli_path
-from ..chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
-from ..dashboard_launcher import launch_dashboard
-from ..runtime_activation import replace_managed_loopx_chat as replace_existing_loopx_chat
-from ..heartbeat_prequota import (
-    render_heartbeat_pre_quota_markdown,
-    run_heartbeat_pre_quota,
-)
-from ..hosts.kiro_cli import KIRO_CLI_BIN
-from ..paths import default_public_scan_root
-from ..registry import (
-    inspect_registry,
-    inspect_registry_boundary,
-    render_registry_boundary_markdown,
-    render_registry_markdown,
-)
-from ..status_server import (
-    DEFAULT_STATUS_HOST,
-    DEFAULT_STATUS_PATH,
-    DEFAULT_STATUS_PORT,
-    serve_status,
-)
-from .support_control_backup import (
-    handle_backup_state_command,
-    register_backup_state_command,
-)
-from .support_control_chat import chat_server_options, register_chat_and_dashboard_commands
-from .support_control_chat_endpoint import (
-    handle_chat_endpoint_command,
-)
-from .dsh_launch import handle_dsh_launch_command, register_dsh_launch_command
-from .support_control_heartbeat_registration import (
-    register_heartbeat_control_commands,
-)
-from .support_control_promotion import (
-    handle_promotion_control_command,
-    register_promotion_control_commands,
-)
-from .support_control_registry import explicit_global_registry
-from .support_control_supervisor_registration import (
-    SUPERVISOR_CONTROL_COMMANDS,
-    register_supervisor_control_commands,
-)
-from .support_control_update import (
-    UPDATE_CONTROL_COMMANDS,
-    handle_update_command,
-    register_update_command,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "_handle_registry_inspection_command": (
+        "..cli_runtime",
+        "_handle_registry_inspection_command",
+    ),
+    "_register_registry_inspection_commands": (
+        "..cli_runtime",
+        "_register_registry_inspection_commands",
+    ),
+    "_standalone_core": ("..cli_runtime", "_standalone_core"),
+    "cli_option_args": ("..command_invocation", "cli_option_args"),
+    "explicit_global_cli_argv": ("..command_invocation", "explicit_global_cli_argv"),
+    "pin_cli_path": ("..command_invocation", "pin_cli_path"),
+    "DEFAULT_CHAT_HOST": ("..chat.server_defaults", "DEFAULT_CHAT_HOST"),
+    "DEFAULT_CHAT_PORT": ("..chat.server_defaults", "DEFAULT_CHAT_PORT"),
+    "launch_dashboard": ("..dashboard_launcher", "launch_dashboard"),
+    "replace_existing_loopx_chat": (
+        "..runtime_activation",
+        "replace_managed_loopx_chat",
+    ),
+    "render_heartbeat_pre_quota_markdown": (
+        "..heartbeat_prequota",
+        "render_heartbeat_pre_quota_markdown",
+    ),
+    "run_heartbeat_pre_quota": ("..heartbeat_prequota", "run_heartbeat_pre_quota"),
+    "KIRO_CLI_BIN": ("..hosts.kiro_cli", "KIRO_CLI_BIN"),
+    "default_public_scan_root": ("..paths", "default_public_scan_root"),
+    "inspect_registry": ("..registry", "inspect_registry"),
+    "inspect_registry_boundary": ("..registry", "inspect_registry_boundary"),
+    "render_registry_boundary_markdown": (
+        "..registry",
+        "render_registry_boundary_markdown",
+    ),
+    "render_registry_markdown": ("..registry", "render_registry_markdown"),
+    "DEFAULT_STATUS_HOST": ("..status_server", "DEFAULT_STATUS_HOST"),
+    "DEFAULT_STATUS_PATH": ("..status_server", "DEFAULT_STATUS_PATH"),
+    "DEFAULT_STATUS_PORT": ("..status_server", "DEFAULT_STATUS_PORT"),
+    "serve_status": ("..status_server", "serve_status"),
+    "handle_backup_state_command": (
+        ".support_control_backup",
+        "handle_backup_state_command",
+    ),
+    "register_backup_state_command": (
+        ".support_control_backup",
+        "register_backup_state_command",
+    ),
+    "chat_server_options": (".support_control_chat", "chat_server_options"),
+    "register_chat_and_dashboard_commands": (
+        ".support_control_chat",
+        "register_chat_and_dashboard_commands",
+    ),
+    "handle_chat_endpoint_command": (
+        ".support_control_chat_endpoint",
+        "handle_chat_endpoint_command",
+    ),
+    "handle_dsh_launch_command": (".dsh_launch", "handle_dsh_launch_command"),
+    "register_dsh_launch_command": (".dsh_launch", "register_dsh_launch_command"),
+    "register_heartbeat_control_commands": (
+        ".support_control_heartbeat_registration",
+        "register_heartbeat_control_commands",
+    ),
+    "handle_promotion_control_command": (
+        ".support_control_promotion",
+        "handle_promotion_control_command",
+    ),
+    "register_promotion_control_commands": (
+        ".support_control_promotion",
+        "register_promotion_control_commands",
+    ),
+    "explicit_global_registry": (
+        ".support_control_registry",
+        "explicit_global_registry",
+    ),
+    "SUPERVISOR_CONTROL_COMMANDS": (
+        ".support_control_supervisor_registration",
+        "SUPERVISOR_CONTROL_COMMANDS",
+    ),
+    "handle_supervisor_control_command": (
+        ".support_control_supervisor",
+        "handle_supervisor_control_command",
+    ),
+    "register_supervisor_control_commands": (
+        ".support_control_supervisor_registration",
+        "register_supervisor_control_commands",
+    ),
+    "UPDATE_CONTROL_COMMANDS": (
+        ".support_control_update",
+        "UPDATE_CONTROL_COMMANDS",
+    ),
+    "handle_update_command": (".support_control_update", "handle_update_command"),
+    "register_update_command": (".support_control_update", "register_update_command"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -67,6 +120,18 @@ PrintPayload = Callable[
 ]
 FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
+
+_SUPERVISOR_CONTROL_COMMANDS = frozenset({
+    "supervisor-event",
+    "supervisor-observe",
+    "supervisor-prompt",
+})
+_PROMOTION_CONTROL_COMMANDS = frozenset({
+    "promotion-gate",
+    "promotion-readiness",
+    "upgrade-plan",
+})
+_UPDATE_CONTROL_COMMANDS = frozenset({"update", "upgrade"})
 
 SUPPORT_CONTROL_COMMANDS = {
     "research-checkpoint",
@@ -88,7 +153,7 @@ SUPPORT_CONTROL_COMMANDS = {
     "registry",
     "registry-boundary",
     "serve-status",
-} | SUPERVISOR_CONTROL_COMMANDS
+} | _SUPERVISOR_CONTROL_COMMANDS
 
 
 
@@ -100,25 +165,25 @@ def register_support_control_commands(
     from .lark_bridge import register_lark_bridge_command
     register_lark_bridge_command(subparsers, add_subcommand_format)
     register_automation_prompts(subparsers, add_subcommand_format)
-    register_backup_state_command(subparsers, add_subcommand_format)
+    _resolve("register_backup_state_command")(subparsers, add_subcommand_format)
     from .research_checkpoint import register_research_checkpoint
     register_research_checkpoint(subparsers, add_subcommand_format)
     from .configuration_backup import register_configuration_backup
     register_configuration_backup(subparsers, add_subcommand_format)
-    register_heartbeat_control_commands(subparsers, add_subcommand_format)
+    _resolve("register_heartbeat_control_commands")(subparsers, add_subcommand_format)
 
-    register_supervisor_control_commands(subparsers, add_subcommand_format)
+    _resolve("register_supervisor_control_commands")(subparsers, add_subcommand_format)
 
-    register_promotion_control_commands(subparsers, add_subcommand_format)
+    _resolve("register_promotion_control_commands")(subparsers, add_subcommand_format)
 
-    register_update_command(subparsers, add_subcommand_format)
-    register_dsh_launch_command(subparsers, add_subcommand_format)
+    _resolve("register_update_command")(subparsers, add_subcommand_format)
+    _resolve("register_dsh_launch_command")(subparsers, add_subcommand_format)
     from .workbench import register_workbench_command
     register_workbench_command(subparsers, add_subcommand_format)
 
-    _register_registry_inspection_commands(subparsers)
+    _resolve("_register_registry_inspection_commands")(subparsers)
     register_serve_status_command(subparsers)
-    register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+    _resolve("register_chat_and_dashboard_commands")(subparsers, add_subcommand_format)
 
 
 def serve_chat(**options: Any) -> None:
@@ -128,17 +193,21 @@ def serve_chat(**options: Any) -> None:
 
 
 def register_serve_status_command(subparsers: argparse._SubParsersAction) -> None:
+    default_status_host = _resolve("DEFAULT_STATUS_HOST")
+    default_status_port = _resolve("DEFAULT_STATUS_PORT")
+    default_status_path = _resolve("DEFAULT_STATUS_PATH")
+    default_public_scan_root = _resolve("default_public_scan_root")
     serve_status_parser = subparsers.add_parser(
         "serve-status", help="Serve live status JSON for the local dashboard."
     )
     serve_status_parser.add_argument(
         "--host",
-        default=DEFAULT_STATUS_HOST,
+        default=default_status_host,
         help="Loopback bind host only (defaults to 127.0.0.1).",
     )
-    serve_status_parser.add_argument("--port", type=int, default=DEFAULT_STATUS_PORT)
+    serve_status_parser.add_argument("--port", type=int, default=default_status_port)
     serve_status_parser.add_argument(
-        "--path", default=DEFAULT_STATUS_PATH, help="Status JSON route."
+        "--path", default=default_status_path, help="Status JSON route."
     )
     serve_status_parser.add_argument(
         "--scan-root",
@@ -277,7 +346,7 @@ def _dashboard_scan_root_was_supplied(args: argparse.Namespace) -> bool:
     return bool(
         isinstance(raw_scan_root, str)
         and raw_scan_root
-        and raw_scan_root != default_public_scan_root()
+        and raw_scan_root != _resolve("default_public_scan_root")()
     )
 
 
@@ -296,6 +365,8 @@ def _resolve_dashboard_inputs(
     default `scan_root` handling never diverge.
     """
     use_global_registry = bool(getattr(args, "global_registry", False))
+    explicit_global_registry = _resolve("explicit_global_registry")
+    pin_cli_path = _resolve("pin_cli_path")
     registry_override: str | None = None
     effective_registry_path: Path | None = registry_path
     if use_global_registry:
@@ -349,7 +420,9 @@ def _inspect_dashboard_migration(
     from urllib.parse import quote
     from .workbench import workbench_cli_is_available
 
-    workbench_cli_available = workbench_cli_is_available(standalone_core=_standalone_core())
+    workbench_cli_available = workbench_cli_is_available(
+        standalone_core=_resolve("_standalone_core")()
+    )
     workbench_installed = workbench_cli_available and _workbench_bundle_installed()
     (
         effective_registry_path,
@@ -368,7 +441,10 @@ def _inspect_dashboard_migration(
     )
     goal_id = getattr(args, "goal_id", None)
     use_global_registry = bool(getattr(args, "global_registry", False))
-    global_prefix = explicit_global_cli_argv(
+    cli_option_args = _resolve("cli_option_args")
+    default_chat_host = _resolve("DEFAULT_CHAT_HOST")
+    default_chat_port = _resolve("DEFAULT_CHAT_PORT")
+    global_prefix = _resolve("explicit_global_cli_argv")(
         args,
         registry_path=effective_registry_path,
         registry_was_supplied=registry_was_supplied,
@@ -394,9 +470,9 @@ def _inspect_dashboard_migration(
             rec_parts.extend(cli_option_args("--goal-id", str(goal_id)))
         for item in scan_paths:
             rec_parts.extend(cli_option_args("--scan-path", item))
-        if getattr(args, "host", DEFAULT_CHAT_HOST) != DEFAULT_CHAT_HOST:
+        if getattr(args, "host", default_chat_host) != default_chat_host:
             rec_parts.extend(cli_option_args("--host", str(args.host)))
-        if getattr(args, "port", DEFAULT_CHAT_PORT) != DEFAULT_CHAT_PORT:
+        if getattr(args, "port", default_chat_port) != default_chat_port:
             rec_parts.extend(["--port", str(args.port)])
         if getattr(args, "no_open", False):
             rec_parts.append("--no-open")
@@ -414,9 +490,9 @@ def _inspect_dashboard_migration(
         legacy_parts.extend(cli_option_args("--goal-id", str(goal_id)))
     for item in scan_paths:
         legacy_parts.extend(cli_option_args("--scan-path", item))
-    if getattr(args, "host", DEFAULT_CHAT_HOST) != DEFAULT_CHAT_HOST:
+    if getattr(args, "host", default_chat_host) != default_chat_host:
         legacy_parts.extend(cli_option_args("--host", str(args.host)))
-    if getattr(args, "port", DEFAULT_CHAT_PORT) != DEFAULT_CHAT_PORT:
+    if getattr(args, "port", default_chat_port) != default_chat_port:
         legacy_parts.extend(["--port", str(args.port)])
     if getattr(args, "no_open", False):
         legacy_parts.append("--no-open")
@@ -498,7 +574,7 @@ def handle_support_control_command(
         return 0 if payload.get("ok") else 1
 
     if args.command == "chat-endpoint":
-        return handle_chat_endpoint_command(
+        return _resolve("handle_chat_endpoint_command")(
             args,
             registry_path=registry_path,
             print_payload=print_payload,
@@ -516,7 +592,7 @@ def handle_support_control_command(
                                         explicit_registry=registry_path if registry_configured else None)
 
     if args.command == "dsh-launch":
-        return handle_dsh_launch_command(args)
+        return _resolve("handle_dsh_launch_command")(args)
 
     if args.command == "configuration-backup":
         from .configuration_backup import handle_configuration_backup
@@ -529,7 +605,7 @@ def handle_support_control_command(
             print_payload=print_payload, output_format=output_format)
 
     if args.command == "backup-state":
-        return handle_backup_state_command(
+        return _resolve("handle_backup_state_command")(
             args,
             registry_path=registry_path,
             print_payload=print_payload,
@@ -543,15 +619,13 @@ def handle_support_control_command(
             args, registry_path=registry_path,
             registry_was_supplied=registry_was_supplied,
             print_payload=print_payload, output_format=output_format,
-            runner=run_heartbeat_pre_quota,
-            markdown_renderer=render_heartbeat_pre_quota_markdown,
-            global_registry_resolver=explicit_global_registry,
+            runner=_resolve("run_heartbeat_pre_quota"),
+            markdown_renderer=_resolve("render_heartbeat_pre_quota_markdown"),
+            global_registry_resolver=_resolve("explicit_global_registry"),
         )
 
-    if args.command in SUPERVISOR_CONTROL_COMMANDS:
-        from .support_control_supervisor import handle_supervisor_control_command
-
-        supervisor_result = handle_supervisor_control_command(
+    if args.command in _SUPERVISOR_CONTROL_COMMANDS:
+        supervisor_result = _resolve("handle_supervisor_control_command")(
             args,
             registry_path=registry_path,
             registry_was_supplied=registry_was_supplied,
@@ -561,17 +635,18 @@ def handle_support_control_command(
         if supervisor_result is not None:
             return supervisor_result
 
-    promotion_result = handle_promotion_control_command(
-        args,
-        registry_path=registry_path,
-        print_payload=print_payload,
-        output_format=output_format,
-    )
-    if promotion_result is not None:
-        return promotion_result
+    if args.command in _PROMOTION_CONTROL_COMMANDS:
+        promotion_result = _resolve("handle_promotion_control_command")(
+            args,
+            registry_path=registry_path,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
+        if promotion_result is not None:
+            return promotion_result
 
-    if args.command in UPDATE_CONTROL_COMMANDS:
-        return handle_update_command(
+    if args.command in _UPDATE_CONTROL_COMMANDS:
+        return _resolve("handle_update_command")(
             args,
             registry_path=registry_path,
             registry_was_supplied=registry_was_supplied,
@@ -580,15 +655,17 @@ def handle_support_control_command(
         )
 
     if args.command in {"registry", "registry-boundary"}:
-        return _handle_registry_inspection_command(
+        return _resolve("_handle_registry_inspection_command")(
             args, registry_path=registry_path, print_payload=print_payload,
-            inspect_registry=inspect_registry, render_registry_markdown=render_registry_markdown,
-            inspect_registry_boundary=inspect_registry_boundary,
-            render_registry_boundary_markdown=render_registry_boundary_markdown,
+            inspect_registry=_resolve("inspect_registry"),
+            render_registry_markdown=_resolve("render_registry_markdown"),
+            inspect_registry_boundary=_resolve("inspect_registry_boundary"),
+            render_registry_boundary_markdown=_resolve("render_registry_boundary_markdown"),
         )
 
     if args.command == "serve-status":
         try:
+            explicit_global_registry = _resolve("explicit_global_registry")
             status_registry_path = (
                 explicit_global_registry(args.runtime_root, registry_path=registry_path)
                 if args.global_registry
@@ -597,7 +674,7 @@ def handle_support_control_command(
             scan_roots = [Path(item).expanduser() for item in args.scan_path]
             if not scan_roots:
                 scan_roots = [Path(args.scan_root).expanduser()]
-            serve_status(
+            _resolve("serve_status")(
                 registry_path=status_registry_path,
                 runtime_root_override=args.runtime_root,
                 scan_roots=scan_roots,
@@ -669,17 +746,17 @@ def handle_support_control_command(
                 strict_registry=True,
             )
             assert resolved_dashboard_registry is not None
-            return launch_dashboard(
+            return _resolve("launch_dashboard")(
                 registry_path=resolved_dashboard_registry,
                 runtime_root_override=args.runtime_root,
                 scan_roots=scan_roots,
                 limit=max(0, getattr(args, "limit", 20)),
-                host=getattr(args, "host", DEFAULT_CHAT_HOST),
-                port=getattr(args, "port", DEFAULT_CHAT_PORT),
+                host=getattr(args, "host", _resolve("DEFAULT_CHAT_HOST")),
+                port=getattr(args, "port", _resolve("DEFAULT_CHAT_PORT")),
                 goal_id=getattr(args, "goal_id", None),
                 codex_bin=getattr(args, "codex_bin", "codex"),
                 claude_bin=getattr(args, "claude_bin", "claude"),
-                kiro_cli_bin=getattr(args, "kiro_cli_bin", KIRO_CLI_BIN),
+                kiro_cli_bin=getattr(args, "kiro_cli_bin", _resolve("KIRO_CLI_BIN")),
                 lark_cli_bin=getattr(args, "lark_cli_bin", None),
                 assets_dir=Path(args.assets_dir).expanduser().resolve()
                 if getattr(args, "assets_dir", None)
@@ -702,9 +779,9 @@ def handle_support_control_command(
 
     if args.command == "chat":
         try:
-            options = chat_server_options(args, registry_path=registry_path)
+            options = _resolve("chat_server_options")(args, registry_path=registry_path)
             if bool(getattr(args, "replace_existing_loopx_chat", False)):
-                replace_existing_loopx_chat(args.host, args.port)
+                _resolve("replace_existing_loopx_chat")(args.host, args.port)
             import os
             from ..hosts.chat_rollout import BINDING, serve_supervised
             if BINDING in os.environ:

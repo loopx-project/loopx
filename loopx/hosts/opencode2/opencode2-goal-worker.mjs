@@ -206,7 +206,8 @@ export function isTerminalNoFollowup(decision) {
   const terminal = frontier?.terminal_state
   const completeness = frontier?.source_completeness
   return Boolean(
-    decision?.should_run === false &&
+    decision?.ok !== false &&
+      decision?.should_run === false &&
       decision?.effective_action === "terminal_no_followup" &&
       terminal?.schema_version === TERMINAL_STATE_SCHEMA_VERSION &&
       terminal?.kind === "no_followup" &&
@@ -214,7 +215,8 @@ export function isTerminalNoFollowup(decision) {
       terminal?.source === "validated_goal_closure" &&
       completeness?.schema_version === SOURCE_COMPLETENESS_SCHEMA_VERSION &&
       completeness?.user_todos === "valid" &&
-      completeness?.agent_todos === "valid",
+      completeness?.agent_todos === "valid" &&
+      (completeness.goal_acceptance === undefined || completeness.goal_acceptance === "accepted"),
   )
 }
 
@@ -244,27 +246,37 @@ export function waitPlan(decision, state) {
   const token = hint?.reset_policy?.reset_token || ""
   const sameIdentity = token && token === state.schedulerToken
   const unchangedPolls = sameIdentity ? Number(state.unchangedPolls || 0) : 0
-  const hasHintLimits = Number.isInteger(unchanged?.limits?.local_scheduler)
-  if (hasHintLimits) {
-    const limit = Number(unchanged.limits.local_scheduler)
-    const afterLimit = String(unchanged?.after_limits?.local_scheduler || "")
+  const limit = unchanged.limits?.local_scheduler
+  if (Number.isInteger(limit)) {
+    const afterLimit = String(unchanged.after_limits?.local_scheduler || "")
     if (unchangedPolls + 1 >= limit && afterLimit === "stop_tick_loop") {
+      if (
+        limit > 0 && decision?.ok !== false && decision?.should_run === false &&
+        decision.status !== "goal_not_found" && decision.state !== "unknown" &&
+        hint.action !== "stop_until_explicit_resume" && !isTerminalNoFollowup(decision) &&
+        unchanged.final_quota_replan_check_enabled === true &&
+        unchanged.final_quota_replan_check_action === "rerun_quota_should_run_once"
+      ) return { stop: true, finalCheck: true }
       return { stop: true }
     }
-  } else {
-    const limit = Number.isInteger(local.unchanged_poll_limit) ? local.unchanged_poll_limit : null
-    if (limit !== null && unchangedPolls >= limit) return { stop: true }
+  } else if (Number.isInteger(local.unchanged_poll_limit) && unchangedPolls >= local.unchanged_poll_limit) {
+    return { stop: true }
   }
   const progression = Array.isArray(local.example_progression_minutes)
     ? local.example_progression_minutes.filter((value) => Number(value) > 0)
     : []
-  const fallback = Number(local.recommended_interval_minutes || DEFAULT_RETRY_MINUTES)
-  const minutes = progression.length
+  const interval = progression.length
     ? Number(progression[Math.min(unchangedPolls, progression.length - 1)])
-    : fallback
+    : Number(local.recommended_interval_minutes)
+  let minutes = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_RETRY_MINUTES
+  // Only shorten the wait for a Core recheck. Keep the one-minute timer floor.
+  const frontier = hint.cold_path_detail?.frontier_recheck
+  for (const seconds of [local.recheck_after_seconds, frontier?.frontier_recheck_after_seconds]) {
+    if (Number.isSafeInteger(seconds) && seconds > 0) minutes = Math.min(minutes, Math.max(1, seconds / 60))
+  }
   return {
     stop: false,
-    minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_RETRY_MINUTES,
+    minutes,
     schedulerToken: token,
     unchangedPolls: unchangedPolls + 1,
   }
@@ -457,6 +469,20 @@ export function createQuotaProbe({ bin = process.env.LOOPX_BIN || "loopx", execF
 }
 
 
+function acceptedQuotaDenialStdout(error) {
+  if (error?.code !== 1 || error?.signal || error?.killed === true) return null
+  if (typeof error?.stdout !== "string" || !error.stdout.trim()) return null
+  try {
+    const decision = JSON.parse(error.stdout)
+    if (
+      decision && typeof decision === "object" && !Array.isArray(decision) &&
+      decision.ok === false
+    ) return error.stdout
+  } catch {}
+  return null
+}
+
+
 async function runQuotaProbe(state, directory, bin, execFileImpl) {
   try {
     return await execFileImpl(bin, buildQuotaArgs(state), {
@@ -466,11 +492,10 @@ async function runQuotaProbe(state, directory, bin, execFileImpl) {
     })
   } catch (error) {
     // A denied or gated decision exits non-zero but still carries the
-    // authoritative JSON payload on stdout. Only fail closed when the
-    // payload itself is unavailable.
-    if (typeof error?.stdout === "string" && error.stdout.trim()) {
-      return { stdout: error.stdout }
-    }
+    // authoritative JSON payload on stdout. Treat only an explicit exit 1
+    // with ok=false as that decision; interrupted probes fail closed.
+    const deniedStdout = acceptedQuotaDenialStdout(error)
+    if (deniedStdout !== null) return { stdout: deniedStdout }
     throw error
   }
 }
@@ -795,11 +820,19 @@ async function runWithLease({
     }
 
     let decision
+    let wait
     try {
-      decision = await quotaProbe(state, { directory: directoryNow })
-      const current = await stateStore.read(goalId)
-      if (!current || current.autoResume === false) return { kind: "paused_state" }
-      state = current
+      // Count both probes as one poll. Reset retries only after the final result.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        decision = await quotaProbe(state, { directory: directoryNow })
+        const current = await stateStore.read(goalId)
+        if (!current || current.autoResume === false || current.sessionID !== state.sessionID) {
+          return { kind: "paused_state" }
+        }
+        state = current
+        wait = waitPlan(decision, state)
+        if (!wait.finalCheck) break
+      }
       state = await stateStore.write(goalId, {
         ...state,
         probeRetryCount: 0,
@@ -807,7 +840,9 @@ async function runWithLease({
       })
     } catch (error) {
       const current = await stateStore.read(goalId)
-      if (!current || current.autoResume === false) return { kind: "paused_state" }
+      if (!current || current.autoResume === false || current.sessionID !== state.sessionID) {
+        return { kind: "paused_state" }
+      }
       state = current
       const plan = retryPlan(decision, state)
       state = await stateStore.write(goalId, {
@@ -874,7 +909,6 @@ async function runWithLease({
       continue
     }
 
-    const wait = waitPlan(decision, state)
     if (wait.stop) {
       state = await stateStore.write(goalId, {
         ...state,

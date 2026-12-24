@@ -15,6 +15,7 @@ from pathlib import Path
 from runpy import run_path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
+LARK_TS_SOURCE = Path("packages/loopx-lark/src")
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
 CORE_ZCODE_IMAGES = "loopx/hosts/zcode_goal_mode/images/*.png"
@@ -99,7 +100,7 @@ EXPLORE_CORE_FILES = {
     "__init__.py", "activation.py", "candidate_content.py", "catalog_entry.py",
     "composition_frontier.py", "execution_observation.py", "harness_gate.py",
     "machine_defaults.py", "measurements.py", "research_evidence.py",
-    "research_frontier.py", "result_log.py", "result_writeback.py",
+    "recent_findings.py", "research_frontier.py", "result_log.py", "result_writeback.py",
     "turn_context.py", "README.md", "README.zh-CN.md",
 }
 RESEARCH_FILES = {
@@ -191,7 +192,9 @@ def _cli_compat_source(path: Path) -> bool:
 
 def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
-    sources = _tracked_loopx_sources(repository)
+    sources = _tracked_loopx_sources(repository, (LARK_TS_SOURCE / "*.ts").as_posix())
+    if LARK_TS_SOURCE / "index.ts" not in sources:
+        raise ValueError("missing shared @loopx/lark sources")
     optional = set().union(*_optional_capability_sources(sources).values())
     sources = [path for path in sources if (
                    path.suffix in SOURCE_SUFFIXES
@@ -244,7 +247,8 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         source = repository / relative
         if source.is_symlink() or not source.resolve().is_relative_to(repository):
             raise ValueError("distribution source must stay inside the checkout")
-        target = output / relative
+        # Resolve @loopx/lark under the same package root as the full wheel.
+        target = output / "loopx" / relative if relative.is_relative_to(LARK_TS_SOURCE) else output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     package = repository / "packages" / distribution
@@ -266,9 +270,9 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
     return output
 
 
-def _tracked_loopx_sources(repository: Path) -> list[Path]:
+def _tracked_loopx_sources(repository: Path, *extra: str) -> list[Path]:
     names = subprocess.check_output(
-        ["git", "ls-files", "--cached", "-z", "--", "loopx"], cwd=repository,
+        ["git", "ls-files", "--cached", "-z", "--", "loopx", *extra], cwd=repository,
     ).split(b"\0")
     return [Path(name.decode("utf-8")) for name in names if name]
 
@@ -358,17 +362,47 @@ def prepare_meta_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     return output
 
 
+def prepare_node_runtime_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
+    # Packaging adapter only: the Desktop owner retains official pins, download
+    # and safe extraction. Its Core-only staging imports are lazy, so the sdist
+    # builds without Core or a source checkout and installs no build support.
+    repository = repository.resolve()
+    output = _stage_source(output, repository, "loopx-node-runtime", [])
+    for source, name in (
+        ("scripts/desktop_node_sidecar.py", "desktop_node_sidecar.py"),
+        ("packages/loopx-node-runtime/setup.py", "setup.py"),
+    ):
+        shutil.copyfile(repository / source, output / name)
+    version = run_path(str(repository / "loopx/__init__.py"))["__version__"]
+    (output / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    package = output / "loopx_node_runtime"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__main__.py").write_text(
+        'from pathlib import Path\nimport os\n'
+        'print(Path(__file__).resolve().with_name("node.exe" if os.name == "nt" else "node"))\n',
+        encoding="utf-8",
+    )
+    (output / "MANIFEST.in").write_text(
+        "include VERSION desktop_node_sidecar.py\nrecursive-include loopx_node_runtime *.py\n",
+        encoding="utf-8",
+    )
+    return output
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--distribution",
-        choices=["loopx", *SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION],
+        choices=["loopx", *SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION, "loopx-node-runtime"],
         default="loopx-core",
     )
     args = parser.parse_args()
     if args.distribution == "loopx":
         output = prepare_meta_source(args.output)
+    elif args.distribution == "loopx-node-runtime":
+        output = prepare_node_runtime_source(args.output)
     elif args.distribution == "loopx-core":
         output = prepare_core_source(args.output)
     elif args.distribution == WORKSPACE_DISTRIBUTION:
