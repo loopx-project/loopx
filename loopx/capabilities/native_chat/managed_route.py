@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from importlib import import_module
@@ -49,6 +50,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 # Historical sessions wrote .progress.7 followed by a hashed revision.
 # This is a decoder for those receipts, not a limit on current work.
 _LEGACY_LENGTH = 8
+_REPORT_CLIENT_RE = re.compile(r"^managed\.report\.cadence_[a-f0-9]{64}(?:\.admission-retry)?$")
 
 
 def _resolve(name: str) -> Any:
@@ -86,14 +88,75 @@ def owns_replan(actor: dict[str, Any], turn: dict[str, Any], obligation: str) ->
     return bool(_resolve("_owned_execution")(actor, turn, operation, None))
 
 
+def _inline_report_replan_execution(
+    store: Any, actor: dict[str, Any], turn: dict[str, Any],
+) -> tuple[Mapping[str, Any], str] | None:
+    """Extract the unique committed inline governance replan payload from a report Turn."""
+    client = turn.get("client_turn_id")
+    request = turn.get("loopx_request")
+    if (
+        store is None
+        or not isinstance(client, str)
+        or not _REPORT_CLIENT_RE.fullmatch(client)
+        or turn.get("status") != "completed"
+        or turn.get("session_id") != actor.get("session_id")
+        or turn.get("origin") != "native_loopx"
+        or turn.get("loopx_execution") is not True
+        or not isinstance(request, Mapping)
+        or request.get("work_kind") != "report"
+    ):
+        return None
+    req_actor = request.get("actor")
+    if not isinstance(req_actor, Mapping) or any(
+        req_actor.get(field) != actor.get(field)
+        for field in ("session_id", "goal_id", "agent_id", "goal_instance_id")
+    ):
+        return None
+    base_turn_instance_id = request.get("turn_instance_id")
+    if not isinstance(base_turn_instance_id, str) or not base_turn_instance_id.startswith("managed-session.report."):
+        return None
+    events_after = getattr(store, "events_after", None)
+    if not callable(events_after):
+        return None
+    committed: list[Mapping[str, Any]] = []
+    keys: set[str] = set()
+    try:
+        events = events_after(str(actor["session_id"]), str(turn["turn_id"]), None)
+    except (OSError, ValueError):
+        return None
+    for event in events:
+        if not isinstance(event, Mapping) or event.get("kind") != "native_loopx.replan_result":
+            continue
+        payload = event.get("payload")
+        if (
+            isinstance(payload, Mapping)
+            and payload.get("status") == "committed"
+            and payload.get("result_kind") == "replan_required"
+            and isinstance(payload.get("resume_turn_key"), str)
+        ):
+            committed.append(payload)
+            keys.add(payload["resume_turn_key"])
+    if len(keys) != 1 or not committed:
+        return None
+    return committed[-1], base_turn_instance_id + ".replan"
+
+
 def _reviewed_work(
-    controller: Any, actor: dict[str, Any], turn: dict[str, Any], *, target: str | None = None,
+    controller: Any, actor: dict[str, Any], turn: dict[str, Any], *,
+    target: str | None = None, inline_replan: bool = False, store: Any = None,
 ) -> set[str]:
     """Read the original, settled replan. A Chat reply alone has no planning authority."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
 
     request = turn["loopx_request"]
-    execution = _resolve("completed_native_execution")(turn)
+    replan_turn_instance_id = request["turn_instance_id"]
+    if inline_replan:
+        extracted = _inline_report_replan_execution(store, actor, turn)
+        if extracted is None:
+            return set()
+        execution, replan_turn_instance_id = extracted
+    else:
+        execution = _resolve("completed_native_execution")(turn)
     if not execution or not isinstance(execution.get("resume_turn_key"), str):
         return set()
     interrupted = execution if execution.get("ok") is False else None
@@ -108,7 +171,7 @@ def _reviewed_work(
     obligation = receipt["lineage"].get("replan_obligation_id")
     if not isinstance(obligation, str):
         return set()
-    if key != receipt.get("turn_key") or not owns_replan(actor, turn, obligation):
+    if key != receipt.get("turn_key") or (not inline_replan and not owns_replan(actor, turn, obligation)):
         return set()
     if interrupted:
         from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
@@ -134,7 +197,7 @@ def _reviewed_work(
     )):
         return set()
     plan = journal["plan"]
-    identity = _resolve("SettlementIdentity")(goal, agent, None, request["turn_instance_id"], replan_obligation_id=obligation)
+    identity = _resolve("SettlementIdentity")(goal, agent, None, replan_turn_instance_id, replan_obligation_id=obligation)
     if plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict():
         return set()
     admitted, _ = _resolve("admitted_replan_obligation_and_packet")(plan)
@@ -153,7 +216,7 @@ def _reviewed_work(
     if any(proposed.get(k) != saved.get(k) for k in ("path_delta", "stride_decision", "todo_delta")):
         return set()
     return _resolve("reviewed_work")(
-        execution, row, actor=actor, turn_instance_id=request["turn_instance_id"],
+        execution, row, actor=actor, turn_instance_id=replan_turn_instance_id,
         context=admitted["replan_context"]["context_id"], interrupted=interrupted,
     )
 
@@ -167,7 +230,9 @@ def _reviewed_targets(store: Any, controller: Any, actor: dict[str, Any],
     if (not completed or completed < review["start"] or parse(row["created_at"]) != review["start"]
             or row["turn_id"] != review["id"]):
         return None
-    targets = _reviewed_work(controller, actor, row, target=todo)
+    targets = _reviewed_work(
+        controller, actor, row, target=todo, inline_replan=bool(review.get("inline_replan")), store=store,
+    )
     return (targets, completed) if targets else None
 
 

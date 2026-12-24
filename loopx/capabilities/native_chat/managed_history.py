@@ -4,7 +4,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+import json
 from pathlib import Path
+import re
 from typing import Any
 
 from ...control_plane.effect_runtime import effect_runtime_request_scope
@@ -20,6 +22,50 @@ from .steward_monitor_turns import (
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     is_advancement_attempt_suffix,
 )
+
+_REPORT_CLIENT_RE = re.compile(r"^managed\.report\.cadence_[a-f0-9]{64}(?:\.admission-retry)?$")
+
+
+def _inline_report_replan_reference(path: Path, turn: Mapping[str, Any], ref: dict[str, Any]) -> dict[str, Any]:
+    """Index a completed report Turn that committed an inline governance replan."""
+    if (
+        turn.get("status") != "completed"
+        or turn.get("origin") != "native_loopx"
+        or turn.get("loopx_execution") is not True
+    ):
+        return {}
+    request = turn.get("loopx_request")
+    if not isinstance(request, Mapping):
+        return {}
+    turn_instance_id = request.get("turn_instance_id")
+    if not isinstance(turn_instance_id, str) or not turn_instance_id.startswith("managed-session.report."):
+        return {}
+    events_path = path.with_suffix(".events.jsonl")
+    if not events_path.is_file():
+        return {}
+    try:
+        lines = events_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    keys: set[str] = set()
+    for line in lines:
+        if "native_loopx.replan_result" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, Mapping) or event.get("kind") != "native_loopx.replan_result":
+            continue
+        payload = event.get("payload")
+        if (
+            isinstance(payload, Mapping)
+            and payload.get("status") == "committed"
+            and payload.get("result_kind") == "replan_required"
+            and isinstance(payload.get("resume_turn_key"), str)
+        ):
+            keys.add(payload["resume_turn_key"])
+    return {**ref, "inline_replan": True} if len(keys) == 1 else {}
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
@@ -52,6 +98,8 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
         if explicit is None and isinstance(selection, Mapping):
             explicit = selection.get("todo_id")
         return {**ref, "explicit": explicit} if isinstance(explicit, str) else {}
+    if _REPORT_CLIENT_RE.fullmatch(client):
+        return _inline_report_replan_reference(path, turn, ref)
     choices = request.get("advancement_choices")
     if turn.get("_automatic_continuation") is not True:
         # Pre-provenance choices can retain a stop. They cannot establish
