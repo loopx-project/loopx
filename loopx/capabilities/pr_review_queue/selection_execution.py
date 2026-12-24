@@ -14,6 +14,7 @@ from .readiness_observation import (
     observation_matches_material_state,
     readiness_material_fingerprint,
     readiness_material_state,
+    transient_unknown_merge_fields,
 )
 
 
@@ -148,15 +149,41 @@ def materialize_review_execution(
                 wait_for_ci=item.get("wait_for_ci") is not False,
             )
             matched = observation_matches_material_state(observed, material_state)
+            deferred_unknown_fields = (
+                () if matched else transient_unknown_merge_fields(observed, material_state)
+            )
+            if matched:
+                obs_state = "observed_unchanged"
+            elif deferred_unknown_fields:
+                obs_state = "transient_unknown_deferred"
+            else:
+                obs_state = "material_transition"
+            prior_material = observed.get("material_state")
+            prior_known_merge_state = (
+                str(prior_material.get("merge_state") or "").strip().upper()
+                if isinstance(prior_material, Mapping)
+                else ""
+            )
             readiness_observation = {
                 "schema_version": "pull_request_merge_readiness_queue_match_v0",
-                "observation_state": (
-                    "observed_unchanged" if matched else "material_transition"
-                ),
+                "observation_state": obs_state,
                 "material_fingerprint": readiness_material_fingerprint(material_state),
                 "previous_material_fingerprint": observed.get("material_fingerprint"),
+                **(
+                    {
+                        "transient_unknown_fields": list(deferred_unknown_fields),
+                        "merge_readiness_confirmed": False,
+                        **(
+                            {"prior_known_merge_state": prior_known_merge_state}
+                            if prior_known_merge_state and prior_known_merge_state != "UNKNOWN"
+                            else {}
+                        ),
+                    }
+                    if deferred_unknown_fields
+                    else {}
+                ),
             }
-            if matched:
+            if matched or deferred_unknown_fields:
                 action_kind = None
     if fresh_audit_requested:
         if action_kind not in {None, "qualify_pull_request_merge_readiness"}:
@@ -181,6 +208,15 @@ def materialize_review_execution(
             instruction = "Draft PR: read back submission state and any recorded conclusion."
         elif str(item.get("state") or "").upper() == "CLOSED":
             instruction = "This PR is closed: read back lifecycle state and any recorded conclusion."
+        elif (
+            isinstance(readiness_observation, Mapping)
+            and readiness_observation.get("observation_state") == "transient_unknown_deferred"
+        ):
+            instruction = (
+                "GitHub merge state/mergeability is transiently UNKNOWN while all other readiness "
+                "inputs match the prior observation; deferred from queue re-qualification without "
+                "confirming merge readiness—run --check-merge-readiness before any merge"
+            )
         elif conclusion.get("valid") is True:
             instruction = "Read back the existing exact-head conclusion."
         elif _independently_reviewed(item):

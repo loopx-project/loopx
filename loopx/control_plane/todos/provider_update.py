@@ -19,7 +19,7 @@ from ..coordination.local_authority import (
     ambiguous_todo_write,
     claim_worktree_candidate,
     raise_canonical_write_failure,
-    read_canonical_todos_if_promoted,
+    read_canonical_todo,
 )
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
@@ -82,15 +82,9 @@ def _completion_validation_revision_request(
 ) -> dict[str, Any]:
     if not operation_id:
         raise ValueError("completion validation revision requires an operation id")
-    canonical = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root, goal_id=goal_id
-    )
-    if canonical is None:
-        raise ValueError("Canonical authority changed during validation revision; retry")
-    target = next(
-        (todo for todo in canonical["todos"] if todo.get("todo_id") == todo_id),
-        {},
-    )
+    target = read_canonical_todo(
+        runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+    ) or {}
     expected_digest = target.get("completion_validation_sha256")
     # An idempotent retry observes the post-commit Todo. Reconstruct the
     # original CAS witness from its durable revision receipt so the same
@@ -127,17 +121,9 @@ def _publish_completion_validation_revision(
     result: dict[str, Any],
 ) -> None:
     expected_digest = completion_validation_declaration_sha256(declaration)
-    canonical = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root, goal_id=goal_id
-    )
-    target = next(
-        (
-            todo
-            for todo in (canonical or {}).get("todos", [])
-            if todo.get("todo_id") == todo_id
-        ),
-        {},
-    )
+    target = read_canonical_todo(
+        runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+    ) or {}
     revision_history = target.get("completion_validation_revision_history")
     if (
         target.get("completion_validation_sha256") != expected_digest
@@ -193,17 +179,9 @@ def _raise_public_update_rejection(
             and goal_id
             and todo_id
         ):
-            canonical = read_canonical_todos_if_promoted(
-                runtime_root=runtime_root, goal_id=goal_id
-            )
-            target = next(
-                (
-                    todo
-                    for todo in (canonical or {}).get("todos", ())
-                    if todo.get("todo_id") == todo_id
-                ),
-                {},
-            )
+            target = read_canonical_todo(
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+            ) or {}
             if not raw_resume_when:
                 raw_resume_when = target.get("resume_when")
             if raw_successors is None:
@@ -335,10 +313,9 @@ def update_canonical_todo_if_promoted(
     if str((planning_intent or {}).get("status", "")).strip().lower() == "done":
         project, state_file = resolve_todo_state_path(registry_path=registry_path, goal_id=goal_id,
             project=project, state_file=state_file, require_existing=False)
-        canonical = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
-        if canonical is None:
-            raise ValueError("Canonical authority changed during Todo completion update; retry")
-        target = next((todo for todo in canonical["todos"] if todo.get("todo_id") == todo_id), {})
+        target = read_canonical_todo(
+            runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+        ) or {}
         declaration = None
         if target.get("status") != "done" and target.get("completion_validation_required") is True:
             declaration = resolve_private_completion_validation_declaration(

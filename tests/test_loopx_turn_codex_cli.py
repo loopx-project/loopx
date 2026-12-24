@@ -33,10 +33,17 @@ from loopx.control_plane.turn_driver.executor import BuiltInHostError
 from loopx.control_plane.turn_driver.subagent_execution_topology import (
     OPAQUE_REF_PATTERN,
 )
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.host_process_fixture import (
     COUNTER_PROCESS_SOURCE,
     write_python_host_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-codex-cli-rt-"):
+        yield
 
 
 FAILURE_ENVELOPE_FIXTURES = (
@@ -1308,11 +1315,8 @@ def test_default_turn_cli_blocks_native_launch_after_canonical_goal_stop(
     from loopx.cli import main as cli_main
     from loopx.control_plane.projects.registry_codec import project_registry_transaction
     from loopx.control_plane.turn_driver import codex_cli
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_live_fixture(tmp_path, provider=provider)
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
@@ -1361,11 +1365,8 @@ def test_default_turn_cli_interrupts_running_native_exec_after_goal_stop(
 
     from loopx.cli import main as cli_main
     from loopx.control_plane.goals.activation_service import set_goal_activation_state
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     started, interrupted = project / "host-started", project / "host-interrupted"
     executable = write_python_host_fixture(tmp_path / "codex-fixture", f'''#!{sys.executable}
@@ -1503,11 +1504,8 @@ def test_epoch_candidate_adopts_only_after_validation_and_preserves_newer_bindin
     from loopx.cli import main as cli_main
     from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
     from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, host_log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
@@ -2216,11 +2214,8 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
     from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, host_calls = _fake_codex(tmp_path)
     prompt_path = tmp_path / "prompt.txt"
@@ -2391,10 +2386,8 @@ def test_default_turn_cli_rejects_stopped_source_behind_stale_global_mirror(
     from loopx.cli import main as cli_main
     from loopx.control_plane.goals import activation_service
     from loopx.control_plane.turn_driver import codex_cli
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source_registry = _write_live_fixture(tmp_path, provider=provider)
     mirror = runtime / "registry.global.json"
     mirrored = json.loads(source_registry.read_text())
@@ -2576,10 +2569,8 @@ def test_direct_retry_requires_effect_free_probe(tmp_path, monkeypatch, effects_
     from contextlib import redirect_stdout
 
     from loopx.cli import main as cli_main
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _turn_journal, _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite")
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))

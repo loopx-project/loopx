@@ -21,6 +21,8 @@ export interface HostTurnThread {
 
 export interface HostTurnObservation {
   observedAt: string;
+  /** All bindings were observed, even if a retained binding has an unknown Turn state. */
+  bindingsComplete?: boolean;
   complete: boolean;
   threads: HostTurnThread[];
 }
@@ -372,10 +374,12 @@ export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null
       ...('last_turn_ended_at' in row && { lastTurnEndedAt: timestamp(row.last_turn_ended_at) }),
     });
   }
+  const bindingsComplete = activity.completeness === 'complete' && threads.length === activity.threads.length;
   return {
     observedAt: activity.observed_at,
     threads,
-    complete: activity.completeness === 'complete' && threads.length === activity.threads.length && threads.every(row => row.state !== 'unknown'),
+    bindingsComplete,
+    complete: bindingsComplete && threads.every(row => row.state !== 'unknown'),
   };
 }
 

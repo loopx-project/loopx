@@ -179,6 +179,11 @@ const int = (v: unknown): number | null => (typeof v === 'number' && Number.isIn
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.flatMap(item => { const s = str(item); return s ? [s] : []; }) : []);
 
 const PRIORITY_PREFIX = /^\s*\[(P[0-4])\]\s*/;
+
+/** Edit the full request, not the possibly abbreviated display title. */
+export function editableTaskText(text: string): string {
+  return text.replace(PRIORITY_PREFIX, '');
+}
 const TODO_DONE_PREFIX = 'todo_done:';
 
 function uniqueIds(values: readonly (string | null | undefined)[]): string[] {
@@ -812,11 +817,11 @@ export async function fetchGoalTodoDetail(
   token: string | undefined,
   goalId: string,
   todoId: string,
-  options: { role?: TaskRole; signal?: AbortSignal } = {},
+  options: { role?: TaskRole; signal?: AbortSignal; hostId?: string | null } = {},
 ): Promise<TodoDetail> {
   const query = new URLSearchParams({ goal_id: goalId, todo_id: todoId });
   if (options.role) query.set('role', options.role);
-  const raw = await requestJson<unknown>(token, `/api/loopx/api/chat/todo/detail?${query}`, { signal: options.signal });
+  const raw = await requestJson<unknown>(token, `/api/loopx/api/chat/todo/detail?${query}`, { signal: options.signal }, options.hostId);
   return parseGoalTodoDetail(raw, options.role ?? 'agent');
 }
 

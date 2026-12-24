@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -154,6 +155,7 @@ def _read_markdown(
     cursors_followed: bool = False,
     bulk_context_reader: bool | None = None,
     prepare_context: "InboxDelivery | None" = None,
+    capture: Callable[..., dict] | None = None,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
@@ -191,7 +193,7 @@ def _read_markdown(
     if size <= MAX_REQUEST_BYTES:
         prepared = prepare_context(view, output_bytes) if prepare_context and cursors_followed else None
         if prepared is None:
-            reference = capture_context_recovery(view, runtime_root=runtime_root, index_and_select=False)
+            reference = (capture or capture_context_recovery)(view, runtime_root=runtime_root, index_and_select=False)
         else:
             reference, delta = prepared
             if delta is not None:

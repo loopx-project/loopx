@@ -26,7 +26,7 @@ from ..goals.activation import (
 )
 from ..runtime.effect_client_errors import EffectRuntimeNodeProbeError, node_probe_diagnostic_fields
 from ..runtime.promotion_readiness import ReadinessObservation, observe_legacy_readiness
-from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
+from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision, turn_history_source
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
     resolve_goal_source_runtime_route,
@@ -253,11 +253,14 @@ def collect_status(
             for row in snapshot.records
         ):
             step_sources[current_goal_id] = (path, revision, snapshot.digest)
-        if current_goal_id == goal_filter and replan_agent:
+        # During selection the strict Turn source owns the decode. Only a
+        # standalone status needs a detached lane view for subsequent reads.
+        if source is None and current_goal_id == goal_filter and replan_agent:
             scoped_index = ScopedReplanIndex.from_index(
                 current_goal_id, replan_agent, path, revision, snapshot,
             )
 
+    source = turn_history_source.get() if replan_agent else None
     history_collection = context.collect_status_history(
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -267,6 +270,7 @@ def collect_status(
         activation_state_filter=activation_filter,
         agent_lane_id=agent_lane_id,
         registry=registry,
+        **({"_turn_source": source} if source is not None else {}),
         **({"index_observer": observe_goal_index} if include_presentation_projections or replan_agent else {}),
     )
     history = history_collection.status_history
@@ -352,6 +356,7 @@ def collect_status(
             include_goal_subagent_configuration
         ),
         events_for_goal=rollout_events.events_for_goal,
+        agent_lane_id=agent_lane_id,
     )
     if scoped_index is not None:
         runtime_summaries["run_history"] = ReplanRunHistory(

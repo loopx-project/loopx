@@ -647,7 +647,9 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission !== 'read_only'} />,
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
-      <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} onOpenTaskSession={onOpenTaskSession} readOnly={goalTasksReadOnly(Boolean(bound), directReader, readOnlySession)} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+      <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} onOpenTaskSession={onOpenTaskSession} readOnly={goalTasksReadOnly(Boolean(bound), directReader, readOnlySession)}
+        editContext={machineAvailable && bound?.loopx?.goalId === goalId
+          && (bound.loopx.permission === 'workspace_auto' || bound.loopx.permission === 'full_access') ? bound.id : null} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
       <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot} />
@@ -659,7 +661,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
-      <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
+      <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
     ) },
     { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports
@@ -743,7 +745,9 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         onRenameGoal={rename}
         onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
-          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
+          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl,
+            cadence: { api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread, machineAvailable },
+            onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
         feedback={feedback}
         onClassic={() => switchSurface(false)}

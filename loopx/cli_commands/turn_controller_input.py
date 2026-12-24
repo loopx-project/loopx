@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 import hashlib
 import importlib
 from pathlib import Path
 import sys
-from typing import TYPE_CHECKING
+from typing import Any, cast
 
-if TYPE_CHECKING:
-    from .turn_inspection import FormatSelector, PrintPayload
+FormatSelector = Callable[[argparse.Namespace], str]
+PrintPayload = Callable[[dict[str, Any], str, Callable[[dict[str, Any]], str]], None]
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "effect_runtime_result": ("..control_plane.effect_runtime", "effect_runtime_result"),
@@ -22,8 +24,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "turn_journal_path": ("..control_plane.turn_driver.journal_store", "turn_journal_path"),
     "turn_runtime_artifact_mutation": ("..control_plane.turn_driver.journal_store", "turn_runtime_artifact_mutation"),
     "inspect_loopx_turn_journal": ("..control_plane.turn_driver.recovery", "inspect_loopx_turn_journal"),
-    "FormatSelector": (".turn_inspection", "FormatSelector"),
-    "PrintPayload": (".turn_inspection", "PrintPayload"),
 }
 
 
@@ -61,30 +61,46 @@ def handle_controller_input(
         if not data or len(data) > 4096:
             raise ValueError("Controller input must contain 1 to 4096 UTF-8 bytes")
         text = data.decode("utf-8")
-        registry, runtime_override = _resolve("resolve_goal_command_source")(
+        resolve_source = cast(
+            Callable[[Path, str | None, str], tuple[Path, str | None]],
+            _resolve("resolve_goal_command_source"),
+        )
+        registry, runtime_override = resolve_source(
             registry_path, runtime_root_arg, args.goal_id,
         )
         registry = registry.expanduser().resolve()
-        runtime_root = _resolve("resolve_status_projection_cache_runtime_root")(
+        resolve_runtime = cast(
+            Callable[..., Path],
+            _resolve("resolve_status_projection_cache_runtime_root"),
+        )
+        runtime_root = resolve_runtime(
             registry_path=registry, runtime_root_override=runtime_override,
         )
         subject = {"goal_id": args.goal_id, "agent_id": args.agent_id, "turn_key": args.turn_key}
         source_bytes = registry.read_bytes()
-        inspection = _resolve("inspect_loopx_turn_journal")(
+        inspect_journal = cast(Callable[..., dict[str, Any]], _resolve("inspect_loopx_turn_journal"))
+        inspection = inspect_journal(
             runtime_root, **subject,
             controller_attachment=(registry, args.match_codex_controller_session),
         )
         activation = inspection.get("controller_goal_activation")
-        source_fingerprint = _resolve("goal_activation_source_fingerprint")(
+        fingerprint_fn = cast(Callable[..., str], _resolve("goal_activation_source_fingerprint"))
+        source_fingerprint = fingerprint_fn(
             goal_id=args.goal_id, source_registry=registry, source_bytes=source_bytes,
         )
         if not isinstance(activation, dict) or activation.get("source_fingerprint") != source_fingerprint:
             raise ValueError("The original Goal activation could not be verified")
         if activation.get("state") == "stopped":
             raise ValueError("The original Goal is stopped")
-        path = _resolve("turn_journal_path")(runtime_root, goal_id=args.goal_id, turn_key=args.turn_key)
-        with _resolve("turn_runtime_artifact_mutation")(path):
-            result = _resolve("effect_runtime_result")("turn_journal.controller_input", {
+        journal_path_fn = cast(Callable[..., Path], _resolve("turn_journal_path"))
+        path = journal_path_fn(runtime_root, goal_id=args.goal_id, turn_key=args.turn_key)
+        artifact_mutation = cast(
+            Callable[[Path], AbstractContextManager[object]],
+            _resolve("turn_runtime_artifact_mutation"),
+        )
+        effect_result = cast(Callable[[str, dict[str, Any]], dict[str, Any]], _resolve("effect_runtime_result"))
+        with artifact_mutation(path):
+            result = effect_result("turn_journal.controller_input", {
                 **subject, "runtime_root": str(runtime_root.resolve()),
                 "controller_session_id": args.match_codex_controller_session,
                 "registry_source": {"path": str(registry), "sha256": hashlib.sha256(source_bytes).hexdigest()},

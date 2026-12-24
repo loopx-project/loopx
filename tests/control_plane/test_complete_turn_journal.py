@@ -12,7 +12,7 @@ from loopx.control_plane.turn_driver.journal_store import (
 )
 from loopx.control_plane.turn_driver.turn_journal_runtime import write_turn_journal
 from tests.control_plane.canonical_authority_fixture import (
-    initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos,
+    initialize_canonical_authority, managed_module_sqlite_runtime, read_fixture_todos,
 )
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _run_cli,
@@ -36,9 +36,14 @@ def _journal_plan(contract, *, legacy, goal_ref):
     return plan
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "complete-turn-jrnl-rt-"):
+        yield
+
+
 @pytest.fixture(params=[(provider, legacy) for provider in ("file", "sqlite") for legacy in (False, True)])
-def complete_journal(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def complete_journal(tmp_path, request):
     project, runtime, registry = _write_fixture(tmp_path)
     state = _configure_read_only_todo(project)
     initialize_canonical_authority(runtime, GOAL_ID,

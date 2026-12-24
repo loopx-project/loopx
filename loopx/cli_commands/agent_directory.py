@@ -8,9 +8,10 @@ they get names its own limits instead of implying presence it cannot see.
 
 from __future__ import annotations
 
-import importlib
+from importlib import import_module
+from typing import Any
 
-_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_goal_from_registry": ("..agent_registry", "load_goal_from_registry"),
     "build_peer_agent_directory": ("..control_plane.agents.directory", "build_peer_agent_directory"),
     "explain_agent_routing": ("..control_plane.agents.directory", "explain_agent_routing"),
@@ -24,23 +25,18 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _resolve(name: str) -> object:
-    module_globals = globals()
-    if name in module_globals:
-        return module_globals[name]
-    spec = _LAZY_IMPORTS.get(name)
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
     if spec is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name, attr_name = spec
-    return getattr(importlib.import_module(module_name, __package__), attr_name)
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
 
 
-def __getattr__(name: str) -> object:
-    return _resolve(name)
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_IMPORTS))
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 def register_agent_directory(subparsers, add_format):
@@ -76,7 +72,7 @@ def register_agent_directory(subparsers, add_format):
 
 
 def handle_agent_directory(args, registry_path, runtime_root, print_payload, output_format):
-    goal = _resolve("load_goal_from_registry")(registry_path, args.goal_id)
+    goal = _lazy("load_goal_from_registry")(registry_path, args.goal_id)
     if not goal:
         payload = {
             "ok": False,
@@ -90,22 +86,22 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
         }
         print_payload(payload, output_format(args), render_agent_directory)
         return 1
-    remote_error = _resolve("EffectRuntimeRemoteError")
-    authority_error = _resolve("LocalCoordinationAuthorityUnavailable")
     try:
         if args.routing_for is not None:
             if args.cursor is not None:
                 raise ValueError("--cursor applies only to peer listings")
-            payload = _resolve("explain_agent_routing")(goal, agent_id=args.agent_id, action_kind=args.routing_for)
+            payload = _lazy("explain_agent_routing")(
+                goal, agent_id=args.agent_id, action_kind=args.routing_for
+            )
             print_payload(payload, output_format(args), render_agent_directory)
             return 0
-        status_payload = _resolve("collect_status")(
+        status_payload = _lazy("collect_status")(
             registry_path=registry_path,
             runtime_root_override=str(runtime_root) if runtime_root else args.runtime_root,
-            limit=_resolve("AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK"),
+            limit=_lazy("AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK"),
             goal_id=args.goal_id,
         )
-        payload = _resolve("build_peer_agent_directory")(
+        payload = _lazy("build_peer_agent_directory")(
             status_payload,
             goal_id=args.goal_id,
             caller_agent_id=args.agent_id,
@@ -116,8 +112,8 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
         TypeError,
         OSError,
         KeyError,
-        remote_error,
-        authority_error,
+        _lazy("EffectRuntimeRemoteError"),
+        _lazy("LocalCoordinationAuthorityUnavailable"),
     ) as exc:
         payload = {
             "ok": False,

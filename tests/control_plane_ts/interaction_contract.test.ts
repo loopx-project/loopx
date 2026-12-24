@@ -762,3 +762,26 @@ test("current typed instructions flow into legacy guidance after mode refinement
     assert.equal(Object.hasOwn(guidance, "command"), false);
   }
 });
+
+test("an independent tree uses one acceptance read and cannot cross Goal boundaries", () => {
+  const facts: JsonObject = {...readFacts(), goal_state_file: null, selected_todo: null, required_reads: [],
+    goal_acceptance_tree_present: true};
+  for (const checks of [true, false]) {
+    const reads = projectInteractionRequiredReads({...facts, goal_acceptance_checks_present: checks})
+      .required_reads as JsonObject[];
+    assert.deepEqual(reads.map(read => read.source), ["goal_acceptance"]);
+    const tree = {schema_version: "loopx_goal_acceptance_tree_v0", goal_id: facts.goal_id};
+    const project = (content: JsonObject) => projectInteractionWorkContext({
+      required_reads: reads, source_context: {goal_id: facts.goal_id},
+      source_results: [{command: reads[0].command, content}],
+    }).work_context as JsonObject;
+    const content = {goal_acceptance_contract: {acceptance_tree: tree, ...(checks ? {criteria: []} : {})}};
+    assert.equal(project(content).complete, true);
+    for (const failure of [{...content, ok: false}, {goal_acceptance_contract: {}},
+      {goal_acceptance_contract: {...content.goal_acceptance_contract, acceptance_tree: {...tree, goal_id: "other"}}}]) {
+      const rejected = project(failure);
+      assert.equal(rejected.complete, false);
+      assert.equal(rejected.sources, undefined);
+    }
+  }
+});
