@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import subprocess
 import sys
 from collections.abc import Callable
@@ -15,13 +16,107 @@ FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
-def __getattr__(name: str) -> Any:
-    if name == "build_premerge_validation_gate":
-        from ..canary.premerge import build_premerge_validation_gate
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "verify_change_quality_receipt": (
+        "loopx.capabilities.change_quality.receipt",
+        "verify_change_quality_receipt",
+    ),
+    "build_catalog_canary_coverage_audit": (
+        "loopx.canary.planner",
+        "build_catalog_canary_coverage_audit",
+    ),
+    "build_catalog_canary_plan": ("loopx.canary.planner", "build_catalog_canary_plan"),
+    "build_catalog_canary_profiles": ("loopx.canary.planner", "build_catalog_canary_profiles"),
+    "build_quality_surface_catalog_audit": (
+        "loopx.canary.planner",
+        "build_quality_surface_catalog_audit",
+    ),
+    "render_catalog_canary_coverage_audit_markdown": (
+        "loopx.canary.planner",
+        "render_catalog_canary_coverage_audit_markdown",
+    ),
+    "render_catalog_canary_plan_markdown": (
+        "loopx.canary.planner",
+        "render_catalog_canary_plan_markdown",
+    ),
+    "render_catalog_canary_profiles_markdown": (
+        "loopx.canary.planner",
+        "render_catalog_canary_profiles_markdown",
+    ),
+    "resolve_canary_catalog_path": ("loopx.canary.planner", "resolve_canary_catalog_path"),
+    "render_quality_surface_catalog_audit_markdown": (
+        "loopx.canary.quality_surface_catalog",
+        "render_quality_surface_catalog_audit_markdown",
+    ),
+    "PREMERGE_TIERS": ("loopx.canary.premerge", "PREMERGE_TIERS"),
+    "apply_change_quality_verification": (
+        "loopx.canary.premerge",
+        "apply_change_quality_verification",
+    ),
+    "build_premerge_validation_gate": (
+        "loopx.canary.premerge",
+        "build_premerge_validation_gate",
+    ),
+    "render_premerge_validation_gate_markdown": (
+        "loopx.canary.premerge",
+        "render_premerge_validation_gate_markdown",
+    ),
+    "build_canary_smoke_suite_profiles": (
+        "loopx.canary.runner",
+        "build_canary_smoke_suite_profiles",
+    ),
+    "build_canary_smoke_suite_run": ("loopx.canary.runner", "build_canary_smoke_suite_run"),
+    "build_catalog_canary_run": ("loopx.canary.runner", "build_catalog_canary_run"),
+    "render_canary_smoke_suite_profiles_markdown": (
+        "loopx.canary.runner",
+        "render_canary_smoke_suite_profiles_markdown",
+    ),
+    "render_canary_smoke_suite_run_markdown": (
+        "loopx.canary.runner",
+        "render_canary_smoke_suite_run_markdown",
+    ),
+    "render_catalog_canary_run_markdown": (
+        "loopx.canary.runner",
+        "render_catalog_canary_run_markdown",
+    ),
+    "build_smoke_fleet_health": ("loopx.canary.smoke_health", "build_smoke_fleet_health"),
+    "render_smoke_fleet_health_markdown": (
+        "loopx.canary.smoke_health",
+        "render_smoke_fleet_health_markdown",
+    ),
+    "ProjectRegistryError": (
+        "loopx.control_plane.projects.registry_codec",
+        "ProjectRegistryError",
+    ),
+    "load_registry": ("loopx.control_plane.projects.registry_codec", "load_registry"),
+    "resolve_runtime_root": ("loopx.paths", "resolve_runtime_root"),
+    "build_canary_release_qualification_payload": (
+        "loopx.cli_commands.canary_release_qualification",
+        "build_canary_release_qualification_payload",
+    ),
+    "register_canary_release_qualification_command": (
+        "loopx.cli_commands.canary_release_qualification",
+        "register_canary_release_qualification_command",
+    ),
+}
 
-        globals()[name] = build_premerge_validation_gate
-        return build_premerge_validation_gate
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
 def _resolve_optional_premerge_runtime_root(
@@ -31,8 +126,9 @@ def _resolve_optional_premerge_runtime_root(
 ) -> Path | None:
     """Resolve runtime root for optional premerge advisories without failing on broken registries."""
 
-    from ..control_plane.projects.registry_codec import ProjectRegistryError, load_registry
-    from ..paths import resolve_runtime_root
+    ProjectRegistryError = _lazy("ProjectRegistryError")
+    load_registry = _lazy("load_registry")
+    resolve_runtime_root = _lazy("resolve_runtime_root")
 
     if runtime_root_arg is not None and str(runtime_root_arg) != "":
         try:
@@ -390,8 +486,8 @@ def register_canary_commands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
-    from ..canary.premerge import PREMERGE_TIERS
-    from .canary_release_qualification import register_canary_release_qualification_command
+    PREMERGE_TIERS = _lazy("PREMERGE_TIERS")
+    register_canary_release_qualification_command = _lazy("register_canary_release_qualification_command")
 
     canary_parser = subparsers.add_parser(
         "canary",
@@ -661,44 +757,30 @@ def handle_canary_command(
 ) -> int | None:
     if args.command != "canary":
         return None
-    from ..canary.planner import (
-        build_catalog_canary_coverage_audit,
-        build_catalog_canary_plan,
-        build_catalog_canary_profiles,
-        build_quality_surface_catalog_audit,
-        render_catalog_canary_coverage_audit_markdown,
-        render_catalog_canary_plan_markdown,
-        render_catalog_canary_profiles_markdown,
-        resolve_canary_catalog_path,
-    )
-    from ..canary.premerge import (
-        apply_change_quality_verification,
-        render_premerge_validation_gate_markdown,
-    )
-    from ..canary.quality_surface_catalog import (
-        render_quality_surface_catalog_audit_markdown,
-    )
-    from ..canary.runner import (
-        build_canary_smoke_suite_profiles,
-        build_canary_smoke_suite_run,
-        build_catalog_canary_run,
-        render_canary_smoke_suite_profiles_markdown,
-        render_canary_smoke_suite_run_markdown,
-        render_catalog_canary_run_markdown,
-    )
-    from ..canary.smoke_health import (
-        build_smoke_fleet_health,
-        render_smoke_fleet_health_markdown,
-    )
-    from ..capabilities.change_quality.receipt import verify_change_quality_receipt
-    from ..control_plane.projects.registry_codec import load_registry
-    from ..paths import resolve_runtime_root
-    from .canary_release_qualification import build_canary_release_qualification_payload
-
-    build_premerge_gate = (
-        globals().get("build_premerge_validation_gate")
-        or __getattr__("build_premerge_validation_gate")
-    )
+    build_catalog_canary_coverage_audit = _lazy("build_catalog_canary_coverage_audit")
+    build_catalog_canary_plan = _lazy("build_catalog_canary_plan")
+    build_catalog_canary_profiles = _lazy("build_catalog_canary_profiles")
+    build_quality_surface_catalog_audit = _lazy("build_quality_surface_catalog_audit")
+    render_catalog_canary_coverage_audit_markdown = _lazy("render_catalog_canary_coverage_audit_markdown")
+    render_catalog_canary_plan_markdown = _lazy("render_catalog_canary_plan_markdown")
+    render_catalog_canary_profiles_markdown = _lazy("render_catalog_canary_profiles_markdown")
+    resolve_canary_catalog_path = _lazy("resolve_canary_catalog_path")
+    apply_change_quality_verification = _lazy("apply_change_quality_verification")
+    render_premerge_validation_gate_markdown = _lazy("render_premerge_validation_gate_markdown")
+    render_quality_surface_catalog_audit_markdown = _lazy("render_quality_surface_catalog_audit_markdown")
+    build_canary_smoke_suite_profiles = _lazy("build_canary_smoke_suite_profiles")
+    build_canary_smoke_suite_run = _lazy("build_canary_smoke_suite_run")
+    build_catalog_canary_run = _lazy("build_catalog_canary_run")
+    render_canary_smoke_suite_profiles_markdown = _lazy("render_canary_smoke_suite_profiles_markdown")
+    render_canary_smoke_suite_run_markdown = _lazy("render_canary_smoke_suite_run_markdown")
+    render_catalog_canary_run_markdown = _lazy("render_catalog_canary_run_markdown")
+    build_smoke_fleet_health = _lazy("build_smoke_fleet_health")
+    render_smoke_fleet_health_markdown = _lazy("render_smoke_fleet_health_markdown")
+    verify_change_quality_receipt = _lazy("verify_change_quality_receipt")
+    load_registry = _lazy("load_registry")
+    resolve_runtime_root = _lazy("resolve_runtime_root")
+    build_canary_release_qualification_payload = _lazy("build_canary_release_qualification_payload")
+    build_premerge_gate = _lazy("build_premerge_validation_gate")
     if args.canary_command == "profiles":
         payload = build_catalog_canary_profiles(catalog_path=args.catalog)
         renderer = render_catalog_canary_profiles_markdown
