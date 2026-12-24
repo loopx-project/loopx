@@ -26,13 +26,20 @@ from loopx.cli_commands.spend_ceiling_turn import (
     host_launch_bound_from_args,
     settle_or_release_turn_spend,
 )
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
 
 GOAL_ID = "loopx-turn-fixture"
 AGENT_ID = "codex-fixture"
 TURN_ID = "spend-launch-fixture"
 ENTRY_ID = "host-entry-fixture"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "spend-ceiling-turn-host-launch-runtime"):
+        yield
 
 VALIDATION_SCRIPT = """
 import json
@@ -262,8 +269,6 @@ def _reservations(runtime: Path) -> list[dict]:
 def test_hard_ceiling_refuses_an_operator_estimate_before_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -291,8 +296,6 @@ def test_hard_ceiling_refuses_an_operator_estimate_before_launch(
 def test_standalone_host_budget_requires_the_spend_guard_before_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -321,8 +324,6 @@ def test_standalone_host_budget_requires_the_spend_guard_before_launch(
 def test_hard_ceiling_refuses_a_host_without_a_capability_declaration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -348,8 +349,6 @@ def test_hard_ceiling_refuses_a_host_without_a_capability_declaration(
 def test_hard_ceiling_refuses_a_declaration_for_another_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -376,8 +375,6 @@ def test_hard_ceiling_refuses_a_declaration_for_another_command(
 def test_hard_ceiling_refuses_a_request_above_the_declared_ceiling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -403,8 +400,6 @@ def test_hard_ceiling_refuses_a_request_above_the_declared_ceiling(
 def test_hard_ceiling_refuses_an_inline_host_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -431,8 +426,6 @@ def test_hard_ceiling_refuses_an_inline_host_command(
 def test_hard_ceiling_admits_the_launcher_bound_and_requires_readback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -463,8 +456,6 @@ def test_hard_ceiling_admits_the_launcher_bound_and_requires_readback(
 def test_hard_ceiling_replay_refuses_a_larger_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -516,8 +507,6 @@ def test_hard_ceiling_replay_refuses_a_larger_budget(
 def test_hard_ceiling_refuses_a_replay_of_a_released_hold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -582,8 +571,6 @@ def test_unconfigured_guard_keeps_the_unguarded_result_wire(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """Without a bound, the Host result keeps the pre-guard field set."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     capture = project / "host-request.json"
 
@@ -603,8 +590,6 @@ def test_unconfigured_guard_rejects_a_null_bound_readback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """A null readback is still an unsupported field for an unbound launch."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     capture = project / "host-request.json"
 
@@ -624,8 +609,6 @@ def test_unconfigured_guard_rejects_a_null_bound_readback(
 def test_hard_ceiling_rejects_a_nonmatching_host_readback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -647,8 +630,6 @@ def test_hard_ceiling_rejects_a_nonmatching_host_readback(
 def test_hard_ceiling_without_host_readback_keeps_the_hold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -717,8 +698,6 @@ def test_hard_ceiling_keeps_the_hold_when_usage_lands_without_the_readback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """A visible usage row cannot settle a launch whose bound was unproven."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -775,8 +754,6 @@ def test_hard_ceiling_keeps_the_hold_when_a_failed_host_still_spent(
     failure stage before any readback fact exists, so settlement must keep the
     reservation instead of grading the visible usage as a completed launch.
     """
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -825,8 +802,6 @@ def test_hard_ceiling_keeps_the_hold_when_a_wrong_readback_lands_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """A mismatched echo is rejected even when the usage row is complete."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -847,8 +822,6 @@ def test_hard_ceiling_settles_when_usage_and_readback_are_both_present(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """The same usage row settles once the bound readback validates."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -873,8 +846,6 @@ def test_hard_ceiling_settles_when_usage_and_readback_are_both_present(
 def test_soft_ceiling_keeps_the_operator_estimate_advisory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="soft")
     capture = project / "host-request.json"
@@ -901,8 +872,6 @@ def test_hard_ceiling_resolves_the_launcher_the_host_will_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """A bare name means the Host's working directory, not the CLI's."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -942,8 +911,6 @@ def test_hard_ceiling_runs_the_launcher_found_on_the_project_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """An absolute PATH entry selects the same declared launcher in both."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard")
     capture = project / "host-request.json"
@@ -978,8 +945,6 @@ def test_pending_soft_admission_cannot_launch_after_policy_turns_hard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """A hold admitted under a soft rule cannot launch after rules turn hard."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     first = _configure_rule(runtime, mode="soft", amount=1000)
     admission = admit_turn_spend(
@@ -1026,8 +991,6 @@ def test_unchanged_soft_admission_issues_one_launch_across_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """An unchanged policy still launches once and refuses a second process."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="soft", amount=1000)
     admission = admit_turn_spend(
@@ -1132,8 +1095,6 @@ def test_a_measured_breach_disqualifies_the_launcher_until_requalified(
     still has 88 tokens of headroom, so only the launcher disqualification can
     stop it. The Host must not start until the owner records evidence.
     """
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -1192,8 +1153,6 @@ def test_a_launcher_settling_inside_its_bound_needs_no_requalification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """The 12-token per-launch declaration is a control, not a breach."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
@@ -1225,8 +1184,6 @@ def test_a_pending_permit_is_refused_after_its_launcher_breaches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """A permit admitted before the breach cannot dispatch after it."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"

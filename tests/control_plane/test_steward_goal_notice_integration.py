@@ -4,10 +4,17 @@ import subprocess
 import sys
 
 import pytest
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.capabilities.manager_context.goal_notice import synthesize_goal_notice
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "steward-goal-notice-runtime"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -19,7 +26,6 @@ def test_notice_continuation_revision_batches_without_weakening_freshness(tmp_pa
     from loopx.control_plane import effect_runtime
     from loopx.todos import list_goal_todos
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     for index in range(count):
         result = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
@@ -147,7 +153,6 @@ def test_notice_freshness_tracks_selected_facts_not_independent_work(tmp_path, m
     from loopx.todos import list_goal_todos
     from tests.extensions.test_lark_goal_channel import GOAL_ID, _fake_runner, _gate_test_binding
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     def todo(*args):
         result = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
