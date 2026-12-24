@@ -552,3 +552,18 @@ def test_pro_slot_selection_rejects_missing_slot_out_of_range_used_pct_and_round
     exact_res = select_best_local_pro_slot(exact_pool, min_remaining_pct=40.0)
     assert exact_res["selected_slot"] == "edge_exact"
     assert exact_res["headroom_sufficient"] is True
+
+    # 4. Invalid min_remaining_pct (bool, negative, >100, NaN) raises ValueError fail-closed.
+    for bad_pct in (True, False, -5.0, 105.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="min_remaining_pct"):
+            select_best_local_pro_slot(exact_pool, min_remaining_pct=bad_pct)  # type: ignore[arg-type]
+
+    # 5. Explicit invalid max_stride_turns (0, -4, True) fails closed with invalid_max_stride_turns
+    #    instead of silently falling back to DEFAULT_MAX_STRIDE_TURNS.
+    for bad_max in (0, -4, True, "bad"):
+        req = _base_request(factor_name="stride")
+        req["factor_params"]["max_stride_turns"] = bad_max
+        out = evaluate_abba_preflight(req)
+        assert out["preflight_passed"] is False
+        assert out["formal_claim_eligible"] is False
+        assert "invalid_max_stride_turns" in out["blockers"]

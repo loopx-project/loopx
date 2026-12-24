@@ -114,6 +114,9 @@ def select_best_local_pro_slot(
     Ignores free-tier, unavailable, or limit-reached slots. Never inspects or
     serializes credentials, emails, account IDs, or local file paths.
     """
+    min_pct = _finite_float(min_remaining_pct)
+    if min_pct is None or min_pct < 0.0 or min_pct > 100.0:
+        raise ValueError("min_remaining_pct must be a finite number in [0, 100]")
     candidates: list[tuple[float, dict[str, Any]]] = []
     inspected: list[dict[str, Any]] = []
     pro_reset_epochs: list[int] = []
@@ -171,11 +174,11 @@ def select_best_local_pro_slot(
     meets_headroom = (
         best is not None
         and best_raw_remaining is not None
-        and best_raw_remaining >= float(min_remaining_pct)
+        and best_raw_remaining >= min_pct
     )
 
     return {
-        "min_pro_remaining_pct": float(min_remaining_pct),
+        "min_pro_remaining_pct": min_pct,
         "selected_slot": best["slot"] if meets_headroom and best is not None else None,
         "best_observed_pro_slot": best["slot"] if best is not None else None,
         "best_observed_pro_remaining_pct": best["remaining_pct"] if best is not None else None,
@@ -388,7 +391,16 @@ def _check_factor_specific_readiness(
     elif factor_name == "stride":
         base_stride = _positive_int(factor_params.get("base_stride_turns"))
         treat_stride = _positive_int(factor_params.get("treatment_stride_turns"))
-        max_stride = _positive_int(factor_params.get("max_stride_turns")) or DEFAULT_MAX_STRIDE_TURNS
+        raw_max_stride = factor_params.get("max_stride_turns")
+        if raw_max_stride is None:
+            max_stride = DEFAULT_MAX_STRIDE_TURNS
+        else:
+            parsed_max_stride = _positive_int(raw_max_stride)
+            if parsed_max_stride is None:
+                blockers.append("invalid_max_stride_turns")
+                max_stride = DEFAULT_MAX_STRIDE_TURNS
+            else:
+                max_stride = parsed_max_stride
         a_cfg = _as_mapping(baseline_arm.get("factor_config"))
         b_cfg = _as_mapping(treatment_arm.get("factor_config"))
         arm_base_stride = _positive_int(a_cfg.get("stride"))
