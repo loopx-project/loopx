@@ -399,13 +399,22 @@ def _extract_hardening_fields(
         raw_paired_eligible = point_metadata.get("paired_eligible")
     if raw_paired_eligible is None:
         raw_paired_eligible = paired_eligibility.get("paired_eligible")
-    paired_eligible = True if raw_paired_eligible is None else bool(raw_paired_eligible)
+    invalid_paired_eligible = False
+    if raw_paired_eligible is None:
+        paired_eligible = True
+    elif isinstance(raw_paired_eligible, bool):
+        paired_eligible = raw_paired_eligible
+    else:
+        paired_eligible = False
+        invalid_paired_eligible = True
 
     paired_ineligible_reason = _as_optional_str(
         verified.get("paired_ineligible_reason")
         or point_metadata.get("paired_ineligible_reason")
         or paired_eligibility.get("paired_ineligible_reason")
     )
+    if invalid_paired_eligible and paired_ineligible_reason is None:
+        paired_ineligible_reason = "invalid_paired_eligible_type"
     if paired_ineligible_reason is not None and paired_eligible:
         paired_eligible = False
 
@@ -597,14 +606,20 @@ def audit_sidecar_qualification(
     )
 
     raw_eligible = payload.get("paired_eligible")
+    if raw_eligible is not None and not isinstance(raw_eligible, bool):
+        raise ValueError("Sidecar qualification paired_eligible must be a JSON boolean")
+    explicit_reason = _as_optional_str(payload.get("paired_ineligible_reason"))
     all_cases_passed = cases_ok is not None and cases_total is not None and cases_total > 0 and cases_ok >= cases_total
     score_matches_prior = total_score is not None and prior_score is not None and total_score == prior_score
     saturated = (raw_eligible is False) or (all_cases_passed and score_matches_prior)
-    paired_eligible = False if saturated else (True if raw_eligible is None else bool(raw_eligible))
+    paired_eligible = (
+        False
+        if (saturated or explicit_reason is not None)
+        else (True if raw_eligible is None else raw_eligible)
+    )
 
     ineligible_reason: str | None = None
     if not paired_eligible:
-        explicit_reason = _as_optional_str(payload.get("paired_ineligible_reason"))
         if explicit_reason is not None:
             ineligible_reason = explicit_reason
         elif all_cases_passed and score_matches_prior:

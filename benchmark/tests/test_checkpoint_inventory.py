@@ -785,3 +785,95 @@ def test_missing_active_compute_seconds_requires_reseal_while_recorded_zero_is_r
             ),
         )
         assert ci_mod.main(["--bundle", str(bad_dir), "--fail-on-reseal-needed"]) == 3
+
+
+def test_sidecar_qualification_rejects_non_boolean_paired_eligible_string(tmp_path: Path) -> None:
+    # 1. JSON boolean false preserves paired_eligible=False and explicit reason="excluded".
+    valid_false = tmp_path / "valid_false.json"
+    valid_false.write_text(
+        json.dumps(
+            {
+                "CASES_OK": 38,
+                "CASES_TOTAL": 50,
+                "TOTAL_SCORE": 1520,
+                "prior": 2154,
+                "paired_eligible": False,
+                "paired_ineligible_reason": "excluded",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_rec = audit_sidecar_qualification(valid_false, root=tmp_path)
+    assert ok_rec.paired_eligible is False
+    assert ok_rec.ineligible_reason == "excluded"
+
+    # 2. String "false" MUST NOT be coerced to True by bool("false"); API & CLI fail closed.
+    str_false = tmp_path / "str_false.json"
+    str_false.write_text(
+        json.dumps(
+            {
+                "CASES_OK": 38,
+                "CASES_TOTAL": 50,
+                "TOTAL_SCORE": 1520,
+                "prior": 2154,
+                "paired_eligible": "false",
+                "paired_ineligible_reason": "excluded",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="paired_eligible must be a JSON boolean"):
+        audit_sidecar_qualification(str_false, root=tmp_path)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.checkpoint_inventory",
+            "--qualification-json",
+            str(str_false),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "paired_eligible must be a JSON boolean" in proc.stderr
+
+    # 3. Non-boolean paired_eligible in bundle manifest also fails closed as ineligible.
+    bad_bundle = tmp_path / "bad-bool-bundle" / "bundle"
+    bad_bundle.mkdir(parents=True)
+    rec = audit_checkpoint_bundle(
+        bad_bundle,
+        root=tmp_path,
+        verify_fn=lambda _p: {
+            "ok": True,
+            "integrity_verified": True,
+            "entity_archive_verified": True,
+            "checkpoint_sha256": _sha256("bad-bool-ckpt"),
+            "task_id": "vliw_kernel_optimization",
+            "stage": "mid_plateau",
+            "score": 1108.0,
+            "turn_id": "t25",
+            "seq": 25,
+            "visible_history_sha256": _sha256("bad-bool-hist"),
+            "workspace_file_count": 4,
+            "settled_effect_ids": ["e1"],
+            "dead_end_fingerprints": [],
+            "manifest": {
+                "point_metadata": {
+                    "native_session": {"tool_schema_sha256": _sha256("t")},
+                    "score_receipt": {"frozen_judge_digest": _sha256("j")},
+                    "active_compute_seconds": 100.0,
+                    "paired_eligibility": {
+                        "paired_eligible": "false",
+                        "paired_ineligible_reason": "excluded",
+                    },
+                },
+                "artifact_witness": {"external_state": []},
+            },
+        },
+    )
+    assert rec.paired_eligible is False
+    assert rec.paired_ineligible_reason == "excluded"
+    assert rec.readiness_status == "ineligible_saturated"
