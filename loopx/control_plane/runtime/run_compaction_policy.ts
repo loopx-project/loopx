@@ -324,6 +324,18 @@ export function compactRunFieldsBatch(
   return result;
 }
 
+const MAX_COMPACT_RUN_FIELDS_BATCH_ITEMS = 512;
+const DEFAULT_COMPACT_RUN_FIELDS = [
+  "vision_checkpoint",
+  "monitor_target",
+  "monitor_event",
+  "human_reward",
+  "operator_gate",
+  "replan_ack_feedback",
+  "operator_gate_resume_contract",
+  "controller_readiness",
+] as const;
+
 export function evaluateRunCompactionPolicy(params: JsonObject): JsonObject {
   if (!isRecord(params) || params.schema_version !== RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA) {
     throw new EffectRuntimeRequestError(
@@ -366,17 +378,26 @@ export function evaluateRunCompactionPolicy(params: JsonObject): JsonObject {
       }
       const includeList = Array.isArray(params.include_fields)
         ? params.include_fields.filter((item): item is string => typeof item === "string")
-        : [
-            "vision_checkpoint",
-            "monitor_target",
-            "monitor_event",
-            "human_reward",
-            "operator_gate",
-            "replan_ack_feedback",
-            "operator_gate_resume_contract",
-            "controller_readiness",
-          ];
+        : [...DEFAULT_COMPACT_RUN_FIELDS];
       result = compactRunFieldsBatch(params.run, new Set(includeList));
+      break;
+    }
+    case "compact_run_fields_batch": {
+      const rawItems = params.items;
+      if (!Array.isArray(rawItems) || rawItems.length > MAX_COMPACT_RUN_FIELDS_BATCH_ITEMS) {
+        throw new EffectRuntimeRequestError("compact_run_fields_batch requires a bounded items list");
+      }
+      const results: JsonObject[] = [];
+      for (const rawItem of rawItems) {
+        if (!isRecord(rawItem) || !isRecord(rawItem.run)) {
+          throw new EffectRuntimeRequestError("compact_run_fields_batch item requires run object");
+        }
+        const includeList = Array.isArray(rawItem.include_fields)
+          ? rawItem.include_fields.filter((item): item is string => typeof item === "string")
+          : [...DEFAULT_COMPACT_RUN_FIELDS];
+        results.push(compactRunFieldsBatch(rawItem.run, new Set(includeList)));
+      }
+      result = results;
       break;
     }
     default:

@@ -246,3 +246,68 @@ test("runtime.run_compaction.project handler batches fields and fails closed on 
     EffectRuntimeRequestError,
   );
 });
+
+test("runtime.run_compaction.project compact_run_fields_batch matches single calls and fails closed", () => {
+  const runA = {
+    vision_checkpoint: {
+      schema_version: "vision_checkpoint_v0",
+      required: true,
+      satisfied: false,
+      decision: "missing_required",
+      delivery_boundary: "semantic_closeout",
+      triggers: [{kind: "material_delivery_outcome", delivery_outcome: "outcome_progress"}],
+      required_resolution: ["write_vision_patch"],
+      acceptance_gaps: [{kind: "vision_outcome_checkpoint_required", reason_code: "final_outcome_checkpoint_incomplete"}],
+    },
+    human_reward: {score: 9, feedback: "good", verdict: "accepted", recorded_at: "2026-12-24T00:00:00Z"},
+  };
+  const runB = {
+    classification: "quota_monitor_poll",
+    monitor_poll: {todo_id: "todo_1", target_key: "watch-1", material_change: false, no_change_count: 1},
+  };
+  const singleA = evaluateRunCompactionPolicy({
+    schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+    operation: "compact_run_fields",
+    run: runA,
+    include_fields: ["vision_checkpoint", "human_reward"],
+  }).result;
+  const singleB = evaluateRunCompactionPolicy({
+    schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+    operation: "compact_run_fields",
+    run: runB,
+    include_fields: ["monitor_target", "monitor_event"],
+  }).result;
+  const batched = evaluateRunCompactionPolicy({
+    schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+    operation: "compact_run_fields_batch",
+    items: [
+      {run: runA, include_fields: ["vision_checkpoint", "human_reward"]},
+      {run: runB, include_fields: ["monitor_target", "monitor_event"]},
+    ],
+  }).result;
+  assert.deepEqual(batched, [singleA, singleB]);
+  assert.deepEqual(
+    evaluateRunCompactionPolicy({
+      schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+      operation: "compact_run_fields_batch",
+      items: [],
+    }).result,
+    [],
+  );
+  assert.throws(
+    () => evaluateRunCompactionPolicy({
+      schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+      operation: "compact_run_fields_batch",
+      items: [{run: "not-an-object"}],
+    }),
+    EffectRuntimeRequestError,
+  );
+  assert.throws(
+    () => evaluateRunCompactionPolicy({
+      schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+      operation: "compact_run_fields_batch",
+      items: Array.from({length: 513}, () => ({run: {}})),
+    }),
+    EffectRuntimeRequestError,
+  );
+});

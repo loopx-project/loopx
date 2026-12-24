@@ -1,15 +1,29 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
 
 from ..effect_runtime import effect_runtime_result
+from .json_clone import clone_json_value
 
 RUNTIME_RUN_COMPACTION_METHOD = "runtime.run_compaction.project"
 RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA = "runtime_run_compaction_request_v0"
 RUNTIME_RUN_COMPACTION_RESULT_SCHEMA = "runtime_run_compaction_result_v0"
+_MAX_BATCH_ITEMS = 512
+_SUBOBJECT_ONLY_FIELDS = frozenset({
+    "vision_checkpoint",
+    "human_reward",
+    "operator_gate",
+    "operator_gate_resume_contract",
+    "controller_readiness",
+})
+_batch_fields_cache: ContextVar[dict[tuple[int, tuple[str, ...]], dict[str, Any]] | None] = ContextVar(
+    "run_compaction_batch_fields_cache", default=None,
+)
 
 RUN_BASE_COMPACT_FIELDS = (
     "generated_at",
@@ -104,6 +118,96 @@ def _call_policy(operation: str, payload: dict[str, Any]) -> dict[str, Any] | No
     return cast(dict[str, Any], result) if isinstance(result, dict) else None
 
 
+def _batch_fields_for_run(
+    run: Mapping[str, Any],
+    *,
+    use_default_reward: bool = True,
+    use_default_gate: bool = True,
+    use_default_resume: bool = True,
+    use_default_readiness: bool = True,
+) -> list[str]:
+    fields: list[str] = []
+    if isinstance(run.get("vision_checkpoint"), dict):
+        fields.append("vision_checkpoint")
+    if str(run.get("classification") or "") == "quota_monitor_poll":
+        fields.append("monitor_target")
+    if run.get("classification") == "quota_monitor_poll":
+        fields.append("monitor_event")
+    if isinstance(run.get("autonomous_replan_noop"), dict):
+        fields.append("replan_ack_feedback")
+    if use_default_reward and isinstance(run.get("human_reward"), dict):
+        fields.append("human_reward")
+    if use_default_gate and isinstance(run.get("operator_gate"), dict):
+        fields.append("operator_gate")
+    if use_default_resume and isinstance(run.get("operator_gate_resume_contract"), dict):
+        fields.append("operator_gate_resume_contract")
+    if use_default_readiness and isinstance(run.get("controller_readiness"), dict):
+        fields.append("controller_readiness")
+    return fields
+
+
+def _wire_run_for_fields(run: Mapping[str, Any], include_fields: list[str]) -> dict[str, Any]:
+    if include_fields and all(field in _SUBOBJECT_ONLY_FIELDS for field in include_fields):
+        return {field: _wire_value(run[field]) for field in include_fields if field in run}
+    return cast(dict[str, Any], _wire_value(run))
+
+
+def _call_batch_policy(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    response = effect_runtime_result(
+        RUNTIME_RUN_COMPACTION_METHOD,
+        {
+            "schema_version": RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+            "operation": "compact_run_fields_batch",
+            "items": items,
+        },
+    )
+    if (
+        not isinstance(response, Mapping)
+        or response.get("schema_version") != RUNTIME_RUN_COMPACTION_RESULT_SCHEMA
+        or not isinstance(response.get("result"), list)
+        or len(response["result"]) != len(items)
+    ):
+        raise RuntimeError("TypeScript runtime.run_compaction.project returned an invalid batch response")
+    return [cast(dict[str, Any], item) if isinstance(item, dict) else {} for item in response["result"]]
+
+
+@contextmanager
+def run_compaction_scope(runs: Iterable[Mapping[str, Any]]) -> Iterator[None]:
+    """Prefetch compact_run_fields for distinct runs in one TS IPC call per chunk."""
+    retained_refs: list[Mapping[str, Any]] = []
+    pending: list[tuple[tuple[int, tuple[str, ...]], Mapping[str, Any], list[str]]] = []
+    seen: set[tuple[int, tuple[str, ...]]] = set()
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        fields = _batch_fields_for_run(run)
+        if not fields:
+            continue
+        key = (id(run), tuple(fields))
+        if key in seen:
+            continue
+        seen.add(key)
+        retained_refs.append(run)
+        pending.append((key, run, fields))
+    cache: dict[tuple[int, tuple[str, ...]], dict[str, Any]] = {}
+    if len(pending) >= 2:
+        for start in range(0, len(pending), _MAX_BATCH_ITEMS):
+            chunk = pending[start : start + _MAX_BATCH_ITEMS]
+            wire_items = [
+                {"run": _wire_run_for_fields(run, fields), "include_fields": fields}
+                for _, run, fields in chunk
+            ]
+            results = _call_batch_policy(wire_items)
+            for (key, _, _), compacted in zip(chunk, results, strict=True):
+                cache[key] = compacted
+    token = _batch_fields_cache.set(cache)
+    try:
+        yield
+    finally:
+        _batch_fields_cache.reset(token)
+        retained_refs.clear()
+
+
 def compact_human_reward(reward: Any) -> dict[str, Any] | None:
     if not isinstance(reward, dict):
         return None
@@ -185,33 +289,27 @@ def compact_run_base(
     )
     use_default_readiness = compact_controller_readiness is globals()["compact_controller_readiness"]
 
-    batch_fields: list[str] = []
-    if isinstance(run.get("vision_checkpoint"), dict):
-        batch_fields.append("vision_checkpoint")
-    if str(run.get("classification") or "") == "quota_monitor_poll":
-        batch_fields.append("monitor_target")
-    if run.get("classification") == "quota_monitor_poll":
-        batch_fields.append("monitor_event")
-    if isinstance(run.get("autonomous_replan_noop"), dict):
-        batch_fields.append("replan_ack_feedback")
-    if use_default_reward and isinstance(run.get("human_reward"), dict):
-        batch_fields.append("human_reward")
-    if use_default_gate and isinstance(run.get("operator_gate"), dict):
-        batch_fields.append("operator_gate")
-    if use_default_resume and isinstance(run.get("operator_gate_resume_contract"), dict):
-        batch_fields.append("operator_gate_resume_contract")
-    if use_default_readiness and isinstance(run.get("controller_readiness"), dict):
-        batch_fields.append("controller_readiness")
-
-    batched: dict[str, Any] = (
-        _call_policy(
-            "compact_run_fields",
-            {"run": _wire_value(run), "include_fields": batch_fields},
-        )
-        or {}
-        if batch_fields
-        else {}
+    batch_fields = _batch_fields_for_run(
+        run,
+        use_default_reward=use_default_reward,
+        use_default_gate=use_default_gate,
+        use_default_resume=use_default_resume,
+        use_default_readiness=use_default_readiness,
     )
+    batched: dict[str, Any] = {}
+    if batch_fields:
+        scope_cache = _batch_fields_cache.get()
+        cache_key = (id(run), tuple(batch_fields))
+        if scope_cache is not None and cache_key in scope_cache:
+            batched = cast(dict[str, Any], clone_json_value(scope_cache[cache_key]))
+        else:
+            batched = (
+                _call_policy(
+                    "compact_run_fields",
+                    {"run": _wire_run_for_fields(run, batch_fields), "include_fields": batch_fields},
+                )
+                or {}
+            )
     for field_name in ("vision_checkpoint", "monitor_target", "monitor_event"):
         if field_name in batched:
             compact[field_name] = batched[field_name]
