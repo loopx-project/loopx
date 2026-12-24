@@ -14,6 +14,8 @@ the rest of the project-local control-plane state.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,10 +42,15 @@ def receipt_path_for_goal(goal: dict[str, Any], state_path: Path | None) -> Path
     if directory is None:
         return None
     goal_id = str(goal.get("id") or "").strip()
-    if not goal_id:
+    if not goal_id or "\x00" in goal_id:
         return None
     safe = goal_id.replace("/", "_").replace("\\", "_")
     return directory / f"{safe}.json"
+
+
+def _require_regular_receipt_path(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("host poll receipt path must be a regular file")
 
 
 def record_host_poll_receipt(
@@ -83,6 +90,9 @@ def _record_host_poll_receipt(
     decision: dict[str, Any], poll_count: int | None, now: datetime | None,
     worker_observation: object,
 ) -> dict[str, Any]:
+    _require_regular_receipt_path(path)
+    if poll_count is not None and (isinstance(poll_count, bool) or not isinstance(poll_count, int) or poll_count < 0):
+        raise ValueError("host poll receipt poll_count must be a non-negative integer")
     observation = read_host_poll_receipt_observation(path, expected_goal_id=str(goal.get("id") or ""))
     if (observation["read_status"] == "unreadable"
             and not isinstance(worker_observation, dict)):
@@ -228,12 +238,36 @@ def read_host_poll_receipt_observation(
 
     if path is None:
         return {"read_status": "missing", "receipt": None}
+    if path.is_symlink():
+        return {"read_status": "unreadable", "receipt": None}
+    if not path.exists():
+        return {"read_status": "missing", "receipt": None}
+    if not path.is_file():
+        return {"read_status": "unreadable", "receipt": None}
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        descriptor = os.open(path, flags)
     except FileNotFoundError:
         return {"read_status": "missing", "receipt": None}
+    except OSError:
+        return {"read_status": "unreadable", "receipt": None}
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return {"read_status": "unreadable", "receipt": None}
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            raw = handle.read()
+        payload = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {"read_status": "unreadable", "receipt": None}
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
     if not isinstance(payload, dict):
         return {"read_status": "unreadable", "receipt": None}
     if payload.get("schema_version") != HOST_POLL_RECEIPT_SCHEMA_VERSION:

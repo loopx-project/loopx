@@ -367,3 +367,85 @@ def test_worker_observation_never_reuses_a_changed_source_or_scope(tmp_path, cha
     assert read_host_worker_observations(materialized, state, registry_goal_digest=goal_registry_digest(materialized),
         source_goal_observation_digest=digest, runtime_root=runtime) == {
         "goal_id": "goal-1", "read_status": "stale", "rows": []}
+
+
+def test_host_poll_receipts_fail_closed_on_symlinks_directories_and_invalid_poll_count(
+    tmp_path: Path,
+) -> None:
+    goal, state = {"id": "goal-1"}, tmp_path / "state.md"
+    path = receipt_path_for_goal(goal, state)
+    assert path is not None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside-receipt.json"
+    outside.write_text(
+        json.dumps(
+            {
+                "schema_version": HOST_POLL_RECEIPT_SCHEMA_VERSION,
+                "goal_id": "goal-1",
+                "agent_id": "agent-1",
+                "poll_count": 7,
+                "last_poll_at": "2026-12-24T00:00:00+00:00",
+                "expected_continuation": True,
+                "last_decision_action": "normal_run",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Live symlink must be classified unreadable and refuse both ordinary polls and worker updates.
+    path.symlink_to(outside)
+    assert read_host_poll_receipt_observation(path, expected_goal_id="goal-1") == {
+        "read_status": "unreadable",
+        "receipt": None,
+    }
+    assert read_host_poll_receipt(path) is None
+    assert read_host_worker_observations(goal, state, registry_goal_digest="d", runtime_root=tmp_path) == {
+        "goal_id": "goal-1",
+        "read_status": "unreadable",
+        "rows": [],
+    }
+    for kwargs in ({}, {"worker_observation": {"status": "replan_paused", "obligation_id": "rep-1"}}):
+        with pytest.raises(ValueError, match="regular file"):
+            record_host_poll_receipt(goal, state, agent_id="agent-1", decision=run_now_decision(), **kwargs)
+    assert path.is_symlink() and outside.exists()
+
+    # Dangling symlink must be classified unreadable (never missing) and refuse overwrites.
+    outside.unlink()
+    assert read_host_poll_receipt_observation(path, expected_goal_id="goal-1") == {
+        "read_status": "unreadable",
+        "receipt": None,
+    }
+    assert read_host_worker_observations(goal, state, registry_goal_digest="d", runtime_root=tmp_path) == {
+        "goal_id": "goal-1",
+        "read_status": "unreadable",
+        "rows": [],
+    }
+    for kwargs in ({}, {"worker_observation": {"status": "replan_paused", "obligation_id": "rep-1"}}):
+        with pytest.raises(ValueError, match="regular file"):
+            record_host_poll_receipt(goal, state, agent_id="agent-1", decision=run_now_decision(), **kwargs)
+    assert path.is_symlink()
+    path.unlink()
+
+    # Non-regular directory at receipt path fails closed on read and write.
+    path.mkdir()
+    assert read_host_poll_receipt_observation(path, expected_goal_id="goal-1") == {
+        "read_status": "unreadable",
+        "receipt": None,
+    }
+    with pytest.raises(ValueError, match="regular file"):
+        record_host_poll_receipt(
+            goal, state, agent_id="agent-1", decision=run_now_decision(),
+            worker_observation={"status": "replan_paused", "obligation_id": "rep-1"},
+        )
+    path.rmdir()
+
+    # Invalid poll_count (negative or bool) fails before writing a self-corrupting receipt.
+    for bad_count in (-1, True, False):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            record_host_poll_receipt(
+                goal, state, agent_id="agent-1", decision=run_now_decision(), poll_count=bad_count,
+            )
+    assert not path.exists()
+
+    # Null byte in goal_id returns None cleanly instead of raising later in Path operations.
+    assert receipt_path_for_goal({"id": "bad\x00goal"}, state) is None
