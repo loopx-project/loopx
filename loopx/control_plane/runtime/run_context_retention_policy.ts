@@ -545,6 +545,71 @@ function requireRunsArray(value: unknown): JsonObject[] {
   return out;
 }
 
+function serializeSemanticSelection(
+  selection: SemanticHistorySelection,
+): JsonObject {
+  return {
+    latest_owner_correction_index: selection.latest_owner_correction_index,
+    active_blocked_retry_indexes: [...selection.active_blocked_retry_indexes],
+    qualified_candidate_count: selection.qualified_candidate_count,
+    agents: selection.agents.map((entry) => ({
+      agent_id: entry.agent_id,
+      vision_retired_run_index: entry.vision_retired_run_index,
+      slot_indexes: { ...entry.slot_indexes },
+    })),
+  };
+}
+
+function parseWindowSelectionArgs(params: JsonObject): {
+  readonly limit: number;
+  readonly agentLaneId: string | null;
+  readonly lookback: number;
+  readonly neutralSet: ReadonlySet<string>;
+} {
+  if (typeof params.limit !== "number" || !Number.isInteger(params.limit)) {
+    throw new EffectRuntimeRequestError("limit must be an integer");
+  }
+  let agentLaneId: string | null = null;
+  if (params.agent_lane_id !== undefined && params.agent_lane_id !== null) {
+    if (typeof params.agent_lane_id !== "string") {
+      throw new EffectRuntimeRequestError("agent_lane_id must be a string or null");
+    }
+    agentLaneId = params.agent_lane_id;
+  }
+  let lookback = DEFAULT_AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK;
+  if (params.periodic_lookback !== undefined && params.periodic_lookback !== null) {
+    if (
+      typeof params.periodic_lookback !== "number" ||
+      !Number.isInteger(params.periodic_lookback)
+    ) {
+      throw new EffectRuntimeRequestError("periodic_lookback must be an integer");
+    }
+    lookback = params.periodic_lookback;
+  }
+  let neutralSet = DEFAULT_NEUTRAL_CLASSIFICATIONS;
+  if (
+    params.neutral_classifications !== undefined &&
+    params.neutral_classifications !== null
+  ) {
+    if (!Array.isArray(params.neutral_classifications)) {
+      throw new EffectRuntimeRequestError(
+        "neutral_classifications must be an array of strings",
+      );
+    }
+    const entries: string[] = [];
+    for (const item of params.neutral_classifications) {
+      if (typeof item !== "string") {
+        throw new EffectRuntimeRequestError(
+          "neutral_classifications entries must be strings",
+        );
+      }
+      entries.push(item);
+    }
+    neutralSet = new Set(entries);
+  }
+  return { limit: params.limit, agentLaneId, lookback, neutralSet };
+}
+
 export function evaluateRunContextRetentionPolicy(
   rawParams: JsonObject,
 ): JsonObject {
@@ -579,69 +644,42 @@ export function evaluateRunContextRetentionPolicy(
       return {
         schema_version: RUN_CONTEXT_RETENTION_RESULT_SCHEMA,
         operation,
-        latest_owner_correction_index: selection.latest_owner_correction_index,
-        active_blocked_retry_indexes: [...selection.active_blocked_retry_indexes],
-        qualified_candidate_count: selection.qualified_candidate_count,
-        agents: selection.agents.map((entry) => ({
-          agent_id: entry.agent_id,
-          vision_retired_run_index: entry.vision_retired_run_index,
-          slot_indexes: { ...entry.slot_indexes },
-        })),
+        ...serializeSemanticSelection(selection),
       };
     }
     case "select_latest_runs_window": {
       const runs = requireRunsArray(params.runs);
-      if (typeof params.limit !== "number" || !Number.isInteger(params.limit)) {
-        throw new EffectRuntimeRequestError("limit must be an integer");
-      }
-      let agentLaneId: string | null = null;
-      if (params.agent_lane_id !== undefined && params.agent_lane_id !== null) {
-        if (typeof params.agent_lane_id !== "string") {
-          throw new EffectRuntimeRequestError("agent_lane_id must be a string or null");
-        }
-        agentLaneId = params.agent_lane_id;
-      }
-      let lookback = DEFAULT_AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK;
-      if (params.periodic_lookback !== undefined && params.periodic_lookback !== null) {
-        if (
-          typeof params.periodic_lookback !== "number" ||
-          !Number.isInteger(params.periodic_lookback)
-        ) {
-          throw new EffectRuntimeRequestError("periodic_lookback must be an integer");
-        }
-        lookback = params.periodic_lookback;
-      }
-      let neutralSet = DEFAULT_NEUTRAL_CLASSIFICATIONS;
-      if (
-        params.neutral_classifications !== undefined &&
-        params.neutral_classifications !== null
-      ) {
-        if (!Array.isArray(params.neutral_classifications)) {
-          throw new EffectRuntimeRequestError(
-            "neutral_classifications must be an array of strings",
-          );
-        }
-        const entries: string[] = [];
-        for (const item of params.neutral_classifications) {
-          if (typeof item !== "string") {
-            throw new EffectRuntimeRequestError(
-              "neutral_classifications entries must be strings",
-            );
-          }
-          entries.push(item);
-        }
-        neutralSet = new Set(entries);
-      }
+      const { limit, agentLaneId, lookback, neutralSet } =
+        parseWindowSelectionArgs(params);
       return {
         schema_version: RUN_CONTEXT_RETENTION_RESULT_SCHEMA,
         operation,
         selected_indexes: selectLatestRunsWithAgentContext(
           runs,
-          params.limit,
+          limit,
           agentLaneId,
           lookback,
           neutralSet,
         ),
+      };
+    }
+    case "select_window_and_semantic_history": {
+      const runs = requireRunsArray(params.runs);
+      const observedAt = requireNonEmptyString(params.observed_at, "observed_at");
+      const { limit, agentLaneId, lookback, neutralSet } =
+        parseWindowSelectionArgs(params);
+      const selection = selectGoalSemanticHistoryFromRuns(runs, observedAt);
+      return {
+        schema_version: RUN_CONTEXT_RETENTION_RESULT_SCHEMA,
+        operation,
+        selected_indexes: selectLatestRunsWithAgentContext(
+          runs,
+          limit,
+          agentLaneId,
+          lookback,
+          neutralSet,
+        ),
+        ...serializeSemanticSelection(selection),
       };
     }
     default:

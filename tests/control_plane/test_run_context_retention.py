@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from enum import Enum
 
 from loopx.control_plane.runtime.run_context_retention import (
     GOAL_SEMANTIC_HISTORY_SCHEMA_VERSION,
     compact_goal_semantic_history,
     goal_semantic_history_from_runs,
+    latest_runs_and_semantic_history,
     latest_runs_with_agent_context,
 )
 from loopx.control_plane.status.agent_lane_projection import (
@@ -621,3 +623,161 @@ def test_vision_batch_preserves_order_across_size_refusal_and_rejects_malformed_
         monkeypatch.setattr(retention, "_evaluate", lambda *args: {"runs": bad})
         with pytest.raises(ValueError, match="Invalid retained vision"):
             retention._project_visions(packets)
+
+
+class _SampleOutcome(Enum):
+    GAP = "outcome_gap"
+    PROGRESS = "outcome_progress"
+
+
+def test_combined_window_and_semantic_history_uses_one_ipc_and_slices_non_qualification_fields(
+    monkeypatch,
+) -> None:
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    now_stamp = "2026-08-09T00:05:00Z"
+    monkeypatch.setattr(retention, "now_utc_iso", lambda: now_stamp)
+
+    ordinary_run = _run(
+        "2026-08-09T00:04:00Z",
+        todo_id="todo_normal001",
+        turn_instance_id="turn-normal-001",
+        delivery_outcome=_SampleOutcome.PROGRESS,
+        settlement_identity={"schema_version": "turn_settlement_identity_v0", "huge": "x" * 2048},
+        vision_checkpoint=_checkpoint(decision="patched", delivery_outcome="outcome_progress"),
+        autonomous_replan_ack={
+            "schema_version": "autonomous_replan_ack_v0",
+            "recorded": True,
+            "semantic_delta": {
+                "accepted": True,
+                "schema_version": "replan_semantic_delta_v0",
+                "obligation_id": "obl-ignored-on-ordinary",
+                "observation_fingerprint": "fp-ignored",
+                "outcomes": ["fresh_vision_path_outcome"],
+                "satisfying_outcomes": ["fresh_vision_path_outcome"],
+            },
+        },
+        progress_observation={
+            "schema_version": "typed_progress_observation_v0",
+            "result_class": "advanced",
+            "work_item_id": "todo_normal001",
+            "evidence_ids": ["ev-1"],
+            "blocker_id": "unused-on-ordinary",
+            "fingerprint": "unused-fp",
+        },
+    )
+    blocked_replan_run = {
+        "generated_at": "2026-08-09T00:03:00Z",
+        "goal_id": "semantic-goal",
+        "agent_id": AGENT_ID,
+        "classification": "replan_recorded",
+        "turn_instance_id": "turn-replan-001",
+        "replan_obligation_id": "replan-obl-1",
+        "delivery_outcome": _SampleOutcome.GAP,
+        "settlement_identity": {
+            "goal_id": "semantic-goal",
+            "agent_id": AGENT_ID,
+            "turn_instance_id": "turn-replan-001",
+            "replan_obligation_id": "replan-obl-1",
+            "binding_kind": "autonomous_replan",
+            "binding_id": "replan-obl-1",
+        },
+        "autonomous_replan_ack": {
+            "schema_version": "autonomous_replan_ack_v0",
+            "recorded": True,
+            "semantic_delta": {
+                "schema_version": "replan_semantic_delta_v0",
+                "accepted": True,
+                "obligation_id": "replan-obl-1",
+                "observation_fingerprint": "fp-replan-1",
+                "outcomes": ["new_concrete_blocker"],
+                "satisfying_outcomes": ["new_concrete_blocker"],
+            },
+        },
+        "progress_observation": {
+            "schema_version": "typed_progress_observation_v0",
+            "result_class": "blocked",
+            "work_item_id": "replan-obl-1",
+            "blocker_id": "blk-1",
+            "evidence_ids": ["ev-blk"],
+            "fingerprint": "fp-replan-1",
+        },
+        "vision_checkpoint": {
+            "schema_version": "vision_checkpoint_v0",
+            "agent_id": AGENT_ID,
+            "decision": "unchanged_with_reason",
+            "satisfied": True,
+            "delivery_boundary": "semantic_closeout",
+            "triggers": [{"kind": "autonomous_replan_recorded", "delivery_outcome": "outcome_gap"}],
+        },
+    }
+    retry_run = _run(
+        "2026-08-09T00:02:00Z",
+        todo_id="todo_retry001",
+        turn_instance_id="turn-retry-001",
+        delivery_outcome="outcome_gap",
+        progress_observation={"result_class": "blocked"},
+        blocked_retry={
+            "schema_version": "quota_blocked_retry_v0",
+            "source": "turn_settlement",
+            "todo_id": "todo_retry001",
+            "observed_at": "2026-08-09T00:04:00Z",
+            "due_at": "2026-08-09T00:10:00Z",
+            "resume_when": "resume_at:2026-08-09T00:10:00Z",
+        },
+    )
+    fallback_agent_run = {
+        "generated_at": "2026-08-09T00:01:00Z",
+        "classification": "state_refreshed",
+        "monitor_event": {"monitor_target": {"agent_id": OTHER_AGENT_ID}},
+        "agent_vision": {"agent_id": OTHER_AGENT_ID, "state": "vision_replanned"},
+    }
+    runs = [ordinary_run, blocked_replan_run, retry_run, fallback_agent_run]
+
+    expected_window = latest_runs_with_agent_context(runs, limit=1, agent_lane_id=OTHER_AGENT_ID)
+    expected_semantic = goal_semantic_history_from_runs(runs)
+
+    observed_requests: list[dict[str, object]] = []
+    real_projection = retention.effect_runtime_projection_result
+
+    def spy_projection(method: str, params: dict[str, object], **kwargs: object) -> dict[str, object]:
+        observed_requests.append(params)
+        return real_projection(method, params, **kwargs)
+
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", spy_projection)
+    actual_window, actual_semantic = latest_runs_and_semantic_history(
+        runs, limit=1, agent_lane_id=OTHER_AGENT_ID
+    )
+
+    assert len(observed_requests) == 1
+    assert observed_requests[0]["operation"] == "select_window_and_semantic_history"
+    assert actual_window == expected_window
+    assert actual_semantic == expected_semantic
+
+    wire_runs = observed_requests[0]["runs"]
+    assert isinstance(wire_runs, list) and len(wire_runs) == 4
+    assert "settlement_identity" not in wire_runs[0]
+    assert "turn_instance_id" not in wire_runs[0]
+    assert "goal_id" not in wire_runs[0]
+    assert "agent_id" not in wire_runs[0]["vision_checkpoint"]
+    assert "schema_version" not in wire_runs[0]["vision_checkpoint"]
+    assert "obligation_id" not in wire_runs[0]["autonomous_replan_ack"]["semantic_delta"]
+    assert "settlement_identity" in wire_runs[1]
+    assert "goal_id" in wire_runs[1]
+    assert "turn_instance_id" in wire_runs[1]
+    assert wire_runs[1]["vision_checkpoint"]["delivery_boundary"] == "semantic_closeout"
+    assert "turn_instance_id" in wire_runs[2]
+    assert "blocked_retry" in wire_runs[2]
+    assert wire_runs[3]["monitor_event"]["monitor_target"]["agent_id"] == OTHER_AGENT_ID
+    assert wire_runs[3]["agent_vision"]["agent_id"] == OTHER_AGENT_ID
+
+    observed_requests.clear()
+    assert latest_runs_and_semantic_history([], limit=5, agent_lane_id=AGENT_ID) == (
+        [],
+        {
+            "schema_version": GOAL_SEMANTIC_HISTORY_SCHEMA_VERSION,
+            "active_blocked_retry_runs": [],
+            "agents": [],
+        },
+    )
+    assert observed_requests == []

@@ -196,3 +196,118 @@ test("retained vision projection strips unrelated fields and preserves absent sl
   ]);
   assert.throws(() => project([{}, null]), EffectRuntimeRequestError);
 });
+
+test("select_window_and_semantic_history matches separate operations and fails closed", () => {
+  const observedAt = "2026-08-09T00:05:00Z";
+  const runs: JsonObject[] = [
+    {
+      agent_id: "peer-agent",
+      classification: "state_refreshed",
+      human_reward: { decision: "correct_direction" },
+    },
+    {
+      monitor_target: { agent_id: "worker-a" },
+      classification: "state_refreshed",
+    },
+    {
+      agent_id: "worker-a",
+      classification: "quota_slot_spent",
+    },
+    {
+      agent_id: "worker-a",
+      todo_id: "todo_blocked001",
+      turn_instance_id: "turn-blocked-1",
+      classification: "state_refreshed",
+      delivery_outcome: "outcome_gap",
+      progress_observation: { result_class: "blocked" },
+      blocked_retry: {
+        schema_version: "quota_blocked_retry_v0",
+        source: "turn_settlement",
+        todo_id: "todo_blocked001",
+        observed_at: "2026-08-09T00:04:00Z",
+        due_at: "2026-08-09T00:10:00Z",
+        resume_when: "resume_at:2026-08-09T00:10:00Z",
+      },
+      vision_checkpoint: {
+        agent_id: "worker-a",
+        decision: "patched",
+        satisfied: true,
+        triggers: [{ kind: "material_delivery_outcome" }],
+      },
+    },
+  ];
+
+  const separateWindow = evaluateRunContextRetentionPolicy({
+    schema_version: RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
+    operation: "select_latest_runs_window",
+    runs,
+    limit: 1,
+    agent_lane_id: "worker-a",
+    periodic_lookback: 2,
+  });
+  const separateSemantic = evaluateRunContextRetentionPolicy({
+    schema_version: RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
+    operation: "select_semantic_history",
+    runs,
+    observed_at: observedAt,
+  });
+  const combined = evaluateRunContextRetentionPolicy({
+    schema_version: RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
+    operation: "select_window_and_semantic_history",
+    runs,
+    observed_at: observedAt,
+    limit: 1,
+    agent_lane_id: "worker-a",
+    periodic_lookback: 2,
+  });
+
+  assert.equal(combined.schema_version, RUN_CONTEXT_RETENTION_RESULT_SCHEMA);
+  assert.equal(combined.operation, "select_window_and_semantic_history");
+  assert.deepEqual(combined.selected_indexes, separateWindow.selected_indexes);
+  assert.equal(
+    combined.latest_owner_correction_index,
+    separateSemantic.latest_owner_correction_index,
+  );
+  assert.deepEqual(
+    combined.active_blocked_retry_indexes,
+    separateSemantic.active_blocked_retry_indexes,
+  );
+  assert.equal(
+    combined.qualified_candidate_count,
+    separateSemantic.qualified_candidate_count,
+  );
+  assert.deepEqual(combined.agents, separateSemantic.agents);
+
+  assert.throws(
+    () =>
+      evaluateRunContextRetentionPolicy({
+        schema_version: RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
+        operation: "select_window_and_semantic_history",
+        runs,
+        limit: 1,
+      }),
+    EffectRuntimeRequestError,
+  );
+  assert.throws(
+    () =>
+      evaluateRunContextRetentionPolicy({
+        schema_version: RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
+        operation: "select_window_and_semantic_history",
+        runs,
+        observed_at: observedAt,
+        limit: "1",
+      }),
+    EffectRuntimeRequestError,
+  );
+  assert.throws(
+    () =>
+      evaluateRunContextRetentionPolicy({
+        schema_version: RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
+        operation: "select_window_and_semantic_history",
+        runs: [null],
+        observed_at: observedAt,
+        limit: 1,
+      }),
+    EffectRuntimeRequestError,
+  );
+});

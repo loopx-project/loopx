@@ -45,7 +45,7 @@ from .control_plane.runtime.run_artifacts import (
 from .control_plane.runtime.run_context_retention import (
     goal_semantic_history_from_runs,
     iter_goal_semantic_history_runs,
-    latest_runs_with_agent_context,
+    latest_runs_and_semantic_history,
 )
 from .control_plane.runtime.run_index_duplicates import (
     classify_index_duplicate_records,
@@ -726,12 +726,11 @@ def collect_history(
             # just summed without them; report that instead of an exact count.
             quota = quota_with_unreadable_index_rows(quota, index_snapshot.undecodable_count)
         status_run = latest_status_run(runs)
-        latest_runs = latest_runs_with_agent_context(
+        latest_runs, semantic_history = latest_runs_and_semantic_history(
             runs,
             limit=limit,
             agent_lane_id=None if scoped_agent_id else agent_lane_id,
         )
-        semantic_history = goal_semantic_history_from_runs(runs)
         if time_filtered:
             # Active retry is a current fact, not an as-of-window state. Later
             # progress outside the display range must still supersede an old
