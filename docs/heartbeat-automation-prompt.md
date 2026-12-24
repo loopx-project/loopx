@@ -437,8 +437,10 @@ the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
 The recurring Codex App JSON loader can reuse standing instructions in the same
 native session and workspace. A successful shell hook supplies a private
-transcript cursor. At the next wake the loader checks at most 128 KiB from the
-cursor and stops when the Turn completes, aborts, or a new Turn starts.
+transcript cursor. The loader checks up to 128 KiB before the cursor for
+evidence that the hook arrived after its Turn ended, even in the original
+workspace. At the next wake it rechecks that prefix and looks up to 128 KiB
+ahead, stopping when the Turn completes, aborts, or a new Turn starts.
 A packet matched before that point still counts. Successful structured shell
 results can supply the complete packet and matching body digest. An exit code alone, a
 failed or truncated result, or a packet outside the window leaves the next wake

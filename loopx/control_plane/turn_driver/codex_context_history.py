@@ -794,17 +794,19 @@ def _snapshot(
         stream.seek(info.st_size - 1)
         if stream.read(1) != b"\n":
             raise ValueError("native replay observation ends within a record")
-        if meta.get("cwd") != event.get("cwd"):
-            from .native_heartbeat_wake import observed_root_turn_workdir
+        moved = meta.get("cwd") != event.get("cwd")
+        if moved and not allow_wake_workdir:
+            raise ValueError("unqualified native replay workdir")
+        if allow_wake_workdir:
+            from .native_heartbeat_wake import observed_wake_turn
 
             scope_end = info.st_size if wake_scope_end is None else wake_scope_end
             if (
-                not allow_wake_workdir
-                or not isinstance(meta.get("cwd"), str)
-                or not len(first_raw) < scope_end <= info.st_size
-                or not observed_root_turn_workdir(stream, len(first_raw), scope_end, event)
+                not isinstance(meta.get("cwd"), str)
+                or not len(first_raw) <= scope_end <= info.st_size
+                or not observed_wake_turn(stream, len(first_raw), scope_end, event, moved=moved)
             ):
-                raise ValueError("unqualified native replay workdir")
+                raise ValueError("unqualified native wake Turn")
         facts: dict[str, object] = {
             "path": str(path),
             "device": str(info.st_dev),
