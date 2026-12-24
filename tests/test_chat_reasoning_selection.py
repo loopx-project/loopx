@@ -363,6 +363,8 @@ def test_oar_grok_form_uses_local_catalog_and_confirms_first_session(tmp_path, m
         assert catalog["oar_runtime_id"] == "grok" and catalog["model"]["options"] == [
             {"value": returned_model, "label": "Native model", "reasoning_efforts": ["low", "high"]}]
         assert not store.list_sessions()
+        from loopx.chat.oar_chat_adapter import clear_oar_model_options_cache
+        clear_oar_model_options_cache()
         listing.update(kind="unauthenticated")
         with pytest.raises(CodexChatAgentError, match="Sign in"):
             controller.inspect_agent_model_options("grok", work_dir=tmp_path)
@@ -380,3 +382,188 @@ def test_oar_grok_form_uses_local_catalog_and_confirms_first_session(tmp_path, m
             controller.open_session(goal_id="test-goal", agent_id="grok", mode="new", work_dir=tmp_path,
                                     objective="", agent_model_id="different")
         assert len(store.list_sessions()) == 1
+
+
+def test_oar_chat_model_options_cache_singleflight_and_non_error_policy(tmp_path, monkeypatch):
+    import threading
+    import time
+    from loopx.chat import oar_chat_adapter as adapter
+
+    adapter.clear_oar_model_options_cache()
+    real_monotonic = time.monotonic
+    real_sleep = time.sleep
+    now = [100.0]
+    monkeypatch.setattr(adapter.time, "monotonic", lambda: now[0])
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+    mode = {"kind": "ok", "model": "model-a"}
+
+    def probe(runtime_id, **options):
+        calls.append((runtime_id, options, mode["kind"], mode["model"]))
+        if mode["kind"] == "slow":
+            started.set()
+            assert release.wait(timeout=5)
+            return {
+                "available": True,
+                "models": {"kind": "ok", "models": [
+                    {"id": mode["model"], "displayName": "Model Slow", "effortLevels": ["high"], "default": True},
+                ]},
+            }
+        if mode["kind"] == "unavailable":
+            return {"available": False}
+        if mode["kind"] == "unauthenticated":
+            return {"available": True, "models": {"kind": "unauthenticated"}}
+        if mode["kind"] == "empty":
+            return {"available": True, "models": {"kind": "ok", "models": []}}
+        if mode["kind"] == "error":
+            raise adapter.OarHostError("probe_failed", "boom")
+        return {
+            "available": True,
+            "models": {"kind": "ok", "models": [
+                {"id": mode["model"], "displayName": "Model " + mode["model"], "effortLevels": ["low", "high"], "default": True},
+            ]},
+        }
+
+    monkeypatch.setattr(adapter, "default_oar_client", lambda: SimpleNamespace(probe_runtime=probe))
+    try:
+        # 1. Successful catalog caches and returns isolated copies.
+        first = adapter.oar_chat_model_options(tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI")
+        assert len(calls) == 1
+        first["model"]["options"][0]["label"] = "MUTATED"
+        second = adapter.oar_chat_model_options(tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI")
+        assert len(calls) == 1
+        assert second["model"]["options"][0]["label"] == "Model model-a"
+
+        # 2. force_refresh bypasses and updates cache.
+        mode["model"] = "model-b"
+        refreshed = adapter.oar_chat_model_options(
+            tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI", force_refresh=True,
+        )
+        assert len(calls) == 2
+        assert refreshed["model"]["selected"] == "model-b"
+        cached_after = adapter.oar_chat_model_options(
+            tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI",
+        )
+        assert len(calls) == 2
+        assert cached_after["model"]["selected"] == "model-b"
+
+        # 3. TTL expiration triggers a new probe.
+        now[0] += adapter._OAR_MODEL_OPTIONS_CACHE_TTL_SECONDS + 1.0
+        mode["model"] = "model-c"
+        expired = adapter.oar_chat_model_options(
+            tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI",
+        )
+        assert len(calls) == 3
+        assert expired["model"]["selected"] == "model-c"
+
+        # 4. Concurrent callers coalesce into one probe_runtime call.
+        adapter.clear_oar_model_options_cache()
+        mode.update(kind="slow", model="model-shared")
+        results: list[dict] = []
+        errors: list[BaseException] = []
+
+        def run_call():
+            try:
+                results.append(adapter.oar_chat_model_options(
+                    tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI",
+                ))
+            except BaseException as exc:  # pragma: no cover - test assertion
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_call)
+        t2 = threading.Thread(target=run_call)
+        t1.start()
+        assert started.wait(timeout=5)
+        t2.start()
+        # Give t2 a moment to join the in-flight entry before releasing probe.
+        deadline = real_monotonic() + 2.0
+        while real_monotonic() < deadline:
+            with adapter._oar_model_options_lock:
+                if adapter._oar_model_options_inflight:
+                    break
+            real_sleep(0.01)
+        real_sleep(0.05)
+        release.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        assert not errors
+        assert len(results) == 2
+        assert len(calls) == 4
+        assert results[0]["model"]["selected"] == "model-shared"
+        assert results[1]["model"]["selected"] == "model-shared"
+        assert results[0] is not results[1]
+
+        # 5. Errors, unauthenticated, unavailable, and empty catalogs are NEVER cached.
+        adapter.clear_oar_model_options_cache()
+        for kind in ("error", "unavailable", "unauthenticated", "empty"):
+            mode["kind"] = kind
+            if kind == "empty":
+                res = adapter.oar_chat_model_options(
+                    tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI",
+                )
+                assert res["supported"] is False
+            else:
+                with pytest.raises(CodexChatAgentError):
+                    adapter.oar_chat_model_options(
+                        tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI",
+                    )
+        mode.update(kind="ok", model="model-recovered")
+        recovered = adapter.oar_chat_model_options(
+            tmp_path, agent_id="agy-cli", runtime_id="antigravity", display_name="Antigravity CLI",
+        )
+        assert recovered["model"]["selected"] == "model-recovered"
+        assert len(calls) == 9
+    finally:
+        release.set()
+        adapter.clear_oar_model_options_cache()
+
+
+def test_agent_model_options_http_force_refresh_validation(tmp_path):
+    import http.client
+    import json
+    import threading
+    import loopx.chat.server as chat_server
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    calls = []
+
+    def inspect_options(agent_id, *, work_dir, force_refresh=False):
+        calls.append((agent_id, work_dir, force_refresh))
+        return {"agent_id": agent_id, "supported": True, "model": {"options": []}}
+
+    server = chat_server.ChatHTTPServer(("127.0.0.1", 0), chat_server.ChatRequestHandler)
+    server.verbose = False
+    server.chat_store = store
+    server.runtime_controller = SimpleNamespace(close=lambda: None, inspect_agent_model_options=inspect_options)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def post(payload):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request(
+                    "POST", "/api/chat/agent-model-options",
+                    body=json.dumps(payload),
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{server.server_port}"},
+                )
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read())
+            finally:
+                conn.close()
+
+        status, body = post({"agent_id": "agy-cli", "force_refresh": "yes"})
+        assert status == 400 and "force_refresh" in body["error"]
+        assert calls == []
+
+        status, body = post({"agent_id": "agy-cli", "force_refresh": True})
+        assert status == 200 and body["ok"] is True
+        assert len(calls) == 1 and calls[0][2] is True
+
+        status, body = post({"agent_id": "agy-cli"})
+        assert status == 200 and body["ok"] is True
+        assert len(calls) == 2 and calls[1][2] is False
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()

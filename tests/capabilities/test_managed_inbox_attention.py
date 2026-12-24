@@ -173,3 +173,65 @@ def test_quota_and_managed_turn_use_same_message_versions(tmp_path, monkeypatch)
         assert bool(native["peer_returns"]["items"]) == bool(turn["peer_returns"]["items"]) == changed
         if not changed:
             assert _original(native)["pages"] == _original(turn)["pages"] == pages
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_owner_request_after_takeover_needs_one_fresh_read(tmp_path, monkeypatch, provider):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    from loopx.control_plane.collaboration.peers import read_inbox
+    from loopx.control_plane.runtime import time as runtime_time
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from test_managed_turn_operator_inbox import _owner_request
+    from test_native_steward_turn_host import cli
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    registry, root, _ = promoted_create_fixture(tmp_path, provider=provider, handoff_mode="hard_lease",
+                                                registered_agents=["worker", "successor"])
+    runtime = SimpleNamespace(registry_path=registry, coordination_runtime_root=root)
+    actor = {"goal_id": "goal-a", "agent_id": "worker", "session_id": "receiver"}
+    _, _, rid = _owner_request(root, registry, actor, "manager")
+    goal = ("--goal-id", "goal-a")
+    subject = (*goal, "--agent-id", "worker", "--request-id", rid)
+    tid = cli(runtime, "todo", "add", *goal, "--role", "agent", "--text", "Private work",
+              "--claimed-by", "worker", "--operation-id", "work")["todo_id"]
+    target = (*goal, "--todo-id", tid)
+
+    def claim(agent):
+        cli(runtime, "todo", "claim", *target, "--agent-id", agent, "--claimed-by", agent,
+            "--claim-operation-id", "claim-" + agent)
+
+    def opening():
+        page = read_inbox(root, registry, "goal-a", "worker", attention_only=True)
+        delivery = inbox.ManagedInbox(actor["session_id"])
+        view, = delivery.opening([page], actor=actor, runtime_root=root)
+        return delivery, view
+
+    claim("worker")
+    cli(runtime, "manager-inbox", "acknowledge", *subject, "--decision", "adopt", "--reason", "Check totals")
+    cli(runtime, "manager-inbox", "link", *subject, "--related-todo-id", tid)
+    first, before = opening()
+    assert "Private work" in before["items"][0]["receiver_followthrough"]["linked_todos"][0]["title"]
+    first.confirm_read()
+    expires = cli(runtime, "task-lease", "inspect", *target)["lease"]["expires_at"]
+
+    class AfterExpiry(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (datetime.fromisoformat(expires) + timedelta(seconds=2)).astimezone(tz)
+
+    monkeypatch.setattr(runtime_time, "datetime", AfterExpiry)
+    claim("successor")
+    fresh, changed = opening()
+    advice = changed["items"][0]["receiver_followthrough"]
+    assert advice["step"] == "review_request_work" and advice["answer_owed"]
+    assert advice["linked_todos"] == [{"todo_id": tid, "status": "unknown", "handoff_confirmed": True}]
+    assert "remaining_work" in advice["next_action"] and "child request" not in advice["next_action"]
+    assert "successor" not in json.dumps(advice)
+    assert opening()[1]["items"]  # Presentation alone cannot confirm the new version.
+    fresh.confirm_read()
+    _, quiet = opening()
+    assert not quiet["items"] and quiet["previously_read"]["awaiting_conclusion"] == 1
+    assert _original(quiet)["pages"][0]["items"][0]["receiver_followthrough"] == advice

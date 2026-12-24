@@ -67,3 +67,30 @@ LOOPX_RESEARCH_REMOTE=1 node scripts/research-usage-comparison-smoke.mjs
 ```
 
 它复用原研究夹具和 Core 登记，在相同 Goal 的多组 Explore 结果旁检查显式选择、原生差值、缓存子集、零/未知、部分归因、不可比范围与请求覆盖、源变更、挂起响应后的捕获/Goal/机器切换、离线无本机回退，以及零 POST 和源未改变。1280/390px、亮/暗主题均经真实打包入口；relay 是云内隔离模拟节点，不是生产或 SSH。客户端及显示回归在 `packages/web/test/research-usage-comparison.test.ts`，Core HTTP 合同复用 `tests/presentation/test_research_analysis_api.py -k usage_comparison`。此 smoke 是本流程的本地聚焦验证，不默认加入所有 PR 的快速 CI。
+
+## 选择同组实验的比较参照
+
+想知道新方案比原方案改善多少时，在某个指标表的「比较参照」中选择原方案的具体测量记录。这个选择仅改变差值列，不修改实验、评分、排名或验收状态。它只适用于同一个 Goal 内已经记录、具有相同指标、单位、优劣方向、比较范围、输入版本和评估方法的实验组；不把不同组或不同 Goal 拼成总分。
+
+下面的前后对照是本指南用于说明差值语义的固定设计示例（合成数据）。原来的「与最佳差值」回答离最优还有多远：质量最优值是 9，control 的 5 显示为 −4。默认选择「最佳」仍然保留这个含义。
+
+![原有最佳值比较：control 为 5，距最佳 9 差 4](images/research-reference-best.png)
+
+选择 `control · Measurement-0` 后，9 对比 5 显示 +4，参照本身是 0；另一次同名 control 测量为 3，显示 −2。排名不变。正值始终表示优于参照，负值表示差于参照，因此对「越低越好」的延迟指标，8 秒对比 12 秒也是 +4 秒。它是描述性数值差，不是百分比、置信度或因果收益。
+
+![选定具体 control 测量后的桌面对照，最优排名保持不变](images/research-reference-desktop.png)
+
+选择器同时列出候选名、数值、结论标题和记录时间；同名实验的多条记录不会互相替代。历史记录仍显示「已被后续结果替代」，不会因为被选为参照而重新成为当前最优。未测量记录不能作为参照；真的 0 可以选择，未测量的差值仍显示「—」。若检索或日期筛选隐藏了所选参照，界面提示参照不在当前结果中，差值暂不可用；清除筛选或重新选择，不自动换成另一条。整个组消失、刷新或重新打开时回到默认比较；切换 Goal 或机器也不会沿用旧选择。
+
+![窄屏深色：比较入口与差值仍可读，原表格可横向滚动](images/research-reference-phone.png)
+
+键盘聚焦「比较参照」后按 Enter 展开，通过方向键或 Tab 到达记录，再按 Enter 选择；选择或 Escape 关闭后焦点回到入口。此操作不新增请求或写入，原有记录检索与所选机器读取继续由现有 Core/代理负责。离线时不回退本机。
+
+维护者在 Workbench 构建后运行：
+
+```sh
+node scripts/research-reference-smoke.mjs
+LOOPX_REFERENCE_RELAY=1 node scripts/research-reference-smoke.mjs
+```
+
+脚本使用真实 Core 的 Explore history 路径、临时 SQLite 和两个合成 Goal，覆盖 1280/390px 亮暗主题、双方向差值、零/未知、同名记录、筛选、原排名、键盘焦点、换 Goal 时挂起并释放旧响应、机器切换及离线。读回确认原数据未改变且没有 POST。relay 是同一云端内两个隔离 daemon，不代表真实 SSH 或生产远端。`LOOPX_REFERENCE_BASELINE=1` 用于在旧构建上确认原最佳差值和缺少参照入口；`LOOPX_REFERENCE_SHOTS` 将额外截图写入忽略目录。定向状态回归在 `packages/web/test/goal-research.test.ts`，不依赖真实模型或外部研究数据。

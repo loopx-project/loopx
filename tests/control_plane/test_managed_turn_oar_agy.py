@@ -28,8 +28,16 @@ from loopx.hosts.oar_client import OarHostError
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, configure_native_goal_check
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "managed-turn-oar-agy-runtime"):
+        yield
 
 
 class _FakeOarClient:
@@ -213,11 +221,24 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     assert not resumed
     sid = session["session_id"]
     original_thread = session["upstream_thread_id"]
+    assert runtime.adapters[sid].idle_timeout_sec is runtime.adapters[sid].hard_timeout_sec is None
+    runtime.idle_timeout_sec, runtime.hard_timeout_sec = 17.0, 31.0
     history = store.messages(sid)
     runtime.adapters.pop(sid).close_session()
 
     def restore():
         return runtime._ensure_adapter(store.load_session(sid), work_dir=workspace, objective="Resume")
+
+    def unavailable(params):
+        raise OarHostError("oar_model_confirmation_failed", "No selection", failure_kind="contract_rejected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "open_session", unavailable)
+        with pytest.raises(CodexChatAgentError, match="model or reasoning effort") as failure:
+            restore()
+        assert failure.value.error_code == "resume_failed"
+        assert store.load_session(sid)["upstream_thread_id"] == original_thread
+        assert not client.prompts and not client.live_sessions
 
     for mismatch in mismatches:
         observed = {**selection, **mismatch}
@@ -235,6 +256,7 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     observed = dict(selection)
     for mismatch in mismatches:
         current = restore()
+        assert (current.idle_timeout_sec, current.hard_timeout_sec) == (17.0, 31.0)
         assert restore() is current
         key, = client.live_sessions
         client.selections[key].update(mismatch)
@@ -282,9 +304,7 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     from loopx.chat.oar_observation import managed_oar_permission
     from tests.capabilities.test_managed_delivery_worktree import prepare_peer_repository
     from tests.capabilities.test_managed_launch_readback import native_post
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy" if executor == "agy-cli" else executor, monkeypatch)
     original_id, managed = original(steward)
     store, runtime, _, _, binding, *_ = steward
@@ -522,8 +542,8 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     assert adapter.permission_mode == "unrestricted_explicit"
     assert fake_client.opens[1]["permissionMode"] == "unrestricted_explicit"
     assert fake_client.opens[1]["resume"] == session["upstream_thread_id"]
-    # A provider default used as a resume hint must not become a user pin.
-    assert fake_client.opens[1]["model"] == session["agent_model_id"]
+    # An observed default is not a user selection to reapply on resume.
+    assert session["agent_model_id"] and "model" not in fake_client.opens[1]
     key, = fake_client.live_sessions
     with monkeypatch.context() as patch:
         patch.setitem(fake_client.selections[key], "model", "new-provider-default")
@@ -980,9 +1000,7 @@ def test_managed_session_turn_executes_and_commits_on_oar(
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy" if endpoint == "agy-cli" else endpoint, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
@@ -1485,9 +1503,7 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
 ) -> None:
     """Automatic OAR continuation retries a pre-start input_too_large refusal once without spending duplicate quota."""
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy", monkeypatch)
     sid_orig, managed = original(steward)
     storage(steward[1], provider)
@@ -1607,6 +1623,10 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
     assert first_result["effects"]["state_written"] is False
     assert first_result["effects"]["quota_spent"] is False
 
+    # A local launch ID exists even when the runtime refused the input.
+    assert first_done["upstream_turn_id"]
+    runtime.store.compact_completed_events(older_than_hours=0)
+
     # Cooldown still applies before the bounded pre-commit retry.
     assert continuation.advance_idle_session(service, managed_actor) is None
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
@@ -1644,7 +1664,9 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
     assert second_pending["loopx_request"]["todo_id"] == todo_2
     second_done = finish(runtime, second_pending)
     assert second_done["response"]["native_loopx"]["error_code"] == "input_too_large"
+    runtime.store.compact_completed_events(older_than_hours=0)
     assert continuation.advance_idle_session(service, managed_actor) is None
+    assert len(fake_client.prompts) == 3
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1659,9 +1681,6 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     """Reject unsafe work evidence and retain sanitized optional checks beyond the inline budget."""
     import hashlib
 
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy", monkeypatch)
     sid_orig, managed = original(steward)
     storage(steward[1], provider)
@@ -1900,3 +1919,26 @@ def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steerin
     assert cmd_steps[-1]["kind"] == "command"
     assert cmd_steps[-1]["title"] == "git status --short"
     assert cmd_steps[-1]["exit_code"] == 0
+
+
+def test_slow_startup_records_only_timing_on_success_and_failure(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import startup_timing
+
+    wall = iter([0, 4_999_999_999, 0, 5_000_000_000, 0, 9_000_000_000])
+    cpu = iter([0, 0, 9_000_000, 0, 4_000_000])
+    monkeypatch.setattr(startup_timing, "time", SimpleNamespace(
+        monotonic_ns=wall.__next__, thread_time_ns=cpu.__next__, time_ns=lambda: 10_000_000_000,
+    ))
+    with startup_timing.slow_startup("quota_guard"):
+        pass
+    assert not caplog.messages
+    with startup_timing.slow_startup("replan_history"):
+        pass
+    with pytest.raises(ValueError, match="private"):
+        with startup_timing.slow_startup("adapter_prepare"):
+            raise ValueError("private")
+    assert caplog.messages == [
+        "Slow Chat startup stage=replan_history end_ms=10000 elapsed_ms=5000 thread_cpu_ms=9 returned=True",
+        "Slow Chat startup stage=adapter_prepare end_ms=10000 elapsed_ms=9000 thread_cpu_ms=4 returned=False",
+    ]

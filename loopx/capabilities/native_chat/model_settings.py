@@ -222,7 +222,7 @@ def normalize_session_model_settings(
 
 
 def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str, *, work_dir: Path, goal_id: str | None = None,
-                                agent_model_id: str | None = None) -> dict[str, Any]:
+                                agent_model_id: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
     """Read model choices from one selected, available ACP endpoint.
 
     This is intentionally not a PATH scan: the controller launches only an
@@ -265,6 +265,7 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
                 agent_id=agent_id,
                 runtime_id=str(capability.get("oar_runtime_id") or "claude"),
                 display_name=str(capability.get("display_name") or "Claude Code"),
+                force_refresh=force_refresh,
             )
         return {
             "agent_id": agent_id,
@@ -316,6 +317,7 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
             agent_id=agent_id,
             runtime_id=str(capability["oar_runtime_id"]),
             display_name=str(capability.get("display_name") or agent_id),
+            force_refresh=force_refresh,
         )
     if str(capability.get("adapter_kind")) != "acp":
         return {"agent_id": agent_id, "model": None, "supported": False}
@@ -333,7 +335,12 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
         adapter.close_session()
 
 
-def _session_model_catalog(controller: ChatRuntimeController, session: dict[str, Any]) -> dict[str, Any] | None:
+def _session_model_catalog(
+    controller: ChatRuntimeController,
+    session: dict[str, Any],
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any] | None:
     """Resolve the model catalog strictly for the session's current executor."""
     from ...chat import providers
     from ...chat.endpoint_catalog import MANAGED_OAR_RUNTIME_BY_AGENT_ID, MANAGED_UNRESTRICTED_OAR_AGENT_IDS
@@ -356,6 +363,7 @@ def _session_model_catalog(controller: ChatRuntimeController, session: dict[str,
         spec = MANAGED_OAR_RUNTIME_BY_AGENT_ID[agent_id]
         result = oar_chat_model_options(
             work_dir, agent_id=agent_id, runtime_id=spec["runtime_id"], display_name=spec["display_name"],
+            force_refresh=force_refresh,
         )
         model_catalog = result.get("model") if result.get("supported") else None
         return model_catalog if isinstance(model_catalog, dict) else None

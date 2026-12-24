@@ -69,14 +69,14 @@ REVIEWED_MAINTAINABILITY_EXCEPTIONS: dict[str, dict[str, Any]] = {
         "The public loopx.quota import surface remains a supported compatibility contract, "
         "including presentation-owned quota event renderers.",
         "Keep internal consumers on canonical modules and shrink exports as callers migrate.",
-        metric_ceilings={"package_reexport_count": 101, "source_module_count": 37},
+        metric_ceilings={"package_reexport_count": 47, "source_module_count": 19},
     ),
     "compatibility_facade:loopx.status": _exception(
         "The public loopx.status import surface remains a supported compatibility contract. "
         "Fifteen existing carriers now import their single owners instead of restating "
         "local values; the import count changes without adding public names.",
         "Keep internal consumers on canonical modules and shrink exports as callers migrate.",
-        metric_ceilings={"package_reexport_count": 119, "source_module_count": 50},
+        metric_ceilings={"package_reexport_count": 100, "source_module_count": 46},
     ),
 }
 
@@ -970,6 +970,108 @@ def collect_module_metric_findings(
             }
         )
     return sorted(findings, key=lambda item: str(item["id"]))
+
+
+def collect_ratchet_slack(
+    repository_root: Path,
+    *,
+    min_line_slack: int = 100,
+    baseline_path: Path | None = None,
+    reviewed_exceptions: Mapping[
+        str, Mapping[str, Any]
+    ] = REVIEWED_MAINTAINABILITY_EXCEPTIONS,
+    tracked_paths: set[Path] | None = None,
+    _scan_cache: Mapping[Path, _ModuleScan] | None = None,
+) -> list[dict[str, Any]]:
+    """Report non-blocking stale ceiling slack in the metric ledger and exceptions."""
+    if min_line_slack < 1:
+        raise ValueError("min_line_slack must be >= 1")
+
+    baseline = module_metric_baseline(baseline_path or MODULE_METRIC_BASELINE_PATH)
+    entries: list[dict[str, Any]] = []
+    for relative, ceilings in sorted(baseline.items()):
+        ceiling = ceilings.get("lines")
+        if ceiling is None:
+            continue
+        module_path = repository_root / relative
+        if not module_path.is_file():
+            continue
+        if tracked_paths is not None and module_path not in tracked_paths:
+            continue
+        metrics = (
+            dict(_scan_cache[module_path].metrics)
+            if _scan_cache is not None and module_path in _scan_cache
+            else module_metrics(module_path)
+        )
+        actual = int(metrics["lines"])
+        slack = ceiling - actual
+        if slack >= min_line_slack:
+            entries.append(
+                {
+                    "category": "module_metric_baseline_slack",
+                    "path": display_path_text(relative),
+                    "metric": "lines",
+                    "actual": actual,
+                    "ceiling": ceiling,
+                    "slack": slack,
+                }
+            )
+
+    if reviewed_exceptions:
+        package_root = repository_root / "loopx"
+        for module, relative_path in sorted(COMPATIBILITY_FACADE_PATHS.items()):
+            finding_id = _finding_id("compatibility_facade", module)
+            exception = reviewed_exceptions.get(finding_id)
+            if not exception:
+                continue
+            metric_ceilings = exception.get("metric_ceilings")
+            if not isinstance(metric_ceilings, Mapping):
+                continue
+            facade_path = repository_root / relative_path
+            if not facade_path.is_file():
+                continue
+            scan = _scan_cache.get(facade_path) if _scan_cache is not None else None
+            if scan is not None:
+                if scan.syntax_error is not None:
+                    raise scan.syntax_error
+                imports = (
+                    scan.top_level_package_imports
+                    if scan.top_level_package_imports is not None
+                    else _top_level_package_imports(facade_path, package_root=package_root)
+                )
+            else:
+                imports = _top_level_package_imports(facade_path, package_root=package_root)
+            public_exports = sorted(name for name in imports if not name.startswith("_"))
+            actual_metrics = {
+                "package_reexport_count": len(public_exports),
+                "source_module_count": len({imports[name] for name in public_exports}),
+            }
+            for metric, ceiling in sorted(metric_ceilings.items()):
+                if metric not in actual_metrics:
+                    continue
+                actual = actual_metrics[metric]
+                slack = int(ceiling) - actual
+                if slack > 0:
+                    entries.append(
+                        {
+                            "category": "reviewed_exception_slack",
+                            "id": finding_id,
+                            "path": relative_path,
+                            "metric": metric,
+                            "actual": actual,
+                            "ceiling": int(ceiling),
+                            "slack": slack,
+                        }
+                    )
+
+    return sorted(
+        entries,
+        key=lambda item: (
+            str(item["category"]),
+            str(item.get("path") or ""),
+            str(item.get("metric") or ""),
+        ),
+    )
 
 
 def _git_show_text(repository_root: Path, rev: str, path: str) -> str | None:

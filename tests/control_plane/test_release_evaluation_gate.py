@@ -310,6 +310,41 @@ def test_patch_transition_inherits_parent_evaluation_without_rescoring(tmp_path:
     assert missing_parent["issues"] == ["missing_parent_evaluation:v2.9.0"]
 
 
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf"), 10**400])
+def test_release_gate_rejects_nonfinite_scores(tmp_path: Path, invalid: float) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    path = dest / "history" / "v2.4.0.json"
+    payload = _load_json(path)
+    payload["a_scale"]["score"] = invalid
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"a_scale\.score must be a finite number"):
+        validate_release_evaluation_gate(
+            evaluations_dir=dest,
+            candidate_source=payload["source"],
+            prior_stable_version="2.3.0",
+        )
+
+
+def test_release_scores_must_close_at_reported_precision() -> None:
+    horizon = _load_json(EVAL_DIR / "horizon.json")
+    payload = _load_json(EVAL_DIR / "history" / "v2.4.0.json")
+    prior = _load_json(EVAL_DIR / "history" / "v2.3.0.json")
+    line = payload["battlelines"][0]
+    line["score"] = 71.1  # The four dimensions sum to 71.0.
+    line["domain_id"] = "D8"
+    payload["a_scale"]["score"] = 52.2
+    payload["a_scale"]["delta_from_prior"] = 3.2
+    payload["b_scale"]["domain_scores"]["D1"] = 61.4
+    issues = validate_evaluation_document(
+        payload, horizon=horizon, expected_version="2.4.0", prior_evaluation=prior
+    )
+    assert "battleline_sum_mismatch:1.1" in issues
+    assert "battleline_domain_mismatch:1.1" in issues
+    assert "a_scale_weighted_total_mismatch:expected_52.3_got_52.2" in issues
+    assert "delta_from_prior_mismatch:expected_3.3" in issues
+    assert "domain_b_average_mismatch:D1" in issues
+
+
 def _validate_release_candidate(dest, *, candidate_source, prior_stable_version):
     return validate_release_evaluation_gate(
         evaluations_dir=dest,

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.runtime_shadow import (
@@ -22,9 +22,15 @@ GOAL = "read-transport"
 OWN = "todo_owned"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "todo-list-read-transport-runtime"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
 def read_cli(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project = tmp_path / "project with spaces"
     project.mkdir()
@@ -72,11 +78,6 @@ def read_cli(tmp_path, monkeypatch, request):
         return json.loads(result.stdout) if format_name == "json" else result.stdout
 
     yield request.param, run, prefix, state
-    subprocess.run(
-        [sys.executable, "-c", ("from loopx.control_plane.effect_runtime import effect_runtime_result;"
-         "effect_runtime_result('runtime.shutdown', {}, retry_safe=False)")],
-        cwd=REPO, capture_output=True, text=True, timeout=30, check=True,
-    )
 
 
 @pytest.mark.parametrize("read_cli", ["unmigrated"], indirect=True)

@@ -26,7 +26,6 @@ def __getattr__(name: str) -> Any:
         return _resolve(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
     None,
@@ -58,10 +57,11 @@ def handle_chat_endpoint_command(
     registry_path: Path,
     print_payload: PrintPayload,
 ) -> int:
+    from ..chat.endpoints import AgentEndpointRegistry
+    from ..history import load_registry
+    from ..paths import resolve_runtime_root
+
     try:
-        load_registry = _resolve("load_registry")
-        resolve_runtime_root = _resolve("resolve_runtime_root")
-        AgentEndpointRegistry = _resolve("AgentEndpointRegistry")
         registry = load_registry(registry_path) if registry_path.exists() else {}
         runtime_root = resolve_runtime_root(
             registry,

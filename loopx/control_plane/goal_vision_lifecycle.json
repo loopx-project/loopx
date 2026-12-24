@@ -1,3 +1,15 @@
 {
+  "default_state": "vision_patch_proposed",
+  "stage_closed_state": "vision_closed",
+  "aliases": {
+    "closed": "vision_closed",
+    "satisfied": "vision_closed",
+    "vision_satisfied": "vision_closed",
+    "vision_retired": "retired",
+    "vision_superseded": "superseded",
+    "vision_no_followup": "no_followup",
+    "closed_no_followup": "no_followup",
+    "no_follow_up": "no_followup"
+  },
   "closed_states": ["vision_closed", "retired", "retired_or_superseded", "superseded", "no_followup"]
 }

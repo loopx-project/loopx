@@ -756,6 +756,42 @@ def attach_pr_review_details(
         for key in ("headRefOid", "baseRefOid")
     ):
         return False
+    # GitHub computes mergeStateStatus/mergeable lazily on demand; do at most
+    # one bounded confirmation re-read when an open non-draft PR returns UNKNOWN.
+    if (
+        str(row.get("state") or "").upper() == "OPEN"
+        and row.get("isDraft") is not True
+        and (
+            str(details.get("mergeStateStatus") or "").upper() in {"", "UNKNOWN"}
+            or str(details.get("mergeable") or "").upper() in {"", "UNKNOWN"}
+        )
+    ):
+        try:
+            confirmed = run_gh_json(
+                [
+                    "pr",
+                    "view",
+                    number,
+                    "--json",
+                    ",".join(detail_fields),
+                    "--repo",
+                    repository,
+                ],
+                cwd=cwd,
+            )
+        except Exception:
+            confirmed = None
+        if (
+            isinstance(confirmed, dict)
+            and not any(key not in confirmed for key in detail_fields)
+            and isinstance(confirmed["reviews"], list)
+        ):
+            if any(
+                not row.get(key) or confirmed[key] != row[key]
+                for key in ("headRefOid", "baseRefOid")
+            ):
+                return False
+            details = confirmed
     detail_files = details["files"]
     if not isinstance(detail_files, list):
         return False

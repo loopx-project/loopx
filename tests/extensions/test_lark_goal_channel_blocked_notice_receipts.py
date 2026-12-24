@@ -240,3 +240,88 @@ def test_public_readback_follows_current_target_and_recovery(tmp_path: Path, mon
             provider_target=target, external_sink_delivery_authorized=True, runner=_runner([]),
         )
         assert counts() == {"delivered_count": expected[0], "unverified_count": 0, "resolved_count": expected[1]}
+
+
+def test_reconcile_reuses_batch_collected_notices_without_per_receipt_rpc(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import loopx.control_plane.quota.blocked_transition_notice as notice_mod
+
+    actual_eval = notice_mod.effect_runtime_projection_result
+    recorded_ops: list[str] = []
+
+    def traced_eval(method: str, params: dict, **kwargs):
+        if method == "quota.blocked_transition_notice.evaluate":
+            recorded_ops.append(str(params.get("operation")))
+        return actual_eval(method, params, **kwargs)
+
+    def make_status(count: int, *, overrides: dict[int, dict] | None = None) -> dict:
+        status = _status()
+        group = status["attention_queue"]["items"][0]["agent_todos"]
+        template = group["items"][0]
+        items = []
+        for idx in range(count):
+            row = {**template, "todo_id": f"todo_blocker_{idx}"}
+            if overrides and idx in overrides:
+                row.update(overrides[idx])
+            items.append(row)
+        group["items"] = items
+        return status
+
+    for count in (1, 17):
+        path = tmp_path / f"goal-channel-{count}.json"
+        _binding(path)
+        status = make_status(count)
+        # Deliver all receipts first across refreshes.
+        for _ in range((count + 7) // 8):
+            _send(path, status, [])
+        receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+        assert len(receipts) == count
+        assert all(
+            row["state"] == "delivered" and row["readback_verified"] is True
+            for row in receipts.values()
+        )
+
+        # Steady-state refresh must issue exactly one batch collect RPC, never N build RPCs.
+        recorded_ops.clear()
+        calls: list[list[str]] = []
+        monkeypatch.setattr(notice_mod, "effect_runtime_projection_result", traced_eval)
+        result = _send(path, status, calls)
+        assert recorded_ops == ["collect"], (count, recorded_ops)
+        assert result["delivered_count"] == count
+        assert [args for args in calls if "+messages-send" in args] == []
+
+        if count == 17:
+            # Revision change, recovery, terminal, and supersession all reconcile in the same single collect RPC.
+            updated = make_status(
+                17,
+                overrides={
+                    0: {"reason": "Revised blocker cause after retry"},
+                    1: {"status": "open", "reason": ""},
+                    2: {"status": "done", "reason": ""},
+                    3: {"superseded_by": "todo_replacement"},
+                },
+            )
+            # Omit row 4 to verify pagination/missing rows are NOT retired as recovered.
+            updated["attention_queue"]["items"][0]["agent_todos"]["items"] = [
+                row
+                for row in updated["attention_queue"]["items"][0]["agent_todos"]["items"]
+                if row["todo_id"] != "todo_blocker_4"
+            ]
+            recorded_ops.clear()
+            calls = []
+            update_result = _send(path, updated, calls)
+            assert recorded_ops == ["collect"], recorded_ops
+            assert len([args for args in calls if "+messages-send" in args]) == 1
+            after_receipts = read_goal_channel_binding(path)["bindings"][GOAL_ID]["receipts"]
+            by_identity: dict[str, list[dict]] = {}
+            for row in after_receipts.values():
+                by_identity.setdefault(row["blocker_identity"], []).append(row)
+            assert {r["state"] for r in by_identity["todo:todo_blocker_0"]} == {"superseded", "delivered"}
+            assert {r["state"] for r in by_identity["todo:todo_blocker_1"]} == {"resumed"}
+            assert {r["state"] for r in by_identity["todo:todo_blocker_2"]} == {"resolved"}
+            assert {r["state"] for r in by_identity["todo:todo_blocker_3"]} == {"superseded"}
+            assert {r["state"] for r in by_identity["todo:todo_blocker_4"]} == {"delivered"}
+            assert update_result["ok"] is True
+
+        monkeypatch.setattr(notice_mod, "effect_runtime_projection_result", actual_eval)

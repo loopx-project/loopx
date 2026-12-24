@@ -382,7 +382,9 @@ def test_repeat_retention_needs_review_of_subsequent_work(typed):
     )
 
     _, prior, work = _rows()
-    if not typed:
+    if typed:
+        work["progress_observation"]["evidence_ids"] = ["artifact:inputs"]
+    else:
         work.pop("progress_observation")
     prior["autonomous_replan_ack"]["semantic_delta"]["trigger_kinds"] = ["periodic_review_due"]
     prior_vision = prior["agent_vision"]
@@ -430,6 +432,9 @@ def test_repeat_retention_needs_review_of_subsequent_work(typed):
     assert not qualify()["accepted"]
     stride["previous_review"]["information_gain"] = "new_evidence"
     assert qualify()["accepted"]
+    if typed:
+        stride["previous_review"]["evidence_refs"].append("artifact:inputs")
+        assert qualify()["accepted"]
     # Replay the first post-decision result even after newer work pushes it off the display.
     first_ref = evidence[0]["evidence_ref"]
     for index in range(8):
@@ -462,7 +467,57 @@ def test_repeat_retention_needs_review_of_subsequent_work(typed):
     assert qualify()["accepted"]
 
 
-def test_all_unknown_review_is_allowed_when_bound_todo_has_no_followthrough():
+@pytest.mark.parametrize("typed", [False, True])
+def test_bound_review_survives_plan_and_citation_limits(typed):
+    from loopx.control_plane.work_items.progress_observation import (
+        build_replan_action_packet, semantic_delta_from_writeback,
+    )
+
+    _, prior, work = _rows()
+    prior["autonomous_replan_ack"]["semantic_delta"]["trigger_kinds"] = ["periodic_review_due"]
+    vision = prior["agent_vision"]
+    vision["path_delta"]["outcome"] = "no_change"
+    vision["vision_patch"] = {"acceptance_summary": "Check the remaining inputs."}
+    siblings = [f"todo-b{i}" for i in range(7)]
+    vision["todo_delta"] = [f"retain:{todo}" for todo in [*siblings, "todo-a"]]
+    history = [_settled_pair(todo_id=todo, turn_instance_id=f"probe-{todo}")[0] for todo in siblings]
+    history.extend([work, prior])
+    if not typed:
+        for row in history[:-1]:
+            row.pop("progress_observation")
+    obligation = {"obligation_id": "replan-4444444444444444", "agent_id": "agent-a",
+                  "triggers": [{"kind": "periodic_review_due"}]}
+    obligation["replan_context"] = context = build_replan_context(
+        obligation, goal_id="evidence-goal", agent_id="agent-a", newest_first_runs=history,
+    )
+    packet = build_replan_action_packet(obligation, normal_delivery_allowed=True)
+    follow = context["decision_followthrough"]
+    evidence = follow["observations"] if typed else follow["ordinary_work"]["evidence"]
+    refs = {row["todo_id"]: row["evidence_ref"] for row in evidence}
+    assert len(refs) == 6 and follow["omitted_planned_work_count"] == 2
+    assert "todo-a" in refs and any(row["todo_id"] == "todo-a" for row in follow["planned_work"])
+    stride = packet["stride_control"]["minimal_example"]
+    review = stride["previous_review"]
+    assert len(review["evidence_refs"]) == 3 and refs["todo-a"] in review["evidence_refs"]
+    proposal = {**vision, "state": "active", "stride_decision": stride,
+                "todo_delta": ["retain:todo-a", "retain:todo-b0", "Inspect another input."]}
+
+    def qualify(todo):
+        return semantic_delta_from_writeback(
+            obligation=obligation, history_runs=history, agent_vision=proposal,
+            progress_observation=None, bound_work_todo_id=todo, runnable_bound_todo_id=todo,
+            open_runnable_advancement_count=8,
+        )
+
+    review["evidence_refs"] = [refs["todo-b0"]]
+    assert qualify("todo-a")["reason_code"] == "periodic_retention_requires_review"
+    assert qualify("todo-b0")["accepted"]
+    review["evidence_refs"].append(refs["todo-a"])
+    assert qualify("todo-a")["accepted"]
+
+
+@pytest.mark.parametrize("sibling_only", [False, True])
+def test_all_unknown_review_is_allowed_when_bound_todo_has_no_followthrough(sibling_only):
     from loopx.control_plane.work_items.progress_observation import (
         build_replan_action_packet, semantic_delta_from_writeback,
     )
@@ -476,27 +531,38 @@ def test_all_unknown_review_is_allowed_when_bound_todo_has_no_followthrough():
     obligation = {"obligation_id": "replan-2222222222222222", "agent_id": "agent-a",
                   "triggers": [{"kind": "periodic_review_due"}]}
     history = [prior]
+    if sibling_only:
+        prior_vision["todo_delta"].append("retain:todo-b")
+        history.insert(0, _settled_pair(todo_id="todo-b", turn_instance_id="probe-b")[0])
     obligation["replan_context"] = build_replan_context(
         obligation, goal_id="evidence-goal", agent_id="agent-a", newest_first_runs=history,
     )
     packet = build_replan_action_packet(obligation, normal_delivery_allowed=True)
+    review = packet["stride_control"]["minimal_example"]["previous_review"]
+    assert review["evidence_refs"] == []
     proposal = {**prior_vision, "state": "active",
         "vision_patch": {**prior_vision["vision_patch"], "last_patch_summary": "No work followed."},
         "path_delta": {**prior_vision["path_delta"], "evidence_refs": ["evidence:route-basis"]},
         "periodic_review": {**{k: v for k, v in packet["writeback_contract"]["periodic_review"].items()
                                if k != "options"}, "review": True},
         "stride_decision": packet["stride_control"]["minimal_example"]}
-    result = semantic_delta_from_writeback(
+    args = dict(
         obligation=obligation, history_runs=history, agent_vision=proposal,
         bound_work_todo_id="todo-a", runnable_bound_todo_id="todo-a", open_runnable_advancement_count=1,
         progress_observation={"schema_version": "typed_progress_observation_v0", "work_item_id": "todo-a",
             "surface_id": "surface-without-followthrough", "result_class": "advanced",
             "evidence_ids": ["evidence:route-basis"]},
     )
-    assert result["accepted"]
+    assert semantic_delta_from_writeback(**args)["accepted"]
+    if sibling_only:
+        follow = obligation["replan_context"]["decision_followthrough"]
+        review.update(information_gain="new_evidence", evidence_refs=[follow["observations"][0]["evidence_ref"]])
+        refused = semantic_delta_from_writeback(**args)
+        assert not refused["accepted"] and refused["reason_code"] == "stride_review_basis_mismatch"
 
 
-def test_previous_review_rejects_a_canonical_ref_from_another_todo():
+@pytest.mark.parametrize("extra", [[], ["Check the remaining inputs."]])
+def test_previous_review_rejects_a_canonical_ref_from_another_todo(extra):
     from loopx.control_plane.work_items.progress_observation import (
         build_replan_action_packet, semantic_delta_from_writeback,
     )
@@ -509,7 +575,7 @@ def test_previous_review_rejects_a_canonical_ref_from_another_todo():
     prior["autonomous_replan_ack"]["semantic_delta"]["trigger_kinds"] = ["periodic_review_due"]
     prior_vision = prior["agent_vision"]
     prior_vision["path_delta"]["outcome"] = "continue"
-    prior_vision["todo_delta"] = ["retain:todo-a"]
+    prior_vision["todo_delta"] = ["retain:todo-a", *extra]
     prior_vision["vision_patch"] = {"acceptance_summary": "Verify the remaining inputs."}
     obligation = {"obligation_id": "replan-3333333333333333", "agent_id": "agent-a",
                   "triggers": [{"kind": "periodic_review_due"}]}
@@ -527,7 +593,7 @@ def test_previous_review_rejects_a_canonical_ref_from_another_todo():
                                if k != "options"}, "review": True},
         "stride_decision": {**packet["stride_control"]["minimal_example"],
             "previous_review": {**packet["stride_control"]["minimal_example"]["previous_review"],
-                "evidence_refs": [wrong_ref]}}}
+                "information_gain": "new_evidence", "evidence_refs": [wrong_ref]}}}
     result = semantic_delta_from_writeback(
         obligation=obligation, history_runs=history, agent_vision=proposal,
         bound_work_todo_id="todo-a", runnable_bound_todo_id="todo-a", open_runnable_advancement_count=1,
@@ -537,3 +603,59 @@ def test_previous_review_rejects_a_canonical_ref_from_another_todo():
     assert not result["accepted"]
     assert result["reason_code"] == "stride_review_basis_mismatch"
     assert "bound Todo" in result["reason"]
+
+
+def test_periodic_review_ignores_retired_history_before_ranking_and_replay(tmp_path):
+    from loopx.control_plane.work_items.replan_context_codec import replay_stride_review_evidence
+
+    goal, agent = "evidence-goal", "agent-a"
+    current = {"goal_id": goal, "goal_instance_id": "ginst_" + "a" * 32}
+    retired = {**current, "goal_instance_id": "ginst_" + "b" * 32}
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{"id": goal, "repo": str(tmp_path),
+                                               "goal_instance_id": current["goal_instance_id"]}]}))
+    index = tmp_path / "goals" / goal / "runs/index.jsonl"
+    index.parent.mkdir(parents=True)
+    _, decision, work = _rows()
+    decision["agent_vision"]["todo_delta"] = ["retain:todo-a"]
+    active = [dict(row, goal_ref=current) for row in (decision, work)]
+    obligation = {"obligation_id": "replan-4444444444444444", "agent_id": agent,
+                  "triggers": [{"kind": "periodic_review_due", "agent_id": agent}]}
+
+    def project(rows):
+        index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return project_replan_context(goal_id=goal, agent_id=agent, runs=(), obligation=obligation,
+            source_status={"registry": str(registry), "runtime_root": str(tmp_path), "run_history": {"runs": []}})
+
+    clean = project(active)
+    ref = _assert_followthrough(clean)["observations"][0]["evidence_ref"]
+    # Newer records from another lifetime reuse the exact Goal, Agent and Todo names.
+    flood = [{**work, "goal_ref": retired, "generated_at": f"2026-08-19T02:00:{i:02}Z",
+              "progress_observation": {**work["progress_observation"], "surface_id": f"retired-{i}"}}
+             for i in range(32)]
+    note = {"goal_id": goal, "agent_id": agent, "generated_at": "2026-08-19T04:00:00Z",
+            "health_check": "A different recovery path was needed.", "goal_ref": current}
+    changed = project([*active, note])
+    assert changed["context_id"] != clean["context_id"]
+    note_ref, = {row["evidence_ref"] for row in changed["evidence"]} - {row["evidence_ref"] for row in clean["evidence"]}
+    history = [*active, *flood, {**note, "goal_ref": retired}]
+    before = project(history)
+    assert before == clean
+    assert ref in {row["evidence_ref"] for row in before["evidence"]}
+    replay = replay_stride_review_evidence(context=before, review={"evidence_refs": [ref, note_ref]},
+        runs=reversed(history))
+    accepted, unavailable = replay["citations"]
+    assert accepted["linked_todo_ids"] == ["todo-a"] and accepted["subsequent"]
+    assert not unavailable["available"]
+    original = index.read_bytes()
+    for citation, expected in [(ref, 0), (note_ref, 1)]:
+        cli = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
+            "--registry", str(registry), "--runtime-root", str(tmp_path), "history",
+            "--goal-id", goal, "--agent-id", agent, "--evidence-ref", citation],
+            text=True, capture_output=True, timeout=60)
+        assert cli.returncode == expected, cli.stdout + cli.stderr
+        if expected:
+            assert "unavailable" in json.loads(cli.stdout)["error"] and note["health_check"] not in cli.stdout
+        else:
+            assert json.loads(cli.stdout)["evidence"]["evidence_ref"] == ref
+    assert index.read_bytes() == original
