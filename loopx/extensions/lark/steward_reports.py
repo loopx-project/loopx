@@ -12,7 +12,7 @@ import hashlib
 from importlib import import_module
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 if TYPE_CHECKING:
     from ...capabilities.native_chat.steward_reports import StewardReports
@@ -140,7 +140,7 @@ class LarkStewardReports:
             or to_mapping(route.get("source")).get("source_ref") != actor["source_ref"]
         ):
             raise ValueError("the private source does not belong to the original reporting steward")
-        return route
+        return cast("dict[str, object]", route)
 
     def route_proof(self, binding: Mapping[str, object], actor: Mapping[str, object]) -> dict[str, object]:
         self._original_route(binding, actor)
@@ -207,7 +207,7 @@ class LarkStewardReports:
         ):
             raise ValueError("the original report Turn changed identity")
         if _resolve("has_committed_steward_result")(self.controller.store, turn, runtime_root=self.reports.root, include_response=True):
-            return turn
+            return cast("dict[str, object]", turn)
         return None
 
     def _reconcile_monitor_reports(self, binding: Mapping[str, object], actor: dict[str, object]) -> int:
