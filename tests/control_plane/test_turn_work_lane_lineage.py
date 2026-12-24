@@ -592,7 +592,7 @@ def test_cli_turn_plan_and_run_once_settle_lark_inbox_work_lane_end_to_end(
         and row.get("classification") != "quota_slot_spent"
     ]
     assert len(lane_work_rows) == 1
-    assert lane_work_rows[0]["turn_journal_key"] == execution["turn_key"]
+    assert lane_work_rows[0]["turn_journal_key"] == execution["receipt"]["turn_key"]
 
     # 4. Also verify `operator_inbox_material_review_due` via CLI `turn plan --host codex-cli`.
     inbox_dir = project_dir / ".loopx" / "inbox" / "lark" / "work-lane"
