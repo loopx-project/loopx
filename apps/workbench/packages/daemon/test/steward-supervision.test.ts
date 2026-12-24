@@ -1711,7 +1711,10 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
     assert.equal(alertCard.reloginMode, 'terminal');
 
     // An explicit relogin may resume the matching automatic pause.
-    const resumed = h.ledger.supervision.dismissAlert(authThreadId, { resumeAuthFence: true });
+    const resumed = h.ledger.supervision.dismissAlert(authThreadId, {
+      expectedAlertId: alertCard.id,
+      resumeAuthFence: true,
+    });
     assert.equal(resumed.dismissed, true);
     assert.equal(resumed.resumedLoopScopeKey, armed.scopeKey);
     const policyResumed = h.ledger.supervision.getLoopSupervisionPolicy({
@@ -1736,7 +1739,12 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
       enabled: false,
       reason: 'owner_revoked_in_loop',
     });
-    const notResumed = h.ledger.supervision.dismissAlert(authThreadId, { resumeAuthFence: true });
+    const secondAlert = h.ledger.supervision.getActiveAlerts().find((a) => a.threadId === authThreadId);
+    assert.ok(secondAlert);
+    const notResumed = h.ledger.supervision.dismissAlert(authThreadId, {
+      expectedAlertId: secondAlert.id,
+      resumeAuthFence: true,
+    });
     assert.equal(notResumed.resumedLoopScopeKey, undefined);
     const stillOwnerPaused = h.ledger.supervision.getLoopSupervisionPolicy({
       goalId: 'goal-oauth-fence',

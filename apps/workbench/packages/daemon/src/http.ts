@@ -1560,7 +1560,16 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward agent control unavailable');
       const threadId = decodeURIComponent(stewardAgentMatch[1]!);
       if (stewardAgentMatch[2] === 'interrupt') {
-        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId));
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body) ||
+            (body.expectedAlertId !== undefined && typeof body.expectedAlertId !== 'string')) {
+          throw new HttpError(400, 'invalid_alert_action');
+        }
+        const expectedAlertId = body.expectedAlertId as string | undefined;
+        const authorize = expectedAlertId !== undefined
+          ? () => deps.stewardLedger!.supervision.assertInterruptAlert(threadId, expectedAlertId)
+          : undefined;
+        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId, authorize));
       }
       const body = await readJson(req);
       return sendJson(res, 200, await deps.stewardLedger.dispatch.agentSend({
@@ -1778,11 +1787,17 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'POST' && stewardAlertMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const threadId = decodeURIComponent(stewardAlertMatch[1]!);
-      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          (body.expectedAlertId !== undefined && typeof body.expectedAlertId !== 'string') ||
+          (body.resumeAuthFence !== undefined && typeof body.resumeAuthFence !== 'boolean')) {
+        throw new HttpError(400, 'invalid_alert_action');
+      }
       return sendJson(
         res,
         200,
         deps.stewardLedger.supervision.dismissAlert(threadId, {
+          expectedAlertId: body.expectedAlertId,
           resumeAuthFence: body.resumeAuthFence === true,
         }),
       );

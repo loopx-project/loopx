@@ -1498,6 +1498,29 @@ export function StewardInlineCards({
         }
 
         if (card.kind === 'supervision_alert') {
+          const refreshOnStaleAlert = (error: unknown): never => {
+            // A lost response or newer turn can leave a card visible after its alert was cleared or replaced.
+            if (error instanceof ApiError && (error.status === 404 || error.status === 409)) onChanged();
+            throw error;
+          };
+          const dismissAlert = async (resumeAuthFence = false) => {
+            try {
+              await api.stewardDismissAlert(card.threadId, {
+                expectedAlertId: card.id,
+                ...(resumeAuthFence ? { resumeAuthFence: true } : {}),
+              });
+            } catch (error) {
+              refreshOnStaleAlert(error);
+            }
+          };
+          const stopAlert = async () => {
+            try {
+              await api.stewardInterruptAgent(card.threadId, card.id);
+            } catch (error) {
+              refreshOnStaleAlert(error);
+            }
+            await dismissAlert();
+          };
           const isAuthExpired = card.alertKind === 'auth_expired';
           const canWizardRelogin = Boolean(
             isAuthExpired && card.agentId && card.reloginMode === 'wizard' && typeof api.startAgentLogin === 'function',
@@ -1543,12 +1566,12 @@ export function StewardInlineCards({
                   onReload={() => {}}
                   onSuccess={() =>
                     void runAction(card.id, async () => {
+                      await dismissAlert(true);
                       setReloginByCard((prev) => {
                         const next = { ...prev };
                         delete next[card.id];
                         return next;
                       });
-                      await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
                     })
                   }
                   onCollapse={() =>
@@ -1574,12 +1597,7 @@ export function StewardInlineCards({
                     type="button"
                     className="steward-card-btn is-primary"
                     disabled={disabled}
-                    onClick={() =>
-                      void runAction(card.id, async () => {
-                        await api.stewardInterruptAgent(card.threadId);
-                        await api.stewardDismissAlert(card.threadId);
-                      })
-                    }
+                    onClick={() => void runAction(card.id, stopAlert)}
                   >
                     {t('loopx.stewardCard.stop')}
                   </button>
@@ -1648,12 +1666,12 @@ export function StewardInlineCards({
                     disabled={disabled}
                     onClick={() =>
                       void runAction(card.id, async () => {
+                        await dismissAlert(true);
                         setTerminalLoginByCard((prev) => {
                           const next = { ...prev };
                           delete next[card.id];
                           return next;
                         });
-                        await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
                       })
                     }
                   >
@@ -1664,7 +1682,7 @@ export function StewardInlineCards({
                   type="button"
                   className="steward-card-btn"
                   disabled={disabled}
-                  onClick={() => void runAction(card.id, () => api.stewardDismissAlert(card.threadId))}
+                  onClick={() => void runAction(card.id, () => dismissAlert())}
                 >
                   {t('loopx.stewardCard.dismiss')}
                 </button>

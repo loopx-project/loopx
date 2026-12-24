@@ -2980,15 +2980,15 @@ export class StewardDispatchService {
 
   // Resolving a local approval can finish the prompt before the adapter
   // acknowledges Stop. Hold that result until we know whether to cancel it.
-  private async interruptWorker(threadId: string, task: StewardTaskRecord | null) {
-    if (!task || task.status !== 'running') return this.deps.manager.cancelTurn(threadId);
+  private async interruptWorker(threadId: string, task: StewardTaskRecord | null, authorize?: () => void) {
+    if (!task || task.status !== 'running') return this.deps.manager.cancelTurn(threadId, { authorize });
     const turnId = task.lastTurnId ?? this.deps.store.listTurns(threadId).at(-1)?.turnId ?? null;
     const current = this.pendingInterrupts.get(task.id);
     const stop: WorkerInterrupt = current?.turnId === turnId ? current : { turnId, requests: 0, accepted: false };
     stop.requests++;
     this.pendingInterrupts.set(task.id, stop);
     try {
-      const result = await this.deps.manager.cancelTurn(threadId);
+      const result = await this.deps.manager.cancelTurn(threadId, { authorize });
       stop.accepted = true;
       return result;
     } finally {
@@ -3006,11 +3006,12 @@ export class StewardDispatchService {
    * only transitions to `cancelled` and wakes the next FIFO waiter once the Turn is confirmed stopped
    * or emits its matching terminal event.
    */
-  async agentInterrupt(threadIdRaw: string): Promise<StewardAgentInterruptResult> {
+  async agentInterrupt(threadIdRaw: string, authorize?: () => void): Promise<StewardAgentInterruptResult> {
     const threadId = (threadIdRaw ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
     const thread = this.deps.store.getThread(threadId);
     if (!thread) throw new HttpError(404, 'thread_not_found');
+    authorize?.();
 
     const wasRunning = thread.status === 'running';
     // A pending draft may be newer than the task whose turn is being stopped.
@@ -3021,7 +3022,7 @@ export class StewardDispatchService {
     const target = row ? rowToTask(row) : null;
     const activeTask = target?.startedAt || target?.lastTurnId ? target : null;
     const lockDir = activeTask?.status === 'running' ? activeTask.lockDir : null;
-    const cancelled = await this.interruptWorker(threadId, activeTask);
+    const cancelled = await this.interruptWorker(threadId, activeTask, authorize);
     // Allow immediate-stop adapters' prompt() microtasks to run turn.done + finally before inspecting state.
     await Promise.resolve();
     await Promise.resolve();
