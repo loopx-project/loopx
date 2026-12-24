@@ -201,6 +201,21 @@ function packetNeedsHostSelection(packet: StartGoalPacket): boolean {
   return !activation || activation.activation_allowed !== true;
 }
 
+function parseLoopxStartArgs(raw: string): { goalId: string | null; goalText: string; error?: string } {
+  const rest = raw.trim();
+  const match = /^--goal-id(?=$|[=\s])(?:=(\S*)|\s+(\S+))?(?:\s+([\s\S]*))?$/.exec(rest);
+  if (!match) return { goalId: null, goalText: rest };
+  const candidate = match[1] ?? match[2] ?? "";
+  if (!candidate || candidate.startsWith("-")) {
+    return { goalId: null, goalText: "", error: "Missing or invalid value for --goal-id." };
+  }
+  const goalText = (match[3] ?? "").trim();
+  if (!goalText) {
+    return { goalId: null, goalText: "", error: "Missing goal text after --goal-id." };
+  }
+  return { goalId: candidate, goalText };
+}
+
 // execFile rejects on typed non-zero CLI outcomes. Node preserves the JSON
 // stdout on that error, so task_lease_v0 remains the authoritative result.
 async function runLoopxTaskLeaseCli(
@@ -355,28 +370,6 @@ export default function (pi: ExtensionAPI) {
       );
     }
   };
-
-function parseLoopxStartArgs(raw: string): { goalId: string | null; goalText: string; error?: string } {
-  let rest = raw.trim();
-  let goalId: string | null = null;
-  if (rest === "--goal-id" || rest.startsWith("--goal-id ") || rest.startsWith("--goal-id=")) {
-    let candidate = "";
-    if (rest.startsWith("--goal-id=")) {
-      const space = rest.indexOf(" ");
-      candidate = (space === -1 ? rest.slice("--goal-id=".length) : rest.slice("--goal-id=".length, space)).trim();
-      rest = space === -1 ? "" : rest.slice(space + 1).trim();
-    } else {
-      const afterFlag = rest.slice("--goal-id".length).trim();
-      const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(afterFlag);
-      if (!match) return { goalId: null, goalText: "", error: "Missing value for --goal-id." };
-      candidate = match[1].trim();
-      rest = (match[2] ?? "").trim();
-    }
-    if (!candidate) return { goalId: null, goalText: "", error: "Missing value for --goal-id." };
-    goalId = candidate;
-  }
-  return { goalId, goalText: rest };
-}
 
   const startLoopx = async (
     trimmed: string,

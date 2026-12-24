@@ -524,14 +524,26 @@ test("Pi /loopx forwards leading --goal-id to start-goal and rejects missing val
   assert.equal(seen[1][seen[1].indexOf("--goal-id") + 1], "other-goal");
   assert.equal(seen[1][seen[1].indexOf("--goal-text") + 1], "Resume work");
 
-  await h.command("Fresh goal without flag");
+  await h.command("--goal-id\ttab-goal\nMultiline task");
   assert.equal(seen.length, 3);
-  assert.equal(seen[2].includes("--goal-id"), false);
-  assert.equal(seen[2][seen[2].indexOf("--goal-text") + 1], "Fresh goal without flag");
+  assert.equal(seen[2][seen[2].indexOf("--goal-id") + 1], "tab-goal");
+  assert.equal(seen[2][seen[2].indexOf("--goal-text") + 1], "Multiline task");
 
-  const beforeCalls = seen.length;
-  h.notices.length = 0;
-  await h.command("--goal-id");
-  assert.equal(seen.length, beforeCalls, "missing --goal-id value must not invoke CLI");
-  assert.equal(h.notices.at(-1)?.kind, "error");
+  await h.command("Fresh goal without flag");
+  assert.equal(seen.length, 4);
+  assert.equal(seen[3].includes("--goal-id"), false);
+  assert.equal(seen[3][seen[3].indexOf("--goal-text") + 1], "Fresh goal without flag");
+
+  await h.command("--goal-id-note Keep literal text");
+  assert.equal(seen.length, 5);
+  assert.equal(seen[4].includes("--goal-id"), false);
+  assert.equal(seen[4][seen[4].indexOf("--goal-text") + 1], "--goal-id-note Keep literal text");
+
+  for (const invalid of ["--goal-id", "--goal-id=", "--goal-id= Continue", "--goal-id --new-peer Continue", "--goal-id existing-goal", "--goal-id=existing-goal"]) {
+    const beforeCalls = seen.length;
+    h.notices.length = 0;
+    await h.command(invalid);
+    assert.equal(seen.length, beforeCalls, `${invalid} must not invoke CLI`);
+    assert.equal(h.notices.at(-1)?.kind, "error", `${invalid} must notify error`);
+  }
 });
