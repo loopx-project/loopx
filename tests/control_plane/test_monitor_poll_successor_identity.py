@@ -7,6 +7,7 @@ from canonical_authority_fixture import isolate_sqlite_runtime
 from monitor_poll_canonical_fixture import AGENT, GOAL, _cli, _fixture, _ok, _poll_events
 
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+from loopx.control_plane.testing.canary_harness import read_run_index, run_json_cli
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -66,3 +67,33 @@ def test_scoped_poll_replay_keeps_each_successor(tmp_path, monkeypatch, provider
     assert independent["target_key"] != original[0]["target_key"]
     assert after_second == {**after_commit, independent["todo_id"]: independent["target_key"]}
     assert late == original and successors() == after_second and history["poll_count"] == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_material_handoff_consumes_only_the_observed_deadline(tmp_path, monkeypatch, provider):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, _, monitor, command = _fixture(tmp_path, provider=provider, recurring=False)
+
+    # Stop after the provider wrote both successors but before the poll event.
+    assert _cli(registry, runtime, *command, fault="quota_commit") == (73, None)
+    committed = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL)
+    watch = next(item for item in committed["todos"] if item["todo_id"] == monitor)
+    assert watch["status"] == "open" and watch["material_change_generation"] == 1
+    assert not _poll_events(runtime)
+    recovered = _ok(registry, runtime, *command)
+    replay = _ok(registry, runtime, *command)
+    assert replay["replayed"] and replay["successor_receipts"] == recovered["successor_receipts"]
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL) == committed
+    agent, user = recovered["successor_receipts"]
+    assert agent["role"] == "agent" and user["role"] == "user"
+    following = run_json_cli(
+        "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--runtime-profile", "generic_cli", "--turn-instance-id", "independent-handoff",
+        registry_path=registry, runtime_root=runtime,
+    )
+    assert following["selected_todo"]["todo_id"] == agent["todo_id"]
+    assert following["agent_todo_summary"]["monitor_due_count"] == 0
+    assert "auxiliary_monitor_poll" not in following["work_lane_contract"]
+    assert not watch.get("next_due_at") and not watch.get("cadence")
+    assert len(_poll_events(runtime)) == 1
+    assert all(row["classification"] != "quota_slot_spent" for row in read_run_index(runtime, GOAL))

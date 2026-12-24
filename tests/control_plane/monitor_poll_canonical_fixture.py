@@ -85,6 +85,7 @@ def _fixture(
     tmp_path: Path,
     *,
     provider: str,
+    recurring: bool = True,
 ) -> tuple[Path, Path, Path, str, tuple[str, ...]]:
     project = tmp_path / "project"
     runtime = tmp_path / "runtime"
@@ -118,7 +119,7 @@ def _fixture(
         "task_class": "continuous_monitor",
         "claimed_by": AGENT,
         "target_key": MONITOR_TARGET,
-        "cadence": "1h",
+        **({"cadence": "1h"} if recurring else {}),
         "next_due_at": "2000-01-01T00:00:00+00:00",
         "watch_only": "true",
     }
