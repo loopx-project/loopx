@@ -718,6 +718,25 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   assert.deepEqual(checkWait({...proof, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}), [held]);
   const gated = {...receipt, result_kind: "user_action_required"};
   assert.deepEqual(checkWait({...proof, receipt: gated}, {...waiting, receipt: gated, result_kind: gated.result_kind}), [held]);
+  // The selector succeeded but the task host refused quota. Only the
+  // separately admitted task may proceed once both windows have elapsed.
+  const refused = {...choiceReceipt, settlement_effect_id: binding.effect_id, failed_phase: "host_execute", completed_phases: []};
+  const stopTime = "2026-01-01T00:00:00Z", reset = Date.parse(stopTime) + 7200_000;
+  for (const failure of [hostFailure, legacyHostFailure]) {
+    const run = {...makeChoiceCheck("quota_exhausted", failure).execution, host: {kind: "old", executable: "built-in"},
+      effects: zero, mode: "run_once", resume_turn_key: refused.turn_key, receipt: refused, quota_reset_seconds: 7200};
+    const observed = {...proof, stop: stopTime, target: "old", receipt: refused, host: run.host, automatic: true,
+      host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
+      completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
+    assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    for (const bad of [{observed_at_ms: reset - 1}, {automatic: false}, {has_result: true}, {has_attempted_effect: true},
+      {attempt: 2}, {journal_host: "another"}, {target: "another", transitions: []}, {request_instance: "wrong"},
+      {inspection: {...observed.inspection, recorded_effects: {...zero, state_written: true}}}])
+      assert.deepEqual(checkWait({...observed, ...bad}, run), [held]);
+    for (const bad of [{turn_start_capability_hook_dispatch: dispatch}, {resume_turn_key: "wrong"},
+      {settlement_result: {ok: true}}, {effects: {...zero, scheduler_acknowledged: true}}])
+      assert.deepEqual(checkWait(observed, {...run, ...bad}), [held]);
+  }
   const choiceRes = controllerRequest({
     operation: "scheduled_followup",
     decision: choiceDecision,

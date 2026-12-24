@@ -1063,7 +1063,8 @@ def task_stop_observation(
     *, latest: bool = False,
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
-    needs_window = "status" not in execution or execution.get("result_kind") == "wait" or needs_settlement_journal(execution)
+    needs_window = ("status" not in execution or execution.get("result_kind") == "wait"
+                    or needs_settlement_journal(execution) or _is_quota_exhausted_native(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
     proof = _journal_observation(controller, actor, turn, execution)
@@ -1071,7 +1072,7 @@ def task_stop_observation(
         from .steward_monitor_pump import _DEFAULT_POLL_INTERVAL_SECONDS
 
         # Historical windows never need another scan of the ingress ledger.
-        if latest and steered_wait(controller.store, turn):
+        if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):
             proof["delivered_live_steer"] = True
         if execution.get("result_kind") == "repair_required" and execution.get("replayed") is True:
             proof.update(_interrupted_facts(completed_native_execution(turn)))
@@ -1529,18 +1530,19 @@ def held_choice_ids(
         operation = advancement_operation(turn.get("client_turn_id"), base)
         if not operation or not _owned_execution(owner, turn, operation, choices):
             continue
-        if (controller is not None and ("status" not in execution or execution.get("result_kind") == "repair_required")
+        if (controller is not None and ("status" not in execution or execution.get("result_kind") == "repair_required"
+                                        or _is_quota_exhausted_native(execution))
                 and _indexed_progress(store, actor, tid, turn, None, controller, index, revision=choices[tid])):
             continue
         if (controller is not None
                 and execution.get("status") in ("stopped", "failed")
                 and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
             continue
-        if execution.get("status") == "stopped" or execution.get("result_kind") == "repair_required":
+        if execution.get("status") in ("stopped", "failed") or execution.get("result_kind") == "repair_required":
             proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
+            if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
+                execution = {**execution, "quota_reset_seconds": reset}
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
-        elif execution.get("status") == "failed":
-            stopped.append(ScheduledTurnCheck(execution))
         elif controller is not None and "status" not in execution:
             proof = _selection_observation(controller, session, turn, execution)
             if proof:
