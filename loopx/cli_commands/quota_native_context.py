@@ -478,6 +478,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
         native_context_event_eligible, native_execution_preparation_request,
         record_native_execution_preparation,
     )
+    from ..control_plane.turn_driver.native_context_profile import CODEX_APP_PREPARATION_SCENARIOS
     from ..control_plane.turn_driver.codex_execution_preparation import (
         LegacyNativePreparationCapture,
         NativeClaimRejected,
@@ -510,7 +511,10 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
             preparation_context = ""
             try:
                 workspace = Path(event.get("cwd") or "")
-                if workspace.is_absolute() and workspace.resolve() == Path.cwd().resolve():
+                # Reservation writes the session journal. A context reader
+                # must never mark an App claim as attempted.
+                if (scenario in CODEX_APP_PREPARATION_SCENARIOS and workspace.is_absolute()
+                        and workspace.resolve() == Path.cwd().resolve()):
                     request = native_execution_preparation_request(directory, event)
                 if request is not None:
                     if "claim_source_sha256" not in request or not request.get("turn_instance_id"):
