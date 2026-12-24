@@ -34,6 +34,62 @@ WORKER_LIFECYCLE_STATE_UNKNOWN = "unknown"
 
 EXECUTION_LANE_LIVE = "live"
 EXECUTION_LANE_UNKNOWN_STATES = frozenset({"foreign_host", "unreadable"})
+_TODO_GROUP_LIST_KEYS = frozenset({
+    "items",
+    "active_next_action_items",
+    "active_next_action_executable_items",
+    "first_open_items",
+    "backlog_items",
+    "unclaimed_priority_open_items",
+    "claimed_open_items",
+    "claimed_advancement_open_items",
+    "claimed_monitor_open_items",
+    "monitor_open_items",
+    "current_agent_claimed_open_items",
+    "current_agent_claimed_advancement_items",
+    "current_agent_claimed_monitor_items",
+    "blocker_items",
+    "resume_blocked_items",
+    "monitor_blocked_resume_candidates",
+    "current_agent_monitor_blocked_resume_candidates",
+    "unclaimed_monitor_blocked_resume_candidates",
+    "executable_backlog_items",
+    "deferred_items",
+    "deferred_resume_candidates",
+})
+_MANAGEMENT_ROW_FIELDS = (
+    "goal_id",
+    "todo_id",
+    "role",
+    "source",
+    "claimed_by",
+    "agent_id",
+    "status",
+    "done",
+    "index",
+    "priority",
+    "title",
+    "task_class",
+    "action_kind",
+    "task_domain",
+    "schema_version",
+    "selected_by",
+    "required_capabilities",
+    "required_write_scopes",
+    "required_write_scope",
+    "target_capabilities",
+    "blocks_agent",
+    "excluded_agents",
+    "unblocks_todo_id",
+    "successor_todo_ids",
+    "resume_when",
+    "updated_at",
+    "latest_event_at",
+    "latest_event_kind",
+)
+_WORKSPACE_REF_FIELDS = ("kind", "label", "branch", "path_safe", "write_scope")
+_REVIEW_MATERIAL_FIELDS = ("label", "path")
+_HANDOFF_REF_FIELDS = ("handoff_id", "evidence_refs")
 
 
 def _as_dict(value: object) -> Payload:
@@ -53,20 +109,75 @@ def _goal_row(row: object) -> object:
     return {key: row[key] for key in fields if key in row}
 
 
-def _management_todos(status: PayloadView, *, discovery: bool) -> Payload:
+def _management_row(row: object, *, include_material_frontiers: bool) -> object:
+    """Project only Todo fields consumed by projectAgentManagement."""
+    if not isinstance(row, Mapping):
+        return row
+    projected: Payload = {key: row[key] for key in _MANAGEMENT_ROW_FIELDS if key in row}
+    todo_id = row.get("todo_id")
+    has_todo_id = isinstance(todo_id, str) and bool(todo_id.strip())
+    if "text" in row and (not row.get("title") or not has_todo_id):
+        projected["text"] = row["text"]
+    if "evidence" in row and row["evidence"]:
+        projected["evidence"] = True
+    if "note" in row and row["note"]:
+        projected["note"] = True
+    if "workspace_ref" in row:
+        raw_workspace = row["workspace_ref"]
+        projected["workspace_ref"] = (
+            {key: raw_workspace[key] for key in _WORKSPACE_REF_FIELDS if key in raw_workspace}
+            if isinstance(raw_workspace, Mapping)
+            else raw_workspace
+        )
+    if "review_materials" in row:
+        raw_materials = row["review_materials"]
+        if isinstance(raw_materials, (list, tuple)):
+            projected["review_materials"] = [
+                {key: entry[key] for key in _REVIEW_MATERIAL_FIELDS if key in entry}
+                if isinstance(entry, Mapping)
+                else entry
+                for entry in raw_materials
+            ]
+        else:
+            projected["review_materials"] = raw_materials
+    if "handoff_note" in row:
+        raw_handoff = row["handoff_note"]
+        if include_material_frontiers or not isinstance(raw_handoff, Mapping):
+            projected["handoff_note"] = raw_handoff
+        else:
+            projected["handoff_note"] = {
+                key: raw_handoff[key] for key in _HANDOFF_REF_FIELDS if key in raw_handoff
+            }
+    return projected
+
+
+def _management_todos(
+    status: PayloadView,
+    *,
+    discovery: bool,
+    include_material_frontiers: bool = False,
+) -> Payload:
     """Ship list carriers, leaving lane choice, filtering and precedence to collectStatusTodos."""
+    def project_row(row: object) -> object:
+        if discovery:
+            return _goal_row(row)
+        return _management_row(row, include_material_frontiers=include_material_frontiers)
+
     def rows(value: object) -> object:
-        return [_goal_row(row) for row in value] if discovery and isinstance(value, list) else value
+        return [project_row(row) for row in value] if isinstance(value, (list, tuple)) else value
 
     def carrier(owner: PayloadView) -> Payload:
         result: Payload = {}
         if "agent_lane_next_action" in owner:
             hint = owner["agent_lane_next_action"]
-            result["agent_lane_next_action"] = _goal_row(hint) if discovery else hint
+            result["agent_lane_next_action"] = project_row(hint)
         group = owner.get("agent_todos")
         if isinstance(group, Mapping):
-            result["agent_todos"] = {key: rows(value) for key, value in group.items()
-                                     if isinstance(value, list) and value}
+            result["agent_todos"] = {
+                key: rows(value)
+                for key, value in group.items()
+                if key in _TODO_GROUP_LIST_KEYS and isinstance(value, (list, tuple)) and value
+            }
         return result
 
     def item(row: object) -> object:
@@ -114,7 +225,13 @@ def _status_projection_input(
     if "goal_filter" in status_payload:
         sliced["goal_filter"] = status_payload.get("goal_filter")
     if include_todos:
-        sliced.update(_management_todos(status_payload, discovery=discovery))
+        sliced.update(
+            _management_todos(
+                status_payload,
+                discovery=discovery,
+                include_material_frontiers=include_material_frontiers,
+            )
+        )
     if include_material_frontiers and "agent_material_frontiers" in status_payload:
         sliced["agent_material_frontiers"] = status_payload.get("agent_material_frontiers")
     return sliced
