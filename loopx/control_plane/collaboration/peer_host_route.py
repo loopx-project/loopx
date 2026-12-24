@@ -10,13 +10,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ...control_plane.agents.host_thread_activity import (
-        HostThreadActivity,
-        HostThreadObserver,
-    )
+from ...control_plane.agents.host_thread_activity import (
+    MAX_OBSERVED_THREADS_PER_GOAL,
+    HostThreadActivity,
+    HostThreadObserver,
+    HostThreadState,
+    HostThreadUnknownReason,
+)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "registered_agent_ids_for_goal": ("loopx.agent_registry", "registered_agent_ids_for_goal"),
@@ -24,14 +26,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "observe_codex_thread_execution_identity": (
         "loopx.codex_app_thread_activity",
         "observe_codex_thread_execution_identity",
-    ),
-    "HostThreadActivity": ("loopx.control_plane.agents.host_thread_activity", "HostThreadActivity"),
-    "HostThreadObserver": ("loopx.control_plane.agents.host_thread_activity", "HostThreadObserver"),
-    "HostThreadState": ("loopx.control_plane.agents.host_thread_activity", "HostThreadState"),
-    "HostThreadUnknownReason": ("loopx.control_plane.agents.host_thread_activity", "HostThreadUnknownReason"),
-    "MAX_OBSERVED_THREADS_PER_GOAL": (
-        "loopx.control_plane.agents.host_thread_activity",
-        "MAX_OBSERVED_THREADS_PER_GOAL",
     ),
     "validate_public_safe_value": ("loopx.control_plane.runtime.public_safety", "validate_public_safe_value"),
     "antigravity_thread_observers": ("loopx.hosts.agy.thread_activity", "antigravity_thread_observers"),
@@ -152,8 +146,8 @@ def _observe_bindings(
             failures[surface] = "host_observation_failed"
     facts: list[dict[str, str]] = []
     activity: list[HostThreadActivity | None] = []
-    unknown_reason = _resolve("HostThreadUnknownReason")
-    thread_state = _resolve("HostThreadState")
+    unknown_reason = HostThreadUnknownReason
+    thread_state = HostThreadState
     for candidate in matching:
         surface, thread = candidate["host_surface"], candidate["thread_id"]
         item = observed.get(surface, {}).get(thread)
@@ -372,7 +366,7 @@ def resolve_peer_host_route(
 
     if not matching:
         return result
-    if len(matching) > _resolve("MAX_OBSERVED_THREADS_PER_GOAL"):
+    if len(matching) > MAX_OBSERVED_THREADS_PER_GOAL:
         result.update(status="ambiguous", reason="multiple_binding_candidates")
         return result
     if len(matching) == 1 and matching[0] not in visible:

@@ -36,15 +36,14 @@ CASES = [
     (
         "loopx.control_plane.quota.slot_preview_workspace",
         [
-            "loopx.control_plane.effect_runtime",
             "loopx.control_plane.agents.workspace_guard",
-            "loopx.control_plane.effect_program",
             "loopx.control_plane.todos.contract",
+            "loopx.control_plane.quota.ledger_readback",
             "loopx.control_plane.quota.settlement_workspace_causality",
             "loopx.control_plane.quota.slot_preview_settlement",
         ],
         "evaluate_delivery_workspace_preview",
-        15,
+        25,
     ),
 ]
 
@@ -82,3 +81,32 @@ def test_cp_peer_exec_slot_lazy_getattr_exports_resolve() -> None:
     assert isinstance(execution_facts._LANE_PRECEDENCE, tuple)
     assert callable(execution_facts.turn_lane_liveness)
     assert hasattr(slot_preview_workspace._ts_slot_preview_runtime, "effect_runtime_result")
+
+
+def test_cp_peer_exec_slot_public_signatures_resolve_type_hints_at_runtime() -> None:
+    probe = """
+import json, typing
+from loopx.control_plane.collaboration.peer_host_route import resolve_peer_host_route
+from loopx.control_plane.quota.slot_preview_workspace import evaluate_delivery_workspace_preview
+
+peer_hints = typing.get_type_hints(resolve_peer_host_route)
+slot_hints = typing.get_type_hints(evaluate_delivery_workspace_preview)
+print(json.dumps({
+    "peer_count": len(peer_hints),
+    "slot_count": len(slot_hints),
+    "peer_has_observers": "observers" in peer_hints,
+    "slot_has_identity": "settlement_identity" in slot_hints,
+}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["peer_count"] == 9
+    assert data["slot_count"] == 12
+    assert data["peer_has_observers"] is True
+    assert data["slot_has_identity"] is True
