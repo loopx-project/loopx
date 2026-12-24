@@ -4,6 +4,7 @@ import { useIsTouch } from '../hooks';
 import { IconArrowUp, IconCopy, IconQuote, IconSideChat } from './icons';
 import { t } from '../i18n';
 import type { NoteSource } from '../timeline';
+import { isImeComposing } from './Composer';
 
 interface Props {
   /**
@@ -277,7 +278,7 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
           aria-label={t('selection.commentLabel')}
           onChange={(e) => setComment(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            if (e.key === 'Enter' && !isImeComposing(e)) {
               e.preventDefault();
               sendNote(comment);
             } else if (e.key === 'Escape') {
