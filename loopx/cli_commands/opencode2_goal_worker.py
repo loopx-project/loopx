@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import chdir, nullcontext
 from pathlib import Path
-from typing import Any, Self
+from typing import Self
 
 from ..control_plane.runtime.node_probe import (
     MINIMUM_NODE_VERSION_TEXT,
@@ -130,70 +130,32 @@ class _GoalQuotaLoopbackHandler(socketserver.StreamRequestHandler):
             if not raw_line:
                 return
             if len(raw_line) > _MAX_QUOTA_BRIDGE_LINE_BYTES:
-                self._write_frame(
-                    {
-                        "ok": False,
-                        "request_id": None,
-                        "error": {
-                            "code": "request_too_large",
-                            "message": "quota bridge request exceeded byte limit",
-                        },
-                    }
-                )
+                self._write_error(None, "request_too_large", "quota bridge request exceeded byte limit")
+                return
+            # readline() returns a partial final line on EOF. Evaluating even a
+            # parseable fragment would persist a host poll without a complete request.
+            if not raw_line.endswith(b"\n"):
                 return
             try:
-                parsed: Any = json.loads(raw_line.decode("utf-8"))
+                parsed = json.loads(raw_line.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                self._write_frame(
-                    {
-                        "ok": False,
-                        "request_id": None,
-                        "error": {
-                            "code": "invalid_request",
-                            "message": "quota bridge request must be valid JSON",
-                        },
-                    }
-                )
+                self._write_error(None, "invalid_request", "quota bridge request must be valid JSON")
                 return
             if not isinstance(parsed, dict):
-                self._write_frame(
-                    {
-                        "ok": False,
-                        "request_id": None,
-                        "error": {
-                            "code": "invalid_request",
-                            "message": "quota bridge request must be a JSON object",
-                        },
-                    }
-                )
+                self._write_error(None, "invalid_request", "quota bridge request must be a JSON object")
                 return
             request_id = parsed.get("request_id")
+            if not isinstance(request_id, str) or not request_id.strip():
+                self._write_error(None, "invalid_request", "quota bridge request requires a request_id")
+                return
             token = parsed.get("token")
-            if not isinstance(token, str) or not hmac.compare_digest(
-                token, self.server.token
-            ):
-                self._write_frame(
-                    {
-                        "ok": False,
-                        "request_id": request_id,
-                        "error": {
-                            "code": "unauthorized",
-                            "message": "invalid quota bridge token",
-                        },
-                    }
-                )
+            if not isinstance(token, str) or not token.isascii() or not hmac.compare_digest(token, self.server.token):
+                self._write_error(request_id, "unauthorized", "invalid quota bridge token")
                 return
             goal_id = parsed.get("goal_id")
-            if not isinstance(goal_id, str) or goal_id != self.server.expected_goal_id:
-                self._write_frame(
-                    {
-                        "ok": False,
-                        "request_id": request_id,
-                        "error": {
-                            "code": "goal_scope_mismatch",
-                            "message": "quota bridge request goal_id does not match worker scope",
-                        },
-                    }
+            if goal_id != self.server.expected_goal_id:
+                self._write_error(
+                    request_id, "goal_scope_mismatch", "quota bridge request goal_id does not match worker scope",
                 )
                 if parsed.get("keep_alive") is not True:
                     return
@@ -220,26 +182,14 @@ class _GoalQuotaLoopbackHandler(socketserver.StreamRequestHandler):
                     available_capabilities=capabilities,
                 )
             except Exception as exc:  # noqa: BLE001 - isolate evaluator error to wire reply
-                self._write_frame(
-                    {
-                        "ok": False,
-                        "request_id": request_id,
-                        "error": {
-                            "code": "quota_evaluation_failed",
-                            "message": str(exc)[:300] or type(exc).__name__,
-                        },
-                    }
-                )
+                self._write_error(request_id, "quota_evaluation_failed", str(exc)[:300] or type(exc).__name__)
             else:
-                self._write_frame(
-                    {
-                        "ok": True,
-                        "request_id": request_id,
-                        "decision": decision,
-                    }
-                )
+                self._write_frame({"ok": True, "request_id": request_id, "decision": decision})
             if parsed.get("keep_alive") is not True:
                 return
+
+    def _write_error(self, request_id: str | None, code: str, message: str) -> None:
+        self._write_frame({"ok": False, "request_id": request_id, "error": {"code": code, "message": message}})
 
     def _write_frame(self, frame: dict[str, object]) -> None:
         encoded = (json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8")

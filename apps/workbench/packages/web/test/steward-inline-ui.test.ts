@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { registerHooks } from 'node:module';
 import * as React from 'react';
@@ -19,14 +18,12 @@ const { StewardBoard } = await import('../src/components/StewardBoard.js');
 const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
 const {
   classifyEscalationDecisionError,
-  DEFAULT_VISIBLE_REVIEWING_ITEMS,
   EscalationApprovalCard,
   formatEscalationExpiry,
   formatEscalationPermissionMode,
   groupStewardMessages,
   partitionStewardSurfaceCards,
   StewardInlineCards,
-  StewardStatusDock,
 } = await import('../src/components/StewardInlineCards.js');
 const { MainConversationDock, filterMainDockApprovalCards } = await import('../src/components/MainConversationDock.js');
 const { Api: ApiClient, ApiError } = await import('../src/api.js');
@@ -600,7 +597,7 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
   }
 });
 
-test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock grants/revokes per-task supervision with error readback', async () => {
+test('GeneralSettingsDialog toggles supervisionEnabled', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const savedSettings: GeneralSettings[] = [];
   let currentSettings: GeneralSettings = {
@@ -610,10 +607,6 @@ test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock gra
     ledgerCapture: true,
     supervisionEnabled: false,
   };
-  let failNextGrant = false;
-  const grantCalls: Array<{ taskId: string; scopeCwd?: string }> = [];
-  const revokeCalls: string[] = [];
-
   const settingsApi = {
     async generalSettings() {
       return currentSettings;
@@ -660,308 +653,6 @@ test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock gra
       renderer?.unmount();
     });
   }
-
-  let changedCount = 0;
-  const dockApi = {
-    async stewardGrantTaskSupervision(taskId: string, body: { actions?: string[]; scopeCwd?: string }) {
-      if (failNextGrant) throw new Error('grant_denied_by_scope');
-      grantCalls.push({ taskId, scopeCwd: body.scopeCwd });
-      return {
-        taskId,
-        threadId: 'th_rev',
-        scopeCwd: body.scopeCwd ?? '/repo',
-        scopeRevision: 'head',
-        actions: ['retry', 'review', 'rework'],
-        grantedAt: '2026-12-03T00:00:00Z',
-        revokedAt: null,
-        revokedReason: null,
-        updatedAt: '2026-12-03T00:00:00Z',
-      };
-    },
-    async stewardRevokeTaskSupervision(taskId: string) {
-      revokeCalls.push(taskId);
-      return {
-        taskId,
-        threadId: 'th_rev',
-        scopeCwd: '/repo',
-        scopeRevision: 'head',
-        actions: ['retry', 'review', 'rework'],
-        grantedAt: '2026-12-03T00:00:00Z',
-        revokedAt: '2026-12-03T00:01:00Z',
-        revokedReason: null,
-        updatedAt: '2026-12-03T00:01:00Z',
-      };
-    },
-  } as unknown as Api;
-
-  const baseSurface: StewardSurfaceSnapshot = {
-    generatedAt: '2026-12-03T00:00:00Z',
-    supervisionEnabled: true,
-    counts: { needsYou: 0, coreActions: 0, inProgress: 1, stewardReviewing: 1, openConcerns: 0, dueFollowups: 0 },
-    inlineCards: [],
-    inProgress: [
-      {
-        id: 'task:t_active',
-        kind: 'task',
-        taskId: 't_active',
-        threadId: 'th_active',
-        title: 'Active task',
-        agent: 'codex',
-        cwd: '/repo/a',
-        status: 'running',
-        summary: 'running',
-        doneWhen: ['pass'],
-        queuedBehindTaskId: null,
-        supervisionGrant: {
-          taskId: 't_active',
-          threadId: 'th_active',
-          scopeCwd: '/repo/a',
-          scopeRevision: 'head',
-          actions: ['retry', 'review'],
-          grantedAt: '2026-12-03T00:00:00Z',
-          revokedAt: null,
-          revokedReason: null,
-          updatedAt: '2026-12-03T00:00:00Z',
-        },
-        updatedAt: '2026-12-03T00:00:00Z',
-      },
-    ],
-    stewardReviewing: [
-      {
-        id: 'task:t_rev',
-        kind: 'task',
-        taskId: 't_rev',
-        threadId: 'th_rev',
-        title: 'Idle review task',
-        agent: 'codex',
-        cwd: '/repo/b',
-        status: 'steward_reviewing',
-        summary: 'waiting review',
-        doneWhen: ['tests'],
-        queuedBehindTaskId: null,
-        supervisionGrant: null,
-        updatedAt: '2026-12-03T00:00:00Z',
-      },
-    ],
-    concerns: [],
-    followups: [],
-  };
-
-  let dockRenderer: ReactTestRenderer | undefined;
-  try {
-    await act(async () => {
-      dockRenderer = create(
-        createElement(StewardStatusDock, {
-          waitingGoals: [],
-          surface: baseSurface,
-          api: dockApi,
-          onChanged: () => { changedCount += 1; },
-        }),
-      );
-      await tick();
-    });
-
-    // Open in_progress pill -> supervision controls start folded without raw path or English enum; expand to revoke.
-    await act(async () => {
-      dockRenderer!.root.findByProps({ 'data-dock-pill': 'in_progress' }).props.onClick();
-      await tick();
-    });
-    assert.equal(dockRenderer!.root.findAllByProps({ 'data-task-supervision': 't_active' }).length, 0);
-    assert.equal(dockRenderer!.root.findAllByProps({ 'data-supervision-action': 'revoke' }).length, 0);
-    await act(async () => {
-      dockRenderer!.root.findByProps({ 'data-supervision-toggle': 't_active' }).props.onClick();
-      await tick();
-    });
-    const activeBlock = dockRenderer!.root.findByProps({ 'data-task-supervision': 't_active' });
-    const activeBlockText = textOf(activeBlock);
-    assert.doesNotMatch(activeBlockText, /retry, review/, 'localized supervision action names replace English enums');
-    assert.doesNotMatch(activeBlockText, /\/repo\/a/, 'folder tail replaces raw absolute path');
-    assert.match(activeBlockText, /repo\/a/);
-    const revokeBtn = activeBlock.findByProps({ 'data-supervision-action': 'revoke' });
-    await act(async () => {
-      revokeBtn.props.onClick();
-      await tick();
-    });
-    assert.deepEqual(revokeCalls, ['t_active']);
-    assert.equal(changedCount, 1);
-
-    // Open reviewing pill -> expand supervision disclosure -> grant failure surfaces alert, then grant succeeds
-    await act(async () => {
-      dockRenderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
-      await tick();
-    });
-    assert.equal(dockRenderer!.root.findAllByProps({ 'data-task-supervision': 't_rev' }).length, 0);
-    await act(async () => {
-      dockRenderer!.root.findByProps({ 'data-supervision-toggle': 't_rev' }).props.onClick();
-      await tick();
-    });
-    failNextGrant = true;
-    const revBlock = dockRenderer!.root.findByProps({ 'data-task-supervision': 't_rev' });
-    await act(async () => {
-      revBlock.findByProps({ 'data-supervision-action': 'grant' }).props.onClick();
-      await tick();
-    });
-    const alert = revBlock.findByProps({ role: 'alert' });
-    assert.match(String(alert.props.children), /grant_denied_by_scope/);
-
-    failNextGrant = false;
-    await act(async () => {
-      revBlock.findByProps({ 'data-supervision-action': 'grant' }).props.onClick();
-      await tick();
-    });
-    assert.deepEqual(grantCalls, [{ taskId: 't_rev', scopeCwd: '/repo/b' }]);
-    assert.equal(changedCount, 2);
-  } finally {
-    await act(async () => {
-      dockRenderer?.unmount();
-    });
-  }
-});
-
-test('StewardStatusDock reviewing tray surfaces pending_verification outcome and in-place accept/rework decisions', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-
-  const reviewCalls: Array<{ taskId: string; body: Record<string, unknown> }> = [];
-  let failReview = false;
-  let changedCount = 0;
-
-  const dockApi = {
-    async stewardReviewTask(taskId: string, body: Record<string, unknown> = {}) {
-      reviewCalls.push({ taskId, body });
-      if (failReview) throw new Error('review_service_unavailable');
-      if (body.verdict === 'accepted') {
-        return { id: 'rev_accept', taskId, verdict: 'accepted', summary: '验收通过' };
-      }
-      if (body.action === 'rework') {
-        return { id: 'rev_rework', taskId, verdict: 'rework', summary: '第 1/2 轮自动打回：补齐验证' };
-      }
-      return {
-        id: 'rev_pending',
-        taskId,
-        verdict: 'pending_verification',
-        summary: '已保留 Worker 自述（agent_reported）：缺少逐项独立验收证据，保持待核',
-      };
-    },
-  } as unknown as Api;
-
-  const surface: StewardSurfaceSnapshot = {
-    generatedAt: '2026-12-07T10:00:00Z',
-    supervisionEnabled: false,
-    counts: { needsYou: 0, coreActions: 0, inProgress: 0, stewardReviewing: 2, openConcerns: 0, dueFollowups: 0 },
-    inlineCards: [],
-    inProgress: [],
-    stewardReviewing: [
-      {
-        id: 'task:t_rev_1',
-        kind: 'task',
-        taskId: 't_rev_1',
-        turnId: 'report_1',
-        threadId: 'th_rev_1',
-        title: 'Task awaiting review',
-        agent: 'codex',
-        cwd: 'demo/workspace',
-        status: 'steward_reviewing',
-        summary: 'Worker 自述（待核验）：示例完成',
-        doneWhen: ['tests pass'],
-        queuedBehindTaskId: null,
-        supervisionGrant: null,
-        updatedAt: '2026-12-07T10:00:00Z',
-      },
-      {
-        id: 'task:t_rev_2',
-        kind: 'task',
-        taskId: 't_rev_2',
-        turnId: 'report_2',
-        threadId: 'th_rev_2',
-        title: 'Task already pending verification',
-        agent: 'codex',
-        cwd: 'demo/workspace',
-        status: 'steward_reviewing',
-        summary: 'Worker 自述（待核验）：已输出报告',
-        doneWhen: ['report exists'],
-        queuedBehindTaskId: null,
-        supervisionGrant: null,
-        reviewStatus: 'pending_verification',
-        reviewSummary: '已保留 Worker 自述（agent_reported）：等待老板确认',
-        updatedAt: '2026-12-07T10:00:00Z',
-      },
-    ],
-    concerns: [],
-    followups: [],
-  };
-
-  let dockRenderer: ReactTestRenderer | undefined;
-  try {
-    await act(async () => {
-      dockRenderer = create(
-        createElement(StewardStatusDock, {
-          waitingGoals: [],
-          surface,
-          api: dockApi,
-          onChanged: () => { changedCount += 1; },
-        }),
-      );
-      await tick();
-    });
-
-    await act(async () => {
-      dockRenderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
-      await tick();
-    });
-
-    const items = dockRenderer!.root.findAllByProps({ className: 'steward-tray-item steward-tray-with-action' });
-    assert.equal(items.length, 2);
-
-    // Item 2 already has persisted reviewStatus=pending_verification -> shows status + accept/rework immediately.
-    const persistedStatus = items[1]!.findByProps({ role: 'status' });
-    assert.match(String(persistedStatus.props.children), /等待老板确认/);
-    await act(async () => {
-      items[1]!.findByProps({ 'data-review-action': 'rework' }).props.onClick();
-      await tick();
-    });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { expectedLastTurnId: 'report_2', action: 'rework' } });
-
-    // Item 1: failure on reviewNow surfaces alert; retry succeeds -> displays pending_verification status + accept/rework.
-    failReview = true;
-    await act(async () => {
-      items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
-      await tick();
-    });
-    assert.match(String(items[0]!.findByProps({ role: 'alert' }).props.children), /review_service_unavailable/);
-
-    failReview = false;
-    await act(async () => {
-      items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
-      await tick();
-    });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1' } });
-    const statusNote = items[0]!.findByProps({ role: 'status' });
-    assert.equal(statusNote.props['data-review-status'], 'pending_verification');
-    assert.match(String(statusNote.props.children), /保持待核/);
-
-    // Owner confirms acceptance in place -> calls review with verdict=accepted and triggers surface refresh.
-    await act(async () => {
-      items[0]!.findByProps({ 'data-review-action': 'accept' }).props.onClick();
-      await tick();
-    });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1', verdict: 'accepted' } });
-    assert.equal(changedCount, 3);
-  } finally {
-    await act(async () => {
-      dockRenderer?.unmount();
-    });
-  }
-});
-
-test('steward tray keeps a single scroll container on .steward-tray-body without nested overscroll trap on .steward-tray-list', () => {
-  const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
-  const bodyBlock = css.match(/\.steward-tray-body\s*\{([^}]*)\}/)?.[1] ?? '';
-  const listBlock = css.match(/\.steward-tray-list\s*\{([^}]*)\}/)?.[1] ?? '';
-  assert.match(bodyBlock, /overflow-y:\s*auto/);
-  assert.match(bodyBlock, /overscroll-behavior:\s*contain/);
-  assert.match(bodyBlock, /scrollbar-width:\s*thin/);
-  assert.doesNotMatch(listBlock, /overflow-y:\s*auto/);
-  assert.doesNotMatch(listBlock, /overscroll-behavior:\s*contain/);
 });
 
 test('formatQuestionPreview, cleanReviewingSummary, and formatScopeFolderTail remove CLI flags, raw paths, and repeated self-report prefixes', () => {
@@ -1224,107 +915,6 @@ test('StewardInlineCards expands reply input on demand with scoped placeholder a
       await tick();
     });
     assert.deepEqual(answeredInputs, [{ id: 'input-free', answers: { env: ['canary'] } }]);
-  } finally {
-    await act(async () => renderer?.unmount());
-  }
-});
-
-test('StewardStatusDock caps 52 reviewing items to 8 by default, cleans self-report prefixes, and keeps zero raw paths or English enums', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const surface: StewardSurfaceSnapshot = {
-    generatedAt: '2026-12-07T10:00:00Z',
-    supervisionEnabled: true,
-    counts: { needsYou: 0, coreActions: 0, inProgress: 0, stewardReviewing: 52, openConcerns: 0, dueFollowups: 0 },
-    inlineCards: [],
-    inProgress: [],
-    stewardReviewing: Array.from({ length: 52 }, (_, i) => ({
-      id: `task:rev-${i + 1}`,
-      kind: 'task',
-      taskId: `rev-${i + 1}`,
-      threadId: `th-rev-${i + 1}`,
-      title: `交付任务 #${i + 1}`,
-      agent: 'codex',
-      cwd: '/data00/workspaces/demo-app',
-      status: 'steward_reviewing',
-      summary: `Worker 自述（待核验）：已完成第 ${i + 1} 项交付并在 /data00/workspaces/demo-app 通过校验`,
-      doneWhen: ['tests pass'],
-      queuedBehindTaskId: null,
-      supervisionGrant: {
-        taskId: `rev-${i + 1}`,
-        threadId: `th-rev-${i + 1}`,
-        scopeCwd: '/data00/workspaces/demo-app',
-        scopeRevision: 'head',
-        actions: ['retry', 'continue', 'review', 'rework'],
-        grantedAt: '2026-12-07T09:00:00Z',
-        revokedAt: null,
-        revokedReason: null,
-        updatedAt: '2026-12-07T09:00:00Z',
-      },
-      updatedAt: '2026-12-07T10:00:00Z',
-    })),
-    concerns: [],
-    followups: [],
-  };
-
-  const dockApi = {
-    async stewardReviewTask() {
-      return { id: 'r1', taskId: 'rev-1', verdict: 'pending_verification', summary: '待确认' };
-    },
-    async stewardRevokeTaskSupervision() {
-      return { ok: true };
-    },
-  } as unknown as Api;
-
-  let renderer: ReactTestRenderer | undefined;
-  try {
-    await act(async () => {
-      renderer = create(
-        createElement(StewardStatusDock, {
-          waitingGoals: [],
-          surface,
-          api: dockApi,
-          onChanged: () => undefined,
-        }),
-      );
-      await tick();
-    });
-
-    await act(async () => {
-      renderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
-      await tick();
-    });
-
-    // Only 8 reviewing rows rendered by default + 1 section header notice + expand remaining 44 button.
-    const defaultRows = renderer!.root.findAllByProps({ className: 'steward-tray-item steward-tray-with-action' });
-    assert.equal(defaultRows.length, DEFAULT_VISIBLE_REVIEWING_ITEMS);
-    const sectionNote = renderer!.root.findByProps({ 'data-reviewing-section-note': 'true' });
-    assert.match(String(sectionNote.props.children), /Worker 自述结果/);
-
-    const defaultJson = JSON.stringify(renderer!.toJSON());
-    assert.doesNotMatch(defaultJson, /\/data00\//, 'zero raw /data00/ paths in default reviewing tray');
-    assert.doesNotMatch(defaultJson, /retry, continue, review, rework/, 'zero English action enum list');
-    assert.doesNotMatch(defaultJson, /Worker 自述（待核验）：/, 'per-row repeated self-report prefix stripped');
-    assert.doesNotMatch(defaultJson, /撤回督办授权/, 'revoke button folded out of default rows');
-
-    const expandBtn = renderer!.root.findByProps({ 'data-reviewing-expand': 'true' });
-    assert.match(textOf(expandBtn), /44/);
-    await act(async () => {
-      expandBtn.props.onClick();
-      await tick();
-    });
-    const expandedRows = renderer!.root.findAllByProps({ className: 'steward-tray-item steward-tray-with-action' });
-    assert.equal(expandedRows.length, 52);
-
-    // Expanding supervision disclosure shows localized Chinese actions and folder tail without /data00/.
-    await act(async () => {
-      renderer!.root.findByProps({ 'data-supervision-toggle': 'rev-1' }).props.onClick();
-      await tick();
-    });
-    const supBlockText = textOf(renderer!.root.findByProps({ 'data-task-supervision': 'rev-1' }));
-    assert.match(supBlockText, /重试、续跑、验收、打回/);
-    assert.match(supBlockText, /workspaces\/demo-app/);
-    assert.doesNotMatch(supBlockText, /\/data00\//);
-    assert.doesNotMatch(supBlockText, /retry, continue, review, rework/);
   } finally {
     await act(async () => renderer?.unmount());
   }
@@ -1823,7 +1413,7 @@ test('StewardInlineCards renders 1-click relogin for auth_expired alerts (termin
       return { id: 'login-1', status: 'waiting', url: 'https://example.test/oauth' };
     },
     agentLogin: async () => ({ id: 'login-1', status: 'success' }),
-    stewardDismissAlert: async (threadId: string, opts?: { resumeAuthFence?: boolean }) => {
+    stewardDismissAlert: async (threadId: string, opts?: { expectedAlertId?: string; resumeAuthFence?: boolean }) => {
       dismissCalls.push({ threadId, opts });
       return { threadId, dismissed: true, resumedLoopScopeKey: 'goal:test' };
     },
@@ -1877,7 +1467,7 @@ test('StewardInlineCards renders 1-click relogin for auth_expired alerts (termin
       card.findByProps({ 'data-testid': 'supervision-alert-relogin-resume-btn' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(dismissCalls, [{ threadId: 'th-pi', opts: { resumeAuthFence: true } }]);
+    assert.deepEqual(dismissCalls, [{ threadId: 'th-pi', opts: { expectedAlertId: 'alert:th-pi:t1', resumeAuthFence: true } }]);
     assert.equal(changed, 1);
 
     // 3. Wizard relogin mode starts inline AgentLoginPanel via api.startAgentLogin.
@@ -1916,6 +1506,82 @@ test('StewardInlineCards renders 1-click relogin for auth_expired alerts (termin
       await tick();
     });
     assert.deepEqual(wizardCalls, ['claude']);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('StewardInlineCards passes expectedAlertId on Stop/Dismiss and reloads without dismissing on 409/404', async () => {
+  const { ApiError } = await import('../src/api.js');
+  const interruptCalls: Array<{ threadId: string; expectedAlertId?: string }> = [];
+  const dismissCalls: Array<{ threadId: string; opts?: { expectedAlertId?: string; resumeAuthFence?: boolean } }> = [];
+  let changed = 0;
+
+  const fakeApi = {
+    stewardInterruptAgent: async (threadId: string, expectedAlertId?: string) => {
+      interruptCalls.push({ threadId, expectedAlertId });
+      throw new ApiError('supervision_alert_changed', {}, 409);
+    },
+    stewardDismissAlert: async (threadId: string, opts?: { expectedAlertId?: string; resumeAuthFence?: boolean }) => {
+      dismissCalls.push({ threadId, opts });
+      throw new ApiError('supervision_alert_not_found', {}, 404);
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardInlineCards, {
+          api: fakeApi,
+          onChanged: () => {
+            changed += 1;
+          },
+          cards: [
+            {
+              id: 'alert:th-loop:no_progress:turn-1',
+              kind: 'supervision_alert',
+              alertKind: 'no_progress',
+              threadId: 'th-loop',
+              threadTitle: 'Loop Worker',
+              turnId: 'turn-1',
+              summary: '连续 5 次重复动作无进展',
+              detail: 'Bash',
+              retryCount: 0,
+              detectedAt: '2026-12-22T08:00:00Z',
+              agentId: 'codex',
+              agentLabel: 'Codex',
+              reloginMode: null,
+            },
+          ],
+        }),
+      );
+      await tick();
+    });
+
+    const card = renderer!.root.findByProps({ 'data-alert-kind': 'no_progress' });
+    const buttons = card.findAllByType('button');
+    const stopBtn = buttons[0]!;
+    const dismissBtn = buttons[1]!;
+
+    // 1. Stale Stop -> 409 reloads alert via onChanged and never calls dismiss.
+    await act(async () => {
+      stopBtn.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(interruptCalls, [{ threadId: 'th-loop', expectedAlertId: 'alert:th-loop:no_progress:turn-1' }]);
+    assert.equal(dismissCalls.length, 0);
+    assert.equal(changed, 1);
+
+    // 2. Stale Dismiss -> 404 reloads alert via onChanged with exact expectedAlertId.
+    await act(async () => {
+      dismissBtn.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(dismissCalls, [
+      { threadId: 'th-loop', opts: { expectedAlertId: 'alert:th-loop:no_progress:turn-1' } },
+    ]);
+    assert.equal(changed, 2);
   } finally {
     await act(async () => renderer?.unmount());
   }

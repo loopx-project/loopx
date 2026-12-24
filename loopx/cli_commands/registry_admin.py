@@ -677,6 +677,7 @@ def handle_registry_admin_command(
                 self_repair_waiting_projection=args.self_repair_waiting_projection,
                 pull_request_review_configuration=({
                     **({"wait_for_ci": args.pr_review_wait_for_ci} if args.pr_review_wait_for_ci is not None else {}),
+                    **({"anti_entropy_review": args.pr_review_anti_entropy_review} if getattr(args, "pr_review_anti_entropy_review", None) is not None else {}),
                     **({"review_order": getattr(args, "pr_review_order", None)} if getattr(args, "pr_review_order", None) is not None else {}),
                     **({"owner_logins": getattr(args, "pr_review_owner_login", None)} if getattr(args, "pr_review_owner_login", None) is not None else
                        {"owner_logins": []} if getattr(args, "clear_pr_review_owner_logins", False) else {}),
@@ -740,6 +741,8 @@ def handle_registry_admin_command(
                     args.clear_peer_task_coordinator
                 ),
                 agent_profiles=agent_profiles,
+                agent_preferences_json=args.agent_preferences_json,
+                expected_preference_revision=args.expected_preference_revision,
                 clear_agent_profiles=args.clear_agent_profiles,
                 agent_work_modes=agent_work_modes or None,
                 clear_agent_work_modes=args.clear_agent_work_modes,
@@ -794,7 +797,7 @@ def handle_registry_admin_command(
                 ),
                 execute=bool(args.execute),
             )
-            if payload.get("ok"):
+            if payload.get("ok") and "agent_preference_plan" not in payload:
                 payload["host_loop_activation"] = unresolved_host_loop_activation()
         except Exception as exc:
             payload = {

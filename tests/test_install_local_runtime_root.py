@@ -277,6 +277,8 @@ def _stage_offline_installer_checkout(tmp_path: Path) -> Path:
     ignore_cache = shutil.ignore_patterns("__pycache__", "*.pyc")
     shutil.copytree(REPO_ROOT / "loopx", checkout / "loopx", ignore=ignore_cache)
     shutil.copytree(REPO_ROOT / "scripts", checkout / "scripts", ignore=ignore_cache)
+    lark = Path("packages/loopx-lark/src")
+    shutil.copytree(REPO_ROOT / lark, checkout / lark)
     (checkout / "apps").mkdir()
     for name in ("loopx/hosts/oar_distribution.py", "scripts/chat_bundle.py"):
         (checkout / name).write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
@@ -344,6 +346,9 @@ def test_install_local_installs_antigravity_skills_by_default_and_respects_expli
         timeout=180,
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    release = Path(base_env["LOOPX_RELEASES_DIR"]) / "antigravity-default-skills"
+    card = Path("packages/loopx-lark/src/card-templates.ts")
+    assert (release / card).read_bytes() == (REPO_ROOT / card).read_bytes()
     agy_skills = home / ".gemini" / "config" / "skills"
     assert (agy_skills / "loopx" / "SKILL.md").is_file()
     assert (agy_skills / "loopx-project" / "SKILL.md").is_file()

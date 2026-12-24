@@ -38,7 +38,7 @@ def source_lark_explore_config_path(
 
     if registry_path is None or not goal_id:
         return default_lark_explore_config_path(registry_path)
-    from .explore_source_guard import resolve_explore_source_registry
+    from ..ts_bridge import resolve_explore_source_registry
 
     source_registry_path, _ = resolve_explore_source_registry(
         registry_path=registry_path,

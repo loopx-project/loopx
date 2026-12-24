@@ -8,6 +8,7 @@ import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import type { ExternalSession, Thread } from '../src/api.js';
 import type { AgentMarkInfo } from '../src/thread-cache.js';
 import { t } from '../src/i18n/index.js';
+import { parseLoopxStatus } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 registerHooks({ load(url, context, next) {
@@ -112,6 +113,38 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
 });
 
+test('unmatched open host Turns stay read-only beside a running namesake in the same Goal', async () => {
+  const goalId = 'g-parallel';
+  const at = '2026-05-01T10:00:00Z';
+  const { goals } = parseLoopxStatus({ run_history: { goals: [{ id: goalId, title: 'Parallel Goal',
+    host_thread_activity: { schema_version: 'loopx_host_thread_activity_v0', observed_at: at, completeness: 'complete',
+      threads: ['codex-app', 'codex-cli-tui'].map(host_surface => ({ agent_id: 'codex', host_surface, state: 'turn_open' })) },
+  }] } });
+  const local: Thread = { id: 'local', title: 'Local thread', agent: 'codex', status: 'running', cwd: '/workspace',
+    cwdReal: '/workspace', queued: [], createdAt: at, updatedAt: at, agentSessionId: null, pinned: false, permissionMode: 'default',
+    model: null, effort: null, archivedAt: null, sectionId: null, forkedFrom: null, unread: false, preview: null,
+    terminalActivity: false, waiting: false, resumeCommand: null, loopxInfo: { goalId, goalTitle: 'Parallel Goal', basis: 'workbench', source: 'binding' } };
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, {
+      threads: [local], agents: [], sections: [], selectedId: local.id,
+      coreDirectory: { goals, pending: false, failure: null, retry() {}, open() {} },
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    })); });
+    const group = renderer.root.findByProps({ 'data-loop-goal': goalId });
+    const disclosures = () => group.findAll(row => row.type === 'summary' && row.props['data-dispatch-source'] === 'core_turn');
+    assert.equal(group.findAllByProps({ 'data-thread-id': local.id }).length, 1);
+    assert.equal(disclosures().length, 2);
+    for (const host of ['codex-app', 'codex-cli-tui']) {
+      assert.equal(group.findAll(node => typeof node.type === 'string' && node.children.includes(host)).length, 1);
+    }
+    await act(async () => group.findByProps({ 'aria-label': t('sidebar.collapseGoal', 'Parallel Goal') }).props.onClick());
+    assert.equal(disclosures().length, 0);
+    await act(async () => group.findByProps({ 'aria-label': t('sidebar.expandGoal', 'Parallel Goal') }).props.onClick());
+    assert.equal(disclosures().length, 2);
+  } finally { if (renderer) await act(async () => renderer.unmount()); }
+});
+
 test('managed Goal rows stay quiet beside local threads and show friendly, selectable originals on demand', async () => {
   const priorStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const values = new Map<string, string>();
@@ -121,6 +154,7 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
   } });
   try {
     const goalId = 'g-managed';
+    const newChatGoalIds: string[] = [];
     const goal = { goalId, title: 'Managed Goal', activationState: 'active' as const, registeredAgents: ['antigravity'] };
     const activeOriginal = { goalId, agentId: 'antigravity', executorId: 'codex', sessionId: 'active-session',
       instance: 'current', updatedAt: '2026-12-15T10:00:00Z', activeTurnId: 'turn-1', status: 'active' };
@@ -134,7 +168,7 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
       active: true, selectedGoalId: goalId, originals: new Map([[goalId, [activeOriginal, settledOriginal]]]),
       goals: [goal], pending: false, failure: null, needsCount: 0,
       delegationsByGoal: new Map(), hostSubagentsByGoal: new Map(),
-      retry() {}, openPage() {}, leave() {}, open() {}, newChat() {},
+      retry() {}, openPage() {}, leave() {}, open() {}, newChat(id: string) { newChatGoalIds.push(id); },
     };
     const props = {
       threads: [localThread], agents: [], sections: [], selectedId: localThread.id, compact: false,
@@ -170,7 +204,18 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
 
     await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: true })));
     assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-rename-${goalId}` }).length, 0);
-    assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` }).length, 0);
+    const add = { 'data-testid': `loop-goal-new-chat-${goalId}` };
+    const compactAdd = renderer.root.findByProps(add);
+    assert.equal(renderer.root.findAllByProps(add).length, 1);
+    let stopped = false;
+    await act(async () => compactAdd.props.onClick({ stopPropagation() { stopped = true; } }));
+    assert.equal(stopped, true);
+    assert.deepEqual(newChatGoalIds, [goalId]);
+    await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: true,
+      coreDirectory: { ...coreDirectory, readOnly: true } })));
+    assert.equal(renderer.root.findByProps(add).props['aria-disabled'], true);
+    await act(async () => renderer.root.findByProps(add).props.onClick({ stopPropagation() {}, currentTarget: { focus() {} } }));
+    assert.deepEqual(newChatGoalIds, [goalId]);
     await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: false })));
     assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-rename-${goalId}` }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` }).length, 1);
@@ -182,6 +227,117 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
     assert.equal(settled.findByProps({ className: 'wb-dispatch-name' }).children.join(''), t('loopx.original.managedSessionNamed', 'Codex'));
     assert.equal(settled.findAll(node => typeof node.props.className === 'string' && node.props.className.startsWith('wb-dispatch-state'))[0]!.children.join(''),
       t('loopx.handoff.managed'));
+  } finally {
+    if (priorStorage) Object.defineProperty(globalThis, 'localStorage', priorStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
+test('managed Goal leaves expose running, automatic continuation, and neutral idle states for original and thread rows', async () => {
+  const priorStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem(key: string) { return key.endsWith('.kindFilter') ? 'all' : null; },
+    setItem() {},
+  } });
+  try {
+    const originalGoal = 'g-original-states';
+    const threadGoal = 'g-thread-states';
+    const collapsedGoal = 'g-collapsed-auto';
+    const at = '2026-12-20T09:00:00Z';
+    const original = (goalId: string, sessionId: string, activeTurnId: string | null, continueGoal?: boolean) => ({
+      goalId, agentId: 'writer', executorId: 'codex', sessionId, instance: 'current', updatedAt: at,
+      activeTurnId, status: activeTurnId ? 'active' : 'ready', ...(continueGoal === undefined ? {} : { continueGoal }),
+    });
+    const originals = [
+      original(originalGoal, 'original-running', 'turn-running', true),
+      original(originalGoal, 'original-auto', null, true),
+      original(originalGoal, 'original-paused', null, false),
+    ];
+    const thread = (id: string, sessionId: string, status: Thread['status'] = 'idle') => ({
+      id, title: id, agent: 'codex', cwd: '/workspace', cwdReal: '/workspace', status,
+      queued: [], createdAt: at, updatedAt: at,
+      loopxInfo: { goalId: threadGoal, goalTitle: 'Thread states', missing: false },
+      loopx: { goalId: threadGoal, managedAgentId: 'writer', goalInstanceId: 'current', managedLaunch: { sessionId, confirmed: true } },
+    }) as unknown as Thread;
+    const threads = [
+      thread('thread-running', 'thread-running-session'),
+      thread('thread-auto', 'thread-auto-session'),
+      thread('thread-paused', 'thread-paused-session'),
+    ];
+    const managedSessions = new Map([
+      ['thread-running-session', original(threadGoal, 'thread-running-session', 'turn-thread-running', true)],
+      ['thread-auto-session', original(threadGoal, 'thread-auto-session', null, true)],
+      ['thread-paused-session', original(threadGoal, 'thread-paused-session', null, false)],
+    ]);
+    const coreDirectory = {
+      active: true, selectedGoalId: threadGoal, selectedOriginal: 'original-auto',
+      goals: [
+        { goalId: originalGoal, title: 'Original states', activationState: 'active' as const, registeredAgents: ['writer'] },
+        { goalId: threadGoal, title: 'Thread states', activationState: 'active' as const, registeredAgents: ['writer'] },
+        { goalId: collapsedGoal, title: 'Collapsed auto Goal', activationState: 'active' as const, registeredAgents: ['writer'] },
+      ],
+      originals: new Map([
+        [originalGoal, originals],
+        [collapsedGoal, [original(collapsedGoal, 'collapsed-auto', null, true)]],
+      ]),
+      managedSessions,
+      pending: false, failure: null, retry() {}, open() {},
+    };
+    const props = {
+      threads, agents: [], sections: [], selectedId: 'thread-auto', compact: false, coreDirectory,
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    };
+    let renderer!: ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, props)); });
+    try {
+      const group = (id: string) => renderer.root.findByProps({ 'data-loop-goal': id });
+      const leaf = (id: string) => renderer.root.findByProps({ 'data-thread-id': id });
+      const auto = (item: typeof renderer.root) => item.findAllByProps({ className: 'thread-note is-autocontinue' });
+      const badge = (id: string) => group(id).findAllByProps({ className: 'loop-goal-autocontinue' });
+      const rows = group(originalGoal).findAllByProps({ 'data-testid': 'sidebar-original-row' });
+      assert.equal(rows.length, 3);
+      assert.equal(rows[0]!.findByProps({ className: 'wb-dispatch-state is-live' }).children.join(''), t('status.running'));
+      assert.equal(rows[1]!.findByProps({ className: 'wb-dispatch-state is-autocontinue' }).children.join(''), t('loopx.original.autoContinue'));
+      assert.equal(rows[2]!.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('loopx.handoff.managed'));
+      assert.equal(badge(originalGoal).length, 0);
+      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-row-loop is-running' }).length, 1);
+      assert.equal(auto(leaf('thread-auto'))[0]!.children.join(''), t('loopx.original.autoContinue'));
+      assert.equal(auto(leaf('thread-paused')).length, 0);
+      assert.equal(badge(threadGoal).length, 0, 'live receiver outranks the idle continuation');
+      const toggle = group(collapsedGoal).findByProps({ className: 'loop-goal-toggle' });
+      if (toggle.props['aria-expanded']) await act(async () => toggle.props.onClick());
+      assert.equal(group(collapsedGoal).findAllByProps({ 'data-testid': 'sidebar-original-row' }).length, 0);
+      assert.equal(badge(collapsedGoal)[0]!.props['aria-label'], t('loopx.original.autoContinueOn'));
+      await act(async () => renderer.update(createElement(Sidebar, { ...props, needsYouGoals: new Set([collapsedGoal]) })));
+      assert.equal(badge(collapsedGoal).length, 0, 'attention takes priority');
+      const handedOff = { ...threads[1]!, loopx: { ...threads[1]!.loopx, managedLaunch: undefined,
+        handoff: { phase: 'completed', sessionId: 'thread-auto-session',
+          source: { goalId: threadGoal, goalInstanceId: 'current', agentId: 'writer' } } } } as unknown as Thread;
+      const handoffProps = { ...props, threads: [handedOff] };
+      await act(async () => renderer.update(createElement(Sidebar, handoffProps)));
+      assert.equal(badge(threadGoal).length, 1);
+      assert.equal(auto(leaf('thread-auto')).length, 1);
+      await act(async () => renderer.update(createElement(Sidebar, { ...handoffProps, coreDirectory: {
+        ...coreDirectory, goals: coreDirectory.goals.map(goal => ({ ...goal, status: 'stopped' })),
+      } })));
+      assert.equal(auto(leaf('thread-auto')).length, 0);
+      assert.equal(badge(threadGoal).length, 0);
+      const wrong = structuredClone(handedOff);
+      wrong.loopx!.handoff!.source.goalId = 'other';
+      await act(async () => renderer.update(createElement(Sidebar, { ...props, threads: [wrong] })));
+      assert.equal(badge(threadGoal).length, 0);
+      assert.equal(auto(leaf('thread-auto')).length, 0);
+      const mismatch = new Map(managedSessions);
+      mismatch.set('thread-auto-session', { ...mismatch.get('thread-auto-session')!, instance: 'other' });
+      mismatch.set('thread-running-session', { ...mismatch.get('thread-running-session')!, agentId: 'other' });
+      await act(async () => renderer.update(createElement(Sidebar, {
+        ...props, coreDirectory: { ...coreDirectory, managedSessions: mismatch },
+      })));
+      assert.equal(auto(leaf('thread-auto')).length, 0);
+      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-row-loop is-running' }).length, 0);
+    } finally {
+      await act(async () => renderer.unmount());
+    }
   } finally {
     if (priorStorage) Object.defineProperty(globalThis, 'localStorage', priorStorage);
     else Reflect.deleteProperty(globalThis, 'localStorage');
@@ -1051,7 +1207,25 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(failedGroup.findAllByProps({ className: 'loop-goal-reason' }).length, 0);
     assert.equal(renderer.root.findByProps(add), waiting);
     assert.equal(waiting.props['aria-disabled'], undefined);
+    // Stopped Goals fold quietly below active Goals by default, without repeating inline inactive banners.
+    const stoppedToggle = renderer.root.findByProps({ 'data-testid': 'sidebar-stopped-goals-toggle' });
+    assert.equal(stoppedToggle.props['aria-expanded'], false);
+    assert.equal(renderer.root.findAllByProps({ 'data-loop-goal': 'g-paused' }).length, 0,
+      'unselected stopped Goal stays folded out of the first screen');
+    await act(async () => stoppedToggle.props.onClick());
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-stopped-goals-toggle' }).props['aria-expanded'], true);
+    const expandedStopped = renderer.root.findByProps({ 'data-loop-goal': 'g-paused' });
+    assert.equal(expandedStopped.findAllByProps({ className: 'loop-goal-reason' }).length, 0,
+      'stopped Goal keeps its accessible disabled action without adding a noisy inline reason row');
     assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).props['aria-disabled'], true);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).props['aria-description'], t('sidebar.goalInactive'));
+    // Collapsing again hides the stopped Goal unless a thread inside it is selected.
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'sidebar-stopped-goals-toggle' }).props.onClick());
+    assert.equal(renderer.root.findAllByProps({ 'data-loop-goal': 'g-paused' }).length, 0);
+    await act(async () => renderer.update(createElement(Sidebar, { ...groups, selectedId: stopped.id })));
+    assert.equal(renderer.root.findAllByProps({ 'data-loop-goal': 'g-paused' }).length, 1,
+      'selecting a thread inside a stopped Goal reveals it even while the stopped fold is closed');
+    await act(async () => renderer.update(createElement(Sidebar, groups)));
     const button = renderer.root.findByProps(add);
     assert.equal(button.props['aria-label'], t('sidebar.newInGoal', 'Release checks'));
     let prevented = false;
@@ -1098,5 +1272,84 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
   } finally {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('sidebar header icon buttons carry self-explanatory hover titles across urgent, quiet, and folder states', () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const thread = (id: string, cwd: string, bound = false): Thread => ({
+    id,
+    title: id,
+    agent: 'codex',
+    cwd,
+    cwdReal: cwd,
+    status: 'idle',
+    queued: [],
+    createdAt: '2026-03-01T10:00:00Z',
+    updatedAt: '2026-03-01T10:00:00Z',
+    ...(bound ? { loopxInfo: { goalId: 'goal-1', goalTitle: 'Bound goal', missing: false } } : {}),
+  } as Partial<Thread>) as Thread;
+
+  try {
+    // 1. Default activity view on Chat tab with 1 Goal waiting on the person -> bell title explains current mode, dot count, and click action.
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => (k.endsWith('.activity') ? '1' : k.endsWith('.kindFilter') ? 'ordinary' : null),
+      },
+    });
+    const urgentHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [
+        thread('t1', '/code/app-a', true),
+        thread('t2', '/code/app-b'),
+        thread('t3', '/code/app-c'),
+        thread('t4', '/code/app-d'),
+        thread('t5', '/code/app-e'),
+      ],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      needsYouGoals: new Set(['goal-1']),
+      onNewMain() {},
+      onSearch: async () => [],
+      onHide() {},
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byProjectUrgent', 1)}"`));
+    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-new-btn"[^>]*title="${t('sidebar.newHint')}"`));
+    assert.match(urgentHtml, new RegExp(`aria-label="${t('sidebar.search')}"[^>]*title="${t('sidebar.searchAll')}"`));
+    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-ws-more"[^>]*title="${t('sidebar.workspacesMore', 2).replace('+', '\\+')}"`));
+
+    // 2. Default activity view with nothing waiting -> bell title explains current mode and click action.
+    const quietHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('t1', '/code/app-a')],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      needsYouGoals: new Set<string>(),
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(quietHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byProjectHint')}"`));
+    assert.match(quietHtml, new RegExp(`data-testid="sidebar-new-btn"[^>]*title="${t('sidebar.newThread')}"`));
+
+    // 3. Project-grouped view on Chat tab -> bell title explains grouped mode and switching back to activity order.
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => (k.endsWith('.activity') ? '0' : k.endsWith('.kindFilter') ? 'ordinary' : null),
+      },
+    });
+    const folderHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('t1', '/code/app-a')],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      needsYouGoals: new Set<string>(),
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(folderHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byActivityHint')}"`));
+  } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
   }
 });

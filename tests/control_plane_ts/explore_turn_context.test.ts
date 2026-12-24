@@ -319,6 +319,40 @@ test("task focus rejects missing, foreign and terminal sources and is inert when
   assert.deepEqual(projectExploreTurnContext(off), projectExploreTurnContext({...off, todo_id: null}));
 });
 
+test("the opening points to a hidden task refutation without changing recency or citation scope", () => {
+  const finding = (id: string, node: string, status = "confirmed") => ({
+    finding_id: id, node_id: node, finding: id, status, tags: ["writeback-result"],
+    summary: "The original input alone failed the independent check.",
+  });
+  const linked = finding("old", "current", "refuted");
+  const recent = [finding("new", "other", "refuted"), finding("next", "other"), finding("last", "other")];
+  const request = {goal_id: "research", agent_id: "worker", route: ["loopx"], graph_enabled: true,
+    harness_gate: {enabled: false}, projection: {findings: [...recent, linked]}, plan: {}};
+  const task = {todo_id: "todo_chosen", role: "agent", status: "open", claimed_by: "worker",
+    explore_result_node_refs: ["current"]};
+  const focus = {...request, todo_id: task.todo_id, focus_todo: task};
+  const graph = (input: JsonObject) => asObj(projectExploreTurnContext(input).graph);
+  const result = graph(focus), page = asObj(result.result_page);
+  assert.deepEqual(result.recent_findings, graph(request).recent_findings);
+  assert.deepEqual(page.linked_refutation, {finding_id: "old", node_id: "current"});
+  assert.equal(asObjs(result.writeback_results)[0].summary, linked.summary);
+  assert.match(String(result.guidance), /writeback_results\[0\]/);
+  assert.ok(!JSON.stringify(page).includes(linked.summary));
+  const citation = {revision: page.revision, offset: 0, limit: page.limit, todo_id: task.todo_id};
+  const replay = projectExploreTurnContext({...focus, review_pages: [citation]});
+  assert.equal((asObjs(replay.review_pages)[0].finding_refs as string[])[0], "old");
+  assert.throws(() => projectExploreTurnContext({...focus,
+    review_pages: [{...citation, linked_refutation: page.linked_refutation}]}), /requires revision/);
+
+  for (const other of [request, {...focus, focus_todo: {...task, explore_result_node_refs: []}},
+    {...focus, result_node: "current"}, {...focus, result_offset: 1, result_revision: page.revision},
+    {...focus, projection: {findings: [linked, ...recent]}},
+    {...focus, projection: {findings: [...recent, {...linked, status: "tentative"}]}}]) {
+    assert.ok(!Object.hasOwn(asObj(graph(other).result_page), "linked_refutation"));
+    assert.doesNotMatch(String(graph(other).guidance), /writeback_results\[0\]/);
+  }
+});
+
 for (const counterexample of [false, true]) {
   for (const field of ["writeback_results", "measurement_feedback"]) {
     test(`overlapping planner links cannot reorder current task ${field}, refutation=${counterexample}`, () => {
@@ -358,3 +392,28 @@ for (const counterexample of [false, true]) {
     });
   }
 }
+
+test("receipt replay isolates only a peer's new independent question from a shared review page", () => {
+  const at = "2026-02-02T08:00:00.000002+08:00";
+  const common = {node_id: "question-peer", agent_id: "peer", update_count: 1, first_recorded_at: at, last_updated_at: at};
+  const node = {...common, node_kind: "question", finding_count: 1, status: "open"};
+  const finding = {...common, finding_id: "finding-peer", status: "confirmed", tags: ["writeback-result"],
+    work_binding: {goal_id: "research", agent_id: "peer", todo_id: "todo_peer", turn_instance_id: "peer-turn"}};
+  const request = {goal_id: "research", agent_id: "worker", route: ["loopx"], include_finding_digests: true,
+    graph_enabled: true, harness_gate: {enabled: false}, plan: {}, review_admitted_at: "2026-02-02T00:00:00.000001Z"};
+  function project(change = {}, question = {}, params = {}) {
+    return projectExploreTurnContext({...request, ...params, projection: {
+      nodes: [{...node, ...question}], findings: [{...finding, ...change}]}});
+  }
+  assert.deepEqual(asObj(project().review_graph).writeback_results, []);
+  assert.equal(asObjs(asObj(project().graph).writeback_results)[0]!.finding_id, finding.finding_id);
+  for (const update of [{status: "refuted"}, {supersedes: "earlier"}, {update_count: 2}, {work_binding: undefined}]) {
+    assert.equal(project(update).review_graph, undefined);
+  }
+  for (const update of [{parent_id: "old"}, {first_recorded_at: "2026-02-01T00:00:00Z"}, {finding_count: 2}]) {
+    assert.equal(project({}, update).review_graph, undefined);
+  }
+  for (const update of [{review_admitted_at: at}, {review_admitted_at: undefined}, {agent_id: "peer"}]) {
+    assert.equal(project({}, {}, update).review_graph, undefined);
+  }
+});

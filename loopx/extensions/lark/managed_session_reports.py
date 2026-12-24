@@ -58,7 +58,12 @@ def resolve_managed_session_report_lark_target(
             route_key=route_key,
         )
         inbox_config = load_lark_event_inbox_config(project=project, config_path=route_config)
-        if inbox_config.get("enabled") is not True:
+        reply_config = inbox_config.get("reply")
+        if (
+            inbox_config.get("enabled") is not True
+            or not isinstance(reply_config, Mapping)
+            or reply_config.get("enabled") is not True
+        ):
             return None
     except (OSError, ValueError):
         # A retired or unresolvable optional mirror route must never block local

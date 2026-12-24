@@ -43,9 +43,9 @@ def managed_oar_permission(controller: ChatRuntimeController, session: dict[str,
 def managed_oar_binding_matches(controller: ChatRuntimeController, session: dict[str, Any]) -> bool:
     """Check an existing managed OAR binding without starting a transport."""
     from ..capabilities.native_chat.managed_worktree import observed_worktree
-    from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+    from .endpoint_catalog import MANAGED_OAR_RUNTIME_BY_AGENT_ID
 
-    runtime_id = OAR_CHAT_RUNTIME_BY_AGENT_ID[session["executor_endpoint_id"]]["runtime_id"]
+    runtime_id = MANAGED_OAR_RUNTIME_BY_AGENT_ID[session["executor_endpoint_id"]]["runtime_id"]
     # The checkout can change without changing the upstream thread. Check
     # the Git registration outside the controller lock and never repair on read.
     try:

@@ -5,7 +5,7 @@ via subprocess invocations of `LOOPX_VERIFY_BIN` (defaulting to
 `[sys.executable, "-m", "loopx.entrypoint"]`), inspecting public JSON stdout
 envelopes, exit codes, and durable filesystem effects.
 
-Covers the seven core quota-settlement invariants:
+Covers the eight core quota-settlement invariants:
 - VT-QUOTA-SETTLE-01: Full Turn admission (`quota should-run`) ->
   `refresh-state --settle-turn --settlement-receipt` -> single-debit settlement
   and idempotent replay (zero duplicate debit on retry).
@@ -24,8 +24,10 @@ Covers the seven core quota-settlement invariants:
 - VT-QUOTA-SETTLE-06: Execution-loss closeout (`refresh-state --execution-loss-closeout`)
   after peer lease takeover commits no-spend settlement (`settled`, `no_spend=True`)
   and unblocks clean next-Turn admission without duplicate debit.
-- VT-QUOTA-SETTLE-07: Wrong-workspace closeout refusal retains owed recovery
-  under hostile `PATH` shadowing and settles once across File & SQLite.
+- VT-QUOTA-SETTLE-07: Root admission ignores retired approvals. Wrong-workspace closeout
+  preserves recovery and settles once under hostile `PATH` shadowing on File & SQLite.
+- VT-QUOTA-SETTLE-08: Child admission and replay preserve delegated scope without
+  applying or rewriting custom legacy approvals.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -148,6 +150,7 @@ def _bootstrap_goal(
     quota_compute: str = "1",
     init_git: bool = False,
     write_scopes: tuple[str, ...] = (),
+    parent: str | None = None,
 ) -> tuple[Path, Path, Path, Path, tuple[str, ...]]:
     home_dir = root / "home"
     home_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +247,8 @@ def _bootstrap_goal(
         "VerifyTree quota settlement portable contract",
         "--no-global-sync",
     ]
+    if parent is not None:
+        boot_args.extend(["--role", "subagent", "--parent-goal-id", parent])
     for scope in write_scopes:
         boot_args.extend(["--write-scope", scope])
     rc_boot, boot, proc_boot = _run_json(
@@ -1175,6 +1180,10 @@ def test_vt_quota_settle_05_cadence_void_slot_blocked_pause_and_file_sqlite_pari
             home_dir=home_dir,
         )
         assert rc_g == 0 and guard["normal_delivery_allowed"] is True, (guard, p_g.stderr)
+        boundary = guard["goal_boundary"]
+        assert "requires_parent_approval" not in boundary
+        assert boundary["write_scope"] == []
+        assert "read-only by default" in boundary["guards"]
 
         settle_args = (
             *base_args,
@@ -1682,7 +1691,7 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
         agent_a = "vt-peer-a"
         agent_b = "vt-peer-b"
         turn_id = f"vt-qs-07-turn-{provider}"
-        project_dir, home_dir, _registry, runtime_root, base_args = _bootstrap_goal(
+        project_dir, home_dir, registry, runtime_root, base_args = _bootstrap_goal(
             sub,
             goal_id=goal_id,
             agents=(agent_a, agent_b),
@@ -1690,6 +1699,10 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
             init_git=True,
             write_scopes=("docs/**",),
         )
+        # Replay a pre-upgrade root without inheriting obsolete approval prompts.
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        data["goals"][0]["coordination"]["requires_parent_approval"] = ["write", "publish", "production-action"]
+        registry.write_text(json.dumps(data), encoding="utf-8")
         linked_wt = sub / f"delivery-wt-{provider}"
         subprocess.run(
             ["git", "worktree", "add", "--quiet", "--detach", str(linked_wt)],
@@ -1731,6 +1744,10 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
             home_dir=home_dir,
         )
         assert rc_g == 0 and guard["normal_delivery_allowed"] is True, (guard, p_g.stderr)
+        boundary = guard["goal_boundary"]
+        assert "requires_parent_approval" not in boundary
+        assert boundary["write_scope"] == ["docs/**"]
+        assert "checkpointed_boundary_authority" not in boundary
         identity = guard["heartbeat_receipt"]["settlement_identity"]
 
         refresh_head = (
@@ -1841,3 +1858,41 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
         }
 
     assert observed["file"] == observed["sqlite"], observed
+
+
+def test_vt_quota_settle_08_child_scope_survives_retired_approval(tmp_path: Path) -> None:
+    for provider in ("file", "sqlite"):
+        goal = f"approval-{provider}"
+        project, home, registry, runtime, args = _bootstrap_goal(
+            tmp_path / goal, goal_id=goal, provider=provider, parent="controller",
+            write_scopes=("docs/**",),
+        )
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        child = data["goals"][0]
+        assert child["parent_goal_id"] == "controller"
+        assert "requires_parent_approval" not in child["coordination"]
+        child["coordination"]["requires_parent_approval"] = ["publish", "custom"]
+        registry.write_text(json.dumps(data), encoding="utf-8")
+        todo, _, _ = _add_and_claim_todo(
+            args, goal_id=goal, agent_id="vt-agent", text="Check release documentation.",
+            lease_key=f"claim-{goal}", cwd=project, home_dir=home,
+        )
+        stored = registry.read_bytes()
+        admission = (
+            *args, "quota", "should-run", "--codex-app", "--context-delivery", "off",
+            "--goal-id", goal, "--agent-id", "vt-agent", "--todo-id", todo,
+            "--turn-instance-id", f"turn-{goal}", "--available-capability", "filesystem_read",
+        )
+        rc, guard, proc = _run_json(*admission, cwd=project, home_dir=home)
+        assert rc == 0 and guard["normal_delivery_allowed"] is True, (guard, proc.stderr)
+        boundary = guard["goal_boundary"]
+        assert "requires_parent_approval" not in boundary
+        assert boundary["write_scope"] == ["docs/**"]
+        assert "checkpointed_boundary_authority" not in boundary
+        identity = guard["heartbeat_receipt"]["settlement_identity"]
+        rc, replay, proc = _run_json(*admission, cwd=project, home_dir=home)
+        assert rc == 0 and replay["heartbeat_receipt"]["status"] == "replayed", (replay, proc.stderr)
+        assert replay["heartbeat_receipt"]["settlement_identity"] == identity
+        assert replay["goal_boundary"] == boundary
+        assert registry.read_bytes() == stored
+        assert not _spend_run_rows(runtime, goal)

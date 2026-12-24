@@ -22,8 +22,8 @@ from ....capabilities.periodic_report.bindings import (
     _normalize_periodic_report_release_readback,
 )
 from ....capabilities.periodic_report.core import _reject_raw_keys
-from ..goal_channel_delivery_contract import goal_channel_delivery_route
-from .message_card import build_lark_markdown_reply_card
+from ..ts_bridge import goal_channel_delivery_route
+from ..ts_bridge import build_lark_markdown_reply_card
 
 LarkSendEffect = Callable[
     [Mapping[str, Any], str, Mapping[str, Any]], Mapping[str, Any]

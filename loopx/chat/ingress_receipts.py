@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+from functools import partial
 import json
 import os
 from pathlib import Path
+import time
 from typing import cast
 
 from ..control_plane.runtime.time import chronology_key
+from ..file_lock import LOCK_POLICIES, LockAcquisitionPolicy, exclusive_file_lock
 from .ingress_common import IngressStoreHostProtocol, LockFileFn, as_str, read_chat_json
 
 
@@ -176,3 +179,49 @@ def loopx_ingress(host: IngressStoreHostProtocol, session_id: str) -> list[dict[
         (row for row in rows if row.get("mode") in {"loopx_queue", "loopx_inbox"}),
         key=lambda row: (chronology_key(row.get("created_at")), as_str(row.get("client_ingress_id"))),
     )
+
+
+def has_delivered_live_steer(
+    host: IngressStoreHostProtocol,
+    session_id: str,
+    turn_id: str,
+) -> bool:
+    """Return True when the canonical ingress ledger records a confirmed mid-turn steer for ``turn_id``."""
+    if not session_id or not turn_id:
+        return False
+    ingress_dir = host._session_dir(session_id) / "ingress"
+    if not ingress_dir.is_dir():
+        return False
+    deadline = time.monotonic() + LOCK_POLICIES[LockAcquisitionPolicy.MONITOR].timeout_seconds
+    for path in ingress_dir.glob("*.json"):
+        try:
+            row = read_chat_json(path)
+            native = row.get("native_steering")
+            ingress_id = row.get("client_ingress_id")
+            if (row.get("mode") == "live_steering" and row.get("status") == "pending"
+                    and isinstance(native, dict) and native.get("local_turn_id") == turn_id
+                    and isinstance(ingress_id, str) and row.get("session_id") == session_id
+                    and host._ingress_path(session_id, ingress_id) == path):
+                # The host may finish before its steer RPC's sender writes the
+                # receipt. Join that send under its existing fence, within one
+                # shared read budget. Only the confirmed readback counts.
+                lock = partial(exclusive_file_lock, timeout_seconds=max(0.0, deadline - time.monotonic()))
+                with steering_delivery_lock(host, session_id, ingress_id, lock_fn=lock):
+                    row = host._strict_ingress_receipt(session_id, ingress_id) or {}
+        except (OSError, ValueError):
+            continue
+        if row.get("mode") != "live_steering" or row.get("status") != "delivered":
+            continue
+        if row.get("active_turn_id") != turn_id:
+            continue
+        native_steering = row.get("native_steering")
+        if isinstance(native_steering, dict):
+            landed = native_steering.get("landed")
+            delivery_mode = native_steering.get("delivery_mode")
+            if (
+                (landed is not None and landed != "steered")
+                or (delivery_mode is not None and delivery_mode != "mid_turn_steer")
+            ):
+                continue
+        return True
+    return False

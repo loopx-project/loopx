@@ -123,7 +123,11 @@ export function readExcludedAgents(value: unknown): string[] {
   return [...new Set(values.map(readAgent).filter((v): v is string => v !== null))].sort(authorityUnicodeCompare);
 }
 export const readNoFollowup = (value: unknown): boolean | null =>
-  value == null || value === "" ? null : normalizeTodoNoFollowup(typeof value === "boolean" ? value : text(value));
+  typeof value === "boolean"
+    ? normalizeTodoNoFollowup(value)
+    : !value
+      ? null
+      : normalizeTodoNoFollowup(text(value));
 export function readResume(value: unknown): string | null {
   if (value == null || value === "" || value === false) return null;
   const candidate = compactPythonWhitespace(scalarText(value));
@@ -156,7 +160,7 @@ export function readScopes(value: unknown): JsonObject[] {
 }
 
 function listValues(value: unknown): unknown[] {
-  if (value == null || value === "") return [];
+  if (!value) return [];
   return Array.isArray(value) ? value : text(value).split(LIST_SPLIT_RE).filter(Boolean);
 }
 export function readCapabilities(value: unknown): string[] {
@@ -375,6 +379,31 @@ export function structureCanonicalTodo(item: JsonObject, role: unknown, section:
   return result;
 }
 
+export function readTodoBooleanFlag(value: unknown): boolean | null {
+  if (typeof value === "boolean") return value;
+  const token = compactPythonWhitespace(text(value || "")).toLowerCase();
+  switch (token) {
+    case "1":
+    case "true":
+    case "yes":
+    case "y":
+    case "global_gate":
+    case "global-gate":
+      return true;
+    case "0":
+    case "false":
+    case "no":
+    case "n":
+      return false;
+    default:
+      return null;
+  }
+}
+
+export function isGlobalGateEnabled(value: unknown): boolean {
+  return readTodoBooleanFlag(value) === true;
+}
+
 function readMetadata(item: JsonObject): JsonObject {
   const result = {...item};
   for (const key of AGENT_KEYS) {
@@ -386,9 +415,8 @@ function readMetadata(item: JsonObject): JsonObject {
   for (const key of BOOLEAN_GATE_KEYS) {
     const value = item[key];
     if (value == null || value === "" || typeof value === "boolean") continue;
-    const token = compactPythonWhitespace(text(value || "")).toLowerCase();
-    if (["1", "true", "yes", "y", "global_gate", "global-gate"].includes(token)) result[key] = true;
-    else if (["0", "false", "no", "n"].includes(token)) result[key] = false;
+    const parsedFlag = readTodoBooleanFlag(value);
+    if (parsedFlag !== null) result[key] = parsedFlag;
   }
   const excluded = readExcludedAgents(item.excluded_agents);
   if (excluded.length) result.excluded_agents = excluded;

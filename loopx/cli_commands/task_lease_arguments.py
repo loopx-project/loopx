@@ -13,13 +13,14 @@ LEASE_OPTION_FIELDS = (
     ("--new-owner", "new_owner"), ("--new-idempotency-key", "new_idempotency_key"),
     ("--transfer-claim", "transfer_claim"), ("--ttl-seconds", "ttl_seconds"),
     ("--write-scope", "write_scopes"), ("--write-worktree", "write_worktree"),
-    ("--expected-version", "expected_version"),
+    ("--expected-version", "expected_version"), ("--expected-revision", "expected_revision"),
 )
 _IDENTITY_FIELDS = frozenset({"owner", "idempotency_key"})
 LEASE_ACTION_FIELDS = {
     "acquire": _IDENTITY_FIELDS | {"ttl_seconds", "write_scopes", "write_worktree", "expected_version"},
     "renew": _IDENTITY_FIELDS | {"ttl_seconds", "expected_version"},
-    "transfer": _IDENTITY_FIELDS | {"new_owner", "new_idempotency_key", "transfer_claim", "ttl_seconds", "expected_version"},
+    "transfer": _IDENTITY_FIELDS | {"new_owner", "new_idempotency_key", "transfer_claim",
+                                    "ttl_seconds", "expected_version", "expected_revision"},
     "release": _IDENTITY_FIELDS | {"expected_version"},
     "inspect": frozenset(),
 }
@@ -70,15 +71,18 @@ class TaskLeaseArgumentError(ValueError):
 
 def validate_task_lease_arguments(args: argparse.Namespace) -> None:
     action = args.task_lease_command
+    revision_supplied = getattr(args, "expected_revision", None) is not None
     required = set() if action == "inspect" else set(_IDENTITY_FIELDS)
     if action in {"renew", "transfer", "release"}:
         required.add("expected_version")
     if action == "transfer":
         required.update({"new_owner", "new_idempotency_key"})
+        if revision_supplied:
+            required.update({"transfer_claim", "expected_revision"})
     missing = [flag for flag, field in LEASE_OPTION_FIELDS
                if field in required and not _present(getattr(args, field, None))]
     unsupported = [flag for flag, field in LEASE_OPTION_FIELDS
                    if field not in LEASE_ACTION_FIELDS[action]
-                   and _present(getattr(args, field, None))]
+                   and (revision_supplied if field == "expected_revision" else _present(getattr(args, field, None)))]
     if missing or unsupported:
         raise TaskLeaseArgumentError(missing=missing, unsupported=unsupported)

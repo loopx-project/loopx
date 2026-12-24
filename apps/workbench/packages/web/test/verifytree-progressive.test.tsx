@@ -21,6 +21,7 @@ import {
 import type { LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
+const fixtureToken = 'tok';
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 
 function text(node: ReactTestInstance | ReactTestRenderer): string {
@@ -235,7 +236,7 @@ test('GoalAcceptance applies run readback immediately and a late empty reload ca
   };
   try {
     await act(async () => {
-      renderer = create(<GoalAcceptance token="tok" goal={goal()} />);
+      renderer = create(<GoalAcceptance token={fixtureToken} goal={goal()} />);
       await tick();
       await tick();
     });
@@ -307,7 +308,7 @@ test('GoalDetails ignores an empty refresh that started before Run Tree returned
   try {
     await act(async () => {
       renderer = create(<GoalDetails
-        token="tok" goalId="g" goal={goal({ acceptance: observation })} threads={[bound]}
+        token={fixtureToken} goalId="g" goal={goal({ acceptance: observation })} threads={[bound]}
         section="overview" onBrowseFiles={() => {}}
       />);
       await tick();
@@ -380,7 +381,7 @@ test('a late write from Goal A cannot write its tree, notice, or reload into Goa
   };
   try {
     await act(async () => {
-      renderer = create(<GoalAcceptance token="tok" goal={goal({ goalId: 'gA', title: 'Goal A' })} />);
+      renderer = create(<GoalAcceptance token={fixtureToken} goal={goal({ goalId: 'gA', title: 'Goal A' })} />);
       await tick(); await tick();
     });
     assert.match(text(renderer!.root), /A metric/);
@@ -391,7 +392,7 @@ test('a late write from Goal A cannot write its tree, notice, or reload into Goa
     assert.equal(postStarted, true);
 
     await act(async () => {
-      renderer!.update(<GoalAcceptance token="tok" goal={goal({ goalId: 'gB', title: 'Goal B' })} />);
+      renderer!.update(<GoalAcceptance token={fixtureToken} goal={goal({ goalId: 'gB', title: 'Goal B' })} />);
       await tick(); await tick();
     });
     assert.match(text(renderer!.root), /B metric/);
@@ -462,7 +463,7 @@ function installPlanRetryFetch(options: { holdRetryGet: boolean; holdRunPost: bo
 
 async function renderWithFailedPlan(rendererRef: { current: ReactTestRenderer | undefined }) {
   await act(async () => {
-    rendererRef.current = create(<GoalAcceptance token="tok" goal={goal()} />);
+    rendererRef.current = create(<GoalAcceptance token={fixtureToken} goal={goal()} />);
     await tick(); await tick();
   });
   const alert = rendererRef.current!.root.findAllByProps({ role: 'alert' })

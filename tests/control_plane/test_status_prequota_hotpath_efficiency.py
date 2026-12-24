@@ -297,6 +297,29 @@ def _capture_rpc_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[
     return calls
 
 
+def test_member_batch_preserves_goal_order_and_omits_todo_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane.status.agent_lane_projection import (
+        agent_lane_member_input, project_agent_lane_members,
+    )
+
+    calls = _capture_rpc_calls(monkeypatch)
+    assert project_agent_lane_members([], agent_id=AGENT_ID) == []
+    assert not calls
+    rows = [
+        agent_lane_member_input(
+            {"handoff_mode": mode, "agent_todos": {
+                "items": [{"todo_id": todo, "claimed_by": AGENT_ID, "text": "omit"}],
+            }}, {}, AGENT_ID,
+        )
+        for todo, mode in [("todo_a", "soft_claim"), ("todo_b", "hard_lease")]
+    ]
+    members = project_agent_lane_members(rows, agent_id=AGENT_ID)
+    assert [method for method, _ in calls] == ["status.agent_lane_projection.members"]
+    assert all("text" not in row["todos"]["items"][0] for row in calls[0][1]["rows"])
+    assert [m["current_claims"] for m in members] == [["todo_a"], ["todo_b"]]
+    assert [m["lease_projection"]["soft_claim_default"] for m in members] == [True, False]
+
+
 def _status_cli_args(*, agent_id: str | None) -> argparse.Namespace:
     return argparse.Namespace(
         limit=5,
@@ -352,6 +375,14 @@ def test_status_collapses_duplicate_reads_and_n_plus_one_paging_with_exact_parit
     calls = _capture_rpc_calls(monkeypatch)
     fast_payload, fast_md = _run_status_cli(registry_many, runtime_many, agent_id=AGENT_ID)
     many_methods = [method for method, _ in calls]
+    item = fast_payload["attention_queue"]["items"][0]
+    member = item["project_asset"]["agent_member"]
+    lease = member["lease_projection"]
+    assert item["handoff_mode"] == "hard_lease"
+    assert lease["hard_lease_enforced_by_quota"] is True
+    assert lease["soft_claim_default"] is False
+    assert "todo_adv_primary" in member["current_claims"]
+    assert "task-lease inspect" in fast_md
 
     # Zero-deferred vs 12-deferred must keep todo.context.page flat (no N+1 deferred RPCs).
     calls.clear()
@@ -359,6 +390,8 @@ def test_status_collapses_duplicate_reads_and_n_plus_one_paging_with_exact_parit
     zero_methods = [method for method, _ in calls]
 
     assert many_methods.count("todo.read") == 1
+    assert many_methods.count("status.agent_lane_projection.members") == 1
+    assert zero_methods.count("status.agent_lane_projection.members") == 1
     assert many_methods.count("coordination.local_authority.todo_snapshot") <= 1
     assert many_methods.count("todo.succession.project") == 0
     assert many_methods.count("todo.context.page") <= 5
@@ -1228,3 +1261,53 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
         "effect_runtime_result",
         original_witness_rpc,
     )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_turn_rechecks_todo_heads_at_selection_and_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.cli_commands import turn_decision
+
+    registry, runtime, _ = _write_goal_fixture(tmp_path / "turn", provider=provider, deferred_count=2)
+    args = argparse.Namespace(
+        goal_id=GOAL_ID, agent_id=AGENT_ID, available_capabilities=["shell"], limit=8,
+        host="codex-cli", execution_mode=None, scheduler_owner=None,
+    )
+    calls = _capture_rpc_calls(monkeypatch)
+    with effect_runtime_request_scope():
+        owner = turn_decision.build_fresh_turn_decision_owner(
+            args, registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        )
+        planned = owner.resolve()
+        assert planned["selected_todo"]["todo_id"] == "todo_adv_primary"
+        assert planned["normal_delivery_allowed"] is False
+
+        # A stale planning object must not silently mix in a later receipt.
+        _append_unrelated_rollout_events(runtime, 1)
+        with pytest.raises(ValueError, match="quota canonical source changed"):
+            owner.resolve()
+
+        # A second receipt during launch must refresh once, keeping the same task and gate.
+        original_status = turn_decision.collect_turn_status_payload
+        reads = 0
+
+        def racing_status(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal reads
+            status = original_status(*args, **kwargs)
+            reads += 1
+            if reads == 1:
+                _append_unrelated_rollout_events(runtime, 2)
+            return status
+
+        monkeypatch.setattr(turn_decision, "collect_turn_status_payload", racing_status)
+        launch = turn_decision._launch_quota_decision(
+            args, registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+            receipt_bound_todo_id="todo_adv_primary", route_source=turn_decision.TURN_DECISION_ROUTE_SOURCE,
+        )
+        assert reads == 2
+        assert launch["selected_todo"]["todo_id"] == "todo_adv_primary"
+        assert launch["normal_delivery_allowed"] is False
+        batches = [params for method, params in calls if method == "todo.quota_planning.project"]
+        assert len(batches) == 4
+        assert all(len(batch["authority_checks"]) == 2 for batch in batches)

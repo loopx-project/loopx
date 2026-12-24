@@ -6,7 +6,7 @@
 
 **1 つのゴールから始めましょう。長時間にわたるエージェントの作業を検証可能に保ちます。**
 
-今の Agent セッションで作業を続けることも、LoopX に実行を任せることもできます。**[Workbench](apps/workbench/README.md)** で会話を追い、承認を行い、ゴールの達成を裏付ける証拠を確認できます。<br>
+今の Agent セッションで作業を続けることも、LoopX に実行を任せることもできます。**[Workbench](apps/workbench/README.md)**（*Experimental / 実験的段階*）で会話を追い、承認を行い、ゴールの達成を裏付ける証拠を確認できます。<br>
 <sub>Codex、Claude Code、DeepSeek Harness などのランタイムにまたがる 24 時間 365 日常駐エージェントのための、オープンでハーネス非依存のコントロールプレーンです。ローカルの SQLite ワークフローからマルチエージェントチームまでスケールします。</sub>
 
 [![Release](https://img.shields.io/github/v/release/loopx-project/loopx?color=brightgreen)](https://github.com/loopx-project/loopx/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![TypeScript core](https://img.shields.io/badge/core-TypeScript-3178C6?logo=typescript&logoColor=white)](docs/architecture/rfcs/typescript-control-plane-migration-v0.md) [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
@@ -32,7 +32,7 @@ python3 -m pip install --upgrade loopx && loopx workflow-skills --install
 
 [インストールオプションとアップグレード](docs/guides/installing-loopx.md)
 
-**2. セッションを誰が動かすか選びます。** [Workbench](docs/guides/getting-started.md#open-workbench) はデスクトップ版の既定の画面です。既存の Agent や CLI からも作業できます。
+**2. セッションを誰が動かすか選びます。** [Workbench](docs/guides/getting-started.md#open-workbench)（現在 **experimental / 実験的段階**）はデスクトップ版の既定の画面です。現在も活発に改善中で一部に既知の課題が残っていますが、Core の権威状態は変わらず、いつでも既存の Agent や CLI から安定して作業できます。
 
 | やりたいこと | 実行方式 |
 | --- | --- |
@@ -912,6 +912,8 @@ Workspace は、いずれもその共有のコントロール状態の上に構�
 - **最初のコントリビューションをする：** [コントリビューター向けタスク](docs/development/contributor-tasks.md)から
   公開タスクを選ぶか、自己完結した修正を持ち込んでください。[コントリビューションガイド](CONTRIBUTING.md)では、セットアップ、
   検証、PR のプロセスを説明しています。大きな変更は議論から始めてください。
+- [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) では、長期タスクでのセッション検索を評価します。
+  生の履歴は手元に保管し、エージェントと一緒に[合成した履歴を投稿するか、既存の問題を検証してください](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md)。
 - **会話に参加する：** [Discord](https://discord.gg/XmGgQyCFZd) ·
   [Lark](docs/assets/loopx-lark-developer-group.png) ·
   [WeChat](docs/assets/loopx-wechat-contact.png)。

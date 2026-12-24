@@ -12,7 +12,7 @@ import pytest
 
 from loopx import codex_app_thread_activity
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
-from loopx.capabilities.native_chat.managed_session_poll import launching_goals
+from loopx.capabilities.native_chat.managed_session_poll import launching_resources
 from loopx.capabilities.native_chat import steward_monitor_pump as pump
 from loopx.hosts.codex_rollout_file import codex_thread_idle_during
 
@@ -101,7 +101,27 @@ def _managed_poll(monkeypatch, members):
     return runtime, rows
 
 
-def test_stagger_same_goal_until_start_and_leave_other_goals_alone(monkeypatch):
+def test_only_shared_launch_resources_stagger(monkeypatch, tmp_path):
+    runtime, rows = _managed_poll(monkeypatch, [("one", "a"), ("one", "b"), ("two", "c")])
+    first, second, alias = (tmp_path / name for name in ("a", "b", "alias"))
+    first.mkdir()
+    second.mkdir()
+    alias.symlink_to(first, target_is_directory=True)
+    private = {row["session_id"]: dict(row, managed_worktree=str(path))
+               for row, path in zip(rows, (first, second, alias), strict=True)}
+    runtime.store.load_session.side_effect = private.__getitem__
+    # A slow model on A does not consume B's startup window. The same
+    # directory reached under another Goal is still shared.
+    assert [t["session_id"] for t in pump.pump_managed_session_monitors(runtime)] == ["a", "b"]
+    rows[0]["active_turn_id"] = "starting"
+    runtime.store.load_turn.return_value = {"origin": "native_loopx", "status": "starting",
+                                            "created_at": datetime.now(timezone.utc).isoformat()}
+    assert not pump.pump_managed_session_monitors(runtime)
+    runtime.store.load_turn.return_value["upstream_turn_id"] = "connected"
+    assert pump.pump_managed_session_monitors(runtime) == [{"session_id": "c"}]
+
+
+def test_stagger_unknown_directory_until_start_and_leave_other_goals_alone(monkeypatch):
     runtime, rows = _managed_poll(monkeypatch, [("first", "a"), ("first", "b"), ("second", "c")])
     store, now = runtime.store, datetime.now(timezone.utc)
     assert [t["session_id"] for t in pump.pump_managed_session_monitors(runtime)] == ["a", "c"]
@@ -109,11 +129,11 @@ def test_stagger_same_goal_until_start_and_leave_other_goals_alone(monkeypatch):
     rows[0]["active_turn_id"] = "accepted"
     starting = {"status": "running", "origin": "native_loopx", "created_at": now.isoformat()}
     store.load_turn.return_value = starting
-    assert launching_goals(store, rows, hold_seconds=120) == {"first"}
+    assert launching_resources(store, rows, hold_seconds=120) == {"goal:first"}
     for fields in ({"upstream_turn_id": "launched"}, {"status": "completed"}, {"origin": "web"},
                    {"created_at": (now - timedelta(minutes=3)).isoformat()}):
         store.load_turn.return_value = {**starting, **fields}
-        assert not launching_goals(store, rows, hold_seconds=120)
+        assert not launching_resources(store, rows, hold_seconds=120)
 
 
 def test_a_fast_worker_cannot_retake_each_slot_from_waiting_siblings(monkeypatch):
@@ -537,3 +557,33 @@ def test_cold_writer_skips_open_without_nonblocking_support(tmp_path, monkeypatc
     with monkeypatch.context() as probe:
         probe.setattr(os, "open", Mock(side_effect=AssertionError("a blocking open could hang on a FIFO")))
         assert not continuation.cold_writer_busy(SimpleNamespace(), row)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_native_preparation_requires_a_complete_original_trace(legacy):
+    from loopx.capabilities.native_chat import managed_retry as retry
+
+    result = {"ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "input_too_large"}
+    prior = {"loopx_request": {"host": "oar"}, "upstream_turn_id": "launch", "delta_count": 0}
+    prefix = [("turn.queued", {})]
+    if legacy:
+        prefix.extend([("agent.phase", {"phase": "manager_context"}), ("manager.context", {})])
+    else:
+        prefix.append(("agent.phase", {"phase": "native_loopx_preparation"}))
+
+    def events(*tail):
+        return [dict(sequence=i, event_id=str(i), kind=k, payload=v)
+                for i, (k, v) in enumerate([*prefix, *tail], 1)]
+
+    stopped = events(("turn.interrupt_requested", {}), ("native_loopx.result", result), ("turn.interrupted", {}))
+    assert retry._only_selection_or_preparation(stopped, result, interrupted=True)
+    launched = events(("turn.started", {"upstream_turn_id": "launch"}), ("agent.phase", {"label": "正在连接 OAR"}),
+                      ("native_loopx.result", result), ("turn.completed", {}))
+    assert retry._oar_prestart_input_refusal(prior, launched, result)
+    assert not retry._only_selection_or_preparation(launched, result)
+    assert not retry._oar_prestart_input_refusal({**prior, "upstream_turn_id": "other"}, launched, result)
+    for history in (stopped, launched):
+        for damaged in (history[:1] + history[2:], [*history[:1], {**history[1], "payload": {"phase": "run"}}, *history[2:]],
+                        [*history[:-1], {**history[-1], "step_outcomes": []}]):
+            assert not retry._only_selection_or_preparation(damaged, result, interrupted=True)
+            assert not retry._oar_launch_events(prior, damaged, result)

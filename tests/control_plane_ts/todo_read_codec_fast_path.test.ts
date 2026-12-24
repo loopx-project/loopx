@@ -74,3 +74,15 @@ test("canonicalTodoReadItems and structureCanonicalTodo preserve metadata and av
   assert.equal(structured.priority, "P1");
   assert.deepEqual(source, snapshot);
 });
+
+test("read_codec preserves falsy-value parity for false and 0 in listValues and readNoFollowup", () => {
+  assert.deepEqual(readCapabilities(false), []);
+  assert.deepEqual(readCapabilities(0), []);
+  assert.deepEqual(writeScopes(false), []);
+  assert.deepEqual(writeScopes(0), []);
+  assert.equal(readNoFollowup(0), null);
+  assert.equal(readNoFollowup(false), false);
+  assert.equal(readNoFollowup(true), true);
+  assert.equal(readNoFollowup("0"), false);
+  assert.equal(readNoFollowup("1"), true);
+});

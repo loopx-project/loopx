@@ -8,13 +8,16 @@ outcomes, native abort, and session cleanup.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
+import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 import uuid
 
@@ -32,6 +35,7 @@ from ..hosts.oar_client import (
 )
 
 from .oar_turn import OarChatTurn, OarChatTurns, oar_session_is_live
+from .context_usage import context_usage_from_oar_result
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -53,21 +57,52 @@ def _oar_chat_error(
     )
 
 
-def grok_chat_model_options(work_dir: Path) -> dict[str, Any]:
-    """Read Grok's creation form choices without opening a Chat session."""
+_OAR_MODEL_OPTIONS_CACHE_TTL_SECONDS = 120.0
+_OAR_MODEL_OPTIONS_CACHE_MAX_ENTRIES = 32
+
+
+@dataclass
+class _OarModelOptionsFlight:
+    event: threading.Event
+    generation: int
+    seq: int
+    result: dict[str, Any] | None = None
+    error: BaseException | None = None
+
+
+_oar_model_options_lock = threading.Lock()
+_oar_model_options_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_oar_model_options_inflight: dict[tuple[str, str, str], _OarModelOptionsFlight] = {}
+_oar_model_options_key_seq: dict[tuple[str, str, str], int] = {}
+_oar_model_options_cache_generation = 0
+
+
+def clear_oar_model_options_cache() -> None:
+    """Clear the bounded in-memory OAR model catalog cache (used by tests)."""
+    global _oar_model_options_cache_generation
+    with _oar_model_options_lock:
+        _oar_model_options_cache_generation += 1
+        _oar_model_options_cache.clear()
+        _oar_model_options_inflight.clear()
+        _oar_model_options_key_seq.clear()
+
+
+def _probe_oar_chat_model_options(
+    work_dir: Path, *, agent_id: str, runtime_id: str, display_name: str,
+) -> dict[str, Any]:
     from ..capabilities.native_chat.model_settings import normalize_agent_model_id
     from .acp import _compact_label
 
     try:
-        probe = default_oar_client().probe_runtime("grok", cwd=str(work_dir), include_models=True)
+        probe = default_oar_client().probe_runtime(runtime_id, cwd=str(work_dir), include_models=True)
     except OarHostError as exc:
-        raise _oar_chat_error("Grok", "Could not read the local Grok model catalog.",
+        raise _oar_chat_error(display_name, f"Could not read the local {display_name} model catalog.",
                               error_code="provider_unavailable") from exc
     if probe.get("available") is not True:
-        raise _oar_chat_error("Grok", "The Grok CLI is unavailable.", error_code="provider_unavailable")
+        raise _oar_chat_error(display_name, f"The {display_name} CLI is unavailable.", error_code="provider_unavailable")
     listing = probe.get("models")
     if isinstance(listing, dict) and listing.get("kind") == "unauthenticated":
-        raise _oar_chat_error("Grok", "Sign in to the local Grok CLI and retry.",
+        raise _oar_chat_error(display_name, f"Sign in to the local {display_name} CLI and retry.",
                               error_code="authentication_required")
     options = []
     selected = None
@@ -80,8 +115,76 @@ def grok_chat_model_options(work_dir: Path) -> dict[str, Any]:
                             "reasoning_efforts": [normalize_agent_model_id(level) for level in item.get("effortLevels", [])]})
             if item.get("default") is True:
                 selected = value
-    return {"agent_id": "grok", "oar_runtime_id": "grok", "supported": bool(options),
+    return {"agent_id": agent_id, "oar_runtime_id": runtime_id, "supported": bool(options),
             "model": {"id": "model", "label": "Model", "selected": selected, "options": options}}
+
+
+def oar_chat_model_options(
+    work_dir: Path, *, agent_id: str, runtime_id: str, display_name: str, force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Read one OAR runtime's creation-form choices without opening a Chat turn.
+
+    Caches only successful, non-empty catalogs with bounded LRU+TTL eviction and
+    coalesces concurrent probes per ``(agent_id, runtime_id, resolved work_dir)``.
+    """
+    cache_key = (agent_id, runtime_id, str(Path(work_dir).resolve()))
+    leader = False
+    with _oar_model_options_lock:
+        if not force_refresh:
+            cached = _oar_model_options_cache.get(cache_key)
+            if cached is not None:
+                stored_at, payload = cached
+                if time.monotonic() - stored_at < _OAR_MODEL_OPTIONS_CACHE_TTL_SECONDS:
+                    _oar_model_options_cache.move_to_end(cache_key)
+                    return copy.deepcopy(payload)
+                _oar_model_options_cache.pop(cache_key, None)
+            flight = _oar_model_options_inflight.get(cache_key)
+        else:
+            flight = None
+        if flight is None:
+            seq = _oar_model_options_key_seq.get(cache_key, 0) + 1
+            _oar_model_options_key_seq[cache_key] = seq
+            flight = _OarModelOptionsFlight(
+                event=threading.Event(),
+                generation=_oar_model_options_cache_generation,
+                seq=seq,
+            )
+            _oar_model_options_inflight[cache_key] = flight
+            leader = True
+
+    if not leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        assert flight.result is not None
+        return copy.deepcopy(flight.result)
+
+    try:
+        result = _probe_oar_chat_model_options(
+            work_dir, agent_id=agent_id, runtime_id=runtime_id, display_name=display_name,
+        )
+        flight.result = copy.deepcopy(result)
+        model_info = result.get("model")
+        has_options = isinstance(model_info, dict) and bool(model_info.get("options"))
+        if result.get("supported") is True and has_options:
+            with _oar_model_options_lock:
+                if (
+                    _oar_model_options_cache_generation == flight.generation
+                    and _oar_model_options_key_seq.get(cache_key) == flight.seq
+                ):
+                    _oar_model_options_cache[cache_key] = (time.monotonic(), copy.deepcopy(result))
+                    _oar_model_options_cache.move_to_end(cache_key)
+                    while len(_oar_model_options_cache) > _OAR_MODEL_OPTIONS_CACHE_MAX_ENTRIES:
+                        _oar_model_options_cache.popitem(last=False)
+        return copy.deepcopy(result)
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with _oar_model_options_lock:
+            if _oar_model_options_inflight.get(cache_key) is flight:
+                _oar_model_options_inflight.pop(cache_key, None)
+        flight.event.set()
 
 
 @dataclass
@@ -101,10 +204,12 @@ class OarChatAdapter:
     service_tier: str | None = None
     resumed: bool = False
     permission_mode: str = "read_only"
-    idle_timeout_sec: float | None = 600.0
+    idle_timeout_sec: float | None = None
     hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
+    # A requested resume id alone does not attest the native thread on a new connection.
+    confirmed_native_id: str | None = field(default=None, init=False, repr=False)
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _accepts_images: bool = field(default=False, init=False, repr=False)
     _accepts_steering_images: bool = field(default=False, init=False, repr=False)
@@ -143,7 +248,7 @@ class OarChatAdapter:
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: str = "read_only",
-        idle_timeout_sec: float | None = 600.0,
+        idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None,
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,
@@ -241,7 +346,9 @@ class OarChatAdapter:
                 and capabilities.get("steer") is True
             )
             self._unhealthy = False
-            native_id = str(opened.get("native_session_id") or "")
+            observed_id = opened.get("native_session_id")
+            self.confirmed_native_id = observed_id if isinstance(observed_id, str) else None
+            native_id = str(observed_id or "")
             if native_id:
                 self.session_id = native_id
             # Record ONLY confirmed values observed from the runtime handshake.
@@ -327,6 +434,8 @@ class OarChatAdapter:
         message: str,
         event_sink: EventSink | None,
         policy: Mapping[str, object],
+        *,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Transport one Core-admitted native Task through the current launch guard.
 
@@ -338,12 +447,37 @@ class OarChatAdapter:
         if not text.strip():
             raise ValueError("user message is required")
         disclosure = self._validate_native_task_policy(policy)
-        with self._turns.start() as turn:
+        if attachments and self.permission_mode != "unrestricted_explicit":
+            raise ValueError("This endpoint does not allow local image input")
+        with self._turns.start() as turn, (
+            tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") if attachments else nullcontext()
+        ) as folder:
+            images = None
+            if attachments and folder:
+                from .attachments import materialize_oar_attachments
+
+                text_blocks, materialized_images = materialize_oar_attachments(
+                    attachments, Path(folder), images_only=False
+                )
+                if text_blocks:
+                    text = text + "\n\n" + "\n\n".join(text_blocks)
+                if self.accepts_images:
+                    images = materialized_images
+                elif materialized_images:
+                    note_lines = "\n".join(
+                        f"- {item['path']} ({item['mediaType']})" for item in materialized_images
+                    )
+                    text = (
+                        text
+                        + "\n\nAttached image files materialized locally for this Turn (inspect with file tools):\n"
+                        + note_lines
+                    )
             return self._run_turn(
                 text,
                 event_sink,
                 turn,
                 raw_prompt=True,
+                images=images,
                 launch_guard=self._launch_guard,
                 sandbox_disclosure=disclosure,
             )
@@ -624,6 +758,13 @@ class OarChatAdapter:
                 error_code="protocol_error",
             )
         emit_activity(activity_steps.finish_turn(completed=True))
+
+        # OAR's prompt result carries the latest context fullness and token
+        # composition. Persist the truthful projection for the context ring;
+        # older hosts that omit both reports keep the previous reading.
+        context_usage = context_usage_from_oar_result(prompt_result)
+        if context_usage is not None:
+            emit("context_usage.updated", {"context_usage": context_usage})
 
         result_text = str(prompt_result.get("text") or "")
         streamed_response = "".join(parts)

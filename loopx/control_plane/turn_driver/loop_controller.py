@@ -217,6 +217,36 @@ class BoundedTurnBudget:
         return self.max_turns - self.completed_turns
 
 
+def continuation_candidates(
+    rows: Sequence[dict[str, Any]], agent: str, guard: Mapping[str, Any], *,
+    reserved_prefixes: tuple[str, ...] = (),
+) -> dict[str, dict[str, Any]]:
+    """Adapt the full snapshot without transporting Todo text or capability payloads."""
+    from ..work_items.planning_inventory import actionable_advancement
+
+    by_id = {r["todo_id"]: r for r in rows if isinstance(r.get("todo_id"), str)}
+    summary = guard.get("agent_todo_summary")
+    selected = guard.get("selected_todo")
+    facts = []
+    for row in rows:
+        deps = row.get("depends_on")
+        facts.append({
+            **{k: row.get(k) for k in ("todo_id", "status", "claimed_by", "task_class", "resume_ready",
+                                       "action_kind", "priority", "created_at")},
+            "actionable": actionable_advancement(row, agent),
+            "reserved": str(row.get("target_key") or "").startswith(reserved_prefixes),
+            "dependencies": [d.get("todo_id") if isinstance(d, Mapping) else d
+                             for d in deps if isinstance(d, (str, Mapping))] if isinstance(deps, list) else [],
+        })
+    result = _controller_result(
+        "continuation_candidates", agent=agent, rows=facts,
+        selected=selected.get("todo_id") if isinstance(selected, Mapping) else None,
+        summary={lane: [r.get("todo_id") for r in items if isinstance(r, Mapping)]
+                 for lane, items in summary.items() if isinstance(items, list)} if isinstance(summary, Mapping) else {},
+    )
+    return {key: by_id[key] for key in result["ids"]}
+
+
 def selection_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     """Omit provider output while preserving an invalid or absent choice as such."""
     if "agent_selection" not in execution:
@@ -235,7 +265,10 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     settlement = execution.get("settlement_result")
     if isinstance(settlement, Mapping):
         facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
+    if "host_failure" in execution:
+        facts["host_failure"] = None  # Preserve presence without the provider response.
     facts.update(selection_facts(execution))
+    facts.update(turn_start_hook_facts(execution))
     return facts
 
 
@@ -269,25 +302,34 @@ def reviewed_work(
     return set(result["todo_ids"])
 
 
-def _turn_start_hook_facts(execution: Mapping[str, Any]) -> dict[str, Any] | None:
-    hook_dispatch = execution.get("turn_start_capability_hook_dispatch")
-    if not isinstance(hook_dispatch, Mapping):
-        return None
-    raw_results = hook_dispatch.get("results")
-    results = (
-        [
-            {"local_private_state_mutated": row.get("local_private_state_mutated") if isinstance(row, Mapping) else None}
-            for row in raw_results
-        ]
-        if isinstance(raw_results, list)
-        else []
-    )
-    return {
-        "schema_version": hook_dispatch.get("schema_version"),
-        "phase": hook_dispatch.get("phase"),
-        "uncertain_local_effects": bool(hook_dispatch.get("uncertain_local_effects")),
-        "results": results,
-    }
+def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) -> dict[str, Any]:
+    """Omit provider context. A damaged dispatch must remain distinct from an absent one."""
+    field = "turn_start_capability_hook_dispatch"
+    if field not in execution:
+        return {}
+    dispatch = execution[field]
+    if not isinstance(dispatch, Mapping):
+        return {field: None}
+
+    def row_facts(row: Any) -> dict[str, Any]:
+        if not isinstance(row, Mapping):
+            return {}
+        facts = {k: row.get(k) for k in ("local_private_state_mutated", "external_writes_performed")}
+        if retry:
+            facts.update({k: row.get(k) for k in ("schema_version", "phase", "status")})
+            facts["has_error"] = row.get("error_code") is not None
+            readback = row.get("readback")
+            if isinstance(readback, Mapping):
+                facts["readback"] = {k: readback.get(k) for k in ("ok", "state_written", "todo_write_performed")}
+        return facts
+
+    results = dispatch.get("results")
+    hook = {k: dispatch[k] for k in ("schema_version", "phase", "uncertain_local_effects") if k in dispatch}
+    hook["results"] = [row_facts(row) for row in results] if isinstance(results, list) else None
+    if retry:
+        hook.update({k: dispatch.get(k) for k in ("registered_count", "invoked_count")})
+        hook["failures"] = [] if dispatch.get("failures") == [] else None
+    return {field: hook}
 
 
 class ScheduledTurnCheck(NamedTuple):
@@ -301,34 +343,62 @@ class ScheduledTurnCheck(NamedTuple):
     watch_observation: Mapping[str, Any] | None = None
 
     def facts(self) -> dict[str, Any]:
-        result = _execution_facts(self.execution)
+        result = (_interrupted_facts(self.execution)["interrupted"] if "status" not in self.execution
+                  else _execution_facts(self.execution))
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
+        if "journal_observation" in self.execution:
+            result["journal_observation"] = self.execution["journal_observation"]
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
-        if self.watch_observation or self.review_observation:
-            result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
-            for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
-                if optional_key in self.execution:
-                    result[optional_key] = self.execution[optional_key]
-        if self.stop_observation or self.watch_observation or self.review_observation:
-            hook_facts = _turn_start_hook_facts(self.execution)
-            if hook_facts is not None:
-                result["turn_start_capability_hook_dispatch"] = hook_facts
-        if "error_code" in self.execution:
-            result["error_code"] = self.execution.get("error_code")
-        if "quota_reset_seconds" in self.execution:
-            result["quota_reset_seconds"] = self.execution.get("quota_reset_seconds")
-        if self.execution.get("status") == "failed" and "host_failure" in self.execution and "host_failure" not in result:
+        failed_stop = self.stop_observation and self.execution.get("status") == "failed"
+        if self.watch_observation or self.review_observation or failed_stop:
+            result.update({k: self.execution[k] for k in (
+                "mode", "host", "resume_turn_key", "host_failure", "validation_stage", "validation", "admission",
+            ) if k in self.execution})
+        if failed_stop:
+            result.update(turn_start_hook_facts(self.execution, retry=True))
+        elif self.execution.get("status") == "failed" and "host_failure" in self.execution:
             result["host_failure"] = self.execution["host_failure"]
+        result.update({k: self.execution[k] for k in ("error_code", "quota_reset_seconds") if k in self.execution})
         if self.watch_observation:
             check["watch_observation"] = self.watch_observation
         if self.review_observation:
-            result["error_code"] = self.execution.get("error_code")
+            if "effects_scope" in self.execution:
+                result["effects_scope"] = self.execution["effects_scope"]
             check["review_observation"] = self.review_observation
         if self.recovered_progress:
             result.update({k: self.execution.get(k) for k in ("mode", "effects_scope", "resume_turn_key")})
             check["recovered_progress"] = _execution_facts(self.recovered_progress)
         return check
+
+
+def executor_window(
+    source: str, target: str, transitions: Sequence[tuple[str, str, object]], stop: Any, start: Any,
+) -> dict[str, Any]:
+    return dict(source=source, target=target, stop=_instant(stop), start=_instant(start),
+                transitions=[{"source": a, "target": b, "at": _instant(at)} for a, b, at in transitions])
+
+
+def _instant(value: object) -> str | None:
+    from ..runtime.time import parse_timestamp
+
+    stamp = parse_timestamp(value)
+    return stamp.isoformat(timespec="microseconds") if stamp else None
+
+
+def direct_progress_eligible(
+    progress: Mapping[str, Any], *, stop: Any, start: Any, end: Any, upper: Any, following: bool,
+    source: str, target: str, transitions: Sequence[tuple[str, str, object]], actor: Mapping[str, Any],
+    todo_id: str, prior: ScheduledTurnCheck | None, indexed: bool,
+) -> bool:
+    """Use exact, fixed-width UTC times. Millisecond rounding can reverse adjacent Turns."""
+    return _controller_result(
+        "direct_progress", progress=_progress_facts(progress), todo_id=todo_id,
+        actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
+        end=_instant(end), upper=_instant(upper), following=following, indexed=indexed,
+        **executor_window(source, target, transitions, stop, start),
+        **(prior.facts() if prior else {}),
+    )["eligible"] is True
 
 
 def scheduled_turn_followups(
@@ -338,8 +408,11 @@ def scheduled_turn_followups(
     """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
     if not executions:
         return []
+    from ..quota.live_decision_turn_reads import review_delegations
+
     result = _controller_result(
         "scheduled_followup", decision=decision, obligation=obligation, wait_count=wait_count,
+        pending_delegation=review_delegations(decision, actor.get("agent_id", "")) if obligation else None,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
         checks=[check.facts() for check in executions],
     )
@@ -369,10 +442,9 @@ _DecisionBuilder = Callable[[], Mapping[str, Any] | None]
 
 
 def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+    if "status" not in execution:
+        return _interrupted_facts(execution)["interrupted"]
     facts = _execution_facts(execution)
-    # Even null host failure metadata invalidates a progress receipt.
-    if "host_failure" in execution:
-        facts["host_failure"] = None
     if "todo_completion" in execution:
         facts["todo_completion"] = execution["todo_completion"]
     return facts
@@ -403,13 +475,14 @@ def resolve_validated_progress_continuation_step(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
-    on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
+    on_stop: Callable[[ValidatedTurnReceipt | None], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
+    closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
 
-    Every prior Turn execution is qualified in one TypeScript request via
-    ``qualifyExecution``, bounded by ``BoundedTurnBudget``, and—when a full
+    Prior executions and closed windows are checked in one TypeScript request,
+    bounded by ``BoundedTurnBudget``, and—when a full
     ``quota_decision`` is supplied—checked via ``decide_loop_disposition``. Fails closed
     (``None``) on any unqualified receipt, non-progress result, lineage mismatch, or
     exhausted budget. For alternating choices, bind one lazy decision builder
@@ -443,6 +516,8 @@ def resolve_validated_progress_continuation_step(
         runs = [_progress_facts(execution) for execution in prior_executions]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
+        if quota_bound and closed_windows:
+            args["closed_windows"] = closed_windows
         if stop_observation is not None:
             args["stop_observation"] = stop_observation
         if isinstance(decision_builder, Mapping):
@@ -452,6 +527,10 @@ def resolve_validated_progress_continuation_step(
             builders = {expected_todo: decision_builder}
         try:
             history = _controller_result("progress_history", executions=runs, budget=budget._transport(), **args)
+            if history.get("requires_window") is True:
+                if quota_bound and on_stop is not None:
+                    on_stop(None)
+                return None
             latest = [ValidatedTurnReceipt._from_qualified(record) for record in history["latest"]]
             receipts = {r.lineage["todo_id"]: r for r in latest}
             if (not receipts or len(latest) != len(receipts) or receipts.keys() != builders.keys()
@@ -482,6 +561,15 @@ def resolve_validated_progress_continuation_step(
     return len(prior_executions)
 
 
+def continuation_decision(decision: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Use the same Turn envelope for a bound candidate and ordinary progress."""
+    from ..quota.turn_envelope import compose_turn_decision
+
+    if decision.get("schema_version") == "loopx_turn_envelope_v1" or "contract_binding" in decision:
+        return decision
+    return compose_turn_decision(dict(decision))
+
+
 def _allows_progress_continuation(
     latest_receipt: ValidatedTurnReceipt, quota_decision: Mapping[str, Any] | None, *,
     budget: BoundedTurnBudget, allow_host_execution_preparation: bool,
@@ -492,19 +580,10 @@ def _allows_progress_continuation(
     if latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED and quota_decision is None:
         return False
     if quota_decision is not None:
-        from ..quota.turn_envelope import compose_turn_decision
         from .codex_execution_preparation import compact_execution_preparation_request
 
-        decision_for_controller: Mapping[str, Any] = quota_decision
-        if (
-            quota_decision.get("schema_version") != "loopx_turn_envelope_v1"
-            and "contract_binding" not in quota_decision
-        ):
-            try:
-                decision_for_controller = compose_turn_decision(dict(quota_decision))
-            except (ValueError, KeyError, TypeError):
-                return False
         try:
+            decision_for_controller = continuation_decision(quota_decision)
             disposition = decide_loop_disposition(
                 turn_receipt=latest_receipt,
                 quota_decision=decision_for_controller,

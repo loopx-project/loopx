@@ -113,6 +113,14 @@ def _single_match(
     return count, first
 
 
+def _attachment_digest(attachments: object, uploads: object) -> str:
+    # The TS owner compares the same fact for the request, prepared Turn and
+    # transcript. Preserve the historical digest for all file-free receipts.
+    if not uploads:
+        return _json_digest(attachments or None)
+    return _json_digest({"attachments": attachments or None, "uploads": uploads})
+
+
 def _acceptance_facts(turn: Mapping[str, object]) -> dict[str, object] | None:
     acceptance = turn.get("_acceptance")
     if acceptance is None:
@@ -125,7 +133,7 @@ def _acceptance_facts(turn: Mapping[str, object]) -> dict[str, object] | None:
         "request_sha256": acceptance.get("request_sha256"),
         "message_id": acceptance.get("message_id"),
         "display_message_sha256": _text_digest(acceptance.get("display_message")),
-        "attachments_sha256": _json_digest(acceptance.get("attachments") or None),
+        "attachments_sha256": _attachment_digest(acceptance.get("attachments"), turn.get("uploads")),
     }
 
 
@@ -154,7 +162,7 @@ def _transcript_facts(messages: Sequence[Mapping[str, object]], turn_id: str | N
         "count": 1,
         "message_id": msg.get("message_id"),
         "display_message_sha256": _text_digest(msg.get("text")),
-        "attachments_sha256": _json_digest(msg.get("attachments") or None),
+        "attachments_sha256": _attachment_digest(msg.get("attachments"), msg.get("uploads")),
         "origin": msg.get("origin"),
     }
 
@@ -190,6 +198,7 @@ class ManagedTurnAcceptancePlan:
     writes: ManagedTurnAcceptanceWrites
     dispatch_required: bool
     dispatch_reason: str | None
+    resumed_turn_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -278,7 +287,9 @@ def plan_queued_chat_steering(
     session_payload = _session_projection(session) or {}
     session_payload["web_origin_only"] = web_origin_only
     turn_payload = _queued_turn_base(turn)
-    turn_payload["attachment_count"] = _steering_attachment_count(turn.get("attachments"))
+    turn_payload["attachment_count"] = sum(
+        _steering_attachment_count(turn.get(field)) for field in ("attachments", "uploads")
+    )
     turn_payload["validated_web_images"] = len(image_fingerprints or [])
     raw_result: object = effect_runtime_result("chat.queue.steer", {
         "phase": phase,
@@ -397,23 +408,27 @@ def _decode_plan(value: object) -> ManagedTurnAcceptancePlan:
         ),
         dispatch_required=dispatch_kind == "required",
         dispatch_reason=str(dispatch_reason) if dispatch_kind == "not_required" else None,
+        resumed_turn_id=_required_string(value, "resumed_turn_id") if "resumed_turn_id" in value else None,
     )
 
 
 def plan_managed_turn_acceptance(
     *, session_id: str, client_turn_id: str, message: str, display_message: str,
     attachments: Sequence[Mapping[str, object]] | None, origin: str, loopx_execution: bool,
+    uploads: Sequence[Mapping[str, object]] | None = None,
     loopx_request: Mapping[str, object] | None, candidate_turn_id: str, candidate_message_id: str,
     accepted_at: str, session: Mapping[str, object] | None, active_turn: Mapping[str, object] | None,
     matching_turn: Mapping[str, object] | None, turns: Sequence[Mapping[str, object]],
     messages: Sequence[Mapping[str, object]], queued_events: Sequence[Mapping[str, object]],
+    queued_resume: Mapping[str, object] | None = None,
 ) -> ManagedTurnAcceptancePlan:
     request = {
         "schema_version": CHAT_TURN_ACCEPTANCE_REQUEST_SCHEMA,
+        **({"queued_resume": dict(queued_resume)} if queued_resume is not None else {}),
         "request": {
             "session_id": session_id, "client_turn_id": client_turn_id,
             "execution_message_sha256": _text_digest(message), "display_message_sha256": _text_digest(display_message),
-            "attachments_sha256": _json_digest(attachments or None), "origin": origin,
+            "attachments_sha256": _attachment_digest(attachments, uploads), "origin": origin,
             "loopx_execution": loopx_execution, "loopx_request_sha256": _json_digest(loopx_request),
         },
         "candidate": {"turn_id": candidate_turn_id, "message_id": candidate_message_id, "accepted_at": accepted_at},

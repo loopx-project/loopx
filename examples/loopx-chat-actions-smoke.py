@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import stat
 import sys
@@ -17,15 +18,23 @@ import urllib.request
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
+if __name__ == "__main__" and not sys.flags.isolated:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from loopx.control_plane.collaboration.action_store import ActionConflictError, ChatActionStore  # noqa: E402
 from loopx.chat.actions import ChatActionService  # noqa: E402
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
 from loopx.chat.store import ChatSessionStore  # noqa: E402
 from loopx.history import collect_history  # noqa: E402
-from loopx.control_plane.testing.canary_harness import import_fixture_authority  # noqa: E402
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted  # noqa: E402
+
+
+# The canary helper is source-owned test infrastructure, deliberately absent
+# from Core. Load that fixture explicitly; its product imports must continue
+# to resolve from the caller's selected source or installed LoopX package.
+import_fixture_authority = runpy.run_path(
+    str(REPO_ROOT / "loopx/control_plane/testing/canary_harness.py")
+)["import_fixture_authority"]
 
 
 def preview_request(

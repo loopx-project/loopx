@@ -4,9 +4,11 @@
 
 <h1 align="center">LoopX Workbench</h1>
 
-<p align="center">随时叫上你的 AI 伙伴。</p>
+<p align="center">随时叫上你的 AI 伙伴。 · <strong>Experimental（实验性阶段）</strong></p>
 
-LoopX Workbench 是一个开源的 agent 工作台。用简单的界面管理 TRAE、zcode、Claude Code、Codex、pi、Antigravity 等国内外 agent，通过插件把好用的工具接进来。电脑和手机都能用，也欢迎每个人参与改进。
+> **实验性阶段说明（Experimental）**：LoopX Workbench 当前处于 **experimental（实验性）** 阶段，正在快速迭代中，部分多宿主会话衔接、状态同步与界面交互仍存在已知问题与打磨空间。它不改动 Agent 本身的目录、配置和会话，LoopX Core 与 CLI 仍是权威状态源；需要最稳妥的生产/日常流程时可随时回到 CLI 或原有 Agent 宿主继续工作，也欢迎在仓库提交 [Issue](https://github.com/loopx-project/loopx/issues) 反馈遇到的问题。
+
+LoopX Workbench 是一个开源的实验性 agent 工作台。用简单的界面管理 TRAE、zcode、Claude Code、Codex、pi、Antigravity 等国内外 agent，通过插件把好用的工具接进来。电脑和手机都能用，也欢迎每个人参与改进。
 
 打开网页就能：
 
@@ -21,7 +23,13 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 
 ## 使用方式
 
+在侧栏「更多页面 → 定时任务」中，带有次数上限或截止时间的任务会显示已启动次数。失败或取消也占一次，忙碌时跳过不占次数。默认的「已开启或运行中」保留仍在执行的停用任务，点「查看会话」可打开这一轮的对话。最后一轮结束后，在「已停用」或「全部」查看结果。
+
+普通定时任务从开启时起计算漏跑，暂停期间不计。勾选「停机错过后，启动时补跑一次」后，重启时确认有漏跑就补一次，包括首次运行。待核对的时间跨度超过 366 天时，漏跑次数未知，不追记也不补跑。旧版没有记录上次开启时间，升级后首次启动会保留已有记录，跳过升级前的漏跑。
+
 已有管家私聊连接可在「配置 → 飞书集成」核对并准备受管身份，见[准备管家](docs/prepare-steward.md)。
+
+人工任务需要稍后处理时，可在卡片或详情中选择恢复日期和时间，见[延后任务](docs/task-deferral.md)。
 
 已有 Goal 战报的每日／每周排程，可在「战报审阅」中预览并确认调整，见[排程使用说明](docs/report-schedule.md)。
 
@@ -360,6 +368,8 @@ docs/             安装与 Core 连接指南
 ## 研究捕获
 
 [设置 Goal 的 PR 评审策略](docs/goal-review-policy.md)：读取 Core 的有效规则，预览并明确确认同一机器上的 Goal 覆盖。
+
+[修改已有任务的描述和优先级](docs/task-editing.md)：预览并确认修改，保留任务身份、依赖和归属，冲突或丢响应后从原机器重新读取。
 
 [查看单个 Goal 的逐 Turn 用量](docs/research-turn-usage.md)：按输入或观测耗时找到 Turn，再读取其限域计数证据。
 

@@ -127,3 +127,94 @@ test('the simplified composer fits narrow screens and keeps permission, collabor
     }
   } finally { await browser.close(); await daemon.stop(); }
 });
+
+test('phone composer edge controls stay horizontally steady across collapsed and expanded states', { timeout: 120000 }, async () => {
+  const daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{
+    id: 'codex', adapter: 'codex', command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')],
+  }] }) });
+  const browser = await launchBrowser();
+  const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR;
+  if (shots) mkdirSync(shots, { recursive: true });
+  try {
+    for (const width of [320, 390]) for (const colorScheme of ['light', 'dark']) {
+      const response = await api(daemon, '/api/threads', {
+        method: 'POST',
+        body: JSON.stringify({ agent: 'codex', cwd: daemon.workdir, title: `Steady ${width} ${colorScheme}`, permissionMode: 'full_access' }),
+      });
+      assert.equal(response.status, 201);
+      const thread = await response.json();
+      const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme });
+      const page = await context.newPage();
+      page.setDefaultTimeout(10000);
+      const errors = [];
+      page.on('pageerror', error => errors.push(`pageerror: ${error.message}`));
+      page.on('console', message => {
+        if (message.type() === 'error' && !/502 \(Bad Gateway\)/.test(message.text())) {
+          errors.push(`console.error: ${message.text()}`);
+        }
+      });
+      try {
+        await openUi(page, daemon);
+        await page.addStyleTag({ content: '*,*::before,*::after{transition:none!important;animation:none!important}' });
+        await page.getByRole('button', { name: '打开对话列表', exact: true }).click();
+        await page.locator('.sidebar').getByTestId('sidebar-seg-chat').click();
+        await page.locator('.sidebar .thread-item', { hasText: thread.title }).click();
+
+        const box = page.locator('.composer-box');
+        const plus = page.locator('[data-testid="composer-plus-btn"]');
+        const send = page.locator('.composer-box .send-btn');
+        const input = page.locator('.composer textarea');
+        await box.waitFor({ state: 'visible' });
+        await plus.waitFor({ state: 'visible' });
+        await send.waitFor({ state: 'visible' });
+        assert.equal(await box.evaluate(el => el.classList.contains('collapsed')), true, `${width} ${colorScheme}: starts collapsed`);
+
+        const measure = async () => ({
+          plus: await plus.boundingBox(),
+          send: await send.boundingBox(),
+          overflow: await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1),
+        });
+        const collapsedBefore = await measure();
+        assert.equal(collapsedBefore.overflow, false, `${width} ${colorScheme}: no overflow collapsed`);
+        if (shots && width === 390) await page.screenshot({ path: join(shots, `f5-collapsed-${width}-${colorScheme}.png`), animations: 'disabled' });
+
+        await input.fill('检查收起与展开零横跳');
+        await page.waitForFunction(() => !document.querySelector('.composer-box')?.classList.contains('collapsed'));
+        const expanded = await measure();
+        assert.equal(expanded.overflow, false, `${width} ${colorScheme}: no overflow expanded`);
+        assert.ok(
+          Math.abs(expanded.plus.x - collapsedBefore.plus.x) <= 1,
+          `${width} ${colorScheme}: + button jumped by ${Math.abs(expanded.plus.x - collapsedBefore.plus.x).toFixed(2)}px on expand`,
+        );
+        const collapsedSendRight = collapsedBefore.send.x + collapsedBefore.send.width;
+        const expandedSendRight = expanded.send.x + expanded.send.width;
+        assert.ok(
+          Math.abs(expandedSendRight - collapsedSendRight) <= 1,
+          `${width} ${colorScheme}: trailing send button right edge jumped by ${Math.abs(expandedSendRight - collapsedSendRight).toFixed(2)}px on expand`,
+        );
+        if (shots && width === 390) await page.screenshot({ path: join(shots, `f5-expanded-${width}-${colorScheme}.png`), animations: 'disabled' });
+
+        await input.fill('');
+        await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+        await page.waitForFunction(() => document.querySelector('.composer-box')?.classList.contains('collapsed'));
+        const collapsedAfter = await measure();
+        assert.equal(collapsedAfter.overflow, false, `${width} ${colorScheme}: no overflow re-collapsed`);
+        assert.ok(
+          Math.abs(collapsedAfter.plus.x - expanded.plus.x) <= 1,
+          `${width} ${colorScheme}: + button jumped by ${Math.abs(collapsedAfter.plus.x - expanded.plus.x).toFixed(2)}px on collapse`,
+        );
+        const recollapsedSendRight = collapsedAfter.send.x + collapsedAfter.send.width;
+        assert.ok(
+          Math.abs(recollapsedSendRight - expandedSendRight) <= 1,
+          `${width} ${colorScheme}: trailing send button right edge jumped by ${Math.abs(recollapsedSendRight - expandedSendRight).toFixed(2)}px on collapse`,
+        );
+        assert.deepEqual(errors, [], `${width} ${colorScheme}: zero unexpected runtime errors`);
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+    await daemon.stop();
+  }
+});

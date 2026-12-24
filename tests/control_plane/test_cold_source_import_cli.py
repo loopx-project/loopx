@@ -13,7 +13,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -29,6 +28,7 @@ from managed_effect_runtime_fixture import (
     stop_disposable_effect_runtimes,
 )
 from test_canonical_todo_writer_isolation import (
+    copy_receiver_package,
     isolated_todo_distribution, retirement_wheel,  # noqa: F401 -- distribution fixtures
 )
 
@@ -76,12 +76,12 @@ def _receiver_package(tmp_path: Path, package: Path, *, mutable_receiver: bool) 
     cache_root = _READONLY_RECEIVERS_ROOT[0]
     if mutable_receiver or cache_root is None:
         receiver = tmp_path / "receiver"
-        shutil.copytree(resolved_package, receiver / "loopx", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        copy_receiver_package(resolved_package, receiver)
         return receiver
     cached = _READONLY_RECEIVERS.get(resolved_package)
     if cached is None:
         cached = cache_root / f"receiver-{len(_READONLY_RECEIVERS)}"
-        shutil.copytree(resolved_package, cached / "loopx", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        copy_receiver_package(resolved_package, cached)
         _READONLY_RECEIVERS[resolved_package] = cached
     return cached
 

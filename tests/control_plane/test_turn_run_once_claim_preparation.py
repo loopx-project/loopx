@@ -12,6 +12,14 @@ from loopx.control_plane.turn_driver.codex_execution_preparation import (
     ExecutionPreparationClaimFailed,
     builtin_execution_preparation_claim,
 )
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "turn-run-once-claim-prep-runtime"):
+        yield
 
 
 GOAL = "goal-claim-preparation"
@@ -35,11 +43,8 @@ def test_generic_cli_validator_uses_the_result_writeback_lease_policy(
     tmp_path, monkeypatch, provider, result_kind, lease_change, accepts,
 ):
     from loopx.control_plane.testing.canary_harness import run_json_cli_result
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease",
     )
