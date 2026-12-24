@@ -1,6 +1,7 @@
 """Wake original opted-in conversations using the existing Core admission and worker."""
 from __future__ import annotations
 
+import copy
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
@@ -241,6 +242,9 @@ def should_wake_managed_continuation(
     return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
 
 
+_BoundDecisionSnapshotCache = dict[tuple[Path, Path, str, str], tuple[dict[str, Any], Mapping[str, Any]]]
+
+
 def _bound_continuation_decision(
     controller: Any,
     *,
@@ -251,6 +255,7 @@ def _bound_continuation_decision(
     allowed_reply_routes: Sequence[str],
     include_goal_ref: bool = False,
     host_override: str | None = None,
+    snapshot_cache: _BoundDecisionSnapshotCache | None = None,
 ) -> Mapping[str, Any] | None:
     """Build a read-only Turn-scoped native admission decision for the candidate next step."""
     if getattr(controller, "registry_path", None) is None:
@@ -274,15 +279,26 @@ def _bound_continuation_decision(
         if isinstance(raw_workspace, (str, Path)) and str(raw_workspace).strip()
         else None
     )
-    status = collect_status(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
-        goal_id=goal_id,
-        agent_lane_id=agent_id,
-        available_capabilities=None,
-        include_presentation_projections=False,
-    )
+    cache_key = (registry_path, runtime_root, goal_id, agent_id)
+    cached = snapshot_cache.get(cache_key) if snapshot_cache is not None else None
+    if cached is not None:
+        status = copy.deepcopy(cached[0])
+        admission_inputs = dict(cached[1])
+    else:
+        status = collect_status(
+            registry_path=registry_path,
+            runtime_root_override=str(runtime_root),
+            limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
+            goal_id=goal_id,
+            agent_lane_id=agent_id,
+            available_capabilities=None,
+            include_presentation_projections=False,
+        )
+        admission_inputs = live_admission_inputs(
+            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+        )
+        if snapshot_cache is not None:
+            snapshot_cache[cache_key] = (copy.deepcopy(status), dict(admission_inputs))
     return build_live_quota_should_run_decision(
         status,
         inline_goal_source=not include_goal_ref,
@@ -303,9 +319,7 @@ def _bound_continuation_decision(
         scheduler_execution_context=scheduler_execution_context_for_turn(
             host=host_override or managed_session_host_for_session(session), execution_mode="isolated-headless"
         ),
-        **live_admission_inputs(
-            registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
-        ),
+        **admission_inputs,
     )
 
 
@@ -763,6 +777,7 @@ def _alternative_workspace_repair(
             ))):
         return None
     rows = native_agent_todos(service.controller, actor)
+    snapshots: _BoundDecisionSnapshotCache = {}
     for candidate in _candidates(rows, actor["agent_id"], guard).values():
         if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
             continue
@@ -770,6 +785,7 @@ def _alternative_workspace_repair(
         preview = _bound_continuation_decision(
             service.controller, actor=actor, session=session, todo_id=tid,
             turn_instance_id="managed-session." + advancement_turn_id(candidate), allowed_reply_routes=routes,
+            snapshot_cache=snapshots,
         ) or {}
         eligibility = (preview.get("automation_cadence_readback") or {}).get("eligibility") or {}
         if (preview.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value
@@ -857,7 +873,12 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
     raise ValueError("workspace admission did not converge")
 
 
-def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> dict[str, Any] | None:
+def advance_idle_session(
+    service: ManagedSessionTurn,
+    actor: dict[str, Any],
+    *,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> dict[str, Any] | None:
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
@@ -1024,10 +1045,13 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             **drift_facts,
         )
 
+    decision_snapshots: _BoundDecisionSnapshotCache = {}
+
     def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
         return _bound_continuation_decision(
             service.controller, actor=actor, session=session_row,
             todo_id=todo_id, turn_instance_id=turn_id, allowed_reply_routes=effective_reply_routes,
+            snapshot_cache=decision_snapshots,
         )
 
     activity = session_row.get("last_activity_at")
@@ -1083,6 +1107,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     offers: dict[str, str] = {}
     select = not displaced and len(rows) > 1 and action_portfolio_requires_explicit_selection(guard)
     for row in rows:
+        if cancelled():
+            return None
         tid = str(row["todo_id"])
         candidate = _resolve_managed_advancement_operation_id(
             service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
@@ -1101,6 +1127,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return idle_delegation_replan()
 
     while len(offers) > 1:
+        if cancelled():
+            return None
         choices = {tid: revisions[tid] for tid in offers}
         followup: dict[str, Any] = {}
 
