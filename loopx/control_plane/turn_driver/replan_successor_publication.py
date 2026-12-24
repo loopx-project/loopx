@@ -7,9 +7,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
+import stat
 from typing import Any
 
+from ...file_lock import write_json_atomic
 from ...runtime import validate_goal_id_path_segment
 from ..coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
@@ -38,6 +39,7 @@ from .journal_store import TURN_KEY_RE, load_turn_journal, turn_journal_path
 
 STAGED_REPLAN_SUCCESSOR_RESUME_WHEN = "resume_at:9999-12-31T23:59:59Z"
 REPLAN_SUCCESSOR_LOCATOR_SCHEMA_VERSION = "loopx_replan_successor_locator_v0"
+_MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES = 16384
 
 
 def staged_successor_todo_id(settlement_identity: SettlementIdentity) -> str:
@@ -176,12 +178,119 @@ def _active_goal_runtime(
     return True, effective_runtime
 
 
-def _replan_successor_locator_path(runtime_root: Path, *, goal_id: str, todo_id: str) -> Path:
+def _is_reparse_point(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _locator_dir_chain(runtime_root: Path, *, goal_id: str) -> tuple[Path, Path, Path]:
     safe_goal_id = validate_goal_id_path_segment(goal_id)
+    goals_dir = runtime_root / "goals"
+    goal_dir = goals_dir / safe_goal_id
+    return goals_dir, goal_dir, goal_dir / "replan-successors"
+
+
+def _safe_existing_locator_dir(runtime_root: Path, *, goal_id: str) -> Path | None:
+    try:
+        chain = _locator_dir_chain(runtime_root, goal_id=goal_id)
+    except ValueError:
+        return None
+    for directory in chain:
+        try:
+            st = os.lstat(directory)
+        except OSError:
+            return None
+        if _is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+            return None
+    return chain[-1]
+
+
+def _ensure_safe_locator_dir(runtime_root: Path, *, goal_id: str) -> Path:
+    chain = _locator_dir_chain(runtime_root, goal_id=goal_id)
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    for directory in chain:
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            directory.mkdir(exist_ok=True)
+            st = os.lstat(directory)
+        if _is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                "replan successor locator directory must not be a symlink or non-directory"
+            )
+    locator_dir = chain[-1]
+    protect_private_path(locator_dir, directory=True)
+    return locator_dir
+
+
+def _require_regular_locator_leaf(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if _is_reparse_point(st):
+        raise ValueError("replan successor locator path must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("replan successor locator path must be a regular file")
+
+
+def _read_locator_bytes_fail_closed(locator_dir: Path, filename: str) -> bytes | None:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if no_follow:
+        o_directory = getattr(os, "O_DIRECTORY", 0)
+        flags = os.O_RDONLY | no_follow | getattr(os, "O_NONBLOCK", 0)
+        dir_fd: int | None = None
+        fd = -1
+        try:
+            if o_directory and os.open in os.supports_dir_fd:
+                dir_fd = os.open(locator_dir, os.O_RDONLY | o_directory | no_follow)
+                fd = os.open(filename, flags, dir_fd=dir_fd)
+            else:
+                fd = os.open(locator_dir / filename, flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES:
+                return None
+            handle = os.fdopen(fd, "rb")
+            fd = -1
+            with handle:
+                raw = handle.read(_MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES + 1)
+            return None if len(raw) > _MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES else raw
+        except OSError:
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+    path = locator_dir / filename
+    try:
+        linfo = os.lstat(path)
+        if (
+            _is_reparse_point(linfo)
+            or not stat.S_ISREG(linfo.st_mode)
+            or linfo.st_size > _MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES
+        ):
+            return None
+        with open(path, "rb") as handle:
+            finfo = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(finfo.st_mode)
+                or (finfo.st_dev, finfo.st_ino) != (linfo.st_dev, linfo.st_ino)
+                or finfo.st_size > _MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES
+            ):
+                return None
+            raw = handle.read(_MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES + 1)
+        return None if len(raw) > _MAX_REPLAN_SUCCESSOR_LOCATOR_BYTES else raw
+    except OSError:
+        return None
+
+
+def _replan_successor_locator_path(runtime_root: Path, *, goal_id: str, todo_id: str) -> Path:
+    _, _, locator_dir = _locator_dir_chain(runtime_root, goal_id=goal_id)
     safe_todo_id = normalize_todo_id(todo_id)
     if not safe_todo_id:
         raise ValueError("replan successor locator requires a valid todo_id")
-    return runtime_root / "goals" / safe_goal_id / "replan-successors" / f"{safe_todo_id}.json"
+    return locator_dir / f"{safe_todo_id}.json"
 
 
 def save_replan_successor_turn_locator(
@@ -203,44 +312,33 @@ def save_replan_successor_turn_locator(
         or not TURN_KEY_RE.fullmatch(turn_key)
     ):
         raise ValueError("replan successor locator requires a Todo-less replan Turn identity")
+    safe_todo_id = normalize_todo_id(todo_id)
+    if not safe_todo_id:
+        raise ValueError("replan successor locator requires a valid todo_id")
     effective_runtime = _source_runtime_root(
         registry_path=registry_path,
         runtime_root=runtime_root,
         runtime_root_arg=runtime_root_arg,
         goal_id=settlement_identity.goal_id,
     )
-    path = _replan_successor_locator_path(
-        effective_runtime, goal_id=settlement_identity.goal_id, todo_id=todo_id,
+    locator_dir = _ensure_safe_locator_dir(
+        effective_runtime, goal_id=settlement_identity.goal_id,
     )
-    if path.is_symlink():
-        raise ValueError("replan successor locator path must not be a symlink")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    protect_private_path(path.parent, directory=True)
+    path = locator_dir / f"{safe_todo_id}.json"
+    _require_regular_locator_leaf(path)
     payload: dict[str, Any] = {
         "schema_version": REPLAN_SUCCESSOR_LOCATOR_SCHEMA_VERSION,
         "goal_id": settlement_identity.goal_id,
         "agent_id": settlement_identity.agent_id,
-        "todo_id": todo_id,
+        "todo_id": safe_todo_id,
         "turn_key": turn_key,
         "replan_obligation_id": settlement_identity.replan_obligation_id,
         "turn_instance_id": settlement_identity.turn_instance_id,
     }
     if isinstance(requested_outcome_id, str) and requested_outcome_id.strip():
         payload["requested_outcome_id"] = requested_outcome_id.strip()
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        protect_private_path(temporary)
-        handle = os.fdopen(descriptor, "w", encoding="utf-8")
-        descriptor = -1
-        with handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(temporary, path)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
+    write_json_atomic(path, payload, mode=0o600, indent=2, sort_keys=True)
+    protect_private_path(path)
     return path
 
 
@@ -253,17 +351,48 @@ def remove_replan_successor_turn_locator(
     todo_id: str,
 ) -> None:
     """Remove a consumed or superseded successor locator file."""
+    safe_todo_id = normalize_todo_id(todo_id)
+    if not safe_todo_id:
+        return
     effective_runtime = _source_runtime_root(
         registry_path=registry_path,
         runtime_root=runtime_root,
         runtime_root_arg=runtime_root_arg,
         goal_id=goal_id,
     )
-    try:
-        path = _replan_successor_locator_path(effective_runtime, goal_id=goal_id, todo_id=todo_id)
-    except ValueError:
+    locator_dir = _safe_existing_locator_dir(effective_runtime, goal_id=goal_id)
+    if locator_dir is None:
         return
-    path.unlink(missing_ok=True)
+    filename = f"{safe_todo_id}.json"
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    if (
+        no_follow
+        and o_directory
+        and os.lstat in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    ):
+        dir_fd = -1
+        try:
+            dir_fd = os.open(locator_dir, os.O_RDONLY | o_directory | no_follow)
+            st = os.lstat(filename, dir_fd=dir_fd)
+            if _is_reparse_point(st) or not stat.S_ISREG(st.st_mode):
+                return
+            os.unlink(filename, dir_fd=dir_fd)
+        except OSError:
+            return
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
+        return
+    path = locator_dir / filename
+    try:
+        st = os.lstat(path)
+        if _is_reparse_point(st) or not stat.S_ISREG(st.st_mode):
+            return
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
 
 
 def _load_replan_successor_locator_doc(
@@ -273,30 +402,41 @@ def _load_replan_successor_locator_doc(
     todo_id: str,
 ) -> dict[str, Any] | None:
     try:
-        path = _replan_successor_locator_path(runtime_root, goal_id=goal_id, todo_id=todo_id)
+        safe_goal_id = validate_goal_id_path_segment(goal_id)
     except ValueError:
         return None
-    if not path.exists() or path.is_symlink() or not path.is_file():
+    safe_todo_id = normalize_todo_id(todo_id)
+    if not safe_todo_id:
+        return None
+    locator_dir = _safe_existing_locator_dir(runtime_root, goal_id=safe_goal_id)
+    if locator_dir is None:
+        return None
+    raw = _read_locator_bytes_fail_closed(locator_dir, f"{safe_todo_id}.json")
+    if raw is None:
         return None
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(doc, Mapping):
         return None
     turn_key = doc.get("turn_key")
     agent_id = doc.get("agent_id")
     obligation_id = doc.get("replan_obligation_id")
+    turn_instance_id = doc.get("turn_instance_id")
+    requested_outcome_id = doc.get("requested_outcome_id")
     if (
         doc.get("schema_version") != REPLAN_SUCCESSOR_LOCATOR_SCHEMA_VERSION
-        or doc.get("goal_id") != goal_id
-        or doc.get("todo_id") != todo_id
+        or doc.get("goal_id") != safe_goal_id
+        or doc.get("todo_id") != safe_todo_id
         or not isinstance(agent_id, str)
         or not agent_id
         or not isinstance(obligation_id, str)
         or not obligation_id
         or not isinstance(turn_key, str)
         or not TURN_KEY_RE.fullmatch(turn_key)
+        or (turn_instance_id is not None and not isinstance(turn_instance_id, str))
+        or (requested_outcome_id is not None and not isinstance(requested_outcome_id, str))
     ):
         return None
     return dict(doc)
@@ -960,11 +1100,8 @@ def reconcile_settled_replan_successors(
         and (agent_id is None or t.get("claimed_by") == agent_id)
     }
     locator_agent_by_id: dict[str, str] = {}
-    try:
-        locator_dir = effective_runtime / "goals" / validate_goal_id_path_segment(goal_id) / "replan-successors"
-    except ValueError:
-        locator_dir = None
-    if locator_dir is not None and locator_dir.is_dir() and not locator_dir.is_symlink():
+    locator_dir = _safe_existing_locator_dir(effective_runtime, goal_id=goal_id)
+    if locator_dir is not None:
         for loc_file in sorted(locator_dir.glob("*.json")):
             if loc_file.is_symlink() or not loc_file.is_file():
                 continue
