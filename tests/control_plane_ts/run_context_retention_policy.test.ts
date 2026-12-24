@@ -178,3 +178,21 @@ test("runtime.run_context_retention.project handler dispatches cleanly and fails
     EffectRuntimeRequestError,
   );
 });
+
+test("retained vision projection strips unrelated fields and preserves absent slots", () => {
+  const project = (runs: unknown[]) => evaluateRunContextRetentionPolicy({
+    schema_version: RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
+    operation: "compact_semantic_visions",
+    runs,
+  });
+  assert.deepEqual(project([
+    { agent_vision: { agent_id: "a", secret_detail: "omit" }, note: "omit" },
+    { vision_checkpoint: { satisfied: false, delivery_boundary: "semantic_closeout" } },
+    { agent_vision: {}, vision_checkpoint: null },
+  ]).runs, [
+    { agent_vision: { agent_id: "a" } },
+    { vision_checkpoint: { satisfied: false } },
+    {},
+  ]);
+  assert.throws(() => project([{}, null]), EffectRuntimeRequestError);
+});
