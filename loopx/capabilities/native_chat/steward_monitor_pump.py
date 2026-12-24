@@ -536,7 +536,7 @@ def _process_managed_session(
     failures: dict[str, tuple[int, str]],
     witnesses: dict[str, _WitnessRecord],
     changed: list[dict[str, object]],
-    cancelled: Callable[[], bool] = lambda: False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
     from .steward_managed_mode import ManagedContinuationPaused, ManagedSessionTurn
 
@@ -599,7 +599,7 @@ def _process_managed_session(
 
         cache.pop(deferred, None)
         try:
-            accepted = advance_idle_session(service, request["actor"], cancelled=cancelled)
+            accepted = advance_idle_session(service, request["actor"], cancelled=cancelled) if cancelled is not None else advance_idle_session(service, request["actor"])
             wctx.clear(goal_fail_key)
             if accepted is not None:
                 launching.add(launch_resource(controller.store, session))
@@ -653,17 +653,15 @@ def _process_managed_session(
 
 
 def pump_steward_monitors(
-    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] | None = None,
 ) -> list[dict[str, object]]:
     """One cheap frontier check in the existing host; never consume messages."""
     from ...chat.runtime import ChatTurnAcceptanceUnavailableError
-    if controller.closed.is_set() or cancelled():
+    if controller.closed.is_set() or (cancelled is not None and cancelled()):
         return []
     changed = pump_managed_session_monitors(controller, cancelled=cancelled)
     try:
-        bindings: _BindingsReaderProtocol | None = getattr(
-            getattr(controller, "project_contexts", None), "conversation_bindings", None
-        )
+        bindings: _BindingsReaderProtocol | None = getattr(getattr(controller, "project_contexts", None), "conversation_bindings", None)
         binding_rows = bindings.read().get("bindings") if bindings is not None else []
         if not binding_rows or not isinstance(binding_rows, Sequence) or isinstance(binding_rows, (str, bytes)):
             return changed
@@ -677,7 +675,7 @@ def pump_steward_monitors(
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
     fg_checked: dict[str, bool] = _ensure_dict_cache(controller, "_steward_monitor_fg_idle_checked")
     for binding in binding_rows:
-        if cancelled():
+        if cancelled is not None and cancelled():
             break
         if not isinstance(binding, Mapping):
             continue
@@ -702,7 +700,7 @@ def pump_steward_monitors(
 
 
 def pump_managed_session_monitors(
-    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] | None = None,
 ) -> list[dict[str, object]]:
     """Advance enrolled Goals and explicit session watches on the existing host."""
     from ...chat.runtime import ChatTurnAcceptanceUnavailableError
@@ -715,7 +713,7 @@ def pump_managed_session_monitors(
     prioritize_deferred(sessions, cache)
     launching = launching_resources(controller.store, sessions, hold_seconds=2 * _DEFAULT_POLL_INTERVAL_SECONDS)
     for session in sessions:
-        if cancelled():
+        if cancelled is not None and cancelled():
             break
         raw_session_id = session.get("session_id") if isinstance(session, Mapping) else None
         raw_goal_id = session.get("goal_id") if isinstance(session, Mapping) else None
@@ -732,16 +730,10 @@ def pump_managed_session_monitors(
             # A draining peer still owns live Inbox delivery and recovery.
             # Defer only its Session, before recording any admission evidence.
             with session_owner(controller, session_id):
-                _process_managed_session(controller, session, launching=launching,
-                                         cache=cache, failures=failures, witnesses=witnesses,
-                                         changed=changed, cancelled=cancelled)
+                _process_managed_session(controller, session, launching=launching, cache=cache, failures=failures, witnesses=witnesses, changed=changed, cancelled=cancelled)
             wctx.clear(admit_fail_key)
         except ChatTurnAcceptanceUnavailableError:
-            reconcile_draining_peer_inbox(
-                controller,
-                session,
-                _ensure_dict_cache(controller, "_managed_inbox_live_observations"),
-            )
+            reconcile_draining_peer_inbox(controller, session, _ensure_dict_cache(controller, "_managed_inbox_live_observations"))
             continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             if session_id and session.get("continue_goal") is True:

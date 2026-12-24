@@ -201,6 +201,7 @@ def test_cli_lane_closeout_preserves_peer_frontier(
 ) -> None:
     from loopx.control_plane import effect_runtime
 
+    monkeypatch.chdir(tmp_path)
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     state_file = tmp_path / "ACTIVE_GOAL_STATE.md"
     peer_status = "open" if peer_open else "done no_followup=true completion_continuation=no_followup"

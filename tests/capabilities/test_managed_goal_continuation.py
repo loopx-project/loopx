@@ -2573,7 +2573,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
 
     collect_calls = 0
     admission_calls = 0
-    observed_status_ids: list[int] = []
+    observed_statuses: list[dict[str, object]] = []
 
     def fake_collect_status(**_kwargs):
         nonlocal collect_calls
@@ -2586,7 +2586,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
         return {"reuse_fresh_canonical_snapshot": False}
 
     def fake_build_decision(status, **kwargs):
-        observed_status_ids.append(id(status))
+        observed_statuses.append(status)
         # Mutate the passed status dict to ensure callers get an isolated copy.
         status["goals"][0]["runs"].append(kwargs["requested_action_todo_id"])
         return {
@@ -2632,7 +2632,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     assert admission_calls == 1
     assert first is not None and first["seen_runs"] == ["todo-1"]
     assert second is not None and second["seen_runs"] == ["todo-2"]
-    assert observed_status_ids[0] != observed_status_ids[1]
+    assert observed_statuses[0] is not observed_statuses[1]
 
 
 def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypatch) -> None:
