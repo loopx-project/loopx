@@ -16,7 +16,7 @@ import {
   type JsonObject,
 } from "../runtime_decode.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
-import { ids as extractTodoIds } from "../todos/read_codec.ts";
+import { id as normalizeTodoId, ids as extractTodoIds } from "../todos/read_codec.ts";
 
 export const AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA =
   "agent_evidence_history_policy_request_v0";
@@ -31,6 +31,7 @@ const AGENT_EVIDENCE_HISTORY_OPERATIONS = [
   "read_receipt",
   "project_read_receipts",
   "build_evidence_log",
+  "build_evidence_logs_batch",
 ] as const;
 
 const ROLLOUT_STRING_FIELDS = [
@@ -287,7 +288,12 @@ function runMentionsTodo(run: JsonObject, todoId: string): boolean {
     run.raw_recommended_action ?? run.recommended_action,
     run.raw_health_check ?? run.health_check,
   ]) {
-    if (extractTodoIds(needle).includes(todoId)) return true;
+    if (
+      normalizeTodoId(needle) === todoId ||
+      extractTodoIds(needle).includes(todoId)
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -537,6 +543,30 @@ export function buildAgentScopedEvidenceLog(rawParams: JsonObject): JsonObject {
   };
 }
 
+export function buildAgentScopedEvidenceLogsBatch(
+  rawParams: JsonObject,
+): JsonObject {
+  const rawAgentIds = rawParams.agent_ids;
+  if (!Array.isArray(rawAgentIds)) {
+    throw new EffectRuntimeRequestError("agent_ids must be an array");
+  }
+  const logsByAgent: JsonObject = {};
+  for (const rawAgentId of rawAgentIds) {
+    const safeAgentId = nonEmptyString(rawAgentId);
+    if (!safeAgentId) {
+      throw new EffectRuntimeRequestError("agent_id is required");
+    }
+    if (Object.prototype.hasOwnProperty.call(logsByAgent, safeAgentId)) {
+      continue;
+    }
+    logsByAgent[safeAgentId] = buildAgentScopedEvidenceLog({
+      ...rawParams,
+      agent_id: safeAgentId,
+    });
+  }
+  return logsByAgent;
+}
+
 export function evaluateAgentEvidenceHistoryPolicy(
   rawRequest: unknown,
 ): JsonObject {
@@ -555,7 +585,7 @@ export function evaluateAgentEvidenceHistoryPolicy(
     request.operation,
     AGENT_EVIDENCE_HISTORY_OPERATIONS,
     "operation",
-    "operation must be read_receipt, project_read_receipts, or build_evidence_log",
+    "operation must be read_receipt, project_read_receipts, build_evidence_log, or build_evidence_logs_batch",
   );
   if (operation === "read_receipt") {
     const event = requireJsonObject(request.event, "event");
@@ -580,6 +610,13 @@ export function evaluateAgentEvidenceHistoryPolicy(
       schema_version: AGENT_EVIDENCE_HISTORY_POLICY_RESULT_SCHEMA,
       operation,
       receipts: projectEvidenceLogReadReceipts(events, rawLimit),
+    };
+  }
+  if (operation === "build_evidence_logs_batch") {
+    return {
+      schema_version: AGENT_EVIDENCE_HISTORY_POLICY_RESULT_SCHEMA,
+      operation,
+      logs_by_agent: buildAgentScopedEvidenceLogsBatch(request),
     };
   }
   return {
