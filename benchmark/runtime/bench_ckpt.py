@@ -204,6 +204,10 @@ def compute_frozen_judge_digest(
                     cand = ws_cand
                 elif ext_cand.is_file() and not ext_cand.is_symlink():
                     cand = ext_cand
+                else:
+                    # Relative scorer tokens not found under either archive root must not fall back
+                    # to the caller's process CWD, or verification from another directory will drift.
+                    continue
             if cand.is_file() and not cand.is_symlink():
                 if idx == 0:
                     # System executables (e.g. @PYTHON or /usr/bin/env) outside both archive roots are

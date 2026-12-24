@@ -619,3 +619,47 @@ def test_frozen_judge_digest_hashes_direct_executable_script_in_argv0(tmp_path: 
     )
     assert pack_2["score"] == pytest.approx(2.0)
     assert pack_2["frozen_judge_digest"] != pack_1["frozen_judge_digest"]
+
+
+def test_frozen_judge_digest_ignores_cwd_shadow_file_for_relative_scorer_argument(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx = _build_fixture(tmp_path, score_value=1.0)
+    pack_cwd = tmp_path.resolve() / "pack_cwd"
+    verify_cwd = tmp_path.resolve() / "verify_cwd"
+    pack_cwd.mkdir()
+    verify_cwd.mkdir()
+    # Ordinary non-path scorer arg "default" does not exist in workspace or external_state,
+    # while a colliding regular file named "default" exists only in the caller's pack CWD.
+    (pack_cwd / "default").write_text("unrelated caller cwd file\n", encoding="utf-8")
+
+    scorer_argv = [*fx["scorer_argv"], "default"]
+    checkpoint = tmp_path.resolve() / "bundle_cwd_invariant"
+
+    monkeypatch.chdir(pack_cwd)
+    sealed = pack_bench_ckpt(
+        destination=checkpoint,
+        task_id="cwd_invariant_judge_test",
+        stage="mid",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=scorer_argv,
+    )
+
+    # Verifying from a completely empty working directory MUST NOT hit frozen_judge_drift_detected.
+    monkeypatch.chdir(verify_cwd)
+    verified = verify_bench_ckpt(checkpoint)
+    assert verified["ok"] is True
+    assert verified["frozen_judge_digest"] == sealed["frozen_judge_digest"]
+    qual = qualify_local_bench_ckpt(
+        checkpoint_root=checkpoint,
+        expected_sha256=sealed["checkpoint_sha256"],
+        output_dir=tmp_path.resolve() / "qual_cwd",
+    )
+    assert qual["passed"] is True
+    assert qual["frozen_judge_verified"] is True
+    assert qual["frozen_judge_digest"] == sealed["frozen_judge_digest"]
