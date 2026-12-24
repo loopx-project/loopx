@@ -1053,7 +1053,8 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const retained = request.bound_work_todo_id;
   if (choice && (!onlyPeriodic(obligation) || typeof retained !== "string" || !retained ||
       choice.reference_obligation_id !== obligation.obligation_id ||
-      choice.reference_context_id !== context.context_id)) {
+      typeof context.context_id !== "string" || !context.context_id ||
+      (strideDecision && choice.reference_context_id !== strideDecision.reference_context_id))) {
     throw new EffectRuntimeRequestError("periodic_review requires the current periodic-only Todo guard and review context");
   }
   const continueWork = choice?.review === false;
@@ -1081,10 +1082,20 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       !strings(vision.todo_delta).includes("retain:" + retained))) {
     throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
   }
+  // Establish the first required baseline against the current evidence. Existing
+  // Vision reviews retain their admitted obligation across shared-pool changes.
+  const initialVision = freshPath && typeof context.context_id === "string" &&
+    kinds.includes("required_agent_vision_missing");
+  const requiresCurrentContext = requiredStrideReview || selectedComparison || hasMetaGoal || initialVision;
+  // A refinement can change the basis during this very writeback. Both
+  // periodic choices need the same current facts, even without a stride.
+  const reviewedContext = choice?.reference_context_id ??
+    (requiresCurrentContext ? strideDecision?.reference_context_id : undefined);
+  const reviewContextChanged = reviewedContext !== undefined && reviewedContext !== context.context_id;
   // Missing provenance is a recoverable review decision, not malformed input.
   const previous = object(follow.previous_decision);
   const replay = object(request.stride_review_evidence);
-  const unsupportedRepeat = continueWork && previous.todo_id === retained &&
+  const unsupportedRepeat = continueWork && !reviewContextChanged && previous.todo_id === retained &&
     ["continue", "no_change"].includes(String(object(previous.path_delta).outcome)) &&
     (replay.previous_decision_ref !== previous.evidence_ref || replay.continuation_todo_id !== retained ||
      typeof replay.evidence_ref !== "string" || !strings(path.evidence_refs).includes(replay.evidence_ref));
@@ -1094,12 +1105,6 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);
   const staleStride = !!strideDecision &&
     strideDecision.reference_obligation_id !== obligation.obligation_id;
-  // Establish the first required baseline against the current evidence. Existing
-  // Vision reviews retain their admitted obligation across shared-pool changes.
-  const initialVision = freshPath && typeof context.context_id === "string" &&
-    kinds.includes("required_agent_vision_missing");
-  const requiresCurrentContext = requiredStrideReview || selectedComparison || hasMetaGoal || initialVision;
-  const reviewContextChanged = !!strideDecision && requiresCurrentContext && strideDecision.reference_context_id !== context.context_id;
   // A review of the same binding must account for its own followthrough.
   // Adding plan entries cannot transfer that duty to another retained Todo.
   // Explicit route changes and reviews without a work binding keep plan scope.
@@ -1115,12 +1120,11 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const replayAdmission = !requiresCurrentContext && kinds.includes(INCOMING_DELEGATION_REVIEW_KIND) &&
     !explore.result_pages && admission.revision && explore.revision === admission.revision &&
     explore.revision !== object(context.explore_basis).revision;
-  const reviewMismatch = strideDecision
-    ? reviewContextChanged
-      ? "Stride decision references a different review context. Read the returned context_recovery before retrying the original writeback."
-      : strideReviewMismatch(strideDecision, replayAdmission ? {...context, explore_basis: admission} : context,
-        request.stride_review_evidence, vision.todo_delta, continuingTodo)
-    : null;
+  const reviewMismatch = reviewContextChanged
+    ? (choice ? "periodic_review" : "Stride decision") +
+      " references a different review context. Read the returned context_recovery before retrying the original writeback."
+    : strideDecision ? strideReviewMismatch(strideDecision, replayAdmission ? {...context, explore_basis: admission} : context,
+        request.stride_review_evidence, vision.todo_delta, continuingTodo) : null;
   let outcomes = strings(observation.delta_kinds);
   if (outcomes.some(value => (CAPABILITY_OUTCOMES as readonly string[]).includes(value))) {
     throw new EffectRuntimeRequestError("capability evidence must be qualified by its owning capability, not generic progress");
@@ -1153,7 +1157,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   }
   const satisfying = repeatWithoutReview || inconsistentTerminal || ((requiredStrideReview || hasMetaGoal) && (missingStride || missingStridePath || staleStride || reviewMismatch))
     || (selectedComparison && (staleStride || reviewMismatch))
-    || unsupportedRepeat
+    || unsupportedRepeat || (choice && reviewContextChanged)
     ? [] : outcomes.filter(outcome => required.includes(outcome as SemanticOutcome));
   const emptyFrontierRefused = emptyAdvancementFrontier && !satisfying.length && !inconsistentTerminal;
   const replayRefused = (replayed || knownBlocker) && !satisfying.length && !inconsistentTerminal;
@@ -1168,7 +1172,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     // guard, change its Turn/Todo binding, or retry an unchanged proposal.
     ...(reviewContextChanged && !staleStride && !missingStride && !missingStridePath && !satisfying.length ? {
       context_recovery: {
-        received_context_id: strideDecision!.reference_context_id,
+        received_context_id: reviewedContext,
         replan_context: structuredClone(context),
         stride_control: strideControlContract(context, obligation.obligation_id),
         instruction: "The exact current review basis is available for progressive reading. Read the applicable Goal, acceptance, constraints, " +

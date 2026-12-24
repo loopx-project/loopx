@@ -327,6 +327,9 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
             path.write_text(json.dumps({**vision, "periodic_review": stale}))
             rc, refused = _run_cli(registry, runtime, *refresh, cwd=project)
             assert rc == 1 and "periodic_review" in str(refused), refused
+            assert refused["replan_transition"]["host_action"] == "read_current_replan_context"
+            assert refused["replan_transition"]["reason_code"] == "stride_review_basis_mismatch"
+            assert _classification_count(runtime, "quota_slot_spent") == 1
             assert _classification_count(runtime, "quota_slot_spent") == 1
         if entry != "continue":
             vision["stride_decision"] = selected["replan_action_packet"]["stride_control"]["minimal_example"]
