@@ -1182,29 +1182,39 @@ def advance_idle_session(
         if not rows:
             record_check(service.controller, session, "waiting", **drift_facts)
             return None
-    def idle_delegation_replan(*, require_pending: bool = False) -> dict[str, Any] | None:
+    def idle_delegation_replan(
+        *, require_pending: bool = False, fail_if_unwaited: bool = False,
+    ) -> dict[str, Any] | None:
         from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
 
         revision = pending_delegation_revision(guard, agent) if has_wait else None
         if require_pending and not revision:
-            return None
-        digest = advancement_snapshot_digest(all_todos, agent) if revision else None
-        evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
-        if not evidence:
-            review = material_review(guard)
-            if review is not None:
-                return review
-            if (
-                has_user_action_stop and had_open_rows
-                and getattr(service.controller, "registry_path", None) is not None
-                and guard.get("should_run") is True
-                and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
-            ):
-                bypass_digest = advancement_snapshot_digest(all_todos, agent)
-                if bypass_digest:
-                    return _submit_idle_replan(service, actor, bypass_digest=bypass_digest, observed=observed)
-            return None
-        return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+            replan = None
+        else:
+            digest = advancement_snapshot_digest(all_todos, agent) if revision else None
+            evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
+            if evidence:
+                replan = _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+            else:
+                replan = material_review(guard)
+                if (
+                    replan is None
+                    and has_user_action_stop and had_open_rows
+                    and getattr(service.controller, "registry_path", None) is not None
+                    and guard.get("should_run") is True
+                    and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+                ):
+                    bypass_digest = advancement_snapshot_digest(all_todos, agent)
+                    if bypass_digest:
+                        replan = _submit_idle_replan(service, actor, bypass_digest=bypass_digest, observed=observed)
+        if (
+            replan is None
+            and fail_if_unwaited
+            and not has_wait
+            and _observations(service.controller).get(session, {}).get("state") == "eligible"
+        ):
+            record_check(service.controller, session, "admission_failed", **drift_facts)
+        return replan
 
     # Resolve each slot once. A narrower choice reuses these exact offers.
     offers: dict[str, str] = {}
@@ -1230,7 +1240,7 @@ def advance_idle_session(
             break
         offers[tid] = candidate
     if not offers:
-        return idle_delegation_replan()
+        return idle_delegation_replan(fail_if_unwaited=bool(rows))
 
     while len(offers) > 1:
         if cancelled():
@@ -1258,7 +1268,7 @@ def advance_idle_session(
             break
         retained = followup.get("exclude_todo_id")
         if retained not in offers:
-            return idle_delegation_replan(require_pending=True)
+            return idle_delegation_replan(require_pending=True, fail_if_unwaited=True)
         del offers[retained]
     else:
         choices = None
