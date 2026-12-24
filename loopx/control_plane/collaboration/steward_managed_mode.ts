@@ -704,7 +704,7 @@ function selectionRetry(session: JsonObject, request: JsonObject, prior: JsonObj
       || source.origin !== "native_loopx" || source.client_turn_id !== "managed." + instance.slice("managed-session.".length)
       || end === null || start === null || end >= start) return false;
   const original = {...request, turn_instance_id: instance};
-  if (source.response !== undefined) {
+  if (source.response != null) {
     const result = jsonObject(jsonObject(source.response)?.native_loopx);
     const choice = jsonObject(result?.agent_selection), effects = jsonObject(result?.effects);
     const actor = jsonObject(request.actor), choices = jsonObject(request.advancement_choices);
