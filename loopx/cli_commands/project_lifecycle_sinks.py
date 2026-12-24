@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import importlib as _importlib
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,7 @@ def _resolve(name: str) -> Any:
     if name in globals():
         return globals()[name]
     module_name, attr_name = _LAZY_IMPORTS[name]
-    return getattr(import_module(module_name, __package__), attr_name)
+    return getattr(_importlib.import_module(module_name, __package__), attr_name)
 
 
 def __getattr__(name: str) -> Any:
