@@ -786,3 +786,17 @@ test('briefing fields, live metric bindings and banner tones have identical clos
     check(type, { title, items: [item], props: { items: [] } }, false);
   }
 });
+
+test('goal surfaces keep registry evidence when explicit authority sources are omitted or empty', () => {
+  const docRegistry = { items: [{ id: 'guide', title: 'Guide' }] };
+  for (const detail of [
+    { doc_registry: docRegistry },
+    { authority_sources: [], doc_registry: docRegistry },
+  ]) {
+    const model = loops.buildGoalSurfaceDataModel('authority-registry', { goal_id: 'authority-registry', ...detail });
+    assert.equal(model.evidence.filter(item => item.id === 'guide').length, 1);
+    const surface = synthesizeGoalSurface('authority-registry', 'explore', model);
+    assert.equal(surface.components.find(component => component.id === 'ev')?.type, 'EvidenceList');
+    assert.equal(validateA2UISurface(surface).ok, true);
+  }
+});

@@ -2115,9 +2115,15 @@ function normalizeGoalDetail(goalId: string, raw: unknown): Record<string, unkno
     table: coerceTable(merged.table),
     hypotheses: Array.isArray(merged.hypotheses) ? merged.hypotheses.filter(isRecord).map(coerceHypothesis).filter((item): item is GoalHypothesis => item !== null) : undefined,
     memory: Array.isArray(merged.memory) ? merged.memory : undefined,
-    authoritySources: coerceAuthoritySources(
-      merged.authority_sources ?? merged.authoritySources ?? goal.authority_sources ?? merged.doc_registry ?? merged.external_evidence,
-    ),
+    authoritySources: coerceAuthoritySources([
+      // Keep explicit sources first, but never let an empty collection short-circuit the
+      // registry/secondary fallbacks. All candidates are merged and de-duplicated in order.
+      merged.authority_sources,
+      merged.authoritySources,
+      goal.authority_sources,
+      merged.doc_registry,
+      merged.external_evidence,
+    ]),
   };
 }
 
@@ -2151,54 +2157,122 @@ function optionalHttpUrl(value: unknown): string | undefined {
   }
 }
 
-function coerceAuthoritySources(raw: unknown): GoalEvidence[] | undefined {
-  const list = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.sources) ? raw.sources
-    : isRecord(raw) && Array.isArray(raw.items) ? raw.items : null;
-  if (!list || !list.length) return undefined;
+const INACTIVE_AUTHORITY_STATUSES = new Set(['retired', 'archived', 'deleted', 'inactive', 'disabled']);
+
+function authoritySourceEntries(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (!isRecord(raw)) return [];
+  // Some payloads expose both aliases; an empty `sources` array must not hide `items`.
+  return [
+    ...(Array.isArray(raw.sources) ? raw.sources : []),
+    ...(Array.isArray(raw.items) ? raw.items : []),
+  ];
+}
+
+function authorityEntryIsInactive(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  const status = boundedString(entry.status ?? entry.state ?? entry.lifecycle_status, 80)?.toLowerCase();
+  if (status && INACTIVE_AUTHORITY_STATUSES.has(status)) return true;
+  return entry.retired === true || entry.archived === true || entry.deleted === true
+    || entry.inactive === true || entry.active === false || entry.enabled === false;
+}
+
+/** Stable identity aliases used to merge the same document across source collections. */
+function authorityEntryKeys(entry: unknown): string[] {
+  if (typeof entry === 'string') {
+    const value = boundedString(entry, 300);
+    if (!value) return [];
+    const url = optionalHttpUrl(value);
+    return [url ? `url:${url}` : `title:${value.toLowerCase()}`];
+  }
+  if (!isRecord(entry)) return [];
+  const keys: string[] = [];
+  const id = boundedString(entry.id ?? entry.source_id, 120);
+  if (id) keys.push(`id:${id}`);
+  const url = optionalHttpUrl(entry.url ?? entry.uri ?? entry.href);
+  if (url) keys.push(`url:${url}`);
+  const path = boundedString(entry.path, 500);
+  if (path) keys.push(`path:${path}`);
+  if (!keys.length) {
+    const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id, 300);
+    if (title) keys.push(`title:${title.toLowerCase()}`);
+  }
+  return keys;
+}
+
+function coerceAuthoritySource(entry: unknown, index: number): GoalEvidence | null {
+  if (typeof entry === 'string') {
+    const url = optionalHttpUrl(entry);
+    const label = boundedString(entry, 300);
+    if (!label) return null;
+    return {
+      id: `auth-${index + 1}`,
+      source: 'doc-registry',
+      severity: 'low',
+      evidenceLevel: 'observed',
+      category: 'doc_registry',
+      title: url ? new URL(url).hostname : label,
+      detail: label,
+      ...(url ? { url } : {}),
+    };
+  }
+  if (!isRecord(entry) || authorityEntryIsInactive(entry)) return null;
+  const url = optionalHttpUrl(entry.url ?? entry.uri ?? entry.href);
+  const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id, 300)
+    ?? (url ? new URL(url).hostname : undefined);
+  if (!title) return null;
+  const source = boundedString(entry.source ?? entry.provider ?? entry.origin ?? entry.kind, 120) ?? 'doc-registry';
+  const detail = boundedString(entry.summary ?? entry.detail ?? entry.description ?? entry.notes, 1000) ?? title;
+  const observedAt = boundedString(entry.observedAt ?? entry.observed_at ?? entry.updated_at ?? entry.updatedAt ?? entry.verified_at, 80);
+  const evidenceLevel = coerceEvidenceLevel(entry.evidenceLevel ?? entry.evidence_level ?? entry.trust_level ?? entry.authority_tier)
+    ?? (entry.primary === true || entry.verified === true ? 'verified' : 'observed');
+  const category = coerceEvidenceCategory(entry.category ?? entry.source_kind ?? entry.kind) ?? 'doc_registry';
+  const severity: EvidenceSeverity = entry.severity === 'high' || entry.severity === 'medium' || entry.severity === 'low' ? entry.severity : 'low';
+  return {
+    id: boundedString(entry.id ?? entry.source_id, 120) ?? `auth-${index + 1}`,
+    source,
+    severity,
+    evidenceLevel,
+    category,
+    title,
+    detail,
+    ...(observedAt ? { observedAt } : {}),
+    ...(url ? { url } : {}),
+  };
+}
+
+function coerceAuthoritySources(candidates: readonly unknown[]): GoalEvidence[] | undefined {
+  const entries = candidates.flatMap(authoritySourceEntries);
+  if (!entries.length) return undefined;
+
+  // A retired/inactive/deleted identity stays suppressed if another collection carries a stale
+  // active copy. Aliases from a matched entry are propagated so a later URL/id variant cannot
+  // resurrect it either.
+  const blocked = new Set<string>();
+  for (const entry of entries) {
+    if (!authorityEntryIsInactive(entry)) continue;
+    for (const key of authorityEntryKeys(entry)) blocked.add(key);
+  }
+
+  const seen = new Set<string>();
   const out: GoalEvidence[] = [];
-  for (const [index, entry] of list.entries()) {
+  for (const entry of entries) {
     if (out.length >= MAX_EVIDENCE) break;
-    if (typeof entry === 'string') {
-      const url = optionalHttpUrl(entry);
-      const label = boundedString(entry, 300);
-      if (!label) continue;
-      out.push({
-        id: `auth-${index + 1}`,
-        source: 'doc-registry',
-        severity: 'low',
-        evidenceLevel: 'observed',
-        category: 'doc_registry',
-        title: url ? new URL(url).hostname : label,
-        detail: label,
-        ...(url ? { url } : {}),
-      });
+    if (authorityEntryIsInactive(entry)) continue;
+    const keys = authorityEntryKeys(entry);
+    if (keys.some(key => blocked.has(key))) {
+      for (const key of keys) blocked.add(key);
       continue;
     }
-    if (!isRecord(entry)) continue;
-    const status = typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : '';
-    if (status === 'retired' || status === 'archived' || status === 'deleted') continue;
-    const url = optionalHttpUrl(entry.url ?? entry.uri ?? entry.href);
-    const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id, 300)
-      ?? (url ? new URL(url).hostname : undefined);
-    if (!title) continue;
-    const source = boundedString(entry.source ?? entry.provider ?? entry.origin ?? entry.kind, 120) ?? 'doc-registry';
-    const detail = boundedString(entry.summary ?? entry.detail ?? entry.description ?? entry.notes, 1000) ?? title;
-    const observedAt = boundedString(entry.observedAt ?? entry.observed_at ?? entry.updated_at ?? entry.updatedAt ?? entry.verified_at, 80);
-    const evidenceLevel = coerceEvidenceLevel(entry.evidenceLevel ?? entry.evidence_level ?? entry.trust_level ?? entry.authority_tier)
-      ?? (entry.primary === true || entry.verified === true ? 'verified' : 'observed');
-    const category = coerceEvidenceCategory(entry.category ?? entry.source_kind ?? entry.kind) ?? 'doc_registry';
-    const severity: EvidenceSeverity = entry.severity === 'high' || entry.severity === 'medium' || entry.severity === 'low' ? entry.severity : 'low';
-    out.push({
-      id: boundedString(entry.id ?? entry.source_id, 120) ?? `auth-${index + 1}`,
-      source,
-      severity,
-      evidenceLevel,
-      category,
-      title,
-      detail,
-      ...(observedAt ? { observedAt } : {}),
-      ...(url ? { url } : {}),
-    });
+    if (keys.some(key => seen.has(key))) {
+      // Preserve all aliases from duplicate entries as well; first source wins for presentation.
+      for (const key of keys) seen.add(key);
+      continue;
+    }
+    const item = coerceAuthoritySource(entry, out.length);
+    if (!item) continue;
+    for (const key of keys) seen.add(key);
+    out.push(item);
   }
   return out.length ? out : undefined;
 }

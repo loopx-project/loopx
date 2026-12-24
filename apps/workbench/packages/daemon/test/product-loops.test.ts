@@ -1429,3 +1429,67 @@ test('ingestSignal and buildGoalSurfaceDataModel project evidenceLevel, category
   assert.ok(unsafeDoc);
   assert.equal(unsafeDoc!.url, undefined, 'javascript: URLs must be rejected');
 });
+
+test('authority source collection skips empty candidates, merges by priority, dedupes identities, and bounds output', () => {
+  const h = harness();
+  const evidenceFor = (detail: Record<string, unknown>) => h.service
+    .buildGoalSurfaceDataModel('goal-1', { goal_id: 'goal-1', ...detail }).evidence;
+  const registry = {
+    items: [
+      { id: 'guide', title: 'Guide', summary: 'Registry guide' },
+      { id: 'registry-only', title: 'Registry Only', summary: 'Supplements explicit sources' },
+    ],
+  };
+
+  const omitted = evidenceFor({ doc_registry: registry });
+  assert.equal(omitted.find(item => item.id === 'guide')?.title, 'Guide');
+
+  const emptyExplicit = evidenceFor({
+    authority_sources: [],
+    authoritySources: { sources: [] },
+    goal: { authority_sources: [] },
+    doc_registry: registry,
+  });
+  assert.equal(emptyExplicit.filter(item => item.id === 'guide').length, 1,
+    'empty explicit collections must not hide doc_registry items');
+
+  const emptyRegistry = evidenceFor({
+    authority_sources: [],
+    doc_registry: { items: [] },
+    external_evidence: { items: [{ id: 'external-guide', title: 'External Guide' }] },
+  });
+  assert.equal(emptyRegistry.find(item => item.id === 'external-guide')?.title, 'External Guide',
+    'an empty doc_registry must not hide secondary evidence');
+
+  const mixed = evidenceFor({
+    authority_sources: [
+      { id: 'guide', title: 'Explicit Guide', summary: 'Explicit source wins', primary: true },
+      { id: 'guide', title: 'Duplicate Explicit Guide' },
+      { id: 'retired-shared', title: 'Stale active copy' },
+    ],
+    doc_registry: {
+      items: [
+        { id: 'guide', title: 'Registry Guide', summary: 'Duplicate from registry' },
+        { id: 'registry-only', title: 'Registry Only' },
+        { id: 'retired-shared', title: 'Retired shared copy', status: 'retired' },
+        { id: 'inactive-doc', title: 'Inactive doc', status: 'inactive' },
+        { id: 'deleted-doc', title: 'Deleted doc', status: 'deleted' },
+        { id: 'archived-doc', title: 'Archived doc', status: 'archived' },
+        ...Array.from({ length: 60 }, (_, index) => ({ id: `registry-${index}`, title: `Registry ${index}` })),
+      ],
+    },
+  });
+
+  assert.equal(mixed.length, 40, 'merged authority evidence is bounded at the existing evidence limit');
+  assert.equal(mixed[0]?.id, 'guide');
+  assert.equal(mixed[0]?.title, 'Explicit Guide', 'first explicit source wins over registry duplicates');
+  assert.equal(mixed.filter(item => item.id === 'guide').length, 1);
+  assert.equal(mixed.filter(item => item.id === 'registry-only').length, 1,
+    'registry entries supplement non-empty explicit sources');
+  assert.ok(mixed.findIndex(item => item.id === 'registry-only') > 0);
+  for (const id of ['retired-shared', 'inactive-doc', 'deleted-doc', 'archived-doc']) {
+    assert.equal(mixed.some(item => item.id === id), false, `${id} must stay excluded across sources`);
+  }
+  const identities = mixed.map(item => item.id ?? `${item.source}\0${item.title}\0${item.detail}`);
+  assert.equal(new Set(identities).size, identities.length, 'duplicate identities appear only once');
+});
