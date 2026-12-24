@@ -206,6 +206,7 @@ def qualify_vision_replan_and_completion(
             goal_id=read_goal_id,
             agent_id=read_agent_id,
             review_pages=explore_review.get("result_pages"),
+            review_admitted_at=settlement_readback.admission_recorded_at if settlement_readback else None,
             preferred_yardstick_todo_id=settlement_identity.todo_id if settlement_identity else None,
         )
 

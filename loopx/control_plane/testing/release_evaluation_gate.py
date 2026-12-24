@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -110,7 +111,13 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, object]:
 def _as_float(value: object, *, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field} must be a number")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{field} must be a finite number")
+    return number
 
 
 def _as_optional_float(value: object, *, field: str) -> float | None:
@@ -607,7 +614,7 @@ def _validate_domain_map(
     computed_total = round(
         sum(normalized[did] * weights[did] for did in _EXPECTED_DOMAIN_IDS), 1
     )
-    if abs(computed_total - reported_total) > 0.1:
+    if computed_total != reported_total:
         issues.append(
             f"{label}_weighted_total_mismatch:expected_{computed_total}_got_{reported_total}"
         )
@@ -667,6 +674,8 @@ def _validate_battlelines(
         if bid in seen_scores:
             issues.append(f"duplicate_battleline:{bid}")
             continue
+        if line.get("domain_id") != spec.battleline_meta[bid][0]:
+            issues.append(f"battleline_domain_mismatch:{bid}")
         dims = _as_mapping(line.get("dimensions"), field=f"battlelines.{bid}.dimensions")
         dim_values = {
             key: _as_float(dims.get(key), field=f"battlelines.{bid}.dimensions.{key}")
@@ -677,7 +686,7 @@ def _validate_battlelines(
                 issues.append(f"dimension_out_of_range:{bid}:{key}")
         score = _as_float(line.get("score"), field=f"battlelines.{bid}.score")
         expected_score = round(sum(dim_values.values()), 1)
-        if abs(expected_score - score) > 0.1:
+        if expected_score != score:
             issues.append(f"battleline_sum_mismatch:{bid}")
         paired = _as_bool(
             line.get("paired_public_evidence"),
@@ -737,7 +746,7 @@ def _validate_battlelines(
     for did in _EXPECTED_DOMAIN_IDS:
         ids = spec.domain_battlelines[did]
         mean_a = round(sum(seen_scores[bid] for bid in ids) / len(ids), 1)
-        if abs(mean_a - a_domains[did]) > 0.1:
+        if mean_a != a_domains[did]:
             issues.append(f"domain_a_average_mismatch:{did}")
 
     b_scale = _as_mapping(evaluation.get("b_scale"), field="evaluation.b_scale")
@@ -764,7 +773,7 @@ def _validate_battlelines(
         core_count += len(core_ids)
         if core_ids:
             mean_b = round(sum(seen_scores[bid] for bid in core_ids) / len(core_ids), 1)
-            if abs(mean_b - b_domains[did]) > 0.1:
+            if mean_b != b_domains[did]:
                 issues.append(f"domain_b_average_mismatch:{did}")
     if _as_int(b_scale.get("battleline_count"), field="b_scale.battleline_count") != core_count:
         issues.append("b_scale_battleline_count_mismatch")
@@ -1190,7 +1199,7 @@ def _validate_evaluation_against_specs(
             issues.append("missing_delta_from_prior")
         else:
             expected_delta = round(a_reported - prior_a, 1)
-            if abs(_as_float(delta_val, field="a_scale.delta_from_prior") - expected_delta) > 0.1:
+            if _as_float(delta_val, field="a_scale.delta_from_prior") != expected_delta:
                 issues.append(f"delta_from_prior_mismatch:expected_{expected_delta}")
 
     scope = _as_str(

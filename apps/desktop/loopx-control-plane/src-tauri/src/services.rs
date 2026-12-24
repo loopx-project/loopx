@@ -351,8 +351,8 @@ impl ServiceSet {
     }
 
     fn prepare_runtime(
-        runtime: &SelectedRuntime,
-        endpoints: &ServiceEndpoints,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] runtime: &SelectedRuntime,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] endpoints: &ServiceEndpoints,
     ) -> Result<(), ServiceError> {
         #[cfg(target_os = "macos")]
         if !endpoints.isolated {

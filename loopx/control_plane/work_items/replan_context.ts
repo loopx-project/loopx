@@ -1746,6 +1746,13 @@ export function projectReplanContext(
   if (exploreBasis?.availability === "available" && request.explore_context != null) {
     const source = requireJsonObject(request.explore_context, "Explore stride source");
     if (source.review_pages !== undefined) context.explore_result_pages = source.review_pages;
+    const replay = objectOrNull(source.review_graph);
+    if (replay && Array.isArray(request.todo_items)) {
+      const added = new Set(replay.added_nodes as string[]);
+      const linked = request.todo_items.some(todo => Array.isArray(todo.explore_result_node_refs) &&
+        todo.explore_result_node_refs.some((ref: string) => added.has(ref)));
+      if (!linked) context.explore_admission_basis = projectStrideExploreBasis({...source, graph: replay}, goal, agent);
+    }
   }
   if (omitted.length) context.omitted_evidence = {
     distinct_observation_count: omitted.length,
