@@ -172,6 +172,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--main-ref", default="origin/main")
     parser.add_argument(
+        "--pin-exact-base-ref",
+        action="store_true",
+        help="Compare strictly against --base-ref without promoting ancestors to --main-ref (use for release tags like v2.4.5).",
+    )
+    parser.add_argument(
         "--include-cli-output-differential",
         action="store_true",
         help="Also execute examples/control_plane/cli-output-base-head-differential-smoke.py in Tier-0.",
@@ -209,7 +214,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.pin_exact_base_ref and not args.base_ref:
+        parser.error("--pin-exact-base-ref requires --base-ref")
+    effective_main_ref = args.base_ref if args.pin_exact_base_ref else args.main_ref
     if args.scenario:
         selected_scenarios: tuple[str, ...] = tuple(args.scenario)
     elif args.suite == "m4":
@@ -233,7 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tier0 = run_tier0_differential(
             scenarios=selected_scenarios,
             base_ref=args.base_ref,
-            main_ref=args.main_ref,
+            main_ref=effective_main_ref,
             include_cli_output_differential=args.include_cli_output_differential,
             context_delivery=args.context_delivery,
         )
@@ -286,7 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 runners=runners,
                 scenarios=tier1_scenarios,
                 base_ref=args.base_ref,
-                main_ref=args.main_ref,
+                main_ref=effective_main_ref,
                 codex_model=args.codex_model,
                 ark_model=args.ark_model,
                 codex_auth_json_path=args.codex_auth_json,
