@@ -80,12 +80,7 @@ def _assert_direct_loader_functions(tree: ast.Module, expected: set[str]) -> Non
         node.name
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
-        and any(
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "load_project_registry"
-            for call in ast.walk(node)
-        )
+        and any(_calls_load_project_registry(call) for call in ast.walk(node))
     }
     assert loader_functions == expected
 
@@ -113,6 +108,25 @@ def _assert_recreation_reader_is_location_only(tree: ast.Module) -> None:
     }
 
 
+def _calls_load_project_registry(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == "load_project_registry":
+        return True
+    if isinstance(func, ast.Attribute) and func.attr == "load_project_registry":
+        return True
+    if (
+        isinstance(func, ast.Name)
+        and func.id == "_resolve"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "load_project_registry"
+    ):
+        return True
+    return False
+
+
 def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     callers: set[str] = set()
     for path in iter_python_sources(REPO_ROOT / "loopx"):
@@ -122,12 +136,7 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
         if source.isascii() and "load_project_registry" not in source:
             continue
         tree = parse_python_cached(path)
-        if any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "load_project_registry"
-            for node in ast.walk(tree)
-        ):
+        if any(_calls_load_project_registry(node) for node in ast.walk(tree)):
             callers.add(path.relative_to(REPO_ROOT).as_posix())
 
     assert callers == DIRECT_LOADER_ALLOWLIST
