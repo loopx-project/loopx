@@ -35,7 +35,6 @@ from loopx.control_plane.work_items.semantic_replan_writeback import (
     qualify_replan_writeback,
 )
 
-
 def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path, monkeypatch):
     provider = "sqlite"
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
