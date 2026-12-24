@@ -1524,3 +1524,89 @@ def test_duplicate_or_missing_abba_slot_demotes_pair_to_diagnostic_with_anomalie
     assert swapped_summary["all_pairs_formal_eligible"] is False
     assert swapped_summary["abba_pairs"][0]["abba_slot_integrity_ok"] is False
     assert "plan_slot_identity_mismatch" in swapped_summary["abba_pairs"][0]["slot_integrity_anomalies"]
+
+
+def test_fail_closed_overhead_rounding_anchor_bool_subscription_bounds_and_billing() -> None:
+    from benchmark.runtime.ckpt_ablation import (
+        _compute_overhead_dimension,
+        _normalize_mechanism_activation,
+        enforce_local_subscription_only,
+    )
+
+    # 1. enforce_local_subscription_only rejects non-bool values (e.g. 0 or "false").
+    for bad_flag in (0, "false", None):
+        with pytest.raises(ValueError, match="local_subscription_only must be a boolean"):
+            enforce_local_subscription_only({}, local_subscription_only=bad_flag)  # type: ignore[arg-type]
+
+    # 2. select_highest_headroom_subscription rejects non-finite max_age_seconds and invalid now.
+    now = 1797910700.0
+    snap = {
+        "desktop_unchanged": True,
+        "accounts": [
+            {"slot": "a", "availability": "available", "plan_type": "pro", "primary_used": 10, "observed_at": now - 5.0}
+        ],
+    }
+    for bad_age in (float("inf"), float("nan"), True, 0.0, -5.0):
+        with pytest.raises(ValueError, match="max_age_seconds must be a finite positive number"):
+            select_highest_headroom_subscription(snap, now=now, max_age_seconds=bad_age)  # type: ignore[arg-type]
+    for bad_now in (True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="now must be a finite timestamp or None"):
+            select_highest_headroom_subscription(snap, now=bad_now)  # type: ignore[arg-type]
+
+    # 3. _compute_overhead_dimension compares unrounded raw_ratio < 0.05 and rejects negative/NaN.
+    just_under = _compute_overhead_dimension(499999, 10_000_000)  # 0.0499999 rounds to 0.05
+    assert just_under["ratio"] == pytest.approx(0.05)
+    assert just_under["under_5pct"] is True
+    just_over = _compute_overhead_dimension(500001, 10_000_000)  # 0.0500001
+    assert just_over["under_5pct"] is False
+    assert _compute_overhead_dimension(-1.0, 100.0)["under_5pct"] is None
+    assert _compute_overhead_dimension(float("nan"), 100.0)["under_5pct"] is None
+
+    # 4. _normalize_mechanism_activation MUST NOT coerce string "false" to True for revert_anchor_committed.
+    norm = _normalize_mechanism_activation(
+        {
+            "auto_fold_observation": {
+                "context_tokens": 400_000,
+                "context_window": 475_000,
+                "high_watermark_ratio": 0.75,
+                "revert_anchor_committed": "false",
+                "revert_anchor_trust_level": "tool",
+                "receipt_sha256": "sha256:abc",
+            }
+        }
+    )
+    assert norm["activated"] is False
+    assert "missing_revert_anchor" in norm["fallback_reasons"]
+
+    # 5. Bool/negative billing_usd stays "unknown" and zero wall_sec fails control_plane_under_5pct.
+    plan = build_abba_schedule(checkpoint_sha256="b" * 64, arm_ids=["arm0_baseline", "arm1_auto_fold"])
+    ckpt_info = {"task_id": "vliw_kernel_optimization", "stage": "mid", "score": 1098.0}
+    rows = [
+        {
+            "slot_index": s["slot_index"],
+            "pair_id": s["pair_id"],
+            "arm_id": s["arm_id"],
+            "abba_position": s["abba_position"],
+            "restore_mode": s["restore_mode"],
+            "driver_kind": "deterministic_smoke",
+            "driver_name": "deterministic_smoke_arm_driver",
+            "effective_turns": 1,
+            "attempted_fingerprints": ["fp-1"],
+            "peak_score": 1098.0,
+            "final_score": 1098.0,
+            "total_wall_seconds": 0.0,
+            "control_plane_seconds": 0.0,
+            "billing_usd": True if s["arm_id"] == "arm0_baseline" else -5.0,
+        }
+        for s in plan["slots"]
+    ]
+    summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=rows,
+        evidence_tier="deterministic_smoke",
+    )
+    assert summary["arms"]["arm0_baseline"]["billing_usd"] == "unknown"
+    assert summary["arms"]["arm1_auto_fold"]["billing_usd"] == "unknown"
+    assert summary["arms"]["arm0_baseline"]["control_plane_under_5pct"] is False
+    assert summary["all_arms_control_plane_under_5pct"] is False

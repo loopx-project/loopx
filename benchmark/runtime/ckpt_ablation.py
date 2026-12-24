@@ -369,6 +369,8 @@ def enforce_local_subscription_only(
     local_subscription_only: bool = True,
 ) -> dict[str, Any]:
     """Fail closed if pay-per-token commercial API keys are active in local-subscription mode."""
+    if not isinstance(local_subscription_only, bool):
+        raise ValueError("local_subscription_only must be a boolean")
     if not local_subscription_only:
         return {"enforced": False, "billing_usd_policy": "external_declared"}
     leaked = [
@@ -638,9 +640,19 @@ def select_highest_headroom_subscription(
         raise ValueError("snapshot must be an object containing an accounts list")
     if snapshot.get("desktop_unchanged") is not True:
         raise ValueError("subscription_selection_violation: desktop_unchanged must be verified true")
-    if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, (int, float)) or max_age_seconds <= 0:
-        raise ValueError("max_age_seconds must be positive")
-    check_now = time.time() if now is None else float(now)
+    if (
+        isinstance(max_age_seconds, bool)
+        or not isinstance(max_age_seconds, (int, float))
+        or not math.isfinite(float(max_age_seconds))
+        or float(max_age_seconds) <= 0.0
+    ):
+        raise ValueError("max_age_seconds must be a finite positive number")
+    if now is None:
+        check_now = time.time()
+    elif isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+        raise ValueError("now must be a finite timestamp or None")
+    else:
+        check_now = float(now)
 
     candidates: list[tuple[float, str]] = []
     observed_remaining: dict[str, float | None] = {}
@@ -1007,19 +1019,29 @@ def _validate_driver_evidence_tier(*, evidence_tier: str, driver_kind: str, driv
 
 
 def _compute_overhead_dimension(numerator: float | None, denominator: float | None) -> dict[str, Any]:
-    if numerator is None or denominator is None or denominator <= 0:
+    if (
+        numerator is None
+        or denominator is None
+        or isinstance(numerator, bool)
+        or isinstance(denominator, bool)
+        or not math.isfinite(float(numerator))
+        or not math.isfinite(float(denominator))
+        or float(numerator) < 0.0
+        or float(denominator) <= 0.0
+    ):
         return {
             "numerator": numerator,
             "denominator": denominator,
             "ratio": None,
             "under_5pct": None,
         }
-    ratio = round(numerator / denominator, 6)
+    raw_ratio = float(numerator) / float(denominator)
+    ratio = round(raw_ratio, 6)
     return {
         "numerator": round(numerator, 6) if isinstance(numerator, float) else numerator,
         "denominator": round(denominator, 6) if isinstance(denominator, float) else denominator,
         "ratio": ratio,
-        "under_5pct": ratio < 0.05,
+        "under_5pct": raw_ratio < 0.05,
     }
 
 
@@ -1032,7 +1054,7 @@ def _normalize_mechanism_activation(slot_result: dict[str, Any]) -> dict[str, An
             context_window=obs.get("context_window"),
             high_watermark_ratio=obs.get("high_watermark_ratio", 0.75),
             high_watermark_tokens=obs.get("high_watermark_tokens"),
-            revert_anchor_committed=bool(obs.get("revert_anchor_committed", False)),
+            revert_anchor_committed=obs.get("revert_anchor_committed") is True,
             revert_anchor_trust_level=obs.get("revert_anchor_trust_level"),
             reverted_before_turn_id=obs.get("reverted_before_turn_id"),
             receipt_sha256=obs.get("receipt_sha256"),
@@ -1341,7 +1363,16 @@ def summarize_ablation_results(
         cache_aware_input = round(uncached_in + cache_read_discount * cached_in, 2)
         billing_values = {r.get("billing_usd", "unknown") for r in rows}
         billing_usd: Any = "unknown"
-        if all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in billing_values) and billing_values:
+        if (
+            all(
+                not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+                and float(v) >= 0.0
+                for v in billing_values
+            )
+            and billing_values
+        ):
             billing_usd = round(sum(float(r["billing_usd"]) for r in rows), 6)
 
         arm_summaries[arm_id] = {
@@ -1366,7 +1397,7 @@ def summarize_ablation_results(
             "min_active_compute_seconds_required": effective_min_active,
             "formal_active_budget_met": formal_active_budget_met,
             "control_plane_overhead_ratio": round(overhead_ratio, 6),
-            "control_plane_under_5pct": overhead_ratio < 0.05,
+            "control_plane_under_5pct": (overhead_ratio < 0.05) if wall_sec > 0 else False,
             "control_plane_3d_overhead": control_plane_3d_overhead,
             "mechanism_activated_slots": activated_slots,
             "mechanism_unactivated_slots": unactivated_slots,
