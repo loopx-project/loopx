@@ -1,31 +1,41 @@
 """A canonical successor changes the frontier, never the original Turn binding."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
 import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
+    run_json_cli_inprocess,
+)
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from test_replan_successor_durable_ack import AGENT, GOAL, history, stride_vision
 
 from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.goals.goal_vision import compact_goal_vision_packet, normalize_goal_vision_packet
 from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
 
 
 TURN = "turn-periodic-successor-review"
 ROOT = Path(__file__).resolve().parents[2]
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -33,6 +43,16 @@ def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
     """Share one disposable SQLite-enabled Effect runtime across this module."""
     with managed_module_sqlite_runtime(tmp_path_factory, "replan-successor-guard-reentry-runtime"):
         yield
+
+
+def _can_run_cli_inprocess() -> bool:
+    return (
+        "PYTEST_CURRENT_TEST" in os.environ
+        and threading.current_thread() is threading.main_thread()
+        and subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        and os.environ.get("LOOPX_TEST_FORCE_SUBPROCESS_CLI") != "1"
+        and os.environ.get("LOOPX_USAGE_PING") != "1"
+    )
 
 
 def _cli_subprocess_env() -> dict[str, str]:
@@ -46,6 +66,8 @@ def _cli_subprocess_env() -> dict[str, str]:
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, later_vision: bool = False, future_monitor: bool = True, initial_todos: list[dict] | None = None, handoff_mode: str = "soft_claim"):
+    if provider == "sqlite" and "--experimental-sqlite" not in os.environ.get("NODE_OPTIONS", "").split():
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime = tmp_path / "project", tmp_path / "runtime"
     project.mkdir()
     state = project / "ACTIVE_GOAL_STATE.md"
@@ -89,18 +111,29 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, 
         goal_id=GOAL, todos=initial_todos or [], handoff_mode=handoff_mode, leases=[],
     ), state_path=state, provider=provider)
 
-    def call(*args: str, expected_code: int = 0) -> dict:
+    def call(*args: str, expected_code: int = 0, via_subprocess: bool = False) -> dict:
         # This fixture inspects the authority decision; checkpoint tests cover
         # presentation and follow its captured reader to the delivered policy.
         if args[:2] == ("quota", "should-run") and not any(
             arg in {"--context-delivery", "--scheduler-observation"} or arg.startswith("--context-delivery=") for arg in args
         ):
             args = (*args, "--context-delivery", "off")
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json", *args], cwd=ROOT,
-            env=_cli_subprocess_env(), capture_output=True, text=True, timeout=60)
-        payload = json.loads(result.stdout)
-        assert result.returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
+        if not via_subprocess and _can_run_cli_inprocess():
+            with effect_runtime_request_scope(), redirect_stderr(io.StringIO()):
+                returncode, payload = run_json_cli_inprocess(
+                    *args,
+                    registry_path=registry,
+                    runtime_root=runtime,
+                    cwd=ROOT,
+                    env_overrides={"LOOPX_USAGE_PING": "0"},
+                )
+        else:
+            result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
+                "--runtime-root", str(runtime), "--format", "json", *args], cwd=ROOT,
+                env=_cli_subprocess_env(), capture_output=True, text=True, timeout=60)
+            returncode = result.returncode
+            payload = json.loads(result.stdout)
+        assert returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
         return payload
 
     if later_vision and future_monitor:
@@ -154,14 +187,23 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
         # Keep the explicit creation used by the independent review reproducer.
         vision["todo_delta"] = [f"create:{todo}"]
     opening.write_text(json.dumps(vision))
-    ack = call(
-        "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
-        "--replan-obligation-id", obligation, "--turn-instance-id", TURN,
-        "--progress-scope", "agent_lane", "--classification", "select_independent_source",
-        "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
-        "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(opening),
-        "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
-    )
+    from loopx import state_refresh
+
+    base_now = datetime.fromisoformat(state_refresh.now_local())
+    with monkeypatch.context() as ack_clock:
+        ack_clock.setattr(
+            state_refresh,
+            "now_local",
+            lambda: (base_now - timedelta(seconds=2)).isoformat(timespec="seconds"),
+        )
+        ack = call(
+            "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
+            "--replan-obligation-id", obligation, "--turn-instance-id", TURN,
+            "--progress-scope", "agent_lane", "--classification", "select_independent_source",
+            "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
+            "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(opening),
+            "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
+        )
     assert ack["autonomous_replan_ack"]["source"] == "refresh_state"
     delta = ack["autonomous_replan_ack"]["semantic_delta"]
     assert delta["satisfying_outcomes"] == ["new_runnable_successor"]
@@ -186,15 +228,21 @@ def test_settled_successor_decision_links_its_delivery_in_the_next_review(
             "changed": ["Use the independently verified source for subsequent coverage."],
             "evidence_refs": ["evidence:verified-independent-source"]},
     }))
-    delivery = call(
-        "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT, "--todo-id", todo,
-        "--turn-instance-id", work_turn, "--classification", "verify_independent_source",
-        "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
-        "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(work),
-        "--progress-result-class", "advanced", "--progress-evidence-id", "evidence:verified-independent-source",
-        "--delivery-workspace-path", str(tmp_path / "project"),
-        "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
-    )
+    with monkeypatch.context() as delivery_clock:
+        delivery_clock.setattr(
+            state_refresh,
+            "now_local",
+            lambda: (base_now - timedelta(seconds=1)).isoformat(timespec="seconds"),
+        )
+        delivery = call(
+            "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT, "--todo-id", todo,
+            "--turn-instance-id", work_turn, "--classification", "verify_independent_source",
+            "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
+            "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(work),
+            "--progress-result-class", "advanced", "--progress-evidence-id", "evidence:verified-independent-source",
+            "--delivery-workspace-path", str(tmp_path / "project"),
+            "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
+        )
     assert delivery["settlement_progress"]["state"] == "settled"
     assert delivery["delivery_workspace"]["workspace_kind"] == "local_goal_workspace"
     original_reentry = _guard(call)

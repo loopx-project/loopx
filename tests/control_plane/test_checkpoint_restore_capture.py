@@ -7,6 +7,13 @@ import pytest
 
 from loopx.control_plane.effect_program import SettlementIdentity
 from loopx.control_plane.effect_runtime import EffectRuntimeRemoteError, effect_runtime_result
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "checkpoint-restore-capture-runtime"):
+        yield
 
 
 def test_nonrestored_conversation_has_no_completed_checkpoint_review(tmp_path):

@@ -9,6 +9,13 @@ import pytest
 
 from loopx.control_plane.testing.quota_fixtures import quota_todo_item
 from test_replan_successor_guard_reentry import AGENT, GOAL, TURN, _fixture
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "monitor-replan-closeout-runtime"):
+        yield
 
 
 def _guard(call, turn: str = TURN):

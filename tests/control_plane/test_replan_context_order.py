@@ -11,6 +11,13 @@ from loopx.control_plane.work_items.progress_observation import build_replan_con
 from loopx.control_plane.work_items.replan_context_codec import project_replan_context
 from loopx.history import append_run_index_record, reserve_unique_run_paths
 from test_replan_context_evidence import _settled_pair
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "replan-context-order-runtime"):
+        yield
 
 
 def _rows(*, goal_id="evidence-goal", agent_id="agent-a"):

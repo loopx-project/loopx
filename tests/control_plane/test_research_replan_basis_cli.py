@@ -14,8 +14,15 @@ import test_goal_acceptance_cli as acceptance_fixture
 from test_goal_acceptance_cli import _configure
 from test_external_scheduler_worker import _args, worker
 from legacy_acceptance_checkpoint_fixture import legacy_acceptance_checkpoint_cli
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 acceptance_goal = acceptance_fixture.acceptance_goal
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "research-replan-basis-cli-runtime"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

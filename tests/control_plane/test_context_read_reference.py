@@ -17,7 +17,14 @@ from loopx.control_plane.turn_driver.decision_capture import (
     write_initial_context_read_reference,
 )
 from loopx.control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "context-read-reference-runtime"):
+        yield
 
 
 def test_probe_advice_requires_complete_top_level_evidence_rows():

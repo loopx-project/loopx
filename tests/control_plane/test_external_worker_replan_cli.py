@@ -18,6 +18,13 @@ from loopx.cli_commands.quota_presentation import project_scheduler_observation
 from loopx.control_plane import effect_runtime
 from loopx.extensions.process_runtime import CappedProcessResult
 from loopx.history import collect_history
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "external-worker-replan-cli-runtime"):
+        yield
 
 
 def _admitted_replan_for_worker(quota, command, turn, **kwargs):

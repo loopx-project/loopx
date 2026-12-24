@@ -8,6 +8,13 @@ import pytest
 
 from loopx.control_plane.quota.live_decision import build_live_quota_should_run_decision
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload, quota_todo_item
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "replan-quota-exhaustion-runtime"):
+        yield
 
 
 GOAL = "quota-replan-fixture"

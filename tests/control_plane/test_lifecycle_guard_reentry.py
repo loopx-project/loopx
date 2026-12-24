@@ -11,6 +11,13 @@ import pytest
 
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from test_replan_successor_guard_reentry import AGENT, GOAL, _fixture, _guard
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "lifecycle-guard-reentry-runtime"):
+        yield
 
 
 @pytest.mark.parametrize("new_work", ["after_closeout", "before_closeout", "bound_before_closeout"])
