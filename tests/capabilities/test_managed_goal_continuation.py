@@ -643,53 +643,65 @@ def test_material_review_bounded_recovery_escalates_after_exhaustion():
 
 
 def test_material_review_recovers_journal_verified_zero_write_host_failure_when_inbox_clean():
+    from datetime import datetime, timezone
     import pytest
+    from loopx.control_plane.turn_driver.host_failure import build_host_failure_record
 
     page_ref = "sha256:" + "d" * 64
     base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
-    host_failed_turn = {
-        "status": "completed",
-        "completed_at": "2020-01-01T00:00:00Z",
-        "response": {
-            "native_loopx": {
-                "status": "failed",
-                "result_kind": "host_failure",
-                "effects": {"host_invoked": True, "state_written": None, "quota_spent": False},
-                "journal_observation": {
-                    "journal_consistent": True,
-                    "journal_status": "failed",
-                    "completed_phases": [],
-                    "recorded_effects": {
-                        "host_invoked": None,
-                        "state_written": False,
-                        "quota_spent": False,
-                        "scheduler_acknowledged": False,
-                    },
+    completed_ts = datetime(2026, 12, 24, 0, 0, 0, tzinfo=timezone.utc).timestamp()
+
+    def _make_host_failed_turn(
+        host_failure: dict[str, object] | None,
+        *,
+        completed_at: str = "2026-12-24T00:00:00Z",
+    ) -> dict[str, object]:
+        native: dict[str, object] = {
+            "status": "failed",
+            "result_kind": "host_failure",
+            "effects": {"host_invoked": True, "state_written": None, "quota_spent": False},
+            "journal_observation": {
+                "journal_consistent": True,
+                "journal_status": "failed",
+                "completed_phases": [],
+                "recorded_effects": {
+                    "host_invoked": None,
+                    "state_written": False,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
                 },
-            }
-        },
-    }
-    turns: dict[str, dict[str, object]] = {"managed." + base_op: host_failed_turn}
+            },
+        }
+        if host_failure is not None:
+            native["host_failure"] = host_failure
+        return {
+            "status": "completed",
+            "completed_at": completed_at,
+            "response": {"native_loopx": native},
+        }
+
+    transport_attempt_1 = _make_host_failed_turn(build_host_failure_record("transport_lost", attempt=1))
+    turns: dict[str, dict[str, object]] = {"managed." + base_op: transport_attempt_1}
 
     class _Store:
         def turn_for_client(self, _sid, cid):
             return turns.get(cid)
 
     store = _Store()
-    assert continuation._is_journal_verified_zero_write_host_failure(host_failed_turn) is True
+    assert continuation._is_journal_verified_zero_write_host_failure(transport_attempt_1) is True
     # Without inbox readback proof, still fails closed as unknown_effects_blocked.
     with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as no_proof:
-        continuation._resolve_material_review_operation_id(store, "s1", page_ref)
+        continuation._resolve_material_review_operation_id(store, "s1", page_ref, now=completed_ts + 30)
     assert no_proof.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
 
     # When inbox readback reports unacked side effects, fails closed with zero retries.
     with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as dirty:
         continuation._resolve_material_review_operation_id(
-            store, "s1", page_ref, zero_inbox_effects_fn=lambda: False,
+            store, "s1", page_ref, now=completed_ts + 30, zero_inbox_effects_fn=lambda: False,
         )
     assert dirty.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
 
-    # With both journal zero-write proof and clean inbox readback, retries up to bounded cap.
+    # With journal zero-write proof, retryable host_failure, and clean inbox, honors backoff & remaining budget.
     probe_calls = 0
 
     def clean_inbox() -> bool:
@@ -697,33 +709,77 @@ def test_material_review_recovers_journal_verified_zero_write_host_failure_when_
         probe_calls += 1
         return True
 
+    # Honors transport_lost attempt 1 backoff (10s).
     assert continuation._resolve_material_review_operation_id(
-        store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
+        store, "s1", page_ref, now=completed_ts + 5, zero_inbox_effects_fn=clean_inbox,
+    ) is None
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, now=completed_ts + 10, zero_inbox_effects_fn=clean_inbox,
     ) == f"{base_op}.recovery"
-    assert probe_calls == 1
-    turns[f"managed.{base_op}.recovery"] = host_failed_turn
+    assert probe_calls == 2
+    # Attempt 2 honors doubled transport_lost backoff (20s) and stops at max_attempts=3.
+    turns[f"managed.{base_op}.recovery"] = transport_attempt_1
     assert continuation._resolve_material_review_operation_id(
-        store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
+        store, "s1", page_ref, now=completed_ts + 15, zero_inbox_effects_fn=clean_inbox,
+    ) is None
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, now=completed_ts + 20, zero_inbox_effects_fn=clean_inbox,
     ) == f"{base_op}.recovery.2"
-    turns[f"managed.{base_op}.recovery.2"] = host_failed_turn
-    assert continuation._resolve_material_review_operation_id(
-        store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
-    ) == f"{base_op}.recovery.3"
-    turns[f"managed.{base_op}.recovery.3"] = host_failed_turn
+    turns[f"managed.{base_op}.recovery.2"] = transport_attempt_1
     with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as exhausted:
         continuation._resolve_material_review_operation_id(
-            store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
+            store, "s1", page_ref, now=completed_ts + 300, zero_inbox_effects_fn=clean_inbox,
         )
     assert exhausted.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
 
+    # Policy-rejected host failures (auth_failed, quota_exhausted, exhausted transport_lost, missing record)
+    # never allocate a recovery operation even when inbox readback is clean.
+    for kind, attempt, expected_code in (
+        ("auth_failed", 1, continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE),
+        ("quota_exhausted", 1, continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE),
+        ("transport_lost", 3, continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE),
+    ):
+        rejected_turn = _make_host_failed_turn(build_host_failure_record(kind, attempt=attempt))
+        assert continuation._is_journal_verified_zero_write_host_failure(rejected_turn) is False
+        turns = {"managed." + base_op: rejected_turn}
+        with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as rejected_exc:
+            continuation._resolve_material_review_operation_id(
+                store, "s1", page_ref, now=completed_ts + 300, zero_inbox_effects_fn=lambda: True,
+            )
+        assert rejected_exc.value.error_code == expected_code
+
+    missing_record_turn = _make_host_failed_turn(None)
+    assert continuation._is_journal_verified_zero_write_host_failure(missing_record_turn) is False
+    turns = {"managed." + base_op: missing_record_turn}
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as missing_exc:
+        continuation._resolve_material_review_operation_id(
+            store, "s1", page_ref, now=completed_ts + 300, zero_inbox_effects_fn=lambda: True,
+        )
+    assert missing_exc.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+
+    # Original turn already at transport_lost attempt=2 leaves exactly one retry (after 20s backoff).
+    turns = {"managed." + base_op: _make_host_failed_turn(build_host_failure_record("transport_lost", attempt=2))}
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, now=completed_ts + 15, zero_inbox_effects_fn=lambda: True,
+    ) is None
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, now=completed_ts + 20, zero_inbox_effects_fn=lambda: True,
+    ) == f"{base_op}.recovery"
+    turns[f"managed.{base_op}.recovery"] = transport_attempt_1
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as partial_exhausted:
+        continuation._resolve_material_review_operation_id(
+            store, "s1", page_ref, now=completed_ts + 300, zero_inbox_effects_fn=lambda: True,
+        )
+    assert partial_exhausted.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+
     # Inconsistent journal or completed phase still fails closed even if inbox readback is clean.
     bad_journal = {
-        **host_failed_turn,
+        **transport_attempt_1,
         "response": {
             "native_loopx": {
-                **host_failed_turn["response"]["native_loopx"],
+                **transport_attempt_1["response"]["native_loopx"],
                 "journal_observation": {
-                    **host_failed_turn["response"]["native_loopx"]["journal_observation"],
+                    **transport_attempt_1["response"]["native_loopx"]["journal_observation"],
                     "completed_phases": ["host_execute"],
                 },
             }

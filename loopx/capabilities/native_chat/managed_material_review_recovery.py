@@ -6,6 +6,11 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from ...control_plane.runtime.time import timestamp_age_at_least
+from ...control_plane.turn_driver.host_failure import (
+    build_host_failure_record,
+    host_failure_retry_available,
+    normalize_host_failure_record,
+)
 from .steward_commands import native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
@@ -51,25 +56,25 @@ def _is_zero_write_material_review_failure(turn: Any) -> bool:
     )
 
 
-def _is_journal_verified_zero_write_host_failure(turn: Any) -> bool:
-    """True when host_execute failed with top-level state_written=None but journal proves zero writes."""
+def _extract_journal_verified_zero_write_host_failure(turn: Any) -> dict[str, Any] | None:
+    """Return normalized host_failure when journal proves zero writes for a host_failure turn."""
     if not isinstance(turn, dict) or turn.get("status") != "completed":
-        return False
+        return None
     response = turn.get("response")
     if not isinstance(response, dict):
-        return False
+        return None
     native = response.get("native_loopx")
     if not isinstance(native, dict) or native.get("status") != "failed":
-        return False
+        return None
     if native.get("result_kind") != "host_failure":
-        return False
+        return None
     effects = native.get("effects")
     if (
         not isinstance(effects, Mapping)
         or effects.get("state_written") is not None
         or effects.get("quota_spent") is not False
     ):
-        return False
+        return None
     observation = native.get("journal_observation")
     if (
         not isinstance(observation, Mapping)
@@ -77,13 +82,29 @@ def _is_journal_verified_zero_write_host_failure(turn: Any) -> bool:
         or observation.get("journal_status") != "failed"
         or observation.get("completed_phases") != []
     ):
-        return False
+        return None
     recorded = observation.get("recorded_effects")
-    return (
+    if not (
         isinstance(recorded, Mapping)
         and recorded.get("state_written") is False
         and recorded.get("quota_spent") is False
-    )
+    ):
+        return None
+    try:
+        return normalize_host_failure_record(native.get("host_failure"))
+    except (ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _is_journal_verified_zero_write_host_failure(turn: Any) -> bool:
+    """True when journal proves zero writes and host retry policy allows automatic retry."""
+    failure = _extract_journal_verified_zero_write_host_failure(turn)
+    if failure is None:
+        return False
+    try:
+        return host_failure_retry_available(failure)
+    except (ValueError, TypeError, RuntimeError):
+        return False
 
 
 def _material_review_page_has_zero_side_effects(
@@ -153,7 +174,10 @@ def _past_material_review_recovery_cooldown(
     *,
     attempt: int,
     now: float | None = None,
+    backoff_seconds: int | None = None,
 ) -> bool:
+    if backoff_seconds is not None:
+        return timestamp_age_at_least(turn.get("completed_at"), backoff_seconds, now=now)
     if attempt <= 1:
         return _past_precommit_cooldown(turn, now)
     cooldown = ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS * (2 ** (attempt - 1))
@@ -175,33 +199,88 @@ def _resolve_material_review_operation_id(
         return base_op
     inbox_clean: bool | None = None
 
-    def _is_recoverable(turn: Any) -> bool:
+    def _check_inbox_clean() -> bool:
         nonlocal inbox_clean
-        if _is_zero_write_material_review_failure(turn):
-            return True
-        if not _is_journal_verified_zero_write_host_failure(turn) or zero_inbox_effects_fn is None:
+        if zero_inbox_effects_fn is None:
             return False
         if inbox_clean is None:
             inbox_clean = bool(zero_inbox_effects_fn())
         return inbox_clean
 
+    def _evaluate_host_failure(
+        turn: Any,
+        *,
+        prior_host_attempts: int,
+    ) -> tuple[str, dict[str, Any] | None]:
+        failure = _extract_journal_verified_zero_write_host_failure(turn)
+        if failure is None:
+            return "none", None
+        if failure.get("retryable") is not True:
+            return "non_retryable", failure
+        total_attempts = prior_host_attempts + int(failure["attempt"])
+        try:
+            effective = build_host_failure_record(str(failure["kind"]), attempt=total_attempts)
+            allowed = host_failure_retry_available(effective)
+        except (ValueError, TypeError, RuntimeError):
+            return "none", None
+        if not allowed:
+            return "exhausted", effective
+        return "retryable", effective
+
     latest = first
+    cumulative_host_attempts = 0
     for attempt in range(1, MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1):
-        if not _is_recoverable(latest):
+        host_backoff: int | None = None
+        if _is_zero_write_material_review_failure(latest):
+            recoverable = True
+        else:
+            host_state, effective_failure = _evaluate_host_failure(
+                latest,
+                prior_host_attempts=cumulative_host_attempts,
+            )
+            if host_state == "retryable" and effective_failure is not None:
+                if not _check_inbox_clean():
+                    _raise_unknown_effects_blocked(page_ref)
+                recoverable = True
+                retry_policy = effective_failure.get("retry")
+                if isinstance(retry_policy, Mapping) and isinstance(retry_policy.get("backoff_seconds"), int):
+                    host_backoff = int(retry_policy["backoff_seconds"])
+                cumulative_host_attempts = int(effective_failure["attempt"])
+            elif host_state == "exhausted":
+                if not _check_inbox_clean():
+                    _raise_unknown_effects_blocked(page_ref)
+                raise MaterialReviewRecoveryExhaustedError(
+                    "operator inbox material review page exhausted bounded recovery attempts without settlement; "
+                    "inspect existing inbox receipts and complete ACK manually",
+                    page_ref=page_ref,
+                    error_code=MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE,
+                )
+            else:
+                recoverable = False
+        if not recoverable:
             if _is_non_retryable_material_review_failure(latest):
                 _raise_unknown_effects_blocked(page_ref)
             return None
         recovery_op = f"{base_op}.recovery" if attempt == 1 else f"{base_op}.recovery.{attempt}"
         recorded = store.turn_for_client(session, "managed." + recovery_op)
         if recorded is None:
-            if not cooldown_fn(latest, attempt=attempt, now=now):
+            if cooldown_fn is _past_material_review_recovery_cooldown:
+                ready = cooldown_fn(latest, attempt=attempt, now=now, backoff_seconds=host_backoff)
+            else:
+                ready = cooldown_fn(latest, attempt=attempt, now=now)
+            if not ready:
                 return None
             return recovery_op
         latest = recorded
-    if not _is_recoverable(latest):
-        if _is_non_retryable_material_review_failure(latest):
-            _raise_unknown_effects_blocked(page_ref)
-        return None
+    if not _is_zero_write_material_review_failure(latest):
+        host_state, _ = _evaluate_host_failure(
+            latest,
+            prior_host_attempts=cumulative_host_attempts,
+        )
+        if not (host_state in ("retryable", "exhausted") and _check_inbox_clean()):
+            if _is_non_retryable_material_review_failure(latest):
+                _raise_unknown_effects_blocked(page_ref)
+            return None
     if not cooldown_fn(
         latest, attempt=MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1, now=now
     ):
