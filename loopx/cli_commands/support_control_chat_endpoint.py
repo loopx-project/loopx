@@ -1,10 +1,30 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "AgentEndpointRegistry": ("..chat.endpoints", "AgentEndpointRegistry"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
