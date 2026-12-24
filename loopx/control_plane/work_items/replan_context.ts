@@ -1177,10 +1177,16 @@ function selectRecentWorkLeads(
     : windowLeads;
   const prioritizedSet = new Set(prioritizedTodos);
   const remainingPreTodos = preWindowLeads.filter(item => !prioritizedSet.has(item));
+  const distinctRemainingPre = remainingPreTodos.filter(item => distinctPre.includes(item));
+  const duplicateRemainingPre = remainingPreTodos.filter(item => !distinctPre.includes(item));
+  const primaryLaneRecent = laneRecent.slice(0, 2);
+  const overflowLaneRecent = laneRecent.slice(2);
   const combined = [
     ...prioritizedTodos,
-    ...laneRecent,
-    ...remainingPreTodos,
+    ...primaryLaneRecent,
+    ...distinctRemainingPre,
+    ...overflowLaneRecent,
+    ...duplicateRemainingPre,
     ...lanePrior,
   ].slice(0, MAX_WORK_REPORTS);
   return combined.length >= 2 ? combined : [];

@@ -1469,3 +1469,75 @@ test("repeated in-window Todo runs do not crowd out distinct pre-window fixes vi
   assert.ok(boundaryIds.includes("todo_fix_a"));
   assert.ok(boundaryIds.includes("todo_fix_b"));
 });
+
+test("burst of in-window work-lane turns does not crowd out distinct pre-window Todo fixes", () => {
+  const makeJournaledTodo = (minute: number, todo: string, keyHex: string): SourcedRow => {
+    const base = pair(minute, todo)[0];
+    return {
+      ...base,
+      delivery_outcome: "outcome_progress",
+      progress_observation: null,
+      health_check: `Todo fix ${todo} @${minute}`,
+      _source_facts: {...base._source_facts, turn_journal_key: "sha256:" + keyHex.repeat(64)},
+    };
+  };
+  const makeLane = (minute: number, laneId: string, keyHex: string): SourcedRow => {
+    const ts = String(row(minute).generated_at);
+    const turnId = `lane-turn-${minute}`;
+    return {
+      goal_id: "goal-a",
+      agent_id: "agent-a",
+      generated_at: ts,
+      observed_at: minute,
+      classification: "triage_settled",
+      delivery_outcome: "outcome_progress",
+      health_check: `Lane triage ${laneId}`,
+      recommended_action: `Continue after ${laneId}`,
+      work_lane_obligation_id: laneId,
+      progress_observation: null,
+      _source_facts: {
+        goal_id: "goal-a",
+        agent_id: "agent-a",
+        todo_id: null,
+        work_lane_obligation_id: laneId,
+        turn_instance_id: turnId,
+        turn_journal_key: "sha256:" + keyHex.repeat(64),
+        settlement_identity: {
+          schema_version: "quota_settlement_identity_v1",
+          goal_id: "goal-a",
+          agent_id: "agent-a",
+          turn_instance_id: turnId,
+          binding_kind: "work_lane",
+          binding_id: laneId,
+          work_lane_obligation_id: laneId,
+          effect_id: `goal-a:agent-a:work_lane:${laneId}:${turnId}`,
+        },
+      },
+    };
+  };
+  const preFix = makeJournaledTodo(10, "todo_prev_fix", "1");
+  const lane1 = makeLane(21, "work_lane-" + "a".repeat(16), "2");
+  const lane2 = makeLane(22, "work_lane-" + "b".repeat(16), "3");
+  const lane3 = makeLane(23, "work_lane-" + "c".repeat(16), "4");
+  const lane4 = makeLane(24, "work_lane-" + "d".repeat(16), "5");
+  const inReport = makeJournaledTodo(25, "todo_report", "6");
+  const inFix = makeJournaledTodo(26, "todo_curr_fix", "7");
+  const trigger = {
+    kind: "periodic_review_due",
+    agent_id: request.agent_id,
+    oldest_counted_generated_at: lane1.generated_at,
+    latest_generated_at: inFix.generated_at,
+  };
+  const ctx = projectReplanContext({
+    ...request,
+    rows: [preFix, lane1, lane2, lane3, lane4, inReport, inFix],
+    obligation: {...request.obligation, triggers: [trigger]},
+  });
+  const examples = ((ctx.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  assert.equal(examples.length, 6);
+  const todoIds = examples.map(item => item.todo_id).filter(Boolean);
+  const laneIds = examples.map(item => item.work_lane_obligation_id).filter(Boolean);
+  assert.ok(todoIds.includes("todo_curr_fix"), `expected todo_curr_fix in ${JSON.stringify(todoIds)}`);
+  assert.ok(todoIds.includes("todo_prev_fix"), `expected todo_prev_fix in ${JSON.stringify(todoIds)}`);
+  assert.ok(laneIds.length >= 2, `expected at least 2 work_lane leads, got ${JSON.stringify(laneIds)}`);
+});
