@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import tomllib
 from collections.abc import Mapping
@@ -115,10 +116,17 @@ def load_codex_cli_session(
     lineage: Mapping[str, str],
     session_scope: str = "todo",
     host: str = "codex-cli",
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
 ) -> dict[str, Any] | None:
     _host_session_schema(host)
+    session_file.require_host(host)
     return _session_document_value(
-        _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope),
+        _read_codex_cli_session_document(
+            runtime_root,
+            lineage=lineage,
+            session_scope=session_scope,
+            session_file=session_file,
+        ),
         lineage=lineage, session_scope=session_scope, host=host,
     )
 
@@ -169,6 +177,11 @@ def _codex_session_goal_ref(
     return {"goal_id": value.get("goal_id")}
 
 
+def _require_regular_session_path(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Codex session binding path must be a regular file")
+
+
 def _read_codex_cli_session_document(
     runtime_root: Path,
     *,
@@ -177,12 +190,36 @@ def _read_codex_cli_session_document(
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
 ) -> dict[str, Any] | None:
     path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
+    if path.is_symlink():
+        return {"malformed": True}
     if not path.exists():
         return None
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if not path.is_file():
         return {"malformed": True}
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"malformed": True}
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return {"malformed": True}
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            raw = handle.read()
+        value = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {"malformed": True}
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
     return value if isinstance(value, dict) else {"malformed": True}
 
 
@@ -473,27 +510,16 @@ def select_managed_operation_session(
 ) -> ManagedOperationSession:
     _host_session_schema(host)
     # Compare the document selected for initialization when committing its result.
-    if host == "codex-cli":
-        if goal_admission is None:
-            original = _read_codex_cli_session_document(runtime_root, lineage=lineage)
-            binding = _session_document_value(original, lineage=lineage)
-        else:
-            original = goal_admission.select_state(
-                read_state=lambda: _read_codex_cli_session_document(runtime_root, lineage=lineage),
-                goal_ref_of=lambda value: _codex_session_goal_ref(value, lineage=lineage),
-            )
-            binding = dict(original) if original is not None else None
-    else:
-        original, binding = _select_codex_cli_session_snapshot(
-            runtime_root, lineage=lineage, host=host, goal_admission=goal_admission,
-        )
+    original, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, host=host, goal_admission=goal_admission,
+    )
     session_plan = request.get("session") or {}
     if (session_plan.get("context_policy") or {}).get("mode") == "fresh":
         binding = None
     elif host == "dsh" and original is not None and binding is None:
         raise ValueError("existing session is not a qualified DSH operation binding; select fresh explicitly")
     action = session_plan.get("action")
-    has_binding = binding is not None if host == "dsh" else bool(binding)
+    has_binding = binding is not None
     if action not in {"start_new", "resume"} or (action == "resume") != has_binding:
         raise ValueError(f"managed {'DSH' if host == 'dsh' else 'Codex'} session changed after Turn planning")
     if binding and (
@@ -566,6 +592,7 @@ def _write_codex_cli_session(
     if not normalized_session_id:
         raise ValueError("Codex CLI returned an invalid session id")
     path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
+    _require_regular_session_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     protect_private_path(path.parent, directory=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -634,12 +661,19 @@ def _discard_codex_cli_session(
     *,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
 ) -> None:
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
     with exclusive_file_lock(path):
+        _require_regular_session_path(path)
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT:
-            current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope)
+            current = _read_codex_cli_session_document(
+                runtime_root,
+                lineage=lineage,
+                session_scope=session_scope,
+                session_file=session_file,
+            )
             if current != expected_document:
                 return
         path.unlink(missing_ok=True)
@@ -726,7 +760,9 @@ def _select_codex_cli_session_snapshot(
                 "invalid agent session binding; explicitly select fresh to replace it"
             )
         return value, None
-    return value, dict(value)
+    return value, _session_document_value(
+        value, lineage=lineage, session_scope=session_scope, host=host,
+    )
 
 
 def validate_checkpoint_model_transition(value: Mapping[str, str]) -> None:

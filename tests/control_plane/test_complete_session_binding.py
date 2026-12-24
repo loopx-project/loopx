@@ -501,3 +501,130 @@ def test_failed_validation_rejects_unrelated_session_witness(host, stage, digest
         {}, journal, session_binding_resolver=lambda _: pytest.fail("must reject before binding lookup"),
     )
     assert error is not None and check["reason"] == "host_failure_phase_mismatch"
+
+
+def test_select_managed_codex_session_with_legacy_admission_rejects_foreign_and_malformed_docs(tmp_path):
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+
+    lineage = {"goal_id": "goal-a", "agent_id": "agent-a", "todo_id": "todo-a"}
+    path = codex_sessions._session_path(tmp_path, lineage)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_admission = FirstPartyHostGoalAdmission(
+        registry_path=tmp_path / "registry.json",
+        goal_id="goal-a",
+        planned_goal_ref=None,
+        source_profile=False,
+    )
+    transport = "app-server-operation-tools-v0"
+    profile = "a" * 64
+
+    # Foreign-host/wrong-lineage doc with matching transport & profile must never be accepted on resume.
+    path.write_text(json.dumps({
+        "schema_version": codex_sessions.MANAGED_CLI_SESSION_SCHEMA_VERSION,
+        "host": "dsh",
+        "goal_id": "other-goal",
+        "agent_id": "other-agent",
+        "todo_id": "other-todo",
+        "operation_transport": transport,
+        "operation_profile_digest": profile,
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="managed Codex session changed after Turn planning"):
+        codex_sessions.select_managed_operation_session(
+            tmp_path, request={"session": {"action": "resume"}}, lineage=lineage,
+            host="codex-cli", transport=transport, profile_digest=profile,
+            model="model", reasoning_effort="high", goal_admission=legacy_admission,
+        )
+
+    # Corrupt regular file is treated as absent binding for start_new (consistent with goal_admission=None).
+    path.write_bytes(b"\xff\xfe\x00\x80")
+    selected = codex_sessions.select_managed_operation_session(
+        tmp_path, request={"session": {"action": "start_new"}}, lineage=lineage,
+        host="codex-cli", transport=transport, profile_digest=profile,
+        model="model", reasoning_effort="high", goal_admission=legacy_admission,
+    )
+    assert selected.binding is None
+    assert selected.original == {"malformed": True}
+    selected.store("fresh-session")
+    assert codex_sessions.load_codex_cli_session(tmp_path, lineage=lineage)["session_id"] == "fresh-session"
+
+
+def test_codex_session_store_fails_closed_on_invalid_utf8_symlinks_and_directories(tmp_path):
+    from loopx.hosts.capabilities import builtin_native_session_file
+
+    lineage = {"goal_id": "goal-b", "agent_id": "agent-b", "todo_id": "todo-b"}
+    path = codex_sessions._session_path(tmp_path, lineage, session_scope="agent")
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Invalid UTF-8 bytes return malformed instead of crashing with UnicodeDecodeError.
+    path.write_bytes(b"\xff\xfe\x00\x80")
+    assert codex_sessions._read_codex_cli_session_document(tmp_path, lineage=lineage, session_scope="agent") == {"malformed": True}
+    assert codex_sessions.load_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent") is None
+    with pytest.raises(ValueError, match="invalid agent session binding"):
+        codex_sessions.select_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent")
+
+    # Live symlink pointing to a valid session JSON must never be followed or overwritten/unlinked.
+    outside = tmp_path / "outside-session.json"
+    outside.write_text(json.dumps({
+        "schema_version": codex_sessions.CODEX_CLI_SESSION_SCHEMA_VERSION,
+        "host": "codex-cli",
+        "goal_id": "goal-b",
+        "agent_id": "agent-b",
+        "session_scope": "agent",
+        "session_id": "hijacked-session",
+    }), encoding="utf-8")
+    path.unlink()
+    path.symlink_to(outside)
+    assert codex_sessions._read_codex_cli_session_document(tmp_path, lineage=lineage, session_scope="agent") == {"malformed": True}
+    assert codex_sessions.load_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent") is None
+    with pytest.raises(ValueError, match="invalid agent session binding"):
+        codex_sessions.select_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent")
+    with pytest.raises(ValueError, match="regular file"):
+        codex_sessions._store_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent", session_id="replacement")
+    with pytest.raises(ValueError, match="regular file"):
+        codex_sessions._discard_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent")
+    assert path.is_symlink() and outside.exists()
+
+    # Dangling symlink must be treated as malformed (not absent) and refuse writes/discards.
+    outside.unlink()
+    assert codex_sessions._read_codex_cli_session_document(tmp_path, lineage=lineage, session_scope="agent") == {"malformed": True}
+    with pytest.raises(ValueError, match="invalid agent session binding"):
+        codex_sessions.select_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent")
+    with pytest.raises(ValueError, match="regular file"):
+        codex_sessions._write_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent", session_id="replacement")
+    with pytest.raises(ValueError, match="regular file"):
+        codex_sessions._discard_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent")
+    path.unlink()
+
+    # Non-regular directory entry fails closed on read, write, and discard.
+    path.mkdir()
+    assert codex_sessions._read_codex_cli_session_document(tmp_path, lineage=lineage, session_scope="agent") == {"malformed": True}
+    with pytest.raises(ValueError, match="regular file"):
+        codex_sessions._write_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent", session_id="replacement")
+    with pytest.raises(ValueError, match="regular file"):
+        codex_sessions._discard_codex_cli_session(tmp_path, lineage=lineage, session_scope="agent")
+    path.rmdir()
+
+    # Explicit session_file support on load_codex_cli_session and _discard_codex_cli_session.
+    dsh_file = builtin_native_session_file("dsh")
+    codex_sessions._store_codex_cli_session(
+        tmp_path, lineage=lineage, host="dsh", session_id="dsh-native-1",
+        session_profile_digest="b" * 64, session_file=dsh_file,
+    )
+    codex_sessions._store_codex_cli_session(
+        tmp_path, lineage=lineage, host="codex-cli", session_id="codex-default-1",
+    )
+    loaded_dsh = codex_sessions.load_codex_cli_session(
+        tmp_path, lineage=lineage, host="dsh", session_file=dsh_file,
+    )
+    assert loaded_dsh is not None and loaded_dsh["session_id"] == "dsh-native-1"
+    with pytest.raises(ValueError, match="does not match the selected host"):
+        codex_sessions.load_codex_cli_session(
+            tmp_path, lineage=lineage, host="codex-cli", session_file=dsh_file,
+        )
+    codex_sessions._discard_codex_cli_session(
+        tmp_path, lineage=lineage, session_file=dsh_file, expected_document=loaded_dsh,
+    )
+    assert codex_sessions.load_codex_cli_session(
+        tmp_path, lineage=lineage, host="dsh", session_file=dsh_file,
+    ) is None
+    assert codex_sessions.load_codex_cli_session(tmp_path, lineage=lineage)["session_id"] == "codex-default-1"
