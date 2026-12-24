@@ -818,7 +818,9 @@ conclusion, including missing state derivation, producer/trigger or completeness
 proof in `state_model_assessment`. The same existing gate applies; there is no
 second semantic classifier. Similar-looking code with distinct invariants or
 compatibility needs may legitimately remain separate. Ordinary docs retain their existing
-review path; smoke-only changes retain `durable_smoke_value` coverage review.
+review path; both smoke/example-only PRs and mixed production/policy PRs touching tests
+execute `durable_smoke_value` coverage, reuse, and batch holding-cost review (with
+`repeat_offender_escalation` scoped only to `smoke_or_example_only` batch farming).
 This is a reviewer-executed contract projected by the packet, not an automatic
 repository search or a semantic validator of published prose. Tests establish
 packet applicability and verdict policy, not guaranteed model compliance.

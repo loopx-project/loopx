@@ -30,7 +30,47 @@ from .private_verify_tree import (
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
-REVIEW_POLICY_REVISION = 28
+REVIEW_POLICY_REVISION = 29
+
+TEST_OR_EXAMPLE_DIR_SEGMENTS = frozenset({
+    "examples",
+    "fixtures",
+    "test",
+    "tests",
+    "__tests__",
+    "spec",
+    "specs",
+    "smoke",
+})
+TEST_FILE_SUFFIXES = (
+    "_test.py",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.jsx",
+    ".test.mjs",
+    ".test.cjs",
+    ".spec.ts",
+    ".spec.tsx",
+    ".spec.js",
+    ".spec.jsx",
+    ".spec.mjs",
+    ".spec.cjs",
+)
+
+
+def is_test_or_example_path(path: str) -> bool:
+    """Return True for top-level or nested repository test/example files without altering risk area."""
+    normalized = path.replace("\\", "/").strip("/")
+    if not normalized:
+        return False
+    parts = [part.lower() for part in normalized.split("/") if part]
+    if any(segment in TEST_OR_EXAMPLE_DIR_SEGMENTS for segment in parts[:-1]):
+        return True
+    name = parts[-1]
+    return (name.startswith("test_") and name.endswith(".py")) or name.endswith(
+        TEST_FILE_SUFFIXES
+    )
 
 # Agent-consumed prose is observable behavior even when JSON shape is stable.
 # Reuse the existing semantic verdicts; this is evidence within the same review.
@@ -1375,7 +1415,12 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
             },
             {
                 "evidence_id": "durable_smoke_value",
-                "required_when": "smoke_or_example_only",
+                "required_when": "smoke_or_example_only_or_mixed_test_change",
+                "verdict_values": [
+                    "durable_value",
+                    "redundant_or_avoidable",
+                    "not_yet_proven",
+                ],
                 "fields": [
                     "shipped_behavior_or_boundary_guarded",
                     "active_call_site_or_consumer",
@@ -1384,21 +1429,39 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
                     "same_author_batch_scan",
                     "consolidation_or_thinning_recommendation",
                     "real_product_or_repo_value_verdict",
+                    "verdict",
+                ],
+                "smoke_only_fields": [
                     "repeat_offender_escalation",
                 ],
                 "rule": (
-                    "For example, walkthrough, or smoke-only PRs, prove the added "
-                    "artifact delivers real, durable value to the repository or "
-                    "product: it guards shipped behavior or a real boundary, "
-                    "improves maintainability, or reduces a concrete maintenance "
-                    "cost. Running successfully, being deterministic, and being "
-                    "public-safe are necessary but not sufficient. Name the "
-                    "existing-coverage scan and reject one-off scaffolding, "
-                    "same-shape batch farming, or duplication of existing smokes."
-                    " Repeated same-author violations after a REQUEST_CHANGES "
-                    "warning escalate to a contribution-restriction "
-                    "recommendation: the owner blocks that account from further "
-                    "PR submissions. The warning must name this consequence."
+                    "For example, walkthrough, smoke-only PRs, and mixed PRs that add "
+                    "or modify tests alongside production or policy changes, prove "
+                    "that the added or kept tests deliver real, durable value to the "
+                    "repository or product: each guards shipped behavior, a high-risk "
+                    "boundary, or an independently detectable regression that existing "
+                    "suites miss, and justifies its ongoing runtime and maintenance "
+                    "holding cost. Running successfully, being deterministic, and being "
+                    "public-safe are necessary but not sufficient. Distinguish PR-scoped "
+                    "temporary verification, profiling, or equivalence probes (which "
+                    "belong in PR evidence) from permanent regression contracts; a "
+                    "well-evidenced PR does not require a synthetic new unit test. "
+                    "Scan nearby affected suites, shared fixtures, and recent merged or "
+                    "open sibling PRs of the same pattern without running heavy "
+                    "full-repository scans; reject copy-pasted subprocess harnesses, "
+                    "shallow callable-only checks, brittle internal module-count pins, "
+                    "one-off scaffolding, same-shape batch farming, or duplication of "
+                    "existing smokes. Never downgrade or strip independent positive and "
+                    "negative protection for permissions, privacy, money/quota spend, "
+                    "persistence, concurrency, idempotency, irreversible operations, "
+                    "data corruption, or necessary cold-start process isolation. Treat "
+                    "`redundant_or_avoidable` and `not_yet_proven` as blocking. Keep "
+                    "`repeat_offender_escalation` scoped to `smoke_or_example_only` "
+                    "same-shape batch farming rather than ordinary mixed PRs: repeated "
+                    "same-author smoke-farming violations after a REQUEST_CHANGES "
+                    "warning escalate to a contribution-restriction recommendation "
+                    "where the owner blocks that account from further PR submissions, "
+                    "and the warning must name this consequence."
                 ),
             },
         ],
@@ -1446,6 +1509,10 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
                 ],
                 "authority_semantics": [
                     "misleading",
+                    "not_yet_proven",
+                ],
+                "durable_smoke_value": [
+                    "redundant_or_avoidable",
                     "not_yet_proven",
                 ],
                 "semantic_alignment": ["not_yet_proven", "violated"],
@@ -1497,6 +1564,18 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
                 "name the affected current contract, PR trigger, observed evidence, "
                 "minimum repair and rerun command. A bounded-analysis advisory alone "
                 "does not block approval or override other required checks."
+            ),
+            "open_pr_unresolved_test_value": (
+                "REQUEST_CHANGES when durable_smoke_value is redundant_or_avoidable "
+                "or not_yet_proven: tests or smokes added alone or alongside "
+                "production changes must guard an independently detectable regression "
+                "or high-risk boundary, reuse nearby suites or shared harnesses where "
+                "available, and justify cumulative batch runtime and maintenance "
+                "holding cost beyond PR-scoped verification. Keep "
+                "repeat_offender_escalation scoped to smoke_or_example_only batch "
+                "farming and preserve necessary security, privacy, money, persistence, "
+                "concurrency, idempotency, irreversible-operation, data-corruption, "
+                "and cold-start isolation tests."
             ),
             "materially_expanded_rereview": (
                 "Reset change_proportionality from the original problem and review "
@@ -1551,9 +1630,59 @@ def build_review_plan(
     behavioral_policy_change = "behavioral_policy" in area_classes
     behavior_bearing_change = code_change or behavioral_policy_change
     docs_only = bool(areas) and areas <= {"public_docs", "public_entry_or_policy"}
-    smoke_or_example_only = ("test_or_example" in area_classes) and not (
-        code_change or behavioral_policy_change
+    raw_test_count = item.get("test_or_example_file_count")
+    raw_non_test_count = item.get("non_test_file_count")
+    explicit_test_count = (
+        raw_test_count
+        if isinstance(raw_test_count, int) and not isinstance(raw_test_count, bool) and raw_test_count >= 0
+        else None
     )
+    explicit_non_test_count = (
+        raw_non_test_count
+        if isinstance(raw_non_test_count, int)
+        and not isinstance(raw_non_test_count, bool)
+        and raw_non_test_count >= 0
+        else None
+    )
+    raw_key_files = item.get("key_files")
+    key_file_entries = (
+        [
+            entry
+            for entry in raw_key_files
+            if isinstance(entry, Mapping) and isinstance(entry.get("path"), str)
+        ]
+        if isinstance(raw_key_files, Sequence)
+        and not isinstance(raw_key_files, (str, bytes))
+        else []
+    )
+    key_file_test_flags = [
+        entry.get("is_test_or_example") is True
+        for entry in key_file_entries
+    ]
+    touches_test_or_example = (
+        "test_or_example" in area_classes
+        or (explicit_test_count is not None and explicit_test_count > 0)
+        or any(key_file_test_flags)
+    )
+    total_area_files = sum(
+        value
+        for value in _as_mapping(item.get("areas")).values()
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+    )
+    all_files_test_or_example = (
+        explicit_test_count is not None
+        and explicit_test_count > 0
+        and explicit_non_test_count == 0
+    ) or (
+        explicit_test_count is None
+        and bool(key_file_test_flags)
+        and all(key_file_test_flags)
+        and len(key_file_entries) >= total_area_files
+    )
+    smoke_or_example_only = touches_test_or_example and (
+        all_files_test_or_example or not behavior_bearing_change
+    )
+    mixed_test_change = touches_test_or_example and not smoke_or_example_only
     semantic_alignment_required = behavior_bearing_change
     required_evidence = [
         "problem_context",
@@ -1587,7 +1716,7 @@ def build_review_plan(
     if domain_neutrality_required:
         required_evidence.append("domain_neutrality")
         required_evidence.append("guidance_vs_obligation")
-    if smoke_or_example_only:
+    if touches_test_or_example:
         required_evidence.append("durable_smoke_value")
     if semantic_alignment_required:
         required_evidence.append("semantic_alignment")
@@ -1638,9 +1767,11 @@ def build_review_plan(
             "domain_neutrality_required": domain_neutrality_required,
             "guidance_vs_obligation_required": domain_neutrality_required,
             "smoke_or_example_only": smoke_or_example_only,
-            "durable_smoke_value_required": smoke_or_example_only,
-            "duplication_scan_required": smoke_or_example_only,
-            "batch_pattern_scan_required": smoke_or_example_only,
+            "mixed_test_change": mixed_test_change,
+            "durable_smoke_value_required": touches_test_or_example,
+            "duplication_scan_required": touches_test_or_example,
+            "batch_pattern_scan_required": touches_test_or_example,
+            "repeat_offender_escalation_required": smoke_or_example_only,
             "semantic_alignment_required": semantic_alignment_required,
         },
         "required_evidence_ids": required_evidence,
