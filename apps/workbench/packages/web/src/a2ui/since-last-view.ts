@@ -32,7 +32,10 @@ export interface GoalViewCheckpoint {
   acceptancePassed: number | null;
   acceptanceFailed: number | null;
   acceptanceTotal: number | null;
-  pendingOwnerGateId: string | null;
+  /** False when neither the data model nor the reader supplied an acceptance tree. */
+  acceptanceTreeAvailable: boolean;
+  /** Null means a present tree explicitly reports no pending gate; undefined means that observation is unavailable. */
+  pendingOwnerGateId: string | null | undefined;
   evidenceCount: number;
   evidenceIds: string[];
   solutionsCount: number;
@@ -99,6 +102,18 @@ function parseCheckpoint(raw: unknown): GoalViewCheckpoint | null {
   const evidenceIds = Array.isArray(idsRaw)
     ? idsRaw.filter((item): item is string => typeof item === 'string' && item.length > 0).slice(0, MAX_EVIDENCE_IDS)
     : [];
+  const hasPendingOwnerGateId = Object.hasOwn(raw, 'pendingOwnerGateId');
+  const pendingOwnerGateRaw = own(raw, 'pendingOwnerGateId');
+  const pendingOwnerGateId = !hasPendingOwnerGateId
+    ? undefined
+    : pendingOwnerGateRaw === null
+      ? null
+      : optionalString(pendingOwnerGateRaw, 160) ?? undefined;
+  const acceptanceTreeAvailableRaw = own(raw, 'acceptanceTreeAvailable');
+  // Legacy checkpoints predate the availability marker but always wrote pendingOwnerGateId.
+  const acceptanceTreeAvailable = typeof acceptanceTreeAvailableRaw === 'boolean'
+    ? acceptanceTreeAvailableRaw
+    : acceptanceTreeAvailableRaw === undefined && hasPendingOwnerGateId;
   return {
     seenAt,
     status: optionalString(own(raw, 'status'), 100),
@@ -108,7 +123,8 @@ function parseCheckpoint(raw: unknown): GoalViewCheckpoint | null {
     acceptancePassed: nonNegInt(own(raw, 'acceptancePassed')),
     acceptanceFailed: nonNegInt(own(raw, 'acceptanceFailed')),
     acceptanceTotal: nonNegInt(own(raw, 'acceptanceTotal')),
-    pendingOwnerGateId: optionalString(own(raw, 'pendingOwnerGateId'), 160),
+    acceptanceTreeAvailable,
+    pendingOwnerGateId,
     evidenceCount: nonNegInt(own(raw, 'evidenceCount')) ?? 0,
     evidenceIds,
     solutionsCount: nonNegInt(own(raw, 'solutionsCount')) ?? 0,
@@ -135,6 +151,12 @@ export function buildGoalViewCheckpoint(
 ): GoalViewCheckpoint {
   const effectiveTree = data.acceptanceTree ?? tree ?? null;
   const gates = effectiveTree?.gates ?? [];
+  const acceptanceTreeAvailable = effectiveTree !== null;
+  // Only an explicit null means "no owner gate pending". Missing tree data stays unknown.
+  const pendingOwnerGate = effectiveTree?.pendingOwnerGate;
+  const pendingOwnerGateId = pendingOwnerGate === null
+    ? null
+    : optionalString(pendingOwnerGate?.gateId, 160) ?? undefined;
   const acceptanceTotal = gates.length > 0 ? gates.length : null;
   const acceptancePassed = acceptanceTotal !== null ? gates.filter(g => g.verdict === 'passed').length : null;
   const acceptanceFailed = acceptanceTotal !== null ? gates.filter(g => g.verdict === 'failed').length : null;
@@ -187,7 +209,8 @@ export function buildGoalViewCheckpoint(
     acceptancePassed,
     acceptanceFailed,
     acceptanceTotal,
-    pendingOwnerGateId: optionalString(effectiveTree?.pendingOwnerGate?.gateId, 160),
+    acceptanceTreeAvailable,
+    pendingOwnerGateId,
     evidenceCount: evidence.length,
     evidenceIds,
     solutionsCount: data.solutions?.length ?? 0,
@@ -253,6 +276,20 @@ export function writeGoalViewCheckpoint(
   }
 }
 
+/**
+ * Mark other observed changes seen without forgetting a gate that could not be read this time.
+ * The checkpoint keeps `acceptanceTreeAvailable: false`, so the carried ID is known-last, not a
+ * fresh observation. A present tree that explicitly reports null can still resolve it later.
+ */
+export function acknowledgeGoalViewChanges(
+  previous: GoalViewCheckpoint | null,
+  current: GoalViewCheckpoint,
+): GoalViewCheckpoint {
+  const ownerGateObserved = current.acceptanceTreeAvailable && current.pendingOwnerGateId !== undefined;
+  if (!previous || ownerGateObserved) return current;
+  return { ...current, pendingOwnerGateId: previous.pendingOwnerGateId };
+}
+
 const fmtMetric = (value: number, unit: string): string =>
   `${formatNumber(value, { maximumFractionDigits: 3 })}${unit ? ` ${unit}` : ''}`;
 
@@ -264,10 +301,12 @@ export function diffSinceLastView(
   if (!previous) return [];
   const items: SinceChangeItem[] = [];
 
-  if (current.pendingOwnerGateId && current.pendingOwnerGateId !== previous.pendingOwnerGateId) {
-    items.push({ kind: 'gate_opened', tone: 'warn', text: t('a2ui.since.gateOpened') });
-  } else if (!current.pendingOwnerGateId && previous.pendingOwnerGateId) {
-    items.push({ kind: 'gate_resolved', tone: 'positive', text: t('a2ui.since.gateResolved') });
+  if (current.acceptanceTreeAvailable && current.pendingOwnerGateId !== undefined) {
+    if (current.pendingOwnerGateId && current.pendingOwnerGateId !== previous.pendingOwnerGateId) {
+      items.push({ kind: 'gate_opened', tone: 'warn', text: t('a2ui.since.gateOpened') });
+    } else if (current.pendingOwnerGateId === null && previous.pendingOwnerGateId) {
+      items.push({ kind: 'gate_resolved', tone: 'positive', text: t('a2ui.since.gateResolved') });
+    }
   }
 
   if (

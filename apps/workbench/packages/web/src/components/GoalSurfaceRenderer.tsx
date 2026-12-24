@@ -25,7 +25,7 @@ import {
   type GoalSurfaceStage, type StitchLoop,
 } from '../a2ui/goal-surface';
 import {
-  buildGoalViewCheckpoint, diffSinceLastView, readGoalViewCheckpoint, writeGoalViewCheckpoint,
+  acknowledgeGoalViewChanges, buildGoalViewCheckpoint, diffSinceLastView, readGoalViewCheckpoint, writeGoalViewCheckpoint,
   type GoalViewCheckpoint,
 } from '../a2ui/since-last-view';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
@@ -607,8 +607,9 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   );
   const acknowledgeChanges = () => {
     if (!currentCheckpoint) return;
-    writeGoalViewCheckpoint(surfaceModeStorage(), hostId, goalId, currentCheckpoint);
-    setViewBaseline({ scope: viewScope, checkpoint: currentCheckpoint });
+    const acknowledged = acknowledgeGoalViewChanges(storedBaseline, currentCheckpoint);
+    writeGoalViewCheckpoint(surfaceModeStorage(), hostId, goalId, acknowledged);
+    setViewBaseline({ scope: viewScope, checkpoint: acknowledged });
   };
   const sinceChanges = storedBaseline && sinceItems.length > 0
     ? { seenAt: storedBaseline.seenAt, items: sinceItems, onAcknowledge: acknowledgeChanges }

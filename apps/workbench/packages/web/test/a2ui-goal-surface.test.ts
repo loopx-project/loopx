@@ -16,7 +16,7 @@ import {
   type GoalSurfaceChangedEvent, type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
 } from '../src/a2ui/goal-surface';
 import {
-  GOAL_VIEW_CHECKPOINT_KEY, buildGoalViewCheckpoint, diffSinceLastView, readGoalViewCheckpoint, writeGoalViewCheckpoint,
+  GOAL_VIEW_CHECKPOINT_KEY, acknowledgeGoalViewChanges, buildGoalViewCheckpoint, diffSinceLastView, readGoalViewCheckpoint, writeGoalViewCheckpoint,
 } from '../src/a2ui/since-last-view';
 import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSurfaceRenderer';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
@@ -28,6 +28,7 @@ import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
 import { setLocale, t } from '../src/i18n';
+import type { AcceptanceTreeView } from '../src/loopx/acceptance';
 import type { LoopxGoalDetail } from '../src/loopx/goal-detail';
 import type { LoopxGoal } from '../src/loopx/status';
 
@@ -2146,6 +2147,78 @@ test('since-last-view stays quiet on first visit or unchanged state, surfaces co
     metric: metric({ current: null, freshness: 'unavailable' }),
   }, detail({ goalId: 'g' }), null, () => '2026-12-22T02:00:00Z');
   assert.ok(diffSinceLastView(prev, outage).some(item => item.kind === 'metric_unavailable'));
+});
+
+test('since-last-view preserves a pending owner gate through a tree outage and acknowledgement until a present tree resolves it', () => {
+  const store = new Map<string, string>();
+  const storage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); } };
+  const data: GoalSurfaceDocument['dataModel'] = {
+    goal: { id: 'g', title: 'T', stage: 'explore', status: 'active' },
+    evidence: [], solutions: [], selectedSolutionId: null, pr: null, loop: null,
+  };
+  const tree = (pendingOwnerGate: AcceptanceTreeView['pendingOwnerGate']): AcceptanceTreeView => ({
+    revision: 1,
+    objective: 'Release safely',
+    firstScreenMode: 'compact_gates',
+    activeTier: 'default_on',
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: 'active',
+    gates: [{ id: 'g', title: 'Owner approval', tier: 'owner_gated', verdict: 'unverified', thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'owner' }],
+    metrics: [],
+    pendingOwnerGate,
+  });
+  const pendingGate: NonNullable<AcceptanceTreeView['pendingOwnerGate']> = {
+    gateId: 'g', requestedBy: 'agent', requestedAt: '2026-12-22T01:00:00Z', reason: 'Approve release', violations: [],
+  };
+  const baseline = buildGoalViewCheckpoint(data, undefined, tree(pendingGate), () => '2026-12-22T01:00:00Z');
+  assert.equal(baseline.acceptanceTreeAvailable, true);
+  assert.equal(baseline.pendingOwnerGateId, 'g');
+
+  const changedData: GoalSurfaceDocument['dataModel'] = {
+    ...data,
+    evidence: [{ id: 'ev-new', source: 'probe', severity: 'medium', title: 'New finding', detail: 'd' }],
+  };
+  // Neither the data model nor the reader has a tree during this revisit.
+  const missingTree = buildGoalViewCheckpoint(changedData, undefined, undefined, () => '2026-12-22T02:00:00Z');
+  assert.equal(missingTree.acceptanceTreeAvailable, false);
+  assert.equal(missingTree.pendingOwnerGateId, undefined);
+  const outageChanges = diffSinceLastView(baseline, missingTree);
+  assert.ok(outageChanges.some(item => item.kind === 'evidence_added'), 'the unrelated evidence change is still reported');
+  assert.deepEqual(outageChanges.filter(item => item.kind.startsWith('gate_')), [], 'a missing tree cannot resolve or open a gate');
+
+  const acknowledged = acknowledgeGoalViewChanges(baseline, missingTree);
+  assert.equal(acknowledged.acceptanceTreeAvailable, false, 'the acknowledgement still records an unavailable current tree');
+  assert.equal(acknowledged.pendingOwnerGateId, 'g', 'mark-read carries forward the last known gate');
+  writeGoalViewCheckpoint(storage, null, 'g', acknowledged);
+  const storedBaseline = readGoalViewCheckpoint(storage, null, 'g');
+  assert.ok(storedBaseline);
+  assert.equal(storedBaseline.acceptanceTreeAvailable, false);
+  assert.equal(storedBaseline.pendingOwnerGateId, 'g', 'the carried gate survives localStorage serialization');
+  assert.deepEqual(diffSinceLastView(storedBaseline, missingTree), [], 'acknowledgement clears the unrelated change without inventing a gate transition');
+
+  const returnedTree = buildGoalViewCheckpoint(changedData, undefined, tree(pendingGate), () => '2026-12-22T03:00:00Z');
+  assert.deepEqual(diffSinceLastView(storedBaseline, returnedTree), [], 'the same returning gate is neither new nor resolved');
+
+  const resolvedTree = buildGoalViewCheckpoint(changedData, undefined, tree(null), () => '2026-12-22T04:00:00Z');
+  assert.equal(resolvedTree.acceptanceTreeAvailable, true);
+  assert.equal(resolvedTree.pendingOwnerGateId, null);
+  assert.deepEqual(diffSinceLastView(storedBaseline, resolvedTree).map(item => item.kind), ['gate_resolved'], 'an explicit null on a present tree resolves the carried gate');
+  assert.deepEqual(diffSinceLastView(returnedTree, resolvedTree).map(item => item.kind), ['gate_resolved'], 'the direct pending-to-null transition also resolves it');
+
+  // Existing localStorage records predate acceptanceTreeAvailable and remain readable.
+  const legacyRaw: Record<string, unknown> = { ...baseline };
+  delete legacyRaw.acceptanceTreeAvailable;
+  storage.setItem(GOAL_VIEW_CHECKPOINT_KEY, JSON.stringify({ goals: { legacy: legacyRaw } }));
+  const legacy = readGoalViewCheckpoint(storage, null, 'legacy');
+  assert.ok(legacy);
+  assert.equal(legacy.acceptanceTreeAvailable, true, 'legacy checkpoints retain their prior observed-tree semantics');
+  assert.equal(legacy.pendingOwnerGateId, 'g');
+  assert.deepEqual(
+    diffSinceLastView(legacy, resolvedTree).map(item => item.kind).filter(kind => kind.startsWith('gate_')),
+    ['gate_resolved'],
+  );
 });
 
 test('localizeSynthesizedText translates stock daemon copy across zh/en/ja and preserves custom text verbatim', () => {
