@@ -537,9 +537,11 @@ class ActiveClockLedger:
         active_budget_met = active_compute_verified and active_s >= float(min_active)
 
         # 3-dimensional control-plane overhead (<5% strict ceiling). Never fabricate 0 on missing/zero denominators.
+        # Compute exact unrounded ratios for threshold comparison while preserving None when active_s == 0.
         wall_denom = active_s + ctrl_s
-        wall_ratio: float | None = round(ctrl_s / wall_denom, 6) if active_s > 0.0 and wall_denom > 0.0 else None
-        wall_within: bool | None = (wall_ratio < max_ratio) if wall_ratio is not None else None
+        raw_wall_ratio: float | None = (ctrl_s / wall_denom) if active_s > 0.0 and wall_denom > 0.0 else None
+        wall_ratio: float | None = round(raw_wall_ratio, 6) if raw_wall_ratio is not None else None
+        wall_within: bool | None = (raw_wall_ratio < max_ratio) if raw_wall_ratio is not None else None
 
         tool_ratio: float | None = None
         tool_within: bool | None = None
@@ -552,9 +554,13 @@ class ActiveClockLedger:
                 tot_tools = _require_non_negative_int(total_tool_calls, "total_tool_calls")
             else:
                 tot_tools = None
-            if cp_tools is not None and tot_tools is not None and tot_tools > 0:
-                tool_ratio = round(cp_tools / float(tot_tools), 6)
-                tool_within = tool_ratio < max_ratio
+            if cp_tools is not None and tot_tools is not None:
+                if cp_tools > tot_tools:
+                    raise ValueError("control_plane_tool_calls cannot exceed total_tool_calls")
+                if tot_tools > 0:
+                    raw_tool_ratio = cp_tools / float(tot_tools)
+                    tool_ratio = round(raw_tool_ratio, 6)
+                    tool_within = raw_tool_ratio < max_ratio
 
         ctx_ratio: float | None = None
         ctx_within: bool | None = None
@@ -567,9 +573,13 @@ class ActiveClockLedger:
                 tot_ctx = _require_non_negative_int(total_context_tokens, "total_context_tokens")
             else:
                 tot_ctx = None
-            if cp_ctx is not None and tot_ctx is not None and tot_ctx > 0:
-                ctx_ratio = round(cp_ctx / float(tot_ctx), 6)
-                ctx_within = ctx_ratio < max_ratio
+            if cp_ctx is not None and tot_ctx is not None:
+                if cp_ctx > tot_ctx:
+                    raise ValueError("control_plane_context_tokens cannot exceed total_context_tokens")
+                if tot_ctx > 0:
+                    raw_ctx_ratio = cp_ctx / float(tot_ctx)
+                    ctx_ratio = round(raw_ctx_ratio, 6)
+                    ctx_within = raw_ctx_ratio < max_ratio
 
         dim_results = (wall_within, tool_within, ctx_within)
         all_dims_known = all(flag is not None for flag in dim_results)

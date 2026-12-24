@@ -538,3 +538,37 @@ def test_begin_and_transition_reject_invalid_detail_atomically_without_phantom_o
     assert (closed.end_s - closed.start_s) == pytest.approx(5.0)
     assert ledger.open_kind == "quota_wait"
     assert len(ledger.records) == 2
+
+
+def test_overhead_unrounded_boundary_and_subset_exceeds_total(
+    tmp_path: Path,
+) -> None:
+    # 1. Unrounded boundary: 4,999,999 / 100,000,000 = 0.04999999 < 0.05 passes even though round(..., 6) == 0.05;
+    #    5,000,000 / 100,000,000 == 0.05 fails closed.
+    edge_ledger = ActiveClockLedger.open(tmp_path / "edge.jsonl")
+    edge_ledger.append_interval("active_compute", 0.0, 1000.0)
+    edge_ledger.append_interval("control_plane", 1000.0, 1010.0)
+    sum_edge = edge_ledger.summarize(
+        control_plane_tool_calls=4_999_999,
+        total_tool_calls=100_000_000,
+        control_plane_context_tokens=4_999_999,
+        total_context_tokens=100_000_000,
+    )
+    assert sum_edge["control_plane_overhead"]["tool_calls"]["within_limit"] is True
+    assert sum_edge["control_plane_overhead"]["context_tokens"]["within_limit"] is True
+    assert sum_edge["control_plane_overhead"]["all_dimensions_within_limit"] is True
+
+    sum_at = edge_ledger.summarize(
+        control_plane_tool_calls=5_000_000,
+        total_tool_calls=100_000_000,
+        control_plane_context_tokens=4_999_999,
+        total_context_tokens=100_000_000,
+    )
+    assert sum_at["control_plane_overhead"]["tool_calls"]["within_limit"] is False
+    assert sum_at["control_plane_overhead"]["all_dimensions_within_limit"] is False
+
+    # 2. Subset > total tool calls or context tokens raises ValueError instead of reporting >100% ratio.
+    with pytest.raises(ValueError, match="control_plane_tool_calls cannot exceed total_tool_calls"):
+        edge_ledger.summarize(control_plane_tool_calls=12, total_tool_calls=10)
+    with pytest.raises(ValueError, match="control_plane_context_tokens cannot exceed total_context_tokens"):
+        edge_ledger.summarize(control_plane_context_tokens=1000, total_context_tokens=500)
