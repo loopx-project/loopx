@@ -3,14 +3,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import importlib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ..coordination.local_authority import CanonicalTodoSnapshot
-    from ..work_items.recommendation_source_io import RecommendationHistory
+from ..coordination.local_authority import CanonicalTodoSnapshot
+from ..work_items._recommendation_history_type import RecommendationHistory
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
-    "CanonicalTodoSnapshot": ("..coordination.local_authority", "CanonicalTodoSnapshot"),
     "read_canonical_todos_if_promoted": ("..coordination.local_authority", "read_canonical_todos_if_promoted"),
     "parse_state_frontmatter": ("..goals.active_state_metadata", "parse_state_frontmatter"),
     "public_safe_compact_text": ("..runtime.public_safety", "public_safe_compact_text"),
@@ -18,7 +16,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "TodoResumeRolloutEvents": (".resume_condition", "TodoResumeRolloutEvents"),
     "registered_agent_ids_for_goal": ("...agent_registry", "registered_agent_ids_for_goal"),
     "extract_review_materials": ("...materials", "extract_review_materials"),
-    "RecommendationHistory": ("..work_items.recommendation_source_io", "RecommendationHistory"),
     "load_recommendation_source_goal": (
         "..work_items.recommendation_source_io",
         "load_recommendation_source_goal",

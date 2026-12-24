@@ -136,26 +136,7 @@ def recommendation_source_context(
     }
 
 
-@dataclass(frozen=True, slots=True)
-class RecommendationHistory:
-    """Latest lane receipts from this status request's complete, strict index."""
-
-    path: Path
-    revision: RunIndexSourceRevision
-    digest: str
-    steps: list[dict[str, object]]
-
-    def current(self, path: Path) -> bool:
-        if path != self.path or run_index_source_revision(path) != self.revision:
-            return False
-        # Recheck the bytes at the original read point, including same-size
-        # rewrites. A missing journal must still follow the normal empty read.
-        try:
-            with path.open("rb") as stream:
-                digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-            return digest == self.digest and run_index_source_revision(path) == self.revision
-        except FileNotFoundError:
-            return False
+from ._recommendation_history_type import RecommendationHistory as RecommendationHistory
 
 
 def recommendation_runs(

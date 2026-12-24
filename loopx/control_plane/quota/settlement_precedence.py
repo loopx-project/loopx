@@ -241,7 +241,7 @@ def _execution_obligation(
     blocked_retry_wait: dict[str, Any] | None = None,
     workspace_guard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return _resolve("build_execution_obligation")(
+    return cast(dict[str, Any], _resolve("build_execution_obligation")(
         should_run=should_run,
         effective_action=effective_action,
         heartbeat_recommendation=heartbeat_recommendation,
@@ -251,7 +251,7 @@ def _execution_obligation(
         blocked_retry_wait=blocked_retry_wait,
         workspace_guard=workspace_guard,
         successor_replan_mode=_resolve("AgentScopeFrontierAction").SUCCESSOR_REPLAN_REQUIRED.value,
-    )
+    ))
 
 
 def _resolve_external_evidence_observation(
