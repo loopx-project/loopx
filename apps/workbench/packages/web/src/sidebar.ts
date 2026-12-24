@@ -1096,14 +1096,8 @@ export function externalImportError(
       return { message: t('sidebar.externalAlreadyImported', title) };
     }
     const reason = error.message.trim();
-    if (error.status === 403) {
-      return {
-        message: reason ? t('sidebar.externalFailedReason', title, reason) : t('sidebar.externalFailed', title),
-      };
-    }
-    if (reason) {
-      return { message: t('sidebar.externalFailedReason', title, reason), retry };
-    }
+    const message = reason ? t('sidebar.externalFailedReason', title, reason) : t('sidebar.externalFailed', title);
+    return error.status === 403 ? { message } : { message, retry };
   }
   return { message: t('sidebar.externalFailed', title), retry };
 }
