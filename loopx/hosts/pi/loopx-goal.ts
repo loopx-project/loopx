@@ -356,6 +356,28 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+function parseLoopxStartArgs(raw: string): { goalId: string | null; goalText: string; error?: string } {
+  let rest = raw.trim();
+  let goalId: string | null = null;
+  if (rest === "--goal-id" || rest.startsWith("--goal-id ") || rest.startsWith("--goal-id=")) {
+    let candidate = "";
+    if (rest.startsWith("--goal-id=")) {
+      const space = rest.indexOf(" ");
+      candidate = (space === -1 ? rest.slice("--goal-id=".length) : rest.slice("--goal-id=".length, space)).trim();
+      rest = space === -1 ? "" : rest.slice(space + 1).trim();
+    } else {
+      const afterFlag = rest.slice("--goal-id".length).trim();
+      const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(afterFlag);
+      if (!match) return { goalId: null, goalText: "", error: "Missing value for --goal-id." };
+      candidate = match[1].trim();
+      rest = (match[2] ?? "").trim();
+    }
+    if (!candidate) return { goalId: null, goalText: "", error: "Missing value for --goal-id." };
+    goalId = candidate;
+  }
+  return { goalId, goalText: rest };
+}
+
   const startLoopx = async (
     trimmed: string,
     key: string,
@@ -365,6 +387,11 @@ export default function (pi: ExtensionAPI) {
     // A status widget from an earlier /loopx preview would otherwise keep
     // floating while the guided start packet renders its own summary.
     ctx.ui.setWidget("loopx", undefined);
+    const parsed = parseLoopxStartArgs(trimmed);
+    if (parsed.error) {
+      ctx.ui.notify(`LoopX start-goal failed: ${parsed.error}`, "error");
+      return;
+    }
     try {
       const threadId = piThreadId(ctx.sessionManager.getSessionFile());
       const stdout = await runLoopxCli(
@@ -376,7 +403,8 @@ export default function (pi: ExtensionAPI) {
           "--project",
           ".",
           "--goal-text",
-          trimmed,
+          parsed.goalText,
+          ...(parsed.goalId ? ["--goal-id", parsed.goalId] : []),
           "--host-surface",
           "pi",
           ...(threadId ? ["--thread-id", threadId] : []),
