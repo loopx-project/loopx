@@ -85,7 +85,6 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
 
 function createHarness(opts: {
   autoReviewOnIdle?: boolean;
-  independentReviewer?: NonNullable<ConstructorParameters<typeof StewardLedgerService>[0]['supervision']>['independentReviewer'];
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-supervised-turn-'));
   const workdir = join(dir, 'repo-main');
@@ -108,7 +107,6 @@ function createHarness(opts: {
       startTimer: false,
       autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
       now: () => clockMs,
-      ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
     },
   });
   return {
@@ -130,13 +128,7 @@ function createHarness(opts: {
 }
 
 test('late startTurn resolution after a fast worker settles keeps terminal state on retry and rework', async () => {
-  const h = createHarness({
-    independentReviewer: async () => ({
-      verdict: 'rework',
-      summary: 'Need concrete test output',
-      findings: [{ severity: 'blocking', criterion: 'tests', detail: 'Include test output' }],
-    }),
-  });
+  const h = createHarness();
   try {
     // 1. Transient failure -> due retry where worker finishes before startTurn resolves.
     h.adapter.enqueue(async () => {
@@ -191,7 +183,7 @@ test('late startTurn resolution after a fast worker settles keeps terminal state
       return { stopReason: 'end_turn' };
     });
     delayNextStart = true;
-    const review = await h.ledger.supervision.reviewTask(task.id, { automatic: true });
+    const review = await h.ledger.supervision.reviewTask(task.id, { verdict: 'rework', summary: 'Include test evidence' });
     assert.equal(review.verdict, 'rework');
     assert.equal(review.round, 1);
 
@@ -208,13 +200,7 @@ test('late startTurn resolution after a fast worker settles keeps terminal state
 });
 
 test('lost start response after committed turn.started preserves retry and rework accounting without skipped logs', async () => {
-  const h = createHarness({
-    independentReviewer: async () => ({
-      verdict: 'rework',
-      summary: 'Missing verification',
-      findings: [{ severity: 'blocking', criterion: 'verify', detail: 'Run checks' }],
-    }),
-  });
+  const h = createHarness();
   try {
     h.adapter.enqueue(async () => {
       throw new Error('HTTP 503 Service Unavailable');
@@ -260,7 +246,7 @@ test('lost start response after committed turn.started preserves retry and rewor
       return { stopReason: 'end_turn' };
     });
     dropNextResponse = true;
-    const review = await h.ledger.supervision.reviewTask(task.id, { automatic: true });
+    const review = await h.ledger.supervision.reviewTask(task.id, { verdict: 'rework', summary: 'Include test evidence' });
     assert.equal(review.verdict, 'rework');
     assert.equal(review.round, 1);
 
@@ -275,13 +261,7 @@ test('lost start response after committed turn.started preserves retry and rewor
 });
 
 test('rejected or rolled-back start consumes zero retry or rework budget', async () => {
-  const h = createHarness({
-    independentReviewer: async () => ({
-      verdict: 'rework',
-      summary: 'Need fix',
-      findings: [{ severity: 'blocking', criterion: 'fix', detail: 'Fix defect' }],
-    }),
-  });
+  const h = createHarness();
   try {
     // 1. Transient retry whose SQLite start transaction rolls back after beforeStart runs.
     h.adapter.enqueue(async () => {
@@ -342,7 +322,7 @@ test('rejected or rolled-back start consumes zero retry or rework budget', async
     const originalReworkTurn = h.ledger.dispatch.getTask(reworkTask.id)!.lastTurnId;
 
     rollbackNextStart = true;
-    const review = await h.ledger.supervision.reviewTask(reworkTask.id, { automatic: true });
+    const review = await h.ledger.supervision.reviewTask(reworkTask.id, { verdict: 'rework', summary: 'Include test evidence' });
     assert.equal(review.verdict, 'pending_verification');
 
     const supRow = h.store.db
