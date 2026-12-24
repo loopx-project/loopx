@@ -5448,6 +5448,7 @@ export const ja: Messages = {
   'mainConv.dock.status.idle': '返信済み',
   'mainConv.dock.status.completed': '完了',
   'mainConv.dock.status.failed': '失敗',
+  'mainConv.dock.status.dispatch_unconfirmed': '起動未確認',
   'mainConv.dock.status.cancelled': '中断',
   'mainConv.dock.status.user_intervened': '手動介入',
   'mainConv.dock.alreadyHandled': 'この承認は既に他所で処理されました。状態を更新しました。',

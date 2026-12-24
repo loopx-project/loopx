@@ -46,6 +46,7 @@ export type StewardWorkspacePolicy = (typeof STEWARD_WORKSPACE_POLICIES)[number]
 
 export const STEWARD_TASK_STATUSES = [
   'awaiting_approval',
+  'dispatch_unconfirmed',
   'queued_workspace',
   'running',
   'idle',
@@ -615,8 +616,8 @@ interface WorkerInterrupt {
  */
 export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
-  // Admission can await overrides and directory ownership while the durable
-  // task still looks like a pending approval. Plan and task IDs can overlap.
+  // Serialize concurrent overrides and keep a live plan stable during admission.
+  // The authorization of each threadless member is persisted separately below.
   private readonly admittingTasks = new Set<string>();
   /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
   private readonly pendingInterrupts = new Map<string, WorkerInterrupt>();
@@ -1074,7 +1075,6 @@ export class StewardDispatchService {
         task.promotedAt,
         task.supervisionFenced ? 1 : 0,
       );
-    this.deps.loopx?.inlineTurns?.changed(parentGoalId ?? undefined);
   }
 
   // Goal promotion has its own atomic writes. A stale launch snapshot must
@@ -1611,8 +1611,7 @@ export class StewardDispatchService {
     return rows.map((row) => this.hydrateTask(rowToTask(row)));
   }
 
-  /** A plan already entering dispatch is not awaiting another owner decision. The existing
-   * admitOnce fence is the authority, including when only one sibling was approved by task ID. */
+  /** Defer reads of a changing plan until its current admission finishes. */
   private ownerDecisionFilter(): { sql: string; args: string[] } {
     if (!this.admittingTasks.size) return { sql: '1', args: [] };
     return {
@@ -2353,7 +2352,7 @@ export class StewardDispatchService {
           const reason = err instanceof Error ? err.message : String(err);
           const settled = this.deps.store.db.prepare(`UPDATE steward_tasks SET status = 'cancelled',
             error_message = ?, client_request_id = NULL, settled_at = ?, updated_at = ?
-            WHERE id IN (SELECT value FROM json_each(?)) AND status = 'awaiting_approval' AND thread_id IS NULL
+            WHERE id IN (SELECT value FROM json_each(?)) AND status = 'dispatch_unconfirmed' AND thread_id IS NULL
               AND started_at IS NULL AND last_turn_id IS NULL AND supervision_fenced = 0 AND promoted_goal_id IS NULL`)
             .run(`Not started because task ${task.id} failed: ${reason.slice(0, 160)}`, at, at, JSON.stringify(untouched));
           if (settled.changes) this.deps.loopx?.inlineTurns?.changed(task.returnRoute?.goalId);
@@ -2483,9 +2482,16 @@ export class StewardDispatchService {
         }
       }
     }
-    for (const task of prepared) {
-      this.insertTask(task);
-    }
+    // Only a workspace queue or a bound thread can confirm dispatch. If
+    // interrupted before either receipt, retain the decision and request key
+    // without replaying the launch or inferring a worker failure on startup.
+    this.deps.store.transaction(() => {
+      for (const task of prepared) {
+        if (!requiresApproval) task.status = 'dispatch_unconfirmed';
+        this.insertTask(task);
+      }
+    });
+    this.deps.loopx?.inlineTurns?.changed(returnRoute?.goalId);
 
     if (requiresApproval) {
       return {
@@ -2603,25 +2609,24 @@ export class StewardDispatchService {
 
     // Resolve all overrides before writing any of them. Selection can await I/O.
     for (const task of prepared) this.assertHandoffBindings(task);
-    for (const updated of prepared) {
-      if (!overrideById.has(updated.id)) continue;
-      this.deps.store.db
-        .prepare(
-          `UPDATE steward_tasks
-           SET readonly = ?, agent = ?, model = ?, effort = ?, permission_mode = ?, workspace_policy = ?, updated_at = ?
-           WHERE id = ? AND status = 'awaiting_approval'`,
-        )
-        .run(
-          updated.readonly ? 1 : 0,
-          updated.agent,
-          updated.model,
-          updated.effort,
-          updated.permissionMode ?? null,
-          updated.workspacePolicy,
-          now,
-          updated.id,
-        );
-    }
+    // Commit overrides and the exact selected members together before any
+    // workspace or thread I/O. Existing-thread continuations have their own
+    // withdrawal and workspace reservation rules.
+    this.deps.store.transaction(() => {
+      const claim = this.deps.store.db.prepare(`UPDATE steward_tasks
+        SET readonly = ?, agent = ?, model = ?, effort = ?, permission_mode = ?, workspace_policy = ?,
+            status = ?, updated_at = ?
+        WHERE id = ? AND thread_id IS ? AND status = 'awaiting_approval'
+          AND supervision_fenced = 0 AND promoted_goal_id IS NULL`);
+      for (const task of prepared) {
+        if (task.threadId === null) task.status = 'dispatch_unconfirmed';
+        else if (!overrideById.has(task.id)) continue;
+        const result = claim.run(task.readonly ? 1 : 0, task.agent, task.model, task.effort,
+          task.permissionMode ?? null, task.workspacePolicy, task.status, now, task.id, task.threadId);
+        if (!result.changes) throw new HttpError(409, 'pending_plan_changed');
+      }
+    });
+    this.deps.loopx?.inlineTurns?.changed(prepared[0]?.returnRoute?.goalId);
 
     const started = await this.dispatchAuthorizedBatch(prepared);
     const notifyParents = new Set<string>();
@@ -2956,6 +2961,7 @@ export class StewardDispatchService {
         supervisionFenced: false,
       };
       this.insertTask(task);
+      this.deps.loopx?.inlineTurns?.changed(task.returnRoute?.goalId);
 
       if (ownerStep || input.requireApproval === true) {
         return {

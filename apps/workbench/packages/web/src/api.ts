@@ -598,6 +598,7 @@ export type StewardTaskPermissionMode = 'read_only' | 'ask' | 'auto_edit' | 'ful
 
 export type StewardTaskStatus =
   | 'awaiting_approval'
+  | 'dispatch_unconfirmed'
   | 'queued_workspace'
   | 'running'
   | 'idle'

@@ -5452,6 +5452,7 @@ export const en: Messages = {
   'mainConv.dock.status.idle': 'Replied',
   'mainConv.dock.status.completed': 'Finished',
   'mainConv.dock.status.failed': 'Failed',
+  'mainConv.dock.status.dispatch_unconfirmed': 'Launch unconfirmed',
   'mainConv.dock.status.cancelled': 'Interrupted',
   'mainConv.dock.status.user_intervened': 'Taken over',
   'mainConv.dock.alreadyHandled': 'This approval was already handled elsewhere; status refreshed.',

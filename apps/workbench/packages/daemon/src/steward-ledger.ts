@@ -149,7 +149,7 @@ function standaloneLedgerTask(task: StewardTaskRecord): StewardLedgerItem {
       ? 'needs_user'
       : task.status === 'running' || task.status === 'queued_workspace'
         ? 'running'
-        : task.status === 'failed'
+        : task.status === 'failed' || task.status === 'dispatch_unconfirmed'
           ? 'blocked'
           : 'idle_open';
   return {
