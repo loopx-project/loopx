@@ -33,6 +33,18 @@ def _as_items(value: object) -> Sequence[object]:
 
 
 def _wire_json(value: object) -> object:
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is bool or value is None:
+        return value
+    if value_type is float:
+        return value if math.isfinite(value) else str(value)
+    if value_type is dict:
+        return {
+            key if type(key) is str else str(key): _wire_json(entry)
+            for key, entry in value.items()
+        }
+    if value_type is list or value_type is tuple:
+        return [_wire_json(entry) for entry in value]
     if isinstance(value, Mapping):
         return {str(key): _wire_json(entry) for key, entry in value.items()}
     if isinstance(value, (list, tuple)):
@@ -176,6 +188,17 @@ def _is_synthetic_contract_item(item: Mapping[str, object] | None) -> bool:
         {"item": _wire_json(item) if item is not None else None},
     )
     return _expect_bool(resp, "synthetic", "is_synthetic_contract_item")
+
+
+def _synthetic_contract_mask(items: Sequence[Mapping[str, object]]) -> list[bool]:
+    """Classify a page in order without transmitting the embedded Quota or Todo data."""
+    if not items:
+        return []
+    identities = [{"goal_id": item.get("goal_id"), "source": item.get("source")} for item in items]
+    mask = _invoke_policy("synthetic_contract_mask", {"items": _wire_json(identities)}).get("synthetic")
+    if not isinstance(mask, list) or len(mask) != len(items) or not all(isinstance(flag, bool) for flag in mask):
+        raise RuntimeError("Invalid TypeScript synthetic_contract_mask response")
+    return mask
 
 
 def _attention_packet_key(item: Mapping[str, object] | None) -> tuple[bool, str] | None:

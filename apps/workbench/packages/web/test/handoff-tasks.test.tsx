@@ -59,6 +59,94 @@ test('attached review pins the selected transcript and abandons the read without
   assert.deepEqual(writes, [{ model: 'example', effort: 'high', autoContinue: true, revision: 'original+&' }]);
 });
 
+test('a local owner can review tasks while the original handoff choices stay locked on read retry', async ctx => {
+  const thread = { id: 'chapter', title: 'Chapter' } as Thread;
+  const choice = { model: 'example', effort: 'high', autoContinue: false };
+  const reads: string[] = [];
+  const writes: unknown[] = [];
+  let phase = 'reading';
+  let opened = false;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ code: 'handoff_receiver' }, { status: 409 });
+    }
+    if (url.includes('?')) {
+      reads.push(url);
+      return Response.json(result);
+    }
+    return Response.json({ goalId: 'book', agentId: 'editor', revision: 'reviewed',
+      models: [{ id: 'example', efforts: ['high'] }], handoff: { phase, ...choice } });
+  });
+  const view = <ManagedHandoffOwner.Provider value>
+    <AgentHandoffDialog thread={thread} token={fixtureToken} onOpen={() => { opened = true; }} onClose={assert.fail} />
+  </ManagedHandoffOwner.Provider>;
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view); });
+  assert.deepEqual(reads, ['/api/loopx/agent-handoff/chapter/managed-handoff?revision=reviewed']);
+  assert.ok(text(ui).includes(t('loopx.handoff.attempts', 2)));
+  const toggle = ui.root.findByProps({ role: 'switch' }).props;
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle['aria-checked'], false);
+  assert.deepEqual(writes, []);
+  await act(async () => ui.root.findByType(Dialog).props.onConfirm());
+  assert.deepEqual(writes, [{ ...choice, revision: 'reviewed' }]);
+  assert.equal(opened, false);
+  assert.ok(ui.root.findByProps({ role: 'alert' }).children.includes(t('loopx.handoff.receiver')));
+  assert.ok(text(ui).includes(t('loopx.handoff.attempts', 2)));
+  act(() => ui.unmount());
+
+  for (phase of ['creating', 'releasing', 'activating']) {
+    await act(async () => { ui = create(view); });
+    assert.equal(ui.root.findAllByProps({ className: 'handoff-tasks' }).length, 0);
+    act(() => ui.unmount());
+  }
+  assert.equal(reads.length, 2);
+});
+
+test('the first check after an interrupted read refreshes evidence without authorizing a resend', async ctx => {
+  const destination = { executor: 'agy-cli', model: 'example', effort: null,
+    permissionMode: 'unrestricted_explicit', confirmUnrestricted: true };
+  const choice = { model: 'example', effort: 'high', autoContinue: false, destination };
+  const resumeRead = 'a'.repeat(64);
+  const writes: unknown[] = [];
+  let opened = false;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      writes.push(JSON.parse(String(init.body)));
+      return writes.length === 1 ? Response.json({ code: 'handoff_recheck' }, { status: 409 })
+        : Response.json({ handoff: { phase: 'completed' } });
+    }
+    if (url.includes('?')) return Response.json({ ...result, preview: { ...preview, failed_attempt_count: writes.length + 2 } });
+    return Response.json({ goalId: 'book', agentId: 'editor', revision: 'original',
+      models: [{ id: 'example', efforts: ['high'] }], handoff: { phase: 'reading', ...choice },
+      ...(writes.length && { resumeRead }) });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(<ManagedHandoffOwner.Provider value>
+    <AgentHandoffDialog thread={{ id: 'read', title: 'Book' } as Thread} token={fixtureToken}
+      onOpen={() => { opened = true; }} onClose={assert.fail} />
+  </ManagedHandoffOwner.Provider>); });
+  ctx.after(() => act(() => ui.unmount()));
+  const dialog = () => ui.root.findByType(Dialog).props;
+  const click = () => act(async () => dialog().onConfirm());
+  assert.ok(text(ui).includes(t('loopx.handoff.attempts', 2)));
+  await click();
+  assert.equal(dialog().confirmLabel, t('loopx.handoff.recheck'));
+  assert.equal(dialog().danger, false);
+  assert.ok(text(ui).includes(t('loopx.handoff.attempts', 3)));
+  assert.equal(opened, false);
+  await click();
+  const original = { ...choice, revision: 'original' };
+  assert.deepEqual(writes, [original]);
+  assert.equal(dialog().confirmLabel, t('loopx.handoff.resumeRead'));
+  assert.equal(dialog().danger, true);
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.handoff.queued')));
+  await click();
+  assert.deepEqual(writes, [original, { ...original, resumeRead }]);
+  assert.equal(opened, true);
+});
+
 test('managed review ignores an old success after cancellation or a changed session and never posts a task', async ctx => {
   const requests: { url: string; init: RequestInit; reply: (response: Response) => void }[] = [];
   ctx.mock.method(globalThis, 'fetch', (url: string, init: RequestInit) =>

@@ -1,25 +1,67 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import importlib
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from ..control_plane.capability_hooks import (
-    POST_WRITEBACK_HOOK_DISPATCH_SCHEMA_VERSION,
-    PostWritebackHookRegistration,
-    PostWritebackSourceRejected,
-    dispatch_post_writeback_hooks,
-)
-from ..control_plane.post_writeback_composition_retry import (
-    append_composition_retry_receipt,
-    build_composition_retry_receipt,
-    composition_retry_receipt_id,
-    composition_retry_receipt_log_path,
-    composition_retry_receipt_ref,
-    settle_composition_retry_receipt,
-)
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import PostWritebackHookRegistration
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "POST_WRITEBACK_HOOK_DISPATCH_SCHEMA_VERSION": (
+        "..control_plane.capability_hooks",
+        "POST_WRITEBACK_HOOK_DISPATCH_SCHEMA_VERSION",
+    ),
+    "PostWritebackHookRegistration": ("..control_plane.capability_hooks", "PostWritebackHookRegistration"),
+    "PostWritebackSourceRejected": ("..control_plane.capability_hooks", "PostWritebackSourceRejected"),
+    "dispatch_post_writeback_hooks": ("..control_plane.capability_hooks", "dispatch_post_writeback_hooks"),
+    "append_composition_retry_receipt": (
+        "..control_plane.post_writeback_composition_retry",
+        "append_composition_retry_receipt",
+    ),
+    "build_composition_retry_receipt": (
+        "..control_plane.post_writeback_composition_retry",
+        "build_composition_retry_receipt",
+    ),
+    "composition_retry_receipt_id": (
+        "..control_plane.post_writeback_composition_retry",
+        "composition_retry_receipt_id",
+    ),
+    "composition_retry_receipt_log_path": (
+        "..control_plane.post_writeback_composition_retry",
+        "composition_retry_receipt_log_path",
+    ),
+    "composition_retry_receipt_ref": (
+        "..control_plane.post_writeback_composition_retry",
+        "composition_retry_receipt_ref",
+    ),
+    "settle_composition_retry_receipt": (
+        "..control_plane.post_writeback_composition_retry",
+        "settle_composition_retry_receipt",
+    ),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 PostWritebackProjectionBuilder = Callable[..., Mapping[str, object]]
@@ -58,7 +100,7 @@ def _composition_failure_dispatch(
             failure["durable_receipt_ref"] = receipt_ref
         failures.append(failure)
     return {
-        "schema_version": POST_WRITEBACK_HOOK_DISPATCH_SCHEMA_VERSION,
+        "schema_version": _resolve("POST_WRITEBACK_HOOK_DISPATCH_SCHEMA_VERSION"),
         "phase": "post_writeback",
         "registered_count": len(hooks),
         "invoked_count": 0,
@@ -97,7 +139,7 @@ def _recorded_composition_failure(
 ) -> dict[str, Any]:
     """Persist one retryable receipt, degrading to identity-only on journal errors."""
 
-    receipt = build_composition_retry_receipt(
+    receipt = _resolve("build_composition_retry_receipt")(
         goal_id=goal_id,
         event_kind=event_kind,
         identity=identity,
@@ -106,11 +148,11 @@ def _recorded_composition_failure(
         hook_identities=_composition_hook_identities(hooks),
         error_code=error_code,
     )
-    receipt_ref: str | None = composition_retry_receipt_ref(
+    receipt_ref: str | None = _resolve("composition_retry_receipt_ref")(
         str(receipt["receipt_id"])
     )
     try:
-        append_composition_retry_receipt(journal_path, receipt)
+        _resolve("append_composition_retry_receipt")(journal_path, receipt)
     except (OSError, ValueError):
         receipt_ref = None
     return _composition_failure_dispatch(
@@ -129,7 +171,7 @@ def _settle_composition_retry_quietly(
     hooks: Sequence[PostWritebackHookRegistration],
 ) -> None:
     try:
-        settle_composition_retry_receipt(
+        _resolve("settle_composition_retry_receipt")(
             journal_path,
             goal_id=goal_id,
             event_kind=event_kind,
@@ -167,11 +209,11 @@ def dispatch_committed_cli_post_writeback_hooks(
     """
 
     try:
-        runtime_root = resolve_runtime_root(
-            load_registry(registry_path), runtime_root_arg
+        runtime_root = _resolve("resolve_runtime_root")(
+            _resolve("load_registry")(registry_path), runtime_root_arg
         )
-        journal_path = composition_retry_receipt_log_path(runtime_root, goal_id)
-        composition_retry_receipt_id(
+        journal_path = _resolve("composition_retry_receipt_log_path")(runtime_root, goal_id)
+        _resolve("composition_retry_receipt_id")(
             goal_id=goal_id,
             event_kind=event_kind,
             identity=identity,
@@ -208,7 +250,7 @@ def dispatch_committed_cli_post_writeback_hooks(
             error_code="source_projection_failed",
         )
     try:
-        result = dispatch_post_writeback_hooks(
+        result = _resolve("dispatch_post_writeback_hooks")(
             hooks,
             source={
                 "schema_version": "loopx_post_writeback_hook_source_v0",
@@ -235,7 +277,7 @@ def dispatch_committed_cli_post_writeback_hooks(
             },
             runtime_root=runtime_root,
         )
-    except PostWritebackSourceRejected:
+    except _resolve("PostWritebackSourceRejected"):
         # A deterministic decoder verdict cannot succeed on replay. Preserve
         # the composition failure category without creating misleading
         # retry work; the typed runtime remains the source-field authority.

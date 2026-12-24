@@ -138,6 +138,7 @@ test("ordinary completion is conditional on deliverable acceptance, not Turn acc
   assert.equal(plan.steps[0].command_condition, "todo_deliverable_complete");
   assert.equal(plan.steps[0].conditional, undefined); // Validation itself is never optional.
   assert.match(plan.steps[0].precondition, /original declaration and current lease/);
+  assert.match(plan.steps[0].precondition, /If no check is declared, verify the outcome and close it with evidence/);
   assert.match(plan.steps[0].precondition, /Use --evidence for an artifact pointer/);
   assert.match(plan.steps[0].precondition,
     /--result-file requires approved Goal acceptance criteria bound to this Todo, not merely a Todo validator/);

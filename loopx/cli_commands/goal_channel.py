@@ -1,19 +1,81 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .goal_channel_runtime import (
-    register_goal_channel_runtime_commands,
-    run_goal_channel_runtime,
-)
-from .goal_channel_operation import (
-    GoalChannelOperationContext,
-    register_goal_channel_operation_commands,
-    run_goal_channel_operation,
-)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "LARK_EXTENSION_ID": ("..extensions.lark", "LARK_EXTENSION_ID"),
+    "LARK_GOAL_CHANNEL_PERMISSION": ("..extensions.lark", "LARK_GOAL_CHANNEL_PERMISSION"),
+    "add_lark_goal_channel_target": ("..extensions.lark.goal_channel", "add_lark_goal_channel_target"),
+    "configure_lark_goal_channel_automation": (
+        "..extensions.lark.goal_channel",
+        "configure_lark_goal_channel_automation",
+    ),
+    "default_goal_channel_binding_path": (
+        "..extensions.lark.goal_channel",
+        "default_goal_channel_binding_path",
+    ),
+    "default_goal_channel_target_path": (
+        "..extensions.lark.goal_channel",
+        "default_goal_channel_target_path",
+    ),
+    "doctor_lark_goal_channel": ("..extensions.lark.goal_channel", "doctor_lark_goal_channel"),
+    "goal_channel_target_for_name": ("..extensions.lark.goal_channel", "goal_channel_target_for_name"),
+    "list_goal_channel_targets": ("..extensions.lark.goal_channel", "list_goal_channel_targets"),
+    "notify_lark_goal_channel_gate": (
+        "..extensions.lark.goal_channel",
+        "notify_lark_goal_channel_gate",
+    ),
+    "read_goal_channel_binding": ("..extensions.lark.goal_channel", "read_goal_channel_binding"),
+    "read_goal_channel_targets": ("..extensions.lark.goal_channel", "read_goal_channel_targets"),
+    "setup_lark_goal_channel": ("..extensions.lark.goal_channel", "setup_lark_goal_channel"),
+    "sync_lark_goal_channel": ("..extensions.lark.goal_channel", "sync_lark_goal_channel"),
+    "binding_for_goal": ("..extensions.lark.goal_channel_contracts", "binding_for_goal"),
+    "notification_request_snapshot": (
+        "..extensions.lark.goal_channel_contracts",
+        "notification_request_snapshot",
+    ),
+    "operation_packet": ("..extensions.lark.goal_channel_contracts", "operation_packet"),
+    "upgrade_lark_goal_topics": ("..extensions.lark.goal_topic_batch", "upgrade_lark_goal_topics"),
+    "default_extension_state_file": ("..extensions.runtime", "default_extension_state_file"),
+    "resolve_extension_activation": ("..extensions.runtime", "resolve_extension_activation"),
+    "resolve_goal_source_runtime_route": (
+        "..control_plane.runtime.runtime_projection_route",
+        "resolve_goal_source_runtime_route",
+    ),
+    "register_goal_channel_runtime_commands": (
+        ".goal_channel_runtime",
+        "register_goal_channel_runtime_commands",
+    ),
+    "run_goal_channel_runtime": (".goal_channel_runtime", "run_goal_channel_runtime"),
+    "GoalChannelOperationContext": (".goal_channel_operation", "GoalChannelOperationContext"),
+    "register_goal_channel_operation_commands": (
+        ".goal_channel_operation",
+        "register_goal_channel_operation_commands",
+    ),
+    "run_goal_channel_operation": (".goal_channel_operation", "run_goal_channel_operation"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "build_quota_should_run": ("..quota", "build_quota_should_run"),
+    "collect_status": ("..status", "collect_status"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 PrintPayload = Callable[
@@ -191,13 +253,13 @@ def register_goal_channel_commands(
     )
     notify.add_argument("--execute", action="store_true")
 
-    register_goal_channel_operation_commands(
+    _lazy("register_goal_channel_operation_commands")(
         sub,
         add_subcommand_format,
         _add_common_args,
     )
 
-    register_goal_channel_runtime_commands(sub, add_subcommand_format)
+    _lazy("register_goal_channel_runtime_commands")(sub, add_subcommand_format)
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -244,13 +306,11 @@ def _error_packet(
 
 
 def _target_path(args: argparse.Namespace, runtime_root: Path) -> Path:
-    from ..extensions.lark.goal_channel import default_goal_channel_target_path
-
     value = getattr(args, "target_path", None)
     return (
         Path(str(value)).expanduser()
         if value
-        else default_goal_channel_target_path(runtime_root)
+        else _lazy("default_goal_channel_target_path")(runtime_root)
     )
 
 
@@ -259,19 +319,14 @@ def _provider_target(
     target_path: Path,
     target_name: str,
 ) -> dict[str, Any] | None:
-    from ..extensions.lark.goal_channel import goal_channel_target_for_name, read_goal_channel_targets
-
-    return goal_channel_target_for_name(
-        read_goal_channel_targets(target_path),
+    return _lazy("goal_channel_target_for_name")(
+        _lazy("read_goal_channel_targets")(target_path),
         target_name,
     )
 
 
 def _binding_target_name(binding_path: Path, goal_id: str) -> str:
-    from ..extensions.lark.goal_channel import read_goal_channel_binding
-    from ..extensions.lark.goal_channel_contracts import binding_for_goal
-
-    binding = binding_for_goal(read_goal_channel_binding(binding_path), goal_id) or {}
+    binding = _lazy("binding_for_goal")(_lazy("read_goal_channel_binding")(binding_path), goal_id) or {}
     return str(binding.get("target_ref") or "")
 
 
@@ -282,11 +337,7 @@ def _source_context(
     goal_id: str,
     binding_path_arg: str | None = None,
 ) -> tuple[dict[str, Any], Path, Path, Path]:
-    from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
-    from ..extensions.lark.goal_channel import default_goal_channel_binding_path
-    from ..history import load_registry
-
-    source_route = resolve_goal_source_runtime_route(
+    source_route = _lazy("resolve_goal_source_runtime_route")(
         registry_path=registry_path,
         goal_id=goal_id,
         registry=registry,
@@ -296,12 +347,12 @@ def _source_context(
         registry
         if source_registry_path.expanduser().resolve()
         == registry_path.expanduser().resolve()
-        else load_registry(source_registry_path)
+        else _lazy("load_registry")(source_registry_path)
     )
     binding_path = (
         Path(binding_path_arg).expanduser()
         if binding_path_arg
-        else default_goal_channel_binding_path(source_registry_path)
+        else _lazy("default_goal_channel_binding_path")(source_registry_path)
     )
     source_runtime_root = Path(str(source_route["source_runtime_root"]))
     return source_registry, source_registry_path, binding_path, source_runtime_root
@@ -316,12 +367,9 @@ def _attach_goals(
     provider_target: Mapping[str, Any],
     execute: bool,
 ) -> dict[str, Any]:
-    from ..extensions.lark.goal_channel import setup_lark_goal_channel
-    from ..extensions.lark.goal_channel_contracts import operation_packet
-
     unique_goal_ids = list(dict.fromkeys(str(goal_id) for goal_id in goal_ids))
     if not unique_goal_ids:
-        return operation_packet(
+        return _lazy("operation_packet")(
             ok=False,
             goal_id=None,
             operation="attach",
@@ -332,7 +380,7 @@ def _attach_goals(
             details={"goal_count": 0, "completed_count": 0},
         )
     if len(unique_goal_ids) > 8:
-        return operation_packet(
+        return _lazy("operation_packet")(
             ok=False,
             goal_id=None,
             operation="attach",
@@ -351,7 +399,7 @@ def _attach_goals(
             registry_path=registry_path,
             goal_id=goal_id,
         )
-        result = setup_lark_goal_channel(
+        result = _lazy("setup_lark_goal_channel")(
             registry=source_registry,
             registry_path=source_registry_path,
             goal_id=goal_id,
@@ -379,7 +427,7 @@ def _attach_goals(
         if execute and not result.get("ok"):
             break
     ok = len(results) == len(unique_goal_ids) and all(item["ok"] for item in results)
-    return operation_packet(
+    return _lazy("operation_packet")(
         ok=ok,
         goal_id=None,
         operation="attach",
@@ -411,17 +459,13 @@ def _quota_packet(
     goal_id: str,
     agent_id: str | None,
 ) -> dict[str, Any]:
-    from ..extensions.lark.goal_channel_contracts import notification_request_snapshot
-    from ..quota import build_quota_should_run
-    from ..status import collect_status
-
-    status = collect_status(
+    status = _lazy("collect_status")(
         registry_path=registry_path,
         runtime_root_override=runtime_root_arg,
         limit=20,
         goal_id=goal_id,
     )
-    packet = build_quota_should_run(
+    packet = _lazy("build_quota_should_run")(
         status,
         goal_id=goal_id,
         agent_id=agent_id,
@@ -429,7 +473,7 @@ def _quota_packet(
     # Transport adapter: retain the complete same-read Todo projection only
     # for this notification. Quota's 180-character hot path stays unchanged;
     # the shared TS presentation owner checks identity/version/lifecycle.
-    packet["request_snapshot"] = notification_request_snapshot(status, goal_id)
+    packet["request_snapshot"] = _lazy("notification_request_snapshot")(status, goal_id)
     return packet
 
 
@@ -443,26 +487,11 @@ def handle_goal_channel_command(
 ) -> int | None:
     if args.command != "goal-channel":
         return None
-    from ..extensions.lark import LARK_EXTENSION_ID, LARK_GOAL_CHANNEL_PERMISSION
-    from ..extensions.lark.goal_channel import (
-        add_lark_goal_channel_target,
-        configure_lark_goal_channel_automation,
-        default_goal_channel_binding_path,
-        doctor_lark_goal_channel,
-        list_goal_channel_targets,
-        notify_lark_goal_channel_gate,
-        setup_lark_goal_channel,
-        sync_lark_goal_channel,
-    )
-    from ..extensions.runtime import default_extension_state_file, resolve_extension_activation
-    from ..history import load_registry
-    from ..paths import resolve_runtime_root
-
     command = str(args.goal_channel_command)
     execute = bool(getattr(args, "execute", False))
     goal_id = str(args.goal_id) if command not in {"attach", "target"} else None
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(
+    registry = _lazy("load_registry")(registry_path)
+    runtime_root = _lazy("resolve_runtime_root")(
         registry,
         runtime_root_arg,
         registry_path=registry_path,
@@ -474,7 +503,7 @@ def handle_goal_channel_command(
             registry_path=registry_path,
             goal_id=goal_id,
         )
-        payload = run_goal_channel_runtime(
+        payload = _lazy("run_goal_channel_runtime")(
             args, registry=source_registry, registry_path=source_registry_path
         )
         print_payload(payload, output_format(args), render_goal_channel_markdown)
@@ -488,9 +517,9 @@ def handle_goal_channel_command(
             registry_path=registry_path,
             goal_id=goal_id,
         )
-        payload = run_goal_channel_operation(
+        payload = _lazy("run_goal_channel_operation")(
             args,
-            context=GoalChannelOperationContext(
+            context=_lazy("GoalChannelOperationContext")(
                 invoked_runtime_root=runtime_root,
                 source_registry_path=source_path,
                 source_runtime_root=source_root,
@@ -511,7 +540,7 @@ def handle_goal_channel_command(
             goal_id=goal_id,
             binding_path_arg=getattr(args, "binding_path", None),
         )
-        default_binding_path = default_goal_channel_binding_path(source_registry_path)
+        default_binding_path = _lazy("default_goal_channel_binding_path")(source_registry_path)
     else:
         binding_path = None
         default_binding_path = None
@@ -549,7 +578,7 @@ def handle_goal_channel_command(
             binding_path_arg=getattr(args, "binding_path", None),
         )
         try:
-            payload = configure_lark_goal_channel_automation(
+            payload = _lazy("configure_lark_goal_channel_automation")(
                 registry=source_registry,
                 goal_id=goal_id,
                 binding_path=binding_path,
@@ -570,10 +599,10 @@ def handle_goal_channel_command(
         print_payload(payload, output_format(args), render_goal_channel_markdown)
         return 0 if payload.get("ok") else 1
     try:
-        activation = resolve_extension_activation(
-            LARK_EXTENSION_ID,
-            state_file=default_extension_state_file(runtime_root),
-            required_permissions=(LARK_GOAL_CHANNEL_PERMISSION,),
+        activation = _lazy("resolve_extension_activation")(
+            _lazy("LARK_EXTENSION_ID"),
+            state_file=_lazy("default_extension_state_file")(runtime_root),
+            required_permissions=(_lazy("LARK_GOAL_CHANNEL_PERMISSION"),),
         )
     except Exception:
         payload = _error_packet(
@@ -589,7 +618,7 @@ def handle_goal_channel_command(
             if command == "target":
                 target_command = str(args.goal_channel_target_command)
                 if target_command == "add":
-                    payload = add_lark_goal_channel_target(
+                    payload = _lazy("add_lark_goal_channel_target")(
                         target_path=target_path,
                         target_name=args.name,
                         chat_id=args.chat_id,
@@ -603,7 +632,7 @@ def handle_goal_channel_command(
                         execute=execute,
                     )
                 elif target_command == "list":
-                    payload = list_goal_channel_targets(target_path=target_path)
+                    payload = _lazy("list_goal_channel_targets")(target_path=target_path)
                 else:
                     raise ValueError(
                         f"unknown goal-channel target command: {target_command}"
@@ -644,9 +673,9 @@ def handle_goal_channel_command(
                     goal_id=goal_id,
                     binding_path_arg=getattr(args, "binding_path", None),
                 )
-                operation_payload = run_goal_channel_operation(
+                operation_payload = _lazy("run_goal_channel_operation")(
                     args,
-                    context=GoalChannelOperationContext(
+                    context=_lazy("GoalChannelOperationContext")(
                         invoked_runtime_root=runtime_root,
                         source_registry_path=source_registry_path,
                         source_runtime_root=source_runtime_root,
@@ -668,9 +697,7 @@ def handle_goal_channel_command(
                         else None
                     )
                     if command == "upgrade":
-                        from ..extensions.lark.goal_topic_batch import upgrade_lark_goal_topics
-
-                        payload = upgrade_lark_goal_topics(
+                        payload = _lazy("upgrade_lark_goal_topics")(
                             registry=source_registry,
                             registry_path=source_registry_path,
                             goal_id=goal_id,
@@ -689,7 +716,7 @@ def handle_goal_channel_command(
                             summary="configure the named shared provider target first",
                         )
                     elif command == "setup":
-                        payload = setup_lark_goal_channel(
+                        payload = _lazy("setup_lark_goal_channel")(
                             registry=source_registry,
                             registry_path=source_registry_path,
                             goal_id=goal_id,
@@ -711,7 +738,7 @@ def handle_goal_channel_command(
                             execute=execute,
                         )
                     elif command == "configure":
-                        payload = configure_lark_goal_channel_automation(
+                        payload = _lazy("configure_lark_goal_channel_automation")(
                             registry=source_registry,
                             goal_id=goal_id,
                             binding_path=binding_path,
@@ -722,7 +749,7 @@ def handle_goal_channel_command(
                             execute=execute,
                         )
                     elif command == "doctor":
-                        payload = doctor_lark_goal_channel(
+                        payload = _lazy("doctor_lark_goal_channel")(
                             registry=source_registry,
                             registry_path=source_registry_path,
                             goal_id=goal_id,
@@ -730,7 +757,7 @@ def handle_goal_channel_command(
                             provider_target=provider_target,
                         )
                     elif command == "sync":
-                        payload = sync_lark_goal_channel(
+                        payload = _lazy("sync_lark_goal_channel")(
                             registry=source_registry,
                             registry_path=source_registry_path,
                             goal_id=goal_id,
@@ -740,7 +767,7 @@ def handle_goal_channel_command(
                             execute=execute,
                         )
                     elif command == "notify-gate":
-                        payload = notify_lark_goal_channel_gate(
+                        payload = _lazy("notify_lark_goal_channel_gate")(
                             registry=source_registry,
                             goal_id=goal_id,
                             binding_path=binding_path,

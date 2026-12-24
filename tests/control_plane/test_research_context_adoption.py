@@ -13,9 +13,15 @@ import pytest
 from loopx.cli import main
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.hosts.research_checkpoint import canonical_context, research_context, verify_context_sources, adopt_todo_context, _encoded
-from canonical_authority_fixture import assert_todo_read_unchanged, isolate_sqlite_runtime
+from canonical_authority_fixture import assert_todo_read_unchanged, managed_module_sqlite_runtime
 from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="res-ctx-adopt-rt-"):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -36,7 +42,6 @@ def no_benchmark_dependency(monkeypatch):
     for lost in (None, "prepare", "adopt", "projection", "knowledge") if history or lost != "knowledge"
 ])
 def test_retained_context_is_adopted_only_with_fresh_current_ownership(tmp_path, monkeypatch, capsys, lost_response, with_knowledge):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     workspace = tmp_path / 'branch'
     workspace.mkdir()
     def setup(name, agent):
@@ -344,7 +349,6 @@ def test_research_history_is_complete_and_bound_to_original_source(tmp_path, mon
         append_explore_result_events, build_explore_node_event, build_explore_edge_event,
         build_explore_finding_event, explore_result_log_path,
     )
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root = tmp_path / "registry.json", tmp_path / "runtime"
     prefix = ["--format", "json", "--registry", str(registry), "--runtime-root", str(root)]
     assert main([*prefix, "bootstrap", "--project", str(tmp_path), "--goal-id", "source",

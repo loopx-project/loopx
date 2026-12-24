@@ -369,6 +369,7 @@ def _build_queued_turn_payload(
     client_id: str,
     message: str,
     normalized_attachments: list[dict[str, object]],
+    normalized_uploads: list[dict[str, object]] | None,
     origin_id: str,
     now: datetime,
     now_text: str,
@@ -393,6 +394,7 @@ def _build_queued_turn_payload(
         **({"collaboration_request": collaboration_request} if collaboration_request is not None else {}),
         "message": str(message),
         **({"attachments": normalized_attachments} if normalized_attachments else {}),
+        **({"uploads": normalized_uploads} if normalized_uploads else {}),
         "origin": origin_id,
         "upstream_turn_id": None,
         "response": None,
@@ -416,6 +418,7 @@ def create_queued_turn(
     client_turn_id: str,
     message: str,
     attachments: Sequence[Mapping[str, object]] | None = None,
+    uploads: Sequence[Mapping[str, object]] | None = None,
     goal_instance_id: str | None = None,
     ttl_seconds: int | None = None,
     origin: str = "external",
@@ -440,6 +443,8 @@ def create_queued_turn(
     )
 
     client_id = _opaque_id(client_turn_id, field="client_turn_id")
+    from .steward_uploads import normalize_turn_uploads
+    normalized_uploads = normalize_turn_uploads(uploads, session_id)
     normalized_attachments = cast(list[dict[str, object]], normalize_chat_attachments(attachments))
     attachments_payload = normalized_attachments or None
     if attachments_payload:
@@ -478,6 +483,7 @@ def create_queued_turn(
                     request={
                         "message": str(message),
                         "attachments": attachments_payload,
+                        "uploads": normalized_uploads,
                         "origin": _opaque_id(origin, field="origin"),
                         "external_agent_target": external_agent_target,
                         **(
@@ -536,6 +542,7 @@ def create_queued_turn(
                 client_id=client_id,
                 message=message,
                 normalized_attachments=normalized_attachments,
+                normalized_uploads=normalized_uploads,
                 origin_id=origin_id,
                 now=now,
                 now_text=now_text,
@@ -568,6 +575,7 @@ def create_queued_turn(
                 turn_id=turn_id,
                 origin=origin,
                 attachments=attachments_payload,
+                uploads=normalized_uploads,
             )
             host.append_event(
                 session_id,
@@ -622,6 +630,7 @@ def recover_queued_turn_input(
         "text": str(turn["message"]),
         "origin": str(turn["origin"]),
         "attachments": expected_attachments,
+        **({"uploads": turn.get("uploads")} if "uploads" in turn else {}),
     }
     if inputs:
         if len(inputs) != 1:
@@ -629,6 +638,7 @@ def recover_queued_turn_input(
         require_matching_message_replay(inputs[0], expected)
     else:
         attachments = validate_recoverable_attachments(expected_attachments)
+        stored_uploads = turn.get("uploads")
         host.append_message(
             session_id,
             message_id="queue." + turn_id,
@@ -637,8 +647,47 @@ def recover_queued_turn_input(
             text=str(turn["message"]),
             origin=str(turn["origin"]),
             attachments=attachments,
+            **({"uploads": stored_uploads} if isinstance(stored_uploads, list) and stored_uploads else {}),
         )
     host.append_event(session_id, turn_id, kind="turn.queued", payload={"delivery_mode": "session_queue"})
+
+
+def settle_expired_queued_turns(
+    host: IngressStoreHostProtocol,
+    session_id: str,
+    *,
+    now: datetime,
+) -> list[dict[str, object]]:
+    """Persist queue expiry and return the queued Turns still eligible to run."""
+    from .store import _atomic_write_json, _instant, utc_now
+
+    live_turns: list[dict[str, object]] = []
+    for turn in host.queued_turns(session_id):
+        turn_id = str(turn["turn_id"])
+        with host._locked_turn_path(session_id, turn_id, "expire_queued_chat_turn") as path:
+            # Queue enumeration is only a candidate; a stop or claim may
+            # already own the Turn by the time its write lock is acquired.
+            current = host.load_turn(session_id, turn_id)
+            if current is None or current.get("status") != "queued":
+                continue
+            expires_at = _instant(current.get("expires_at"))
+            if expires_at is None or expires_at > now:
+                live_turns.append(current)
+                continue
+            completed = utc_now()
+            current.update({
+                "status": "timed_out",
+                "error_code": "session_queue_expired",
+                "error": "Queued Agent ingress expired before dispatch.",
+                "completed_at": completed,
+                "last_activity_at": completed,
+            })
+            _atomic_write_json(path, current, preserve_mode=True)
+            host.append_event(
+                session_id, turn_id, kind="turn.failed",
+                payload={"error_code": "session_queue_expired"},
+            )
+    return live_turns
 
 
 def fail_unrecoverable_queued_turn(

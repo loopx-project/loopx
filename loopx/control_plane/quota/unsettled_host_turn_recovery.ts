@@ -4,13 +4,13 @@
  * One must-attempt heartbeat Turn can leave the goal without a legal closeout
  * receipt. Whether that happened, which closeout is accepted, and what the
  * recovery obligation is are domain decisions; they live here so the Python
- * caller only reads its own persisted facts, transports them, and projects the
- * typed result back into the existing public payload.
+ * caller resolves registry/source paths and projects the typed result back
+ * into the existing public payload.
  *
  * The transaction is two requests around one real Python provider: a
  * fail-closed preflight that reads the persisted receipts and the settlement
  * readback and names the exact prior Turn whose bound facts the caller must
- * read, then one final reduction over those checkpointed facts. A prior Turn
+ * resolve, then a native exact Todo read and reduction. A prior Turn
  * whose settlement already validates is answered by the preflight, so the
  * caller reads no bound facts for it.
  */
@@ -64,6 +64,8 @@ export const PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA =
   "loopx_prior_host_turn_closeout_preflight_result_v0";
 export const UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA =
   "loopx_prior_host_turn_recovery_request_v0";
+export const UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA =
+  "loopx_prior_host_turn_recovery_read_request_v0";
 export const UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA =
   "loopx_prior_host_turn_recovery_result_v0";
 export const UNSETTLED_HOST_TURN_RECOVERY_SCHEMA_VERSION =
@@ -101,6 +103,7 @@ interface PreflightRequest {
   goal_id: string;
   agent_id: string;
   exclude_turn_instance_id: string | null;
+  progress_todo_id: string | null;
   inspect_current_execution_loss: boolean;
   owner: QuotaAccountingOwner;
   owner_projection: JsonObject;
@@ -138,6 +141,7 @@ function decodePreflightRequest(value: unknown): PreflightRequest {
     inspect_current_execution_loss: request.inspect_current_execution_loss === true,
     goal_id: goalId,
     agent_id: requireNonEmptyString(request.agent_id, "agent_id"),
+    progress_todo_id: optionalHeartbeatString(request.progress_todo_id),
     exclude_turn_instance_id: optionalHeartbeatString(
       request.exclude_turn_instance_id,
     ),
@@ -253,6 +257,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
     request.goal_id,
     request.agent_id,
     request.exclude_turn_instance_id,
+    { progressTodoId: request.progress_todo_id },
   );
   // Ordinary prior-Turn selection excludes the replaying Turn and all its
   // successors. Preserve prior debt precedence, then inspect the replaying
@@ -278,7 +283,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
     const readback = readAdmittedQuotaSettlementFromSnapshot(
       settlementReadbackRequest(request, selected),
       settlementSnapshot,
-      {includeOriginalPreparedReceipt: true},
+      {includeOriginalPreparedReceipt: true, priorCloseout: true},
     );
     const closeout = assessCloseoutReceipts(readback, check, closeoutScope, { confirmResumeJournal: true });
     if (closeout === undefined) continue;
@@ -577,6 +582,48 @@ function recoveryObligation(
  * obligation binding. Ordinary lifecycle closeouts retain their existing
  * meaning.
  */
+/** Keep lifecycle evidence inside the canonical read owner, independent of display caps. */
+export async function readUnsettledHostTurnRecovery(value: unknown): Promise<JsonObject> {
+  const request = requireJsonObject(value, "prior host Turn recovery read request");
+  if (request.schema_version !== UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA ||
+      Object.hasOwn(request, "binding_facts")) {
+    throw new EffectRuntimeRequestError("Prior host Turn recovery read request schema mismatch");
+  }
+  const goalId = requireNonEmptyString(request.goal_id, "goal_id");
+  requireNonEmptyString(request.agent_id, "agent_id");
+  const selected = decodeCandidate(request.candidate);
+  decodeMissingReceipts(request.missing_receipts);
+  let todo: JsonObject | null = null;
+  if (selected.binding_kind === "todo") {
+    const {readTodo, TODO_READ_REQUEST} = await import("../todos/read_projection.ts");
+    const {taskClass} = await import("../todos/read_codec.ts");
+    const source = requireJsonObject(request.todo_source, "bound Todo source");
+    const runtimeRoot = requireNonEmptyString(source.runtime_root, "runtime_root");
+    const now = new Date();
+    const read = await readTodo({schema_version: TODO_READ_REQUEST, kind: "query",
+      source: {runtime_root: runtimeRoot, goal_id: goalId},
+      rollout_events: [], rollout_event_source: {runtime_root: runtimeRoot, goal_id: goalId},
+      observed_at: now.getTime() / 1000, evaluated_at: now.toISOString(),
+      query: {goal_id: goalId, role: "agent", status: null, todo_id: selected.binding_id,
+        agent_id: null, limit: null, read_scope: "active", thin: false, json_references: false,
+        state_file: requireNonEmptyString(source.state_file, "state_file"), project: source.project ?? null}});
+    if (read.rejection) throw new EffectRuntimeRequestError(
+      requireNonEmptyString(requireJsonObject(read.rejection, "Todo rejection").message, "Todo rejection message"));
+    if (!read.payload) return {schema_version: UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA,
+      status: "todo_unavailable", canonical: requireJsonObject(read.canonical, "canonical Todo failure")};
+    const item = jsonObject(requireJsonObject(read.payload, "Todo read payload").todo);
+    if (item?.todo_id === selected.binding_id) todo = {
+      task_class: taskClass(item), status: String(item.status || ""),
+      has_resume_when: Boolean(item.resume_when),
+      has_successor_todo_ids: Array.isArray(item.successor_todo_ids) && item.successor_todo_ids.length > 0,
+      target_key: String(item.target_key || "").trim() || null,
+      cadence: String(item.cadence || "").trim() || null,
+    };
+  }
+  return reduceUnsettledHostTurnRecovery({...request, schema_version: UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
+    binding_facts: {status: "read", todo, committed_monitor_poll: request.committed_monitor_poll}});
+}
+
 export function reduceUnsettledHostTurnRecovery(value: unknown): JsonObject {
   const request = requireJsonObject(value, "prior host Turn recovery request");
   if (request.schema_version !== UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA) {

@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,10 @@ from .transaction import STOP_RESULT_KINDS, LoopXTurnResultKind
 
 HOST_ARG_MAX_COUNT = 32
 HOST_ARG_MAX_CHARS = 1_024
+_KILLPG_GRACE_SECONDS = 0.5
+_KILLPG_POLL_INTERVAL_SECONDS = 0.02
+_KILLPG_REAP_SECONDS = 1.0
+_PROC_ROOT = Path("/proc")
 
 TaskValidator = Callable[
     [Mapping[str, Any], Mapping[str, Any]],
@@ -61,12 +67,13 @@ def turn_transport_refusal(
     """Check the selected transport against the locked journal before effects."""
     if needs_host and role_profile != recorded_role_profile:
         return "This Turn needs its original Host role profile before another invocation."
-    if argv is not None:
-        return host_request_schema_mismatch(request_schema, adapter_schema) if needs_host else None
     if built_in:
         return None
     if needs_host or recovery is None or recovery["reinvoke_host"]:
-        return "This Turn needs a host invocation. Supply --host-adapter-command-json."
+        if argv is None:
+            return "This Turn needs a host invocation. Supply --host-adapter-command-json."
+        return host_request_schema_mismatch(request_schema, adapter_schema) if needs_host else None
+    # A supplied adapter is irrelevant when resuming validation of a saved result.
     if recovery["resume_from"] == "validation" and task_validator is None:
         stored_result = journal.get("host_result") if journal is not None else None
         if (
@@ -157,6 +164,131 @@ def _resolve_role_validator_executable(executable: str, project: Path, role_work
     return path
 
 
+def _terminate_validator_process_group(proc: subprocess.Popen[str], sig: int) -> None:
+    if os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        if sig == getattr(signal, "SIGKILL", sig):
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _process_group_has_live_members(pgid: int) -> bool | None:
+    if os.name == "nt" or not _PROC_ROOT.is_dir():
+        return None
+    try:
+        entries = list(_PROC_ROOT.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        if state in {"Z", "X"}:
+            continue
+        try:
+            member_pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if member_pgrp == pgid:
+            return True
+    return False
+
+
+def _wait_for_process_group_exit(pgid: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        live = _process_group_has_live_members(pgid)
+        if live is False:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_KILLPG_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _cleanup_timed_out_validator_process_group(proc: subprocess.Popen[str]) -> None:
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if os.name != "nt" and hasattr(os, "killpg"):
+        # Keep the process-group leader unreaped until group termination finishes so
+        # its PID/PGID cannot be recycled before any escalated SIGKILL is sent.
+        _terminate_validator_process_group(proc, signal.SIGTERM)
+        if not _wait_for_process_group_exit(proc.pid, _KILLPG_GRACE_SECONDS):
+            _terminate_validator_process_group(proc, sigkill)
+            if _process_group_has_live_members(proc.pid) is None:
+                time.sleep(0.05)
+            else:
+                _wait_for_process_group_exit(proc.pid, _KILLPG_REAP_SECONDS)
+        try:
+            proc.communicate(timeout=_KILLPG_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    _terminate_validator_process_group(proc, signal.SIGTERM)
+    try:
+        proc.communicate(timeout=_KILLPG_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _terminate_validator_process_group(proc, sigkill)
+        try:
+            proc.communicate(timeout=_KILLPG_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_validator_process(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    stdin_text: str,
+    timeout_seconds: float,
+    creationflags: int,
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        list(command),
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=(os.name != "nt"),
+        creationflags=creationflags,
+    )
+    try:
+        stdout, _ = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+        return int(proc.returncode or 0), stdout or ""
+    except subprocess.TimeoutExpired:
+        _cleanup_timed_out_validator_process_group(proc)
+        raise
+    finally:
+        if proc.poll() is None:
+            _terminate_validator_process_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 def build_loopx_turn_command_validator(
     argv: Sequence[str],
     *,
@@ -193,15 +325,11 @@ def build_loopx_turn_command_validator(
                 normalized[0], project, role_workspace,
             ) != Path(command[0]):
                 raise ValueError("Codex role validator executable changed after admission")
-            completed = subprocess.run(
+            returncode, stdout_raw = _run_validator_process(
                 command,
                 cwd=project,
-                input=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
-                text=True, encoding="utf-8", errors="replace",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=max(1.0, timeout_seconds),
-                check=False,
+                stdin_text=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                timeout_seconds=max(1.0, timeout_seconds),
                 creationflags=no_console_creationflags(),
             )
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -211,13 +339,13 @@ def build_loopx_turn_command_validator(
                 "summary": "independent task validation command could not complete",
                 "recovery_kind": LoopXTurnResultKind.REPAIR_REQUIRED.value,
             }
-        if completed.returncode != 0:
+        if returncode != 0:
             return {
                 "status": "failed",
                 "validator_kind": "command",
                 "summary": "independent task validation command returned non-zero",
                 "recovery_kind": failure_recovery_kind,
-                "exit_code": completed.returncode,
+                "exit_code": returncode,
             }
         receipt: dict[str, Any] = {
             "status": "passed",
@@ -225,7 +353,7 @@ def build_loopx_turn_command_validator(
             "summary": "independent task validation command passed",
             "exit_code": 0,
         }
-        stdout = completed.stdout.strip()
+        stdout = stdout_raw.strip()
         if stdout and len(stdout.encode("utf-8")) <= 4_096:
             try:
                 reflection_validation = json.loads(stdout)
@@ -256,23 +384,6 @@ MATERIAL_REVIEW_WORK_LANE_REMINDER = (
 )
 
 
-def undeclared_task_prompt_suffix(*, observation_only: bool, write_authorized: bool) -> str:
-    if observation_only:
-        return (
-            "\nInspect available task evidence in this read-only turn. Return result_kind=wait "
-            "with your concrete observations in summary and the actionable next step in next_action. "
-            "The task stays open pending independent validation."
-        )
-    if write_authorized:
-        return (
-            "\nThis Task has no declared completion validator; execute authorized work within the "
-            "approved workspace scope and return result_kind=validated_progress, replan_required, "
-            "repair_required, user_action_required, or wait (do not return validated_completion "
-            "without a declared completion validator)."
-        )
-    return ""
-
-
 class CanonicalTaskValidationUnavailable(ValueError):
     """The selected Todo lacks an available canonical validation or observation source."""
 
@@ -291,8 +402,8 @@ class CanonicalTurnTaskValidation:
         self.workspace = Path(workspace).expanduser().resolve()
         self.validation_basis: dict[str, Any] | None = None
         self.task_validator: TaskValidator | None = None
-        self.validation_unavailable = False
         self.allow_undeclared_progress = False
+        self._managed_completion_basis: str | None = None
 
     def read_source(self, todo_id: str, *, allow_observation: bool = False) -> dict[str, Any]:
         from ..goals.acceptance import TaskValidationUnavailable, read_task_validation_source
@@ -320,11 +431,14 @@ class CanonicalTurnTaskValidation:
         )
         if not selected.get("todo_id"):
             raise CanonicalTaskValidationUnavailable("select an existing native task with independent validation")
+        self._managed_completion_basis = None
+        self.allow_undeclared_progress = False
+        self.task_validator = None
+        self.validation_basis = None
         self.validation_basis = self.read_source(selected["todo_id"], allow_observation=allow_observation)
         if disallow_unscheduled_cadence and re.fullmatch(r"cadence_[a-f0-9]{64}", str(self.validation_basis.get("target_key") or "")):
             raise ValueError("the original calendar Task must execute through its scheduled Session admission")
         if self.validation_basis["plan"]["state"] == "unbound":
-            self.task_validator = None
             return
         validators: list[TaskValidator] = []
         for effect in self.validation_basis["plan"]["effects"]:
@@ -362,20 +476,48 @@ class CanonicalTurnTaskValidation:
     def observing_undeclared_task(self) -> bool:
         return bool(self.validation_basis and self.validation_basis["plan"].get("reason") == "no_declaration")
 
-    @classmethod
-    def verify_observation_basis(cls, basis: Mapping[str, Any] | None, fresh: Mapping[str, Any], *, allow_undeclared_progress: bool) -> None:
-        if basis is None or (not allow_undeclared_progress and dict(fresh) != dict(basis)) or (
-            allow_undeclared_progress and any(fresh.get(k) != basis.get(k) for k in cls.IMMUTABLE_UNDECLARED_KEYS)
-        ):
-            raise ValueError("the observed original task or its acceptance changed")
-
-    def recheck_observation(self) -> None:
-        if self.validation_basis is None:
-            raise ValueError("the observed original task or its acceptance changed")
-        self.verify_observation_basis(
-            self.validation_basis, self.read_source(self.validation_basis["todo_id"], allow_observation=True),
-            allow_undeclared_progress=self.allow_undeclared_progress,
+    def bind_managed_access(self, *, writable: bool) -> None:
+        """Bind only the current native execution grant, never a saved host result."""
+        self.allow_undeclared_progress = writable and self.observing_undeclared_task
+        self._managed_completion_basis = (
+            (self.validation_basis or {}).get("task_basis_sha256") if self.allow_undeclared_progress else None
         )
+
+    @property
+    def allows_completion(self) -> bool:
+        return self.task_validator is not None or bool(self._managed_completion_basis)
+
+    @property
+    def observation_only(self) -> bool:
+        return self.observing_undeclared_task and not self.allow_undeclared_progress
+
+    def managed_prompt_suffix(self) -> str:
+        if self.observation_only:
+            return (
+                "\nInspect available task evidence in this read-only turn. Return result_kind=wait "
+                "with your concrete observations in summary and the actionable next step in next_action. "
+                "The task stays open pending independent validation."
+            )
+        if not self.allow_undeclared_progress:
+            return ""
+        if self.allows_completion:
+            return "\nNo command is required. Verify the original outcome and report the checks in work_evidence."
+        return "\nReport authorized progress only. This Turn cannot close the selected task."
+
+    def recheck_observation(self) -> dict[str, Any]:
+        basis = self.validation_basis
+        if not basis:
+            raise ValueError("the observed original task or its acceptance changed")
+        fresh = self.read_source(basis["todo_id"], allow_observation=True)
+        # Authorized progress may change planning and lifecycle fields. Completion
+        # additionally checks the original work and claim against this same read.
+        if self.allow_undeclared_progress:
+            unchanged = all(fresh.get(k) == basis.get(k) for k in self.IMMUTABLE_UNDECLARED_KEYS)
+        else:
+            unchanged = fresh == basis
+        if not unchanged:
+            raise ValueError("the observed original task or its acceptance changed")
+        return fresh
 
     def build_validator(
         self, *, recheck_admission: Callable[[], None] | None = None,
@@ -424,12 +566,25 @@ class CanonicalTurnTaskValidation:
                     raise ValueError("the original task validation source was not captured before model work")
                 if recheck_admission is not None:
                     recheck_admission()
-                self.recheck_observation()
+                fresh = self.recheck_observation()
                 result_kind = str(result.get("result_kind") or "")
                 if result_kind == "validated_completion":
+                    from ..work_items.delivery_outcome import ACCOUNTABLE_DELIVERY_OUTCOMES
+
+                    # The executor already bounded and checked the host evidence.
+                    # Re-read the independent lifecycle authority before the normal
+                    # Todo writer checks the lease, revision and continuation.
+                    if (self._managed_completion_basis and recheck_admission is not None
+                            and fresh.get("task_basis_sha256") == self._managed_completion_basis
+                            and result.get("work_evidence")
+                            and result.get("delivery_outcome") in ACCOUNTABLE_DELIVERY_OUTCOMES):
+                        return {
+                            "status": "passed", "validator_kind": "todo_lifecycle",
+                            "summary": "Verified the original open task and claim. Agent supplied work evidence. No command applied.",
+                        }
                     return {
                         "status": "failed", "validator_kind": "undeclared_progress_boundary",
-                        "summary": "undeclared task cannot settle validated_completion without independent completion validation",
+                        "summary": "Completion requires the original managed task and work evidence or independent completion validation.",
                     }
                 if result_kind in {"validated_progress", "replan_required", "repair_required"}:
                     return {

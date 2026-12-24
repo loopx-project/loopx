@@ -174,16 +174,24 @@ def test_report_publication_recovery(steward, tmp_path, monkeypatch, provider, r
 
 
 def test_local_report_rejects_source_substitution_before_original_model(steward, tmp_path, monkeypatch):
+    from datetime import timezone
+
+    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window
     from loopx.capabilities.periodic_report.pending_intent import _canonical_digest
     from loopx.registry import atomic_write_json
 
     session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch)
     store, _, bot, _, _, capture, _ = steward
     sid = session["session_id"]
-    reports.frontier(sid)
-    _, window = reports.current_window(sid)
-    request = {"actor": reports.selected(sid)["actor"], "report_window_id": window["window_id"]}
+    # Admit the real window without launching a competing report Turn.
     messages, calls, writes = store.messages(sid), capture.read_bytes(), list(bot.writes)
+    actor = reports.selected(sid)["actor"]
+    window = admit_cadence_window(
+        runtime_root=reports.goal_runtime_root(actor["goal_id"]),
+        goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+        subscription=reports.subscription(sid), now=datetime.now(timezone.utc),
+    )["window"]
+    request = {"actor": actor, "report_window_id": window["window_id"]}
     reports.prepare(request, None)
     folder = attempt_directory(reports.root, window)
     original_source = (folder / "source.json").read_bytes()
@@ -1904,3 +1912,189 @@ def test_clearing_subscription_after_partial_preparation_write_failure_retires_w
         goal_id=goal_id, role="agent", todo_id=failed_todo_id,
     )["todo"]
     assert todo_after["status"] == "blocked", todo_after
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_recurring_session_review_titles_stay_distinct_per_window(steward, tmp_path, monkeypatch, provider):
+    """A recurring Session report keeps one review Todo per window even when its editorial title repeats."""
+    from datetime import timezone
+    from loopx.capabilities.periodic_report import cadence_runtime, review
+    from loopx.capabilities.periodic_report.incremental import read_periodic_report_publication_cursor
+    import loopx.capabilities.native_chat.steward_reports as report_host
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=31, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, _, _, _ = steward
+    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, provider, review_required=True)
+    sid, goal_id = session["session_id"], session["goal_id"]
+    agent_id = str(session["managed_agent_id"])
+    scope = dict(runtime_root=reports.root, goal_id=goal_id, registry_path=runtime.registry_path)
+    install_model(steward, tmp_path, sid)
+
+    def advance(days):
+        nonlocal point
+        point += timedelta(days=days)
+        runtime._steward_monitor_next_check.clear()
+
+    def run_one_window():
+        queued = pump_steward_monitors(runtime)
+        assert len(queued) == 1
+        assert finish(runtime, queued[0])["response"]["native_loopx"]["status"] == "committed"
+        runtime._steward_monitor_next_check.clear()
+        assert not pump_steward_monitors(runtime)  # the follow-up tick publishes review, message and cursor
+
+    run_one_window()
+    first_rows = review.report_review_inventory(**scope)
+    assert len(first_rows) == 1
+    assert review.read_report_review(**scope, todo_id=first_rows[0]["todo_id"])["source_session_id"] == sid
+    _, first_window = reports.current_window(sid)
+    cursor = read_periodic_report_publication_cursor(runtime_root=reports.root, goal_id=goal_id, agent_id=agent_id)
+    assert cursor and cursor["covered_until"] == first_window["due_at"]
+
+    advance(1)
+    # The next edition reuses the same editorial title; only its local deadline differs.
+    run_one_window()
+    rows = review.report_review_inventory(**scope)
+    assert len(rows) == 2 and len({row["todo_id"] for row in rows}) == 2
+    titles = sorted(row["title"] for row in rows)
+    assert len(titles) == 2, titles
+    assert titles[0].rsplit(" · ", 1)[0] == titles[1].rsplit(" · ", 1)[0]
+    assert all(title.endswith("+0800") for title in titles)
+    generations = {review.read_report_review(**scope, todo_id=row["todo_id"])["generation_id"] for row in rows}
+    assert len(generations) == 2
+    _, second_window = reports.current_window(sid)
+    assert second_window["window_id"] != first_window["window_id"]
+    cursor = read_periodic_report_publication_cursor(runtime_root=reports.root, goal_id=goal_id, agent_id=agent_id)
+    assert cursor and cursor["covered_until"] == second_window["due_at"] != first_window["due_at"]
+    # Repeating the pump without a new boundary never creates another review or message.
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    assert len(review.report_review_inventory(**scope)) == 2
+
+
+@pytest.mark.parametrize("provider", ["sqlite"])
+def test_terminally_failed_report_turn_with_done_todo_advances_instead_of_wedging(steward, tmp_path, monkeypatch, provider):
+    """A frozen generation whose failed Turn needs a model again must retire its window, not loop the pump."""
+    from datetime import timezone
+    from loopx.capabilities.native_chat import steward_turn as steward_turn_mod
+    from loopx.capabilities.periodic_report import cadence_runtime
+    from loopx.capabilities.periodic_report.incremental import read_periodic_report_publication_cursor
+    from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+    import loopx.capabilities.native_chat.steward_reports as report_host
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=31, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, _, _, _ = steward
+    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, provider)
+    sid, goal_id = session["session_id"], session["goal_id"]
+    agent_id = str(session["managed_agent_id"])
+    install_model(steward, tmp_path, sid)
+
+    def advance(days):
+        nonlocal point
+        point += timedelta(days=days)
+        runtime._steward_monitor_next_check.clear()
+
+    def run_committed_window():
+        queued = pump_steward_monitors(runtime)
+        assert len(queued) == 1
+        assert finish(runtime, queued[0])["response"]["native_loopx"]["status"] == "committed"
+        runtime._steward_monitor_next_check.clear()
+        assert not pump_steward_monitors(runtime)
+
+    run_committed_window()
+    advance(1)
+    run_committed_window()
+
+    # Window 3: the frozen generation is complete, but the recorded host result
+    # fails its contract and no saved candidate survives for a no-model replay.
+    advance(1)
+    helper = tmp_path / "report_model.py"
+    helper.write_text(helper.read_text(encoding="utf-8").replace(
+        '"delivery_batch_scale": "single_surface"',
+        '"delivery_batch_scale": "multi_surface_or_implementation"',
+    ), encoding="utf-8")
+    with monkeypatch.context() as broken:
+        # An older release build misses the profile-minimum scale shorthand repair.
+        broken.setattr(steward_turn_mod, "_normalize_report_kernel_candidate",
+            lambda candidate: {k: v for k, v in candidate.items() if k != "editorial_response"}
+            | {"result_kind": "validated_completion"})
+        failed = finish(runtime, pump_steward_monitors(runtime)[0])
+    native = failed["response"]["native_loopx"]
+    assert native["status"] == "failed" and native["result_kind"] == "validation_failed"
+    assert native["validation_stage"] == "host_result_contract"
+    failed_turn_id = str(failed["turn_id"])
+    failed_todo_id = str(failed["loopx_request"]["todo_id"])
+    failed_key = str(native["resume_turn_key"])
+    failed_journal = load_turn_journal(turn_journal_path(reports.root, goal_id=goal_id, turn_key=failed_key))
+    assert failed_journal["host_attempt_count"] == 1
+    window3 = read_cadence_journal(runtime_root=reports.root, goal_id=goal_id)["window"]
+    folder3 = attempt_directory(reports.root, window3)
+    assert validate_private_generation(folder3)["generation_id"]
+    events_path = store._event_path(sid, failed_turn_id)
+    rows = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    kept = [row for row in rows if row.get("kind") != "answer.final"]
+    assert len(kept) < len(rows)
+    events_path.write_text("".join(json.dumps(row) + "\n" for row in kept), encoding="utf-8")
+
+    # The generation task is closed, exactly like a previously settled or
+    # owner-completed Todo; nobody will run the model for this window again.
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+    from loopx.control_plane.todos.mutation_api import complete_goal_todo
+
+    failed_request = dict(store.load_turn(sid, failed_turn_id)["loopx_request"])
+    host = StewardTurnHost(runtime)
+    with host._task_execution_lease(failed_request, failed_turn_id, recovery=True) as lease:
+        proof = host._task_lease_proof(failed_request, lease)
+        completed = complete_goal_todo(
+            registry_path=runtime.registry_path, runtime_root_arg=str(reports.root),
+            goal_id=goal_id, todo_id=failed_todo_id, role="agent",
+            evidence="The frozen generation was independently validated; only settlement recovery remains.",
+            agent_id=agent_id,
+            task_lease_idempotency_key=str(proof["task_lease_idempotency_key"]),
+            task_lease_expected_version=int(proof["task_lease_expected_version"]),
+        )
+        assert completed.get("ok") is True, completed
+    turn_before = store.load_turn(sid, failed_turn_id)
+    events_before = events_path.read_bytes()
+
+    # The very next pump must record the retirement instead of raising forever,
+    # leave the failed Turn and its journal untouched, and keep the pump healthy.
+    runtime._steward_monitor_next_check.clear()
+    assert pump_steward_monitors(runtime) == []
+    journal = read_cadence_journal(runtime_root=reports.root, goal_id=goal_id)
+    retirement = journal.get("retirement") or {}
+    assert retirement.get("reason") == "recovery_retired_failed_generation", journal
+    assert retirement.get("source_receipt_id") == failed_turn_id
+    assert journal["window"]["window_id"] == window3["window_id"] and journal["publication"] is None
+    assert store.load_turn(sid, failed_turn_id) == turn_before
+    assert events_path.read_bytes() == events_before
+    assert load_turn_journal(turn_journal_path(reports.root, goal_id=goal_id, turn_key=failed_key))["host_attempt_count"] == 1
+
+    # The next due boundary is admitted cleanly in place of the retired window.
+    advance(1)
+    queued = pump_steward_monitors(runtime)
+    assert len(queued) == 1
+    recovered = finish(runtime, queued[0])
+    assert recovered["response"]["native_loopx"]["status"] == "committed"
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    _, current_window = reports.current_window(sid)
+    assert current_window["window_id"] != window3["window_id"]
+    cursor = read_periodic_report_publication_cursor(runtime_root=reports.root, goal_id=goal_id, agent_id=agent_id)
+    assert cursor and cursor["covered_until"] == current_window["due_at"]
+    assert reports.health(sid)["publication_verified"] is True

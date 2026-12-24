@@ -197,11 +197,14 @@ def collect_effect_runtime_readiness(
         if ready:
             runtime_diagnostic_code = locator_read_diagnostic or runtime_diagnostic_code
 
+    # The next launch probe and the retained process are separate observations.
+    # Preserve the existing owner's identity even when the caller cannot launch
+    # Node; this is diagnostic evidence, not readiness or a successful deep probe.
+    runtime_identity = (
+        stdio_identity if stdio_live else hooks.runtime_identity_from_info(locator_info)
+    )
     if ready:
         runtime_state = "running" if stdio_live or locator_info is not None else "stopped"
-        runtime_identity = (
-            stdio_identity if stdio_live else hooks.runtime_identity_from_info(locator_info)
-        )
     runtime_lifecycle: dict[str, object] = {
         "schema_version": EFFECT_RUNTIME_LIFECYCLE_SCHEMA_VERSION,
         "management": "on_demand_managed",
@@ -227,6 +230,16 @@ def collect_effect_runtime_readiness(
             transport_recommendation
             or probe.recommended_action
             or "Repair the packaged LoopX runtime, then rerun `loopx doctor --deep`."
+        )
+    if not probe.ready and runtime_identity is not None:
+        restart_action = (
+            "After repairing the selected Node, start the next invocation to use it."
+            if use_stdio else
+            "After repairing the selected Node, run `loopx doctor --restart-runtime` to use it."
+        )
+        recommended_action = (
+            f"{recommended_action} The already running Effect runtime retains its Node/SQLite pair. "
+            f"{restart_action}"
         )
     result: dict[str, object] = {
         "schema_version": EFFECT_RUNTIME_READINESS_SCHEMA_VERSION,

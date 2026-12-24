@@ -11,14 +11,17 @@
  * the line was shown. This is not a notification channel.
  */
 
+import type { LoopxGoalDetail, LoopxTodoGroup } from './goal-detail';
+import { isTaskDone } from './tasks';
+
 export const seenMarkerSchema = "goal_seen_marker_v1";
 export const seenMarkerIdLimit = 200;
 
 export type SeenMarker = {
   schema: typeof seenMarkerSchema;
   observedAt: string;
-  /** `decisions` is the attention owner's blocking count (null when unknown); `results` the returned-result count. */
-  counts: { open: number; blocked: number; done: number | null; decisions: number | null; results: number };
+  /** `null` means this owner did not project a comparable total. */
+  counts: { open: number; blocked: number | null; done: number | null; decisions: number | null; results: number };
   decisionIds: string[];
   doneTodoIds: string[];
   resultIds: string[];
@@ -26,7 +29,7 @@ export type SeenMarker = {
 
 export type SeenMarkerInput = {
   observedAt: string;
-  counts: { open: number; blocked: number; done: number | null; decisions: number | null };
+  counts: { open: number; blocked: number | null; done: number | null; decisions: number | null };
   decisionIds: readonly string[];
   doneTodoIds: readonly string[];
   blockedTodoIds: readonly string[];
@@ -95,7 +98,8 @@ export function compareSeenMarker(previous: SeenMarker, current: SeenMarkerInput
     ? current.decisionIds.filter((id) => !seenDecisions.has(id)).length
     : previous.counts.decisions !== null && current.counts.decisions !== null
       ? Math.max(0, current.counts.decisions - previous.counts.decisions) : 0;
-  const newlyBlocked = Math.max(0, current.counts.blocked - previous.counts.blocked);
+  const newlyBlocked = previous.counts.blocked !== null && current.counts.blocked !== null
+    ? Math.max(0, current.counts.blocked - previous.counts.blocked) : 0;
   const resultsReturned = coversWholeSet(previous.resultIds, previous.counts.results)
     ? current.resultIds.filter((id) => !seenResults.has(id)).length
     : Math.max(0, current.resultIds.length - previous.counts.results);
@@ -108,6 +112,36 @@ export function compareSeenMarker(previous: SeenMarker, current: SeenMarkerInput
 
 export function seenMarkerStorageKey(statusSource: string, goalId: string): string {
   return `loopx-pw-seen:${statusSource}:${goalId}`;
+}
+
+function groupBlocked(group: LoopxTodoGroup): number | null {
+  return group.complete ? group.items.filter(item => item.status === 'blocked').length : null;
+}
+
+/**
+ * The Goal facts this page can compare without guessing. Decision/result ids stay empty because
+ * this scoped Todo read does not own those lanes; an unknown total is null, never zero.
+ */
+export function goalSeenInput(
+  detail: Pick<LoopxGoalDetail, 'userTodos' | 'agentTodos'>,
+  observedAt = new Date().toISOString(),
+): SeenMarkerInput {
+  const groups = [detail.userTodos, detail.agentTodos];
+  const items = groups.flatMap(group => group.items);
+  const blocked = groups.map(groupBlocked);
+  return {
+    observedAt,
+    counts: {
+      open: detail.userTodos.open + detail.agentTodos.open,
+      blocked: blocked.every(value => value != null) ? blocked.reduce<number>((sum, value) => sum + (value ?? 0), 0) : null,
+      done: detail.userTodos.done + detail.agentTodos.done,
+      decisions: null,
+    },
+    decisionIds: [],
+    doneTodoIds: items.filter(item => isTaskDone(item.status)).map(item => item.id),
+    blockedTodoIds: items.filter(item => item.status === 'blocked').map(item => item.id),
+    resultIds: [],
+  };
 }
 
 export type SeenMarkerStorage = Pick<Storage, "getItem" | "setItem">;
@@ -138,7 +172,8 @@ export function readSeenMarker(storage: Pick<Storage, "getItem"> | null, key: st
     return {
       schema: seenMarkerSchema, observedAt: value.observedAt,
       counts: {
-        open: Number(value.counts.open ?? 0), blocked: Number(value.counts.blocked ?? 0),
+        open: Number(value.counts.open ?? 0),
+        blocked: value.counts.blocked === null ? null : Number(value.counts.blocked ?? 0),
         done: value.counts.done === null || value.counts.done === undefined ? null : Number(value.counts.done),
         decisions: value.counts.decisions === null || value.counts.decisions === undefined ? null : Number(value.counts.decisions),
         results: Number(value.counts.results ?? 0),

@@ -36,8 +36,11 @@ def _preserve_native_preparation(turn: dict[str, Any]) -> bool:
     """Unstarted native failures need their original event sequence for recovery."""
     response = turn.get("response")
     native = response.get("native_loopx") if isinstance(response, dict) else None
-    return (isinstance(native, dict) and native.get("ok") is False
-            and not turn.get("upstream_turn_id") and not turn.get("delta_count"))
+    if not isinstance(native, dict) or native.get("ok") is not False or turn.get("delta_count"):
+        return False
+    # Chat assigns a launch ID before OAR accepts the input. Recovery needs
+    # the original phases to distinguish a refusal from prior tool activity.
+    return not turn.get("upstream_turn_id") or native.get("error_code") == "input_too_large"
 
 
 def _compacted_rows(rows: EventRows, replay_only: set[str], terminal: set[str]) -> EventRows:
