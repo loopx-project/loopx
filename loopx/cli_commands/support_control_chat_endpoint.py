@@ -5,10 +5,6 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
-from ..chat.endpoints import AgentEndpointRegistry
-from ..history import load_registry
-from ..paths import resolve_runtime_root
-
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -41,6 +37,10 @@ def handle_chat_endpoint_command(
     registry_path: Path,
     print_payload: PrintPayload,
 ) -> int:
+    from ..chat.endpoints import AgentEndpointRegistry
+    from ..history import load_registry
+    from ..paths import resolve_runtime_root
+
     try:
         registry = load_registry(registry_path) if registry_path.exists() else {}
         runtime_root = resolve_runtime_root(
