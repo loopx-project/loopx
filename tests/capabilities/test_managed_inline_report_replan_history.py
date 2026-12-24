@@ -110,7 +110,9 @@ def test_inline_report_replan_reference_indexes_unique_committed_replan_and_fail
     assert managed_history._attempt_reference(turn_path, turn) == {}
 
 
-def test_inline_report_replan_execution_validates_ownership_and_appends_replan_suffix() -> None:
+def test_inline_replan_execution_covers_report_and_advancement_turns_fail_closed(
+    tmp_path: Path,
+) -> None:
     actor = _actor()
     turn = _report_turn()
     event = _committed_replan_event()
@@ -120,26 +122,61 @@ def test_inline_report_replan_execution_validates_ownership_and_appends_replan_s
             self._events = events
 
         def events_after(self, session_id: str, turn_id: str, cursor: object) -> list[dict[str, Any]]:
-            assert session_id == "sess-1" and turn_id == "turn-report-1" and cursor is None
+            assert session_id == "sess-1" and turn_id in ("turn-report-1", "turn-adv-1") and cursor is None
             return list(self._events)
 
-    extracted = managed_route._inline_report_replan_execution(_Store([event]), actor, turn)
+    extracted = managed_route._inline_replan_execution(_Store([event]), actor, turn)
     assert extracted is not None
     payload, turn_instance_id = extracted
     assert payload == event["payload"]
     assert turn_instance_id == turn["loopx_request"]["turn_instance_id"] + ".replan"
 
+    # Advancement Turn with committed inline replan is indexed with BOTH todo and inline_replan=True.
+    adv_rev = "advancement." + "a" * 40
+    adv_turn = {
+        "turn_id": "turn-adv-1",
+        "session_id": "sess-1",
+        "client_turn_id": f"managed.{adv_rev}",
+        "origin": "native_loopx",
+        "loopx_execution": True,
+        "_automatic_continuation": True,
+        "status": "completed",
+        "created_at": "2026-12-24T14:00:00Z",
+        "completed_at": "2026-12-24T14:10:00Z",
+        "loopx_request": {
+            "work_kind": "native_turn",
+            "actor": actor,
+            "todo_id": "todo_alpha",
+            "turn_instance_id": f"managed-session.{adv_rev}",
+        },
+    }
+    adv_path = tmp_path / "turn-adv-1.json"
+    adv_events = tmp_path / "turn-adv-1.events.jsonl"
+    adv_path.write_text(json.dumps(adv_turn), encoding="utf-8")
+    adv_events.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    adv_ref = managed_history._attempt_reference(adv_path, adv_turn)
+    assert adv_ref["todo"] == "todo_alpha"
+    assert adv_ref["revision"] == adv_rev
+    assert adv_ref["inline_replan"] is True
+
+    adv_extracted = managed_route._inline_replan_execution(_Store([event]), actor, adv_turn)
+    assert adv_extracted is not None
+    assert adv_extracted[1] == f"managed-session.{adv_rev}.replan"
+
     # Fail closed on wrong work_kind, mismatched actor, non-report turn_instance_id, or ambiguous events.
-    assert managed_route._inline_report_replan_execution(
+    assert managed_route._inline_replan_execution(
         _Store([event]), actor, _report_turn(work_kind="native_turn")
     ) is None
-    assert managed_route._inline_report_replan_execution(
+    assert managed_route._inline_replan_execution(
+        _Store([event]), actor, {**adv_turn, "_automatic_continuation": False}
+    ) is None
+    assert managed_route._inline_replan_execution(
         _Store([event]), actor, _report_turn(actor={**actor, "agent_id": "other-agent"})
     ) is None
-    assert managed_route._inline_report_replan_execution(
+    assert managed_route._inline_replan_execution(
         _Store([event]), actor, _report_turn(turn_instance_id="managed-session.advancement.1")
     ) is None
-    assert managed_route._inline_report_replan_execution(
+    assert managed_route._inline_replan_execution(
         _Store([_committed_replan_event("sha256:" + "b" * 64), _committed_replan_event("sha256:" + "c" * 64)]),
         actor,
         turn,

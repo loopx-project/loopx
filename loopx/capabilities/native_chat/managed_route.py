@@ -88,23 +88,31 @@ def owns_replan(actor: dict[str, Any], turn: dict[str, Any], obligation: str) ->
     return bool(_resolve("_owned_execution")(actor, turn, operation, None))
 
 
-def _inline_report_replan_execution(
+def _inline_replan_execution(
     store: Any, actor: dict[str, Any], turn: dict[str, Any],
 ) -> tuple[Mapping[str, Any], str] | None:
-    """Extract the unique committed inline governance replan payload from a report Turn."""
+    """Extract the unique committed inline governance replan payload from a report or advancement Turn."""
     client = turn.get("client_turn_id")
     request = turn.get("loopx_request")
     if (
         store is None
         or not isinstance(client, str)
-        or not _REPORT_CLIENT_RE.fullmatch(client)
         or turn.get("status") != "completed"
         or turn.get("session_id") != actor.get("session_id")
         or turn.get("origin") != "native_loopx"
         or turn.get("loopx_execution") is not True
         or not isinstance(request, Mapping)
-        or request.get("work_kind") != "report"
     ):
+        return None
+    if _REPORT_CLIENT_RE.fullmatch(client):
+        if request.get("work_kind") != "report":
+            return None
+        expected_prefix = "managed-session.report."
+    elif client.startswith("managed.advancement."):
+        if request.get("work_kind") != "native_turn" or turn.get("_automatic_continuation") is not True:
+            return None
+        expected_prefix = "managed-session.advancement."
+    else:
         return None
     req_actor = request.get("actor")
     if not isinstance(req_actor, Mapping) or any(
@@ -113,7 +121,7 @@ def _inline_report_replan_execution(
     ):
         return None
     base_turn_instance_id = request.get("turn_instance_id")
-    if not isinstance(base_turn_instance_id, str) or not base_turn_instance_id.startswith("managed-session.report."):
+    if not isinstance(base_turn_instance_id, str) or not base_turn_instance_id.startswith(expected_prefix):
         return None
     events_after = getattr(store, "events_after", None)
     if not callable(events_after):
@@ -151,7 +159,7 @@ def _reviewed_work(
     request = turn["loopx_request"]
     replan_turn_instance_id = request["turn_instance_id"]
     if inline_replan:
-        extracted = _inline_report_replan_execution(store, actor, turn)
+        extracted = _inline_replan_execution(store, actor, turn)
         if extracted is None:
             return set()
         execution, replan_turn_instance_id = extracted

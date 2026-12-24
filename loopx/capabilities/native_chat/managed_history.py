@@ -26,29 +26,31 @@ from .steward_monitor_turns import (
 _REPORT_CLIENT_RE = re.compile(r"^managed\.report\.cadence_[a-f0-9]{64}(?:\.admission-retry)?$")
 
 
-def _inline_report_replan_reference(path: Path, turn: Mapping[str, Any], ref: dict[str, Any]) -> dict[str, Any]:
-    """Index a completed report Turn that committed an inline governance replan."""
+def _has_unique_committed_inline_replan(path: Path, turn: Mapping[str, Any], *, expected_prefix: str) -> bool:
+    """True iff a completed managed Turn committed one unique inline governance replan."""
     if (
         turn.get("status") != "completed"
         or turn.get("origin") != "native_loopx"
         or turn.get("loopx_execution") is not True
     ):
-        return {}
+        return False
     request = turn.get("loopx_request")
     if not isinstance(request, Mapping):
-        return {}
+        return False
     turn_instance_id = request.get("turn_instance_id")
-    if not isinstance(turn_instance_id, str) or not turn_instance_id.startswith("managed-session.report."):
-        return {}
+    if not isinstance(turn_instance_id, str) or not turn_instance_id.startswith(expected_prefix):
+        return False
     events_path = path.with_suffix(".events.jsonl")
     if not events_path.is_file():
-        return {}
+        return False
     try:
-        lines = events_path.read_text(encoding="utf-8").splitlines()
+        raw_events = events_path.read_text(encoding="utf-8")
     except OSError:
-        return {}
+        return False
+    if "native_loopx.replan_result" not in raw_events:
+        return False
     keys: set[str] = set()
-    for line in lines:
+    for line in raw_events.splitlines():
         if "native_loopx.replan_result" not in line:
             continue
         try:
@@ -65,7 +67,7 @@ def _inline_report_replan_reference(path: Path, turn: Mapping[str, Any], ref: di
             and isinstance(payload.get("resume_turn_key"), str)
         ):
             keys.add(payload["resume_turn_key"])
-    return {**ref, "inline_replan": True} if len(keys) == 1 else {}
+    return len(keys) == 1
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
@@ -99,7 +101,11 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
             explicit = selection.get("todo_id")
         return {**ref, "explicit": explicit} if isinstance(explicit, str) else {}
     if _REPORT_CLIENT_RE.fullmatch(client):
-        return _inline_report_replan_reference(path, turn, ref)
+        return (
+            {**ref, "inline_replan": True}
+            if _has_unique_committed_inline_replan(path, turn, expected_prefix="managed-session.report.")
+            else {}
+        )
     choices = request.get("advancement_choices")
     if turn.get("_automatic_continuation") is not True:
         # Pre-provenance choices can retain a stop. They cannot establish
@@ -131,6 +137,10 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
                 actor, turn, client.removeprefix("managed."), choices, todo_id=None if choices else todo,
             )):
         ref["progress"] = progress_identity(result)
+    if turn.get("_automatic_continuation") is True and _has_unique_committed_inline_replan(
+        path, turn, expected_prefix="managed-session.advancement.",
+    ):
+        ref["inline_replan"] = True
     return {**ref, "todo": todo, "revision": revision, "choice": choices is not None}
 
 
@@ -290,15 +300,16 @@ def managed_history(
             continue
         if "explicit" in item:
             index.explicit.setdefault(item["explicit"], []).append((item["start"], item["id"]))
-        elif "todo" not in item:
-            index.replans.append(item)
-        elif revisions is None or item["todo"] in revisions:
-            pair = (item["todo"], item["revision"])
-            if item["choice"]:
-                index.last_choice[pair] = item["id"]
-            elif item.get("progress"):
-                index.bound_progress.setdefault(pair, []).append((item["start"], item["id"]))
-            if not item.get("retained_only"):
-                index.first.setdefault(pair, item["start"])
-                index.last[pair] = item
+        else:
+            if "todo" not in item or item.get("inline_replan") is True:
+                index.replans.append(item)
+            if "todo" in item and (revisions is None or item["todo"] in revisions):
+                pair = (item["todo"], item["revision"])
+                if item["choice"]:
+                    index.last_choice[pair] = item["id"]
+                elif item.get("progress"):
+                    index.bound_progress.setdefault(pair, []).append((item["start"], item["id"]))
+                if not item.get("retained_only"):
+                    index.first.setdefault(pair, item["start"])
+                    index.last[pair] = item
     return index
