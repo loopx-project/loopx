@@ -1,10 +1,75 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import math
 from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EffectRuntimeRemoteError": ("loopx.control_plane.effect_runtime", "EffectRuntimeRemoteError"),
+    "EffectRuntimeStartupError": ("loopx.control_plane.effect_runtime", "EffectRuntimeStartupError"),
+    "DecisionEvidenceRecords": (f"{__package__}.assembler", "DecisionEvidenceRecords"),
+    "build_decision_context_architecture_packet": (
+        f"{__package__}.architecture",
+        "build_decision_context_architecture_packet",
+    ),
+    "render_source_freshness_markdown": (
+        f"{__package__}.freshness",
+        "render_source_freshness_markdown",
+    ),
+    "expand_decision_context_path": (f"{__package__}.profile", "expand_decision_context_path"),
+    "read_bounded_json_object": (f"{__package__}.profile", "read_bounded_json_object"),
+    "resolve_decision_context_activation": (
+        f"{__package__}.profile",
+        "resolve_decision_context_activation",
+    ),
+    "load_private_pending_decision_settlement": (
+        f"{__package__}.private_state",
+        "load_private_pending_decision_settlement",
+    ),
+    "write_private_pending_decision_settlement": (
+        f"{__package__}.private_state",
+        "write_private_pending_decision_settlement",
+    ),
+    "settle_profile_decision_review": (
+        f"{__package__}.review_settlement",
+        "settle_profile_decision_review",
+    ),
+    "assemble_profile_decision_evidence": (
+        f"{__package__}.runtime",
+        "assemble_profile_decision_evidence",
+    ),
+    "decision_evidence_records_from_mapping": (
+        f"{__package__}.runtime",
+        "decision_evidence_records_from_mapping",
+    ),
+    "recall_profile_decision_context": (
+        f"{__package__}.runtime",
+        "recall_profile_decision_context",
+    ),
+    "build_decision_source_manifest": (f"{__package__}.sources", "build_decision_source_manifest"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -15,9 +80,7 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
 def _load_json_mapping(path: str, *, label: str) -> dict[str, object]:
-    from .profile import read_bounded_json_object
-
-    return read_bounded_json_object(path, label=label)
+    return _lazy("read_bounded_json_object")(path, label=label)
 
 
 def _require_text(value: object, *, label: str) -> str:
@@ -55,7 +118,7 @@ def _collection_size(value: object) -> int:
 
 
 def _render(payload: dict[str, object]) -> str:
-    from .freshness import render_source_freshness_markdown
+    render_source_freshness_markdown = _lazy("render_source_freshness_markdown")
 
     capability = payload.get("capability")
     capability_id = (
@@ -336,7 +399,7 @@ def _resolved_profile_path(
     bound: dict[str, object] | None,
     required: bool,
 ) -> Path | None:
-    from .profile import expand_decision_context_path
+    expand_decision_context_path = _lazy("expand_decision_context_path")
 
     raw = getattr(args, "profile", None)
     if raw is not None:
@@ -358,20 +421,17 @@ def _dispatch_decision_context_command(
     runtime_root: Path | None,
     registry_path: Path | None,
 ) -> dict[str, object]:
-    from .architecture import build_decision_context_architecture_packet
-    from .assembler import DecisionEvidenceRecords
-    from .private_state import (
-        load_private_pending_decision_settlement,
-        write_private_pending_decision_settlement,
-    )
-    from .profile import expand_decision_context_path, resolve_decision_context_activation
-    from .review_settlement import settle_profile_decision_review
-    from .runtime import (
-        assemble_profile_decision_evidence,
-        decision_evidence_records_from_mapping,
-        recall_profile_decision_context,
-    )
-    from .sources import build_decision_source_manifest
+    build_decision_context_architecture_packet = _lazy("build_decision_context_architecture_packet")
+    DecisionEvidenceRecords = _lazy("DecisionEvidenceRecords")
+    load_private_pending_decision_settlement = _lazy("load_private_pending_decision_settlement")
+    write_private_pending_decision_settlement = _lazy("write_private_pending_decision_settlement")
+    expand_decision_context_path = _lazy("expand_decision_context_path")
+    resolve_decision_context_activation = _lazy("resolve_decision_context_activation")
+    settle_profile_decision_review = _lazy("settle_profile_decision_review")
+    assemble_profile_decision_evidence = _lazy("assemble_profile_decision_evidence")
+    decision_evidence_records_from_mapping = _lazy("decision_evidence_records_from_mapping")
+    recall_profile_decision_context = _lazy("recall_profile_decision_context")
+    build_decision_source_manifest = _lazy("build_decision_source_manifest")
 
     if args.decision_context_command == "architecture":
         return build_decision_context_architecture_packet()
@@ -688,10 +748,8 @@ def handle_decision_context_command(
 ) -> int | None:
     if args.command != "decision-context":
         return None
-    from ...control_plane.effect_runtime import (
-        EffectRuntimeRemoteError,
-        EffectRuntimeStartupError,
-    )
+    EffectRuntimeRemoteError = _lazy("EffectRuntimeRemoteError")
+    EffectRuntimeStartupError = _lazy("EffectRuntimeStartupError")
 
     if args.decision_context_command == "hook":
         from .turn_start_hook import (
