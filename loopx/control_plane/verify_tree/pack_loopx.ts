@@ -90,6 +90,15 @@ const COORDINATION_HOOKS_TREE_LEAF: VerifierLeafBinding = {
     "LOOPX_VERIFY_BIN local coordination authority CAS/lease, post-writeback hook, and Steward inbox/channel idempotency & public-boundary contracts (L0/L1)",
 };
 
+const VERIFIER_GATE_SAME_GENERATION_FOLD_LEAF: VerifierLeafBinding = {
+  id: "leaf-verifier-gate-same-generation-fold",
+  runner: "pytest_release_invariant",
+  path: "tests/control_plane/test_semantic_unit_fold_hooks.py",
+  lifecycle: "active",
+  writeBoundaryIsolated: true,
+  summary: "Same-generation verifier-gate semantic unit fold regression with fail-closed digest replay",
+};
+
 const PROJECTION_OUTPUT_BUDGET_TREE_LEAF: VerifierLeafBinding = {
   id: "leaf-projection-output-budget-contract-tree",
   runner: "cli_blackbox",
@@ -98,6 +107,24 @@ const PROJECTION_OUTPUT_BUDGET_TREE_LEAF: VerifierLeafBinding = {
   transitionalPythonBridge: true,
   writeBoundaryIsolated: true,
   summary: "LOOPX_VERIFY_BIN start-goal compact projection and CLI output budget lossless readback contracts (L0/L1)",
+};
+
+const CHAT_CONVERSATION_STOP_BINDINGS_LEAF: VerifierLeafBinding = {
+  id: "leaf-j04-chat-conversation-stop-bindings",
+  runner: "pytest_release_invariant",
+  path: "tests/test_chat_conversation_bindings.py",
+  lifecycle: "active",
+  writeBoundaryIsolated: true,
+  summary: "Background-listener /stop freeze+fence regression for chat conversation bindings",
+};
+
+const DASHBOARD_LOOPBACK_DAEMON_REUSE_LEAF: VerifierLeafBinding = {
+  id: "leaf-dashboard-loopback-daemon-reuse-probe",
+  runner: "pytest_release_invariant",
+  path: "tests/test_dashboard_command.py",
+  lifecycle: "active",
+  writeBoundaryIsolated: true,
+  summary: "Loopback dashboard daemon reuse regression: 127.0.0.1 exact-fingerprint probe acceptance",
 };
 
 const LEDGER_V242_CONSOLIDATION: LedgerCheckpointBinding = {
@@ -306,6 +333,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           writeBoundaryIsolated: true,
           summary: "Lean 4 exact-head review UTC ordering and fallback proof (PR #9546)",
         },
+        VERIFIER_GATE_SAME_GENERATION_FOLD_LEAF,
         TURN_DRIVER_EXECUTOR_TREE_LEAF,
         COORDINATION_HOOKS_TREE_LEAF,
       ],
@@ -524,6 +552,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         PORTABLE_CLI_TREE_LEAF,
         CLI_ENTRYPOINT_TREE_LEAF,
         PROJECTION_OUTPUT_BUDGET_TREE_LEAF,
+        DASHBOARD_LOOPBACK_DAEMON_REUSE_LEAF,
       ],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -544,6 +573,14 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         PORTABLE_CLI_TREE_LEAF,
         RELEASE_INVARIANTS_LEAF,
         CONTEXT_DELIVERY_TREE_LEAF,
+        {
+          id: "leaf-chat-stop-fence-preparation",
+          runner: "pytest_release_invariant",
+          path: "tests/test_chat_queue_preparation.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Chat queue preparation Stop fence regression against late preparation failure and worker acknowledgement",
+        },
       ],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -581,6 +618,15 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         PORTABLE_CLI_TREE_LEAF,
         QUOTA_SETTLEMENT_TREE_LEAF,
         TURN_DRIVER_EXECUTOR_TREE_LEAF,
+        CHAT_CONVERSATION_STOP_BINDINGS_LEAF,
+        {
+          id: "leaf-steward-fast-slow-lane-isolation",
+          runner: "pytest_release_invariant",
+          path: "tests/test_steward_topic_lanes.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Steward fast/slow topic lane isolation regression preserving foreground responsiveness",
+        },
       ],
       ledgerRefs: [LEDGER_V242_CONSOLIDATION, LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -597,7 +643,18 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       requiresSystemInvariants: ["SYS-1", "SYS-4", "SYS-6"],
       counterexample:
         "Rendered HTML report accesses parent origin credentials or mutates canonical Goal state on preview.",
-      leafBindings: [PORTABLE_CLI_TREE_LEAF, PROJECTION_OUTPUT_BUDGET_TREE_LEAF],
+      leafBindings: [
+        PORTABLE_CLI_TREE_LEAF,
+        PROJECTION_OUTPUT_BUDGET_TREE_LEAF,
+        {
+          id: "leaf-explore-comparison-provenance",
+          runner: "pytest_release_invariant",
+          path: "tests/control_plane/test_explore_measurements.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Explore comparison measurement provenance isolation across candidate arms and feedback",
+        },
+      ],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
     {
@@ -629,7 +686,18 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       requiresSystemInvariants: ["SYS-1", "SYS-2", "SYS-4", "SYS-7"],
       counterexample:
         "Duplicate mention launches competing worker turns or floods a shared channel with intermediate logs.",
-      leafBindings: [COORDINATION_HOOKS_TREE_LEAF, PROJECTION_OUTPUT_BUDGET_TREE_LEAF],
+      leafBindings: [
+        COORDINATION_HOOKS_TREE_LEAF,
+        PROJECTION_OUTPUT_BUDGET_TREE_LEAF,
+        {
+          id: "leaf-lark-group-coaddress-dedup",
+          runner: "pytest_release_invariant",
+          path: "tests/extensions/test_lark_group_coaddress.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Lark group dual-mention co-address dedup regression: single worker answer and group return",
+        },
+      ],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
     {
@@ -706,6 +774,38 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           writeBoundaryIsolated: true,
           summary: "Lean 4 monitor poll successor identity proof",
         },
+        {
+          id: "leaf-j10-continuous-monitor-zero-spend",
+          runner: "pytest_release_invariant",
+          path: "tests/control_plane/test_monitor_observation_admission.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Auxiliary monitor polls inside advancement Turns replay idempotently with zero model spend",
+        },
+        {
+          id: "leaf-j10-bounded-window-revision-pinned-chat",
+          runner: "pytest_release_invariant",
+          path: "tests/test_chat_manager_inspection.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Chat inspection bounded-window pagination pinned to expected_source_revision across resumed reads",
+        },
+        {
+          id: "leaf-j10-bounded-window-revision-pinned-report",
+          runner: "pytest_release_invariant",
+          path: "tests/test_manager_report_source.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Frozen report_source pagination pinned to expected_source_revision with revocation precedence",
+        },
+        {
+          id: "leaf-j10-circuit-breaker-fail-closed",
+          runner: "pytest_release_invariant",
+          path: "tests/control_plane/test_delegation_dag_circuit_breaker.py",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Delegation DAG entitlement, cycle, and loop circuit-breaker fail-closed regression with idempotent replay",
+        },
       ],
       ledgerRefs: [LEDGER_MULTI_AGENT_LIVENESS, LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
@@ -771,6 +871,30 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           writeBoundaryIsolated: true,
           summary: "Solver-isolated Oracle + calibrated Yardstick/Stride counterfactual evaluation contract",
         },
+        {
+          id: "leaf-b02-fm2-switch-decision-proof",
+          runner: "tsc",
+          path: "tests/control_plane_ts/quantitative_research_operators.test.ts",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "FM2 proof: BudgetedContinuationPlan switch-route decisions with exact p* break-even computation",
+        },
+        {
+          id: "leaf-b02-fm3-proxy-yardstick-inversion",
+          runner: "tsc",
+          path: "tests/control_plane_ts/quantitative_research_operators.test.ts",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "FM3 proof: ScopedYardstickFidelity frontier_bias_cliff inversion across opposite-direction metrics",
+        },
+        {
+          id: "leaf-b02-fm4-counterfactual-tau-b-uplift",
+          runner: "tsc",
+          path: "tests/control_plane_ts/quantitative_research_operators.test.ts",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "FM4 proof: CounterfactualContinuations checkpoint/workspace non-interference and direction-normalized tau_B",
+        },
       ],
       efficiencyGate: {
         metricSummary:
@@ -791,24 +915,5 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       manifest_path: "packs/loopx-core-deep/manifest.json",
     },
   ],
-  relatedOpenPrWatches: [
-    {
-      prNumber: 10259,
-      title: "Coordination registered-agent closeout on goal-wide User action under hard_lease",
-      targetNodeIds: ["J03", "J09", "SYS-1", "SYS-2"],
-      rationale: "Refines pure-TS todo_lifecycle_decision.ts under hard_lease goals.",
-    },
-    {
-      prNumber: 10249,
-      title: "Host resource-headroom probe and recovery capture pruning",
-      targetNodeIds: ["B01", "B02", "SYS-8"],
-      rationale: "Adds host resource-headroom gating and recovery capture retention hygiene.",
-    },
-    {
-      prNumber: 10247,
-      title: "Quota claim_required Turn settlement after completion",
-      targetNodeIds: ["J04", "SYS-3", "SYS-4"],
-      rationale: "Closes Turn vs Todo post-completion settlement gap.",
-    },
-  ],
+  relatedOpenPrWatches: [],
 };

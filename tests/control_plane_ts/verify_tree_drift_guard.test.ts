@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -64,7 +71,40 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
   assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
   assert.equal(report.findings.length, 0);
   assert.equal(report.packId, "loopx-self-host");
-  assert.ok(report.activeLeafCount >= 14);
+  assert.ok(report.activeLeafCount >= 20);
+  const j01 = LOOPX_VERIFY_TREE_PACK.journeys.find((j) => j.id === "J01");
+  assert.ok(
+    j01?.leafBindings.some(
+      (leaf) =>
+        leaf.id === "leaf-dashboard-loopback-daemon-reuse-probe" &&
+        leaf.path === "tests/test_dashboard_command.py" &&
+        leaf.lifecycle === "active",
+    ),
+  );
+  assert.deepEqual(
+    LOOPX_VERIFY_TREE_PACK.journeys
+      .find((journey) => journey.id === "J07")
+      ?.leafBindings.map((leaf) => leaf.id),
+    [
+      "leaf-coordination-hooks-contract-tree",
+      "leaf-projection-output-budget-contract-tree",
+      "leaf-lark-group-coaddress-dedup",
+    ],
+  );
+  const journey04 = LOOPX_VERIFY_TREE_PACK.journeys.find((journey) => journey.id === "J04");
+  assert.ok(journey04);
+  const leaf04 = journey04.leafBindings.find((leaf) => leaf.id === "leaf-steward-fast-slow-lane-isolation");
+  assert.ok(leaf04);
+  assert.equal(leaf04.lifecycle, "active");
+  assert.equal(leaf04.path, "tests/test_steward_topic_lanes.py");
+  assert.ok(leaf04.summary.includes("fast/slow topic lane isolation"));
+  const journey05 = LOOPX_VERIFY_TREE_PACK.journeys.find((journey) => journey.id === "J05");
+  assert.ok(journey05);
+  const leaf05 = journey05.leafBindings.find((leaf) => leaf.id === "leaf-explore-comparison-provenance");
+  assert.ok(leaf05);
+  assert.equal(leaf05.lifecycle, "active");
+  assert.equal(leaf05.path, "tests/control_plane/test_explore_measurements.py");
+  assert.ok(leaf05.summary.includes("provenance isolation"));
   assert.equal(report.externalPackBindings.length, 1);
   assert.equal(
     report.externalPackBindings[0]?.status,
@@ -77,8 +117,120 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
     (LOOPX_VERIFY_TREE_PACK.relatedOpenPrWatches ?? [])
       .map((w) => w.prNumber)
       .sort((a, b) => a - b),
-    [10247, 10249, 10259],
+    [],
   );
+  const b02Benchmark = LOOPX_VERIFY_TREE_PACK.benchmarks.find((b) => b.id === "B02");
+  assert.ok(b02Benchmark, "canonical pack keeps B02 benchmark node");
+  assert.deepEqual(
+    b02Benchmark.leafBindings
+      .filter((leaf) => leaf.path === "tests/control_plane_ts/quantitative_research_operators.test.ts")
+      .map((leaf) => [leaf.id, leaf.runner, leaf.lifecycle]),
+    [
+      ["leaf-b02-fm2-switch-decision-proof", "tsc", "active"],
+      ["leaf-b02-fm3-proxy-yardstick-inversion", "tsc", "active"],
+      ["leaf-b02-fm4-counterfactual-tau-b-uplift", "tsc", "active"],
+    ],
+  );
+});
+
+test("J02 Stop fence leaf binding anchors exact chat stop preparation regressions in the live repository", () => {
+  const journeyJ02 = LOOPX_VERIFY_TREE_PACK.journeys.find((j) => j.id === "J02");
+  assert.ok(journeyJ02);
+  const stopLeaf = journeyJ02.leafBindings.find(
+    (leaf) => leaf.id === "leaf-chat-stop-fence-preparation",
+  );
+  assert.ok(stopLeaf, "J02 must bind leaf-chat-stop-fence-preparation");
+  assert.equal(stopLeaf.runner, "pytest_release_invariant");
+  assert.equal(stopLeaf.path, "tests/test_chat_queue_preparation.py");
+  assert.equal(stopLeaf.lifecycle, "active");
+  assert.equal(stopLeaf.writeBoundaryIsolated, true);
+  assert.equal(stopLeaf.transitionalPythonBridge, undefined);
+  assert.ok(
+    stopLeaf.summary.includes("late preparation failure"),
+  );
+  assert.ok(
+    stopLeaf.summary.includes("worker acknowledgement"),
+  );
+
+  const repoRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../..",
+  );
+  const source = readFileSync(path.join(repoRoot, stopLeaf.path), "utf-8");
+  assert.ok(
+    source.includes("def test_stop_wins_over_late_preparation_failure(tmp_path, monkeypatch):"),
+    "leaf target file must still define test_stop_wins_over_late_preparation_failure",
+  );
+  assert.ok(
+    source.includes("def test_http_stop_retains_fence_until_late_worker_acknowledges(tmp_path, monkeypatch, delay_stage):"),
+    "leaf target file must still define test_http_stop_retains_fence_until_late_worker_acknowledges",
+  );
+});
+
+test("SYS-4 binds the same-generation verifier-gate semantic unit fold regression leaf", () => {
+  const sys4 = LOOPX_VERIFY_TREE_PACK.systemInvariants.find((node) => node.id === "SYS-4");
+  assert.ok(sys4, "SYS-4 system invariant must exist in LOOPX_VERIFY_TREE_PACK");
+  const leaf = sys4.leafBindings.find(
+    (binding) => binding.id === "leaf-verifier-gate-same-generation-fold",
+  );
+  assert.ok(leaf, "SYS-4 must bind leaf-verifier-gate-same-generation-fold");
+  assert.equal(leaf.runner, "pytest_release_invariant");
+  assert.equal(leaf.path, "tests/control_plane/test_semantic_unit_fold_hooks.py");
+  assert.equal(leaf.lifecycle, "active");
+  assert.equal(leaf.writeBoundaryIsolated, true);
+});
+
+test("J10 binds continuous_monitor zero-spend, bounded-window revision pinning, and circuit-breaker predicates to existing Python test files", () => {
+  const j10 = LOOPX_VERIFY_TREE_PACK.journeys.find((j) => j.id === "J10");
+  assert.ok(j10, "J10 journey must exist in LOOPX_VERIFY_TREE_PACK");
+  const leavesById = new Map(j10.leafBindings.map((leaf) => [leaf.id, leaf]));
+
+  const expectedLeaves: Array<{
+    id: string;
+    path: string;
+    summaryFragments: string[];
+  }> = [
+    {
+      id: "leaf-j10-continuous-monitor-zero-spend",
+      path: "tests/control_plane/test_monitor_observation_admission.py",
+      summaryFragments: ["Auxiliary monitor", "zero model spend"],
+    },
+    {
+      id: "leaf-j10-bounded-window-revision-pinned-chat",
+      path: "tests/test_chat_manager_inspection.py",
+      summaryFragments: ["expected_source_revision"],
+    },
+    {
+      id: "leaf-j10-bounded-window-revision-pinned-report",
+      path: "tests/test_manager_report_source.py",
+      summaryFragments: ["expected_source_revision"],
+    },
+    {
+      id: "leaf-j10-circuit-breaker-fail-closed",
+      path: "tests/control_plane/test_delegation_dag_circuit_breaker.py",
+      summaryFragments: ["fail-closed"],
+    },
+  ];
+
+  for (const expected of expectedLeaves) {
+    const leaf = leavesById.get(expected.id);
+    assert.ok(leaf, `J10 must bind ${expected.id} to an existing Python test file`);
+    assert.equal(leaf.path, expected.path);
+    assert.equal(leaf.runner, "pytest_release_invariant");
+    assert.equal(leaf.lifecycle, "active");
+    assert.equal(leaf.writeBoundaryIsolated, true);
+    assert.equal(
+      leaf.transitionalPythonBridge,
+      undefined,
+      `${expected.id} binds a non-tests/verify_tree Python suite and must not carry transitionalPythonBridge`,
+    );
+    for (const fragment of expected.summaryFragments) {
+      assert.ok(
+        leaf.summary.includes(fragment),
+        `${expected.id} summary must include anchor '${fragment}': ${leaf.summary}`,
+      );
+    }
+  }
 });
 
 test("pending PR reservation auto-promotes cleanly on merge without false-positive failure", () => {
@@ -394,7 +546,7 @@ test("open-PR drift radar distinguishes mapped reservations, watched invariant P
   }
 });
 
-test("default LOOPX_VERIFY_TREE_PACK open-PR radar tracks active open watches (#10247, #10249, #10259) and omits closed snapshots", () => {
+test("default LOOPX_VERIFY_TREE_PACK open-PR radar omits merged historical watches (#10247, #10249, #10259) and closed snapshots", () => {
   const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
   try {
     const report = evaluateVerifyTreeDrift({
@@ -436,19 +588,41 @@ test("default LOOPX_VERIFY_TREE_PACK open-PR radar tracks active open watches (#
     });
     assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
     const byPr = new Map(report.openPrRadar.map((r) => [r.prNumber, r]));
-    assert.deepEqual([...byPr.keys()].sort((a, b) => a - b), [10247, 10249, 10259]);
-    assert.equal(byPr.get(10247)?.classification, "mapped_watch");
-    assert.deepEqual(byPr.get(10247)?.mappedTargetIds, ["J04", "SYS-3", "SYS-4"]);
-    assert.equal(byPr.get(10249)?.classification, "mapped_watch");
-    assert.deepEqual(byPr.get(10249)?.mappedTargetIds, ["B01", "B02", "SYS-8"]);
-    assert.equal(byPr.get(10259)?.classification, "mapped_watch");
-    assert.deepEqual(byPr.get(10259)?.mappedTargetIds, ["J03", "J09", "SYS-1", "SYS-2"]);
+    assert.deepEqual([...byPr.keys()].sort((a, b) => a - b), []);
+    assert.equal(byPr.has(10247), false);
+    assert.equal(byPr.has(10249), false);
+    assert.equal(byPr.has(10259), false);
     assert.equal(byPr.has(10261), false);
     assert.equal(byPr.has(10270), false);
     assert.equal(byPr.has(9548), false);
   } finally {
     rmSync(tempRepo, { recursive: true, force: true });
   }
+});
+
+test("J04 binds an active chat conversation /stop freeze+fence leaf", () => {
+  const journey = LOOPX_VERIFY_TREE_PACK.journeys.find((j) => j.id === "J04");
+  assert.ok(journey, "J04 journey must exist");
+  const leaf = journey.leafBindings.find(
+    (candidate) => candidate.id === "leaf-j04-chat-conversation-stop-bindings",
+  );
+  assert.ok(leaf, "J04 must bind leaf-j04-chat-conversation-stop-bindings");
+  assert.equal(leaf.runner, "pytest_release_invariant");
+  assert.equal(leaf.lifecycle, "active");
+  assert.equal(
+    leaf.path,
+    "tests/test_chat_conversation_bindings.py",
+  );
+  assert.equal(leaf.writeBoundaryIsolated, true);
+  assert.equal(
+    leaf.transitionalPythonBridge,
+    undefined,
+    "tests/test_chat_conversation_bindings.py is outside tests/verify_tree/ and must not declare transitionalPythonBridge",
+  );
+  assert.ok(
+    leaf.summary.includes("freeze+fence"),
+    "summary must describe the /stop freeze+fence regression contract",
+  );
 });
 
 test("shared missing leaf with active and pending lifecycles fails in both traversal orders", () => {
