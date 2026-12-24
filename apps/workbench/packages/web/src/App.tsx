@@ -4790,7 +4790,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   {t('loopx.home.chat')}
                 </button>
               )}
-              {readerGoal && !(compact && goalRequest?.section === 'conversations') && (
+              {readerGoal && !(compact && goalRequest?.section === 'conversations') && (!readOnlySession || inGoalSteward) && (
                 <button
                   type="button"
                   className="ghost goals-action-btn"
