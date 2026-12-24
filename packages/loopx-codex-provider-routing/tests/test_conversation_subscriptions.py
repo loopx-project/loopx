@@ -60,6 +60,19 @@ def test_conversation_pins_keep_identity_and_refresh_under_the_owner(tmp_path, m
     assert primary.read()["chatgptAccountId"] == "first"
     assert secondary.read()["chatgptAccountId"] == "second"
     assert "synthetic-" not in repr(secondary)
+
+    # Desktop capacity can be unavailable while an independent pin remains fresh.
+    state["action"] = "quota_unknown"
+    state["accounts"][0]["availability"] = "unknown"
+    atomic(owner.path, state)
+    assert owner.conversation_subscriptions(codex_home=home) == ["second"]
+    assert secondary.read()["chatgptAccountId"] == "second"
+    with pytest.raises(native_host.HostError):
+        primary.read()
+    state = json.loads(before)
+    atomic(owner.path, state)
+    assert primary.read()["chatgptAccountId"] == "first"
+
     active = "second"
     versions["second"] += 1
     assert secondary.read(refresh=True, previous_account_id="second")["accessToken"] == "synthetic-second-2"

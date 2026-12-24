@@ -218,7 +218,7 @@ export interface StewardLedgerDeps {
   coreUrl?: URL | null;
   dataDir: string;
   feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
-  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
+  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now'>>;
 }
 
 export interface StewardLedgerReadOptions {

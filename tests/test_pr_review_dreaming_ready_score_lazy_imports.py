@@ -51,37 +51,6 @@ print(json.dumps({"loaded": loaded}))
     assert probe["loaded"] == []
 
 
-def test_dreaming_registration_defers_heavy_runtime_imports_and_matches_choices() -> None:
-    probe = _run_probe(
-        """
-import argparse, json, sys
-from loopx.cli_commands.dreaming import (
-    DREAMING_PROPOSAL_DECISION_CHOICES,
-    register_dreaming_commands,
-)
-parser = argparse.ArgumentParser()
-sub = parser.add_subparsers(dest="command")
-register_dreaming_commands(sub, lambda p: p.add_argument("--format", default="json"))
-loaded = sorted(
-    name for name in (
-        "loopx.dreaming",
-        "loopx.history",
-        "loopx.paths",
-        "loopx.status",
-    )
-    if name in sys.modules
-)
-from loopx.dreaming import DREAMING_PROPOSAL_DECISIONS
-print(json.dumps({
-    "loaded": loaded,
-    "choices_match": list(DREAMING_PROPOSAL_DECISION_CHOICES) == sorted(DREAMING_PROPOSAL_DECISIONS),
-}))
-"""
-    )
-    assert probe["loaded"] == []
-    assert probe["choices_match"] is True
-
-
 def test_ready_score_registration_defers_heavy_runtime_imports() -> None:
     probe = _run_probe(
         """

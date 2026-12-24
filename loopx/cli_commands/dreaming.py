@@ -1,23 +1,12 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ..dreaming import (
-        build_dreaming_dry_run_proposal,
-        record_dreaming_proposal_decision,
-        render_dreaming_markdown,
-    )
-    from ..history import collect_history, load_registry
-    from ..paths import resolve_runtime_root, validate_goal_id_path_segment
-
-DREAMING_PROPOSAL_DECISION_CHOICES = ("approve", "defer", "reject")
-
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DREAMING_PROPOSAL_DECISIONS": ("..dreaming", "DREAMING_PROPOSAL_DECISIONS"),
     "build_dreaming_dry_run_proposal": ("..dreaming", "build_dreaming_dry_run_proposal"),
     "record_dreaming_proposal_decision": (
@@ -32,25 +21,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _ensure_runtime_imports() -> None:
-    module_cache: dict[str, Any] = {}
-    module_globals = globals()
-    for name, (module_name, attr_name) in _LAZY_EXPORTS.items():
-        if name in module_globals:
-            continue
-        module = module_cache.get(module_name)
-        if module is None:
-            module = importlib.import_module(module_name, __package__)
-            module_cache[module_name] = module
-        module_globals[name] = getattr(module, attr_name)
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
 
 
 def __getattr__(name: str) -> Any:
-    if name in _LAZY_EXPORTS:
-        module_name, attr_name = _LAZY_EXPORTS[name]
-        value = getattr(importlib.import_module(module_name, __package__), attr_name)
-        globals().setdefault(name, value)
-        return globals()[name]
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -98,7 +78,7 @@ def register_dreaming_commands(
     decide_parser.add_argument(
         "--decision",
         required=True,
-        choices=DREAMING_PROPOSAL_DECISION_CHOICES,
+        choices=sorted(_resolve("DREAMING_PROPOSAL_DECISIONS")),
         help="Decision to apply to the recorded dreaming proposal.",
     )
     decide_parser.add_argument(
@@ -134,31 +114,30 @@ def handle_dreaming_command(
     output_format: FormatSelector,
     print_payload: PrintPayload,
 ) -> int:
-    _ensure_runtime_imports()
     selected_format = output_format(args)
     try:
         if args.dreaming_command == "dry-run":
-            safe_goal_id = validate_goal_id_path_segment(args.goal_id)
-            registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(
+            safe_goal_id = _resolve("validate_goal_id_path_segment")(args.goal_id)
+            registry = _resolve("load_registry")(registry_path)
+            runtime_root = _resolve("resolve_runtime_root")(
                 registry,
                 runtime_root_arg,
                 registry_path=registry_path,
             )
-            history_payload = collect_history(
+            history_payload = _resolve("collect_history")(
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 goal_id=safe_goal_id,
                 limit=max(1, min(int(args.limit), 50)),
                 include_runtime_goals=False,
             )
-            payload = build_dreaming_dry_run_proposal(
+            payload = _resolve("build_dreaming_dry_run_proposal")(
                 history_payload,
                 goal_id=safe_goal_id,
                 limit=args.limit,
             )
         elif args.dreaming_command == "decide":
-            payload = record_dreaming_proposal_decision(
+            payload = _resolve("record_dreaming_proposal_decision")(
                 registry_path=registry_path,
                 runtime_root_override=runtime_root_arg,
                 goal_id=args.goal_id,
@@ -185,5 +164,5 @@ def handle_dreaming_command(
                 "quota_spent": False,
             },
         }
-    print_payload(payload, selected_format, render_dreaming_markdown)
+    print_payload(payload, selected_format, _resolve("render_dreaming_markdown"))
     return 0 if payload.get("ok") else 1

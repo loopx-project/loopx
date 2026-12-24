@@ -18,18 +18,31 @@ import pytest
 
 from loopx.control_plane.agents import management_projection as projection
 from loopx.control_plane.agents import execution_facts
+from loopx.control_plane.agents.directory import build_peer_agent_directory
 from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
+from loopx.control_plane.agents.supervisor import build_supervisor_observation_packet
 from loopx.control_plane.collaboration.inbox import _hash as manager_context_hash
 from loopx.control_plane.collaboration.inbox import _root as manager_context_root
 from loopx.control_plane.quota.task_orchestration import apply_task_orchestration_contract
 from loopx.control_plane.turn_driver.lane_fence import turn_lane_singleflight, turn_lane_target
 from loopx.file_lock import exclusive_file_lock, lock_holder_path
-from canonical_authority_fixture import initialize_canonical_authority, advance_canonical_fixture_authority, read_fixture_todos
+from canonical_authority_fixture import (
+    advance_canonical_fixture_authority,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    read_fixture_todos,
+)
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.legacy_writer_fence import legacy_coordination_writer_fence_path
 
 NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
 GOAL = "test-goal"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="agent-lifecycle-state-"):
+        yield
 
 
 def build_projection(monkeypatch, *, age=None, binding=False, status="open",
@@ -228,6 +241,75 @@ def _write_lease(runtime_root: Path, *, expires_in_hours: float, status: str = "
         handoff_mode="soft_claim", leases=[lease])
     advance_canonical_fixture_authority(runtime_root, GOAL, projection,
         operation_id="fixture-lease:" + sha256(json.dumps(lease, sort_keys=True).encode()).hexdigest())
+
+
+def _seed_goal_leases(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    todo_specs: list[tuple[str, float | str, str]],
+    owner: str = "peer",
+    provider: str = "file",
+) -> list[dict]:
+    """Initialize a promoted Goal with open Todos and one lease record per Todo."""
+    now = datetime.now(timezone.utc)
+    state = runtime_root.parent / f"{goal_id}-state.md"
+    lines = ["# Execution fixture", "", "## Agent Todo", ""]
+    for idx, (todo_id, _expiry, _status) in enumerate(todo_specs):
+        lines.append(f"- [ ] Inspect contract item {idx}.")
+        lines.append(
+            f"  <!-- loopx:todo todo_id={todo_id} status=open claimed_by={owner} "
+            "task_class=advancement_task -->"
+        )
+    state.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    leases = []
+    for idx, (todo_id, expiry, status) in enumerate(todo_specs):
+        expires_at = (
+            expiry
+            if isinstance(expiry, str)
+            else (now + timedelta(hours=expiry)).isoformat()
+        )
+        leases.append({
+            "schema_version": "task_lease_v0",
+            "goal_id": goal_id,
+            "todo_id": todo_id,
+            "owner": owner,
+            "idempotency_key": f"execution-{owner}-{todo_id}",
+            "version": 1,
+            "lease_epoch": 1,
+            "status": status,
+            "write_scopes": [f"src/part_{idx}.py"],
+            "acquire_ttl_seconds": 600,
+            "acquired_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "expires_at": expires_at,
+        })
+    initialize_canonical_authority(
+        runtime_root,
+        goal_id,
+        build_todo_runtime_shadow_projection(
+            goal_id=goal_id,
+            todos=read_fixture_todos(state),
+            handoff_mode="soft_claim",
+            leases=leases,
+        ),
+        state_path=state,
+        provider=provider,
+    )
+    return [
+        {
+            "todo_id": todo_id,
+            "goal_id": goal_id,
+            "role": "agent",
+            "claimed_by": owner,
+            "status": "open",
+            "task_class": "advancement_task",
+            "action_kind": "inspect",
+            "text": f"Inspect contract item {idx}.",
+            "updated_at": NOW.isoformat(),
+        }
+        for idx, (todo_id, _expiry, _status) in enumerate(todo_specs)
+    ]
 
 
 def test_a_lane_held_in_process_makes_a_stale_todo_executing(monkeypatch, tmp_path):
@@ -621,3 +703,188 @@ def test_real_projection_to_peer_admission(monkeypatch, age, binding, facts, cap
     else:
         assert contract["eligible_peer_lanes"][0]["todo_id"] == "todo_peer"
         assert lane["lane"] == "task_orchestration"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("lease_order", ["fresh_first", "expired_first"])
+def test_fresh_lease_does_not_hide_expired_active_lease_across_open_todos(
+    monkeypatch, tmp_path, provider, lease_order
+):
+    monkeypatch.setattr(projection, "now_utc", lambda: NOW)
+    runtime_root = tmp_path / "runtime"
+    specs = (
+        [("todo_alpha", 1.0, "active"), ("todo_beta", -1.0, "active")]
+        if lease_order == "fresh_first"
+        else [("todo_alpha", -1.0, "active"), ("todo_beta", 1.0, "active")]
+    )
+    todos = _seed_goal_leases(runtime_root, goal_id=GOAL, todo_specs=specs, provider=provider)
+    status_payload = {
+        "ok": True,
+        "goal_filter": GOAL,
+        "run_history": {"goals": [{
+            "id": GOAL,
+            "coordination": {"registered_agents": ["coordinator", "supervisor", "peer"]},
+        }]},
+        "attention_queue": {"items": [{"goal_id": GOAL, "status": "in_progress"}]},
+        "todo_index": {"items": todos},
+    }
+    facts = collect_agent_execution_facts(runtime_root=runtime_root, status_payload=status_payload)
+    packet = projection.build_agent_management_projection(status_payload, execution_facts=facts)
+    peer_row = _peer_row(packet)
+    assert peer_row["state"] == "unknown"
+    assert peer_row["execution"] == {"lane": "absent", "lease": {"status": "active", "expired": True}}
+
+    ready_todo = {**todos[0], "resume_when": "todo_done:todo_dependency", "resume_ready": True}
+    contract, _ = apply_task_orchestration_contract(
+        fallback_work_lane_contract={"lane": "advancement_task"},
+        goal_boundary={"peer_task_coordination": {
+            "enabled": True, "coordinator_agent_id": "coordinator"}},
+        agent_identity={"agent_id": "coordinator",
+                        "registered_agents": ["coordinator", "supervisor", "peer"]},
+        agent_todo_summary={"items": [ready_todo]},
+        raw_agent_todo_summary={"items": [ready_todo]},
+        available_capabilities=["peer_agent_activation"],
+        agent_management_projection=packet,
+    )
+    assert contract["execution_state"] == "blocked"
+    assert contract["eligible_peer_lanes"] == []
+    assert contract["blocked_peer_lanes"][0]["reason_codes"] == ["peer_runtime_not_active"]
+
+    directory = build_peer_agent_directory(
+        status_payload,
+        goal_id=GOAL,
+        caller_agent_id="coordinator",
+        execution_facts=facts,
+    )
+    dir_peer = next(row for row in directory["rows"] if row["agent_id"] == "peer")
+    assert dir_peer["work"]["lease_status"] == "active"
+    assert dir_peer["work"]["lease_expired"] is True
+
+    observation = build_supervisor_observation_packet(
+        goal_id=GOAL,
+        supervisor={"agent_id": "supervisor", "supervised_agents": ["peer"]},
+        status_payload={**status_payload, "agent_management_projection": packet},
+        evidence_logs={"peer": {"ok": True, "ledger_count": 0, "matched_count": 0, "items": []}},
+    )
+    assert observation["warnings"] == []
+    assert observation["peers"][0]["state"] == "unknown"
+    assert observation["peers"][0]["execution"]["active"] is False
+    assert observation["peer_fleet_summary"]["unknown_liveness_peer_count"] == 1
+    assert observation["peer_fleet_summary"]["distressed_peer_count"] == 1
+    assert observation["peer_fleet_summary"]["active_execution_peer_count"] == 0
+
+    with turn_lane_singleflight(
+        runtime_root=runtime_root, goal_id=GOAL, plan={"turn_envelope": {"agent_id": "peer"}}
+    ):
+        live_facts = collect_agent_execution_facts(
+            runtime_root=runtime_root, status_payload=status_payload
+        )
+    live_packet = projection.build_agent_management_projection(
+        status_payload, execution_facts=live_facts
+    )
+    assert _peer_row(live_packet)["state"] == "executing"
+    assert _peer_row(live_packet)["execution"]["lease"] == {"status": "active", "expired": True}
+
+
+@pytest.mark.parametrize("goal_order", ["fresh_first", "expired_first"])
+def test_expired_active_lease_in_another_goal_is_not_hidden_by_fresh_lease(
+    monkeypatch, tmp_path, goal_order
+):
+    monkeypatch.setattr(projection, "now_utc", lambda: NOW)
+    runtime_root = tmp_path / "runtime"
+    ordered_goals = (
+        [("goal-alpha", 1.0), ("goal-beta", -1.0)]
+        if goal_order == "fresh_first"
+        else [("goal-alpha", -1.0), ("goal-beta", 1.0)]
+    )
+    goals = []
+    todos = []
+    for goal_id, expiry_hours in ordered_goals:
+        goals.append({"id": goal_id, "coordination": {"registered_agents": ["peer"]}})
+        todos.extend(
+            _seed_goal_leases(
+                runtime_root,
+                goal_id=goal_id,
+                todo_specs=[(f"todo_{goal_id.replace('-', '_')}", expiry_hours, "active")],
+            )
+        )
+    status_payload = {"run_history": {"goals": goals}, "todo_index": {"items": todos}}
+    facts = collect_agent_execution_facts(runtime_root=runtime_root, status_payload=status_payload)
+    packet = projection.build_agent_management_projection(status_payload, execution_facts=facts)
+    assert _peer_row(packet)["state"] == "unknown"
+    assert _peer_row(packet)["execution"]["lease"] == {"status": "active", "expired": True}
+
+
+def test_lease_precedence_keeps_unavailable_highest_and_fresh_above_released(monkeypatch, tmp_path):
+    monkeypatch.setattr(projection, "now_utc", lambda: NOW)
+
+    for order in ("expired_first", "unavailable_first"):
+        unavail_root = tmp_path / f"unavail-{order}"
+        goal_specs = (
+            [("goal-alpha", -1.0, False), ("goal-beta", 1.0, True)]
+            if order == "expired_first"
+            else [("goal-alpha", 1.0, True), ("goal-beta", -1.0, False)]
+        )
+        goals = []
+        todos = []
+        for goal_id, expiry_hours, corrupt in goal_specs:
+            goals.append({"id": goal_id, "coordination": {"registered_agents": ["peer"]}})
+            before_docs = set((unavail_root / "authority/file-v0").rglob("authority-store-*.json"))
+            todos.extend(
+                _seed_goal_leases(
+                    unavail_root,
+                    goal_id=goal_id,
+                    todo_specs=[(f"todo_{goal_id.replace('-', '_')}", expiry_hours, "active")],
+                )
+            )
+            if corrupt:
+                broken_doc, = (
+                    set((unavail_root / "authority/file-v0").rglob("authority-store-*.json"))
+                    - before_docs
+                )
+                broken_doc.write_text("{broken json", encoding="utf-8")
+        unavail_payload = {"run_history": {"goals": goals}, "todo_index": {"items": todos}}
+        unavail_facts = collect_agent_execution_facts(
+            runtime_root=unavail_root, status_payload=unavail_payload
+        )
+        unavail_packet = projection.build_agent_management_projection(
+            unavail_payload, execution_facts=unavail_facts
+        )
+        assert _peer_row(unavail_packet)["state"] == "unknown"
+        assert _peer_row(unavail_packet)["execution"]["lease"] == {"status": "unavailable"}
+
+    for order in ("fresh_first", "released_first"):
+        released_root = tmp_path / f"released-{order}"
+        specs = (
+            [("todo_alpha", 1.0, "active"), ("todo_beta", -1.0, "released")]
+            if order == "fresh_first"
+            else [("todo_alpha", -1.0, "released"), ("todo_beta", 1.0, "active")]
+        )
+        todos = _seed_goal_leases(released_root, goal_id=GOAL, todo_specs=specs)
+        payload = {
+            "goal_filter": GOAL,
+            "run_history": {"goals": [{"id": GOAL, "coordination": {"registered_agents": ["peer"]}}]},
+            "todo_index": {"items": todos},
+        }
+        facts = collect_agent_execution_facts(runtime_root=released_root, status_payload=payload)
+        packet = projection.build_agent_management_projection(payload, execution_facts=facts)
+        assert _peer_row(packet)["state"] == "launchable"
+        assert _peer_row(packet)["execution"]["lease"] == {"status": "active", "expired": False}
+
+    for order in ("fresh_first", "bad_ts_first"):
+        bad_ts_root = tmp_path / f"bad-expiry-{order}"
+        specs = (
+            [("todo_alpha", 1.0, "active"), ("todo_beta", "not-a-timestamp", "active")]
+            if order == "fresh_first"
+            else [("todo_alpha", "not-a-timestamp", "active"), ("todo_beta", 1.0, "active")]
+        )
+        todos_bad = _seed_goal_leases(bad_ts_root, goal_id=GOAL, todo_specs=specs)
+        bad_payload = {
+            "goal_filter": GOAL,
+            "run_history": {"goals": [{"id": GOAL, "coordination": {"registered_agents": ["peer"]}}]},
+            "todo_index": {"items": todos_bad},
+        }
+        bad_facts = collect_agent_execution_facts(runtime_root=bad_ts_root, status_payload=bad_payload)
+        bad_packet = projection.build_agent_management_projection(bad_payload, execution_facts=bad_facts)
+        assert _peer_row(bad_packet)["state"] == "unknown"
+        assert _peer_row(bad_packet)["execution"]["lease"] == {"status": "active", "expired": True}

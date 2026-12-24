@@ -162,6 +162,7 @@ class _HistoryStore(Protocol):
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
         expected_updated_at: str | None = None,
+        expected_agent_id: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,

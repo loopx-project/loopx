@@ -146,7 +146,6 @@
 
 /* ---------- The surface ---------- */
 .gs-canvas, .gs-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.gs .acceptance-tree-m1-note { color: var(--gs-warn-ink); }
 .gs .acceptance-tree-curve .curve-point.is-diagnostic_only { stroke: var(--gs-warn-ink); }
 .gs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .gs-grid[data-columns='1'] { grid-template-columns: minmax(0, 1fr); }
@@ -461,8 +460,6 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-loop-facts { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-block-end: 14px; color: var(--gs-ink-2); font-size: 13px; }
 .gs-loop-facts > svg { color: var(--gs-ink-2); }
 .gs-loop-facts .ghost { width: auto; min-height: 32px; padding: 0 12px; font-size: 13px; }
-.gs-loop-error { display: flex; align-items: flex-start; gap: 8px; margin-block-end: 12px; color: var(--gs-warn-ink); font-size: 13px; line-height: 1.5; }
-.gs-loop-error > svg { margin-top: 2px; color: var(--warn); }
 .gs-loop-dialog .dialog-actions button { width: auto; }
 
 /* ---------- Narrower: one column, then the bar in two rows ---------- */
@@ -660,6 +657,60 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-hero > p { font-size: 14px; color: var(--goal-body); line-height: 1.65; max-width: 82%; }
 .gs-hero > .gs-latest, .goal-home .gs-latest {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; margin-top: 6px; font-size: 13px;
+}
+/* One quiet capsule for Core's long-horizon pulse; details expand in place, not into a dashboard. */
+.gs-pulse { max-width: 100%; margin-top: 10px; color: var(--gs-ink-2); font-size: 12.5px; }
+.gs-pulse > summary {
+  display: flex; align-items: center; gap: 7px; min-height: 30px; max-width: 100%; padding: 3px 10px;
+  border: 1px solid color-mix(in srgb, var(--gs-line) 72%, transparent); border-radius: 999px;
+  background: color-mix(in srgb, var(--gs-panel) 46%, transparent); cursor: pointer; list-style: none;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.gs-pulse > summary::-webkit-details-marker { display: none; }
+.gs-pulse > summary:hover { background: color-mix(in srgb, var(--gs-panel) 70%, transparent); }
+.gs-pulse[open] > summary { border-color: var(--gs-line); background: color-mix(in srgb, var(--gs-panel) 72%, transparent); }
+.gs-pulse > summary > svg:first-child { color: var(--gs-accent); }
+.gs-pulse-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gs-pulse-text i { margin-inline: 6px; font-style: normal; opacity: .5; }
+.gs-pulse-auto { color: var(--gs-ink); font-weight: 550; }
+.gs-pulse-auto[data-running] { color: var(--gs-accent); }
+.gs-pulse-recent { color: var(--gs-ink-2); }
+.gs-pulse > summary > svg:last-child { color: var(--gs-faint); transition: transform 160ms ease; }
+.gs-pulse[open] > summary > svg:last-child { transform: rotate(180deg); }
+.gs-pulse[open] .gs-pulse-recent { display: none; }
+.gs-pulse-body {
+  display: grid; gap: 10px; margin-top: 8px; padding: 12px 14px; border: 1px solid var(--gs-line);
+  border-radius: 14px; background: color-mix(in srgb, var(--gs-panel) 84%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gs-pulse[open] .gs-pulse-body { animation: gs-pulse-in 180ms ease-out; }
+}
+@keyframes gs-pulse-in { from { transform: translateY(-3px); } }
+.gs-pulse-budget { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--gs-ink-2); font-size: 12px; }
+.gs-pulse-latest { color: var(--gs-ink); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.gs-pulse-since-full { color: var(--gs-ink-2); font-size: 12px; line-height: 1.5; }
+.gs-pulse-monitors { display: grid; gap: 5px; min-width: 0; }
+.gs-pulse-section-title { display: flex; align-items: center; gap: 6px; color: var(--gs-ink); font-size: 12px; font-weight: 600; }
+.gs-pulse-section-title > span { color: var(--gs-ink-2); font-weight: 500; }
+.gs-pulse-monitors ul { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.gs-pulse-monitors li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 12px;
+  min-width: 0; padding: 5px 0; border-top: 1px solid var(--gs-line); line-height: 1.45;
+}
+.gs-pulse-monitors li > span { min-width: 0; overflow-wrap: anywhere; }
+.gs-pulse-monitors time { color: var(--gs-ink-2); font-size: 12px; white-space: nowrap; }
+.gs-pulse-partial { color: var(--gs-ink-2); font-size: 12px; line-height: 1.5; }
+.gs-pulse-link { justify-self: start; min-height: 30px; padding: 0; border: 0; background: transparent; color: var(--gs-accent); font: inherit; font-size: 12px; cursor: pointer; }
+.gs-pulse-link:hover { text-decoration: underline; }
+.gs-pulse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.gs-pulse-controls .goal-cadence { flex: 1 1 100%; min-width: 0; margin: 0; }
+.gs-pulse-add { width: auto; min-height: 32px; padding: 0 12px; border-radius: 999px; font-size: 12px; }
+@container gs (max-width: 440px) {
+  .gs-pulse { font-size: 12px; }
+  .gs-pulse > summary { gap: 6px; padding-inline: 9px; }
+  .gs-pulse-text i { margin-inline: 4px; }
+  .gs-pulse-body { padding: 10px 12px; }
+  .gs-pulse-monitors li { grid-template-columns: minmax(0, 1fr); gap: 1px; }
 }
 .gs-progress { display: flex; align-items: center; gap: 12px; font-size: 13px; margin-top: 6px; color: var(--gs-accent); }
 .gs-progress .goals-micro { width: min(44%, 120px); }

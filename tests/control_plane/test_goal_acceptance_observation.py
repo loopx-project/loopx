@@ -848,3 +848,22 @@ def test_tree_guidance_observations_preserve_budget_dispositions_and_noise_abba(
         assert "sample-2" in mixed_gap["resolution_hint"]
         assert "b-flat-1, b-flat-2" in mixed_gap["resolution_hint"]
         assert "sample-1" not in mixed_gap["resolution_hint"]
+
+    # The selected checkpoint remains authoritative even when a different
+    # metric has a more ambitious action. Never combine their exclusions.
+    guidance = {"kind": "stalled_l4_branching", "stalled_metrics": [metric_b, metric_a],
+                "selected_metric_id": "metric.a", "recommended_action": "retain_verified_checkpoint_budget_exhausted"}
+    selected = _observe(guidance)["acceptance_gaps"][0]
+    assert selected["reason_code"] == "l4_branching_budget_infeasible"
+    assert "sample-1" in selected["resolution_hint"] and "sample-2" not in selected["resolution_hint"]
+    legacy = {key: value for key, value in guidance.items() if key != "selected_metric_id"}
+    for packet in (
+        {**guidance, "selected_metric_id": "absent"},
+        {**guidance, "selected_metric_id": None},
+        {**guidance, "recommended_action": "probe_counterfactual_mechanism_before_switching"},
+        {**guidance, "stalled_metrics": [metric_a, metric_a]},
+        {**legacy, "stalled_metrics": [metric_a, dict(metric_a, id="other")]},
+    ):
+        gap = _observe(packet)["acceptance_gaps"][0]
+        assert gap["kind"] == "acceptance_tree_l4_stall"
+        assert "inspect" in gap["resolution_hint"] and "sample-" not in gap["resolution_hint"]

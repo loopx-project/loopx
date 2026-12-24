@@ -469,6 +469,11 @@ def test_http_steering_deduplicates_and_never_retargets(conversation):
     status, receipt = post(first)
     assert status == 200 and receipt["created"] is False
     assert receipt["turn_id"] == first and receipt["status"] == "delivered"
+    message_id = receipt["message_id"]
+    assert all(row["message_id"] == message_id for status, row in replies if status == 200)
+    assert [row["turn_id"] for row in store.messages(session_id) if row.get("message_id") == message_id] == [first]
+    assert [event["payload"]["message_id"] for event in store.events_after(session_id, first, None)
+            if event["kind"] == "turn.steered"] == [message_id]
     assert post(second)[0] == 400, "an operation id cannot move to a different turn"
     assert post(first, identity="late-adjustment")[0] == 409
     assert post(first, text="Changed request")[0] == 400

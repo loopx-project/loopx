@@ -85,8 +85,8 @@ def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") 
     return (
         "Within Goal authority, you may use available LoopX CLI state commands directly "
         "(todo add/update/claim/complete, lark-inbox, project refresh-state), aligned with loopx quota mode. "
-        f"When {owner} reconciles Turn settlement, return the semantic result. "
-        "Leave the selected Todo's completion to that executor. Do not run todo complete "
+        f"Decide if the selected Todo is complete. Leave the selected Todo's commit to {owner}. "
+        "Do not run todo complete "
         "for that Todo or refresh-state, quota spend-slot or scheduler ack/fail for this Turn."
     )
 
@@ -311,6 +311,7 @@ STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
 
 SELECTED_TODO_RESULT_RULE = (
     "validated_completion requires all selected Todo requirements met. "
+    "An open Goal or scale target does not expand this Todo. "
     "Verified partial work: validated_progress with remaining check or iteration in next_action."
 )
 
@@ -357,9 +358,8 @@ def build_structured_result_schema_rules(
         + ("validated_completion | " if allow_completion else "")
         + "repair_required | "
         "replan_required | user_action_required | wait | iteration_failed\n"
-        "- classification: short label (<=120 chars)\n"
-        "- summary: what changed or why stopped (<=400 chars)\n"
-        "- recommended_action: the bounded follow-up recommendation (<=1200 chars)\n"
+        + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE + "\n" if has_execution_profile else "")
+        + "- summary: what changed or why stopped (<=400 chars)\n"
         "- next_action: the concrete next step (<=1200 chars)\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
@@ -382,5 +382,4 @@ def build_structured_result_schema_rules(
         "iteration_failed when this iteration failed without authorizing a "
         "retry or successor. "
         f"{PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE}"
-        + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE if has_execution_profile else "")
     )
