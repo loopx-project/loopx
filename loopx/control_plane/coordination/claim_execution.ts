@@ -8,6 +8,7 @@ import {indexCoordinationProjection} from "./coordination_projection.ts";
 import {canonicalTaskLease, canonicalTaskLeaseAcquireFacts} from "./task_lease_state.ts";
 import {coordinationTodoWriteScopes} from "./todo_write_scopes.ts";
 import {leaseEpoch, leaseVersion, leaseIsActive, normalizeTtl, type LeaseRecord} from "../work_items/task_lease_acquire.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
 import {matchesObservedLeaseWorkspace, sameLeaseWorkspace,
   type LeaseWorkspace} from "../work_items/task_lease_workspace.ts";
@@ -95,7 +96,9 @@ export function maintainClaimExecution(head: JsonObject, input: ExecutionInput, 
   // Historical grants without an original TTL cannot justify a new duration.
   if (typeof lease.acquire_ttl_seconds !== "number") return null;
   const ttl = normalizeTtl(lease.acquire_ttl_seconds);
-  if (!leaseIsActive(lease, input.now) || new Date(String(lease.expires_at)).valueOf() - input.now.valueOf() > ttl * 1000 / 3) return null;
+  const expiresAt = parseIsoTimestamp(String(lease.expires_at));
+  if (!leaseIsActive(lease, input.now) || expiresAt === null ||
+      expiresAt.valueOf() - input.now.valueOf() > ttl * 1000 / 3) return null;
   const facts = canonicalTaskLeaseAcquireFacts(indexCoordinationProjection(head, input.goal_id),
     input.goal_id, input.todo_id, input.registered_agents, input.now);
   const command = {operation: "renew" as const, owner: String(lease.owner),

@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { api, launchBrowser, openUi, repoRoot, startDaemon } from '../harness.mjs';
+import { api, launchBrowser, openConversationUi, repoRoot, startDaemon } from '../harness.mjs';
 
-test('interrupted work keeps prior thoughts visible without extra folding', async () => {
+test('interrupted work keeps prior thoughts visible while tools stay grouped', async () => {
   const daemon = await startDaemon({
-    RAH_AGENTS_JSON: JSON.stringify({ agents: [{
+    LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{
       id: 'codex',
       adapter: 'codex',
       command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')],
@@ -34,28 +34,26 @@ test('interrupted work keeps prior thoughts visible without extra folding', asyn
       });
       try {
         const page = await context.newPage();
-        await openUi(page, daemon);
+        await openConversationUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator('.thread-item', { hasText: title }).click();
 
         // The running turn has enough work to be grouped. Interrupting it must keep all of that
         // work, and the stopped history stays open so earlier thinking does not disappear.
         await page.locator('.work-body .run-head').waitFor();
-        await api(daemon, `/api/threads/${thread.id}/turns`, {
-          method: 'POST',
-          body: JSON.stringify({ text: 'urgent', queue: true }),
-        });
-        await page.getByRole('button', { name: '立即发送', exact: true }).click();
+        // Priority messages no longer interrupt a running agent. Stop explicitly.
+        await page.getByRole('button', { name: '停止', exact: true }).click();
 
         const stopped = page.locator('.row.work', { has: page.locator('.work-toggle', { hasText: '停止了' }) });
         await stopped.locator('.work-toggle').waitFor();
         assert.match(await stopped.locator('.work-toggle').innerText(), /\d+ 步/);
         assert.equal(await stopped.locator('.work-toggle').getAttribute('aria-expanded'), 'true');
 
-        assert.equal(await stopped.locator('.run-head').count(), 0, 'stopped work has no second run disclosure');
+        assert.equal(await stopped.locator('.step').count(), 0);
+        await stopped.locator('.run-head').click();
         assert.equal(await stopped.locator('.thinking-toggle').count(), 1, 'the prior thought remains visible');
         assert.equal(await stopped.locator('.thinking-toggle').getAttribute('aria-expanded'), 'true');
-        assert.equal(await stopped.locator('.step').count(), 2, 'the prior tools are shown immediately');
+        assert.equal(await stopped.locator('.step').count(), 2, 'both prior tools remain available');
         await stopped.locator('.thinking-para', { hasText: 'thinking hard' }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
 
@@ -65,7 +63,7 @@ test('interrupted work keeps prior thoughts visible without extra folding', asyn
         await page.locator('.thread-item', { hasText: title }).click();
         const reloaded = page.locator('.row.work', { has: page.locator('.work-toggle', { hasText: '停止了' }) });
         assert.equal(await reloaded.locator('.work-toggle').getAttribute('aria-expanded'), 'true');
-        assert.equal(await reloaded.locator('.run-head').count(), 0, 'reloaded stopped work has no second run disclosure');
+        assert.equal(await reloaded.locator('.run-head').getAttribute('aria-expanded'), 'false');
         assert.equal(await reloaded.locator('.thinking-toggle').getAttribute('aria-expanded'), 'true');
         await reloaded.locator('.thinking-para', { hasText: 'thinking hard' }).waitFor();
 

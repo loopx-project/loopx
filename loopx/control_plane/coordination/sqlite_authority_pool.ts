@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { evictVerifiedSqliteHead } from "./sqlite_authority_head_cache.ts";
 
 export type SqliteAuthorityHandleMode = "ro" | "rw";
 
@@ -152,6 +153,7 @@ export function sqliteAuthorityPoolStats(): SqliteAuthorityPoolStats {
  */
 export function closeSqliteAuthorityHandles(pathOrPrefix?: string): number {
   if (pathOrPrefix === undefined) return closeAllSqliteAuthorityHandles();
+  evictVerifiedSqliteHead(pathOrPrefix);
   const target = resolve(pathOrPrefix);
   const prefix = target.endsWith(sep) ? target : `${target}${sep}`;
   let closed = 0;
@@ -165,6 +167,7 @@ export function closeSqliteAuthorityHandles(pathOrPrefix?: string): number {
 }
 
 export function closeAllSqliteAuthorityHandles(): number {
+  evictVerifiedSqliteHead();
   const count = idleEntries.size;
   for (const key of [...idleEntries.keys()]) {
     removeIdleEntry(key, false);

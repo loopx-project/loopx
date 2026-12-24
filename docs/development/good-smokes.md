@@ -24,10 +24,18 @@ Keep a smoke when it protects at least one of these surfaces:
 Write the invariant before writing the script. If the rule is pure, put its
 decision table and invalid cases in `tests/`; add a smoke only when crossing the
 real CLI, serialization, state, or process boundary provides additional
-evidence.
+evidence. Keep one-off PR verification probes (such as before/after cold-import
+counts or single-PR timing checks) in PR evidence rather than committing a new
+permanent test file; when a permanent boundary guard is needed, extend a shared
+harness with exact behavioral or identity assertions instead of copy-pasted
+subprocess runners, shallow `callable()` checks, or brittle internal module-count
+caps.
 
 先写清不变量，再写脚本。纯规则的决策表和非法状态应放在 `tests/`；只有真实 CLI、
-序列化、状态或进程边界能提供额外证据时，才增加 smoke。
+序列化、状态或进程边界能提供额外证据时，才增加 smoke。一次性 PR 验证探针（如
+前后冷导入计数或单 PR 耗时对比）应留在 PR 证据中，而非沉淀为每 PR 一份的永久
+测试文件；确需长期守护的边界应复用共享测试设施并验证精确行为或绑定身份，避免
+复制子进程执行器、浅层 `callable()` 断言或脆弱内部模块数量上限。
 
 ## Review Checklist / 审阅清单
 

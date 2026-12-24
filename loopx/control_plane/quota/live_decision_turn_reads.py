@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import TypeVar
 
 from ..effect_runtime import EffectRuntimeRejected
 from ..todos.quota_selection import StaleCanonicalQuotaSourceError
@@ -46,16 +47,30 @@ def unsupplied_delegation_revision(content: Mapping[str, object], agent_id: str)
     return _new_revision(_planning_item(content, agent_id))
 
 
-def pending_delegation_revision(guard: Mapping[str, object], agent_id: str) -> str | None:
-    """Return a hint only. The fresh manager hook must still confirm the revision."""
+def _pending_request(guard: Mapping[str, object], agent_id: str) -> Mapping[str, object]:
     contract = mapping_or_empty(guard.get("interaction_contract"))
     channel = mapping_or_empty(contract.get("agent_channel"))
     sources = mapping_or_empty(channel.get("work_context")).get("sources")
     for entry in sources if isinstance(sources, list) else ():
         row = mapping_or_empty(entry)
         if row.get("hook_id") == "manager.context_inbox":
-            return unsupplied_delegation_revision(mapping_or_empty(row.get("content")), agent_id)
-    return None
+            return _planning_item(mapping_or_empty(row.get("content")), agent_id)
+    return {}
+
+
+def pending_delegation_revision(guard: Mapping[str, object], agent_id: str) -> str | None:
+    """Return a hint only. The fresh manager hook must still confirm the revision."""
+    return _new_revision(_pending_request(guard, agent_id))
+
+
+def review_delegations(guard: Mapping[str, object], agent_id: str) -> str | list[object] | None:
+    """Transport the scoped intake, leaving revision comparison to Core."""
+    request = _pending_request(guard, agent_id)
+    lead = _new_revision(request)
+    if not lead or "other_unsupplied" not in request:
+        return lead
+    extra = request["other_unsupplied"]
+    return [lead, *extra] if isinstance(extra, list) else []
 
 
 def manager_planning_request(
@@ -217,13 +232,16 @@ def merge_turn_start_required_reads(
     return required_reads
 
 
+_Snapshot = TypeVar("_Snapshot")
+
+
 def read_live_quota_snapshot(
-    status: dict[str, object],
-    decide: Callable[[dict[str, object]], dict[str, object]],
-    reload_status: Callable[[], dict[str, object]] | None,
+    status: _Snapshot,
+    decide: Callable[[_Snapshot], dict[str, object]],
+    reload_status: Callable[[], _Snapshot] | None,
     *,
     repair: Callable[[Exception], bool] | None = None,
-) -> tuple[dict[str, object], dict[str, object]]:
+) -> tuple[_Snapshot, dict[str, object]]:
     """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
     try:
         return status, decide(status)

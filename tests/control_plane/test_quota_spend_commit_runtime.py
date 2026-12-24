@@ -480,7 +480,8 @@ def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_un
     (runtime_root / "goals" / "goal-scoped" / "runs").mkdir(parents=True)
     registry_path = tmp_path / "registry.json"
     registry_path.write_text(
-        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": []}),
+        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": [
+            {"id": "goal-scoped", "repo": str(tmp_path), "state_file": "GOAL.md"}]}),
         encoding="utf-8",
     )
 
@@ -523,11 +524,6 @@ def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_un
 
     for target in (effect_runtime, unsettled_mod):
         monkeypatch.setattr(target, "effect_runtime_result", fake_rpc)
-    monkeypatch.setattr(
-        unsettled_mod,
-        "_bound_todo_item",
-        lambda **_k: {"todo_id": "todo_missing", "status": "open"},
-    )
 
     # 1. unsettled recovery preflight -> recover chain shares one request scope
     payload: dict[str, object] = {"should_run": True, "blocked_priority_fallback": False}

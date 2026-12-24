@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { t } from '../i18n';
-import { durationLabel, runSummary, type Step } from '../timeline';
+import { durationLabel, runSummary, stepActive, type Step } from '../timeline';
 import { ActivityIcon, IconChevron } from './icons';
 
 /** Tick only the label while work is in progress. A closed turn needs both timestamps. */
@@ -24,17 +24,36 @@ export function useWorkDuration(live: boolean, startedAt?: string | null, endedA
   return endedAt && Date.parse(endedAt) > Date.parse(startedAt) ? durationLabel(startedAt, endedAt) : '';
 }
 
-/** Keep one action visible. The caller also keeps any actions in flight outside the disclosure. */
-export const RUN_FOLD_MIN = 2;
+/**
+ * A choice applies only to this phase of the turn. A late frame from attaching
+ * to live work must never reopen a finished record or override a manual toggle.
+ */
+export function useWorkDisclosure(live: boolean, stopped = false, deferred = false, defaultOpenLive = true) {
+  const [choice, setChoice] = useState<{ live: boolean; open: boolean }>();
+  const [ready, setReady] = useState(!deferred);
+  useEffect(() => {
+    if (ready || !live || !defaultOpenLive) return;
+    const frame = requestAnimationFrame(() => setReady(true));
+    return () => cancelAnimationFrame(frame);
+  }, [live, ready, defaultOpenLive]);
+  const open = choice?.live === live ? choice.open : stopped || (live && defaultOpenLive && ready);
+  return { open, toggle: () => setChoice({ live, open: !open }) };
+}
 
 export function WorkRun({ steps, children }: { steps: Step[]; children: () => ReactNode }) {
   const [open, setOpen] = useState(false);
   const summary = runSummary(steps);
+  // Past-tense summaries would imply an outcome for pending or interrupted work.
+  const active = steps.some(stepActive);
+  const unknown = steps.some(step => step.status === 'interrupted');
+  const text = active || unknown
+    ? `${t('view.steps', steps.length)} · ${t(active ? 'step.running' : 'loopx.workSteps.unknown')}`
+    : summary.text;
   return (
     <div className="step-run">
       <button type="button" className="step-head run-head" onClick={() => setOpen(v => !v)} aria-expanded={open}>
         <ActivityIcon kind={summary.kind} />
-        <span className="run-title">{summary.text}</span>
+        <span className="run-title">{text}</span>
         <IconChevron size={13} open={open} />
       </button>
       {open && <div className="run-body">{children()}</div>}

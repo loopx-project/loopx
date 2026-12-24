@@ -15,10 +15,10 @@ import { applyProposal, boundedVisibleText, defaultGoalTitle, CORE_GOAL_TEXT_MAX
 import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import type { PermissionMode as ManagedPermissionMode } from './handoff-destination.js';
-import { ManagedSessions, localCore, type ManagedAddress, type ManagedInitialAttachment, type ManagedInitialInput } from './managed-sessions.js';
+import { ManagedSessions, type ManagedAddress, type ManagedInitialAttachment, type ManagedInitialInput } from './managed-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
-import { attachedHandoff, coreUrl } from './proxy.js';
+import { attachedHandoff, coreUrl, localCore } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
@@ -40,7 +40,7 @@ interface ReviewedControllerLaunch {
 
 /** What the thread manager asks of this adapter. It has no other knowledge of Goals. */
 export interface LoopxHooks {
-  readonly bindings?: { entries(): Array<[string, LoopxBinding]> };
+  readonly bindings?: { readonly revision?: symbol; entries(): Array<[string, LoopxBinding]> };
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null;
   handoffLocked?(id: string): boolean;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
@@ -2094,7 +2094,7 @@ export class LoopxService implements LoopxHooks {
       if (Boolean(handoff[2]) !== (input?.destination !== undefined) || (handoff[2] && !owner)) {
         throw new HttpError(403, 'Local owner handoff required', { code: 'handoff_owner' });
       }
-      send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id)
+      send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id, owner)
         : await this.handoffs.apply(this.manager, id, input));
       return true;
     }

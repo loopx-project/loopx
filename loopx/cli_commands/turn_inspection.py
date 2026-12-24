@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
-from importlib import import_module
+import importlib
 import json
 import math
 from pathlib import Path
 import time
 from typing import Any
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "resolve_goal_command_source": (
         "..control_plane.runtime.runtime_projection_route",
         "resolve_goal_command_source",
@@ -26,18 +26,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
-    spec = _LAZY_EXPORTS.get(name)
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
     if spec is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name, attr_name = spec
-    value = getattr(import_module(module_name, __package__), attr_name)
-    globals()[name] = value
-    return value
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
 
 
-def _lazy(name: str) -> Any:
-    return globals()[name] if name in globals() else __getattr__(name)
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -66,7 +71,7 @@ def handle_turn_journal_inspection(
     )
 
     try:
-        instance = _lazy("normalize_turn_instance_id")(args.turn_instance_id)
+        instance = _resolve("normalize_turn_instance_id")(args.turn_instance_id)
         identity = (args.goal_id, args.agent_id, instance if instance is not None else args.turn_key)
         session_id = args.match_codex_controller_session
         discover = all(value is None for value in identity)
@@ -87,10 +92,10 @@ def handle_turn_journal_inspection(
         elif not all(identity):
             address = "Turn instance ID" if instance is not None else "Turn key"
             raise ValueError(f"Goal, Agent and {address} must be specified together")
-        registry_path, runtime_root_arg = _lazy("resolve_goal_command_source")(
+        registry_path, runtime_root_arg = _resolve("resolve_goal_command_source")(
             registry_path, runtime_root_arg, args.goal_id,
         )
-        runtime_root = _lazy("resolve_status_projection_cache_runtime_root")(
+        runtime_root = _resolve("resolve_status_projection_cache_runtime_root")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
@@ -154,7 +159,7 @@ def handle_turn_journal_inspection(
                 print_payload(
                     payload,
                     fmt,
-                    _lazy("render_loopx_turn_journal_inspection_markdown"),
+                    _resolve("render_loopx_turn_journal_inspection_markdown"),
                 )
                 return 1
 
@@ -175,7 +180,7 @@ def handle_turn_journal_inspection(
                         print_payload(
                             payload,
                             fmt,
-                            _lazy("render_loopx_turn_journal_inspection_markdown"),
+                            _resolve("render_loopx_turn_journal_inspection_markdown"),
                         )
                         return 1
 
@@ -183,7 +188,7 @@ def handle_turn_journal_inspection(
                         print_payload(
                             payload,
                             fmt,
-                            _lazy("render_loopx_turn_journal_inspection_markdown"),
+                            _resolve("render_loopx_turn_journal_inspection_markdown"),
                         )
                         return 1
 
@@ -259,6 +264,6 @@ def handle_turn_journal_inspection(
     print_payload(
         payload,
         output_format(args),
-        _lazy("render_loopx_turn_journal_inspection_markdown"),
+        _resolve("render_loopx_turn_journal_inspection_markdown"),
     )
     return 0 if payload.get("ok") else 1

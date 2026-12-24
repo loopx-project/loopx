@@ -2,7 +2,7 @@ import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -46,6 +46,7 @@ import {
   type ManagerTurn,
 } from '../loopx/manager';
 import { getLoopxHostId } from '../loopx/host-url';
+import { formatWakeLabel } from '../loopx/next-wake';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer } from './OriginalConversationComposer';
@@ -54,7 +55,7 @@ import type { DraftNote } from './Composer';
 import { Popover } from './Popover';
 import { permissionLabel } from './HandoffPicker';
 import { ManagedPermissionShield, useManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
+import { IconAlertTriangle, IconClock, IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
@@ -198,7 +199,7 @@ export function continuationNotice(
   if (!check) return null;
   const note = (text: string, retry = false) => ({ text, retry });
   if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
-    return note(t('loopx.handoff.earliest', formatDateTime(new Date(check.nextAt).toISOString())));
+    return note(t('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(check.nextAt, now));
   }
   const age = check.checkedAt ? now - check.checkedAt : 0;
   if (check.state === 'workspace_required') return age < 120_000
@@ -468,7 +469,7 @@ function HeaderAutoContinue({ checked, running, busy, onToggle }: {
 }
 
 function AgentConversations({
-  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, roots, onOpenFile,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -485,9 +486,17 @@ function AgentConversations({
   token?: string;
   externalThreads?: HostTurnThread[];
   initialLaunch?: InitialAgentLaunch | null;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
 } & ManagedHeaderAccess) {
+  const effectiveRoots = useMemo(
+    () => (roots?.length ? roots : binding?.workspace?.trim() ? [binding.workspace.trim()] : undefined),
+    [roots, binding?.workspace],
+  );
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
+  const selectedRef = useRef<OriginalConversation | null>(selected);
+  selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
@@ -923,6 +932,7 @@ function AgentConversations({
   const executor = choice.launcher;
 
   function choose(row: OriginalConversation | null) {
+    selectedRef.current = row;
     actionGenRef.current += 1;
     actionControllerRef.current?.abort();
     actionControllerRef.current = null;
@@ -1109,17 +1119,18 @@ function AgentConversations({
       <div className="original-live-surface">
         <StewardWorkSteps
           key={liveTurn.turnId}
-          initiallyOpen
           live
+          compactLive
           turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
           startedAt={liveTurn.startedAt}
           statusSteps={liveTurn.steps}
           steps={liveTurn.workSteps ?? []}
           earlierSteps={liveTurn.earlierSteps}
-          expandCompletedRuns
+          roots={effectiveRoots}
+          onOpenFile={onOpenFile}
         />
         {liveTurn.answer && <div className="original-live-answer">
-          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>
+          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
         </div>}
         {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
       </div>
@@ -1128,7 +1139,10 @@ function AgentConversations({
 
   const earlier = initial && view.kind === 'history' ? view.historyPage?.prevCursor : null;
   const history = view.kind === 'history' ? view.messages : [];
-  const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId);
+  const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId, undefined, {
+    roots: effectiveRoots,
+    onOpenFile,
+  });
   const notice = !activeTurn && control?.continueGoal
     ? continuationNotice(control.continuation, Date.now(), history) : null;
   const lastMessageAt = history?.at(-1)?.createdAt;
@@ -1380,19 +1394,20 @@ function AgentConversations({
         onNotesChange={access?.onNotesChange}
         imagesEnabled={view.imagesEnabled}
         steering={view.steering}
-        modelHandoff={{
+        modelHandoff={canManage && active && token && currentRoute?.executorId ? {
           running: Boolean(activeTurn),
           blocked: controlBusy || refreshError,
           onPending: setHandoffPending,
+          onConflict: () => manualRefreshRef.current?.(),
           onRead: row => {
+            if (selectedRef.current?.sessionId !== row.sessionId) return;
+            // Same-executor model/effort updates retain the live composer and capabilities
+            // without flashing the loading state or raising a cross-executor handoff receipt.
             handedOff.current = row;
-            setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steering: undefined } : prev);
-            select(row);
             setObserved(row);
-            setControl(undefined);
+            select(row);
           },
-        }}
+        } : undefined}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}
@@ -1539,6 +1554,7 @@ function AgentConversations({
               ? () => void handleAdvanceTurn() : undefined)
           : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
             ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
+          : message.waitReason ? <TurnPause reason={message.waitReason} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
         {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
           <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
@@ -1551,25 +1567,29 @@ function AgentConversations({
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, roots, onOpenFile, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
   const sessionId = managedLaunch?.sessionId;
   if (!agentId || isLinked(access) && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
-      headerSlot={headerSlot}
+      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, roots, onOpenFile, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   threadId?: string;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
 }) {
   const { goalId, agentId, goalInstanceId } = handoff.source;
   const linked = isLinked(access);
@@ -1592,12 +1612,12 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
-      headerSlot={headerSlot}
+      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void } & ManagedHeaderAccess) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, roots, onOpenFile }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void> } & ManagedHeaderAccess) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
   const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
@@ -1889,7 +1909,22 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
-      headerSlot={headerSlot}
+      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
+}
+
+export function TurnPause({ reason }: { reason: NonNullable<ManagerMessage['waitReason']> }) {
+  const pending = reason === 'wait';
+  const Icon = pending ? IconClock : IconAlertTriangle;
+  return <div className={`original-pause${pending ? ' is-pending' : ''}`} role="note">
+    <span aria-hidden="true"><Icon size={17} /></span>
+    <div>
+      <div className="original-pause-title">
+        <strong>{t(`loopx.original.pause.${reason}`)}</strong>
+        <small>{t('loopx.original.pause.uncharged')}</small>
+      </div>
+      <p>{t(`loopx.original.pause.${reason}.next`)}</p>
+    </div>
+  </div>;
 }

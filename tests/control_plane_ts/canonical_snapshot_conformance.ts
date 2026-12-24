@@ -161,6 +161,45 @@ export function registerCanonicalSnapshotConformance(name: string, factory: Auth
       assert.deepEqual(complete.metadata, result.pages[0].metadata);
     }
   });
+  test(`${name}: confirmed projection omits repeated rows but stale confirmation retains complete retry source`, async t => {
+    const {store} = await factory(t);
+    const projection = snapshotFixture().projection;
+    await seedSnapshot(store, projection);
+    const head = await store.loadAuthority();
+    if (head.status !== "loaded") throw new Error("missing head");
+    for (const changed of [false, true]) {
+      const readback = {provider_revision: head.provider_revision, changed, attempt: 1, target: "latest"};
+      const request = snapshotRequest({include_leases: false, projection_readback: readback});
+      const full = await readCanonicalSnapshotFromStore(request, store, CANONICAL_SNAPSHOT_LOCAL_BYTES);
+      const compact = await readCanonicalSnapshotFromStore({...request, omit_confirmed_todos: true}, store);
+      assert.deepEqual(compact.todos, []);
+      assert.equal(compact.next, null);
+      assert.equal((compact.snapshot as JsonObject).todo_count, 0);
+      assert.deepEqual((compact.metadata as JsonObject).todo_read_model, (full.metadata as JsonObject).todo_read_model);
+      assert.deepEqual((compact.metadata as JsonObject).projection_readback, (full.metadata as JsonObject).projection_readback);
+      assert.equal((compact.snapshot as JsonObject).store_identity, (full.snapshot as JsonObject).store_identity);
+      assert.ok(Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(full)) / 20);
+    }
+    for (const [attempt, target] of [[1, "latest"], [3, "latest"], [1, "pinned"]] as const) {
+      const request = snapshotRequest({include_leases: false, omit_confirmed_todos: true,
+        projection_readback: {provider_revision: "stale", changed: true, attempt, target}});
+      const result = await collectSnapshot(store, request);
+      assert.deepEqual(result.todos, projection.todos);
+      assert.equal(((result.pages[0].metadata as JsonObject).projection_readback as JsonObject).status, "pending");
+    }
+    const staleRequest = snapshotRequest({include_leases: false,
+      projection_readback: {provider_revision: "stale", changed: true, attempt: 1, target: "latest"}});
+    const first = await readCanonicalSnapshotFromStore(staleRequest, store);
+    assert.notEqual(first.next, null);
+    await assert.rejects(readCanonicalSnapshotFromStore({...staleRequest,
+      omit_confirmed_todos: true, after: first.next}, store), {code: "canonical_snapshot_changed"});
+    for (const override of [{projection_readback: null}, {include_leases: true}, {omit_confirmed_todos: false}]) {
+      await assert.rejects(readCanonicalSnapshotFromStore(snapshotRequest({include_leases: false,
+        omit_confirmed_todos: true, projection_readback: {provider_revision: head.provider_revision,
+          changed: true, attempt: 1, target: "latest"}, ...override}), store), /confirmation/);
+    }
+    assert.deepEqual(await store.loadAuthority(), head);
+  });
   test(`${name}: enabled acceptance guards stay attached to their own page`, async t => {
     const {store} = await factory(t);
     const projection = snapshotFixture().projection;

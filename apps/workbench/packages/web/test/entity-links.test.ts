@@ -6,9 +6,11 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { linkTarget } from '../src/paths.js';
 import { MARKDOWN_HTML_SCHEMA } from '../src/markdown-html.js';
 import { buildEntityLinkIndex, entityLinks } from '../src/markdown-links.js';
-import { EntityMarkdown, type EntityTarget } from '../src/components/EntityMarkdown.js';
+import { EntityMarkdown, FileLinkJump, type EntityTarget } from '../src/components/EntityMarkdown.js';
 import { EntityDetailDrawer } from '../src/components/EntityDetailDrawer.js';
-import type { AgentInfo, Api, StewardTaskRecord } from '../src/api.js';
+import { ApiError, type AgentInfo, type Api, type StewardTaskRecord } from '../src/api.js';
+import { resetPathPresence, type PathKind } from '../src/path-presence.js';
+import { t } from '../src/i18n/index.js';
 
 test('linkTarget parses goal://, todo://, task://, thread:// and rejects unsafe/empty schemes', () => {
   assert.deepEqual(linkTarget('task://task_123'), { kind: 'task', id: 'task_123' });
@@ -164,4 +166,228 @@ test('EntityDetailDrawer renders task metadata, doneWhen criteria, and opens lin
   assert.equal(openedThread, 'thread-child-9');
   assert.equal(closed, true);
   renderer.unmount();
+});
+
+test('EntityMarkdown renders clickable file links for file:// and relative paths and dispatches by file kind', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const textOpened: string[] = [];
+  const fileOpened: string[] = [];
+  const previewOpened: string[] = [];
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      createElement(
+        FileLinkJump.Provider,
+        {
+          value: {
+            openText: async (p) => { textOpened.push(p); },
+            openFile: async (p) => { fileOpened.push(p); },
+            openPreview: (p) => { previewOpened.push(p); },
+          },
+        },
+        createElement(EntityMarkdown, {
+          text: [
+            '[代码](file:///repo/src/app.ts:12)',
+            '[说明](docs/notes.md)',
+            '[截图](shots/ui.png)',
+            '[页面](dist/index.html)',
+            '[HTML行](dist/index.html:4)',
+          ].join(' '),
+        }),
+      ),
+    );
+  });
+
+  const links = renderer.root.findAllByProps({ className: 'file-link' });
+  assert.equal(links.length, 5);
+
+  const clickEvent = () => ({ preventDefault() {}, currentTarget: { focus() {} } });
+  await act(async () => {
+    links[0]!.props.onClick(clickEvent());
+    links[1]!.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+    links[2]!.props.onKeyDown({ key: ' ', preventDefault() {} });
+    links[3]!.props.onClick(clickEvent());
+    links[4]!.props.onClick(clickEvent());
+  });
+
+  assert.deepEqual(textOpened, ['/repo/src/app.ts:12', 'docs/notes.md', 'dist/index.html:4']);
+  assert.deepEqual(fileOpened, ['shots/ui.png']);
+  assert.deepEqual(previewOpened, ['dist/index.html']);
+  renderer.unmount();
+});
+
+test('EntityMarkdown file links fall back to copy + status note on failure or missing provider and clear timer on unmount', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const copied: string[] = [];
+  const clearedTimers: unknown[] = [];
+  let timerSeq = 1;
+  const timers = new Map<number, () => void>();
+
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { isSecureContext: true } });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {} });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async (text: string) => { copied.push(text); } } },
+  });
+  globalThis.setTimeout = ((fn: () => void) => {
+    const id = timerSeq++;
+    timers.set(id, fn);
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    clearedTimers.push(id);
+    timers.delete(id as number);
+  }) as typeof clearTimeout;
+
+  try {
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(createElement(EntityMarkdown, { text: '[无提供方](missing/a.md)' }));
+    });
+    await act(async () => {
+      renderer.root.findByProps({ className: 'file-link' }).props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
+    });
+    assert.deepEqual(copied, ['missing/a.md']);
+    assert.equal(renderer.root.findByProps({ className: 'file-link-note' }).children[0], t('view.pathCopied'));
+    assert.equal(timers.size, 1);
+    await act(async () => {
+      renderer.unmount();
+    });
+    assert.equal(clearedTimers.length, 1);
+    assert.equal(timers.size, 0);
+
+    // 404 rejection shows missing-copied status note
+    copied.length = 0;
+    await act(async () => {
+      renderer = create(
+        createElement(EntityMarkdown, {
+          text: '[找不到](file:///nope/missing.txt)',
+          onOpenFile: async () => { throw new ApiError('not found', {}, 404); },
+        }),
+      );
+    });
+    await act(async () => {
+      renderer.root.findByProps({ className: 'file-link' }).props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
+    });
+    assert.deepEqual(copied, ['/nope/missing.txt']);
+    const note404 = renderer.root.findByProps({ className: 'file-link-note' });
+    assert.equal(note404.props.role, 'status');
+    assert.equal(note404.children[0], t('view.missingCopied'));
+    await act(async () => {
+      renderer.unmount();
+    });
+
+    // Non-404 rejection shows generic no-preview-copied status note
+    copied.length = 0;
+    await act(async () => {
+      renderer = create(
+        createElement(EntityMarkdown, {
+          text: '[失败](file:///err/file.txt)',
+          onOpenFile: async () => { throw new Error('boom'); },
+        }),
+      );
+    });
+    await act(async () => {
+      renderer.root.findByProps({ className: 'file-link' }).props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
+    });
+    assert.deepEqual(copied, ['/err/file.txt']);
+    assert.equal(renderer.root.findByProps({ className: 'file-link-note' }).children[0], t('view.noPreviewCopied'));
+    await act(async () => {
+      renderer.unmount();
+    });
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+    if (prevDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDocument });
+    if (prevNavigator === undefined) delete (globalThis as { navigator?: unknown }).navigator;
+    else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+  }
+});
+
+test('EntityMarkdown auto-links bare paths via FileLinkJump.paths, skips missing/fenced paths, and suppresses probing while done=false', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  resetPathPresence();
+  const askedBatches: string[][] = [];
+  const textOpened: string[] = [];
+  const known = new Map<string, PathKind>([
+    ['scripts/run_ui_rsi_suite.mjs', 'file'],
+    ['styles.css', 'file'],
+    ['sidebar.spec.mjs', 'file'],
+    ['missing/ghost.ts', 'missing'],
+    ['secret/denied.ts', 'denied'],
+  ]);
+  const paths = {
+    scope: 'host-a\nthread-1',
+    ask: async (list: string[]) => {
+      askedBatches.push(list);
+      return list.map(path => ({ path, kind: known.get(path) ?? 'missing' }));
+    },
+  };
+  const message = [
+    '已更新 scripts/run_ui_rsi_suite.mjs 和 `styles.css` 与 `sidebar.spec.mjs`，',
+    '跳过 missing/ghost.ts 和 secret/denied.ts。',
+    '',
+    '```txt',
+    '`fenced.css`',
+    '```',
+  ].join('\n');
+
+  try {
+    // Streaming (done=false): must NEVER probe paths or render bare-path links
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(
+          FileLinkJump.Provider,
+          { value: { openText: async (p) => { textOpened.push(p); }, paths } },
+          createElement(EntityMarkdown, { text: message, done: false }),
+        ),
+      );
+    });
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.equal(askedBatches.length, 0, 'done=false must never call paths.ask');
+    assert.equal(renderer.root.findAllByProps({ className: 'file-link' }).length, 0);
+    await act(async () => { renderer.unmount(); });
+
+    // Completed (done=true default): probes once, links existing bare & inline-code filenames, skips missing/denied/fenced
+    await act(async () => {
+      renderer = create(
+        createElement(
+          FileLinkJump.Provider,
+          { value: { openText: async (p) => { textOpened.push(p); }, paths } },
+          createElement(EntityMarkdown, { text: message }),
+        ),
+      );
+    });
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    });
+    assert.equal(askedBatches.length, 1);
+    assert.ok(askedBatches[0]!.includes('scripts/run_ui_rsi_suite.mjs'));
+    assert.ok(askedBatches[0]!.includes('styles.css'));
+    assert.ok(askedBatches[0]!.includes('sidebar.spec.mjs'));
+    assert.ok(!askedBatches[0]!.includes('fenced.css'), 'fenced code spans must not be probed');
+
+    const links = renderer.root.findAllByProps({ className: 'file-link' });
+    assert.equal(links.length, 3);
+    const clickEvent = () => ({ preventDefault() {}, currentTarget: { focus() {} } });
+    await act(async () => {
+      links[0]!.props.onClick(clickEvent());
+      links[1]!.props.onClick(clickEvent());
+      links[2]!.props.onClick(clickEvent());
+    });
+    assert.deepEqual(textOpened, ['scripts/run_ui_rsi_suite.mjs', 'styles.css', 'sidebar.spec.mjs']);
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    resetPathPresence();
+  }
 });

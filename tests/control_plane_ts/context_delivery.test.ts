@@ -4,7 +4,7 @@ import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {compactTodoContextSource, encodeContextDelivery, fileNavigationPaths, prepareContextDelivery,
   restoreContextDelivery} from "../../loopx/control_plane/quota/context_delivery.ts";
-import {prepareProgressiveContextDelivery} from "../../loopx/control_plane/quota/progressive_context.ts";
+import {initialContextReadPointers, prepareProgressiveContextDelivery} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
 import {NATIVE_CONTEXT_BASIS, updateNativeContextLifecycle} from "../../loopx/control_plane/quota/native_context_lifecycle.ts";
 
@@ -1310,15 +1310,19 @@ test("oversized acceptance is a required read, including when relevance is unkno
     assert.deepEqual(wire, prepareContextDelivery(request));
     return initial_read_plan;
   }
-  assert.deepEqual(plan(source), {required_outcomes: [{index: 0, selector:
-    "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/"
+    + "content/goal_acceptance_contract/outcome_requirements/outcomes";
+  const fallback = plan(source) as {required_outcomes: JsonObject[]};
+  const [read] = fallback.required_outcomes;
+  assert.equal(read.index, 0);
+  assert.equal(read.selector, selector);
+  assert.ok(String(read.instruction).includes("--select " + selector + ")"));
   const moderateOutcomes = [{id: "required", objective: "核".repeat(5_000)}];
   const combinedRequirements = {schema_version: "loopx_goal_outcomes_v0",
     outcomes: moderateOutcomes, acceptance_gaps: ["未完成项".repeat(5_000)]};
   assert.deepEqual(plan({...source, content: {...source.content, goal_acceptance_contract: {
     outcome_requirements: combinedRequirements,
-  }}}), {required_outcomes: [{index: 0, selector:
-    "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  }}}), fallback);
   assert.equal(plan({...source, content: {...source.content, goal_acceptance_contract: {
     outcome_requirements: {...combinedRequirements, outcomes: [{id: "small", objective: "核".repeat(500)}]},
   }}}), undefined);
@@ -1360,4 +1364,86 @@ test("managed file delta restores exactly and keeps unchanged execution controls
   assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current: full}).context, current);
   const forged = {...delta, changes: {}};
   assert.equal(restoreContextDelivery({delivery: forged, baseline, current: full}).mode, "full");
+});
+
+test("managed opening uses the attached outcome selection only on the current task and provider", () => {
+  const rows = ["one", "two"].map(id => ({id, objective: "criterion ".repeat(7000)}));
+  const nav = {schema_version: "outcome_context_navigation_v1", goal_id: "goal", agent_id: "agent",
+    todo_id: "work", coverage_complete: true, suggested_outcome_ids: ["two"], provider_revision: "p", outcome_revision: 7};
+  const unbound = {...nav, coverage_complete: false, limitations: ["selected_work_unbound"],
+    suggested_outcome_ids: ["one", "two"]};
+  function plan(navigation: unknown, overrides = {}, outcomes: JsonObject[] = rows) {
+    const source = {source: "goal_acceptance", ordering: "before_work", content: {status: "loaded",
+      decision_read_from_provider: true, legacy_fallback_used: false, provider_revision: "p",
+      outcome_context: navigation, goal_acceptance_contract: {outcome_requirements: {
+        schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 7, outcomes}}}};
+    const task = {goal_id: "goal", agent_identity: {agent_id: "agent"}, selected_todo: {todo_id: "work"},
+      effective_action: "normal_run", normal_delivery_allowed: true, vision_continuation_audit: {required: true},
+      interaction_contract: {schema_version: "loopx_interaction_contract_v0", agent_channel: {delivery_allowed: true, work_context: {sources: [source]}}}, ...overrides};
+    const context = {instructions: "Verify", request: {task_context: task}};
+    const result = prepareContextDelivery({scope, context, surface: "managed_model_input",
+      capture_id: "current", include_initial_read_plan: true});
+    const reads = (result.initial_read_plan as JsonObject).required_outcomes as JsonObject[];
+    const read = reads[0];
+    if (read.inline) {
+      const attached = initialContextReadPointers(task, []);
+      const path = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes/";
+      outcomes.forEach((_, i) => assert.equal(String(read.instruction).includes("--select /request/task_context" + path + i),
+        attached.includes(path + i), "both hosts must choose the same original row"));
+    }
+    return read;
+  }
+  const linked = plan(nav);
+  const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/"
+    + "content/goal_acceptance_contract/outcome_requirements/outcomes";
+  assert.deepEqual(linked.inline, []);
+  const small = {id: "two", requirements: [{description: "Verify"}]};
+  assert.deepEqual(plan(nav, {}, [rows[0], small]).inline, [1]);
+  assert.deepEqual(plan({...nav, suggested_outcome_ids: ["two", "one"]}, {}, [rows[0], small]).inline, []);
+  assert.deepEqual(plan(nav, {}, [rows[0], {id: "two", summary_only: true}]).inline, []);
+  assert.ok(String(linked.instruction).includes(selector + "/1"));
+  assert.ok(!String(linked.instruction).includes(selector + "/0"));
+  assert.ok(String(plan(unbound).instruction).includes('["one","two"]'));
+  for (const fallback of [
+    plan(null), plan({...nav, provider_revision: "old"}), plan({...nav, outcome_revision: 6}),
+    plan({...nav, todo_id: "other"}), plan({...nav, agent_id: "other"}), plan({...nav, goal_id: "other"}),
+    plan({...nav, suggested_outcome_ids: ["missing"]}), plan({...unbound, suggested_outcome_ids: ["one"]}),
+    plan({...unbound, limitations: ["goal_wide_acceptance"]}), plan(nav, {}, [rows[1], rows[1]]),
+    plan(nav, {replan_action_packet: {}}), plan(nav, {selected_todo_is_goal_completion: true}),
+    plan(nav, {normal_delivery_allowed: false}),
+    plan(nav, {}, [{id: "bad id"}, rows[1], rows[0]]),
+  ]) {
+    assert.equal(fallback.selector, selector);
+    assert.ok(String(fallback.instruction).includes("read all outcomes"));
+  }
+});
+
+test("managed openings batch only the remaining large required sections, keeping the captured baseline intact", () => {
+  const content = {status: "loaded", text: "核".repeat(40_000)};
+  const source = {source: "goal_state", ordering: "before_work", content};
+  const task = {interaction_contract: {agent_channel: {work_context: {sources: [source]}}}};
+  const plan = (value: JsonObject) => {
+    const request = {scope, context: {instructions: "Read", request: {task_context: value}},
+      surface: "managed_model_input", capture_id: "current"};
+    const original = structuredClone(request);
+    const {initial_read_plan, ...wire} = prepareContextDelivery({...request, include_initial_read_plan: true});
+    assert.deepEqual(request, original);
+    assert.deepEqual(wire, prepareContextDelivery(request));
+    return initial_read_plan;
+  };
+  const path = ["interaction_contract", "agent_channel", "work_context", "sources", 0, "content"];
+  assert.deepEqual(plan(task), {required_sections: [{path, selector: "/request/task_context/" + path.join("/")}]});
+  assert.equal(plan({...task, read_before_work_command: "original"}), undefined);
+  for (const row of [{...source, ordering: "optional"}, {...source, source: "unknown"},
+    {...source, offloaded_fields: []}, {...source, content: {...content, ok: false}},
+    {...source, content: {...content, status: "unknown"}}, {...source, content: {...content, read_complete: false}},
+    {...source, content: {text: "small"}}]) {
+    assert.equal(plan({interaction_contract: {agent_channel: {work_context: {sources: [row]}}}}), undefined);
+  }
+  const outcomes = {schema_version: "loopx_goal_outcomes_v0", outcomes: [{id: "a", objective: content.text}]};
+  const acceptance = {source: "goal_acceptance", ordering: "before_work",
+    content: {status: "loaded", goal_acceptance_contract: {outcome_requirements: outcomes}}};
+  const combined = plan({interaction_contract: {agent_channel: {work_context: {sources: [source, acceptance]}}}}) as JsonObject;
+  assert.deepEqual(combined.required_sections, (plan(task) as JsonObject).required_sections);
+  assert.equal((combined.required_outcomes as JsonObject[])[0].index, 1);
 });

@@ -6,7 +6,7 @@ read the full provider snapshot; filtering and limits remain explicit views.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 from ..hook_runtime.request_scope import (
     current_hook_registry_snapshots,
@@ -19,6 +19,56 @@ from .contract import normalize_todo_claimed_by, normalize_todo_id, normalize_to
 from .resume_condition import TodoResumeRolloutEvents
 
 
+
+
+def resolve_todo_read_source(
+    *, registry_path: Path, goal_id: str, runtime_root_arg: str | None = None,
+    project: Path | None = None, state_file: Path | None = None,
+) -> tuple[dict[str, Any], Path | None, Path, Path, Path]:
+    """Resolve the Python-owned registry and source paths before native reads."""
+    scoped_snapshots = current_hook_registry_snapshots()
+    source_snapshots: dict[Path, bytes | None] | None = (
+        None if scoped_snapshots is not None else {}
+    )
+    registry = (
+        load_scoped_registry(registry_path, loader=load_registry)
+        if scoped_snapshots is not None
+        else load_registry(registry_path, source_snapshots=source_snapshots)
+    )
+    route = resolve_goal_source_runtime_route(
+        registry_path=registry_path, goal_id=goal_id,
+        runtime_root_override=runtime_root_arg, registry=registry,
+        source_snapshots=source_snapshots,
+    )
+    source_registry = Path(route["source_registry"])
+    if route["routed_to_source_registry"]:
+        registry = (
+            load_scoped_registry(source_registry, loader=load_registry)
+            if scoped_snapshots is not None
+            else load_registry(source_registry, source_snapshots=source_snapshots)
+        )
+    goal, resolved_project, resolved_state_file = resolve_goal_state(
+        registry=registry,
+        goal_id=goal_id,
+        project_override=project,
+        state_file_override=state_file,
+    )
+    if goal is None:
+        raise ValueError(f"goal {goal_id!r} is not present in the registry")
+
+    runtime_root = Path(route["source_runtime_root"])
+    return goal, resolved_project, resolved_state_file, runtime_root, source_registry
+
+
+def raise_todo_read_unavailable(failure: dict[str, Any], *, goal_id: str) -> NoReturn:
+    from ..coordination.local_authority import CanonicalAuthorityRequired, LocalCoordinationAuthorityUnavailable
+
+    code = str(failure.get("reason_code") or "local_authority_todo_list_unavailable")
+    if code == "canonical_authority_required":
+        raise CanonicalAuthorityRequired(goal_id=goal_id, operation="todo_read", payload=failure)
+    payload = {"source_authority": "unknown_fail_closed"} if code == "local_authority_mode_read_failed" else failure
+    raise LocalCoordinationAuthorityUnavailable(str(failure.get("reason") or "canonical Todo authority is unavailable"),
+        code=code, payload=payload)
 
 
 def list_goal_todos(
@@ -64,40 +114,12 @@ def list_goal_todos(
         raise ValueError("agent_id must be a public-safe agent token such as codex-main-control")
     if limit is not None and limit < 1:
         raise ValueError("todo list --limit must be at least 1")
-    scoped_snapshots = current_hook_registry_snapshots()
-    source_snapshots: dict[Path, bytes | None] | None = (
-        None if scoped_snapshots is not None else {}
+    goal, resolved_project, resolved_state_file, runtime_root, source_registry = resolve_todo_read_source(
+        registry_path=registry_path, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
+        project=project, state_file=state_file,
     )
-    registry = (
-        load_scoped_registry(registry_path, loader=load_registry)
-        if scoped_snapshots is not None
-        else load_registry(registry_path, source_snapshots=source_snapshots)
-    )
-    route = resolve_goal_source_runtime_route(
-        registry_path=registry_path, goal_id=goal_id,
-        runtime_root_override=runtime_root_arg, registry=registry,
-        source_snapshots=source_snapshots,
-    )
-    source_registry = Path(route["source_registry"])
-    if route["routed_to_source_registry"]:
-        registry = (
-            load_scoped_registry(source_registry, loader=load_registry)
-            if scoped_snapshots is not None
-            else load_registry(source_registry, source_snapshots=source_snapshots)
-        )
-    goal, resolved_project, resolved_state_file = resolve_goal_state(
-        registry=registry,
-        goal_id=goal_id,
-        project_override=project,
-        state_file_override=state_file,
-    )
-    if goal is None:
-        raise ValueError(f"goal {goal_id!r} is not present in the registry")
-
-    runtime_root = Path(route["source_runtime_root"])
     rollout_events = TodoResumeRolloutEvents([], runtime_root=runtime_root, goal_id=goal_id)
 
-    from ..coordination.local_authority import CanonicalAuthorityRequired, LocalCoordinationAuthorityUnavailable
     from .goal_todo_projection import project_todo_read
     from ..runtime.time import now_utc
 
@@ -120,14 +142,8 @@ def list_goal_todos(
         params["include_execution_holds"] = True
     result = project_todo_read(params)
     if "payload" not in result:
-        failure = result["canonical"]
-        code = str(failure.get("reason_code") or "local_authority_todo_list_unavailable")
-        if code == "canonical_authority_required":
-            raise CanonicalAuthorityRequired(goal_id=goal_id, operation="todo_read", payload=failure)
-        payload = {"source_authority": "unknown_fail_closed"} if code == "local_authority_mode_read_failed" else failure
-        raise LocalCoordinationAuthorityUnavailable(str(failure.get("reason") or "canonical Todo authority is unavailable"),
-            code=code, payload=payload)
-    payload = result["payload"]
+        raise_todo_read_unavailable(result["canonical"], goal_id=goal_id)
+    payload: dict[str, Any] = result["payload"]
     if full_text and payload.get("full_text") is not True:
         raise ValueError("Complete Todo body delivery is unsupported by this runtime")
     if include_acceptance and "canonical_acceptance" in result:

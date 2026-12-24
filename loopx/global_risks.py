@@ -5,83 +5,51 @@ TypeScript. Receipt files retain their Python persisted-format decoder.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any
 
-from .control_plane.presentation.global_manager_contract import (
-    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
-)
-from .control_plane.effect_runtime import effect_runtime_result
-from .control_plane.projection_envelope_facts import render_projection_envelope_markdown
-
-class _CollectStatus(Protocol):
-    def __call__(
-        self,
-        *,
-        registry_path: Path,
-        runtime_root_override: str | None,
-        limit: int,
-    ) -> dict[str, Any]: ...
-
-
-class _ReadHostPollReceiptObservation(Protocol):
-    def __call__(
-        self,
-        path: Path | None,
-        *,
-        expected_goal_id: str | None = None,
-    ) -> dict[str, Any]: ...
-
-
-now_utc_iso = cast(
-    Callable[[], str],
-    getattr(import_module("loopx.control_plane.runtime.time"), "now_utc_iso"),
-)
-public_safe_boundary = cast(
-    Callable[[], dict[str, bool]],
-    getattr(
-        import_module("loopx.presentation.public_safety"),
-        "public_safe_boundary",
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION": (
+        ".control_plane.presentation.global_manager_contract",
+        "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION",
     ),
-)
-load_registry = cast(
-    Callable[[Path], dict[str, Any]],
-    getattr(import_module("loopx.history"), "load_registry"),
-)
-redact_public_text = cast(
-    Callable[..., str],
-    getattr(
-        import_module("loopx.presentation.public_safety"),
-        "redact_public_text",
+    "effect_runtime_result": (".control_plane.effect_runtime", "effect_runtime_result"),
+    "render_projection_envelope_markdown": (
+        ".control_plane.projection_envelope_facts",
+        "render_projection_envelope_markdown",
     ),
-)
-collect_status = cast(
-    _CollectStatus,
-    getattr(import_module("loopx.status"), "collect_status"),
-)
-resolve_goal_local_path = cast(
-    Callable[..., Path | None],
-    getattr(
-        import_module("loopx.control_plane.goals.path_resolution"),
+    "now_utc_iso": (".control_plane.runtime.time", "now_utc_iso"),
+    "public_safe_boundary": (".presentation.public_safety", "public_safe_boundary"),
+    "load_registry": (".history", "load_registry"),
+    "redact_public_text": (".presentation.public_safety", "redact_public_text"),
+    "collect_status": (".status", "collect_status"),
+    "resolve_goal_local_path": (
+        ".control_plane.goals.path_resolution",
         "resolve_goal_local_path",
     ),
-)
-receipt_path_for_goal = cast(
-    Callable[[dict[str, Any], Path | None], Path | None],
-    getattr(
-        import_module("loopx.control_plane.quota.host_poll_receipts"),
+    "receipt_path_for_goal": (
+        ".control_plane.quota.host_poll_receipts",
         "receipt_path_for_goal",
     ),
-)
-read_host_poll_receipt_observation = cast(
-    _ReadHostPollReceiptObservation,
-    getattr(
-        import_module("loopx.control_plane.quota.host_poll_receipts"),
+    "read_host_poll_receipt_observation": (
+        ".control_plane.quota.host_poll_receipts",
         "read_host_poll_receipt_observation",
     ),
-)
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 def as_dict(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -94,13 +62,13 @@ COMMAND = "/loopx-global-risks"
 
 
 def _redact_text(value: object, *, limit: int = 260) -> str:
-    return redact_public_text(value, limit=limit,
+    return _resolve("redact_public_text")(value, limit=limit,
         replacements={"/loop-global-risks": COMMAND}, truncation_marker="…")
 
 
 def _read_host_poll_sources(registry_path: Path, scan_limit: int) -> dict[str, Any]:
     try:
-        registry = load_registry(registry_path)
+        registry = _resolve("load_registry")(registry_path)
     except FileNotFoundError:
         return {"read_status": "missing"}
     except (OSError, ValueError) as exc:
@@ -109,6 +77,9 @@ def _read_host_poll_sources(registry_path: Path, scan_limit: int) -> dict[str, A
     if not isinstance(goals, list):
         return {"read_status": "unreadable"}
     rows = []
+    resolve_goal_local_path = _resolve("resolve_goal_local_path")
+    receipt_path_for_goal = _resolve("receipt_path_for_goal")
+    read_host_poll_receipt_observation = _resolve("read_host_poll_receipt_observation")
     for goal in goals[:scan_limit]:
         observation = {"read_status": "missing", "receipt": None}
         if isinstance(goal, dict) and goal.get("id"):
@@ -158,9 +129,9 @@ def build_global_risks_error(
     status_payload: dict[str, Any] | None = None,
     status_read_at: str | None = None,
 ) -> dict[str, Any]:
-    observed_at = now_utc_iso()
+    observed_at = _resolve("now_utc_iso")()
     try:
-        return effect_runtime_result("presentation.global_risks.project", {
+        return _resolve("effect_runtime_result")("presentation.global_risks.project", {
             "schema_version": "loopx_global_risks_read_v0", "observed_at": observed_at,
             "limit": 8, "agent_id": None, "time_range": time_range,
             "status": status_payload, "status_read_at": status_read_at,
@@ -169,11 +140,12 @@ def build_global_risks_error(
     except Exception:
         # Node failure cannot render its own error; retain the public wire codec.
         return {
-            "ok": False, "schema_version": GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
+            "ok": False,
+            "schema_version": _resolve("GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION"),
             "generated_at": observed_at, "request": _transport_error_request(time_range),
             "error_code": _redact_text(error_code, limit=120), "error": _redact_text(error),
             "omissions": ["Raw/private failure details and local paths were intentionally omitted."],
-            "boundary": public_safe_boundary(),
+            "boundary": _resolve("public_safe_boundary")(),
         }
 
 
@@ -185,13 +157,13 @@ def build_global_risks(
     # This bounds host IO to the existing source contract; TS owns result limits.
     scan_limit = min(max(min(max(1, limit), 100) * 4, 40), 400)
     try:
-        status = collect_status(registry_path=registry_path,
+        status = _resolve("collect_status")(registry_path=registry_path,
             runtime_root_override=runtime_root_override, limit=scan_limit)
     except Exception as exc:
         return build_global_risks_error(exc, time_range=time_range,
                                       error_code="status_collection_unavailable")
-    return effect_runtime_result("presentation.global_risks.project", {
-        "schema_version": "loopx_global_risks_read_v0", "observed_at": now_utc_iso(),
+    return _resolve("effect_runtime_result")("presentation.global_risks.project", {
+        "schema_version": "loopx_global_risks_read_v0", "observed_at": _resolve("now_utc_iso")(),
         "limit": limit, "agent_id": agent_id, "time_range": time_range,
         "status": status, "host_poll": _read_host_poll_sources(registry_path, scan_limit),
     })
@@ -237,6 +209,9 @@ def _render_warning_line(warning: dict[str, Any]) -> str:
 
 
 def render_global_risks_markdown(payload: dict[str, Any]) -> str:
+    render_projection_envelope_markdown = _resolve(
+        "render_projection_envelope_markdown"
+    )
     if not payload.get("ok"):
         lines = [
             "# LoopX Global Risks Unavailable",

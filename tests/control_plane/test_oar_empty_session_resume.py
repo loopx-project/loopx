@@ -235,7 +235,10 @@ def _fail_first_turn_before_upstream(
     case: str,
 ) -> None:
     sid, turn_id = session["session_id"], turn["turn_id"]
-    if case == "missing_events":
+    if case == "native_preparation":
+        store.append_event(sid, turn_id, kind="agent.phase", payload={"phase": "native_loopx_preparation"})
+        store.append_event(sid, turn_id, kind="turn.failed", payload={"error_code": "resume_failed"})
+    elif case == "missing_events":
         event_path = store._session_dir(sid) / "turns" / f"{turn_id}.events.jsonl"
         event_path.unlink(missing_ok=True)
     else:
@@ -267,7 +270,9 @@ def _fail_first_turn_before_upstream(
     store.release_active_turn(sid, turn_id)
 
 
+@pytest.mark.parametrize("case", ["core_events", "native_preparation"])
 def test_started_failed_turn_with_strict_core_preparation_events_still_recovers(
+    case,
     empty_resume_runtime, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from loopx.chat.oar_resume_recovery import has_prior_upstream_activity
@@ -276,7 +281,7 @@ def test_started_failed_turn_with_strict_core_preparation_events_still_recovers(
     session = _create_session(store, work_dir)
     sid = session["session_id"]
     first = _admit_turn(store, session, "turn-1-manager-context-crash")
-    _fail_first_turn_before_upstream(store, session, first, case="core_events")
+    _fail_first_turn_before_upstream(store, session, first, case=case)
     assert has_prior_upstream_activity(store, sid) is False
 
     accepted = _admit_turn(store, store.load_session(sid), "turn-2-after-context-crash")
