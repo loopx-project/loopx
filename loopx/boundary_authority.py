@@ -30,18 +30,24 @@ ACTIVE_BOUNDARY_AUTHORITY_STATUSES = {"active", "approved"}
 BOUNDARY_AUTHORITY_DECISIONS = {"approve", "reject", "defer"}
 
 
+def _text_owner_categories() -> Any:
+    if "TEXT_OWNER_CATEGORIES" in globals():
+        return globals()["TEXT_OWNER_CATEGORIES"]
+    from .public_safe_text import TEXT_OWNER_CATEGORIES
+
+    return TEXT_OWNER_CATEGORIES
+
+
 def __getattr__(name: str) -> object:
     if name == "TEXT_OWNER_CATEGORIES":
-        from .public_safe_text import TEXT_OWNER_CATEGORIES
-
-        return TEXT_OWNER_CATEGORIES
+        return _text_owner_categories()
     from .public_safe_text import lazy_patterns_export
 
     return lazy_patterns_export(globals(), name)
 
 
 def __dir__() -> list[str]:
-    return sorted({*globals(), "PRIVATE_TEXT_PATTERNS"})
+    return sorted({*globals(), "PRIVATE_TEXT_PATTERNS", "TEXT_OWNER_CATEGORIES"})
 
 
 def _now() -> datetime:
@@ -52,9 +58,7 @@ def _validate_public_safe_text(label: str, value: str | None) -> None:
     # Checkpointed lease text is LoopX's own state, so it uses the internal-state
     # policy: the words bearer/password/secret are recognized, not rejected, while
     # every shape that carries a value still fails (Refs #5136, direction 2).
-    from .public_safe_text import TEXT_OWNER_CATEGORIES
-
-    if classify_private_text(value, categories=TEXT_OWNER_CATEGORIES) is not None:
+    if classify_private_text(value, categories=_text_owner_categories()) is not None:
         raise ValueError(f"{label} contains a private-looking value; keep raw evidence in private payloads")
 
 
