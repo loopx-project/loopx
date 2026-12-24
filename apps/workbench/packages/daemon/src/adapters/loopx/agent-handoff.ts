@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,13 +9,11 @@ import { quoteArg } from '../session-location.js';
 import { codexWakeStopped, locateSession } from './attached-sessions.js';
 import type { LoopxBindings } from './binding.js';
 import { CoreError, registeredGoalRoot } from './core.js';
-import { HandoffCore, handoffFailure, requireHandoff, type HandoffCheckpoint, type HandoffTarget } from './handoff-core.js';
+import { HandoffCore, handoffFailure, promptDigest, quotaBlockedReader, requireHandoff, type HandoffCheckpoint, type HandoffTarget } from './handoff-core.js';
 import { modelValue, type HandoffDestination, type TransferSelection } from './handoff-destination.js';
 import { nativeSource, pinSession, prepareSession, readSession } from './session-reader.js';
 import type { LoopxDeps } from './service.js';
 import type { LoopxCli } from './status.js';
-
-const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
 // Allow an omitted ok. An explicit success conflicts with a non-delivery claim.
 function preparationNotDelivered(body: unknown): boolean {
@@ -45,7 +43,32 @@ Use the same prefix with "locate", "timeline [BEFORE]", "search TEXT [BEFORE]" o
 Reply with a short summary in the conversation's language of the last outcome and next check. On its own final line write HANDOFF_READ followed by a space and the exact read_ref from read_slice ${index.latest} at offset 0. If you cannot read it, report why and omit that line.`;
 }
 
-type Input = HandoffTarget & { revision: string; autoContinue?: boolean };
+type Input = HandoffTarget & { revision: string; autoContinue?: boolean; resumeRead?: string };
+
+function awaitingRead(c: HandoffCheckpoint | undefined, revision: string) {
+  return c?.phase === 'reading' && c.revision === revision && c.destination?.confirmUnrestricted
+    && c.transferredAt && !c.transferFrom && !c.turnId && c.promptDigest;
+}
+
+// Bind the owner's confirmation to the exact visible input and receiver version.
+// Only Core can verify the durable queue, native thread and delivery history.
+function queuedRead(c: HandoffCheckpoint, { session, messages, active_turn }: Awaited<ReturnType<HandoffCore['receiver']>>) {
+  const turn = active_turn as Record<string, unknown> | null;
+  const id = session.active_turn_id;
+  const prior = new Set(c.priorPreparationTurnIds);
+  const last = messages.at(-1);
+  if (session.status !== 'busy' || session.last_error_code !== 'resume_failed' || session.continue_goal != null
+    || !('adapter_kind' in session && session.adapter_kind === 'oar_runtime')
+    || !('resumable' in session && session.resumable === true) || !session.updated_at?.trim()
+    || !id || !/^[a-f0-9]{32}$/.test(id) || prior.has(id) || turn?.turn_id !== id || turn.session_id !== c.sessionId
+    || turn.client_turn_id !== c.clientTurnId || turn.status !== 'queued' || turn.origin !== 'web'
+    || turn.delta_count !== 0 || turn.started_at !== null || turn.first_event_at !== null || turn.completed_at !== null
+    || turn.upstream_turn_id !== null || turn.response !== null || turn.error !== null || turn.error_code !== null
+    || last?.role !== 'user' || last.turn_id !== id || typeof last.text !== 'string' || last.text !== turn.message
+    || promptDigest(last.text) !== c.promptDigest || messages.slice(0, -1).some(m => !prior.has(m.turn_id))) return;
+  const token = promptDigest(JSON.stringify([c.revision, c.sessionId, c.clientTurnId, c.promptDigest, id, session.updated_at]));
+  return { id, token };
+}
 
 export class AgentHandoff {
   private readonly running = new Set<string>();
@@ -99,6 +122,12 @@ export class AgentHandoff {
       && (choice.effort === null ? !efforts.length : efforts.includes(choice.effort)), 'destination');
   }
 
+  private async verifyReviewedSource(manager: ThreadManager, id: string, source: HandoffCheckpoint['source'],
+    path: string, revision: string) {
+    if (source.host === 'pi') await this.verifyPause(manager, id, { source, revision });
+    else requireHandoff((await nativeSource(source, path)).revision === revision, 'changed');
+  }
+
   /** Optional owner read. Bind it to the reviewed transcript without advancing the checkpoint. */
   async claimedTasks(manager: ThreadManager, id: string, revision: string) {
     try {
@@ -107,15 +136,14 @@ export class AgentHandoff {
       const { origin, native } = await this.source(manager, id, binding.handoff);
       requireHandoff(native.revision === revision, 'changed');
       const result = await this.core.claimedTasks(origin);
-      if (origin.host === 'pi') await this.verifyPause(manager, id, { source: origin, revision });
-      else requireHandoff((await nativeSource(origin, native.path)).revision === revision, 'changed');
+      await this.verifyReviewedSource(manager, id, origin, native.path, revision);
       requireHandoff(this.bindings.get(id) === binding && !this.locked(id) && manager.handoffIdle(id)
         && manager.getThread(id).agentSessionId === origin.sessionId, 'changed');
       return result;
     } catch (err) { throw handoffFailure(err); }
   }
 
-  async preview(manager: ThreadManager, id: string) {
+  async preview(manager: ThreadManager, id: string, owner: boolean) {
     try {
       let previous = this.bindings.get(id)?.handoff;
       if (previous?.phase === 'activating') previous = await this.core.recoverActivation(previous);
@@ -131,10 +159,13 @@ export class AgentHandoff {
           models: [{ id: previous.model, label: previous.model, efforts: [previous.effort] }] };
       }
       const { origin, native, hostWake } = await this.source(manager, id, previous);
-      const [{ models, destinations }, cadence, subscriptionSlots] = await Promise.all([
+      const [{ models, destinations, guardReading }, cadence, subscriptionSlots] = await Promise.all([
         this.core.options(origin.goalId), this.core.cadence(origin), this.core.subscriptions(),
       ]);
+      const queued = owner && guardReading && previous && awaitingRead(previous, native.revision)
+        ? queuedRead(previous, await this.core.receiver(this.core.route(previous))) : undefined;
       return { agentId: origin.agentId, goalId: origin.goalId, revision: native.revision, updatedAt: native.updatedAt,
+        ...(queued && { resumeRead: queued.token }),
         continuation: { hostWake, ...manager.handoffContinuation(id) }, models, destinations, cadence, subscriptionSlots, handoff: previous };
     } catch (err) { throw handoffFailure(err); }
   }
@@ -143,7 +174,8 @@ export class AgentHandoff {
     requireHandoff(input && typeof input.model === 'string' && typeof input.effort === 'string' && typeof input.revision === 'string'
       && (input.autoContinue === undefined || typeof input.autoContinue === 'boolean')
       && (input.subscriptionSlot === undefined || typeof input.subscriptionSlot === 'string' && !!input.subscriptionSlot)
-      && Object.keys(input).every(k => ['revision', 'model', 'effort', 'autoContinue', 'subscriptionSlot', 'destination'].includes(k)), 'selection');
+      && (input.resumeRead === undefined || typeof input.resumeRead === 'string' && /^[a-f0-9]{64}$/.test(input.resumeRead))
+      && Object.keys(input).every(k => ['resumeRead', 'revision', 'model', 'effort', 'autoContinue', 'subscriptionSlot', 'destination'].includes(k)), 'selection');
     const { destination } = input;
     requireHandoff(destination === undefined || (destination && destination.confirmUnrestricted === true
       && destination.permissionMode === 'unrestricted_explicit'
@@ -160,7 +192,8 @@ export class AgentHandoff {
     };
     try {
       let checkpoint = this.bindings.get(id)?.handoff;
-      const { model, effort, revision, subscriptionSlot } = input;
+      const { model, effort, revision, subscriptionSlot, resumeRead } = input;
+      if (resumeRead) requireHandoff(awaitingRead(checkpoint, revision), 'changed');
       requireHandoff(!checkpoint || checkpoint.subscriptionSlot === subscriptionSlot, 'subscription');
       requireHandoff(!checkpoint || checkpoint.destination?.executor === destination?.executor
         && checkpoint.destination?.permissionMode === destination?.permissionMode
@@ -247,15 +280,28 @@ export class AgentHandoff {
           throw err;
         }
       }
+      if (checkpoint.phase === 'reading' && destination?.confirmUnrestricted && !checkpoint.transferredAt && checkpoint.turnId) {
+        const pending = checkpoint;
+        const reconciled = await this.core.reconcileReaderTransfer(pending, async () => {
+          await this.preflight(manager, (await this.core.options(origin.goalId)).destinations, destination);
+          // The original turn proves the failed read. Apply pins the transcript for its replacement.
+          await this.verifyReviewedSource(manager, id, origin, native.path, revision);
+        });
+        if (reconciled.transferredAt) {
+          manager.observeActivity(id, reconciled.transferredAt);
+          checkpoint = save(nextReading(reconciled));
+        }
+      }
       const replay = checkpoint.phase === 'releasing';
       // Releasing is also the durable fence. Refresh proof on this same receiver
       // without returning to reading, even if the previous unbind already committed.
       if (checkpoint.revision !== revision) {
         if (checkpoint.promptDigest && !checkpoint.turnId) {
           // A dropped acknowledgement may hide a committed turn. Never POST the obsolete prompt to find out.
-          const view = await this.core.receiver(checkpoint, false, checkpoint.clientTurnId);
+          const view = await this.core.receiver(this.core.route(checkpoint), false, checkpoint.clientTurnId);
           const selected = view.selected_turn;
-          const questions = view.messages.filter(m => m.role === 'user');
+          const priorTurns = new Set(checkpoint.priorPreparationTurnIds ?? []);
+          const questions = view.messages.filter(m => m.role === 'user' && !priorTurns.has(m.turn_id));
           requireHandoff(selected?.terminal === true && /^[a-f0-9]{32}$/.test(selected.turn_id)
             && questions.length === 1 && questions[0].turn_id === selected.turn_id
             && promptDigest(questions[0].text) === checkpoint.promptDigest, 'pending');
@@ -266,44 +312,83 @@ export class AgentHandoff {
       requireHandoff(checkpoint.sessionId && revision === checkpoint.revision, 'changed');
       const index = await pinSession(join(this.deps.dataDir, 'agent-handoffs'), prepared, checkpoint.sessionId);
       const command = readingInstructions(checkpoint, index);
-      if (!replay || !checkpoint.turnId) {
-        const view = await this.core.receiver(checkpoint);
-        if (!checkpoint.turnId) {
-          requireHandoff(!view.active_turn && !view.session.active_turn_id || view.messages.some(m => m.role === 'user' && m.text === command), 'busy');
-          const firstAttempt = checkpoint.promptDigest === undefined;
-          // A fresh timestamp could already belong to someone else's turn. A lost
-          // reply, however, must still be reconciled with the same client ID.
-          const previousRead = checkpoint.priorPreparationTurnIds?.at(-1);
-          if (firstAttempt && previousRead) requireHandoff(view.messages.at(-1)?.turn_id === previousRead, 'receiver');
-          const stamp = view.session.updated_at;
-          requireHandoff(!guardReading || stamp?.trim(), 'receiver');
-          const previousStamp = checkpoint.receiverUpdatedAt;
-          // Only a fresh proof on the unchanged receiver may replace the previous proof's timestamp.
-          const renew = firstAttempt && previousStamp && previousStamp === stamp;
-          requireHandoff(!destination || !firstAttempt || !previousStamp || renew, 'receiver');
-          checkpoint = save({ ...checkpoint, promptDigest: promptDigest(command),
-            ...(renew && { receiverUpdatedAt: undefined }) });
-          let turnId: string;
-          try {
-            turnId = await this.core.submit(checkpoint, command, guardReading ? stamp : undefined);
-          } catch (err) {
-            // A retry refusal cannot disprove a previous delivery with the same client ID.
-            if (firstAttempt && err instanceof CoreError && preparationNotDelivered(err.body)) {
-              save({ ...checkpoint, promptDigest: undefined, receiverUpdatedAt: previousStamp });
-              requireHandoff(!guardReading || err.status !== 409, 'changed');
+      const submitReading = async () => {
+        if (!replay || !checkpoint!.turnId) {
+          const view = await this.core.receiver(this.core.route(checkpoint!));
+          if (!checkpoint!.turnId) {
+            let resumeId: string | undefined;
+            if (resumeRead) {
+              const queued = queuedRead(checkpoint!, view);
+              requireHandoff(guardReading && queued?.token === resumeRead && promptDigest(command) === checkpoint!.promptDigest, 'changed');
+              await this.verifyReviewedSource(manager, id, origin, native.path, revision);
+              resumeId = queued.id;
+            } else if (checkpoint!.transferredAt && view.session.status === 'busy' && view.session.last_error_code === 'resume_failed') {
+              requireHandoff(guardReading && awaitingRead(checkpoint, revision) && queuedRead(checkpoint!, view), 'receiver');
+              requireHandoff(false, 'recheck');
             }
-            throw err;
+            const priorTurns = new Set(checkpoint!.priorPreparationTurnIds ?? []);
+            requireHandoff(!view.active_turn && !view.session.active_turn_id
+              || view.messages.some(m => m.role === 'user' && !priorTurns.has(m.turn_id) && m.text === command), 'busy');
+            const firstAttempt = checkpoint!.promptDigest === undefined;
+            // A fresh timestamp could already belong to someone else's turn. A lost
+            // reply, however, must still be reconciled with the same client ID.
+            const previousRead = checkpoint!.priorPreparationTurnIds?.at(-1);
+            if (firstAttempt && previousRead) requireHandoff(view.messages.at(-1)?.turn_id === previousRead, 'receiver');
+            const stamp = view.session.updated_at;
+            requireHandoff(!guardReading || stamp?.trim(), 'receiver');
+            const previousStamp = checkpoint!.receiverUpdatedAt;
+            // Only a fresh proof on the unchanged receiver may replace the previous proof's timestamp.
+            const renew = firstAttempt && previousStamp && previousStamp === stamp;
+            requireHandoff(!destination || !firstAttempt || !previousStamp || renew, 'receiver');
+            checkpoint = save({ ...checkpoint!, promptDigest: promptDigest(command),
+              ...(renew && { receiverUpdatedAt: undefined }) });
+            let turnId: string;
+            try {
+              turnId = await this.core.submit(checkpoint, command, guardReading ? stamp : undefined, resumeId);
+            } catch (err) {
+              if (checkpoint.transferredAt && err instanceof CoreError && (
+                err.status === 424 && err.code === 'resume_failed' || err.status === 409 && err.code === 'managed_session_conflict'
+              )) requireHandoff(false, 'recheck');
+              // A retry refusal cannot disprove a previous delivery with the same client ID.
+              if (firstAttempt && err instanceof CoreError && preparationNotDelivered(err.body)) {
+                save({ ...checkpoint, promptDigest: undefined, receiverUpdatedAt: previousStamp });
+                requireHandoff(!guardReading || err.status !== 409, 'changed');
+              }
+              throw err;
+            }
+            checkpoint = save({ ...checkpoint, turnId });
           }
-          checkpoint = save({ ...checkpoint, turnId });
+          const stamp = await this.waitForReading(checkpoint!);
+          if ((autoContinue || destination) && stamp?.trim() && !checkpoint!.receiverUpdatedAt) {
+            checkpoint = save({ ...checkpoint!, receiverUpdatedAt: stamp });
+          }
         }
-        const stamp = await this.waitForReading(checkpoint);
-        if ((autoContinue || destination) && stamp?.trim() && !checkpoint.receiverUpdatedAt) {
-          checkpoint = save({ ...checkpoint, receiverUpdatedAt: stamp });
+      };
+      await submitReading();
+      let { native: current, home } = await this.source(manager, id, checkpoint);
+      requireHandoff(current.revision === revision, 'changed');
+      let view = await this.core.verify(checkpoint, false);
+      if (quotaBlockedReader(view.session.last_error_code)
+        && !view.messages.some(m => m.turn_id === checkpoint!.turnId && m.role === 'agent')) {
+        if (destination?.confirmUnrestricted && !checkpoint.transferredAt) {
+          const pending = checkpoint;
+          const switched = await this.core.transferReaderOnQuota(pending, async () => {
+            await this.preflight(manager, (await this.core.options(origin.goalId)).destinations, destination);
+            await this.verifyPause(manager, id, pending);
+          });
+          manager.observeActivity(id, switched.transferredAt);
+          checkpoint = save(nextReading(switched));
+          await submitReading();
+          ({ native: current, home } = await this.source(manager, id, checkpoint));
+          requireHandoff(current.revision === revision, 'changed');
+          view = await this.core.verify(checkpoint, false);
+        }
+        if (quotaBlockedReader(view.session.last_error_code)
+          && !view.messages.some(m => m.turn_id === checkpoint!.turnId && m.role === 'agent')) {
+          save(nextReading(checkpoint));
+          requireHandoff(false, 'quota');
         }
       }
-      const { native: current, home } = await this.source(manager, id, checkpoint);
-      requireHandoff(current.revision === revision, 'changed');
-      const view = await this.core.verify(checkpoint, false);
       const receipt = await readSession(index.ref, { operation: 'read_slice', event: index.latest });
       requireHandoff(receipt.operation === 'read_slice', 'unread');
       const answer = view.messages.at(-1);
@@ -343,7 +428,9 @@ export class AgentHandoff {
       requireHandoff(origin.host !== 'codex-app' || codexWakeStopped(home, origin.sessionId), 'host_wake');
       if (destination) {
         requireHandoff(checkpoint.guardLaunch && session.updated_at && session.updated_at === checkpoint.receiverUpdatedAt, 'receiver');
-        checkpoint = save({ ...checkpoint, transferFrom: session.updated_at });
+        checkpoint = save(checkpoint.transferredAt
+          ? { ...checkpoint, transferredAt: session.updated_at }
+          : { ...checkpoint, transferFrom: session.updated_at });
       } else if (!autoContinue) manager.observeActivity(id, session.last_activity_at ?? session.updated_at);
       return await finish(checkpoint);
     } catch (err) {
@@ -359,7 +446,7 @@ export class AgentHandoff {
     const until = Date.now() + 10 * 60_000;
     let interval = 1500;
     for (;;) {
-      const view = await this.core.receiver(checkpoint);
+      const view = await this.core.receiver(this.core.route(checkpoint));
       if (!view.active_turn && !view.session.active_turn_id) return view.session.updated_at;
       requireHandoff(view.session.active_turn_id === checkpoint.turnId, 'receiver');
       requireHandoff(Date.now() < until, 'pending');

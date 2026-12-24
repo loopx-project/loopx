@@ -1143,21 +1143,33 @@ export class CoordinationManager {
     if (!member) throw new HttpError(404, '成员不在本次协作中');
     if (!member.host) throw new HttpError(400, '这个成员不在其他机器上');
     if (action === 'write' && caller !== t.rootId) throw new HttpError(403, '只有主控可以写远端文件');
-    const view = this.remoteViews.get(member.id) ?? await this.remoteHosts().call<Record<string, any>>(member.host, 'GET', `/api/threads/${member.id}`);
+    let path: string;
+    if (action === 'ls') {
+      if (input.path !== undefined && (typeof input.path !== 'string' || !input.path)) {
+        throw new HttpError(400, '路径不能为空');
+      }
+      path = input.path ?? '.';
+    } else {
+      if (typeof input.path !== 'string' || !input.path) throw new HttpError(400, '路径不能为空');
+      path = input.path;
+    }
+    const view = await this.remoteHosts().call<Record<string, any>>(member.host, 'GET', `/api/threads/${member.id}`);
     this.remoteViews.set(member.id, view);
+    if (view.archivedAt) throw new HttpError(409, '远端成员对话已归档');
     const root = typeof view.cwd === 'string' && view.cwd.startsWith('/') ? view.cwd : '';
     if (!root) throw new HttpError(409, '还没读到这个成员的工作目录');
     const exec: RemoteExec = (command, opts) => this.remoteHosts().exec(member.host!, command, opts);
-    const path = typeof input.path === 'string' && input.path ? input.path : '.';
     if (action === 'ls') return listRemoteDir(exec, root, path);
     if (action === 'read') {
+      if (input.offset === null) throw new HttpError(400, 'offset需要是非负整数');
+      if (input.limit === null) throw new HttpError(400, 'limit需要是非负整数');
       return readRemoteText(exec, root, path, {
-        offset: input.offset === undefined ? undefined : Number(input.offset),
-        limit: input.limit === undefined ? undefined : Number(input.limit),
+        offset: input.offset as number | undefined,
+        limit: input.limit as number | undefined,
       });
     }
     if (typeof input.text !== 'string') throw new HttpError(400, '需要写入的文本');
-    return writeRemoteText(exec, root, path, input.text, { expectHash: typeof input.expectHash === 'string' ? input.expectHash : null });
+    return writeRemoteText(exec, root, path, input.text, { expectHash: input.expectHash as string | null | undefined });
   }
 
   async beforeStop(id: string): Promise<void> {

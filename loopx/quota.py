@@ -22,6 +22,7 @@ from .control_plane.quota.heartbeat_recommendation import (
     HEARTBEAT_POST_HANDOFF_RUN_COMPACT_FIELDS as POST_HANDOFF_RUN_COMPACT_FIELDS,
 )
 from .control_plane.quota.ledger_readback import (
+    _resolve_runs_dir,
     QUOTA_EVENT_UNREADABLE_EVENT_INVALID,
     QUOTA_EVENT_UNREADABLE_REASONS,
     QUOTA_SLOT_SPENT_CLASSIFICATION,
@@ -64,7 +65,7 @@ from .control_plane.quota.states import AutomaticTurnPauseCause, QUOTA_STATE_ORD
 from .control_plane.runtime.time import now_utc_iso, parse_timestamp as _parse_timestamp
 from .control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
 from .control_plane.scheduler.state import CODEX_APP_SURFACE
-from .control_plane.status.diagnose_projection import _is_synthetic_contract_item
+from .control_plane.status.diagnose_projection import _synthetic_contract_mask
 from .control_plane.todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from .control_plane.todos.todo_semantics import (
     todo_projection_sort_key as _todo_projection_sort_key,  # noqa: F401
@@ -389,6 +390,7 @@ def goal_quota_with_spend_ledger(
     contributions: list[tuple[str, str, int]] = []
     spend_event_count = void_event_count = unreadable_event_count = 0
     unreadable_reasons: set[str] = set()
+    resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
 
     for run in runs:
         if not isinstance(run, dict) or str(run.get("goal_id") or goal_id) != goal_id:
@@ -407,7 +409,12 @@ def goal_quota_with_spend_ledger(
         generated_at = _parse_timestamp(run.get("generated_at"))
         if generated_at is None or generated_at < window_start or generated_at > current_time:
             continue
-        contribution, unreadable_reason = quota_slot_observation(run, runs_dir=runs_dir, goal_id=goal_id)
+        contribution, unreadable_reason = quota_slot_observation(
+            run,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            runs_real=resolved_runs_dir,
+        )
         if unreadable_reason is not None:
             # The index row claims a spend or a void that cannot be read back.
             # Counting it as no spend would silently hand the Goal fresh quota,
@@ -665,10 +672,10 @@ def build_quota_plan(
 ) -> dict[str, object]:
     queue_items = _dict_items(_as_dict(status_payload.get("attention_queue")).get("items"))
     queue_by_goal: dict[str, dict[str, object]] = {}
-    for queue_item in queue_items:
+    for queue_item, synthetic in zip(queue_items, _synthetic_contract_mask(queue_items), strict=True):
         item_goal_id = str(queue_item.get("goal_id") or "")
         # The synthetic alert stays in health_items, outside the registered Goal namespace.
-        if not item_goal_id or _is_synthetic_contract_item(queue_item):
+        if not item_goal_id or synthetic:
             continue
         existing = queue_by_goal.get(item_goal_id)
         if existing is not None and _is_health_blocker_attention(existing) and not _is_health_blocker_attention(queue_item):
@@ -813,6 +820,7 @@ def build_quota_should_run(
     available_capabilities: object = None,
     include_scheduler_detail: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     codex_app_current_rrule: object = None,
     codex_app_automation_id: object = None,
     scheduler_execution_context: Mapping[str, object] | SchedulerExecutionContextResolution | None = None,
@@ -845,23 +853,21 @@ def build_quota_should_run(
 ) -> dict[str, object]:
     from .control_plane.quota.should_run import build_quota_should_run as _build_quota_should_run
 
-    # Inline reentry can retain an explicit choice before creating a receipt.
-    # This only orders the agent's eligible cards within the existing read cap.
-    preferred_yardstick_todo_id = (
-        receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id
-    )
-
     def read_explore_context(read_goal_id: str, read_agent_id: str | None) -> dict[str, object] | None:
         from .capabilities.explore.turn_context import read_replan_explore_context
 
         return read_replan_explore_context(
             source_status=status_payload, goal_id=read_goal_id, agent_id=read_agent_id,
-            preferred_yardstick_todo_id=preferred_yardstick_todo_id,
+            # A retained choice can order Explore cards before receipt creation.
+            preferred_yardstick_todo_id=(
+                receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id
+            ),
         )
 
     return _build_quota_should_run(
         status_payload, goal_id=goal_id, agent_id=agent_id,
         available_capabilities=available_capabilities, include_scheduler_detail=include_scheduler_detail,
+        automatic_todo_ids=automatic_todo_ids,
         include_agent_todo_detail=include_agent_todo_detail, codex_app_current_rrule=codex_app_current_rrule,
         codex_app_automation_id=codex_app_automation_id, scheduler_execution_context=scheduler_execution_context,
         operator_inbox_urgency_projector=operator_inbox_urgency_projector,

@@ -1,0 +1,16 @@
+schema_version = "loopx_extension_manifest_v0"
+id = "loopx-supermemory"
+version = "0.1.0"
+requires_loopx_api = ">=1,<2"
+permissions = ["turn_memory.recall"]
+
+[runtime]
+protocol = "turn_memory_provider_v1"
+entrypoint = "loopx-supermemory"
+doctor_args = ["--doctor"]
+required_permissions = ["turn_memory.recall"]
+timeout_seconds = 5
+
+[[implements]]
+capability_id = "turn-memory"
+protocol = "turn_memory_provider_v1"

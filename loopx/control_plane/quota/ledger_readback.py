@@ -13,8 +13,15 @@ import json
 import math
 import os
 import stat
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
+
+from ..runtime.json_clone import clone_json_value
+from ..runtime.time import parse_timestamp
 
 QUOTA_SLOT_SPENT_CLASSIFICATION = "quota_slot_spent"
 QUOTA_SLOT_VOIDED_CLASSIFICATION = "quota_slot_voided"
@@ -324,11 +331,22 @@ def _regular_artifact_inside_runs_dir(
     return str(target)
 
 
+
+_RUNS_REAL_UNSET: Any = object()
+_QUOTA_ARTIFACT_CACHE_MAX_ENTRIES = 1_024
+_QUOTA_ARTIFACT_SETTLE_NS = 50_000_000
+_QUOTA_ARTIFACT_CACHE: OrderedDict[
+    tuple[str, int, int, int, int, int], dict[str, Any]
+] = OrderedDict()
+_QUOTA_ARTIFACT_CACHE_LOCK = threading.Lock()
+
+
 def _quota_event_artifact_path(
     raw_json_path: str,
     *,
     runs_dir: Path | None,
     goal_id: str,
+    runs_real: Any = _RUNS_REAL_UNSET,
 ) -> str | None:
     """Path to open, or None when a known runs directory must not leave itself.
 
@@ -340,12 +358,12 @@ def _quota_event_artifact_path(
 
     if runs_dir is None:
         return raw_json_path
-    runs_real = _resolve_runs_dir(runs_dir)
-    if runs_real is None:
+    resolved_runs = _resolve_runs_dir(runs_dir) if runs_real is _RUNS_REAL_UNSET else runs_real
+    if resolved_runs is None:
         return None
     expanded = _expanded_stored_path(raw_json_path)
     if expanded is not None:
-        direct_child = _direct_child_inside_runs_dir(runs_real, expanded)
+        direct_child = _direct_child_inside_runs_dir(resolved_runs, expanded)
         if direct_child is not None:
             try:
                 if not _exclusive_regular_file(direct_child):
@@ -354,17 +372,17 @@ def _quota_event_artifact_path(
                 return None
             return str(direct_child)
         if _stays_inside_runs_dir(
-            runs_dir, raw_json_path, runs_real=runs_real, expanded=expanded
+            runs_dir, raw_json_path, runs_real=resolved_runs, expanded=expanded
         ):
             return _regular_artifact_inside_runs_dir(
-                runs_dir, raw_json_path, runs_real=runs_real, expanded=expanded
+                runs_dir, raw_json_path, runs_real=resolved_runs, expanded=expanded
             )
     relocated = _relocated_run_artifact_path(
         runs_dir,
         goal_id,
         raw_json_path,
         ".json",
-        runs_real=runs_real,
+        runs_real=resolved_runs,
         already_checked_outside=True,
     )
     if relocated is None:
@@ -397,6 +415,30 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _json_values_equal(left: Any, right: Any) -> bool:
+    """Exact canonical JSON equality without encoding common scalar/dict trees."""
+
+    left_type = type(left)
+    right_type = type(right)
+    if left_type is right_type:
+        if left_type is str or left_type is int or left_type is bool or left is None:
+            return bool(left == right)
+        if left_type is dict:
+            if len(left) != len(right):
+                return False
+            for key, left_value in left.items():
+                if type(key) is not str:
+                    return _canonical_json(left) == _canonical_json(right)
+                if key not in right or not _json_values_equal(left_value, right[key]):
+                    return False
+            return all(type(key) is str for key in right)
+        if left_type is list:
+            if len(left) != len(right):
+                return False
+            return all(_json_values_equal(a, b) for a, b in zip(left, right))
+    return _canonical_json(left) == _canonical_json(right)
+
+
 def _stated(value: Any) -> bool:
     return value is not None and value != ""
 
@@ -407,7 +449,7 @@ def _explicit_identity_conflict(index_row: dict[str, Any], retained: dict[str, A
         actual = retained.get(field)
         if not _stated(expected) or not _stated(actual):
             continue
-        if _canonical_json(expected) != _canonical_json(actual):
+        if not _json_values_equal(expected, actual):
             return True
     return False
 
@@ -420,7 +462,7 @@ def _commit_identity_conflict(index_row: dict[str, Any], artifact: dict[str, Any
     artifact_commit = artifact.get(field)
     if not isinstance(index_commit, dict) or not isinstance(artifact_commit, dict):
         return True
-    return _canonical_json(index_commit) != _canonical_json(artifact_commit)
+    return not _json_values_equal(index_commit, artifact_commit)
 
 
 def _artifact_identity_conflict(
@@ -466,6 +508,7 @@ def _read_quota_event_artifact(
     *,
     index_row: dict[str, Any] | None = None,
     goal_id: str = "",
+    isolate_event: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Read the quota event out of one durable artifact.
 
@@ -476,27 +519,62 @@ def _read_quota_event_artifact(
     """
 
     json_path = Path(raw_json_path).expanduser()
-    if not json_path.exists():
-        return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_MISSING
     try:
-        raw = json_path.read_bytes()
+        st = os.stat(json_path)
+    except FileNotFoundError:
+        return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_MISSING
     except OSError:
         return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_UNREADABLE
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_UNREADABLE
-    try:
-        record = json.loads(text)
-    except json.JSONDecodeError:
-        return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_INVALID_JSON
-    if not isinstance(record, dict):
-        return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_NOT_OBJECT
+    cache_key: tuple[str, int, int, int, int, int] | None = None
+    if stat.S_ISREG(st.st_mode) and (
+        time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) > _QUOTA_ARTIFACT_SETTLE_NS
+    ):
+        cache_key = (
+            os.fspath(json_path),
+            st.st_dev,
+            st.st_ino,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            st.st_size,
+        )
+    record: dict[str, Any] | None = None
+    if cache_key is not None:
+        with _QUOTA_ARTIFACT_CACHE_LOCK:
+            cached = _QUOTA_ARTIFACT_CACHE.get(cache_key)
+            if cached is not None:
+                _QUOTA_ARTIFACT_CACHE.move_to_end(cache_key)
+                record = cached
+    if record is None:
+        try:
+            raw = json_path.read_bytes()
+        except FileNotFoundError:
+            return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_MISSING
+        except OSError:
+            return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_UNREADABLE
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_UNREADABLE
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_INVALID_JSON
+        if not isinstance(parsed, dict):
+            return None, QUOTA_EVENT_UNREADABLE_ARTIFACT_NOT_OBJECT
+        record = parsed
+        if cache_key is not None:
+            with _QUOTA_ARTIFACT_CACHE_LOCK:
+                _QUOTA_ARTIFACT_CACHE[cache_key] = record
+                _QUOTA_ARTIFACT_CACHE.move_to_end(cache_key)
+                while len(_QUOTA_ARTIFACT_CACHE) > _QUOTA_ARTIFACT_CACHE_MAX_ENTRIES:
+                    _QUOTA_ARTIFACT_CACHE.popitem(last=False)
     if index_row is not None and _artifact_identity_conflict(index_row, record, goal_id):
         return None, QUOTA_EVENT_UNREADABLE_EVENT_INVALID
     event = cast(dict[str, Any], record.get("quota_event")) if isinstance(record.get("quota_event"), dict) else None
     if not event:
         return None, QUOTA_EVENT_UNREADABLE_EVENT_MISSING
+    if isolate_event and cache_key is not None:
+        return clone_json_value(event), None
     return event, None
 
 
@@ -544,6 +622,8 @@ def resolve_quota_event_from_run(
     *,
     runs_dir: Path | None = None,
     goal_id: str | None = None,
+    runs_real: Any = _RUNS_REAL_UNSET,
+    isolate_event: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Resolve one run's quota event and report why it could not be read.
 
@@ -568,6 +648,7 @@ def resolve_quota_event_from_run(
         raw_json_path,
         runs_dir=runs_dir,
         goal_id=_artifact_goal_id(run, goal_id),
+        runs_real=runs_real,
     )
     # A known runs directory that cannot accept this path has no safe artifact.
     # Leaving the stored absolute path unread stops a copy from opening an
@@ -578,6 +659,7 @@ def resolve_quota_event_from_run(
         artifact_path,
         index_row=run,
         goal_id=_artifact_goal_id(run, goal_id),
+        isolate_event=isolate_event,
     )
 
 
@@ -610,6 +692,7 @@ def quota_slot_observation(
     *,
     runs_dir: Path | None = None,
     goal_id: str | None = None,
+    runs_real: Any = _RUNS_REAL_UNSET,
 ) -> tuple[tuple[str, str, int] | None, str | None]:
     """Observe one run's slot contribution and its readability.
 
@@ -623,6 +706,8 @@ def quota_slot_observation(
         run,
         runs_dir=runs_dir,
         goal_id=goal_id,
+        runs_real=runs_real,
+        isolate_event=False,
     )
     if reason:
         return None, reason
@@ -675,10 +760,55 @@ def net_quota_slot_spend(
 
     spent: dict[Any, int] = {}
     voided: dict[Any, int] = {}
+    spend_records: dict[Any, int] = {}
     for bucket, kind, slots in contributions:
-        target = spent if kind == "spent" else voided
-        target[bucket] = target.get(bucket, 0) + slots
+        if kind == "spent":
+            spent[bucket] = spent.get(bucket, 0) + slots
+            spend_records[bucket] = spend_records.get(bucket, 0) + 1
+        else:
+            voided[bucket] = voided.get(bucket, 0) + slots
+    resolved_voided = _voids_against_spend_instants(spent, voided, spend_records)
     return {
-        bucket: max(0, slots - voided.get(bucket, 0))
+        bucket: max(0, slots - resolved_voided.get(bucket, 0))
         for bucket, slots in spent.items()
     }
+
+
+def _spend_instant(value: Any) -> datetime | None:
+    return parse_timestamp(value) if isinstance(value, str) else None
+
+
+def _voids_against_spend_instants(
+    spent: dict[Any, int],
+    voided: dict[Any, int],
+    spend_records: dict[Any, int],
+) -> dict[Any, int]:
+    """Match a void to its spend even when the stored ISO spellings differ.
+
+    Exact keys still win. An unmatched void cancels a spend only when that
+    instant identifies one remaining spend record; two spends at the same
+    instant stay uncancelled rather than guessing, even when they share one
+    stored timestamp string.
+    """
+
+    resolved: dict[Any, int] = {}
+    spends_by_instant: dict[datetime, list[Any]] = {}
+    records_by_instant: dict[datetime, int] = {}
+    for bucket in spent:
+        instant = _spend_instant(bucket)
+        if instant is not None:
+            spends_by_instant.setdefault(instant, []).append(bucket)
+            records_by_instant[instant] = (
+                records_by_instant.get(instant, 0) + spend_records.get(bucket, 0)
+            )
+    for bucket, slots in voided.items():
+        key = bucket
+        if key not in spent:
+            instant = _spend_instant(bucket)
+            matches = spends_by_instant.get(instant, []) if instant is not None else []
+            records = records_by_instant.get(instant, 0) if instant is not None else 0
+            if len(matches) != 1 or records != 1:
+                continue
+            key = matches[0]
+        resolved[key] = resolved.get(key, 0) + slots
+    return resolved

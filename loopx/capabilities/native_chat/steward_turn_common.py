@@ -133,6 +133,7 @@ class StewardStoreProtocol(Protocol):
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
         expected_updated_at: str | None = None,
+        expected_agent_id: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -684,6 +685,15 @@ def is_zero_effect_replan_selection_deferral(result: Mapping[str, object]) -> bo
         effects.get(key) is False
         for key in ("host_invoked", "state_written", "quota_spent", "scheduler_acknowledged")
     )
+
+
+def delivered_live_steer(store: object, session_id: str, turn_id: str) -> bool:
+    """Use only confirmed ingress for this exact Chat Turn."""
+    check = getattr(store, "has_delivered_live_steer", None)
+    try:
+        return callable(check) and check(session_id, turn_id) is True
+    except (OSError, ValueError):
+        return False
 
 
 def monitor_controller_for(controller: StewardControllerProtocol) -> _MonitorControllerProtocol:

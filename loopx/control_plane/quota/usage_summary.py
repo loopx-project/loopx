@@ -33,14 +33,19 @@ def _goal_quota_spend_slots(
 ) -> tuple[dict[str, int], int]:
     """Fold each run's slot contribution into per-goal window spend.
 
-    Buckets are keyed by ``(goal_id, run key)`` and clamped by the shared
-    ledger rule, so a goal only ever loses the spend a void actually targets.
+    Each goal is folded on its own run keys. The shared ledger rule can then
+    match a void to an equivalent spend spelling inside that goal, and a spend
+    on another goal at the same instant cannot cancel it or make it ambiguous.
     """
 
+    by_goal: dict[str, list[tuple[str, str, int]]] = {}
+    for (goal_id, run_key), kind, slots in contributions:
+        by_goal.setdefault(goal_id, []).append((run_key, kind, slots))
     per_goal: dict[str, int] = {}
     total = 0
-    for (goal_id, _run_key), slots in net_quota_slot_spend(contributions).items():
-        per_goal[goal_id] = per_goal.get(goal_id, 0) + slots
+    for goal_id, goal_contributions in by_goal.items():
+        slots = sum(net_quota_slot_spend(goal_contributions).values())
+        per_goal[goal_id] = slots
         total += slots
     return per_goal, total
 

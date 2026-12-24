@@ -274,6 +274,7 @@ test("strict mode preserves malformed rollout/peer errors and triggers exact per
     );
     const trigger = requireJsonObject(ok.trigger, "trigger");
     assert.equal(trigger.kind, "periodic_review_due");
+    assert.equal(trigger.single_todo_id, TODO_ID);
     assert.equal(trigger.run_count, 2);
 
     // Malformed rollout event must still fail in strict mode even on prePeriodicDone=true.

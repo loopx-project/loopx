@@ -1,3 +1,4 @@
+import './components/GoalEvidenceCard.css';
 import './storage-migration';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';

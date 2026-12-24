@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
 
+from . import ingress_common, steward_uploads
+
 from ..presentation import configuration_api as config_api
 from ..presentation.codex_accounts_api import CodexAccountService
 if TYPE_CHECKING:
@@ -27,25 +29,18 @@ if TYPE_CHECKING:
     from ..capabilities.native_chat.transports import ChatConversationTransports
 from ..attached_session_api import AttachedSessionRequestMixin
 from ..hosts.zcode_goal_mode.api import ZCodeGoalRequestMixin
-from . import TodoReviewPreviewConflict, redact_local_paths
+from . import TodoReviewPreviewConflict
 from ..hosts.errors import CodexChatAgentError
 from ..capabilities.native_chat.project_context import ChatProjectContexts
-from .action_normalization import WorkspaceNotGranted
-from .attachments import (
-    CHAT_JSON_MAX_BYTES,
-    CHAT_TURN_MAX_BODY_BYTES,
-    local_image_capabilities,
-    validate_chat_turn_envelope,
-)
-from .actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
-from ..control_plane.collaboration.action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
-from ..control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
+from .action_api import ChatActionRequestMixin
+from .attachments import CHAT_JSON_MAX_BYTES, CHAT_TURN_MAX_BODY_BYTES, local_image_capabilities
+from .actions import ChatActionService, goal_workspace_labels, goal_workspace_ref
+from ..control_plane.collaboration.action_store import ACTION_KINDS, ChatActionStore
 from .goal_subagent_api import (
     GoalSubagentConfigurationRequestMixin,
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
-from .ingress_common import ChatTurnAcceptanceReadError, ChatTurnPreconditionFailed, local_turn_input
 from .result_files_api import ChatResultFilesRequestMixin
 from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -74,7 +69,6 @@ from ..capabilities.manager_context.roundtrip import (ReturnService, parse_chat_
     prepare_chat_history_session, read_chat_history_selection)
 from ..control_plane.goals.active_state_metadata import active_state_section_text
 from ..control_plane.effect_runtime import effect_runtime_request_scope
-from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from ..control_plane.status.ssh_host_catalog import SSH_HOST_CATALOG_PATH, ssh_host_catalog_payload
 from .lark_api import (
     LarkChatRequestMixin,
@@ -105,7 +99,8 @@ from ..extensions.runtime import (
     default_extension_state_file,
     resolve_extension_activation,
 )
-from .completed_todos import CompletedTodoPages, CompletedTodoRequestMixin
+from ..control_plane.status.history_pages import CompletedTodoPages
+from .completed_todos import CompletedTodoRequestMixin
 from .goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_list_goal_agent_sessions, handle_register_goal_agent, managed_history_query
 from ..presentation.explore_results_api import ExploreResultsRequestMixin
 from ..presentation.research_analysis_api import RESEARCH_ANALYSIS_PATH, ResearchAnalysisRequestMixin
@@ -315,8 +310,10 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
 
 
 class ChatRequestHandler(
+    steward_uploads.StewardUploadRequestMixin,
     ChatResultFilesRequestMixin,
     background_api.BackgroundServicesRequestMixin,
+    ChatActionRequestMixin,
     ChatModelSettingsRequestMixin,
     ChatQueueRequestMixin,
     GoalSourceRequestMixin,
@@ -598,9 +595,6 @@ class ChatRequestHandler(
             status=201,
         )
 
-    def _local_image_controller(self) -> ChatRuntimeController | None:
-        return self.server.runtime_controller if is_loopback_host(str(self.server.server_address[0])) else None
-
     def _session_turn(self, session_id: str) -> None:
         self.server.runtime_controller.recover_exited_turn(session_id)
         session = self.server.chat_store.load_session(session_id)
@@ -608,10 +602,18 @@ class ChatRequestHandler(
             self._send_error("chat session was not found", status=404, session_invalidated=True,
                              turn_replay_safe=True, delivery_state="not_delivered")
             return
+        session = self._local_attachment_session(session)
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            message, version, attachments = local_turn_input(session, body, local_controller=self._local_image_controller())
+            message, version, attachments = ingress_common.local_turn_input(
+                session, body, local_controller=self._local_image_controller())
+            uploads = (steward_uploads.resolve_turn_uploads(self.server.chat_store.root, session_id, body.get("uploads"))
+                       if "uploads" in body else [])
             client_turn_id = _compact_text(body.get("client_turn_id"), limit=160) or uuid.uuid4().hex
+        except steward_uploads.UploadOwnershipError as exc:
+            self._send_error(str(exc), status=403, error_code="steward_upload_owner",
+                             turn_replay_safe=True, delivery_state="not_delivered")
+            return
         except (ValueError, TypeError, OverflowError) as exc:
             self._send_error(str(exc), turn_replay_safe=True, delivery_state="not_delivered")
             return
@@ -635,6 +637,7 @@ class ChatRequestHandler(
                 turn, created = self.server.runtime_controller.enqueue_turn(
                     session_id=session_id, client_turn_id=client_turn_id,
                     message=message, attachments=attachments,
+                    **({"uploads": uploads} if uploads else {}),
                     work_dir=cast(Path, context["project"]) if context else None, objective=runtime_objective, origin="web",
                 )
             else:
@@ -642,8 +645,10 @@ class ChatRequestHandler(
                 turn, created = self.server.runtime_controller.submit_turn(
                     session_id=session_id, client_turn_id=client_turn_id,
                     message=message, attachments=attachments,
+                    **({"uploads": uploads} if uploads else {}),
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
                     if_session_updated_at=version,
+                    **({"resume_queued_turn_id": body["resume_queued_turn_id"]} if "resume_queued_turn_id" in body else {}),
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])
@@ -676,7 +681,7 @@ class ChatRequestHandler(
                 )
                 return
             response = completed.get("response")
-        except ChatTurnPreconditionFailed as exc:
+        except ingress_common.ChatTurnPreconditionFailed as exc:
             self._send_error(str(exc), status=409, error_code="managed_session_conflict",
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
@@ -685,7 +690,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
+        except (ChatTurnAcceptanceUnavailableError, ingress_common.ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
@@ -752,7 +757,10 @@ class ChatRequestHandler(
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
         if "session" in payload:
-            if caps := local_image_capabilities(session, self._local_image_controller()):
+            if (controller := self._local_image_controller()) is not None:
+                caps = local_image_capabilities(session, controller)
+                if session.get("session_mode") == "managed_runtime":
+                    caps["steering"] = ingress_common.session_live_steering_supported(session, controller=controller)
                 payload["session"] = {**payload["session"], **caps}
             if markers:
                 payload["session"] = media.summary(payload["session"], markers)
@@ -956,22 +964,11 @@ class ChatRequestHandler(
         try:
             local = is_loopback_host(str(self.server.server_address[0]))
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES if local else CHAT_JSON_MAX_BYTES)
-            if set(body) - {"message", "client_ingress_id", "attachments"}:
-                raise ValueError("unknown steering field")
-            validate_chat_turn_envelope(body)
-            attachments = body.get("attachments", [])
-            if not isinstance(attachments, list) or (attachments and not local):
-                raise ValueError("steering images require a local image list")
-            message = body.get("message")
-            ingress_id = body.get("client_ingress_id")
-            if not isinstance(message, str) or not (message.strip() or attachments) or len(message) > 12000:
-                raise ValueError("a message of 1–12000 characters or an image is required")
-            if not isinstance(ingress_id, str) or not ingress_id.strip():
-                raise ValueError("client_ingress_id is required")
+            message, ingress_id, attachments = ingress_common.steering_turn_input(body, local=local)
             controller = self.server.runtime_controller
             steer = controller.steer_active_turn
+            from ..capabilities.native_chat.queued_admission import steer_web_turn, steering_message_id
             if local:
-                from ..capabilities.native_chat.queued_admission import steer_web_turn
                 def disconnected() -> bool:
                     readable, _, _ = select.select([self.connection], [], [], 0)
                     return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
@@ -1003,9 +1000,9 @@ class ChatRequestHandler(
             )
             return
         self._send_json({
-            "ok": True, "schema_version": "loopx_chat_turn_steer_v1",
-            "session_id": session_id, "turn_id": turn["turn_id"],
-            "client_ingress_id": ingress_id, "status": "delivered", "created": created,
+            "ok": True, "schema_version": "loopx_chat_turn_steer_v1", "status": "delivered",
+            "session_id": session_id, "turn_id": turn["turn_id"], "created": created,
+            "client_ingress_id": ingress_id, "message_id": steering_message_id(ingress_id),
         })
 
     def _interrupt_turn(self, session_id: str, turn_id: str) -> None:
@@ -1206,236 +1203,6 @@ class ChatRequestHandler(
             return
         self._send_goal_channel_packet(packet, "Goal Channel configure failed")
 
-    def _action_preview(self) -> None:
-        try:
-            proposal = self.server.action_service.preview(self._read_json())
-        except ProtectedActionGate as exc:
-            self._send_json(
-                {
-                    "ok": False,
-                    "schema_version": "loopx_chat_action_preview_gate_v1",
-                    "error": "This preview needs an explicit public-safe selection.",
-                    "error_code": "action_preview_gate",
-                    "gate": exc.gate,
-                    "write_attempted": False,
-                },
-                status=409,
-            )
-            return
-        except OperationDeliveryJournalRouteConflict as exc:
-            self._send_error(str(exc), status=409, error_code=exc.blocker)
-            return
-        except ActionConflictError as exc:
-            self._send_error(str(exc), status=409, error_code="action_conflict")
-            return
-        except LocalCoordinationAuthorityUnavailable as exc:
-            # The canonical owner already decided this refusal. Adapt its
-            # diagnostic without publishing the source snapshot or granting
-            # an actor/lease on the caller's behalf.
-            self._send_error(
-                redact_local_paths(str(exc)) + ". Resolve the canonical authority requirement and retry.",
-                status=400,
-                error_code=exc.code,
-            )
-            return
-        except WorkspaceNotGranted as exc:
-            self._send_error(str(exc), status=400, error_code="workspace_not_granted")
-            return
-        except (KeyError, ValueError) as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_action_preview")
-            return
-        except Exception:
-            self._send_error(
-                "Typed action preview could not be created.",
-                status=400,
-                error_code="action_preview_failed",
-            )
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_preview_v1",
-                "proposal": proposal,
-            },
-            status=201,
-        )
-
-    def _action_not_found(self) -> None:
-        self._send_error(
-            "typed Chat action proposal was not found",
-            status=404,
-            error_code="action_not_found",
-        )
-
-    def _action_snapshot(self, proposal_id: str) -> None:
-        try:
-            proposal = self.server.action_service.load(proposal_id)
-        except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_proposal_id")
-            return
-        if proposal is None:
-            self._action_not_found()
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_v1",
-                "proposal": self.server.action_service.project_task_dispatch(proposal),
-            }
-        )
-
-    def _action_list(self) -> None:
-        query = parse_qs(urlparse(self.path).query)
-        try:
-            proposals = self.server.action_service.list_proposals(
-                goal_id=_query_text(query, "goal_id", limit=200),
-                context_kind=_query_text(query, "context_kind", limit=200),
-                status=_query_text(query, "status", limit=80),
-            )
-        except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_action_query")
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_list_v1",
-                "proposals": [self.server.action_service.project_task_dispatch(item) for item in proposals],
-            }
-        )
-
-    def _read_empty_action_body(self, action_name: str) -> None:
-        if self._read_json():
-            raise ValueError(f"action {action_name} request must be empty")
-
-    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> dict[str, object] | None:
-        try:
-            return self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
-        except (ActionConflictError, KeyError, ValueError, OSError):
-            return None
-
-    def _run_action_mutation(
-        self,
-        *,
-        action_name: str,
-        invalid_code: str,
-        schema_version: str,
-        mutate: Callable[[], tuple[dict[str, object], int]],
-    ) -> None:
-        try:
-            self._read_empty_action_body(action_name)
-            proposal, status = mutate()
-        except KeyError:
-            self._action_not_found()
-            return
-        except ActionConflictError as exc:
-            self._send_error(str(exc), status=409, error_code="action_conflict")
-            return
-        except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code=invalid_code)
-            return
-        self._send_json({"ok": True, "schema_version": schema_version, "proposal": proposal}, status=status)
-
-    def _action_cancel(self, proposal_id: str) -> None:
-        self._run_action_mutation(
-            action_name="cancel",
-            invalid_code="invalid_action_cancel",
-            schema_version="loopx_chat_action_cancel_v1",
-            mutate=lambda: (self.server.action_service.cancel(proposal_id), 200),
-        )
-
-    def _action_transition(self, proposal_id: str, transition: str) -> None:
-        transitions: dict[str, tuple[Callable[[str], dict[str, object]], int]] = {
-            "regenerate": (self.server.action_service.regenerate, 201),
-            "reject": (self.server.action_service.reject, 200),
-            "defer": (self.server.action_service.defer, 200),
-        }
-
-        def mutate() -> tuple[dict[str, object], int]:
-            handler = transitions.get(transition)
-            if handler is None:
-                raise ValueError("unsupported action transition")
-            fn, status = handler
-            return fn(proposal_id), status
-
-        self._run_action_mutation(
-            action_name="transition",
-            invalid_code="invalid_action_transition",
-            schema_version="loopx_chat_action_transition_v1",
-            mutate=mutate,
-        )
-
-    def _action_apply(self, proposal_id: str) -> None:
-        proposal: dict[str, object] | None
-        try:
-            self._read_empty_action_body("apply")
-            result = self.server.action_service.apply(proposal_id)
-        except ProtectedActionGate as exc:
-            try:
-                proposal = self.server.action_store.mark_gated(proposal_id, gate=exc.gate)
-            except (ActionConflictError, KeyError, ValueError):
-                proposal = self.server.action_store.load(proposal_id)
-            self._send_json(
-                {
-                    "ok": False,
-                    "schema_version": "loopx_chat_action_gate_v1",
-                    "error": "This action requires a protected canonical LoopX transition.",
-                    "error_code": "protected_action",
-                    "gate": exc.gate,
-                    "proposal": proposal,
-                    "write_attempted": False,
-                },
-                status=409,
-            )
-            return
-        except KeyError:
-            self._action_not_found()
-            return
-        except ActionConflictError as exc:
-            self._send_error(str(exc), status=409, error_code="action_conflict")
-            return
-        except ValueError as exc:
-            self._mark_action_failed(proposal_id, "invalid_canonical_transition", str(exc))
-            self._send_error(str(exc), status=400, error_code="invalid_action_apply")
-            return
-        except Exception:
-            proposal = self._mark_action_failed(proposal_id, "canonical_action_failed",
-                "Canonical LoopX service did not complete the transition.")
-            payload: dict[str, object] = {
-                "ok": False,
-                "error": "Typed action could not be applied through its canonical LoopX service.",
-                "error_code": "canonical_action_failed",
-            }
-            if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
-                # Present the original confirmation's durable facts, including
-                # when the first write succeeded and this acknowledgement failed.
-                payload["proposal"] = proposal
-            self._send_json(payload, status=424)
-            return
-        proposal = result["proposal"]
-        if proposal.get("status") == "stale":
-            self._send_json(
-                {
-                    "ok": False,
-                    "schema_version": "loopx_chat_action_stale_v1",
-                    "error": "The source state changed; regenerate the action preview.",
-                    "error_code": "action_stale",
-                    "proposal": proposal,
-                    "write_attempted": False,
-                },
-                status=409,
-            )
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_apply_v1",
-                "proposal": proposal,
-                "turn": result.get("turn"),
-                "gate": result.get("gate"),
-            },
-            status=202 if result.get("turn") else 200,
-        )
-
     def _project_collaboration(self, session_id=None, *, apply=False):
         from ..capabilities.native_chat.conversation_bindings import OriginalConversationRequests
         try:
@@ -1626,8 +1393,7 @@ class ChatRequestHandler(
             GOAL_SOURCE_STRATEGIES_PATH: self._goal_source_strategies,
             GOAL_SOURCE_DOCUMENT_PATH: self._goal_source_document,
             GOAL_SOURCE_EXECUTION_PATH: self._goal_source_execution,
-            "/api/chat/todo/handoff": self._todo_handoff,
-            "/api/chat/todo/detail": self._todo_detail,
+            **self._todo_get_routes(),
             "/api/chat/completed-todos": self._completed_todos,
             "/api/chat/explore-results": self._explore_results,
             RESEARCH_ANALYSIS_PATH: self._research_analysis_read,
@@ -1668,6 +1434,8 @@ class ChatRequestHandler(
             return self._session_oar_status(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
             return handle_loopx_request(self, parts[3])
+        if len(parts) == 6 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "uploads":
+            return self._download_steward_upload(parts[3], parts[5])
         if len(parts) == 4 and parts[:3] == ["api", "chat", "sessions"]:
             return self._session_snapshot(parts[3])
         if len(parts) == 7 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "turns" and parts[6] == "events":
@@ -1715,6 +1483,7 @@ class ChatRequestHandler(
             CHAT_PROJECTION_MESSAGES_PATH: self._record_projection_exchange,
             CHAT_ACTION_PREVIEW_PATH: self._action_preview,
             "/api/chat/goal-acceptance": self._goal_acceptance_update,
+            "/api/chat/todo/handoff": lambda: self._todo_handoff(post=True),
             CHAT_TODO_DRY_RUN_PATH: lambda: self._todo(apply=False),
             CHAT_TODO_APPLY_PATH: lambda: self._todo(apply=True),
             DEFAULT_REWARD_DRY_RUN_PATH: self._handle_reward_dry_run,
@@ -1739,6 +1508,8 @@ class ChatRequestHandler(
         add_goal_subagent_routes(post_dispatch, handler=self)
         if path in post_dispatch:
             return post_dispatch[path]()
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "uploads":
+            return self._upload_steward_file(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
             return self._managed_native_turn(parts[3], execute=True)
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":

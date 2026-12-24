@@ -1134,6 +1134,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  recovered?: boolean;
   prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
@@ -1580,6 +1581,8 @@ export interface AgentInfo {
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;
+    /** The adapter can accept guidance without stopping the current turn. */
+    steering?: boolean;
     deleteSession: boolean;
     /** Can list its past sessions and replay them, so they can be imported. */
     history: boolean;
@@ -1686,6 +1689,8 @@ export interface SessionLoopx {
   /** `core`: the core's external-session bindings; `content`: the session's own text; `workbench`: started here. */
   basis: 'core' | 'content' | 'workbench';
   source: string;
+  /** Registered Goal member from a Core scan, which can differ from the executor. */
+  agentId?: string;
   goals?: string[];
 }
 
@@ -1745,7 +1750,17 @@ export interface TerminalInfo {
 export type TerminalFrame = { type: 'backlog'; data: string } | { type: 'out'; data: string } | { type: 'exit'; code: number };
 
 /** Connection and operation errors from another machine. */
-export type HostFailure = 'not_joined' | 'relay_lost' | 'unreachable' | 'host_offline' | 'too_large';
+export type HostFailure =
+  | 'not_joined'
+  | 'relay_lost'
+  | 'no_ssh'
+  | 'host_key'
+  | 'auth'
+  | 'unreachable'
+  | 'forward_denied'
+  | 'ssh_failed'
+  | 'host_offline'
+  | 'too_large';
 
 /** A folder an agent reads skills from. `agents` are the instances that see it. */
 export interface SkillLocation {
@@ -1857,10 +1872,26 @@ export interface HostInfo {
   /** The name reported by the node. */
   target: string;
   status: 'connecting' | 'online' | 'offline';
+  transport?: 'relay' | 'ssh_relay';
+  sshAlias?: string;
+  tunnelStatus?: 'connecting' | 'connected' | 'error';
   code?: HostFailure;
   /** The connection failure reported by the hub. */
   error?: string;
   version?: string;
+}
+
+export interface SshHostProbeResult {
+  alias: string;
+  ok: boolean;
+  code?: string;
+  error?: string;
+  remediationCommand?: string;
+  details?: {
+    loopxPath?: string;
+    nodeVersion?: string;
+    workbenchState?: string;
+  };
 }
 
 /** Where a path of the API is when another machine answers it: the same path, behind the hub's proxy. */
@@ -2050,6 +2081,21 @@ export class Api {
     return this.send('POST', `${this.base}/api/hosts`, { label });
   }
 
+  /** Explicit Host aliases configured in the hub machine's OpenSSH config. */
+  sshHostAliases(): Promise<{ aliases: string[] }> {
+    return this.send('GET', `${this.base}/api/hosts/ssh/aliases`);
+  }
+
+  /** Read-only pre-flight check of a configured SSH host before joining it. */
+  probeSshHost(alias: string): Promise<SshHostProbeResult> {
+    return this.send('POST', `${this.base}/api/hosts/ssh/probe`, { alias });
+  }
+
+  /** Joins a configured SSH host as an interactive relay node over a supervised SSH reverse tunnel. */
+  addSshHost(alias: string, label?: string): Promise<HostInfo> {
+    return this.send('POST', `${this.base}/api/hosts/ssh`, { alias, ...(label ? { label } : {}) });
+  }
+
   removeHost(id: string): Promise<void> {
     return this.send('DELETE', `${this.base}/api/hosts/${encodeURIComponent(id)}`);
   }
@@ -2199,8 +2245,12 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
-    return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
+  stewardInterruptAgent(threadId: string, expectedAlertId?: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
+    return this.request(
+      'POST',
+      `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`,
+      expectedAlertId !== undefined ? { expectedAlertId } : {},
+    );
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
     return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/ack`, {});
@@ -2222,12 +2272,12 @@ export class Api {
   }
   stewardDismissAlert(
     threadId: string,
-    opts?: { resumeAuthFence?: boolean },
+    opts: { expectedAlertId: string; resumeAuthFence?: boolean },
   ): Promise<{ threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null }> {
     return this.request(
       'POST',
       `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`,
-      opts?.resumeAuthFence ? { resumeAuthFence: true } : {},
+      opts,
     );
   }
   stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
@@ -2347,6 +2397,19 @@ export class Api {
     return this.request('GET', '/api/personal/router');
   }
   personalProfile(): Promise<{ text: string; updatedAt: string | null; path: string; isTemplate: boolean; rev: number }> { return this.request('GET', '/api/personal/profile'); }
+  personalPaths(paths: string[]): Promise<Array<{ path: string; kind: PathKind }>> {
+    const answer = this.request<{ paths: Array<{ path: string; kind: PathKind }> }>('POST', '/api/personal/paths', { paths });
+    return answer.then(res => res.paths);
+  }
+  personalText(path: string): Promise<TextFile> {
+    return this.request('GET', `/api/personal/text?path=${encodeURIComponent(path)}`);
+  }
+  async personalFile(path: string): Promise<Blob> {
+    const res = await fetch(this.url(`/api/personal/files?path=${encodeURIComponent(path)}`), { headers: this.headers() });
+    if (res.status === 401) throw await authError(res);
+    if (!res.ok) throw new ApiError(`HTTP ${res.status}`, {}, res.status);
+    return res.blob();
+  }
   savePersonalProfile(text: string, rev?: number): Promise<{ text: string; updatedAt: string; path: string; isTemplate: boolean; rev: number }> {
     return this.request('PUT', '/api/personal/profile', rev === undefined ? { text } : { text, rev });
   }
