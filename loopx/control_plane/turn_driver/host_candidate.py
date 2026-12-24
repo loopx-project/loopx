@@ -805,6 +805,22 @@ def _complete_material_fields(
         result["classification"] = kind
 
 
+def stopped_result_reason(journal: Mapping[str, Any], receipt: Mapping[str, Any]) -> str | None:
+    """Read a generated fallback only on the original stopped Turn, never from prose."""
+    host = journal.get("host_result")
+    if (journal.get("status") != "stopped" or journal.get("result_kind") != "wait"
+            or journal.get("receipt") != receipt or not isinstance(host, Mapping)
+            or host.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION
+            or host.get("turn_key") != receipt.get("turn_key") or host.get("result_kind") != "wait"):
+        return None
+    reason = host.get("classification")
+    if "summary" not in host and "recommended_action" not in host and reason in (
+        "no_typed_host_result", "unsupported_host_result_kind", "missing_host_execution_evidence",
+    ):
+        return str(reason)
+    return "wait"
+
+
 def build_result(
     request: Mapping[str, Any],
     candidate: Mapping[str, Any] | None,
