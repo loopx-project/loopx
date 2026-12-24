@@ -143,11 +143,14 @@ def _effort(value: object) -> Payload:
             result[field] = _non_negative_int(view[field], field=f"effort.{field}")
     for field in non_negative_float_fields:
         if field in view:
-            result[field] = _finite_number(
+            parsed = _finite_number(
                 view[field],
                 field=f"effort.{field}",
                 non_negative=True,
             )
+            if field in CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS and parsed > 1.0:
+                raise ValueError(f"effort.{field} must be <= 1.0")
+            result[field] = parsed
     for field in signed_float_fields:
         if field in view:
             result[field] = _finite_number(
@@ -155,17 +158,26 @@ def _effort(value: object) -> Payload:
                 field=f"effort.{field}",
                 non_negative=False,
             )
-    if "active_compute_ms" in result and "duration_ms" in result:
-        active_ms = int(result["active_compute_ms"])  # type: ignore[call-overload]
+    if "duration_ms" in result:
         wall_ms = int(result["duration_ms"])  # type: ignore[call-overload]
-        if active_ms > wall_ms:
+        active_ms = (
+            int(result["active_compute_ms"])  # type: ignore[call-overload]
+            if "active_compute_ms" in result
+            else None
+        )
+        excluded_ms = (
+            int(result["excluded_non_active_ms"])  # type: ignore[call-overload]
+            if "excluded_non_active_ms" in result
+            else None
+        )
+        if active_ms is not None and active_ms > wall_ms:
             raise ValueError("effort.active_compute_ms cannot exceed effort.duration_ms")
-        if "excluded_non_active_ms" in result:
-            excluded_ms = int(result["excluded_non_active_ms"])  # type: ignore[call-overload]
-            if active_ms + excluded_ms > wall_ms:
-                raise ValueError(
-                    "effort.active_compute_ms + effort.excluded_non_active_ms cannot exceed effort.duration_ms"
-                )
+        if excluded_ms is not None and excluded_ms > wall_ms:
+            raise ValueError("effort.excluded_non_active_ms cannot exceed effort.duration_ms")
+        if active_ms is not None and excluded_ms is not None and active_ms + excluded_ms > wall_ms:
+            raise ValueError(
+                "effort.active_compute_ms + effort.excluded_non_active_ms cannot exceed effort.duration_ms"
+            )
     if "operator_counts" in view:
         result["operator_counts"] = normalize_operator_counts(
             view["operator_counts"],

@@ -63,7 +63,11 @@ def aggregate_selected_effort(rows: Sequence[PayloadView]) -> Payload:
     output.update(aggregate_context_policy_effort(rows))
     output.update(aggregate_cost_attribution_effort(rows))
     for field in ACTIVE_CLOCK_EFFORT_INT_FIELDS:
-        values = [float(value) for value in _reported_effort_values(rows, field)]
+        values = [
+            float(value)
+            for value in _reported_effort_values(rows, field)
+            if math.isfinite(float(value)) and float(value) >= 0.0
+        ]
         if values:
             output[field] = {
                 "denominator": len(values),
@@ -72,7 +76,11 @@ def aggregate_selected_effort(rows: Sequence[PayloadView]) -> Payload:
             }
     total_rows = len(rows)
     for field in CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS:
-        values = [float(value) for value in _reported_effort_values(rows, field)]
+        values = [
+            float(value)
+            for value in _reported_effort_values(rows, field)
+            if math.isfinite(float(value)) and float(value) >= 0.0
+        ]
         if values:
             max_val = max(values)
             if max_val >= CONTROL_PLANE_OVERHEAD_MAX_RATIO:

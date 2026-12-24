@@ -244,3 +244,41 @@ def test_real_cli_experiment_board_upsert_and_read_preserves_active_clock_fields
     assert len(board_payload["runs"]) == 1
     assert board_payload["runs"][0]["effort"]["active_compute_ms"] == 28_900_000
     assert board_payload["runs"][0]["effort"]["excluded_non_active_ms"] == 2_100_000
+
+
+def test_excluded_exceeds_wall_without_active_ratio_over_1_and_nan_overhead_fail_closed() -> None:
+    # 1. excluded_non_active_ms > duration_ms MUST fail closed even when active_compute_ms is omitted.
+    with pytest.raises(ValueError, match="excluded_non_active_ms cannot exceed"):
+        eb.normalize_benchmark_experiment_board_row(
+            _make_row(
+                "bad-excluded-only",
+                effort={
+                    "duration_ms": 1_000,
+                    "excluded_non_active_ms": 2_000,
+                },
+            )
+        )
+
+    # 2. Control-plane overhead ratios > 1.0 (e.g. percentage 5.0 instead of 0.05) MUST fail closed.
+    for field in eb.CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS:
+        with pytest.raises(ValueError, match="must be <= 1.0"):
+            eb.normalize_benchmark_experiment_board_row(
+                _make_row(
+                    f"bad-over-1-{field}",
+                    effort={field: 1.01},
+                )
+            )
+        # Boundary 1.0 itself is valid (100% overhead) and fails the <5% gate.
+        row_at_1 = eb.normalize_benchmark_experiment_board_row(
+            _make_row(f"ok-at-1-{field}", effort={field: 1.0})
+        )
+        assert row_at_1["effort"][field] == pytest.approx(1.0)
+
+    # 3. Raw NaN overhead in aggregate_selected_effort MUST NOT flip under_5pct to True (Python max([0.01, nan])==0.01).
+    rows_with_nan = [
+        _make_row("valid-row", effort={"control_plane_wall_overhead_ratio": 0.01}),
+        _make_row("nan-row", effort={"control_plane_wall_overhead_ratio": float("nan")}),
+    ]
+    agg = aggregate_selected_effort(rows_with_nan)
+    assert agg["control_plane_wall_overhead_ratio"]["denominator"] == 1
+    assert agg["control_plane_wall_overhead_ratio"]["under_5pct"] is None
