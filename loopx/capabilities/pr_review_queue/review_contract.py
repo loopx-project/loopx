@@ -32,6 +32,46 @@ from .visual_assessment import VISUAL_ASSESSMENT
 # Increment when review requirements change without changing the packet shape.
 REVIEW_POLICY_REVISION = 29
 
+TEST_OR_EXAMPLE_DIR_SEGMENTS = frozenset({
+    "examples",
+    "fixtures",
+    "test",
+    "tests",
+    "__tests__",
+    "spec",
+    "specs",
+    "smoke",
+})
+TEST_FILE_SUFFIXES = (
+    "_test.py",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.jsx",
+    ".test.mjs",
+    ".test.cjs",
+    ".spec.ts",
+    ".spec.tsx",
+    ".spec.js",
+    ".spec.jsx",
+    ".spec.mjs",
+    ".spec.cjs",
+)
+
+
+def is_test_or_example_path(path: str) -> bool:
+    """Return True for top-level or nested repository test/example files without altering risk area."""
+    normalized = path.replace("\\", "/").strip("/")
+    if not normalized:
+        return False
+    parts = [part.lower() for part in normalized.split("/") if part]
+    if any(segment in TEST_OR_EXAMPLE_DIR_SEGMENTS for segment in parts[:-1]):
+        return True
+    name = parts[-1]
+    return (name.startswith("test_") and name.endswith(".py")) or name.endswith(
+        TEST_FILE_SUFFIXES
+    )
+
 # Agent-consumed prose is observable behavior even when JSON shape is stable.
 # Reuse the existing semantic verdicts; this is evidence within the same review.
 DECISION_TEXT_ASSESSMENT: dict[str, Any] = {
@@ -1590,11 +1630,59 @@ def build_review_plan(
     behavioral_policy_change = "behavioral_policy" in area_classes
     behavior_bearing_change = code_change or behavioral_policy_change
     docs_only = bool(areas) and areas <= {"public_docs", "public_entry_or_policy"}
-    touches_test_or_example = "test_or_example" in area_classes
-    smoke_or_example_only = touches_test_or_example and not (
-        code_change or behavioral_policy_change
+    raw_test_count = item.get("test_or_example_file_count")
+    raw_non_test_count = item.get("non_test_file_count")
+    explicit_test_count = (
+        raw_test_count
+        if isinstance(raw_test_count, int) and not isinstance(raw_test_count, bool) and raw_test_count >= 0
+        else None
     )
-    mixed_test_change = touches_test_or_example and behavior_bearing_change
+    explicit_non_test_count = (
+        raw_non_test_count
+        if isinstance(raw_non_test_count, int)
+        and not isinstance(raw_non_test_count, bool)
+        and raw_non_test_count >= 0
+        else None
+    )
+    raw_key_files = item.get("key_files")
+    key_file_entries = (
+        [
+            entry
+            for entry in raw_key_files
+            if isinstance(entry, Mapping) and isinstance(entry.get("path"), str)
+        ]
+        if isinstance(raw_key_files, Sequence)
+        and not isinstance(raw_key_files, (str, bytes))
+        else []
+    )
+    key_file_test_flags = [
+        entry.get("is_test_or_example") is True
+        for entry in key_file_entries
+    ]
+    touches_test_or_example = (
+        "test_or_example" in area_classes
+        or (explicit_test_count is not None and explicit_test_count > 0)
+        or any(key_file_test_flags)
+    )
+    total_area_files = sum(
+        value
+        for value in _as_mapping(item.get("areas")).values()
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+    )
+    all_files_test_or_example = (
+        explicit_test_count is not None
+        and explicit_test_count > 0
+        and explicit_non_test_count == 0
+    ) or (
+        explicit_test_count is None
+        and bool(key_file_test_flags)
+        and all(key_file_test_flags)
+        and len(key_file_entries) >= total_area_files
+    )
+    smoke_or_example_only = touches_test_or_example and (
+        all_files_test_or_example or not behavior_bearing_change
+    )
+    mixed_test_change = touches_test_or_example and not smoke_or_example_only
     semantic_alignment_required = behavior_bearing_change
     required_evidence = [
         "problem_context",
