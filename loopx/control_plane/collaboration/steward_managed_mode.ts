@@ -338,6 +338,28 @@ function admitReportTimeoutRecovery(params: JsonObject, request: JsonObject, ses
 }
 
 /** A native refusal before execution can owe governance, never a business replay. */
+function preExecutionTurnStartHookOnlyStateWrite(result: JsonObject, effects: JsonObject): boolean {
+  if (effects.state_written !== true || result.agent_selection != null) return false;
+  const raw = result.turn_start_capability_hook_dispatch;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const dispatch = raw as JsonObject;
+  if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
+      || dispatch.phase !== "turn_start"
+      || dispatch.uncertain_local_effects === true
+      || !Array.isArray(dispatch.results)
+      || dispatch.results.length === 0) {
+    return false;
+  }
+  let sawMutated = false;
+  for (const row of dispatch.results) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+    const mutated = (row as JsonObject).local_private_state_mutated;
+    if (mutated === true) sawMutated = true;
+    else if (mutated !== false) return false;
+  }
+  return sawMutated;
+}
+
 function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, sessionId: unknown): void {
   if (params.report_selection_recovery == null) return;
   if (request.work_kind !== "report")
@@ -360,7 +382,8 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
       || refusal.status_health_ok !== true || refusal.contract_error_count !== 0
       || !(refusal.delivery_preemptions as unknown[]).includes("autonomous_replan")
       || Object.keys(effects).length !== 4
-      || ["host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"].some(key => effects[key] !== false)
+      || ["host_invoked", "quota_spent", "scheduler_acknowledged"].some(key => effects[key] !== false)
+      || (effects.state_written !== false && !preExecutionTurnStartHookOnlyStateWrite(result, effects))
       || proof.generation_present !== false) {
     throw new EffectRuntimeRequestError("report selection recovery requires the original proven pre-execution replan refusal");
   }

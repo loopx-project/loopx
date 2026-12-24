@@ -733,11 +733,41 @@ test("only a proven original pre-execution replan refusal admits one correlated 
     report_todo: {todo_id: request.todo_id, target_key: request.report_window_id,
       claimed_by: "steward", action_kind: "generate_periodic_report", status: "open"}};
   assert.equal(admitStewardManagedTurn(input).observation_only, false);
+  const hookDispatch = {
+    schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+    phase: "turn_start",
+    registered_count: 2,
+    invoked_count: 2,
+    results: [
+      {hook_id: "lark.turn_start_inbox_sync", status: "observed", local_private_state_mutated: true},
+      {hook_id: "verify_tree_packs.turn_context", status: "observed", local_private_state_mutated: false},
+    ],
+  };
+  const hookOnlyRefusal = {
+    ...source,
+    response: {
+      native_loopx: {
+        ...result,
+        effects: {...effects, state_written: true},
+        turn_start_capability_hook_dispatch: hookDispatch,
+      },
+    },
+  };
+  assert.equal(
+    admitStewardManagedTurn({...input, report_selection_recovery: {...proof, original: hookOnlyRefusal}}).observation_only,
+    false,
+  );
   for (const original of [
     {...source, status: "failed"}, {...source, delta_count: 1}, {...source, upstream_turn_id: "actual-model"},
     {...source, session_id: "other"}, {...source, loopx_request: {...request, todo_id: "todo_other"}},
     ...["host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"].flatMap(key => [true, null].map(value =>
       ({...source, response: {native_loopx: {...result, effects: {...effects, [key]: value}}}}))),
+    {...hookOnlyRefusal, response: {native_loopx: {...hookOnlyRefusal.response.native_loopx, effects: {...effects, state_written: null}}}},
+    {...hookOnlyRefusal, response: {native_loopx: {...hookOnlyRefusal.response.native_loopx, effects: {...effects, state_written: true, host_invoked: true}}}},
+    {...hookOnlyRefusal, response: {native_loopx: {...hookOnlyRefusal.response.native_loopx, agent_selection: {host_invoked: false, todo_id: null}}}},
+    {...hookOnlyRefusal, response: {native_loopx: {...hookOnlyRefusal.response.native_loopx, turn_start_capability_hook_dispatch: {...hookDispatch, uncertain_local_effects: true}}}},
+    {...hookOnlyRefusal, response: {native_loopx: {...hookOnlyRefusal.response.native_loopx, turn_start_capability_hook_dispatch: {...hookDispatch, results: [{hook_id: "lark.turn_start_inbox_sync", status: "observed", local_private_state_mutated: false}]}}}},
+    {...hookOnlyRefusal, response: {native_loopx: {...hookOnlyRefusal.response.native_loopx, turn_start_capability_hook_dispatch: {...hookDispatch, results: [{hook_id: "lark.turn_start_inbox_sync", status: "observed", local_private_state_mutated: null}]}}}},
     ...[{state: "unavailable"}, {reason_code: "control_repair"}, {status_health_ok: false}, {contract_error_count: 1},
       {recovery_action: "inspect_original"}, {requested_todo_id: "todo_other"}].map(changed =>
       ({...source, response: {native_loopx: {...result, selection_rejection: {...refusal, ...changed}}}})),
