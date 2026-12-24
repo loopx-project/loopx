@@ -84,6 +84,7 @@ def _ok(registry: Path, runtime: Path, *args: str) -> dict:
 def _fixture(
     tmp_path: Path,
     *,
+    peers: tuple[str, ...] = (),
     provider: str,
     recurring: bool = True,
 ) -> tuple[Path, Path, Path, str, tuple[str, ...]]:
@@ -103,7 +104,7 @@ def _fixture(
         goal_id=GOAL,
         domain="loopx-platform",
         adapter_kind="harness_self_improvement",
-        registered_agents=[AGENT],
+        registered_agents=[AGENT, *peers],
         quota_allowed_slots=None,
     )
     monitor = {
