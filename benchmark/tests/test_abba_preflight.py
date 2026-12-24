@@ -392,3 +392,53 @@ def test_stride_preflight_checks_arm_config_consistency_and_cap() -> None:
     m_under_rec = evaluate_abba_preflight(mismatch_under)
     assert m_under_rec["preflight_passed"] is False
     assert "stride_config_param_mismatch:treatment:8!=4" in m_under_rec["blockers"]
+
+
+def test_formal_auto_fold_blocks_when_checkpoint_tool_schema_sha256_missing_or_invalid(
+    tmp_path: Path,
+) -> None:
+    # 1. Formal auto_fold request with deleted checkpoint.tool_schema_sha256 MUST fail closed.
+    missing_req = _base_request(factor_name="auto_fold")
+    del missing_req["checkpoint"]["tool_schema_sha256"]
+    missing_rec = evaluate_abba_preflight(missing_req)
+    assert missing_rec["preflight_passed"] is False
+    assert missing_rec["launch_recommended"] is False
+    assert missing_rec["formal_claim_eligible"] is False
+    assert "missing_or_invalid_checkpoint_tool_schema_sha256" in missing_rec["blockers"]
+
+    # CLI check must exit non-zero for formal auto_fold missing sealed tool_schema_sha256.
+    req_path = tmp_path / "missing-tool-sha.json"
+    req_path.write_text(json.dumps(missing_req), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_preflight",
+            "check",
+            "--input",
+            str(req_path),
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    cli_out = json.loads(proc.stdout)
+    assert cli_out["launch_recommended"] is False
+    assert "missing_or_invalid_checkpoint_tool_schema_sha256" in cli_out["blockers"]
+
+    # 2. Corrupted (non-hex64) checkpoint.tool_schema_sha256 MUST also fail closed on formal auto_fold.
+    corrupt_req = _base_request(factor_name="auto_fold")
+    corrupt_req["checkpoint"]["tool_schema_sha256"] = "not-a-valid-sha"
+    corrupt_rec = evaluate_abba_preflight(corrupt_req)
+    assert corrupt_rec["preflight_passed"] is False
+    assert "missing_or_invalid_checkpoint_tool_schema_sha256" in corrupt_rec["blockers"]
+
+    # 3. Diagnostic smoke mode remains permitted without sealed tool_schema_sha256 (formal_claim_eligible=False).
+    diag_req = _base_request(factor_name="auto_fold", mode="diagnostic_smoke")
+    del diag_req["checkpoint"]["tool_schema_sha256"]
+    diag_rec = evaluate_abba_preflight(diag_req)
+    assert diag_rec["preflight_passed"] is True
+    assert diag_rec["formal_claim_eligible"] is False

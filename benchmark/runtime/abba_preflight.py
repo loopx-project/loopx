@@ -320,6 +320,7 @@ def _check_factor_specific_readiness(
     factor_params: Mapping[str, Any],
     baseline_arm: Mapping[str, Any] = {},
     treatment_arm: Mapping[str, Any] = {},
+    mode: str = "formal_8h",
 ) -> dict[str, Any]:
     blockers: list[str] = []
     details: dict[str, Any] = {}
@@ -361,6 +362,10 @@ def _check_factor_specific_readiness(
                 blockers.append("missing_resume_tool_schema_sha256")
             elif resume_tool_sha != sealed_tool_sha:
                 blockers.append("tool_schema_drift_detected_before_auto_fold")
+        elif mode == "formal_8h":
+            blockers.append("missing_or_invalid_checkpoint_tool_schema_sha256")
+            if not _is_hex64(resume_tool_sha):
+                blockers.append("missing_resume_tool_schema_sha256")
         details = {
             "fold_watermark_tokens": watermark,
             "resume_context_tokens": resume_ctx,
@@ -504,6 +509,7 @@ def evaluate_abba_preflight(
         factor_params=factor_params,
         baseline_arm=baseline_arm,
         treatment_arm=treatment_arm,
+        mode=mode,
     )
 
     # Gate 4: Pure active compute budget floor.
