@@ -20,6 +20,8 @@ if str(PKG_SRC) not in sys.path:
 from loopx_supermemory import (  # noqa: E402
     PROTOCOL,
     MemoryRecord,
+    Profile,
+    SupermemoryClient,
     SyntheticSupermemoryClient,
     derive_namespace,
     load_profile,
@@ -234,15 +236,19 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
     assert proc_empty.stderr == b""
     assert _assert_turn_memory_recall_contract(json.loads(proc_empty.stdout), "c" * 64) == "empty"
 
-    # Private extension config + local synthetic HTTP transport (no SUPERMEMORY_API_KEY env var)
+    # Private extension config + local synthetic v5 HTTP transport (no SUPERMEMORY_API_KEY env var)
     expected_ns = derive_namespace("goal-s", "inst-1", "agent-1")
     seen_auth: list[str] = []
-    response_payload: object = {"results": []}
+    seen_paths: list[str] = []
+    seen_bodies: list[dict] = []
+    response_payload: object = {"results": [], "searchTime": 1.5}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             seen_auth.append(self.headers.get("Authorization", ""))
-            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen_paths.append(self.path)
+            raw_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen_bodies.append(json.loads(raw_body.decode("utf-8")) if raw_body else {})
             data = json.dumps(response_payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -268,17 +274,29 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
             ),
             encoding="utf-8",
         )
-        # 1) Supported tagged response (using documentId + chunks + echoed containerTag) -> recalled
+        # 1) Valid Supermemory v5 hybrid response (memory + chunk rows) -> recalled & ranked by similarity
         response_payload = {
             "results": [
                 {
-                    "documentId": "doc-1",
-                    "containerTag": expected_ns,
-                    "chunks": [{"content": "hello from private config"}],
-                    "score": 0.95,
+                    "id": "chunk-1",
+                    "chunk": "chunk detail from v5 hybrid search",
+                    "similarity": 0.82,
+                    "isLatest": True,
+                    "isInference": False,
                     "metadata": {"revision": 1},
-                }
-            ]
+                    "system": {"updatedAt": "2026-12-24T00:00:00Z"},
+                },
+                {
+                    "id": "mem-1",
+                    "memory": "hello from private v5 namespace config",
+                    "similarity": 0.95,
+                    "isLatest": True,
+                    "isInference": True,
+                    "metadata": {"revision": 2},
+                    "system": {"updatedAt": "2026-12-24T01:00:00Z"},
+                },
+            ],
+            "searchTime": 4.2,
         }
         proc_ok = subprocess.run(
             [sys.executable, "-m", "loopx_supermemory.provider"],
@@ -289,19 +307,53 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
         )
         parsed = json.loads(proc_ok.stdout)
         assert _assert_turn_memory_recall_contract(parsed, "c" * 64) == "recalled"
-        assert parsed["items"][0]["text"] == "hello from private config"
+        assert [it["text"] for it in parsed["items"]] == [
+            "hello from private v5 namespace config",
+            "chunk detail from v5 hybrid search",
+        ]
         assert seen_auth == ["Bearer synthetic-private-key"]
+        assert seen_paths == [f"/ns/{expected_ns}/search"]
+        assert seen_bodies == [{"query": "hello", "searchMode": "hybrid", "limit": 5}]
+        assert "containerTag" not in seen_bodies[0] and "q" not in seen_bodies[0]
 
-        # 2) Mismatched containerTag -> cross-scope rejected as empty
+        # 2) Forgotten / non-latest v5 row (isLatest=False) -> suppressed immediately as retired
         response_payload = {
             "results": [
                 {
-                    "documentId": "doc-other",
-                    "containerTag": "lx-sm-other-goal",
-                    "content": "should not leak",
-                    "score": 0.99,
+                    "id": "mem-forgotten",
+                    "memory": "obsolete preference that was forgotten",
+                    "similarity": 0.99,
+                    "isLatest": False,
+                    "isInference": True,
+                    "metadata": {},
+                    "system": {"updatedAt": "2026-12-24T01:00:00Z"},
                 }
-            ]
+            ],
+            "searchTime": 1.1,
+        }
+        proc_forgotten = subprocess.run(
+            [sys.executable, "-m", "loopx_supermemory.provider"],
+            input=req_bytes,
+            capture_output=True,
+            env=base_env,
+            check=True,
+        )
+        assert _assert_turn_memory_recall_contract(json.loads(proc_forgotten.stdout), "c" * 64) == "empty"
+
+        # 3) Defense-in-depth: mismatched explicit namespace/containerTag metadata -> cross-scope dropped
+        response_payload = {
+            "results": [
+                {
+                    "id": "mem-other",
+                    "memory": "should not leak across namespaces",
+                    "similarity": 0.99,
+                    "isLatest": True,
+                    "isInference": True,
+                    "metadata": {"namespace": "lx-sm-other-goal"},
+                    "system": {"updatedAt": "2026-12-24T01:00:00Z"},
+                }
+            ],
+            "searchTime": 1.0,
         }
         proc_cross = subprocess.run(
             [sys.executable, "-m", "loopx_supermemory.provider"],
@@ -312,8 +364,8 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
         )
         assert _assert_turn_memory_recall_contract(json.loads(proc_cross.stdout), "c" * 64) == "empty"
 
-        # 3) Genuine empty results list -> ok:true, empty
-        response_payload = {"results": []}
+        # 4) Genuine empty v5 results list -> ok:true, empty
+        response_payload = {"results": [], "searchTime": 0.8}
         proc_zero = subprocess.run(
             [sys.executable, "-m", "loopx_supermemory.provider"],
             input=req_bytes,
@@ -323,32 +375,57 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
         )
         assert _assert_turn_memory_recall_contract(json.loads(proc_zero.stdout), "c" * 64) == "empty"
 
-        # 4) Untagged v3 results (no per-row containerTag) -> fail closed (ok:false, exit 1)
+        # 5) Legacy v3 payload (documentId + containerTag + chunks, missing v5 required fields) -> fail closed
         response_payload = {
             "results": [
                 {
-                    "documentId": "doc-untagged",
-                    "chunks": [{"content": "unverifiable scope row"}],
-                    "content": "unverifiable scope row",
+                    "documentId": "doc-legacy-v3",
+                    "containerTag": expected_ns,
+                    "chunks": [{"content": "legacy v3 row"}],
                     "score": 0.95,
                 }
             ]
         }
-        proc_untagged = subprocess.run(
+        proc_legacy = subprocess.run(
             [sys.executable, "-m", "loopx_supermemory.provider"],
             input=req_bytes,
             capture_output=True,
             env=base_env,
             check=False,
         )
-        assert proc_untagged.returncode == 1
-        assert json.loads(proc_untagged.stdout) == {"ok": False}
+        assert proc_legacy.returncode == 1
+        assert json.loads(proc_legacy.stdout) == {"ok": False}
 
-        # 5) Malformed / application-error HTTP 200 payloads -> fail closed (ok:false, exit 1)
+        # 6) Malformed / application-error HTTP 200 payloads -> fail closed (ok:false, exit 1)
         for bad_payload in (
             {"results": None},
             {"error": "backend unavailable"},
             {},
+            {
+                "results": [
+                    {
+                        "id": "bad-sim",
+                        "memory": "out of range similarity",
+                        "similarity": 1.5,
+                        "isLatest": True,
+                        "isInference": True,
+                        "metadata": {},
+                        "system": {"updatedAt": "2026-12-24T01:00:00Z"},
+                    }
+                ]
+            },
+            {
+                "results": [
+                    {
+                        "id": "missing-system",
+                        "memory": "no system updatedAt",
+                        "similarity": 0.8,
+                        "isLatest": True,
+                        "isInference": True,
+                        "metadata": {},
+                    }
+                ]
+            },
         ):
             response_payload = bad_payload
             proc_bad = subprocess.run(
@@ -365,6 +442,21 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
         server.server_close()
 
 
+def test_v5_namespace_validation_rejects_unsafe_paths() -> None:
+    bad_profile = Profile(
+        goal_id="g1",
+        goal_instance_id="i1",
+        agent_id="a1",
+        namespace="../traversal",
+        endpoint="http://127.0.0.1:9",
+        api_key_env="SUPERMEMORY_API_KEY",
+        private_api_key="k",
+    )
+    client = SupermemoryClient(bad_profile, deadline=9999999999.0)
+    with pytest.raises(ValueError, match="namespace"):
+        client.recall("hello")
+
+
 def test_capture_refuses_writes_in_phase1_recall_only_mode(tmp_path: Path) -> None:
     res = run(_req("capture", goal_id="goal-1", agent_id="agent-1"), directory=tmp_path)
     assert res["ok"] is True
@@ -376,6 +468,7 @@ def test_doctor_is_read_only_and_has_no_duplicate_import_warning() -> None:
     doc = doctor_report()
     assert doc["ok"] is True
     assert doc["protocol"] == PROTOCOL
+    assert doc["api_version"] == "v5"
     assert doc["mode"] == "recall_only"
     assert doc["network_checked"] is False
 
