@@ -5,6 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
@@ -2095,6 +2097,81 @@ test('pre-scan ignores non-admitted Goal-bound thread failures so admitted non-G
   }
 });
 
+for (const size of [128, 1024]) {
+  test(`quiescent ticks skip collection snapshots with ${size} bindings and detect equal-size changes`, async () => {
+    const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+    try {
+      await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Local' });
+      const binding = {
+        goalId: 'example', goalInstanceId: 'one', permission: 'read_only', workspace: h.workdir,
+        goalAgentId: 'codex', managedAgentId: null,
+      };
+      writeFileSync(join(h.dataDir, 'loopx-threads.json'), JSON.stringify(
+        Object.fromEntries(Array.from({ length: size }, (_, i) => [`bound-${i}`, binding])),
+      ));
+      const loopx = new LoopxService({
+        dataDir: h.dataDir, dirs: h.manager.dirs, adapters: new Map([['codex', h.adapter]]),
+        cli: { command: [process.execPath, join(import.meta.dirname, 'fixtures/fake-loopx.mjs')] },
+      });
+      loopx.attach(h.manager);
+      h.manager.loopx = loopx;
+      assert.equal(loopx.bindings.entries().length, size);
+      const tick = () => h.ledger.supervision.tick(h.now());
+      await tick();
+      await tick();
+      const reads = { bindings: 0, approvals: 0, inputs: 0, roots: 0, scans: 0 };
+      const entries = loopx.bindings.entries.bind(loopx.bindings);
+      const approvals = h.manager.listPendingApprovals.bind(h.manager);
+      const inputs = h.manager.inputs.listPending.bind(h.manager.inputs);
+      const roots = h.manager.dirs.roots.bind(h.manager.dirs);
+      const threads = h.manager.listThreads.bind(h.manager);
+      loopx.bindings.entries = () => {
+        const snapshot = entries();
+        reads.bindings += snapshot.length;
+        return snapshot;
+      };
+      h.manager.listPendingApprovals = () => { reads.approvals++; return approvals(); };
+      h.manager.inputs.listPending = () => { reads.inputs++; return inputs(); };
+      h.manager.dirs.roots = () => { reads.roots++; return roots(); };
+      h.manager.listThreads = (...args) => { reads.scans++; return threads(...args); };
+      for (let i = 0; i < 10; i++) await tick();
+      assert.deepEqual(reads, { bindings: 0, approvals: 0, inputs: 0, roots: 0, scans: 0 });
+
+      const wakeOnce = async () => {
+        const before = reads.scans;
+        await tick();
+        assert.equal(reads.scans, before + 1);
+        await tick();
+        assert.equal(reads.scans, before + 1);
+      };
+      loopx.bindings.update('bound-0', { goalInstanceId: 'two' });
+      await wakeOnce();
+      loopx.bindings.update('bound-0', { permission: 'workspace_auto' });
+      await wakeOnce();
+      const extra = join(h.dir, 'extra');
+      mkdirSync(extra);
+      const undo = h.manager.dirs.add(extra);
+      await wakeOnce();
+      undo();
+      await wakeOnce();
+      h.manager.dirs.add(extra);
+      await wakeOnce();
+      h.manager.dirs.remove(extra);
+      await wakeOnce();
+      const writer = new DatabaseSync(join(h.dataDir, 'hub.db'));
+      try {
+        writer.exec("INSERT INTO hub_settings (key, value) VALUES ('external-test', 'true')");
+      } finally {
+        writer.close();
+      }
+      await wakeOnce();
+    } finally {
+      h.manager.loopx = null;
+      await h.cleanup();
+    }
+  });
+}
+
 test('quiescent local supervision tick short-circuits in O(1) until DB state or due retry changes', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: false });
   try {
@@ -2174,6 +2251,45 @@ test('quiescent local supervision tick short-circuits in O(1) until DB state or 
     assert.equal(triggered.retriesTriggered, 1);
     assert.ok(listThreadsCalls >= 1);
   } finally {
+    await h.cleanup();
+  }
+});
+
+test('an external reopen during a scan is processed on the next tick exactly once', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  const writer = new DatabaseSync(join(h.dataDir, 'hub.db'));
+  try {
+    await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Local' });
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: { text: '<closeout status="done">\ndid: Fixed bug\nverified: unit tests pass\n</closeout>' },
+      });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Worker', objective: 'fix bug', cwd: h.workdir, readonly: true }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    const setDone = writer.prepare('UPDATE threads SET done_at = ? WHERE id = ?');
+    setDone.run(new Date(h.now()).toISOString(), task.threadId!);
+    const list = h.manager.listThreads.bind(h.manager);
+    let scans = 0;
+    h.manager.listThreads = (...args) => {
+      const rows = list(...args);
+      // The scan already captured the closed thread. No further writes will wake the ledger.
+      if (++scans === 1) setDone.run(null, task.threadId!);
+      return rows;
+    };
+
+    const tick = () => h.ledger.supervision.tick(h.now());
+    assert.equal((await tick()).closeoutsParsed, 0);
+    assert.equal((await tick()).closeoutsParsed, 1);
+    assert.equal((await tick()).closeoutsParsed, 0);
+    assert.equal(scans, 2);
+  } finally {
+    writer.close();
     await h.cleanup();
   }
 });

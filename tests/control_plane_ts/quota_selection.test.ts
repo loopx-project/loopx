@@ -605,3 +605,30 @@ test("non-preemptive private monitors do not block urgent polls, overdue catch-u
     assert.equal(ids((monitorOnly.lanes as JsonObject).monitor_due_items)[0], "restricted_p0");
   }
 });
+
+test("a peer's previous check cannot hide a missed cycle or interrupt local work", () => {
+  const due = "2026-01-01T00:00:00Z", dueAt = Date.parse(due) / 1000;
+  const monitor = (id: string, claim: string, watch: boolean, checked?: string) =>
+    row(id, {task_class: "continuous_monitor", claim, watch_only: watch, priority: 2,
+      due_at: dueAt, expires_at: null, payload: {todo_id: id, next_due_at: due, last_checked_at: checked ?? null}});
+  const local = Array.from({length: 9}, (_, i) => monitor("local-" + i, "agent-a", i < 5));
+  const prior = "2025-12-31T23:59:59Z";
+  const current = {agent_id: "agent-b", todo_id: "peer", generated_at: due};
+  for (const [priority, repeat, catchUp] of [[0, true, false], [1, false, false], [1, true, true]] as const) {
+    const work = row("work", {claim: "agent-a", priority, due_at: null, expires_at: null});
+    for (const [checked, checks, stale] of [
+      [prior, [{...current, agent_id: "agent-a"}], true],
+      [prior, [current], false],
+      [due, [], false],
+    ] as const) {
+      const items = [work, ...local, monitor("peer", "agent-b", true, checked)];
+      const history = {checks, ...(repeat ? {previous_delivery_todo_id: "work", delivered_at: due} : {})};
+      const result = projectQuotaSelection(request(items, {monitor_history: history}), dueAt + 172800);
+      const lanes = result.lanes as JsonObject, visibility = result.claim_visibility as JsonObject;
+      assert.deepEqual(ids(lanes.monitor_due_items), ids(local.map(item => item.payload)));
+      assert.equal((lanes.watch_only_monitor_due_items as JsonObject[]).length, 5);
+      assert.equal((visibility.overdue_monitor_turn as JsonObject | undefined)?.todo_id, catchUp ? "local-5" : undefined);
+      assert.equal((visibility.stale_peer_watches as JsonObject | undefined)?.count, stale ? 1 : undefined);
+    }
+  }
+});

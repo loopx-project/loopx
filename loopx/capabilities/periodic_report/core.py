@@ -8,11 +8,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ...public_safe_text import PUBLIC_SAFE_SLUG_PATTERN
+from .contract import TRIGGER_DECISION_SCHEMA
 
 
 REQUEST_SCHEMA = "periodic_report_run_request_v0"
 RUN_SCHEMA = "periodic_report_v0"
-TRIGGER_DECISION_SCHEMA = "periodic_report_trigger_decision_v0"
 
 _SOURCE_STATUSES = {"complete", "partial", "failed", "unknown"}
 _ARTIFACT_STATUSES = {"pending", "rendered", "failed", "unknown"}

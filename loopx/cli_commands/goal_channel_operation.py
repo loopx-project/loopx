@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import tempfile
 from collections.abc import Callable, Mapping
@@ -11,31 +12,74 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
-from ..control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
-from ..chat.actions import ChatActionService
-from ..control_plane.collaboration.operation_delivery_journal import (
-    OperationDeliveryJournal, OperationDeliveryJournalRouteConflict, OperationDeliveryJournalUnavailable,
-)
-from ..control_plane.effect_runtime import (
-    EffectRuntimeConflict,
-    EffectRuntimeRejected,
-    effect_runtime_result,
-)
-from ..extensions.lark.goal_channel import (
-    default_goal_channel_target_path,
-    deliver_goal_channel_operation_card,
-    goal_channel_target_for_name,
-    read_goal_channel_binding,
-    read_goal_channel_targets,
-)
-from ..extensions.lark.goal_channel_contracts import binding_for_goal, operation_packet
-from ..extensions.lark.goal_channel_message_delivery import (
-    GoalChannelDeliveryStageError,
-)
-from ..extensions.lark.goal_channel_operation import (
-    OperationExecutorDriftError,
-    confirmed_operation_executor,
-)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ActionConflictError": ("..control_plane.collaboration.action_store", "ActionConflictError"),
+    "ChatActionStore": ("..control_plane.collaboration.action_store", "ChatActionStore"),
+    "ChatActionService": ("..chat.actions", "ChatActionService"),
+    "OperationDeliveryJournal": (
+        "..control_plane.collaboration.operation_delivery_journal",
+        "OperationDeliveryJournal",
+    ),
+    "OperationDeliveryJournalRouteConflict": (
+        "..control_plane.collaboration.operation_delivery_journal",
+        "OperationDeliveryJournalRouteConflict",
+    ),
+    "OperationDeliveryJournalUnavailable": (
+        "..control_plane.collaboration.operation_delivery_journal",
+        "OperationDeliveryJournalUnavailable",
+    ),
+    "EffectRuntimeConflict": ("..control_plane.effect_runtime", "EffectRuntimeConflict"),
+    "EffectRuntimeRejected": ("..control_plane.effect_runtime", "EffectRuntimeRejected"),
+    "effect_runtime_result": ("..control_plane.effect_runtime", "effect_runtime_result"),
+    "default_goal_channel_target_path": (
+        "..extensions.lark.goal_channel",
+        "default_goal_channel_target_path",
+    ),
+    "deliver_goal_channel_operation_card": (
+        "..extensions.lark.goal_channel",
+        "deliver_goal_channel_operation_card",
+    ),
+    "goal_channel_target_for_name": (
+        "..extensions.lark.goal_channel",
+        "goal_channel_target_for_name",
+    ),
+    "read_goal_channel_binding": (
+        "..extensions.lark.goal_channel",
+        "read_goal_channel_binding",
+    ),
+    "read_goal_channel_targets": (
+        "..extensions.lark.goal_channel",
+        "read_goal_channel_targets",
+    ),
+    "binding_for_goal": ("..extensions.lark.goal_channel_contracts", "binding_for_goal"),
+    "operation_packet": ("..extensions.lark.goal_channel_contracts", "operation_packet"),
+    "GoalChannelDeliveryStageError": (
+        "..extensions.lark.goal_channel_message_delivery",
+        "GoalChannelDeliveryStageError",
+    ),
+    "OperationExecutorDriftError": (
+        "..extensions.lark.goal_channel_operation",
+        "OperationExecutorDriftError",
+    ),
+    "confirmed_operation_executor": (
+        "..extensions.lark.goal_channel_operation",
+        "confirmed_operation_executor",
+    ),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,7 +264,7 @@ def _operation_target_path(
         if request.command is _GoalChannelOperationCommand.PREPARE
         else context.source_runtime_root
     )
-    return default_goal_channel_target_path(runtime_root)
+    return _lazy("default_goal_channel_target_path")(runtime_root)
 
 
 def _operation_error_packet(
@@ -232,7 +276,7 @@ def _operation_error_packet(
     failure_stage: str | None = None,
     details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    packet = operation_packet(
+    packet = _lazy("operation_packet")(
         ok=False,
         goal_id=request.goal_id,
         operation=request.command.value.replace("-", "_"),
@@ -287,7 +331,7 @@ def run_goal_channel_operation(
             # outcome files or canonical operation state. Never promote an
             # environment id, --thread-id or a local "verified" flag to identity.
             try:
-                effect_runtime_result(
+                _lazy("effect_runtime_result")(
                     "operation.agent_handoff.actor",
                     {
                         "requested": {
@@ -298,7 +342,7 @@ def run_goal_channel_operation(
                         },
                     },
                 )
-            except (EffectRuntimeConflict, EffectRuntimeRejected) as exc:
+            except (_lazy("EffectRuntimeConflict"), _lazy("EffectRuntimeRejected")) as exc:
                 return _operation_error_packet(
                     request=request,
                     blocker=exc.diagnostic_code,
@@ -307,19 +351,19 @@ def run_goal_channel_operation(
                 )
             # An unexpected success from a mismatched/older runtime still may
             # not bypass this adapter's missing authenticated transport.
-            raise ActionConflictError("no authenticated host transport is connected")
+            raise _lazy("ActionConflictError")("no authenticated host transport is connected")
         target_path = _operation_target_path(request, context)
         binding = (
-            binding_for_goal(
-                read_goal_channel_binding(context.binding_path),
+            _lazy("binding_for_goal")(
+                _lazy("read_goal_channel_binding")(context.binding_path),
                 request.goal_id,
             )
             or {}
         )
         target_name = str(binding.get("target_ref") or "")
         provider_target = (
-            goal_channel_target_for_name(
-                read_goal_channel_targets(target_path),
+            _lazy("goal_channel_target_for_name")(
+                _lazy("read_goal_channel_targets")(target_path),
                 target_name,
             )
             if target_name
@@ -342,7 +386,7 @@ def run_goal_channel_operation(
                 request_path=request.request_path,
                 execute=request.execute,
             )
-        return deliver_goal_channel_operation_card(
+        return _lazy("deliver_goal_channel_operation_card")(
             proposal_id=request.proposal_id,
             action_store_root=context.source_runtime_root / "chat" / "actions",
             runtime_root=context.source_runtime_root,
@@ -351,7 +395,7 @@ def run_goal_channel_operation(
             expected_goal_id=request.goal_id,
             execute=request.execute,
         )
-    except OperationExecutorDriftError as exc:
+    except _lazy("OperationExecutorDriftError") as exc:
         return _operation_error_packet(
             request=request,
             blocker=exc.blocker,
@@ -360,7 +404,7 @@ def run_goal_channel_operation(
             failure_stage=exc.failure_stage,
             details=exc.details,
         )
-    except GoalChannelDeliveryStageError as exc:
+    except _lazy("GoalChannelDeliveryStageError") as exc:
         outcome = exc.external_write_performed
         return _operation_error_packet(
             request=request,
@@ -373,15 +417,15 @@ def run_goal_channel_operation(
                 {"external_write_outcome": "unknown"} if outcome is None else None
             ),
         )
-    except ActionConflictError as exc:
+    except _lazy("ActionConflictError") as exc:
         return _operation_error_packet(
             request=request,
             blocker="operation_handoff_conflict",
             summary=str(exc),
         )
-    except OperationDeliveryJournalRouteConflict as exc:
+    except _lazy("OperationDeliveryJournalRouteConflict") as exc:
         return _operation_error_packet(request=request, blocker=exc.blocker, summary=str(exc))
-    except OperationDeliveryJournalUnavailable as exc:
+    except _lazy("OperationDeliveryJournalUnavailable") as exc:
         return _operation_error_packet(request=request, blocker="invalid_configuration", summary=str(exc))
     except ValueError as exc:
         # Keep the compatibility blocker, but never discard the real reason the
@@ -421,12 +465,15 @@ def _prepare_goal_channel_operation(
     parameters = {**request, "goal_id": goal_id, "agent_id": agent_id}
     if isinstance(parameters.get("executor"), Mapping):
         # Reject executor drift before a durable proposal or idempotency row exists.
-        confirmed_operation_executor(
+        _lazy("confirmed_operation_executor")(
             parameters, runtime_root, executor_binding_resolver
         )
 
-    def preview(store: ChatActionStore) -> dict[str, Any]:
-        return ChatActionService(
+    action_store_cls = _lazy("ChatActionStore")
+    action_service_cls = _lazy("ChatActionService")
+
+    def preview(store: Any) -> dict[str, Any]:
+        return action_service_cls(
             store=store,
             registry_path=registry_path,
         ).preview(
@@ -440,7 +487,7 @@ def _prepare_goal_channel_operation(
         )
 
     if execute:
-        store = ChatActionStore.for_runtime(runtime_root)
+        store = action_store_cls.for_runtime(runtime_root)
         proposal = preview(store)
         readback = store.load(str(proposal["proposal_id"]))
         readback_verified = bool(
@@ -451,14 +498,14 @@ def _prepare_goal_channel_operation(
         if not readback_verified:
             raise ValueError("operation proposal durable readback did not match")
     else:
-        OperationDeliveryJournal(runtime_root).preflight()
+        _lazy("OperationDeliveryJournal")(runtime_root).preflight()
         with tempfile.TemporaryDirectory(prefix="loopx-operation-preview-") as root:
-            proposal = preview(ChatActionStore(Path(root) / "actions"))
+            proposal = preview(action_store_cls(Path(root) / "actions"))
         readback_verified = False
     operation = proposal.get("operation")
     if not isinstance(operation, Mapping):
         raise ValueError("operation preview did not produce a canonical envelope")
-    return operation_packet(
+    return _lazy("operation_packet")(
         ok=True,
         goal_id=goal_id,
         operation="prepare_operation",

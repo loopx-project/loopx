@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result, source_number_tokens
+from ..effect_runtime import EffectRuntimeResponseAmbiguous, effect_runtime_result, source_number_tokens
 
 
 TURN_JOURNAL_INTERPRETATION_REQUEST_SCHEMA_VERSION = (
@@ -215,11 +215,21 @@ def write_turn_journal(
         request["source_number_tokens"] = tokens
     if source_admission is not None:
         request["source_admission"] = dict(source_admission)
-    payload = effect_runtime_result(
-        "turn_journal.write",
-        request,
-        retry_safe=True,
-    )
+    try:
+        payload = effect_runtime_result("turn_journal.write", request, retry_safe=True)
+    except EffectRuntimeResponseAmbiguous as lost:
+        # A source-admission token is single use. Never re-submit it, nor
+        # repeat the mutation or infer success from an earlier checkpoint.
+        if source_admission is not None:
+            raise
+        try:
+            payload = effect_runtime_result("turn_journal.confirm", request, retry_safe=False)
+        except (OSError, RuntimeError, ValueError) as failure:
+            raise lost from failure
+        if (not isinstance(payload, dict) or payload.get("ok") is not True
+                or payload.get("appended") is not False or payload.get("replayed") is not True
+                or not isinstance(payload.get("operation_id"), str)):
+            raise
     if (
         not isinstance(payload, dict)
         or payload.get("ok") is not True

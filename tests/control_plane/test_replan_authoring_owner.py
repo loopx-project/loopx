@@ -176,7 +176,12 @@ def test_full_delta_and_missing_baseline_keep_the_exact_authoring():
     before = shared_packet(source)
     source["replan_action_packet"]["uncovered_frontier"] = ["New evidence to assess"]
     after = shared_packet(source)
-    scope = dict(goal_id="fixture", agent_id="worker", session_id="session", context_epoch="one")
+    scope = dict(
+        goal_id=source["goal_id"],
+        agent_id=source["agent_identity"]["agent_id"],
+        session_id="session",
+        context_epoch="one",
+    )
     baseline = prepare_context_delivery(before, scope=scope, capture_id="one", surface="quota_packet")
     full = prepare_context_delivery(after, scope=scope, capture_id="two", surface="quota_packet")
     delta = prepare_context_delivery(after, scope=scope, capture_id="two", surface="quota_packet",

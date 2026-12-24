@@ -1,6 +1,6 @@
 import {executionHolds} from "../work_items/execution_preparation.ts";
 import {COORDINATION_STATE_CONTRACT} from "../coordination/coordination_state_contract.generated.ts";
-import {decodeTodoReadSource, readAgent, readExcludedAgents, readCapabilities, readResume,
+import {decodeTodoReadSource, isGlobalGateEnabled, readAgent, readExcludedAgents, readCapabilities, readResume,
   pythonFieldText, pythonFieldIsInteger, pythonFieldIsList, pythonFieldInteger, writeScopes, readScope, readScopes, taskClass} from "./read_codec.ts";
 import {nativeProfilePreference, quotaProfilePreference} from "./profile_ranking.ts";
 import {readTodoPriority, todoPriorityRank} from "./priority.ts";
@@ -310,13 +310,13 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
       const counts = new Map<string, number>();
       for (const row of source) if (row.claim) counts.set(row.claim, (counts.get(row.claim) ?? 0) + 1);
       const stale = source.filter(row => row.claim && row.claim !== agent && counts.get(row.claim) === 1 &&
-        row.taskClass === "continuous_monitor" && row.actionable && row.watchOnly && row.due && needsCheck(row) &&
-        row.payload.todo_id && !row.payload.last_checked_at);
+        row.taskClass === "continuous_monitor" && row.actionable && row.watchOnly && row.due &&
+        row.payload.todo_id && needsCheck(row));
       if (stale.length) claimVisibility.stale_peer_watches = {
         count: stale.length, items: stale.slice(0, diagnostic).map(row => ({
           claimed_by: row.claim, todo_id: row.payload.todo_id, next_due_at: row.payload.next_due_at,
         })),
-        action: "Verify peer readiness. Its only claimed watch is overdue with no recorded check.",
+        action: "Verify peer readiness. Its only claimed watch is overdue with no recorded check since it became due.",
       };
     }
     const completeCount = claimedAdvancementCountFromIndex(request.frontier_revision_index, agent);
@@ -752,7 +752,7 @@ export function materializeQuotaRow(item: JsonObject, profile: JsonObject | null
       address === null ? pythonFieldText(item, "todo_id") : ""],
     claim: readAgent(item.claimed_by), bound: readAgent(item.bound_agent), blocks: readAgent(item.blocks_agent),
     excluded: readExcludedAgents(item.excluded_agents),
-    global: item.global_gate === true || ["1", "true", "yes", "y", "global_gate", "global-gate"].includes(text("global_gate").toLowerCase()),
+    global: isGlobalGateEnabled(item.global_gate),
     gate, removed: removedTodoContinuationPolicy(text("removed_continuation_policy")) !== null ||
       removedTodoContinuationPolicy(text("continuation_policy")) !== null,
     actionable: item.done !== true && (!status || status === "open") &&

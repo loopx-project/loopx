@@ -264,6 +264,32 @@ def test_status_inspects_members_and_boundary_at_the_same_revision(tmp_path: Pat
     assert any("registry boundary: shared_local_registry" in c for c in second["contract"]["checks"])
 
 
+def test_history_batches_digest_without_changing_physical_rows(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from loopx.control_plane.runtime import run_index_source as source
+
+    path = tmp_path / "index.jsonl"
+    rows = [json.dumps({"generated_at": str(i), "text": "x" * 4096}).encode() for i in range(600)]
+    rows.insert(300, json.dumps({"generated_at": "large", "text": "大" * 400_000}, ensure_ascii=False).encode())
+    # Overlay the first row after several batches, with blank and damaged rows
+    # in the source and no final newline. All bytes belong to the snapshot.
+    raw = b"\r\n".join(rows) + b'\n\n\xff\n{\n{"generated_at":"0","note":"last"}'
+    path.write_bytes(raw)
+    digest = Mock(wraps=hashlib.sha256())
+    monkeypatch.setattr(source, "hashlib", Mock(sha256=Mock(return_value=digest)))
+    snapshot = source.read_run_index_snapshot(
+        path, tolerate_undecodable=True, skip_invalid_encoding=False, observe_source_revision=True,
+    )
+
+    assert snapshot.digest == "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert (snapshot.raw_count, snapshot.invalid_count, snapshot.undecodable_count) == (604, 2, 1)
+    assert snapshot.source_revision is not None and not snapshot.rows_preserved
+    assert snapshot.records == [{**json.loads(rows[0]), "note": "last"}, *map(json.loads, rows[1:])]
+    # Bound transitions into the digest provider without a wall-clock threshold.
+    assert 1 < digest.update.call_count < len(rows) // 10
+
+
 def test_status_projects_the_exact_run_index_digest(tmp_path: Path) -> None:
     registry_path, runtime_root = _write_fixture(tmp_path)
     index_path = (
@@ -385,6 +411,7 @@ def test_status_ledger_uses_monitor_observation_facts(
 def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_path, monkeypatch):
     from copy import deepcopy
 
+    from loopx.control_plane.runtime.run_index_source import turn_history_scope
     from loopx.control_plane.work_items import replan_history_codec
     from loopx.control_plane.work_items.replan_context_codec import project_replan_context
 
@@ -410,6 +437,8 @@ def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_p
         return load(index, **kwargs)
 
     def observe(request, **kwargs):
+        if kwargs.get("method") != "work_item.replan_context":
+            return project(request, **kwargs)
         positions.append([row["_source_facts"]["history_position"] for row in request["rows"]
                           if "_source_facts" in row])
         return project(request, **kwargs)
@@ -441,9 +470,23 @@ def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_p
     assert current == context(plain)
     assert context(status, "agent-b")["evidence_count"] == 2
     assert reads == [path] * 3
+    with turn_history_scope():
+        reads.clear()
+        selected = collect_status(
+            registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+            agent_lane_id="agent-a", include_presentation_projections=False,
+        )
+        assert current == context(deepcopy(selected))
+        assert positions[-1] == [3]
+        assert context(selected, "agent-b")["evidence_count"] == 2
+        assert reads == [path]
+        with path.open("a") as stream:
+            stream.write(json.dumps({**rows[0], "generated_at": "2026-09-17T00:01:00Z"}) + "\n")
+        assert context(selected)["evidence_count"] == 3
+        assert reads == [path] * 2
+    # Neither an expired Turn nor a detached status can mask a source change.
+    assert context(selected)["evidence_count"] == 3
     old_ref = current["evidence"][0]["evidence_ref"]
-    with path.open("a") as stream:
-        stream.write(json.dumps({**rows[0], "generated_at": "2026-09-17T00:01:00Z"}) + "\n")
     assert context(status)["evidence_count"] == 3
     assert reads == [path] * 4
     path.write_text("")
@@ -730,3 +773,98 @@ def test_scoped_readiness_rechecks_sources_after_global_gate(tmp_path, monkeypat
     else:
         assert summary["generated_at"] == event["generated_at"]
         assert not summary["json_exists"]
+
+
+def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from loopx.control_plane.runtime import run_index_source as source
+    from loopx.control_plane.work_items import replan_context_codec as codec
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    initialize_canonical_source_fixture(root, goal, state_path=registry.parent.parent / f"{goal}.md")
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    row = {"generated_at": "2026-09-17T00:00:00Z", "agent_id": "agent-a",
+           "classification": "bounded_probe", "progress_observation": {"evidence_ids": ["first"]}}
+    _write_run_index(root, goal, [row, {**row, "health_check": "updated"}])
+    reads = []
+    load = history_module.load_index_snapshot
+    collect = history_module.collect_history
+    projected = []
+
+    def capture_history(**kwargs):
+        result = collect(**kwargs)
+        projected.append(result["runs"])
+        return result
+
+    def count_reads(index, **kwargs):
+        reads.append(index)
+        return load(index, **kwargs)
+
+    captures = []
+    project = codec.ScopedReplanIndex.from_index
+
+    def observe(*args, **kwargs):
+        captures.append(args[1])
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(codec.ScopedReplanIndex, "from_index", staticmethod(observe))
+
+    def read():
+        captures.clear()
+        status = collect_status(
+            registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+            agent_lane_id="agent-a", include_presentation_projections=False,
+        )
+        history = status["run_history"]
+        if not path.exists():
+            assert not hasattr(history, "scoped_index")
+            assert not history["goals"][0]["latest_runs"]
+            return ()
+        if source.turn_history_source.get() is not None:
+            # Selecting work and copying a status must never build a lane archive.
+            assert type(deepcopy(history)) is dict
+            assert not captures
+            invalid = dict(status, run_history=dict(history, ok=False))
+            with pytest.raises(ValueError, match="history source failed"):
+                codec._current_index(invalid, goal, "agent-a")
+        view = codec._current_index(status, goal, "agent-a")
+        assert captures == ["agent-a"]
+        return view.entries
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+    monkeypatch.setattr(history_module, "collect_history", capture_history)
+    with source.turn_history_scope():
+        first = read()
+        assert first[0][1]["health_check"] == "updated"
+        first[0][1]["progress_observation"]["evidence_ids"].append("caller")
+        projected[-1][0]["progress_observation"]["evidence_ids"].append("projection")
+        assert read()[0][1]["progress_observation"]["evidence_ids"] == ["first"]
+        assert reads == [path]
+        # Matching metadata cannot excuse a different digest.
+        revision = source.run_index_source_revision(path)
+        with monkeypatch.context() as same_stat:
+            same_stat.setattr(source, "_run_index_revision", lambda _: revision)
+            # A change between selection and the deferred read must also
+            # invalidate the snapshot, even before another status collection.
+            selected = collect_status(
+                registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+                agent_lane_id="agent-a", include_presentation_projections=False,
+            )
+            path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+            assert codec._current_index(selected, goal, "agent-a") is None
+            assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
+        assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
+        with path.open("ab") as stream:
+            stream.write(b"\xff")
+        with pytest.raises(UnicodeDecodeError):
+            read()
+        path.unlink()
+        assert read() == ()
+        _write_run_index(root, goal, [row])
+        assert len(read()) == 1
+    reads.clear()
+    assert len(read()) == 1
+    assert reads == [path]

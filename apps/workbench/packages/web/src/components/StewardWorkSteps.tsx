@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { shortenPaths } from '../paths';
 import { stepElapsedLabel, workSections, type WorkEntry } from '../timeline';
@@ -57,6 +57,8 @@ export interface StewardWorkStepsProps {
   turnState?: ManagerTurnState;
   startedAt?: string | null;
   endedAt?: string | null;
+  /** Start live turns collapsed to a 3-line newest preview window; clicking expands to a 15-line scrollable timeline. */
+  compactLive?: boolean;
   /** Workspace root paths used to shorten absolute paths like Chat's StepRow. */
   roots?: readonly string[];
   /** Optional host file opener; falls back to copying the path when absent or on error. */
@@ -73,13 +75,54 @@ export function StewardWorkSteps({
   turnState,
   startedAt = null,
   endedAt = null,
+  compactLive = false,
   roots,
   onOpenFile,
 }: StewardWorkStepsProps) {
-  const { open, toggle } = useWorkDisclosure(live);
+  const { open, toggle } = useWorkDisclosure(live, false, false, !compactLive);
   const actions = useMemo(() => workActions(steps), [steps]);
   const panelId = useId();
   const isStopping = stopping || turnState === 'stopping';
+  const hasSteps = steps.length > 0;
+  const isLivePeek = hasSteps && live && compactLive && !open;
+  const isCompactExpanded = hasSteps && live && compactLive && open;
+  const showBody = hasSteps && (open || isLivePeek);
+  const [peekOverflow, setPeekOverflow] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = useRef(open);
+
+  useEffect(() => {
+    const inner = innerRef.current;
+    if (!inner) return;
+    inner.inert = isLivePeek;
+  }, [isLivePeek, showBody]);
+
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!body) {
+      setPeekOverflow(false);
+      return;
+    }
+    if (isLivePeek) {
+      const sync = () => {
+        body.scrollTop = body.scrollHeight;
+        setPeekOverflow(body.scrollHeight - body.clientHeight > 6);
+      };
+      sync();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(sync);
+      observer.observe(body);
+      if (innerRef.current) observer.observe(innerRef.current);
+      return () => observer.disconnect();
+    }
+    setPeekOverflow(false);
+    if (isCompactExpanded && !wasOpen) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }, [isLivePeek, isCompactExpanded, open, steps]);
 
   if (steps.length === 0) {
     const headline = resolveStewardProgressLabel({ statusSteps, workSteps: actions, live, stopping: isStopping, turnState });
@@ -147,9 +190,22 @@ export function StewardWorkSteps({
         <IconChevron size={14} open={open} />
       </button>
 
-      {open ? (
-        <div id={panelId} className="work-body core-work-timeline" data-steward-steps-panel="true">
-          <CoreWorkTimeline steps={steps} live={live} roots={roots} onOpenFile={onOpenFile} />
+      {showBody ? (
+        <div
+          id={panelId}
+          className={`work-body core-work-timeline${isLivePeek ? ' is-compact-preview' : ''}${isCompactExpanded ? ' is-compact-expanded' : ''}`}
+          data-steward-steps-panel={open ? 'true' : undefined}
+          data-steward-live-preview={isLivePeek ? 'true' : undefined}
+          onClick={isLivePeek ? toggle : undefined}
+        >
+          <div
+            ref={bodyRef}
+            className={`core-work-timeline-scroll${isLivePeek && peekOverflow ? ' is-overflow' : ''}`}
+          >
+            <div ref={innerRef} className="core-work-timeline-inner">
+              <CoreWorkTimeline steps={steps} live={live} roots={roots} onOpenFile={onOpenFile} />
+            </div>
+          </div>
         </div>
       ) : null}
     </section>

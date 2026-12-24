@@ -34,6 +34,7 @@ from ..attached_session import (
 from ..capabilities.manager_context.chat_history import StewardPageChanged
 from ..capabilities.manager_runtime import manager_runtime_session_fields
 from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
+from ..capabilities.native_chat.startup_timing import slow_startup
 from ..capabilities.native_chat.conversation_binding_contracts import ProjectStewardPage
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter,
@@ -87,6 +88,7 @@ from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
+    from ..hosts.oar_client import OarHostError
     from ..attached_session import ManagedSessionGoalCommit
     from ..control_plane.collaboration.action_store import ChatActionStore
     from .runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
@@ -108,14 +110,18 @@ OAR_RESUME_CWD_HANDOFF_ACTION = (
 )
 
 
-def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
-    """Return ``(is_resume_cwd_failure, typed_reason)`` from the exception chain."""
+def _oar_host_failure(error: BaseException) -> OarHostError | None:
     from ..hosts.oar_client import OarHostError
 
     # OarChatAdapter preserves the host exception with "raise ... from".
     # Other providers and unrelated exceptions cannot opt into thread reset.
     host = error if isinstance(error, OarHostError) else error.__cause__
-    if not isinstance(host, OarHostError) or host.code not in RESUME_CWD_ERROR_CODES:
+    return host if isinstance(host, OarHostError) else None
+
+
+def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
+    host = _oar_host_failure(error)
+    if host is None or host.code not in RESUME_CWD_ERROR_CODES:
         return False, None
     reason = host.resume_cwd_reason
     if host.code == "oar_resume_cwd_unverified":
@@ -172,6 +178,7 @@ def _can_recover_empty_oar_resume(
                 return False
         return has_prior_upstream_activity(
             controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id, handoff_at=handoff_at,
+            controller=controller, session=saved,
         ) is False
     except Exception:  # noqa: BLE001 - unreadable history cannot authorize a reset.
         return False
@@ -763,6 +770,7 @@ class ChatSessionLifecycleMixin:
                 from .oar_chat_adapter import OarChatAdapter
 
                 return OarChatAdapter.start(
+                    idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                     runtime_id="claude",
                     display_name="Claude Code",
                     work_dir=work_dir,
@@ -774,6 +782,7 @@ class ChatSessionLifecycleMixin:
                     permission_mode="unrestricted_explicit",
                 )
             return ClaudeCodeAdapter.start(
+                idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                 claude_bin=self.claude_bin, work_dir=work_dir, resume_thread_id=resume_thread_id, tool_scope="read_only",
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None)
@@ -791,7 +800,7 @@ class ChatSessionLifecycleMixin:
                 objective=self._session_objective(
                     goal_id=goal_id, objective=objective, project_coordination=project_coordination and not execution_mode),
                 work_dir=work_dir, provider=str(profile["provider"]), model=model, reasoning_effort=reasoning_effort,
-                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 900.0,
+                timeout_sec=self.hard_timeout_sec, idle_timeout_sec=self.idle_timeout_sec,
                 # The adapter replays visible history when opening a fresh native session.
                 history=list(history or []), credential=_runtime.operator_credential_pair(self))
         if agent_id in {"anthropic-api", "openai-api"}:
@@ -846,6 +855,7 @@ class ChatSessionLifecycleMixin:
                     **oar_config,
                 }
             return OarChatAdapter.start(
+                idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                 runtime_id=oar_spec["runtime_id"],
                 display_name=oar_spec["display_name"],
                 work_dir=work_dir,
@@ -1194,6 +1204,7 @@ class ChatSessionLifecycleMixin:
         with self._session_adapter_lock(session_id):
             return self._ensure_adapter_locked(session, work_dir=work_dir, objective=objective)
 
+    @slow_startup("adapter_prepare")
     def _ensure_adapter_locked(
         self,
         session: dict[str, Any],
@@ -1374,13 +1385,9 @@ class ChatSessionLifecycleMixin:
         refresh_oar_model = resume_trusted_steward_oar and model_allocation is not None and not quota_route
         last_model = session.get("agent_model_id")
         requested_model = last_model
-        if refresh_oar_model:
-            # The last observed model is not a session pin.
+        if refresh_oar_model or resume_unrestricted_oar:
+            # A previous observation is not a selection to reapply on resume.
             requested_model = session.get("requested_agent_model_id")
-        elif resume_unrestricted_oar:
-            # A previous handshake may have recorded a provider fallback.
-            # Restore an explicit choice before considering the last observation.
-            requested_model = session.get("requested_agent_model_id") or last_model
         elif session["agent_id"] == "codex":
             # Codex resolves trusted project defaults on resume. Older private
             # project Sessions recorded an observed model without a model choice.
@@ -1666,9 +1673,6 @@ class ChatSessionLifecycleMixin:
                     expected_model = (agent_config or {}).get("model")
                     expected_effort = (agent_config or {}).get("reasoning_effort")
                 observed_settings = self._observed_model_settings(adapter, expected_effort, expected_model)
-                if resume_unrestricted_oar and not expected_model and isinstance(adapter, OarChatAdapter):
-                    # The last observation was a handshake hint, not a session pin.
-                    adapter.requested_model = None
                 if session.get("upstream_mode") == CODEX_GOAL_CHAT_MODE:
                     if not isinstance(adapter, CodexAppServerAdapter):
                         raise CodexChatAgentError("Native Goal continuation requires a Codex adapter.",
@@ -1692,7 +1696,11 @@ class ChatSessionLifecycleMixin:
             if preserve_error:
                 raise
             is_resume_cwd, _reason = _oar_resume_cwd_failure(exc)
-            if is_resume_cwd:
+            host = _oar_host_failure(exc)
+            if host is not None and host.code == "oar_model_confirmation_failed":
+                message = "The executor could not confirm the requested model or reasoning effort. No prompt was sent."
+                gate = {"kind": "host_tool_gate", "summary": message, "next_action": "Retry this conversation."}
+            elif is_resume_cwd:
                 message = OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE
                 gate = {
                     "kind": "host_tool_gate",
