@@ -1518,14 +1518,21 @@
     }
   },
   "rolling_main_context": {
-    "base_main_commit": "84a93b9839e609847af7ca694d0e79ae62417ee3",
-    "base_main_committed_at": "2026-12-03T16:15:00+08:00",
-    "rubric_v1_calibration": {
+    "base_main_commit": "01c5e07b707bed4f7f1ef3396fd7f9d47d18f337",
+    "base_main_committed_at": "2026-12-24T10:15:39+08:00",
+    "latest_published_patch_release": {
+      "version_tag": "v2.4.5",
+      "git_commit": "d5e3479fa6d6c68a538ff6b02253d6659c5184d7",
+      "release_notes_path": "docs/product/releases/v2.4.5.md",
+      "patch_series_range": "v2.4.1..v2.4.5",
+      "claims_net_benchmark_uplift": false,
+      "exact_v245_vs_main_delta_note": "v2.4.5 exact commit (d5e3479fa6d6) and subsequent origin/main (01c5e07b707b, 13 post-tag PRs #12248..#12271 including #12261 back-merge, #12013 recall-only supermemory Phase 1, #12254 chat/server.py extraction, and managed/replan edge fixes) share the identical 57.4 / 66.2 rubric_v1 score; none of the 13 post-tag PRs alter any battleline integer score or lift an anti-bloat cap."
+    },
+    "prior_rolling_snapshot": {
+      "base_main_commit": "84a93b9839e609847af7ca694d0e79ae62417ee3",
+      "base_main_committed_at": "2026-12-03T16:15:00+08:00",
       "a_scale": 53.7,
-      "delta_vs_v240": 1.4,
       "b_scale": 61.8,
-      "b_delta_vs_v240": 1.7,
-      "b_battleline_count": 31,
       "domain_scores": {
         "D1": 54.0,
         "D2": 51.8,
@@ -1535,11 +1542,873 @@
         "D6": 58.3,
         "D7": 48.3,
         "D8": 60.8
+      }
+    },
+    "rubric_v1_calibration": {
+      "a_scale": 57.4,
+      "delta_vs_v240": 5.1,
+      "delta_vs_prior_rolling": 3.7,
+      "b_scale": 66.2,
+      "b_delta_vs_v240": 6.1,
+      "b_delta_vs_prior_rolling": 4.4,
+      "b_battleline_count": 31,
+      "domain_scores": {
+        "D1": 56.7,
+        "D2": 55.7,
+        "D3": 54.6,
+        "D4": 54.3,
+        "D5": 62.8,
+        "D6": 65.0,
+        "D7": 49.7,
+        "D8": 65.2
       },
-      "archived_rubric_v0_reference": {
-        "a_scale": 56.1,
-        "b_scale": 65.4,
-        "b_battleline_count": 30
+      "b_domain_scores": {
+        "D1": 66.8,
+        "D2": 61.8,
+        "D3": 71.7,
+        "D4": 65.8,
+        "D5": 71.0,
+        "D6": 65.0,
+        "D7": 59.5,
+        "D8": 68.7
+      },
+      "battleline_breakdown_scope": "full_41_battlelines",
+      "battlelines": [
+        {
+          "id": "1.1",
+          "domain_id": "D1",
+          "dimensions": {
+            "A": 23,
+            "B": 16,
+            "C": 19,
+            "D": 19
+          },
+          "score": 77,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11857",
+            "#11974",
+            "#12241",
+            "#12243"
+          ]
+        },
+        {
+          "id": "1.2",
+          "domain_id": "D1",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 16,
+            "D": 17
+          },
+          "score": 70,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11988",
+            "#12036",
+            "#12241"
+          ]
+        },
+        {
+          "id": "1.3",
+          "domain_id": "D1",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 14,
+            "D": 15
+          },
+          "score": 66,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12014",
+            "#12244",
+            "#12247"
+          ]
+        },
+        {
+          "id": "1.4",
+          "domain_id": "D1",
+          "dimensions": {
+            "A": 17,
+            "B": 15,
+            "C": 11,
+            "D": 11
+          },
+          "score": 54,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12066"
+          ]
+        },
+        {
+          "id": "1.5",
+          "domain_id": "D1",
+          "dimensions": {
+            "A": 17,
+            "B": 15,
+            "C": 9,
+            "D": 10
+          },
+          "score": 51,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9223",
+            "#11715"
+          ]
+        },
+        {
+          "id": "1.6",
+          "domain_id": "D1",
+          "dimensions": {
+            "A": 9,
+            "B": 6,
+            "C": 4,
+            "D": 3
+          },
+          "score": 22,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "frontier-science-research-program-v0#T05"
+          ]
+        },
+        {
+          "id": "2.1",
+          "domain_id": "D2",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 12,
+            "D": 17
+          },
+          "score": 66,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": true,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9176",
+            "#11842",
+            "#12085",
+            "VT-CTX-DELIVERY-06"
+          ]
+        },
+        {
+          "id": "2.2",
+          "domain_id": "D2",
+          "dimensions": {
+            "A": 22,
+            "B": 16,
+            "C": 12,
+            "D": 18
+          },
+          "score": 68,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": true,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11842",
+            "#12136",
+            "#12151"
+          ]
+        },
+        {
+          "id": "2.3",
+          "domain_id": "D2",
+          "dimensions": {
+            "A": 19,
+            "B": 16,
+            "C": 12,
+            "D": 13
+          },
+          "score": 60,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": true,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12018",
+            "#12085",
+            "#12214"
+          ]
+        },
+        {
+          "id": "2.4",
+          "domain_id": "D2",
+          "dimensions": {
+            "A": 19,
+            "B": 16,
+            "C": 12,
+            "D": 14
+          },
+          "score": 61,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": true,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12095",
+            "#12197"
+          ]
+        },
+        {
+          "id": "2.5",
+          "domain_id": "D2",
+          "dimensions": {
+            "A": 18,
+            "B": 15,
+            "C": 10,
+            "D": 11
+          },
+          "score": 54,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9213",
+            "#11991",
+            "#12240"
+          ]
+        },
+        {
+          "id": "2.6",
+          "domain_id": "D2",
+          "dimensions": {
+            "A": 10,
+            "B": 7,
+            "C": 4,
+            "D": 4
+          },
+          "score": 25,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "frontier-science-research-program-v0#T09"
+          ]
+        },
+        {
+          "id": "3.1",
+          "domain_id": "D3",
+          "dimensions": {
+            "A": 20,
+            "B": 18,
+            "C": 15,
+            "D": 15
+          },
+          "score": 68,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11948",
+            "#12131"
+          ]
+        },
+        {
+          "id": "3.2",
+          "domain_id": "D3",
+          "dimensions": {
+            "A": 23,
+            "B": 21,
+            "C": 18,
+            "D": 18
+          },
+          "score": 80,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12140",
+            "#12232",
+            "loopx-core-deep"
+          ]
+        },
+        {
+          "id": "3.3",
+          "domain_id": "D3",
+          "dimensions": {
+            "A": 20,
+            "B": 18,
+            "C": 14,
+            "D": 15
+          },
+          "score": 67,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12119",
+            "#12185"
+          ]
+        },
+        {
+          "id": "3.4",
+          "domain_id": "D3",
+          "dimensions": {
+            "A": 13,
+            "B": 10,
+            "C": 6,
+            "D": 5
+          },
+          "score": 34,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "frontier-science-research-program-v0#T07"
+          ]
+        },
+        {
+          "id": "3.5",
+          "domain_id": "D3",
+          "dimensions": {
+            "A": 10,
+            "B": 6,
+            "C": 4,
+            "D": 4
+          },
+          "score": 24,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "frontier-science-research-program-v0#T04"
+          ]
+        },
+        {
+          "id": "4.1",
+          "domain_id": "D4",
+          "dimensions": {
+            "A": 22,
+            "B": 16,
+            "C": 18,
+            "D": 19
+          },
+          "score": 75,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11874",
+            "#12056",
+            "#12243"
+          ]
+        },
+        {
+          "id": "4.2",
+          "domain_id": "D4",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 15,
+            "D": 16
+          },
+          "score": 68,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11820",
+            "#12060",
+            "#12202"
+          ]
+        },
+        {
+          "id": "4.3",
+          "domain_id": "D4",
+          "dimensions": {
+            "A": 20,
+            "B": 17,
+            "C": 14,
+            "D": 15
+          },
+          "score": 66,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11857",
+            "#12217"
+          ]
+        },
+        {
+          "id": "4.4",
+          "domain_id": "D4",
+          "dimensions": {
+            "A": 18,
+            "B": 15,
+            "C": 10,
+            "D": 11
+          },
+          "score": 54,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11912"
+          ]
+        },
+        {
+          "id": "4.5",
+          "domain_id": "D4",
+          "dimensions": {
+            "A": 15,
+            "B": 11,
+            "C": 7,
+            "D": 7
+          },
+          "score": 40,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "loopx-overall-roadmap-v0#G3"
+          ]
+        },
+        {
+          "id": "4.6",
+          "domain_id": "D4",
+          "dimensions": {
+            "A": 10,
+            "B": 6,
+            "C": 4,
+            "D": 3
+          },
+          "score": 23,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "loopx-overall-roadmap-v0#G4"
+          ]
+        },
+        {
+          "id": "5.1",
+          "domain_id": "D5",
+          "dimensions": {
+            "A": 22,
+            "B": 16,
+            "C": 18,
+            "D": 19
+          },
+          "score": 75,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11895",
+            "#12164"
+          ]
+        },
+        {
+          "id": "5.2",
+          "domain_id": "D5",
+          "dimensions": {
+            "A": 20,
+            "B": 16,
+            "C": 15,
+            "D": 16
+          },
+          "score": 67,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9850",
+            "#12036",
+            "#12224"
+          ]
+        },
+        {
+          "id": "5.3",
+          "domain_id": "D5",
+          "dimensions": {
+            "A": 20,
+            "B": 16,
+            "C": 17,
+            "D": 18
+          },
+          "score": 71,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11932",
+            "#12185"
+          ]
+        },
+        {
+          "id": "5.4",
+          "domain_id": "D5",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 17,
+            "D": 17
+          },
+          "score": 71,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11960",
+            "#12246"
+          ]
+        },
+        {
+          "id": "5.5",
+          "domain_id": "D5",
+          "dimensions": {
+            "A": 11,
+            "B": 8,
+            "C": 6,
+            "D": 5
+          },
+          "score": 30,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "loopx-overall-roadmap-v0"
+          ]
+        },
+        {
+          "id": "6.1",
+          "domain_id": "D6",
+          "dimensions": {
+            "A": 22,
+            "B": 16,
+            "C": 18,
+            "D": 19
+          },
+          "score": 75,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#10254",
+            "#10272",
+            "#12226"
+          ]
+        },
+        {
+          "id": "6.2",
+          "domain_id": "D6",
+          "dimensions": {
+            "A": 20,
+            "B": 18,
+            "C": 15,
+            "D": 14
+          },
+          "score": 67,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11920",
+            "#12220"
+          ]
+        },
+        {
+          "id": "6.3",
+          "domain_id": "D6",
+          "dimensions": {
+            "A": 20,
+            "B": 18,
+            "C": 15,
+            "D": 15
+          },
+          "score": 68,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#11863",
+            "#12177"
+          ]
+        },
+        {
+          "id": "6.4",
+          "domain_id": "D6",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 15,
+            "D": 15
+          },
+          "score": 67,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9899",
+            "#12169",
+            "#12202"
+          ]
+        },
+        {
+          "id": "6.5",
+          "domain_id": "D6",
+          "dimensions": {
+            "A": 16,
+            "B": 13,
+            "C": 9,
+            "D": 10
+          },
+          "score": 48,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#10852",
+            "deprecated/dashboard-unretired"
+          ]
+        },
+        {
+          "id": "6.6",
+          "domain_id": "D6",
+          "dimensions": {
+            "A": 20,
+            "B": 16,
+            "C": 14,
+            "D": 15
+          },
+          "score": 65,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9890",
+            "#12124",
+            "#12194"
+          ]
+        },
+        {
+          "id": "7.1",
+          "domain_id": "D7",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 15,
+            "D": 16
+          },
+          "score": 68,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9508",
+            "#12075"
+          ]
+        },
+        {
+          "id": "7.2",
+          "domain_id": "D7",
+          "dimensions": {
+            "A": 17,
+            "B": 13,
+            "C": 10,
+            "D": 11
+          },
+          "score": 51,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5#explicit-non-claim"
+          ]
+        },
+        {
+          "id": "7.3",
+          "domain_id": "D7",
+          "dimensions": {
+            "A": 12,
+            "B": 8,
+            "C": 5,
+            "D": 5
+          },
+          "score": 30,
+          "paired_public_evidence": false,
+          "default_off": true,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "frontier-science-research-program-v0#T01"
+          ]
+        },
+        {
+          "id": "8.1",
+          "domain_id": "D8",
+          "dimensions": {
+            "A": 20,
+            "B": 17,
+            "C": 13,
+            "D": 14
+          },
+          "score": 64,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12110",
+            "#12212"
+          ]
+        },
+        {
+          "id": "8.2",
+          "domain_id": "D8",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 17,
+            "D": 17
+          },
+          "score": 71,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12079",
+            "#12237",
+            "nightly-60m"
+          ]
+        },
+        {
+          "id": "8.3",
+          "domain_id": "D8",
+          "dimensions": {
+            "A": 21,
+            "B": 16,
+            "C": 17,
+            "D": 17
+          },
+          "score": 71,
+          "paired_public_evidence": true,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": true,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#12232",
+            "#12261"
+          ]
+        },
+        {
+          "id": "8.4",
+          "domain_id": "D8",
+          "dimensions": {
+            "A": 18,
+            "B": 15,
+            "C": 11,
+            "D": 11
+          },
+          "score": 55,
+          "paired_public_evidence": false,
+          "default_off": false,
+          "dual_stack_or_ci_over_budget": false,
+          "kv_cache_or_control_tax_regression": false,
+          "evidence_refs": [
+            "v2.4.5",
+            "#9223",
+            "saas-opportunity-assessment.md"
+          ]
+        }
+      ],
+      "observed_anti_bloat_metrics": {
+        "control_plane_py_ts_exact_twins": 36,
+        "prior_control_plane_py_ts_exact_twins": 47,
+        "pr_python_tests_wall_minutes_range": [
+          10.7,
+          15.0
+        ],
+        "pr_python_tests_target_minutes": 8.0,
+        "nightly_python_tests_wall_minutes_range": [
+          58.3,
+          62.2
+        ],
+        "prior_nightly_python_tests_wall_minutes": 509.0,
+        "nightly_python_tests_target_minutes": 40.0,
+        "deprecated_dashboard_files_remaining": 464,
+        "semantic_unit_fold_default_on": false,
+        "paired_external_public_benchmark_uplift_claimed": false
       }
     },
     "post_v240_landed_milestones": [
@@ -1556,12 +2425,24 @@
         "focus": "Dual-model Behavior Constraint x Efficiency M1-M3 microbenchmark suite"
       },
       {
-        "pr": 9890,
-        "focus": "Single-workbench convergence direction & Lark digital-worker onboarding (#9899)"
-      },
-      {
         "pr": 9996,
         "focus": "Global Commander rubric_v1 anti-bloat calibration & 31-line 2.x_core ruler"
+      },
+      {
+        "pr": 10254,
+        "focus": "Single-workbench default convergence (apps/workbench primary + #10852 deprecated/dashboard quarantine)"
+      },
+      {
+        "pr": 11842,
+        "focus": "Default-on progressive & differential context_delivery_v1 with VT-CTX-DELIVERY-06 & S1-S6 token-efficiency ratchet (#12085/#12136)"
+      },
+      {
+        "pr": 12036,
+        "focus": "Fault-recovery lease/preview & native turn continuity hardening (#12241/#12243/#12244/#12247)"
+      },
+      {
+        "pr": 12261,
+        "focus": "v2.4.5 exact-commit 9/9 release qualification (44,734 pytest, 364 full-public, 899 VerifyTree loopx-core-deep, live Doubao, packaged wheel/UI, 10 community contributors) back-merged into main"
       }
     ]
   },
@@ -1575,17 +2456,17 @@
         "2.4",
         "2.5"
       ],
-      "title": "Paired external public benchmark uplift (Delta J > 0) & KV-cache/control-tax closure",
-      "detail": "Battleline 7.2 stays C <= 15 (9/25) and context-delivery lines stay C <= 12 under rubric_v1 until zero dynamic prefix churn + VerifyTree-gated Stage-then-Swap (2.5) compress control tax below < 5% with positive paired net gain."
+      "title": "Paired external public benchmark uplift (Delta J > 0) & default-on <5% control-tax closure",
+      "detail": "Battleline 7.2 remains capped at C <= 15 (10/25, explicit non-claim through v2.4.5), 2.1-2.4 remain capped at C <= 12 until end-to-end <5% control-plane tax is proven on external paired benchmarks, and semantic_unit_fold (2.5) remains opt-in (D <= 12)."
     },
     {
       "battlelines": [
-        "6.4",
         "6.5",
+        "6.4",
         "6.6"
       ],
-      "title": "Single-workbench convergence & shortest Lark digital-worker loop",
-      "detail": "Legacy dashboard and Python HTTP servers remain unretired (6.5 capped at D <= 12) while workbench start --with-core + lark-bridge flat main-group dispatch and sandboxed HTML briefings finish end-to-end integration."
+      "title": "Physical deletion of deprecated/dashboard (464 files) & single-workbench completion",
+      "detail": "apps/workbench is now default (#10254/#10272) and apps/presentation/dashboard was relocated to deprecated/dashboard (#10852), but 464 legacy files and chat_bundle coupling remain unretired, holding 6.5 under the D <= 12 cap."
     },
     {
       "battlelines": [
@@ -1593,8 +2474,8 @@
         "1.1",
         "5.2"
       ],
-      "title": "Two-tier VerifyTree CI (<8m PR / <40m Nightly) & Python/TS dual-stack subtraction",
-      "detail": "Full Python CI (~509m) and 47 .py/.ts control-plane twin pairs (#9852) trigger the B <= 16 anti-bloat cap until two-tier VerifyTree CI and physical twin deletion land."
+      "title": "Two-tier VerifyTree CI (<8m PR / <40m Nightly) & final 36 Python/TS twin deletions",
+      "detail": "Nightly Python CI dropped sharply from ~509m to 58.3-62.2m and exact .py/.ts control-plane twins dropped from 47 to 36 (-23%), but both remain above target (<8m PR vs 10.7-15.0m; <40m Nightly; 0 twins), keeping the B <= 16 anti-bloat cap active."
     },
     {
       "battlelines": [
