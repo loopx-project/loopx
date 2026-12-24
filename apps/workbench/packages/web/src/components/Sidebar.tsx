@@ -947,9 +947,18 @@ export function Sidebar({
     ? (directory.needsCount ?? countSidebarNeedsYou(directory.goals, needsYouGoals))
     : 0;
   const goalsEntryActive = Boolean(directory?.active || directory?.selectedGoalId);
-  const searchedCoreGoals = query && directory
+  const searchTerm = query.toLowerCase();
+  // Count before filtering so narrowing by ID or agent never hides a namesake's identity.
+  const titleCounts = new Map<string, number>();
+  if (searchTerm && directory) {
+    for (const goal of directory.goals) {
+      const label = (goal.title || goal.goalId).toLowerCase();
+      titleCounts.set(label, (titleCounts.get(label) ?? 0) + 1);
+    }
+  }
+  const searchedCoreGoals = searchTerm && directory
     ? directory.goals.filter(goal =>
-      [goal.title, goal.goalId, ...(goal.registeredAgents ?? [])].some(value => value.toLowerCase().includes(query.toLowerCase())))
+      [goal.title, goal.goalId, ...(goal.registeredAgents ?? [])].some(value => value.toLowerCase().includes(searchTerm)))
     : [];
   const hasCoreGoals = Boolean(directory && directory.goals.length > 0);
   const empty = searchedCoreGoals.length || (showGoalsEntry && (hasCoreGoals || directory?.failure || directory?.pending)) ? null : (
@@ -1812,28 +1821,34 @@ export function Sidebar({
         {searchedCoreGoals.length > 0 && directory && (
           <nav aria-label={t('loopx.goalsPage.title')} className="thread-groups">
             <div className="group-label">{t('loopx.goalsPage.title')}</div>
-            {searchedCoreGoals.map(goal => (
-              <div
-                key={goal.goalId}
-                className={`thread-row${directory.selectedGoalId === goal.goalId ? ' active' : ''}`}
-              >
-                <button
-                  type="button"
-                  className="thread-item sidebar-core-goal-row"
-                  data-core-goal={goal.goalId}
-                  aria-current={directory.selectedGoalId === goal.goalId ? 'page' : undefined}
-                  title={goal.title || goal.goalId}
-                  onClick={() => directory.open(goal.goalId)}
+            {searchedCoreGoals.map(goal => {
+              const label = goal.title || goal.goalId;
+              const showId = label !== goal.goalId && ((titleCounts.get(label.toLowerCase()) ?? 0) > 1
+                || goal.goalId.toLowerCase().includes(searchTerm));
+              return (
+                <div
+                  key={goal.goalId}
+                  className={`thread-row${directory.selectedGoalId === goal.goalId ? ' active' : ''}`}
                 >
-                  <span className="thread-text">
-                    <span className="thread-head">
-                      <span className="thread-row-loop is-idle" aria-hidden="true"><LooMark size={10} /></span>
-                      <span className="thread-title">{goal.title || goal.goalId}</span>
+                  <button
+                    type="button"
+                    className="thread-item sidebar-core-goal-row"
+                    data-core-goal={goal.goalId}
+                    aria-current={directory.selectedGoalId === goal.goalId ? 'page' : undefined}
+                    title={showId ? label + ' · ' + goal.goalId : label}
+                    onClick={() => directory.open(goal.goalId)}
+                  >
+                    <span className="thread-text">
+                      <span className="thread-head">
+                        <span className="thread-row-loop is-idle" aria-hidden="true"><LooMark size={10} /></span>
+                        <span className="thread-title">{label}</span>
+                      </span>
+                      {showId && <bdi className="sidebar-goal-id">{goal.goalId}</bdi>}
                     </span>
-                  </span>
-                </button>
-              </div>
-            ))}
+                  </button>
+                </div>
+              );
+            })}
           </nav>
         )}
         {showGoalsEntry && directory?.failure && goalsEntryTotal === 0 && (
