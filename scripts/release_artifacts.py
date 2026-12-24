@@ -413,6 +413,7 @@ def verify_split_install(
             raise ReleaseArtifactError("unsupported pip installation report")
         installed: set[str] = set()
         requested = []
+        requested_extras = []
         for entry in report["install"]:
             metadata = entry["metadata"]
             name = _canonical_distribution_name(metadata["name"])
@@ -420,6 +421,11 @@ def verify_split_install(
                 raise ReleaseArtifactError("invalid pip installation report entry")
             if entry["requested"]:
                 requested.append((name, metadata["version"]))
+                if core_runtime:
+                    extras = entry.get("requested_extras", [])
+                    if not isinstance(extras, list) or not all(isinstance(extra, str) for extra in extras):
+                        raise ReleaseArtifactError("invalid pip installation report requested_extras")
+                    requested_extras.append(tuple(sorted(extras)))
             if name not in verified_wheels:
                 if name == "loopx" or name.startswith("loopx-"):
                     raise ReleaseArtifactError(f"unverified LoopX distribution in installation report: {name}")
@@ -430,6 +436,11 @@ def verify_split_install(
             installed.add(name)
         if requested != [(requested_root, identity.version)]:
             raise ReleaseArtifactError(f"expected verified {requested_root} as the only requested distribution")
+        if core_runtime and requested_extras != [("runtime",)]:
+            raise ReleaseArtifactError(
+                "expected loopx-core[runtime] as the requested Core distribution; "
+                "the installation report cannot prove the runtime extra was selected"
+            )
         if core_runtime and installed - required:
             raise ReleaseArtifactError("Core runtime installation contains unrelated LoopX distributions")
         missing = sorted(required - installed)
