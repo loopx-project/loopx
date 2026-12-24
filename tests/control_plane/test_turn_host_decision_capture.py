@@ -20,8 +20,8 @@ from loopx.control_plane.turn_driver.journal_store import load_loopx_turn_plan_f
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
     managed_module_sqlite_runtime,
+    share_module_sqlite_runtime_for_request,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
 from tests.test_loopx_turn_codex_cli import _session_files
@@ -51,7 +51,9 @@ def complete_host_request(tmp_path, monkeypatch, request):
     from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    share_module_sqlite_runtime_for_request(
+        tmp_path, request, monkeypatch, prefix="complete-host-request"
+    )
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"

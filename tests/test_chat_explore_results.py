@@ -537,9 +537,8 @@ def test_recent_evidence_revokes_refuted_finding_without_new_measurements(
     import subprocess
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.semantics.production import _require_node_executable
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     state = tmp_path / "active.md"

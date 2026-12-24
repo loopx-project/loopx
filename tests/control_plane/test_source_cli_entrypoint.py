@@ -8,6 +8,13 @@ import subprocess
 import sys
 
 import pytest
+from canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "source-cli-entrypoint-sqlite"):
+        yield
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -365,11 +372,10 @@ usage_ping._detach = lambda *args: sent.append(args)
 def test_source_read_uses_canonical_authority_not_missing_markdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from canonical_authority_fixture import promoted_create_fixture
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
     created = add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent",
                             text="Read canonical work", claimed_by="agent-a", agent_id="agent-a")

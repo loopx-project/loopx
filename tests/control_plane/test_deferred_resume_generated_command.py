@@ -10,7 +10,7 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from loopx.cli import main as cli_main
 from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
@@ -35,6 +35,12 @@ from test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "deferred-resume-cmd-sqlite"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("host_args", [("--codex-app",), ("--runtime-profile", "generic_cli")])
@@ -46,8 +52,6 @@ def test_generated_deferred_resume_keeps_proof_fences_with_planning_note(
     fallback: bool,
     host_args: tuple[str, ...],
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     # This fixture authors the deferred claim below; start from an unclaimed row.
     project, runtime, registry = _write_fixture(tmp_path, claimed=False)
     peer = "registered-peer"
