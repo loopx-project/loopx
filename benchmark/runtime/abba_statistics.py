@@ -185,7 +185,7 @@ def _evaluate_slot_overhead(slots: Sequence[Mapping[str, Any]]) -> dict[str, Any
 def _evaluate_billing_and_quota(slots: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Preserve unknown billing/remaining_tokens honestly across slots."""
     raw_billing = [slot.get("billing_usd", "unknown") for slot in slots]
-    numeric_billing = [_finite_float(v) for v in raw_billing]
+    numeric_billing = [_non_negative_float(v) for v in raw_billing]
     if all(v is not None for v in numeric_billing) and numeric_billing:
         billing_usd: float | str = round(sum(v for v in numeric_billing if v is not None), 6)
     else:
@@ -198,7 +198,9 @@ def _evaluate_billing_and_quota(slots: Sequence[Mapping[str, Any]]) -> dict[str,
         remaining_tokens = None
     else:
         numeric_rem = [
-            int(v) for v in remaining_tokens_vals if isinstance(v, int) and not isinstance(v, bool)
+            int(v)
+            for v in remaining_tokens_vals
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0
         ]
         remaining_tokens = min(numeric_rem) if len(numeric_rem) == len(slots) else None
 
@@ -295,10 +297,15 @@ def evaluate_abba_block(
             disqualification_reasons.append("treatment_arm_identical_to_baseline")
 
         # Optional explicit factor diff check across all 4 slots (fail closed if A1!=A2, B1!=B2,
-        # partially missing configs, >1 factor changed, or changed key != declared factor_name).
+        # non-mapping config, partially missing configs, >1 factor changed, or changed key != declared factor_name).
         cfg_by_pos = {pos: slot_map[pos].get("factor_config") for pos in ("A1", "B1", "B2", "A2")}
+        invalid_cfg_pos = [
+            pos for pos, cfg in cfg_by_pos.items() if cfg is not None and not isinstance(cfg, Mapping)
+        ]
+        for pos in invalid_cfg_pos:
+            disqualification_reasons.append(f"invalid_factor_config_type:{pos}")
         present_cfgs = {pos: cfg for pos, cfg in cfg_by_pos.items() if isinstance(cfg, Mapping)}
-        if present_cfgs:
+        if present_cfgs and not invalid_cfg_pos:
             if len(present_cfgs) != 4:
                 missing_cfgs = sorted(p for p in ("A1", "B1", "B2", "A2") if p not in present_cfgs)
                 disqualification_reasons.append(
@@ -333,8 +340,11 @@ def evaluate_abba_block(
         if slot.get("desktop_unchanged") is not True:
             disqualification_reasons.append(f"desktop_unchanged_not_true:{pos}")
 
-        if slot.get("unsplit_retry_backoff") is True:
+        raw_unsplit = slot.get("unsplit_retry_backoff")
+        if raw_unsplit is True:
             disqualification_reasons.append(f"unsplit_retry_backoff_detected:{pos}")
+        elif raw_unsplit is not None and not isinstance(raw_unsplit, bool):
+            disqualification_reasons.append(f"invalid_unsplit_retry_backoff_type:{pos}")
 
         if slot.get("evidence_tier") == "deterministic_smoke" or slot.get("driver_kind") == "deterministic_smoke":
             diagnostic_reasons.append(f"deterministic_smoke_driver:{pos}")
@@ -484,6 +494,16 @@ def evaluate_abba_block(
     }
 
 
+def _validate_finite_deltas(deltas: Sequence[float]) -> list[float]:
+    cleaned: list[float] = []
+    for idx, val in enumerate(deltas):
+        fval = _finite_float(val)
+        if fval is None:
+            raise ValueError(f"deltas[{idx}] must be a finite number (got {val!r})")
+        cleaned.append(fval)
+    return cleaned
+
+
 def paired_sign_flip_p_value(
     deltas: Sequence[float],
     *,
@@ -491,7 +511,8 @@ def paired_sign_flip_p_value(
     monte_carlo_draws: int = MONTE_CARLO_PERMUTATIONS,
 ) -> dict[str, Any]:
     """Compute two-sided paired sign-flip randomization p-value over block deltas."""
-    n = len(deltas)
+    clean_deltas = _validate_finite_deltas(deltas)
+    n = len(clean_deltas)
     if n == 0:
         return {
             "block_count": 0,
@@ -502,7 +523,7 @@ def paired_sign_flip_p_value(
             "status": "no_formal_blocks",
         }
 
-    observed_abs_mean = abs(statistics.fmean(deltas))
+    observed_abs_mean = abs(statistics.fmean(clean_deltas))
     min_achievable = 2.0 / (2**n) if n <= 50 else 0.0
     can_reach_005 = n >= MIN_BLOCKS_FOR_TWO_SIDED_005
 
@@ -510,7 +531,7 @@ def paired_sign_flip_p_value(
         total = 1 << n
         extreme = 0
         for signs in itertools.product((-1.0, 1.0), repeat=n):
-            mean_val = sum(s * d for s, d in zip(signs, deltas, strict=True)) / n
+            mean_val = sum(s * d for s, d in zip(signs, clean_deltas, strict=True)) / n
             if abs(mean_val) >= observed_abs_mean - 1e-12:
                 extreme += 1
         p_val = extreme / total
@@ -519,7 +540,7 @@ def paired_sign_flip_p_value(
         rng = random.Random(seed)
         extreme = 0
         for _ in range(monte_carlo_draws):
-            mean_val = sum((d if rng.getrandbits(1) else -d) for d in deltas) / n
+            mean_val = sum((d if rng.getrandbits(1) else -d) for d in clean_deltas) / n
             if abs(mean_val) >= observed_abs_mean - 1e-12:
                 extreme += 1
         # Phipson-Smyth +1 correction for Monte Carlo p-values.
@@ -550,23 +571,24 @@ def deterministic_bootstrap_ci(
     resamples: int = BOOTSTRAP_RESAMPLES,
 ) -> dict[str, Any]:
     """Compute deterministic percentile bootstrap 95% CI for mean improvement."""
-    n = len(deltas)
+    clean_deltas = _validate_finite_deltas(deltas)
+    n = len(clean_deltas)
     if n == 0:
         return {"mean": None, "ci95_low": None, "ci95_high": None, "resamples": 0}
     if n == 1:
-        val = round(float(deltas[0]), 6)
+        val = round(clean_deltas[0], 6)
         return {"mean": val, "ci95_low": val, "ci95_high": val, "resamples": 0}
 
     rng = random.Random(seed)
     means: list[float] = []
     for _ in range(resamples):
-        sample = [deltas[rng.randrange(n)] for _ in range(n)]
+        sample = [clean_deltas[rng.randrange(n)] for _ in range(n)]
         means.append(statistics.fmean(sample))
     means.sort()
     lo_idx = max(0, int(math.floor(0.025 * (resamples - 1))))
     hi_idx = min(resamples - 1, int(math.ceil(0.975 * (resamples - 1))))
     return {
-        "mean": round(statistics.fmean(deltas), 6),
+        "mean": round(statistics.fmean(clean_deltas), 6),
         "ci95_low": round(means[lo_idx], 6),
         "ci95_high": round(means[hi_idx], 6),
         "resamples": resamples,
@@ -585,6 +607,7 @@ def audit_campaign_diversity(blocks: Sequence[Mapping[str, Any]]) -> dict[str, A
 
     dominant_family: str | None = None
     dominant_share: float | None = None
+    dom_cnt = 0
     if total > 0:
         dominant_family, dom_cnt = family_counts.most_common(1)[0]
         dominant_share = round(dom_cnt / total, 4)
@@ -597,9 +620,9 @@ def audit_campaign_diversity(blocks: Sequence[Mapping[str, Any]]) -> dict[str, A
     warnings: list[str] = []
     if len(family_counts) < 2:
         warnings.append("single_benchmark_family_only")
-    if dominant_share is not None and dominant_share > 0.60 and total >= 2:
+    if total >= 2 and dom_cnt * 5 > total * 3:
         warnings.append(f"single_benchmark_dominance:{dominant_family}:{dominant_share:.2f}")
-    if monotony_share is not None and monotony_share > 0.75:
+    if total > 0 and monotony_count * 4 > total * 3:
         warnings.append(f"ffmpeg_grid_monotony_share:{monotony_share:.2f}")
 
     missing_signal_axes = sorted(CANONICAL_SIGNAL_AXES - set(axis_counts.keys()))

@@ -626,3 +626,52 @@ def test_formal_slot_min_seconds_cannot_be_lowered_below_28800_floor(tmp_path: P
     strict_block = _make_block("strict-10h", (10.0, 12.0, 12.0, 10.0), factor_name="auto_fold")
     strict_ev = evaluate_abba_block(strict_block, formal_slot_active_seconds_min=36_000.0)
     assert strict_ev["qualification"] == "diagnostic_only"
+
+
+def test_nan_deltas_unrounded_diversity_negative_billing_and_malformed_slot_fields_fail_closed() -> None:
+    from benchmark.runtime.abba_statistics import audit_campaign_diversity, deterministic_bootstrap_ci
+
+    # 1. NaN/inf/bool deltas MUST fail closed (never produce p_val=0.0 statistically_significant on NaN!).
+    for bad in ([float("nan")] * 6, [1.0, float("inf"), 2.0], [True, False]):
+        with pytest.raises(ValueError, match="finite number"):
+            paired_sign_flip_p_value(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="finite number"):
+            deterministic_bootstrap_ci(bad)  # type: ignore[arg-type]
+
+    # 2. Unrounded diversity boundary: 60004/100000 rounds to 0.6000 yet exceeds 0.60 -> MUST warn!
+    dom_blocks = [
+        {"formal_eligible": True, "benchmark_family": "vliw", "signal_axis": "context_strategy"}
+    ] * 60004 + [
+        {"formal_eligible": True, "benchmark_family": "lhtb", "signal_axis": "context_strategy"}
+    ] * 39996
+    div_dom = audit_campaign_diversity(dom_blocks)
+    assert div_dom["dominant_benchmark_share"] == pytest.approx(0.6)
+    assert any(w.startswith("single_benchmark_dominance:vliw:") for w in div_dom["warnings"])
+
+    mono_blocks = [
+        {"formal_eligible": True, "benchmark_family": "ffmpeg", "signal_axis": "context_strategy"}
+    ] * 37502 + [
+        {"formal_eligible": True, "benchmark_family": "grid", "signal_axis": "context_strategy"}
+    ] * 37502 + [
+        {"formal_eligible": True, "benchmark_family": "vliw", "signal_axis": "context_strategy"}
+    ] * 24996
+    div_mono = audit_campaign_diversity(mono_blocks)
+    assert div_mono["ffmpeg_grid_combined_share"] == pytest.approx(0.75)
+    assert any(w.startswith("ffmpeg_grid_monotony_share:") for w in div_mono["warnings"])
+
+    # 3. Negative billing_usd / remaining_tokens MUST stay unknown / None; non-bool unsplit_retry_backoff &
+    # non-mapping factor_config MUST disqualify the block.
+    bad_slot_block = _make_block(
+        "bad-billing-and-types",
+        (10.0, 12.0, 12.0, 10.0),
+        slot_overrides={
+            "A1": {"billing_usd": -5.0, "remaining_tokens": -100, "unsplit_retry_backoff": "true"},
+            "B1": {"factor_config": "invalid"},
+        },
+    )
+    ev = evaluate_abba_block(bad_slot_block)
+    assert ev["qualification"] == "disqualified"
+    assert ev["billing_and_quota"]["billing_usd"] == "unknown"
+    assert ev["billing_and_quota"]["remaining_tokens"] is None
+    assert "invalid_unsplit_retry_backoff_type:A1" in ev["disqualification_reasons"]
+    assert "invalid_factor_config_type:B1" in ev["disqualification_reasons"]
