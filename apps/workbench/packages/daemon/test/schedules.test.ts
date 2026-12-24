@@ -145,13 +145,15 @@ const startQuietRun = async (scheduleId: string): Promise<string> => {
   return run.threadId;
 };
 
-async function openHub(data: string, adapter: AgentAdapter) {
+async function openHub(data: string, adapter: AgentAdapter, prepare?: (manager: ThreadManager) => void) {
   const adapters = new Map([['stub', adapter]]);
   const store = new Store(data);
   const manager = new ThreadManager(store, adapters, [workroot], new AttachmentStore(data));
   const interrupted = manager.recoverInterrupted();
   const scheduler = new Scheduler(store, manager, adapters);
-  scheduler.start();
+  prepare?.(manager);
+  const startup = scheduler.start();
+  if (!prepare) await startup;
   const server = createHttpServer({ manager, scheduler, token: TOKEN, webDir: null, version: 'test' });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const { port } = server.address() as AddressInfo;
@@ -166,7 +168,7 @@ async function openHub(data: string, adapter: AgentAdapter) {
     await manager.shutdown();
     store.close();
   }
-  return { store, manager, scheduler, api, closeHub, interrupted };
+  return { store, manager, scheduler, api, closeHub, interrupted, startup };
 }
 
 before(async () => {
@@ -1009,8 +1011,417 @@ test('schedules: restart requires a local terminal event for the exact scheduled
   assert.equal(store.getTodo(todo.id)?.followUpNoProgress, 0);
 });
 
-test('schedules: a restart closes interrupted runs and records what downtime missed', async () => {
-  const s = await createSchedule({ ...scheduleBody, cron: '0 * * * *', name: '每小时' });
+async function dailySchedule(t: TestContext, options: Record<string, unknown> = {}) {
+  const data = mkdtempSync(join(dataDir, 'daily-'));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-01T08:50:00Z') });
+  const at = (time: string) => t.mock.timers.setTime(Date.parse(time.includes('-') ? time : `2030-01-${time}Z`));
+  const sent: string[] = [];
+  const adapter: AgentAdapter = {
+    ...stubAdapter,
+    async start() {
+      return { ...stubSession(), async prompt(input) { sent.push(input.text); return { stopReason: 'end_turn' }; } };
+    },
+  };
+  let hub = await openHub(data, adapter);
+  t.after(() => hub.closeHub());
+  const created = await hub.api('/api/schedules', { method: 'POST', body: JSON.stringify({
+    ...scheduleBody, cron: '0 9 * * *', timezone: 'UTC', catchUp: true, ...options,
+  }) });
+  assert.equal(created.status, 201);
+  const schedule = await created.json() as ScheduleJson;
+  assert.ok(!('recoveryFrom' in schedule));
+  const { id } = schedule;
+  const path = `/api/schedules/${id}`;
+  async function reopen(stop: string, start: string, prepare?: (manager: ThreadManager) => void) {
+    at(stop);
+    await hub.closeHub();
+    at(start);
+    hub = await openHub(data, adapter, prepare);
+  }
+  async function read() {
+    if (hub.store.runningScheduleRun(id)) {
+      const ended = deferred();
+      const off = hub.scheduler.subscribe(() => {
+        if (!hub.store.runningScheduleRun(id)) ended.resolve();
+      });
+      await ended.promise;
+      off();
+    }
+    const runs = await (await hub.api(`${path}/runs`)).json() as RunJson[];
+    return {
+      prompts: sent.length, runCount: hub.store.getSchedule(id)!.runCount,
+      statuses: runs.map(r => r.status).sort(),
+      missed: runs.filter(r => r.status === 'missed').map(r => r.message),
+    };
+  }
+  return {
+    at,
+    get hub() { return hub; },
+    sent,
+    read,
+    schedule: () => hub.store.getSchedule(id)!,
+    async update(patch: Record<string, unknown>) {
+      const response = await hub.api(path, { method: 'PATCH', body: JSON.stringify(patch) });
+      assert.equal(response.status, 200);
+      return await response.json() as ScheduleJson;
+    },
+    async firstFire() {
+      at('01T09:00:00');
+      await hub.scheduler.tick();
+      assert.deepEqual(await read(), { prompts: 1, runCount: 1, statuses: ['done'], missed: [] });
+    },
+    reopen,
+    async restart(stop: string, start: string) {
+      await reopen(stop, start);
+      return read();
+    },
+  };
+}
+
+const noRuns = { prompts: 0, runCount: 0, statuses: [], missed: [] };
+const missedOnce = ['停机期间错过了 1 次运行'];
+
+test('schedules: restart catches the first eligible fire once', async t => {
+  const daily = await dailySchedule(t);
+  assert.equal(daily.schedule().lastFiredAt, null);
+  const recovered = await daily.restart('01T08:55:00', '01T09:05:00');
+  assert.deepEqual(recovered, { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce });
+  assert.deepEqual(await daily.restart('01T09:06:00', '01T09:07:00'), recovered);
+});
+
+test('schedules: restart excludes fires during a two-day pause', async t => {
+  const daily = await dailySchedule(t);
+  await daily.firstFire();
+  const fired = daily.schedule().lastFiredAt;
+  daily.at('01T09:10:00');
+  await daily.update({ enabled: false });
+  daily.at('03T09:10:00');
+  await daily.update({ enabled: true });
+  assert.equal(daily.schedule().lastFiredAt, fired);
+  const resumed = await daily.restart('03T09:11:00', '03T09:15:00');
+  assert.deepEqual(resumed, { prompts: 1, runCount: 1, statuses: ['done'], missed: [] });
+  assert.equal(daily.schedule().lastFiredAt, fired);
+  assert.deepEqual(await daily.restart('04T08:55:00', '04T09:05:00'),
+    { prompts: 2, runCount: 2, statuses: ['done', 'done', 'missed'], missed: missedOnce });
+});
+
+test('schedules: restart catches a continuously enabled task only once', async t => {
+  const daily = await dailySchedule(t);
+  await daily.firstFire();
+  const recovered = await daily.restart('02T08:55:00', '02T09:05:00');
+  assert.deepEqual(recovered, { prompts: 2, runCount: 2, statuses: ['done', 'done', 'missed'], missed: missedOnce });
+  assert.deepEqual(await daily.restart('02T09:06:00', '02T09:07:00'), recovered);
+});
+
+test('schedules: restart records a missed first fire without dispatch when catchUp is off', async t => {
+  const daily = await dailySchedule(t, { catchUp: false });
+  const recovered = await daily.restart('01T08:55:00', '01T09:05:00');
+  assert.deepEqual(recovered, { ...noRuns, statuses: ['missed'], missed: missedOnce });
+  assert.equal(daily.schedule().lastFiredAt, null);
+  assert.deepEqual(await daily.restart('01T09:06:00', '01T09:07:00'), recovered);
+});
+
+test('schedules: restart leaves an unknown count beyond 366 days alone', async t => {
+  const daily = await dailySchedule(t);
+  assert.deepEqual(await daily.restart('01T08:55:00', '2031-01-04T09:05:00Z'), noRuns);
+  assert.equal(daily.schedule().lastFiredAt, null);
+  assert.deepEqual(await daily.restart('2031-01-05T08:55:00Z', '2031-01-05T09:05:00Z'),
+    { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce });
+});
+
+test('schedules: restart before the first fire does not invent one', async t => {
+  const daily = await dailySchedule(t);
+  assert.deepEqual(await daily.restart('01T08:51:00', '01T08:55:00'), noRuns);
+  assert.equal(daily.schedule().lastFiredAt, null);
+  await daily.firstFire();
+});
+
+test('schedules: restart skips a task that remains paused', async t => {
+  const paused = await dailySchedule(t);
+  await paused.update({ enabled: false });
+  assert.deepEqual(await paused.restart('01T08:55:00', '01T09:05:00'), noRuns);
+});
+
+test('schedules: restart counts only the first fire after initial enablement', async t => {
+  const daily = await dailySchedule(t, { enabled: false });
+  daily.at('03T08:50:00');
+  await daily.update({ enabled: true });
+  assert.deepEqual(await daily.restart('03T08:55:00', '03T09:05:00'),
+    { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce });
+});
+
+test('schedules: restart skips a task past its deadline', async t => {
+  const daily = await dailySchedule(t, { endAt: '2030-01-01T09:03:00Z' });
+  assert.deepEqual(await daily.restart('01T08:55:00', '01T09:05:00'), noRuns);
+  assert.equal(daily.schedule().enabled, false);
+});
+
+test('schedules: restart skips a task at its run limit', async t => {
+  const daily = await dailySchedule(t, { maxRuns: 1 });
+  await daily.firstFire();
+  assert.deepEqual(await daily.restart('02T08:55:00', '02T09:05:00'),
+    { prompts: 1, runCount: 1, statuses: ['done'], missed: [] });
+  assert.equal(daily.schedule().enabled, false);
+});
+
+test('schedules: restart in the due minute leaves that fire to the live tick', async t => {
+  const daily = await dailySchedule(t, { catchUp: false });
+  const onTime = await daily.restart('01T08:55:00', '01T09:00:15');
+  assert.deepEqual(onTime, { prompts: 1, runCount: 1, statuses: ['done'], missed: [] });
+  assert.deepEqual(await daily.restart('01T09:00:20', '01T09:00:30'), onTime);
+});
+
+/** Hold just one lookup so the HTTP edits can still read their own project grants. */
+function holdRoots(t: TestContext, manager: ThreadManager) {
+  const release = deferred();
+  t.after(release.resolve);
+  const roots = manager.dirs.withCurrentRoots.bind(manager.dirs);
+  t.mock.method(manager.dirs, 'withCurrentRoots', async <T>(operation: () => Promise<T>) => {
+    await release.promise;
+    return roots(operation);
+  }, { times: 1 });
+  return release.resolve;
+}
+
+function holdSetup(t: TestContext, manager: ThreadManager, stage: 'create' | 'reject' | 'admission' = 'create') {
+  const entered = deferred(), release = deferred();
+  t.after(release.resolve);
+  if (stage === 'admission') {
+    const start = manager.startTurn.bind(manager);
+    t.mock.method(manager, 'startTurn', async (...args: Parameters<typeof start>) => {
+      entered.resolve();
+      await release.promise;
+      return start(...args);
+    });
+  } else {
+    const create = manager.createThread.bind(manager);
+    t.mock.method(manager, 'createThread', async (...args: Parameters<typeof create>) => {
+      entered.resolve();
+      await release.promise;
+      if (stage === 'reject') throw new Error('setup failed');
+      return create(...args);
+    });
+  }
+  return { entered: entered.promise, release: release.resolve };
+}
+
+for (const source of ['manual', 'automatic']) {
+  test(`schedules: restart does not replay a tick skipped during ${source} setup`, async t => {
+    const daily = await dailySchedule(t, { cron: '0,1 9 * * *' });
+    const { manager, scheduler } = daily.hub;
+    const setup = holdSetup(t, manager);
+    daily.at('01T09:00:00');
+    const starting = source === 'manual' ? scheduler.runNow(daily.schedule().id) : scheduler.tick();
+    await setup.entered;
+    daily.at('01T09:01:00');
+    await scheduler.tick();
+    setup.release();
+    await starting;
+    const once = { prompts: 1, runCount: 1, statuses: ['done'], missed: [] };
+    assert.deepEqual(await daily.read(), once);
+    assert.equal(daily.schedule().lastFiredAt, '2030-01-01T09:01:00.000Z');
+    assert.deepEqual(await daily.restart('01T09:01:10', '01T09:05:00'), once);
+  });
+}
+
+async function pendingCatchUp(t: TestContext) {
+  const daily = await dailySchedule(t, { maxRuns: 1 });
+  let release!: () => void;
+  await daily.reopen('01T08:55:00', '01T09:05:00', manager => { release = holdRoots(t, manager); });
+  return { daily, release };
+}
+
+test('schedules: a pending catch-up survives a display name change', async t => {
+  const { daily, release } = await pendingCatchUp(t);
+  await daily.update({ name: '新的名称' });
+  release();
+  await daily.hub.startup;
+  const once = { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce };
+  assert.deepEqual(await daily.read(), once);
+  assert.deepEqual(await daily.restart('01T09:06:00', '01T09:07:00'), once);
+});
+
+test('schedules: a prompt edit advances the recovery boundary after a cancelled tick', async t => {
+  const daily = await dailySchedule(t, { maxRuns: 1 });
+  const release = holdRoots(t, daily.hub.manager);
+  daily.at('01T09:00:59');
+  const ticking = daily.hub.scheduler.tick();
+  daily.at('01T09:01:01');
+  await daily.update({ prompt: '更新后的提示词' });
+  release();
+  await ticking;
+
+  assert.deepEqual(await daily.read(), noRuns);
+  assert.equal(daily.schedule().recoveryFrom, '2030-01-01T09:01:01.000Z');
+  assert.deepEqual(await daily.restart('01T09:02:00', '01T09:05:00'), noRuns);
+
+  daily.at('02T09:00:00');
+  await daily.hub.scheduler.tick();
+  assert.deepEqual(await daily.read(), { prompts: 1, runCount: 1, statuses: ['done'], missed: [] });
+  assert.match(daily.sent[0], /更新后的提示词/);
+});
+
+test('schedules: a pending catch-up cannot spend a run on a new HTTP configuration', async t => {
+  const { daily, release } = await pendingCatchUp(t);
+  daily.at('01T09:06:00');
+  await daily.update({ enabled: false });
+  await daily.update({ cron: '0 12 * * *', prompt: '新提示词' });
+  await daily.update({ enabled: true });
+  release();
+  await daily.hub.startup;
+  const missed = { ...noRuns, statuses: ['missed'], missed: missedOnce };
+  assert.deepEqual(await daily.read(), missed);
+  assert.equal(daily.schedule().lastFiredAt, null);
+  assert.equal(daily.schedule().recoveryFrom, '2030-01-01T09:06:00.000Z');
+  assert.deepEqual(await daily.restart('01T09:07:00', '01T09:08:00'), missed);
+  daily.at('01T12:00:00');
+  await daily.hub.scheduler.tick();
+  assert.deepEqual(await daily.read(), { ...missed, prompts: 1, runCount: 1, statuses: ['done', 'missed'] });
+  assert.match(daily.sent[0], /新提示词/);
+});
+
+test('schedules: a pending catch-up expires even if pause and resume share a timestamp', async t => {
+  const { daily, release } = await pendingCatchUp(t);
+  await daily.update({ enabled: false });
+  await daily.update({ enabled: true });
+  release();
+  await daily.hub.startup;
+  assert.deepEqual(await daily.read(), { ...noRuns, statuses: ['missed'], missed: missedOnce });
+  assert.equal(daily.schedule().lastFiredAt, null);
+});
+
+test('schedules: a pending catch-up cannot send a stale control to a busy thread', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-01T08:50:00Z') });
+  const busy = deferred(), finish = deferred();
+  const controls: string[] = [];
+  const adapter: AgentAdapter = {
+    ...stubAdapter,
+    capabilities: { ...stubAdapter.capabilities, goal: { controls: ['pause'] } },
+    async start() {
+      return {
+        ...stubSession(),
+        async prompt() { busy.resolve(); await finish.promise; return { stopReason: 'end_turn' }; },
+        async controlGoal(action) { controls.push(action); return 'paused'; },
+      };
+    },
+  };
+  const data = mkdtempSync(join(dataDir, 'catch-up-control-'));
+  let hub = await openHub(data, adapter);
+  t.after(async () => { finish.resolve(); await hub.closeHub(); });
+  const thread = await hub.manager.createThread({ agent: 'stub', cwd: workroot });
+  const schedule = await hub.scheduler.create({ ...scheduleBody, mode: 'same', threadId: thread.id,
+    cron: '0 9 * * *', timezone: 'UTC', catchUp: true, prompt: '/goal pause' });
+  await hub.closeHub();
+  t.mock.timers.setTime(Date.parse('2030-01-01T09:05:00Z'));
+  let release!: () => void;
+  hub = await openHub(data, adapter, manager => { release = holdRoots(t, manager); });
+  await hub.manager.startTurn(thread.id, { text: 'user work' });
+  await busy.promise;
+  const setup = holdSetup(t, hub.manager, 'admission');
+  release();
+  await setup.entered;
+  const response = await hub.api(`/api/schedules/${schedule.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: false }) });
+  assert.equal(response.status, 200);
+  setup.release();
+  await hub.startup;
+  assert.deepEqual(controls, []);
+  assert.equal(hub.store.listEventsOfType(thread.id, 'turn.started').length, 1);
+  assert.equal(hub.store.getSchedule(schedule.id)?.runCount, 0);
+  assert.deepEqual(hub.store.listScheduleRuns(schedule.id).map(r => r.status), ['missed']);
+});
+
+test('schedules: a delayed tick cannot run before the latest HTTP enablement', async t => {
+  const daily = await dailySchedule(t);
+  const release = holdRoots(t, daily.hub.manager);
+  daily.at('01T09:00:00');
+  const ticking = daily.hub.scheduler.tick();
+  daily.at('01T09:01:00');
+  await daily.update({ enabled: false });
+  await daily.update({ enabled: true });
+  release();
+  await ticking;
+  assert.deepEqual(await daily.read(), noRuns);
+  assert.equal(daily.schedule().lastFiredAt, null);
+  assert.equal(daily.schedule().recoveryFrom, '2030-01-01T09:01:00.000Z');
+});
+
+for (const stage of ['create', 'reject', 'admission'] as const) {
+  test(`schedules: an HTTP edit invalidates a normal tick during setup (${stage})`, async t => {
+    const daily = await dailySchedule(t, { mode: 'same', maxRuns: 1 });
+    let created = 0;
+    t.after(daily.hub.manager.subscribe(event => { if (event.type === 'thread.created') created++; }));
+    const setup = holdSetup(t, daily.hub.manager, stage);
+    daily.at('01T09:00:00');
+    const ticking = daily.hub.scheduler.tick();
+    await setup.entered;
+    assert.equal(daily.schedule().threadId, null, 'setup alone does not publish a binding');
+    await daily.update({ prompt: '更新后的提示词' });
+    setup.release();
+    await ticking;
+    assert.deepEqual(await daily.read(), noRuns);
+    assert.equal(daily.schedule().threadId, null);
+    assert.equal(created, stage === 'admission' ? 1 : 0);
+    assert.equal(daily.hub.store.listThreads().length, 0);
+  });
+}
+
+test('schedules: an HTTP binding during admission survives stale cleanup and is reused', async t => {
+  const daily = await dailySchedule(t, { mode: 'same', maxRuns: 1 });
+  const { manager, scheduler, store, api } = daily.hub;
+  const setup = holdSetup(t, manager, 'admission');
+  daily.at('01T09:00:00');
+  const ticking = scheduler.tick();
+  await setup.entered;
+  const [thread] = store.listThreads();
+  const saved = await daily.update({ threadId: thread.id, prompt: '在选中的会话里运行' });
+  assert.equal(saved.threadId, thread.id);
+  setup.release();
+  await ticking;
+
+  const schedules = await (await api('/api/schedules')).json() as ScheduleJson[];
+  assert.equal(schedules.find(s => s.id === saved.id)?.threadId, thread.id);
+  assert.ok(store.getThread(thread.id));
+  assert.deepEqual(await daily.read(), noRuns);
+
+  daily.at('02T09:00:00');
+  await scheduler.tick();
+  assert.deepEqual(await daily.read(), { prompts: 1, runCount: 1, statuses: ['done'], missed: [] });
+  assert.match(daily.sent[0], /在选中的会话里运行/);
+  assert.equal(store.listScheduleRuns(saved.id)[0].threadId, thread.id);
+  assert.equal(store.listEventsOfType(thread.id, 'turn.started').length, 1);
+  assert.equal(store.listThreads().length, 1);
+});
+
+test('schedules: restart uses the current cadence only from the time it was selected', async t => {
+  const daily = await dailySchedule(t, { cron: '0 12 * * *' });
+  daily.at('01T09:10:00');
+  await daily.update({ cron: '0 9 * * *' });
+  assert.deepEqual(await daily.restart('01T09:11:00', '01T09:15:00'), noRuns);
+});
+
+for (const priorFire of [false, true]) {
+  test(`schedules: restart upgrades an old database without replay (prior fire: ${priorFire})`, async t => {
+    const daily = await dailySchedule(t);
+    if (priorFire) await daily.firstFire();
+    const lastFire = daily.schedule().lastFiredAt;
+    const before = daily.hub.store.listScheduleRuns(daily.schedule().id);
+    // Reopen the pre-upgrade schema: neither creation nor a past fire proves continuous enablement.
+    daily.hub.store.db.exec('ALTER TABLE schedules DROP COLUMN recovery_from');
+    const count = Number(priorFire);
+    const upgraded = await daily.restart(priorFire ? '01T09:10:00' : '01T08:55:00', '04T09:05:00');
+    assert.deepEqual(upgraded, { prompts: count, runCount: count, statuses: priorFire ? ['done'] : [], missed: [] });
+    assert.equal(daily.schedule().lastFiredAt, lastFire);
+    assert.deepEqual(daily.hub.store.listScheduleRuns(daily.schedule().id), before);
+    assert.deepEqual(await daily.restart('04T09:06:00', '04T09:07:00'), upgraded);
+    assert.deepEqual(await daily.restart('05T08:55:00', '05T09:05:00'), {
+      prompts: count + 1, runCount: count + 1, statuses: [...upgraded.statuses, 'done', 'missed'], missed: missedOnce,
+    });
+  });
+}
+
+test('schedules: a restart closes interrupted runs and records what downtime missed', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-01T10:15:00Z') });
+  const s = await createSchedule({ ...scheduleBody, cron: '0 * * * *', timezone: 'UTC', name: '每小时' });
   scheduler.dispose();
   // A run that was going when the daemon stopped, and two hourly fires nobody saw.
   store.insertScheduleRun({
@@ -1024,7 +1435,7 @@ test('schedules: a restart closes interrupted runs and records what downtime mis
     message: null,
   });
   const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000);
-  store.updateSchedule(s.id, { lastFiredAt: twoHoursAgo.toISOString() });
+  store.updateSchedule(s.id, { lastFiredAt: twoHoursAgo.toISOString(), recoveryFrom: twoHoursAgo.toISOString() });
 
   const reborn = new Scheduler(store, manager, new Map([['stub', stubAdapter]]));
   reborn.start();
@@ -1046,7 +1457,7 @@ test('schedules: restart recovery fires once when catchUp is enabled', async () 
   const s = await createSchedule({ ...scheduleBody, cron: '0 * * * *', name: '补跑任务', catchUp: true });
   scheduler.dispose();
   const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000);
-  store.updateSchedule(s.id, { lastFiredAt: twoHoursAgo.toISOString() });
+  store.updateSchedule(s.id, { lastFiredAt: twoHoursAgo.toISOString(), recoveryFrom: twoHoursAgo.toISOString() });
 
   const reborn = new Scheduler(store, manager, new Map([['stub', stubAdapter]]));
   reborn.start();
@@ -1075,7 +1486,8 @@ for (const access of ['explicit', 'discovered', 'revoked'] as const) {
     try {
       const schedule = await dirs.withCurrentRoots(() =>
         restarted.create({ ...scheduleBody, cwd: workroot, cron: '0 * * * *', catchUp: true }));
-      db.updateSchedule(schedule.id, { lastFiredAt: new Date(Date.now() - 2 * 3_600_000).toISOString() });
+      const prior = new Date(Date.now() - 2 * 3_600_000).toISOString();
+      db.updateSchedule(schedule.id, { lastFiredAt: prior, recoveryFrom: prior });
       if (access === 'revoked') grants = [];
       restarted.start();
       for (let i = 0; i < 100 && !db.listScheduleRuns(schedule.id).some(r => r.status === 'done' || r.status === 'error'); i++) {
@@ -1152,7 +1564,8 @@ for (const [timezone, previous, resumed] of [
     const second = new Scheduler(db, threads, adapters);
     try {
       const schedule = await first.create({ ...scheduleBody, cron: '30 0 * * *', timezone, catchUp: true });
-      db.updateSchedule(schedule.id, { lastFiredAt: new Date(previous).toISOString() });
+      const prior = new Date(previous).toISOString();
+      db.updateSchedule(schedule.id, { lastFiredAt: prior, recoveryFrom: prior });
       first.start();
       assert.equal(db.listScheduleRuns(schedule.id).find(r => r.status === 'missed')?.message, '停机期间错过了 1 次运行');
       assert.equal(db.getSchedule(schedule.id)?.lastFiredAt, new Date(resumed).toISOString());

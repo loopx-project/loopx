@@ -9,8 +9,9 @@ import tempfile
 import threading
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...control_plane.capability_hooks import POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION
 from ...control_plane.effect_runtime import effect_runtime_result
@@ -24,22 +25,10 @@ from ...registry import (
     atomic_write_json,
 )
 from ...file_lock import LockAcquisitionPolicy, exclusive_file_lock
-from .core import _reject_raw_keys
-from .post_writeback_hook import (
-    PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID,
-    evaluate_periodic_report_trigger_evaluation_intent,
-)
-from .request_action import (
-    PeriodicReportRequestPorts,
-    periodic_report_request_intents,
-    request_entry_for_intent,
-    settle_periodic_report_request,
-)
 from .goal_configuration import (
     managed_session_report_destination,
     uses_default_review_destination,
 )
-from .machine_defaults import build_periodic_report_delivery_authority
 from .runtime_hooks import (
     CAPABILITY_ID as CAPABILITY_ID,
     HOOK_ID as HOOK_ID,
@@ -49,13 +38,40 @@ from .runtime_hooks import (
 )
 from .cadence_journal import cadence_intent, cadence_journal_path, read_cadence_journal
 
+if TYPE_CHECKING:
+    from .request_action import PeriodicReportRequestPorts
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID": (".post_writeback_hook", "PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID"),
+    "PeriodicReportRequestPorts": (".request_action", "PeriodicReportRequestPorts"),
+    "_reject_raw_keys": (".core", "_reject_raw_keys"),
+    "build_periodic_report_delivery_authority": (".machine_defaults", "build_periodic_report_delivery_authority"),
+    "evaluate_periodic_report_trigger_evaluation_intent": (".post_writeback_hook", "evaluate_periodic_report_trigger_evaluation_intent"),
+    "periodic_report_request_intents": (".request_action", "periodic_report_request_intents"),
+    "request_entry_for_intent": (".request_action", "request_entry_for_intent"),
+    "settle_periodic_report_request": (".request_action", "settle_periodic_report_request"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
+
 
 CONSUMPTION_RECEIPT_SCHEMA = "periodic_report_intent_consumption_receipt_v0"
 _SIDECAR_SCAN_CACHE_MAX_ENTRIES = 2048
 _INTENT_RECORDED_MARKER = b"intent_recorded"
-_HOOK_ID_MARKER = PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID.encode("utf-8")
 _SIDECAR_SCAN_CACHE_LOCK = threading.Lock()
-_SIDECAR_SCAN_CACHE: OrderedDict[tuple[str, int, int, int, int], tuple[str, dict[str, Any]] | None] = OrderedDict()
+_SIDECAR_SCAN_CACHE: OrderedDict[tuple[str, int, int, int, int, int], tuple[str, dict[str, Any]] | None] = OrderedDict()
 EDITORIAL_REQUEST_SCHEMA = "periodic_report_editorial_request_v0"
 EDITORIAL_RESPONSE_SCHEMA = "periodic_report_editorial_response_v0"
 _DISPATCH_RE = re.compile(r"^pwh_[0-9a-f]{64}\.json$")
@@ -305,7 +321,7 @@ def _extract_eligible_sidecar_intent(
         value.get("schema_version") != POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION
         or value.get("dispatch_id") != dispatch_id
         or value.get("status") != "intent_recorded"
-        or value.get("hook_id") != PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID
+        or value.get("hook_id") != _lazy("PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID")
         or value.get("capability_id") != CAPABILITY_ID
         or value.get("error_code") is not None
         or type(value.get("attempt_count")) is not int
@@ -318,7 +334,7 @@ def _extract_eligible_sidecar_intent(
     if intent.get("source_receipt_id") != value.get("source_receipt_id"):
         return None
     try:
-        decision = evaluate_periodic_report_trigger_evaluation_intent(intent)
+        decision = _lazy("evaluate_periodic_report_trigger_evaluation_intent")(intent)
     except ValueError:
         return None
     if decision.get("eligible") is not True:
@@ -336,6 +352,23 @@ def _read_sidecar_bytes(path: str) -> bytes:
         return fh.read()
 
 
+def _read_sidecar_bytes_with_verified_stat(path: str) -> tuple[bytes, os.stat_result | None]:
+    with open(path, "rb") as fh:
+        before = os.fstat(fh.fileno())
+        raw = fh.read()
+        after = os.fstat(fh.fileno())
+    if (
+        before.st_dev == after.st_dev
+        and before.st_ino == after.st_ino
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_ctime_ns == after.st_ctime_ns
+        and before.st_size == after.st_size
+        and len(raw) == after.st_size
+    ):
+        return raw, after
+    return raw, None
+
+
 def _read_cached_sidecar_intent(
     entry: os.DirEntry[str], *, dispatch_id: str
 ) -> tuple[str, dict[str, Any]] | None:
@@ -343,19 +376,20 @@ def _read_cached_sidecar_intent(
         st = entry.stat()
     except OSError:
         return None
-    cache_key = (entry.path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    lookup_key = (entry.path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
     with _SIDECAR_SCAN_CACHE_LOCK:
-        if cache_key in _SIDECAR_SCAN_CACHE:
-            _SIDECAR_SCAN_CACHE.move_to_end(cache_key)
-            return _SIDECAR_SCAN_CACHE[cache_key]
+        if lookup_key in _SIDECAR_SCAN_CACHE:
+            _SIDECAR_SCAN_CACHE.move_to_end(lookup_key)
+            return _SIDECAR_SCAN_CACHE[lookup_key]
     try:
-        raw = _read_sidecar_bytes(entry.path)
+        raw, verified_stat = _read_sidecar_bytes_with_verified_stat(entry.path)
     except OSError:
         return None
     # When raw JSON bytes contain no \u escapes, a matching sidecar receipt must
     # literally contain both the "intent_recorded" status and periodic-report hook ID.
+    hook_id_marker = str(_lazy("PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID")).encode("utf-8")
     if b"\\u" not in raw and (
-        _INTENT_RECORDED_MARKER not in raw or _HOOK_ID_MARKER not in raw
+        _INTENT_RECORDED_MARKER not in raw or hook_id_marker not in raw
     ):
         parsed: tuple[str, dict[str, Any]] | None = None
     else:
@@ -364,11 +398,20 @@ def _read_cached_sidecar_intent(
         except (UnicodeDecodeError, json.JSONDecodeError):
             return None
         parsed = _extract_eligible_sidecar_intent(value, dispatch_id=dispatch_id)
-    with _SIDECAR_SCAN_CACHE_LOCK:
-        _SIDECAR_SCAN_CACHE[cache_key] = parsed
-        _SIDECAR_SCAN_CACHE.move_to_end(cache_key)
-        while len(_SIDECAR_SCAN_CACHE) > _SIDECAR_SCAN_CACHE_MAX_ENTRIES:
-            _SIDECAR_SCAN_CACHE.popitem(last=False)
+    if verified_stat is not None:
+        insert_key = (
+            entry.path,
+            verified_stat.st_dev,
+            verified_stat.st_ino,
+            verified_stat.st_mtime_ns,
+            verified_stat.st_ctime_ns,
+            verified_stat.st_size,
+        )
+        with _SIDECAR_SCAN_CACHE_LOCK:
+            _SIDECAR_SCAN_CACHE[insert_key] = parsed
+            _SIDECAR_SCAN_CACHE.move_to_end(insert_key)
+            while len(_SIDECAR_SCAN_CACHE) > _SIDECAR_SCAN_CACHE_MAX_ENTRIES:
+                _SIDECAR_SCAN_CACHE.popitem(last=False)
     return parsed
 
 
@@ -389,13 +432,13 @@ def pending_periodic_report_intents(
             goal_id=goal_id, agent_id=agent_id, subscription=subscription)
         return [cadence] if cadence is not None else []
     pending: list[dict[str, Any]] = []
-    for intent in periodic_report_request_intents(
+    for intent in _lazy("periodic_report_request_intents")(
         runtime_root=runtime_root,
         goal_id=goal_id,
         agent_id=agent_id,
     ):
         try:
-            decision = evaluate_periodic_report_trigger_evaluation_intent(intent)
+            decision = _lazy("evaluate_periodic_report_trigger_evaluation_intent")(intent)
         except ValueError:
             continue
         if decision.get("eligible") is not True:
@@ -424,7 +467,7 @@ def pending_periodic_report_intents(
                 for entry in it
                 if _DISPATCH_RE.fullmatch(entry.name) and entry.is_file()
             ]
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         candidates = []
     candidates.sort(key=lambda entry: entry.name)
     for entry in candidates:
@@ -719,7 +762,7 @@ def _actual_work_window(
     publication_boundary: str | None = None,
 ) -> dict[str, str]:
     end = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-    observed: list[datetime] = []
+    earliest: datetime | None = None
     boundary: datetime | None = None
     if publication_boundary:
         try:
@@ -731,21 +774,50 @@ def _actual_work_window(
         if boundary.tzinfo is None or boundary >= end:
             raise ValueError("periodic-report publication boundary is invalid")
         boundary = boundary.astimezone(end.tzinfo)
-        observed.append(boundary)
+        earliest = boundary
     run_index = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
-    if run_index.is_file():
+    # When publication_boundary is set, it is already the minimum allowed bound
+    # (every retained timestamp satisfies value >= boundary), so scanning
+    # runs/index.jsonl cannot lower the start timestamp.
+    if boundary is None and run_index.is_file():
+        agent_token_utf8 = json.dumps(agent_id, ensure_ascii=False).encode("utf-8")
+        agent_token_ascii = json.dumps(agent_id, ensure_ascii=True).encode("utf-8")
+        has_distinct_ascii = agent_token_ascii != agent_token_utf8
         try:
-            rows = run_index.read_text(encoding="utf-8").split("\n")
+            with run_index.open("rb") as handle:
+                for raw_bytes in handle:
+                    if (
+                        agent_token_utf8 not in raw_bytes
+                        and (not has_distinct_ascii or agent_token_ascii not in raw_bytes)
+                        and b"\\u" not in raw_bytes
+                    ):
+                        continue
+                    line_bytes = raw_bytes[:-1] if raw_bytes.endswith(b"\n") else raw_bytes
+                    if not line_bytes or not line_bytes.strip():
+                        continue
+                    try:
+                        row = json.loads(line_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(row, Mapping) or row.get("agent_id") != agent_id:
+                        continue
+                    raw = str(row.get("generated_at") or "").strip()
+                    try:
+                        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    if value.tzinfo is None or end.tzinfo is None:
+                        continue
+                    value = value.astimezone(end.tzinfo)
+                    if value <= end and (earliest is None or value < earliest):
+                        earliest = value
         except OSError:
-            rows = []
-        for raw_row in rows:
-            try:
-                row = json.loads(raw_row)
-            except json.JSONDecodeError:
+            pass
+    if boundary is None:
+        for fact in facts:
+            raw = str(fact.get("completed_at") or fact.get("updated_at") or "").strip()
+            if not raw:
                 continue
-            if not isinstance(row, Mapping) or row.get("agent_id") != agent_id:
-                continue
-            raw = str(row.get("generated_at") or "").strip()
             try:
                 value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
             except ValueError:
@@ -753,22 +825,9 @@ def _actual_work_window(
             if value.tzinfo is None or end.tzinfo is None:
                 continue
             value = value.astimezone(end.tzinfo)
-            if value <= end and (boundary is None or value >= boundary):
-                observed.append(value)
-    for fact in facts:
-        raw = str(fact.get("completed_at") or fact.get("updated_at") or "").strip()
-        if not raw:
-            continue
-        try:
-            value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if value.tzinfo is None or end.tzinfo is None:
-            continue
-        value = value.astimezone(end.tzinfo)
-        if value <= end and (boundary is None or value >= boundary):
-            observed.append(value)
-    start = min(observed, default=end)
+            if value <= end and (earliest is None or value < earliest):
+                earliest = value
+    start = earliest if earliest is not None else end
     # The document protocol requires a non-empty half-open window. A stage with
     # only one timestamp still represents that exact completion instant.
     document_start = start if start < end else end - timedelta(microseconds=1)
@@ -854,7 +913,7 @@ def _load_editorial_response(
         raise ValueError("periodic-report editorial response is unreadable") from exc
     if not isinstance(response, Mapping):
         raise ValueError("periodic-report editorial response must be an object")
-    _reject_raw_keys(response, "periodic-report editorial response")
+    _lazy("_reject_raw_keys")(response, "periodic-report editorial response")
     if (
         response.get("schema_version") != EDITORIAL_RESPONSE_SCHEMA
         or response.get("request_digest") != request.get("request_digest")
@@ -1077,11 +1136,11 @@ def _consume_pending_periodic_report_intent(
             "status": "original_conversation_required", "goal_id": goal_id,
             "agent_id": agent_id, "external_writes_performed": False}
     intent = intents[0]
-    trigger = evaluate_periodic_report_trigger_evaluation_intent(intent)
+    trigger = _lazy("evaluate_periodic_report_trigger_evaluation_intent")(intent)
     payload = intent["payload"]
     report_request = payload.get("report_request")
     request_entry = (
-        request_entry_for_intent(
+        _lazy("request_entry_for_intent")(
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
@@ -1130,7 +1189,7 @@ def _consume_pending_periodic_report_intent(
             and isinstance(durable, Mapping)
             and durable.get("status") == "delivery_ready"
         ):
-            settlement = settle_periodic_report_request(
+            settlement = _lazy("settle_periodic_report_request")(
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 goal_id=goal_id,
@@ -1275,7 +1334,7 @@ def _consume_pending_periodic_report_intent(
         document=document, artifacts=[markdown, html]
     )
     generation = bundle["generation_receipt"]
-    delivery_authority = None if steward_review else build_periodic_report_delivery_authority(subscription)
+    delivery_authority = None if steward_review else _lazy("build_periodic_report_delivery_authority")(subscription)
     result: dict[str, Any] = {
         "ok": True,
         "schema_version": CONSUMPTION_RECEIPT_SCHEMA,
@@ -1416,7 +1475,7 @@ def _consume_pending_periodic_report_intent(
     }
     atomic_write_json(receipt_path, durable)
     if request_entry is not None:
-        settlement = settle_periodic_report_request(
+        settlement = _lazy("settle_periodic_report_request")(
             registry_path=registry_path,
             runtime_root=runtime_root,
             goal_id=goal_id,

@@ -8,13 +8,16 @@ outcomes, native abort, and session cleanup.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
+import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 import uuid
 
@@ -32,6 +35,7 @@ from ..hosts.oar_client import (
 )
 
 from .oar_turn import OarChatTurn, OarChatTurns, oar_session_is_live
+from .context_usage import context_usage_from_oar_result
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -53,10 +57,39 @@ def _oar_chat_error(
     )
 
 
-def oar_chat_model_options(
+_OAR_MODEL_OPTIONS_CACHE_TTL_SECONDS = 120.0
+_OAR_MODEL_OPTIONS_CACHE_MAX_ENTRIES = 32
+
+
+@dataclass
+class _OarModelOptionsFlight:
+    event: threading.Event
+    generation: int
+    seq: int
+    result: dict[str, Any] | None = None
+    error: BaseException | None = None
+
+
+_oar_model_options_lock = threading.Lock()
+_oar_model_options_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_oar_model_options_inflight: dict[tuple[str, str, str], _OarModelOptionsFlight] = {}
+_oar_model_options_key_seq: dict[tuple[str, str, str], int] = {}
+_oar_model_options_cache_generation = 0
+
+
+def clear_oar_model_options_cache() -> None:
+    """Clear the bounded in-memory OAR model catalog cache (used by tests)."""
+    global _oar_model_options_cache_generation
+    with _oar_model_options_lock:
+        _oar_model_options_cache_generation += 1
+        _oar_model_options_cache.clear()
+        _oar_model_options_inflight.clear()
+        _oar_model_options_key_seq.clear()
+
+
+def _probe_oar_chat_model_options(
     work_dir: Path, *, agent_id: str, runtime_id: str, display_name: str,
 ) -> dict[str, Any]:
-    """Read one OAR runtime's creation-form choices without opening a Chat turn."""
     from ..capabilities.native_chat.model_settings import normalize_agent_model_id
     from .acp import _compact_label
 
@@ -86,6 +119,74 @@ def oar_chat_model_options(
             "model": {"id": "model", "label": "Model", "selected": selected, "options": options}}
 
 
+def oar_chat_model_options(
+    work_dir: Path, *, agent_id: str, runtime_id: str, display_name: str, force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Read one OAR runtime's creation-form choices without opening a Chat turn.
+
+    Caches only successful, non-empty catalogs with bounded LRU+TTL eviction and
+    coalesces concurrent probes per ``(agent_id, runtime_id, resolved work_dir)``.
+    """
+    cache_key = (agent_id, runtime_id, str(Path(work_dir).resolve()))
+    leader = False
+    with _oar_model_options_lock:
+        if not force_refresh:
+            cached = _oar_model_options_cache.get(cache_key)
+            if cached is not None:
+                stored_at, payload = cached
+                if time.monotonic() - stored_at < _OAR_MODEL_OPTIONS_CACHE_TTL_SECONDS:
+                    _oar_model_options_cache.move_to_end(cache_key)
+                    return copy.deepcopy(payload)
+                _oar_model_options_cache.pop(cache_key, None)
+            flight = _oar_model_options_inflight.get(cache_key)
+        else:
+            flight = None
+        if flight is None:
+            seq = _oar_model_options_key_seq.get(cache_key, 0) + 1
+            _oar_model_options_key_seq[cache_key] = seq
+            flight = _OarModelOptionsFlight(
+                event=threading.Event(),
+                generation=_oar_model_options_cache_generation,
+                seq=seq,
+            )
+            _oar_model_options_inflight[cache_key] = flight
+            leader = True
+
+    if not leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        assert flight.result is not None
+        return copy.deepcopy(flight.result)
+
+    try:
+        result = _probe_oar_chat_model_options(
+            work_dir, agent_id=agent_id, runtime_id=runtime_id, display_name=display_name,
+        )
+        flight.result = copy.deepcopy(result)
+        model_info = result.get("model")
+        has_options = isinstance(model_info, dict) and bool(model_info.get("options"))
+        if result.get("supported") is True and has_options:
+            with _oar_model_options_lock:
+                if (
+                    _oar_model_options_cache_generation == flight.generation
+                    and _oar_model_options_key_seq.get(cache_key) == flight.seq
+                ):
+                    _oar_model_options_cache[cache_key] = (time.monotonic(), copy.deepcopy(result))
+                    _oar_model_options_cache.move_to_end(cache_key)
+                    while len(_oar_model_options_cache) > _OAR_MODEL_OPTIONS_CACHE_MAX_ENTRIES:
+                        _oar_model_options_cache.popitem(last=False)
+        return copy.deepcopy(result)
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with _oar_model_options_lock:
+            if _oar_model_options_inflight.get(cache_key) is flight:
+                _oar_model_options_inflight.pop(cache_key, None)
+        flight.event.set()
+
+
 @dataclass
 class OarChatAdapter:
     """First-class LoopX Chat adapter backed directly by ``OarSessionClient``."""
@@ -103,7 +204,7 @@ class OarChatAdapter:
     service_tier: str | None = None
     resumed: bool = False
     permission_mode: str = "read_only"
-    idle_timeout_sec: float | None = 600.0
+    idle_timeout_sec: float | None = None
     hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
@@ -147,7 +248,7 @@ class OarChatAdapter:
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: str = "read_only",
-        idle_timeout_sec: float | None = 600.0,
+        idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None,
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,
@@ -657,6 +758,13 @@ class OarChatAdapter:
                 error_code="protocol_error",
             )
         emit_activity(activity_steps.finish_turn(completed=True))
+
+        # OAR's prompt result carries the latest context fullness and token
+        # composition. Persist the truthful projection for the context ring;
+        # older hosts that omit both reports keep the previous reading.
+        context_usage = context_usage_from_oar_result(prompt_result)
+        if context_usage is not None:
+            emit("context_usage.updated", {"context_usage": context_usage})
 
         result_text = str(prompt_result.get("text") or "")
         streamed_response = "".join(parts)

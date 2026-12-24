@@ -1,31 +1,71 @@
 from __future__ import annotations
 
 import re
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .control_plane.presentation.global_manager_contract import (
-    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
-)
-from .control_plane.goals.contract_health import (
-    CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
-    contract_error_views,
-)
-from .control_plane.projection_envelope_facts import (
-    render_projection_envelope_markdown,
-    seal_projection_envelope,
-    source_fact,
-)
-from .control_plane.quota.error_codes import (
-    QuotaIdentityPrecondition,
-    QuotaIdentityPreconditionError,
-)
-from .control_plane.runtime.time import now_utc_iso
-from .control_plane.todos.decision_scope import project_global_todo_readiness
-from .presentation.markdown import as_dict, as_list
-from .presentation.public_safety import public_safe_boundary, redact_public_text
-from .quota import build_quota_should_run
-from .status import collect_status
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "SCHEMA_VERSION": (
+        ".control_plane.presentation.global_manager_contract",
+        "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION",
+    ),
+    "CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION": (
+        ".control_plane.goals.contract_health",
+        "CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION",
+    ),
+    "contract_error_views": (
+        ".control_plane.goals.contract_health",
+        "contract_error_views",
+    ),
+    "render_projection_envelope_markdown": (
+        ".control_plane.projection_envelope_facts",
+        "render_projection_envelope_markdown",
+    ),
+    "seal_projection_envelope": (
+        ".control_plane.projection_envelope_facts",
+        "seal_projection_envelope",
+    ),
+    "source_fact": (".control_plane.projection_envelope_facts", "source_fact"),
+    "QuotaIdentityPrecondition": (
+        ".control_plane.quota.error_codes",
+        "QuotaIdentityPrecondition",
+    ),
+    "QuotaIdentityPreconditionError": (
+        ".control_plane.quota.error_codes",
+        "QuotaIdentityPreconditionError",
+    ),
+    "now_utc_iso": (".control_plane.runtime.time", "now_utc_iso"),
+    "project_global_todo_readiness": (
+        ".control_plane.todos.decision_scope",
+        "project_global_todo_readiness",
+    ),
+    "public_safe_boundary": (".presentation.public_safety", "public_safe_boundary"),
+    "redact_public_text": (".presentation.public_safety", "redact_public_text"),
+    "build_quota_should_run": (".quota", "build_quota_should_run"),
+    "collect_status": (".status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def as_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 COMMAND = "/loopx-global-todos"
@@ -40,7 +80,7 @@ _READINESS_DISPLAY_RANK = {"runnable": 0, "deferred_ready": 1, "blocked": 2}
 
 
 def _redact_text(value: object, *, limit: int = 260) -> str:
-    return redact_public_text(
+    return _resolve("redact_public_text")(
         value,
         limit=limit,
         replacements={"/loop-global-todos": COMMAND},
@@ -68,14 +108,14 @@ def build_global_todos_error(
 ) -> dict[str, Any]:
     payload = {
         "ok": False,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": _resolve("SCHEMA_VERSION"),
         "request": _request(),
-        "generated_at": now_utc_iso(),
+        "generated_at": _resolve("now_utc_iso")(),
         "error": _redact_text(error),
         "omissions": [
             "Raw/private failure details and local paths were intentionally omitted."
         ],
-        "boundary": public_safe_boundary(),
+        "boundary": _resolve("public_safe_boundary")(),
     }
     try:
         payload["projection_envelope"] = _todos_envelope(
@@ -118,6 +158,8 @@ def is_unregistered_agent_scope_miss(
 ) -> bool:
     if not agent_id:
         return False
+    QuotaIdentityPrecondition = _resolve("QuotaIdentityPrecondition")
+    QuotaIdentityPreconditionError = _resolve("QuotaIdentityPreconditionError")
     if isinstance(payload, QuotaIdentityPreconditionError):
         return payload.precondition in {
             QuotaIdentityPrecondition.REQUESTED_AGENT_REGISTERED,
@@ -219,7 +261,7 @@ def _quotas_for_goal(
     warnings: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], bool]:
     try:
-        payload = build_quota_should_run(
+        payload = _resolve("build_quota_should_run")(
             status_payload,
             goal_id=goal_id,
             agent_id=agent_id,
@@ -257,7 +299,7 @@ def _quotas_for_goal(
             scoped_failed = False
             for candidate_agent_id in registered_agents:
                 try:
-                    scoped = build_quota_should_run(
+                    scoped = _resolve("build_quota_should_run")(
                         status_payload,
                         goal_id=goal_id,
                         agent_id=candidate_agent_id,
@@ -335,7 +377,7 @@ def _classify_goal_todos(
     goal_id: str,
     warnings: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    projection = project_global_todo_readiness(payload)
+    projection = _resolve("project_global_todo_readiness")(payload)
     warnings.extend(
         _warning(goal_id=goal_id, **warning)
         for warning in projection["warnings"]
@@ -413,12 +455,13 @@ def _scoped_status_failure(
         or not diagnostics
         or not all(
             isinstance(row, dict)
-            and row.get("schema_version") == CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION
+            and row.get("schema_version")
+            == _resolve("CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION")
             for row in diagnostics
         )
     ):
         return None
-    views = contract_error_views(diagnostics)
+    views = _resolve("contract_error_views")(diagnostics)
     if (
         views["global_errors"]
         or views["errors"] != contract.get("errors")
@@ -530,9 +573,10 @@ def _todos_envelope(
         omitted.append({"reason": "status_unavailable", "count": 1})
     queue = status_payload.get("attention_queue")
     queue_read = isinstance(queue, dict) and isinstance(queue.get("items"), list)
-    return seal_projection_envelope(
+    source_fact = _resolve("source_fact")
+    return _resolve("seal_projection_envelope")(
         projection="global_todos",
-        observed_at=now_utc_iso(),
+        observed_at=_resolve("now_utc_iso")(),
         sources=[
             source_fact(
                 "global_registry",
@@ -607,7 +651,8 @@ def build_global_todos(
 ) -> dict[str, Any]:
     normalized_limit = max(1, limit)
     scan_limit = max(normalized_limit * 4, 40)
-    status_payload = collect_status(
+    now_utc_iso = _resolve("now_utc_iso")
+    status_payload = _resolve("collect_status")(
         registry_path=registry_path,
         runtime_root_override=runtime_root_override,
         limit=scan_limit,
@@ -688,7 +733,7 @@ def build_global_todos(
 
     return {
         "ok": True,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": _resolve("SCHEMA_VERSION"),
         "request": _request(),
         "generated_at": now_utc_iso(),
         "summary": {
@@ -729,7 +774,7 @@ def build_global_todos(
             ),
             "Recent progress, gates, and unrelated risks are outside this focused command.",
         ],
-        "boundary": public_safe_boundary(),
+        "boundary": _resolve("public_safe_boundary")(),
     }
 
 
@@ -747,6 +792,9 @@ def _render_todo_line(todo: dict[str, Any]) -> str:
 
 
 def render_global_todos_markdown(payload: dict[str, Any]) -> str:
+    render_projection_envelope_markdown = _resolve(
+        "render_projection_envelope_markdown"
+    )
     if not payload.get("ok"):
         lines = [
             "# LoopX Global Todos Unavailable",

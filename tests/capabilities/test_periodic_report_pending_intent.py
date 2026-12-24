@@ -2090,20 +2090,20 @@ def test_sidecar_scan_cache_prefilter_invalidation_unicode_and_isolation(
 
     read_calls = 0
     json_loads_calls = 0
-    orig_read_bytes = pi._read_sidecar_bytes
+    orig_read_with_stat = pi._read_sidecar_bytes_with_verified_stat
     orig_json_loads = pi.json.loads
 
-    def counted_read_bytes(path: str) -> bytes:
+    def counted_read_with_stat(path: str):
         nonlocal read_calls
         read_calls += 1
-        return orig_read_bytes(path)
+        return orig_read_with_stat(path)
 
     def counted_json_loads(s, *args, **kwargs):
         nonlocal json_loads_calls
         json_loads_calls += 1
         return orig_json_loads(s, *args, **kwargs)
 
-    monkeypatch.setattr(pi, "_read_sidecar_bytes", counted_read_bytes)
+    monkeypatch.setattr(pi, "_read_sidecar_bytes_with_verified_stat", counted_read_with_stat)
     monkeypatch.setattr(pi.json, "loads", counted_json_loads)
 
     # Cold scan: reads 22 files, but skips json.loads on all 20 not_applicable files.
@@ -2147,3 +2147,83 @@ def test_sidecar_scan_cache_prefilter_invalidation_unicode_and_isolation(
         "promoted-idem-key",
     }
     assert read_calls == 23
+
+    # Same-size in-place rewrite with restored mtime must invalidate via st_ctime_ns.
+    import os as _os
+
+    orig_stat = valid_path.stat()
+    orig_raw = valid_path.read_text(encoding="utf-8")
+    assert "intent_recorded" in orig_raw
+    rewritten_raw = orig_raw.replace("intent_recorded", "intent_rejected", 1)
+    assert len(rewritten_raw.encode("utf-8")) == orig_stat.st_size
+    valid_path.write_text(rewritten_raw, encoding="utf-8")
+    _os.utime(valid_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    after_same_size = pi.pending_periodic_report_intents(
+        registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID
+    )
+    assert {item["idempotency_key"] for item in after_same_size} == {"promoted-idem-key"}
+    assert read_calls == 24
+
+    # Directory PermissionError during os.scandir must propagate instead of returning [].
+    orig_scandir = pi.os.scandir
+
+    def denied_scandir(path):
+        if Path(path) == hooks_dir:
+            raise PermissionError("simulated hook dir permission error")
+        return orig_scandir(path)
+
+    monkeypatch.setattr(pi.os, "scandir", denied_scandir)
+    with pytest.raises(PermissionError, match="simulated hook dir permission error"):
+        pi.pending_periodic_report_intents(
+            registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID
+        )
+
+
+def test_actual_work_window_streams_escaped_and_utf8_agents_and_short_circuits_boundary(
+    tmp_path: Path,
+) -> None:
+    from loopx.capabilities.periodic_report.pending_intent import _actual_work_window
+
+    runs_dir = tmp_path / "goals" / "g-stream" / "runs"
+    runs_dir.mkdir(parents=True)
+    index_path = runs_dir / "index.jsonl"
+    # Row 1: other agent (skipped by prefilter)
+    # Row 2: target agent with \u-escaped JSON agent_id (must NOT be skipped)
+    # Row 3: target agent with raw U+0085 NEL inside summary (LF-only framing)
+    rows = [
+        json.dumps(
+            {
+                "agent_id": "other-agent",
+                "generated_at": "2026-12-01T00:00:00Z",
+            }
+        ),
+        '{"agent_id": "\\u0074arget-agent", "generated_at": "2026-12-05T04:00:00Z"}',
+        json.dumps(
+            {
+                "agent_id": "target-agent",
+                "generated_at": "2026-12-06T08:00:00Z",
+                "summary": "note\x85with-nel",
+            },
+            ensure_ascii=False,
+        ),
+    ]
+    index_path.write_bytes(("\n".join(rows) + "\n").encode("utf-8"))
+
+    no_boundary = _actual_work_window(
+        runtime_root=tmp_path,
+        goal_id="g-stream",
+        agent_id="target-agent",
+        facts=[{"completed_at": "2026-12-07T00:00:00Z"}],
+        completed_at="2026-12-08T00:00:00Z",
+    )
+    assert no_boundary["start_at"].startswith("2026-12-05T04:00:00"), no_boundary
+
+    with_boundary = _actual_work_window(
+        runtime_root=tmp_path,
+        goal_id="g-stream",
+        agent_id="target-agent",
+        facts=[{"completed_at": "2026-12-07T00:00:00Z"}],
+        completed_at="2026-12-08T00:00:00Z",
+        publication_boundary="2026-12-06T00:00:00Z",
+    )
+    assert with_boundary["start_at"].startswith("2026-12-06T00:00:00"), with_boundary

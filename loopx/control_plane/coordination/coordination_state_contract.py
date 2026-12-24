@@ -54,6 +54,17 @@ TODO_DOMAIN_REQUIRED_FIELDS = tuple(_DOMAIN["required_fields"])
 if not set(TODO_DOMAIN_REQUIRED_FIELDS) <= set(TODO_DOMAIN_RECORD_FIELDS):
     raise CoordinationStateContractError("Todo domain required fields are not declared")
 
+_CANONICAL_FIELD_SET_CACHE: dict[
+    tuple[tuple[str, ...], tuple[str, ...]], frozenset[str]
+] = {
+    (TODO_CANONICAL_READ_RECORD_FIELDS, TODO_CANONICAL_REQUIRED_READ_FIELDS): frozenset(
+        TODO_CANONICAL_READ_RECORD_FIELDS
+    ),
+    (TODO_DOMAIN_RECORD_FIELDS, TODO_DOMAIN_REQUIRED_FIELDS): frozenset(
+        TODO_DOMAIN_RECORD_FIELDS
+    ),
+}
+
 
 def canonical_record_fields(
     value: Mapping[str, object],
@@ -70,28 +81,36 @@ def canonical_record_fields(
     fields outside the machine-owned coordination record.
     """
 
-    unknown_required = sorted(set(required_fields).difference(fields))
-    if unknown_required:
-        raise CoordinationStateContractError(
-            f"{label} required fields are absent from fields: "
-            + ", ".join(unknown_required)
-        )
+    cache_key = (fields, required_fields)
+    allowed_fields = _CANONICAL_FIELD_SET_CACHE.get(cache_key)
+    if allowed_fields is None:
+        allowed_fields = frozenset(fields)
+        unknown_required = sorted(set(required_fields).difference(allowed_fields))
+        if unknown_required:
+            raise CoordinationStateContractError(
+                f"{label} required fields are absent from fields: "
+                + ", ".join(unknown_required)
+            )
+        if len(_CANONICAL_FIELD_SET_CACHE) < 32:
+            _CANONICAL_FIELD_SET_CACHE[cache_key] = allowed_fields
     if reject_unknown:
-        unexpected = sorted(set(value).difference(fields))
-        if unexpected:
+        if not allowed_fields.issuperset(value):
+            unexpected = sorted(set(value).difference(allowed_fields))
             raise CoordinationStateContractError(
                 f"{label} has unversioned fields: {', '.join(unexpected)}"
             )
-    record = {
-        field: value[field]
-        for field in fields
-        if field in value and value[field] is not None
-    }
-    missing = [field for field in required_fields if field not in record]
-    if missing:
-        raise CoordinationStateContractError(
-            f"{label} omits required fields: {', '.join(missing)}"
-        )
+    get = value.get
+    record: dict[str, object] = {}
+    for field in fields:
+        field_value = get(field)
+        if field_value is not None:
+            record[field] = field_value
+    for field in required_fields:
+        if field not in record:
+            missing = [req for req in required_fields if req not in record]
+            raise CoordinationStateContractError(
+                f"{label} omits required fields: {', '.join(missing)}"
+            )
     return record
 
 

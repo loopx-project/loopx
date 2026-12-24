@@ -62,6 +62,10 @@ export interface LoopxBinding {
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
 export class LoopxBindings {
   private map = new Map<string, LoopxBinding>();
+  private generation = Symbol();
+
+  /** Changes only when the replacement map becomes visible, including a same-size rebind. */
+  get revision(): symbol { return this.generation; }
 
   constructor(private readonly file: string) {
     if (!existsSync(file)) return;
@@ -149,6 +153,7 @@ export class LoopxBindings {
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(next), null, 1));
     renameSync(tmp, this.file);
     this.map = next;
+    this.generation = Symbol();
   }
 }
 

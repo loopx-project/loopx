@@ -884,12 +884,17 @@ print('Captured public best 7; continued candidate 8; consumed round agent-3; no
 @pytest.mark.parametrize("turn_envelope,complete_turn", [(None, None), (False, False), (True, False), (False, True)],
                          ids=["legacy", "ordinary", "envelope", "complete"])
 @pytest.mark.parametrize("context_option", [None, "codex_context_dir", "codex_context_root"])
+@pytest.mark.parametrize("without_full_cli", [False, True], ids=["ordinary", "core"])
 def test_interrupted_cursor_requires_exact_unreleased_final_guard(
-        tmp_path, monkeypatch, turn_envelope, complete_turn, context_option):
+        tmp_path, monkeypatch, turn_envelope, complete_turn, context_option, without_full_cli):
     """A stopped command is eligible only at the declared pre-output boundary."""
     import copy
     import shlex
+    import sys
     from loopx.hosts.codex_checkpoint import _verify_interrupted_guard
+
+    if without_full_cli:
+        monkeypatch.setitem(sys.modules, "loopx.cli", None)
 
     guard = {"cli": "/fixture/loopx", "workspace": str(tmp_path), "registry": "/fixture/registry.json",
              "runtime_root": "/fixture/runtime", "goal_id": "research", "agent_id": "worker",

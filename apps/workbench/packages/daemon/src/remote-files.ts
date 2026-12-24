@@ -119,13 +119,15 @@ IFS= read -r limit
 root=$(canon_path "$root") || { printf 'CALLI outside\\n'; exit 3; }
 case "$rel" in
   /*) target=$rel ;;
-  *) target=$root/$rel ;;
+  *) target="\${root%/}/$rel" ;;
 esac
 target=$(canon_path "$target") || { printf 'CALLI outside\\n'; exit 3; }
-case "$target" in
-  "$root"|"$root"/*) ;;
-  *) printf 'CALLI outside\\n'; exit 3 ;;
-esac
+if [ "$root" != "/" ]; then
+  case "$target" in
+    "$root"|"$root"/*) ;;
+    *) printf 'CALLI outside\\n'; exit 3 ;;
+  esac
+fi
 refuse_loop "$root" "$target" || { printf 'CALLI outside\\n'; exit 3; }
 if [ ! -e "$target" ]; then printf 'CALLI not_found\\n'; exit 4; fi
 if [ ! -f "$target" ]; then printf 'CALLI not_file\\n'; exit 8; fi
@@ -173,13 +175,15 @@ IFS= read -r expect
 root=$(canon_path "$root") || { printf 'CALLI outside\\n'; exit 3; }
 case "$rel" in
   /*) target=$rel ;;
-  *) target=$root/$rel ;;
+  *) target="\${root%/}/$rel" ;;
 esac
 target=$(canon_path "$target") || { printf 'CALLI outside\\n'; exit 3; }
-case "$target" in
-  "$root"|"$root"/*) ;;
-  *) printf 'CALLI outside\\n'; exit 3 ;;
-esac
+if [ "$root" != "/" ]; then
+  case "$target" in
+    "$root"|"$root"/*) ;;
+    *) printf 'CALLI outside\\n'; exit 3 ;;
+  esac
+fi
 refuse_loop "$root" "$target" || { printf 'CALLI outside\\n'; exit 3; }
 if [ -d "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then printf 'CALLI not_file\\n'; exit 8; fi
 parent=$(dirname "$target")
@@ -211,13 +215,15 @@ IFS= read -r rel
 root=$(canon_path "$root") || { printf 'CALLI outside\\n'; exit 3; }
 case "$rel" in
   /*) target=$rel ;;
-  *) target=$root/$rel ;;
+  *) target="\${root%/}/$rel" ;;
 esac
 target=$(canon_path "$target") || { printf 'CALLI outside\\n'; exit 3; }
-case "$target" in
-  "$root"|"$root"/*) ;;
-  *) printf 'CALLI outside\\n'; exit 3 ;;
-esac
+if [ "$root" != "/" ]; then
+  case "$target" in
+    "$root"|"$root"/*) ;;
+    *) printf 'CALLI outside\\n'; exit 3 ;;
+  esac
+fi
 refuse_loop "$root" "$target" || { printf 'CALLI outside\\n'; exit 3; }
 if [ ! -e "$target" ]; then printf 'CALLI not_found\\n'; exit 4; fi
 if [ ! -d "$target" ]; then printf 'CALLI not_dir\\n'; exit 8; fi
@@ -324,8 +330,11 @@ function value(value: unknown, what: string): string {
 }
 
 function count(value: unknown, fallback: number, what: string): number {
-  if (value === undefined || value === null || value === '') return fallback;
-  const n = typeof value === 'number' ? value : Number(value);
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value.trim()))) {
+    throw new HttpError(400, `${what}需要是非负整数`);
+  }
+  const n = typeof value === 'number' ? value : Number(value.trim());
   if (!Number.isSafeInteger(n) || n < 0) throw new HttpError(400, `${what}需要是非负整数`);
   return n;
 }
@@ -378,8 +387,12 @@ export async function writeRemoteText(
   if (typeof text !== 'string' || text.includes('\0')) throw new HttpError(400, '只能写入文本');
   const bytes = Buffer.byteLength(text);
   if (bytes > MAX_WRITE_BYTES) throw new HttpError(413, `文件不能超过 ${MAX_WRITE_BYTES} 字节`);
-  const expect = typeof opts.expectHash === 'string' ? opts.expectHash.trim().toLowerCase() : '';
-  if (expect && !/^[a-f0-9]{64}$/.test(expect)) throw new HttpError(400, 'hash 需要是 64 位十六进制');
+  let expect = '';
+  if (opts.expectHash !== undefined && opts.expectHash !== null) {
+    if (typeof opts.expectHash !== 'string') throw new HttpError(400, 'hash 需要是 64 位十六进制');
+    expect = opts.expectHash.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(expect)) throw new HttpError(400, 'hash 需要是 64 位十六进制');
+  }
   const run = await exec(WRITE_SCRIPT, { input: `${scope}\n${rel}\n${expect}\n${text}` });
   const got = marker(run);
   if (got.kind !== 'ok') failed(got.kind, got.args, run);

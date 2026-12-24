@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -509,6 +510,30 @@ def _should_propagate_node_compile_cache() -> bool:
     )
 
 
+def _remove_compile_cache(cache_dir: Path, created: os.stat_result) -> None:
+    # Node can flush bytecode between rmtree's scan and its final rmdir.
+    # Retry that race only, never taking over a replacement directory.
+    delays = iter((0.05, 0.2, 0.8))
+    while True:
+        try:
+            if not os.path.samestat(created, cache_dir.lstat()):
+                raise OSError("compile cache directory changed during cleanup")
+            remove_owned_tree(cache_dir)
+            return
+        except FileNotFoundError:
+            # A missing child alone is not proof the cache is gone.
+            try:
+                cache_dir.lstat()
+            except FileNotFoundError:
+                return
+            raise
+        except OSError as exc:
+            delay = next(delays, None)
+            if exc.errno != errno.ENOTEMPTY or delay is None:
+                raise
+            time.sleep(delay)
+
+
 @contextmanager
 def _run_scoped_node_compile_cache(
     cleanup_failures: list[dict[str, object]], *, enabled: bool,
@@ -522,15 +547,14 @@ def _run_scoped_node_compile_cache(
         return
     cache_dir = Path(tempfile.mkdtemp(prefix="loopx-smoke-compile-cache-"))
     os.chmod(cache_dir, 0o700)
+    created = cache_dir.lstat()
     token = _ACTIVE_NODE_COMPILE_CACHE.set(cache_dir)
     try:
         yield
     finally:
         _ACTIVE_NODE_COMPILE_CACHE.reset(token)
         try:
-            remove_owned_tree(cache_dir)
-        except FileNotFoundError:
-            pass
+            _remove_compile_cache(cache_dir, created)
         except OSError as exc:
             cleanup_failures.append({
                 "ok": False, "status": "failed",

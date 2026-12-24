@@ -4,17 +4,22 @@ from pathlib import Path
 import pytest
 
 from loopx.rollout_event_log import rollout_event_log_path
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _spend_run_count, _write_fixture,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "quota-guard-receipt"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_read_original_quota_receipt_before_and_after_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, claimed=False, provider=provider)
     log = rollout_event_log_path(runtime, GOAL_ID)
     scope = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", "host-original")

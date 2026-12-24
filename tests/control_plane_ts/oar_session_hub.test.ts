@@ -511,6 +511,76 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
   }
 });
 
+test("Antigravity resume can confirm a pin without the model menu", { skip: process.platform === "win32" }, async t => {
+  const cwd = await tempDir(t);
+  const executablePath = path.join(cwd, "agy.mjs");
+  const resume = "00000000-0000-4000-8000-000000000001";
+  const requestLog = path.join(cwd, "requests");
+  const hub = new OarSessionHub();
+  t.after(() => hub.disposeAll());
+  await writeFile(executablePath, `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { appendFileSync, readFileSync } from "node:fs";
+if (!process.argv.includes("acp")) {
+  console.log(process.argv.includes("--help") ? "Usage of antigravity-cli" : "1.9.0");
+  process.exit(0);
+}
+const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
+const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
+const configOptions = [first, next, last][attempts];
+for await (const line of createInterface({input: process.stdin})) {
+  const {id, method, params} = JSON.parse(line);
+  if (id == null) continue;
+  appendFileSync(log, method + "\\n");
+  let result;
+  if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
+  else if (method === "session/list") result = {sessions:[{sessionId, cwd:process.cwd()}]};
+  else if (params.sessionId !== sessionId) process.exit(2);
+  else if (method === "session/resume") result = {sessionId, configOptions};
+  else if (method === "session/prompt") result = {stopReason:"end_turn"};
+  else process.exit(3);
+  console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
+}
+`, { mode: 0o700 });
+  const option = (id: string, currentValue: string, options: object[] = []) =>
+    ({ id, name: id, type: "select", category: id, currentValue, options });
+  const model = option("model", "carbon"), effort = option("thought_level", "high");
+  const live = [model, effort];
+  const other = option("model", "other");
+  const request = decodeOpenSessionParams({
+    runtimeId: "antigravity", cwd, executablePath, resume, permissionMode: "unrestricted_explicit",
+    model: "carbon", effort: "high", sessionKey: "pin",
+  });
+  for (const { first, next, last = live, attempts, allowed } of [
+    { first: [], next: live, attempts: 2, allowed: true },
+    { first: [], next: [], attempts: 3, allowed: true },
+    { first: [], next: [], last: [], attempts: 3, allowed: false },
+    { first: [], next: [], last: [other, effort], attempts: 3, allowed: false },
+    { first: [], next: [model], attempts: 2, allowed: false },
+    { first: [], next: [other, effort], attempts: 2, allowed: false },
+    { first: [], next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
+    { first: [other], next: live, attempts: 1, allowed: false },
+    { first: [option("model", "carbon", [{ value: "other", name: "other" }])], next: live, attempts: 1, allowed: false },
+    { first: live, next: live, attempts: 2, allowed: true },
+  ]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ first, next, last }));
+    if (allowed) {
+      const opened = await hub.openSession(request);
+      assert.equal(opened.native_session_id, resume);
+      assert.equal(opened.model, "carbon");
+      assert.equal(opened.effort, "high");
+      await hub.sendPrompt({ sessionKey: "pin", input: "work", expectedModel: "carbon", expectedEffort: "high" });
+      await hub.closeSession("pin");
+    } else {
+      await assert.rejects(hub.openSession(request), { code: "oar_model_confirmation_failed" });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
+    assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
+  }
+});
+
 test("guarded prompts check live settings before dispatch without consuming a turn", async t => {
   let calls = 0;
   const runtime = scriptedRuntime({ id: "scripted", turn: turn => { calls++; turn.say("ok"); } });

@@ -14,6 +14,7 @@ import {
 } from '../src/loopx/original-conversations';
 import { ManagedConversation, OriginalConversations, originalPollDelayMs } from '../src/components/OriginalConversations';
 import { t } from '../src/i18n';
+import { openOriginalTools } from './popover-test-utils';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
 const source: OriginalConversation = {
@@ -297,7 +298,7 @@ test('success reopens the verified session without its old subscription', async 
 });
 
 for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Linked session')
-  + ' keeps the editor, history, unsent text and removable images through handoff', async ctx => {
+  + ' closes the + Popover while keeping ManagedHandoffReview mounted and preserves the editor, history, unsent text and images', async ctx => {
   Object.assign(globalThis, {
     document: Object.assign(new EventTarget(), { body: { nodeType: 1, children: [], createNodeMock: () => null } }),
     sessionStorage: { getItem: () => null },
@@ -372,7 +373,12 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
     assert.match(JSON.stringify(ui.toJSON()), /Stored message/);
   };
   const open = async () => {
+    await openOriginalTools(ui);
     await act(async () => ui.root.findByProps({ 'data-managed-handoff': 'true' }).props.onClick());
+    assert.equal(ui.root.findAllByProps({ role: 'menu' })
+      .some(node => node.props['aria-label'] === t('loopx.original.composerTools')), false,
+    'choosing handoff closes the owning + Popover immediately');
+    assert.ok(ui.root.findByType(ManagedHandoffReview), 'the review Dialog survives Popover children unmounting');
     const picker = ui.root.findByType(HandoffChoice).props;
     act(() => picker.onChange(picker.items[0].id));
     return ui.root.findByType(Dialog).props;
@@ -404,7 +410,10 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   checkDraft();
   assert.match(JSON.stringify(ui.toJSON()), /carbon/);
   assert.match(JSON.stringify(ui.toJSON()), new RegExp(t('loopx.switch.done')));
-  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
+  await openOriginalTools(ui);
+  const handoffButton = ui.root.findByProps({ 'data-managed-handoff': 'true' });
+  assert.equal(handoffButton.props.title, t('loopx.switch.open', 'codex'));
+  assert.equal(handoffButton.findByProps({ className: 'pop-item-label' }).children.join(''), t('loopx.switch.choose'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);
   act(() => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());
@@ -560,3 +569,90 @@ test('running access opens for the owner and a draft needs confirmation against 
   assert.equal(ui.root.findAllByType(LoopPermission).length, 0);
   act(() => ui.unmount());
 });
+
+// The owner may inspect a conflict without replaying the executor or authorizing a Turn.
+for (const scenario of ['prepare', 'changed', 'drift', 'single', 'running', 'unconfirmed', 'blocked', 'denied', 'cancel', 'invalid', 'permission', 'late', 'receipt']) {
+  test('handoff worktree check: ' + scenario, async ctx => {
+    const writes: object[] = [];
+    let reads = 0;
+    let stamp = source.updatedAt;
+    const member = { ...source, subscriptionSlot: undefined, requiredMode: 'workspace_write' as const };
+    const binding = { session_id: source.sessionId, managed_agent_id: source.agentId };
+    const pause = { ok: true, ...binding, available: true, can_prepare_continuation: true,
+      continue_goal: scenario === 'running', registered_agents: scenario === 'invalid' ? ['writer', null] : scenario === 'single' ? ['writer'] : ['writer', 'editor'] };
+    ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      if (url === '/api/loopx/capabilities') return Response.json({ agents: [{
+        agent: 'native', goalAgentId: 'agy-cli', available: true, reviewedLaunch: { executorId: 'agy-cli' },
+      }] });
+      if (url === '/api/agents/native/models?refresh=1') return Response.json([{ id: 'carbon', efforts: ['high'] }]);
+      if (url.includes('/todo/handoff?')) {
+        assert.equal(init.method, 'GET');
+        assert.equal(new URLSearchParams(url.split('?')[1]).get('if_session_updated_at'), source.updatedAt);
+        const row = { goal_id: source.goalId, agent_id: source.agentId, provider_revision: 'read-' + ++reads };
+        if (scenario === 'changed' && reads > 1) return Response.json({}, { status: 409 });
+        return Response.json({ ...row, ok: true, goal_instance_id: source.instance, claimed_count: 1,
+          preview: { ...row, todo_id: 'proof', claimed_by: 'writer', note_state: 'current', failed_attempt_count: reads } });
+      }
+      if (init.method === 'POST') {
+        writes.push(JSON.parse(String(init.body)));
+        if (url.endsWith('/managed-handoff')) {
+          if (scenario === 'changed') stamp = session.updated_at;
+          return Response.json({}, { status: scenario === 'denied' ? 403 : 409 });
+        }
+        assert.equal(url, '/api/loopx/api/chat/sessions/run/native-turn');
+        if (scenario === 'late') stamp = session.updated_at;
+        return Response.json({ ok: true, ...binding, can_guard_launch: true,
+          managed_agent_id: scenario === 'receipt' ? 'other' : source.agentId,
+          continuation: { state: scenario === 'blocked' ? 'blocked' : 'waiting', independent_worktree: scenario !== 'unconfirmed' } });
+      }
+      if (url.endsWith('/native-turn?agent_id=writer')) return Response.json(pause);
+      assert.ok(url.includes('/sessions?'));
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', ...binding,
+        goal_id: source.goalId, goal_instance_id: source.instance,
+        sessions: [{ ...binding, goal_id: source.goalId, goal_instance_id: source.instance, channel_id: 'agent.writer',
+          session_mode: 'managed_runtime', status: 'ready', agent_id: 'codex', executor_endpoint_id: 'codex',
+          managed_permission: { required_mode: scenario === 'permission' ? 'read_only' : 'workspace_write' }, updated_at: stamp }] });
+    });
+    const close = ctx.mock.fn();
+    let ui!: ReturnType<typeof create>;
+    await act(async () => {
+      ui = create(React.createElement(ManagedHandoffOwner.Provider, { value: true },
+        React.createElement(ManagedHandoffReview, { source: member, token: 'test', blocked: false,
+          destinations: [destination], onPending() {}, onRead: () => assert.fail('unexpected switch'), close })));
+    });
+    const dialog = () => ui.root.findByType(Dialog).props;
+    act(() => ui.root.findByType(HandoffChoice).props.onChange('carbon'));
+    assert.equal(dialog().confirmDisabled, false);
+    await act(async () => { await dialog().onConfirm(); });
+    assert.equal(writes.length, 1);
+    if (scenario === 'denied') assert.equal(dialog().confirmDisabled, true);
+    else assert.equal(dialog().confirmLabel, t('common.close'));
+    assert.equal(reads, 2);
+    if (scenario === 'changed') {
+      assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.handoff.tasksUnavailable')));
+      assert.ok(!JSON.stringify(ui.toJSON()).includes(t('loopx.handoff.attempts', 1)));
+    } else assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.handoff.attempts', 2)));
+    const buttons = ui.root.findAll(node => node.type === 'button' && node.children.join('') === t('loopx.switch.prepareTree'));
+    if (['changed', 'single', 'running', 'denied', 'invalid', 'permission'].includes(scenario)) {
+      assert.equal(buttons.length, 0);
+    } else {
+      assert.equal(buttons.length, 1);
+      if (scenario === 'cancel') {
+        act(() => dialog().onCancel());
+        assert.equal(close.mock.callCount(), 1);
+      } else {
+        if (scenario === 'drift') stamp = session.updated_at;
+        const click = buttons[0].props.onClick;
+        await act(async () => { await Promise.all([click(), click()]); });
+        assert.ok(JSON.stringify(ui.toJSON()).includes(t(scenario === 'prepare'
+          ? 'loopx.switch.treeReady' : 'loopx.switch.treeUnconfirmed')));
+        assert.equal(dialog().confirmLabel, t('common.close'));
+        await act(async () => { await dialog().onConfirm(); });
+        assert.equal(close.mock.callCount(), 1);
+      }
+    }
+    assert.deepEqual(writes.slice(1), ['prepare', 'unconfirmed', 'blocked', 'late', 'receipt'].includes(scenario)
+      ? [{ agent_id: 'writer', prepare_continuation: true }] : []);
+    act(() => ui.unmount());
+  });
+}
