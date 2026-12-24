@@ -32,6 +32,9 @@ from .goal_channel_transport import (
     OPEN_ID_PATTERN,
     lark_provider_mention_identities,
 )
+from .inbox_urgency import event_drain_urgency as event_drain_urgency  # noqa: F401
+from .inbox_urgency import is_context_only_event as _context_only
+from .inbox_urgency import select_bounded_pending_events
 from .group_history_cursor import (  # noqa: F401
     _CREATE_TIME_TZ_PATTERN,
     _compact_reconcile_view,
@@ -642,14 +645,6 @@ def project_loaded_inbox_urgency(
     urgency["schema_version"] = "lark_event_inbox_urgency_v0"
     urgency["reply_to_bot_count"] = urgency.pop("reply_to_operator_count")
     return urgency
-
-
-def _context_only(event: Mapping[str, Any]) -> bool:
-    return (
-        event.get("historical_context_only") is True
-        or event.get("worker_co_addressed") is True
-        or event.get("bot_loop_guarded") is True
-    )
 
 
 def _event_attention_kind(
@@ -1472,22 +1467,20 @@ def inspect_loaded_inbox(
     pending = sorted((created, mid, path) for mid, (created, path) in captures.items() if mid not in processed)
     # Internal retention/retry callers request the entire pending set with zero.
     bound = min(requested, 100) if requested > 0 else len(pending)
-    bounded: list[dict[str, Any]] = []
-    for _, mid, path in pending:
-        if material_only and not config["material_review"]["enabled"]:
-            break
-        event = reads.pop(mid, None)
-        if event is None or not files.unchanged(path):
-            event = _event_from_file(path)
-        if event is None or event["message_id"] != mid:
-            continue
-        if material_only and _event_attention_kind(
-            event, bot_display_name=config["reply"]["bot_display_name"], capture_scope=config["capture_scope"],
-        ) is not None:
-            continue
-        bounded.append(event)
-        if len(bounded) == bound:
-            break
+    bounded = select_bounded_pending_events(
+        pending,
+        files=files,
+        reads=reads,
+        bound=bound,
+        material_only=material_only,
+        material_review_enabled=bool(config["material_review"]["enabled"]),
+        event_loader=_event_from_file,
+        is_attention_event=lambda event: _event_attention_kind(
+            event,
+            bot_display_name=config["reply"]["bot_display_name"],
+            capture_scope=config["capture_scope"],
+        ) is not None,
+    )
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_projection_v0",
