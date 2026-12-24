@@ -957,6 +957,9 @@ function quotaRecoveryAttempt(
   const ordinal = Number(numbered?.[2] ?? 0);
   const choices = request.advancement_choices !== undefined;
   const refusedReview = review && numbered !== null && refusedReviewStart(prior, basis.journal);
+  // The ordinary precommit path handles clean primary attempts. Local hook
+  // writes need the same journal inspection as later quota retries.
+  const primary = !review && !numbered && !preliminary;
   if (review) {
     if (choices || request.material_review_page_ref !== undefined
         || basis.pre_dispatch_recovery !== true
@@ -966,14 +969,16 @@ function quotaRecoveryAttempt(
     }
   } else {
     const task = /^advancement\.(choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.exec(slot);
-    if (!task || (!numbered && !preliminary) || Boolean(task[1]) !== choices) return {retry_allowed: false};
+    if (!task || Boolean(task[1]) !== choices) return {retry_allowed: false};
+    if (primary && (choices || !sameRequest || basis.pre_dispatch_recovery === true
+        || effects?.state_written !== true)) return {retry_allowed: false};
   }
   // A review can fail on its first preparation. Tasks exhaust their short retries first.
-  const firstAttempt = review ? 1 : preliminary?.[2] === "precommit-retry.admission-retry" ? 3 : 2;
+  const firstAttempt = review || primary ? 1 : preliminary?.[2] === "precommit-retry.admission-retry" ? 3 : 2;
   const quotaAttempt = firstAttempt + ordinal;
   if (!Number.isSafeInteger(quotaAttempt)
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
-  const retryOperation = `${slot}.quota-retry.${ordinal + 1}`;
+  const retryOperation = primary ? `${slot}.precommit-retry` : `${slot}.quota-retry.${ordinal + 1}`;
   const afterDelay = (seconds: number) => {
     const dueMs = Number(completedMicros / 1000n) + seconds * 1000;
     return nowMs < dueMs
@@ -997,7 +1002,7 @@ function quotaRecoveryAttempt(
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
       || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
-      || !effects || effects.state_written !== false || effects.quota_spent !== false
+      || !effects || (choices && effects.state_written !== false) || effects.quota_spent !== false
       || effects.scheduler_acknowledged !== false) {
     return {retry_allowed: false};
   }
@@ -1011,7 +1016,8 @@ function quotaRecoveryAttempt(
     const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
     const eligibility = jsonObject(receipt?.commit_eligibility);
     const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
-    qualified = repeatableTurnStart(result) && isQuotaExhaustedHostFailure(result)
+    qualified = repeatableTurnStart(result, true) && isQuotaExhaustedHostFailure(result)
+      && (effects.state_written === false || (effects.host_invoked === true && result.replayed === false))
       && (sameRequest || (effects.host_invoked === true && result.replayed === false
         && boundQuotaHandoff(session, request, prior, nowMs)))
       && result.quota_slot_spend_count === 0 && result.agent_selection == null

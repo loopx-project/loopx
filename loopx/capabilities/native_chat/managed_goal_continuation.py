@@ -492,7 +492,7 @@ def _next_advancement(
                 due_ms = quota_cooldown_due_ms(latest)
                 if controller is not None and due_ms is not None and due_ms > time.time_ns() // 1_000_000:
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
-        if latest is not None and latest_op != operation and quota_recover is not None:
+        if latest is not None and quota_recover is not None and (latest_op != operation or not choices):
             past = index is not None and index.has_later_attempt(base, step)
             quota_retry = None if past else quota_recover(operation, latest_op, latest)
             if quota_retry is not None:

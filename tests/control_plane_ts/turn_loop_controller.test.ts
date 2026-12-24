@@ -729,6 +729,16 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
       completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
     assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    const readback = {ok: true, state_written: true, todo_write_performed: false};
+    const hook = {schema_version: "loopx_turn_start_capability_hook_result_v0", phase: "turn_start",
+      status: "observed", local_private_state_mutated: true, external_writes_performed: false, readback};
+    const local = {...run, effects: {...zero, state_written: true}, turn_start_capability_hook_dispatch:
+      {...dispatch, failures: [], invoked_count: 1, registered_count: 1, results: [hook]}};
+    assert.deepEqual(checkWait(observed, local), [{resume_todo_id: identity.todo_id}]);
+    assert.deepEqual(checkWait({...observed, observed_at_ms: reset - 1}, local), [held]);
+    assert.deepEqual(checkWait(observed, {...local, effects: zero}), [held]);
+    readback.todo_write_performed = true;
+    assert.deepEqual(checkWait(observed, local), [held]);
     for (const bad of [{observed_at_ms: reset - 1}, {automatic: false}, {has_result: true}, {has_attempted_effect: true},
       {attempt: 2}, {journal_host: "another"}, {target: "another", transitions: []}, {request_instance: "wrong"},
       {inspection: {...observed.inspection, recorded_effects: {...zero, state_written: true}}}])

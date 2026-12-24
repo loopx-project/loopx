@@ -956,7 +956,8 @@ function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonO
     result: JsonObject, todo: string): JsonObject {
   const held = {exclude_todo_id: todo};
   const bound = result.status === "failed"
-    ? selectedUnspentFailure(result, proof) && proof.automatic === true && repeatableTurnStart(result)
+    ? selectedUnspentFailure(result, proof) && proof.automatic === true
+      && repeatableTurnStart(result, isQuotaExhaustedHostFailure(result))
       && proof.source === proof.journal_host && (proof.source === proof.target || changedExecutor(proof))
     : taskBinding(actor, proof, result, todo);
   if (bound === null) return {};
