@@ -51,6 +51,7 @@
   "work_item.external_progress_review.evaluate",
   "goals.goal_channel_projection.policy",
   "goal.lifecycle_board.project",
+  "goal.orphaned_state.evaluate",
   "goal.vision_packet.compact",
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
