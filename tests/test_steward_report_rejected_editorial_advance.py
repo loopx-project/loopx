@@ -253,3 +253,111 @@ def test_zero_write_host_failure_with_null_top_level_state_written_is_cancellabl
         assert reports._cancellable_failed_window(actor, window) is None
     finally:
         rejected_path.write_bytes(saved_bytes)
+
+    # Downstream _report_sources rejection (e.g. >4 details items where _load_editorial_response
+    # succeeds) must still qualify _has_rejected_editorial_response_only as True.
+    from loopx.capabilities.periodic_report.pending_intent import _load_editorial_response
+
+    req_doc = json.loads((folder / "editorial-request.json").read_text(encoding="utf-8"))
+    valid_resp = json.loads(saved_bytes.decode("utf-8"))
+    # Restore valid source_ref on the last section item, then add 5 detail bullets (>4 cap).
+    first_valid_ref = valid_resp["sections"][0]["items"][0]["source_ref"]
+    valid_resp["sections"][-1]["items"][0]["source_ref"] = first_valid_ref
+    valid_resp["sections"][-1]["items"][0]["details"] = [f"detail {idx}" for idx in range(5)]
+    rejected_path.write_text(json.dumps(valid_resp, ensure_ascii=False), encoding="utf-8")
+    try:
+        # Confirm _load_editorial_response itself accepts the file, while _has_rejected_editorial_response_only
+        # still rejects it via downstream _report_sources validation.
+        _load_editorial_response(request=req_doc, response_path=rejected_path)
+        assert reports._has_rejected_editorial_response_only(folder) is True
+    finally:
+        rejected_path.write_bytes(saved_bytes)
+
+
+def test_rejected_editorial_advance_covers_hook_state_write_and_admission_retry() -> None:
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.steward_reports import _StewardReportsBase
+    from loopx.capabilities.native_chat.steward_turn_common import native_steward_client_id
+
+    # 1. Hook-only state_written=True host_failure checks
+    base_native: dict[str, object] = {
+        "status": "failed",
+        "result_kind": "host_failure",
+        "effects": {
+            "host_invoked": True,
+            "state_written": True,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "receipt": {
+            "ok": True,
+            "commit_eligibility": {
+                "writeback": False,
+                "quota_spend": False,
+                "scheduler_ack": False,
+            },
+        },
+        "journal_observation": {
+            "journal_consistent": True,
+            "journal_status": "failed",
+            "completed_phases": [],
+            "recorded_effects": {
+                "state_written": False,
+                "quota_spent": False,
+                "scheduler_acknowledged": False,
+            },
+        },
+    }
+    # Unproven state_written=True MUST fail closed.
+    assert _StewardReportsBase._has_zero_write_host_failure_effects(base_native) is False
+
+    # Proven turn_start hook state write + journal zero-write MUST pass.
+    hook_dispatch = {
+        "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+        "phase": "turn_start",
+        "registered_count": 1,
+        "invoked_count": 1,
+        "results": [
+            {"hook_id": "lark.turn_start_inbox_sync", "status": "observed", "local_private_state_mutated": True},
+        ],
+    }
+    hook_native = {**base_native, "turn_start_capability_hook_dispatch": hook_dispatch}
+    assert _StewardReportsBase._has_zero_write_host_failure_effects(hook_native) is True
+
+    # Uncertain local effects or all-false hooks MUST still fail closed.
+    assert _StewardReportsBase._has_zero_write_host_failure_effects(
+        {**base_native, "turn_start_capability_hook_dispatch": {**hook_dispatch, "uncertain_local_effects": True}}
+    ) is False
+    assert _StewardReportsBase._has_zero_write_host_failure_effects(
+        {
+            **base_native,
+            "turn_start_capability_hook_dispatch": {
+                **hook_dispatch,
+                "results": [{"hook_id": "h1", "status": "observed", "local_private_state_mutated": False}],
+            },
+        }
+    ) is False
+
+    # 2. _latest_report_turn resolves .admission-retry when original was deferred,
+    #    and fails closed if continuation loopx_request differs.
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "goal-demo",
+        "agent_id": "agent-demo",
+        "session_id": "s" * 32,
+    }
+    window = {"window_id": "cadence_demo"}
+    req = {"work_kind": "report", "report_window_id": "cadence_demo", "todo_id": "todo_1", "actor": actor}
+    orig_cid = native_steward_client_id(actor, "report.cadence_demo")
+    retry_cid = native_steward_client_id(actor, "report.cadence_demo.admission-retry")
+    turns_by_cid = {
+        orig_cid: {"turn_id": "t_orig", "loopx_request": req},
+        retry_cid: {"turn_id": "t_retry", "loopx_request": req},
+    }
+    fake_store = SimpleNamespace(turn_for_client=lambda _sid, cid: turns_by_cid.get(cid))
+    resolved = _StewardReportsBase._latest_report_turn(fake_store, actor, window)
+    assert resolved is not None and resolved["turn_id"] == "t_retry"
+
+    turns_by_cid[retry_cid] = {"turn_id": "t_retry", "loopx_request": {**req, "todo_id": "todo_other"}}
+    with pytest.raises(ValueError, match="changed its original identity"):
+        _StewardReportsBase._latest_report_turn(fake_store, actor, window)

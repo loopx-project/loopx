@@ -169,7 +169,7 @@ class _StewardReportsBase:
     @staticmethod
     def _has_rejected_editorial_response_only(folder: Path) -> bool:
         from ..periodic_report.pending_intent import _load_editorial_response
-        from ..periodic_report.private_generation import _read, _verify_source_facts
+        from ..periodic_report.private_generation import _read, _report_sources, _verify_source_facts
 
         if folder.is_symlink() or not folder.is_dir():
             return False
@@ -194,10 +194,37 @@ class _StewardReportsBase:
         except (OSError, ValueError, TypeError, KeyError):
             return False
         try:
-            _load_editorial_response(request=request, response_path=response_path)
+            authored = _load_editorial_response(request=request, response_path=response_path)
+            _report_sources(authored, request, datetime.now(timezone.utc).isoformat())
         except (ValueError, TypeError, KeyError):
             return True
         return False
+
+    @staticmethod
+    def _latest_report_turn(
+        store: _ReportsStoreProtocol,
+        actor: Mapping[str, object],
+        window: Mapping[str, object],
+    ) -> dict[str, object] | None:
+        from .steward_turn import report_turn
+        from .steward_turn_common import native_steward_client_id
+
+        base = report_turn(store, actor, window)
+        if base is None:
+            return None
+        base_req = as_mapping(base.get("loopx_request"))
+        session_id = str(actor["session_id"])
+        operation = "report." + str(window["window_id"])
+        for suffix in (".admission-resume", ".admission-retry"):
+            continued = store.turn_for_client(
+                session_id, native_steward_client_id(actor, operation + suffix)
+            )
+            if continued is None:
+                continue
+            if as_mapping(continued.get("loopx_request")) != base_req:
+                raise ValueError(f"report {suffix} continuation changed its original identity")
+            return continued
+        return base
 
     @staticmethod
     def _has_zero_write_host_failure_effects(result: Mapping[str, object]) -> bool:
@@ -209,9 +236,27 @@ class _StewardReportsBase:
             or effects.get("scheduler_acknowledged") is not False
         ):
             return False
-        if effects.get("state_written") is False:
+        state_written = effects.get("state_written")
+        if state_written is False:
             return True
-        if effects.get("state_written") is not None:
+        if state_written is True:
+            dispatch = as_mapping(result.get("turn_start_capability_hook_dispatch"))
+            results = dispatch.get("results")
+            hook_only = (
+                dispatch.get("schema_version") == "loopx_turn_start_capability_hook_dispatch_v1"
+                and dispatch.get("phase") == "turn_start"
+                and dispatch.get("uncertain_local_effects") is not True
+                and isinstance(results, list)
+                and len(results) > 0
+                and all(
+                    isinstance(row, Mapping) and type(row.get("local_private_state_mutated")) is bool
+                    for row in results
+                )
+                and any(row.get("local_private_state_mutated") is True for row in results)
+            )
+            if not hook_only:
+                return False
+        elif state_written is not None:
             return False
         observation = as_mapping(result.get("journal_observation"))
         recorded = as_mapping(observation.get("recorded_effects"))
@@ -306,12 +351,10 @@ class _StewardReportsBase:
         return bool(cursor and isinstance(covered, list) and trigger["selected_trigger_id"] in covered)
 
     def _known_generation_failure(self, actor: dict[str, object], window: dict[str, object]) -> dict[str, str] | None:
-        from .steward_turn import report_turn
-
         folder = attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window)
         if not (folder / "editorial-response.json").is_file() or (folder / "private-generation.json").exists() or (folder / "private-delivery.json").exists():
             return None
-        turn = report_turn(self.controller.store, actor, window)
+        turn = self._latest_report_turn(cast(_ReportsStoreProtocol, self.controller.store), actor, window)
         parts = self._matched_report_parts(actor, window, turn)
         if turn and parts and turn.get("status") == "completed" and parts[1].get("status") == "failed":
             return {"turn_id": str(turn["turn_id"]), "todo_id": str(parts[0]["todo_id"])}
@@ -322,9 +365,7 @@ class _StewardReportsBase:
         known = self._known_generation_failure(actor, window)
         if known is not None:
             return known
-        from .steward_turn import report_turn
-
-        turn = report_turn(self.controller.store, actor, window)
+        turn = self._latest_report_turn(cast(_ReportsStoreProtocol, self.controller.store), actor, window)
         pre_dispatch = self._pre_dispatch_failed_report(actor, window, turn)
         if pre_dispatch is not None:
             return pre_dispatch
@@ -347,9 +388,7 @@ class _StewardReportsBase:
 
     def _execution_failed(self, actor: dict[str, object], window: dict[str, object]) -> bool:
         """Observe the current attempt; this grants no cancellation or retry."""
-        from .steward_turn import report_turn
-
-        turn = report_turn(self.controller.store, actor, window)
+        turn = self._latest_report_turn(cast(_ReportsStoreProtocol, self.controller.store), actor, window)
         if self._pre_dispatch_failed_report(actor, window, turn) is not None:
             return True
         parts = self._matched_report_parts(actor, window, turn)
@@ -376,7 +415,7 @@ class _StewardReportsBase:
         goal_id, agent_id = str(actor["goal_id"]), str(actor["agent_id"])
         root = self.goal_runtime_root(goal_id)
         sid = str(actor["session_id"])
-        turn = report_turn(store, actor, window)
+        turn = self._latest_report_turn(store, actor, window)
         if turn and turn.get("status") == "failed" and turn.get("upstream_turn_id") is None:
             turn_id = str(turn.get("turn_id") or "")
             if not turn_id:
@@ -388,7 +427,7 @@ class _StewardReportsBase:
                 if (
                     ownership is None or not session or session.get("active_turn_id")
                     or store.queued_turns(sid, strict=True, include_reserved=True)
-                    or report_turn(store, actor, window) != turn
+                    or self._latest_report_turn(store, actor, window) != turn
                 ):
                     return False
                 return self._pre_dispatch_failed_report(actor, window, turn) is not None
@@ -402,7 +441,7 @@ class _StewardReportsBase:
             if (
                 ownership is None or not session or session.get("active_turn_id")
                 or store.queued_turns(sid, strict=True, include_reserved=True)
-                or report_turn(store, actor, window) != turn
+                or self._latest_report_turn(store, actor, window) != turn
             ):
                 return False
             folder = attempt_directory(root, window)
