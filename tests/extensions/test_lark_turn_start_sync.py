@@ -1676,3 +1676,162 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
     assert result["agent_read_required"] is True
     # Must stay strictly O(page_size) (<= 20 decodes), never scanning all 120 files.
     assert decode_calls <= 20
+
+
+def test_multi_route_parallel_prefetch_dedupes_whoami_and_falls_back_on_stale_cursor(
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    project = tmp_path / "project"
+    config_dir = project / ".loopx" / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    routes = []
+    for idx in range(4):
+        inbox_cfg = config_dir / f"inbox_{idx}.json"
+        inbox_cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": "lark_event_inbox_config_v0",
+                    "enabled": True,
+                    "inbox_dir": f".loopx/inbox/route_{idx}",
+                    "capture_scope": "configured_chat_all",
+                    "material_review": {"enabled": True},
+                    "reply": {"enabled": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        routes.append(
+            {
+                "route_key": f"route_{idx}",
+                "chat_id": f"oc_chat_{idx}",
+                "event_inbox_config": f".loopx/config/inbox_{idx}.json",
+            }
+        )
+    collector = config_dir / "collector.json"
+    collector.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_collector_config_v1",
+                "enabled": True,
+                "service_name": "loopx-parallel-prefetch",
+                "supervisor": "systemd",
+                "consume_timeout": "30m",
+                "profile": "fixture-bot",
+                "turn_start_sync": {
+                    "enabled": True,
+                    "initial_lookback_seconds": 900,
+                    "overlap_seconds": 5,
+                    "page_size": 50,
+                },
+                "routes": routes,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    lock = threading.Lock()
+    whoami_calls = 0
+    active = 0
+    max_concurrent = 0
+
+    def concurrent_runner(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal whoami_calls, active, max_concurrent
+        call = list(argv)
+        if "whoami" in call:
+            with lock:
+                whoami_calls += 1
+            return subprocess.CompletedProcess(
+                args=call,
+                returncode=0,
+                stdout=json.dumps({"ok": True, "data": {"app_id": "cli_self_bot"}}),
+                stderr="",
+            )
+        with lock:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        try:
+            time.sleep(0.15)
+        finally:
+            with lock:
+                active -= 1
+        chat_idx = call[call.index("--chat-id") + 1].rsplit("_", 1)[-1]
+        page = {
+            "ok": True,
+            "data": {
+                "has_more": False,
+                "page_token": "",
+                "messages": [
+                    {
+                        "message_id": f"om_app_{chat_idx}",
+                        "chat_id": f"oc_chat_{chat_idx}",
+                        "msg_type": "text",
+                        "content": "Self bot echo",
+                        "create_time": "2026-08-26 09:58:00",
+                        "sender": {"id": "cli_self_bot", "sender_type": "app"},
+                    },
+                    {
+                        "message_id": f"om_user_{chat_idx}",
+                        "chat_id": f"oc_chat_{chat_idx}",
+                        "msg_type": "text",
+                        "content": f"User ping {chat_idx}",
+                        "create_time": "2026-08-26 09:59:00",
+                        "sender": {"id": f"ou_user_{chat_idx}", "sender_type": "user"},
+                    },
+                ],
+            },
+        }
+        return subprocess.CompletedProcess(args=call, returncode=0, stdout=json.dumps(page), stderr="")
+
+    started = time.monotonic()
+    result = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=collector,
+        runner=concurrent_runner,
+        now=FIRST_NOW,
+        emit_received_reactions=False,
+        max_fetch_workers=4,
+    )
+    elapsed = time.monotonic() - started
+    assert result["ok"] is True
+    assert result["status"] == "observed"
+    assert result["observation_count"] == 4
+    assert result["self_message_skipped_count"] == 4
+    assert max_concurrent >= 2, f"expected concurrent prefetch, saw max_concurrent={max_concurrent}"
+    assert elapsed < 0.55, f"expected parallel speedup over 0.60s serial baseline, took {elapsed:.3f}s"
+    assert whoami_calls == 1, f"expected single memoized whoami across 4 routes, got {whoami_calls}"
+
+    # Stale-cursor fallback: mismatched prefetched argv MUST be ignored and re-fetched under lock.
+    config_obj = turn_start_sync_module._turn_start_config(project=project, config_path=collector)
+    route0 = config_obj["routes"][0]
+    refetch_calls = 0
+
+    def refetch_runner(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal refetch_calls
+        refetch_calls += 1
+        return subprocess.CompletedProcess(
+            args=list(argv),
+            returncode=0,
+            stdout=json.dumps({"ok": True, "data": {"has_more": False, "page_token": "", "messages": []}}),
+            stderr="",
+        )
+
+    stale_receipt = turn_start_sync_module._route_receipt(
+        config=config_obj,
+        route=route0,
+        source_fingerprint=turn_start_sync_module._route_source_fingerprint(config=config_obj, route=route0),
+        now=SECOND_NOW,
+        initial_lookback_seconds=900,
+        overlap_seconds=5,
+        page_size=50,
+        lark_cli_executable="lark-cli",
+        runner=refetch_runner,
+        reaction_budget=turn_start_sync_module._ReactionAttemptBudget(3),
+        historical_context_only=False,
+        emit_received_reactions=False,
+        prefetched=(["stale-argv-mismatch"], (None, ([], False, None, 0, 0))),
+    )
+    assert stale_receipt["ok"] is True
+    assert refetch_calls == 1
