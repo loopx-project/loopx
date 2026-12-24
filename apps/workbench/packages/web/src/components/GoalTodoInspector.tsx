@@ -4,6 +4,7 @@ import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
+import { TodoResumeCondition } from './TodoResumeCondition';
 import { IconChevron } from './icons';
 import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
@@ -840,7 +841,11 @@ export function GoalTodoInspector({
                     </label>
                   ) : null}
 
-                  {pending.kind === 'defer' ? (
+                  {pending.kind === 'defer' && detail.role === 'user' ? (
+                    <TodoResumeCondition key={scopeKey} value={pending.resumeWhen} disabled={pending.busy}
+                      taskIds={knownTaskIds.filter(id => id !== detail.todoId)}
+                      onChange={resumeWhen => setPendingForSession(scopeKey, selectionEpoch, prev => (prev ? { ...prev, resumeWhen, error: null, gate: null } : prev))} />
+                  ) : pending.kind === 'defer' ? (
                     <label className="goal-task-field">
                       <span>{t('loopx.tasks.field.resumeWhen')}</span>
                       <input

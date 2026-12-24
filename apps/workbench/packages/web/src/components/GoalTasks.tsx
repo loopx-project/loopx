@@ -1,3 +1,4 @@
+import { TodoResumeCondition } from './TodoResumeCondition';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -727,7 +728,11 @@ function TaskCard({
           </label>
         ) : null}
 
-        {editingHere.kind === 'defer' ? (
+        {editingHere.kind === 'defer' && task.role === 'user' ? (
+          <TodoResumeCondition key={task.id} value={editingHere.resumeWhen} disabled={isEditorBusy}
+            taskIds={knownTaskIds.filter(id => id !== task.id)}
+            onChange={resumeWhen => onUpdateMutation({ resumeWhen, error: null, gate: null })} />
+        ) : editingHere.kind === 'defer' ? (
           <label className="goal-task-field">
             <span>{t('loopx.tasks.field.resumeWhen')}</span>
             <input
