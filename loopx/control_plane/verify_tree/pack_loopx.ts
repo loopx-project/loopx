@@ -96,7 +96,7 @@ const VERIFIER_GATE_SAME_GENERATION_FOLD_LEAF: VerifierLeafBinding = {
   path: "tests/control_plane/test_semantic_unit_fold_hooks.py",
   lifecycle: "active",
   writeBoundaryIsolated: true,
-  summary: "Same-generation verifier-gate semantic unit fold regression with fail-closed digest replay",
+  summary: "Same-ref verifier-gate semantic unit fold regression with fail-closed R1-to-R2 acceptance digest replay",
 };
 
 const PROJECTION_OUTPUT_BUDGET_TREE_LEAF: VerifierLeafBinding = {
@@ -804,7 +804,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
           path: "tests/control_plane/test_delegation_dag_circuit_breaker.py",
           lifecycle: "active",
           writeBoundaryIsolated: true,
-          summary: "Delegation DAG entitlement, cycle, and loop circuit-breaker fail-closed regression with idempotent replay",
+          summary: "Delegation DAG cycle and max_hop_depth circuit-breaker fail-closed regression with idempotent replay",
         },
       ],
       ledgerRefs: [LEDGER_MULTI_AGENT_LIVENESS, LEDGER_UNIFIED_TS_ARCHITECTURE],
