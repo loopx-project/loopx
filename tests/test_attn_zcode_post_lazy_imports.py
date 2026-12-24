@@ -107,7 +107,7 @@ def test_post_commit_usage_booking_honors_falsy_injected_callables_and_none_defa
     falsy_book = FalsyRecorder()
     assert not bool(falsy_book)
     with ExitStack() as stack:
-        post_commit.book_refresh_usage_if_requested(
+        post_commit.attach_refresh_usage_to_projections(
             usage_booking_guard=stack,
             runs_dir=tmp_path,
             record={},
@@ -126,7 +126,7 @@ def test_post_commit_usage_booking_honors_falsy_injected_callables_and_none_defa
     falsy_ingest = FalsyRecorder()
     assert not bool(falsy_ingest)
     with ExitStack() as stack:
-        post_commit.book_refresh_usage_if_requested(
+        post_commit.attach_refresh_usage_to_projections(
             usage_booking_guard=stack,
             runs_dir=tmp_path,
             record={},
@@ -144,7 +144,7 @@ def test_post_commit_usage_booking_honors_falsy_injected_callables_and_none_defa
 
     # Omitted (None) callables still fall back to the resolved module defaults.
     with ExitStack() as stack:
-        post_commit.book_refresh_usage_if_requested(
+        post_commit.attach_refresh_usage_to_projections(
             usage_booking_guard=stack,
             runs_dir=tmp_path,
             record={},
@@ -157,7 +157,7 @@ def test_post_commit_usage_booking_honors_falsy_injected_callables_and_none_defa
             usage_measurement=None,
         )
     with ExitStack() as stack:
-        post_commit.book_refresh_usage_if_requested(
+        post_commit.attach_refresh_usage_to_projections(
             usage_booking_guard=stack,
             runs_dir=tmp_path,
             record={},
