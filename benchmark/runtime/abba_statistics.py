@@ -711,6 +711,20 @@ def evaluate_abba_campaign(
         for block in blocks
     ]
 
+    seen_block_ids: set[str] = set()
+    duplicate_block_ids: set[str] = set()
+    for eb in evaluated_blocks:
+        bid = str(eb["block_id"]).strip()
+        if bid in seen_block_ids:
+            duplicate_block_ids.add(bid)
+        else:
+            seen_block_ids.add(bid)
+    if duplicate_block_ids:
+        raise ValueError(
+            "duplicate_block_id: campaign contains duplicate block_id values: "
+            + ", ".join(sorted(duplicate_block_ids))
+        )
+
     by_factor: dict[str, list[dict[str, Any]]] = {}
     for eb in evaluated_blocks:
         by_factor.setdefault(eb["factor_name"], []).append(eb)

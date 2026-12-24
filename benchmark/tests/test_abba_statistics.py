@@ -539,3 +539,36 @@ def test_repeated_arm_factor_config_drift_in_b2_or_a2_disqualifies_formal_block(
     wrong_ev = evaluate_abba_block(wrong_key)
     assert wrong_ev["qualification"] == "disqualified"
     assert any("changed_key_mismatch" in r for r in wrong_ev["disqualification_reasons"])
+
+
+def test_duplicate_block_ids_are_rejected_to_prevent_pseudoreplication(tmp_path: Path) -> None:
+    single = _make_block("dup-block-1", (10.0, 12.0, 12.0, 10.0), factor_name="auto_fold")
+    single_rep = evaluate_abba_campaign([single], campaign_id="single-control")
+    assert single_rep["overview"]["formal_8h_blocks"] == 1
+    assert single_rep["factor_summaries"]["auto_fold"]["formal_randomization_test"]["p_value_two_sided"] == pytest.approx(1.0)
+    assert single_rep["factor_summaries"]["auto_fold"]["total_formal_active_compute_seconds"] == pytest.approx(115_680.0)
+
+    # Feeding 6 copies of the same block_id must fail closed (never collapse p-value to 0.03125 or 6x active seconds).
+    duplicated = [json.loads(json.dumps(single)) for _ in range(6)]
+    with pytest.raises(ValueError, match="duplicate_block_id"):
+        evaluate_abba_campaign(duplicated, campaign_id="dup-fail")
+
+    dup_path = tmp_path / "dup-campaign.json"
+    dup_path.write_text(json.dumps({"campaign_id": "dup-cli", "blocks": duplicated}), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "benchmark.runtime.abba_statistics", "evaluate", "--input", str(dup_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "duplicate_block_id" in proc.stderr
+
+    # 6 genuinely distinct block_ids succeed normally with exact sign-flip p-value 2/2^6 = 0.03125.
+    distinct = [
+        _make_block(f"distinct-{idx}", (10.0, 12.0, 12.0, 10.0), factor_name="auto_fold")
+        for idx in range(6)
+    ]
+    distinct_rep = evaluate_abba_campaign(distinct, campaign_id="distinct-6")
+    assert distinct_rep["overview"]["formal_8h_blocks"] == 6
+    assert distinct_rep["factor_summaries"]["auto_fold"]["formal_randomization_test"]["p_value_two_sided"] == pytest.approx(0.03125)
