@@ -1026,7 +1026,7 @@ export class StewardSupervisionService {
   private ticking = false;
   private reconcileGrants = false;
   private lastEnabled: boolean | null = null;
-  private quiescentTickStamp: string | null = null;
+  private quiescentTickStamp: ReturnType<StewardSupervisionService['idleSnapshot']> = null;
   // Coalesce only concurrent evidence requests. An explicit owner verdict must remain independent.
   private readonly runningReviews = new Map<string, {
     result: Promise<StewardTaskReviewRecord>;
@@ -1828,36 +1828,25 @@ export class StewardSupervisionService {
     return (this.getState(thread.id)?.retry_count ?? 0) < MAX_TRANSIENT_RETRIES;
   }
 
-  private hasDueScheduledRetry(checkedAt: string): boolean {
-    return Boolean(
-      this.opts.store.db
-        .prepare(`SELECT 1 FROM steward_supervision_state WHERE next_retry_at IS NOT NULL AND next_retry_at <= ? LIMIT 1`)
-        .get(checkedAt),
-    );
+  /** Compare owner revisions without enumerating bindings, interactions or workdirs. */
+  private tickVersions(dataVersion: number) {
+    const { manager, store } = this.opts;
+    const roots = manager.dirs.rootsRevision;
+    const bindings = manager.loopx?.bindings?.revision;
+    // A hook without versioned bindings cannot prove its thread ownership is unchanged.
+    if (!roots || (manager.loopx && !bindings)) return null;
+    const { changes } = store.db.prepare('SELECT total_changes() AS changes').get() as { changes: number };
+    return [changes, dataVersion, manager.pendingApprovalRevision, manager.inputs.pendingRevision,
+      roots, manager.personal.directory(), bindings];
   }
 
-  /**
-   * O(1) quiescent fingerprint over SQLite write counters and in-memory interaction/binding state
-   * so idle 30s local supervision ticks short-circuit without scanning threads or turn histories.
-   */
-  private readQuiescentTickStamp(): string {
-    const db = this.opts.store.db;
-    const tc = (db.prepare('SELECT total_changes() AS c').get() as { c?: number } | undefined)?.c ?? 0;
-    const dv = (db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? 0;
-    const approvals = this.opts.manager.listPendingApprovals().length;
-    const inputs = this.opts.manager.inputs.listPending().length;
-    const workdirs = this.opts.manager.allowedWorkdirs.join('\0');
-    const bindingEntries = this.opts.manager.loopx?.bindings?.entries();
-    let bindingsStamp = '';
-    if (bindingEntries && bindingEntries.length > 0) {
-      const parts: string[] = [];
-      for (const [tid, b] of bindingEntries) {
-        parts.push(`${tid}:${b.goalId}:${b.goalInstanceId ?? ''}:${b.permission}`);
-      }
-      parts.sort();
-      bindingsStamp = parts.join('|');
-    }
-    return `${tc}:${dv}:${approvals}:${inputs}:${this.autoReviewOnIdle ? 1 : 0}:${workdirs}:${bindingsStamp}`;
+  /** A deadline can wake the ledger without another write. Read the index only when settling. */
+  private idleSnapshot(versions: ReturnType<StewardSupervisionService['tickVersions']>) {
+    if (!versions) return null;
+    const row = this.opts.store.db.prepare(
+      'SELECT next_retry_at FROM steward_supervision_state WHERE next_retry_at IS NOT NULL ORDER BY next_retry_at LIMIT 1',
+    ).get() as { next_retry_at: string } | undefined;
+    return { versions, nextRetry: row?.next_retry_at ?? null };
   }
 
   hasActiveNoProgressAlert(threadId: string, turnId: string | null): boolean {
@@ -1936,26 +1925,28 @@ export class StewardSupervisionService {
       escalations: 0,
     };
     if (this.disposed || this.ticking || !this.isEnabled()) return result;
-    if (
-      !this.reconcileGrants &&
-      this.runningReviews.size === 0 &&
-      this.sendingRework.size === 0 &&
-      !this.hasDueScheduledRetry(checkedAt)
-    ) {
-      const currentStamp = this.readQuiescentTickStamp();
-      if (this.quiescentTickStamp !== null && currentStamp === this.quiescentTickStamp) {
+    // Keep the external commit version from before the scan. Local writes can settle
+    // below, but another connection may change a thread we have already read.
+    const { data_version: dataVersion } = this.opts.store.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    if (!this.reconcileGrants && !this.runningReviews.size && !this.sendingRework.size) {
+      const previous = this.quiescentTickStamp;
+      const versions = this.tickVersions(dataVersion);
+      if (previous && versions && versions.every((v, i) => v === previous.versions[i]) &&
+          (previous.nextRetry === null || previous.nextRetry > checkedAt)) {
         return result;
       }
-      const hasOpenThreads = Boolean(
-        this.opts.store.db
-          .prepare('SELECT 1 FROM threads WHERE archived_at IS NULL AND done_at IS NULL LIMIT 1')
-          .get(),
-      );
+      const hasOpenThreads = this.opts.store.db
+        .prepare('SELECT 1 FROM threads WHERE archived_at IS NULL AND done_at IS NULL LIMIT 1')
+        .get();
       if (!hasOpenThreads) {
-        this.quiescentTickStamp = currentStamp;
-        return result;
+        const idle = this.idleSnapshot(versions);
+        if (idle && (idle.nextRetry === null || idle.nextRetry > checkedAt)) {
+          this.quiescentTickStamp = idle;
+          return result;
+        }
       }
     }
+    this.quiescentTickStamp = null;
     this.ticking = true;
     try {
       const threads = this.opts.manager
@@ -2359,7 +2350,7 @@ export class StewardSupervisionService {
         this.runningReviews.size === 0 &&
         this.sendingRework.size === 0 &&
         !hasRunningNonGoalThread
-          ? this.readQuiescentTickStamp()
+          ? this.idleSnapshot(this.tickVersions(dataVersion))
           : null;
 
       return result;
