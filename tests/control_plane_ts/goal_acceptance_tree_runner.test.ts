@@ -8,6 +8,7 @@ import {
   evaluateAcceptanceTree,
   evolveAcceptanceTree,
   projectAcceptanceTreeTurnGuidance,
+  repeatedBlockedMetrics,
   resolveAcceptanceTreeOwnerGate,
 } from "../../loopx/control_plane/goals/acceptance_tree.ts";
 import {
@@ -120,6 +121,18 @@ test("No-Harm Gate projectAcceptanceTreeTurnGuidance stays silent during healthy
   assert.equal(m1Guidance!.kind, "blocked_m1_prerequisite");
   assert.equal(m1Guidance!.failing_gates[0]!.id, "gate.correctness_invariants");
   assert.equal(m1Guidance!.failing_gates[0]!.counterexample_ref, "corrupt_index");
+
+  const candidate = "cand-broken";
+  const receipt = {gate_id: "gate.correctness_invariants", candidate_ref: candidate,
+    passed: false, counterexample_ref: "corrupt_index"};
+  assert.deepEqual([...repeatedBlockedMetrics(m1Blocked, candidate, [receipt])], [mid]);
+  for (const receipts of [[], [{...receipt, passed: true}], [{...receipt, counterexample_ref: "new_failure"}],
+    [{...receipt, candidate_ref: "different"}]]) {
+    assert.equal(repeatedBlockedMetrics(m1Blocked, candidate, receipts).size, 0);
+  }
+  const stale = structuredClone(m1Blocked);
+  stale.metrics[0]!.history.at(-1)!.basis_digest = "a".repeat(64);
+  assert.equal(repeatedBlockedMetrics(stale, candidate, [receipt]).size, 0);
 
   // L4 self-calibrated plateau (distinct_candidates >= 3): after baseline 12.0, two non-advancing attempts
   // emit stalled_l4_branching anchored to best verified checkpoint + dead-end exclusions + budget feasibility

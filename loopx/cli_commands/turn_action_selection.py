@@ -28,7 +28,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "normalize_turn_instance_id": ("..turn_identity", "normalize_turn_instance_id"),
     "choice_start_id": (".turn_cadence", "choice_start_id"),
     "managed_cadence_start": (".turn_cadence", "managed_cadence_start"),
+    "FreshTurnDecisionOwner": (".turn_decision", "FreshTurnDecisionOwner"),
     "TurnChoiceRequired": (".turn_decision", "TurnChoiceRequired"),
+    "resolve_turn_read": (".turn_decision", "resolve_turn_read"),
 }
 
 
@@ -98,9 +100,8 @@ def resolve_fresh_turn(
 ) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
     """Every entry reads the same Quota guard. Only an executing host may answer it."""
     selectable = args.host in {"codex-cli", "oar"} or native_selector is not None
-    owner = read_owner()
     try:
-        resolved = owner.resolve()
+        owner, resolved = _lazy("resolve_turn_read")(read_owner)
         # A portfolio may collapse to a single executable task before observation.
         if (native_selector and resolved.get("effective_action") == _lazy("EffectiveAction").NORMAL_RUN.value
                 and not native_selector.allows(resolved)):
@@ -195,8 +196,7 @@ def resolve_fresh_turn(
                     raise TimeoutError("Turn deadline expired during agent selection")
             # The agent proposes an ID. Only a new Quota read can authorize it.
             args.todo_id = choice.todo_id
-            owner = read_owner()
-            selected = owner.resolve()
+            owner, selected = resolve_turn_read(read_owner)
             if (selected.get("selected_todo") or {}).get("todo_id") != args.todo_id:
                 raise ValueError("The agent's choice no longer matches the current Turn")
             if native_selector and not native_selector.allows(selected):
@@ -249,7 +249,7 @@ def _selection_admission(
         if registry != registry_path:
             raise ValueError("Choice requires the original registry")
         try:
-            read_owner().resolve()
+            _lazy("resolve_turn_read")(read_owner)
         except _lazy("TurnChoiceRequired") as now:
             if (now.decision.get("ok") is True and now.decision.get("should_run") is True
                     and now.decision.get("action_portfolio") == decision.get("action_portfolio")

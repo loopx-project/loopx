@@ -8,6 +8,24 @@ type Directory = Map<string, SidebarOriginal[]>;
 type Activity = Pick<OriginalConversation, 'sessionId' | 'goalId' | 'agentId' | 'instance' | 'activeTurnId' | 'continueGoal'>;
 export const ObserveManagedActivity = createContext<((activity: Activity) => void) | undefined>(undefined);
 
+/** Identity key covering only the fields that affect sidebar session discovery. */
+export function sidebarGoalsKey(goals: readonly LoopxGoal[]): string {
+  return goals
+    .map(goal => `${goal.goalId}\0${goal.title}\0${(goal.registeredAgents ?? []).join('\u0001')}`)
+    .join('\n');
+}
+
+/** Reuse the previous array when only unrelated status metadata changed. */
+export function stabilizeSidebarGoals<T extends LoopxGoal>(
+  previous: { key: string; goals: readonly T[] } | null,
+  next: readonly T[] | undefined,
+): { key: string; goals: readonly T[] } | null {
+  if (!next) return null;
+  const key = sidebarGoalsKey(next);
+  if (previous && previous.key === key) return previous;
+  return { key, goals: next };
+}
+
 function withActivity(row: SidebarOriginal, update?: Activity) {
   if (!update || row.sessionId !== update.sessionId || row.goalId !== update.goalId
     || row.agentId !== update.agentId || row.instance !== update.instance

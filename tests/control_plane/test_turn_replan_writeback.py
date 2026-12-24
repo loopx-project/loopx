@@ -327,6 +327,9 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
             path.write_text(json.dumps({**vision, "periodic_review": stale}))
             rc, refused = _run_cli(registry, runtime, *refresh, cwd=project)
             assert rc == 1 and "periodic_review" in str(refused), refused
+            assert refused["replan_transition"]["host_action"] == "read_current_replan_context"
+            assert refused["replan_transition"]["reason_code"] == "stride_review_basis_mismatch"
+            assert _classification_count(runtime, "quota_slot_spent") == 1
             assert _classification_count(runtime, "quota_slot_spent") == 1
         if entry != "continue":
             vision["stride_decision"] = selected["replan_action_packet"]["stride_control"]["minimal_example"]
@@ -379,6 +382,63 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
     else:
         assert work["agent_vision"]["stride_decision"]["reference_obligation_id"] == packet["obligation_id"]
     assert _classification_count(runtime, "quota_slot_spent") == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_review_of_same_todo_cannot_borrow_sibling_delivery(tmp_path, monkeypatch, provider):
+    project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider)
+
+    def cli(*args):
+        return _run_cli(registry, runtime, *args, cwd=project)
+
+    rc, added = cli("todo", "add", "--goal-id", GOAL_ID, "--role", "agent", "--claimed-by", AGENT_ID,
+        "--text", "Check the separate product", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "product")
+    assert rc == 0, added
+    sibling = added["todo_id"]
+    path = tmp_path / "review.json"
+    vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
+        "vision_patch": {"acceptance_summary": "Check the sum and product."},
+        "todo_delta": ["retain:" + TODO_ID, "retain:" + sibling],
+        "path_delta": {"outcome": "continue", "prior_assumption": "Check both operations.",
+            "observed_reality": "The sum still needs verification.", "retained": ["Check the sum."],
+            "evidence_refs": ["artifact:inputs"]}}
+
+    for i, todo in enumerate((TODO_ID, TODO_ID, sibling, TODO_ID)):
+        binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", todo,
+                   "--turn-instance-id", f"operation-{i}")
+        rc, selected = cli("quota", "should-run", "--codex-app", *binding)
+        assert rc == 0 and selected["normal_delivery_allowed"], selected
+        settle = ("refresh-state", *binding, "--classification", "fixture_operation",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--no-global-sync", "--suppress-external-sinks", "--settle-turn", "--settlement-receipt")
+        if i in (1, 2):
+            assert not selected.get("replan_action_packet")
+            rc, result = cli(*settle, "--delivery-boundary", "in_flight_continuation")
+        else:
+            packet = selected["replan_action_packet"]
+            vision["stride_decision"] = stride = packet["stride_control"]["minimal_example"]
+            commit = (*settle, "--delivery-boundary", "semantic_closeout", "--agent-vision-json", str(path))
+            if i == 3:
+                follow = selected["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
+                refs = {row["todo_id"]: row["evidence_ref"] for row in follow["ordinary_work"]["evidence"]}
+                assert set(refs) == {TODO_ID, sibling}
+                review = stride["previous_review"]
+                review["evidence_refs"] = [refs[sibling]]
+                path.write_text(json.dumps(vision))
+                rc, refused = cli(*commit)
+                assert rc == 1 and "retaining" in str(refused), refused
+                assert _classification_count(runtime, "quota_slot_spent") == 4
+                assert _classification_count(runtime, "fixture_operation") == 3
+                review["evidence_refs"] = [refs[TODO_ID]]
+            path.write_text(json.dumps(vision))
+            rc, result = cli(*commit)
+        assert rc == 0, result
+        assert _classification_count(runtime, "quota_slot_spent") == i + 2
+        if i == 0:
+            rc, configured = cli("configure-goal", "--goal-id", GOAL_ID,
+                "--execution-replan-after-turns", "2", "--execute")
+            assert rc == 0, configured
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -446,7 +506,9 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
             assert not selected.get("replan_action_packet")
             inputs = json.loads((project / "plan.json").read_text())["inputs"]
             assert sum(inputs) == 42
-            rc, result = _run_cli(registry, runtime, *refresh, "--classification", "validated_progress",
+            progress = ("--progress-result-class", "advanced", "--progress-work-item-id", TODO_ID,
+                        "--progress-surface-id", "sum", "--progress-evidence-id", "artifact:inputs") if i == 1 else ()
+            rc, result = _run_cli(registry, runtime, *refresh, *progress, "--classification", "validated_progress",
                 "--delivery-boundary", "in_flight_continuation", cwd=project)
             assert rc == 0, result
             continue
@@ -460,7 +522,7 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
             # They cannot turn the same task into new work.
             vision["todo_delta"].append("Check subsequent inputs.")
             follow = selected["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
-            work, = follow["ordinary_work"]["evidence"]
+            work, = follow["observations"]
             for ref in (f"artifact:renamed-{i}", *follow["previous_decision"]["path_delta"]["evidence_refs"]):
                 vision["path_delta"]["evidence_refs"] = [ref]
                 path.write_text(json.dumps(vision))
@@ -468,6 +530,16 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
                 assert rc == 1 and "periodic_review" in str(refused), refused
                 assert _classification_count(runtime, "quota_slot_spent") == i + 1
             vision["path_delta"]["evidence_refs"] = [work["evidence_ref"]]
+            # A prior artifact label reused in the observation is not its canonical work receipt.
+            stride = selected["replan_action_packet"]["stride_control"]["minimal_example"]
+            review = stride["previous_review"]
+            assert review["evidence_refs"] == [work["evidence_ref"]]
+            review["evidence_refs"] = ["artifact:inputs"]
+            path.write_text(json.dumps({**vision, "stride_decision": stride,
+                "periodic_review": {**vision["periodic_review"], "review": True}}))
+            rc, refused = _run_cli(registry, runtime, *commit, cwd=project)
+            assert rc == 1 and "bound Todo" in str(refused), refused
+            assert _classification_count(runtime, "quota_slot_spent") == i + 1
         path.write_text(json.dumps(vision))
         rc, result = _run_cli(registry, runtime, *commit, cwd=project)
         assert rc == 0, result

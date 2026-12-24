@@ -1753,6 +1753,30 @@ Mirror the same decisions under `### 升级决策` in the Chinese summary with
 replacement for the detailed product groups, per-claim PR evidence, optional
 capability lifecycle, or exact-commit validation evidence below it.
 
+### Final-Range Material-Fix Reconciliation & Channel Parity
+
+Whenever candidate qualification rolls forward after the initial release-prep
+commit, re-reconcile the complete final tag range (`prev_tag..final_candidate`)
+before tagging and publishing. Do not treat an earlier release-prep draft as
+complete after additional commits land.
+
+- Whenever the final range includes material user-visible stability, recovery,
+  multi-host, or workflow fixes, surface them directly after
+  `## Release Decision` under `## Stability & Quality Improvements` and right
+  after `### 升级决策` under `### 稳定性与质量改进` in symptom -> outcome
+  language with direct PR links.
+- Contributors lists, bare PR links, and buried technical bullets do **not**
+  satisfy user-facing upgrade benefit coverage. Any material fix intentionally
+  left out of the user-facing summary must carry an explicit `exclusion_reason`
+  in the reconciliation manifest (`--material-fix-manifest`).
+- Keep channel scope boundaries explicit: repository release notes and GitHub
+  Releases cover the adjacent-version tag range (`vPREVIOUS..vX.Y.Z`), while
+  the companion Personal Feishu Release Guide covers its cumulative reader
+  range; verify with `examples/release/release-readiness-doc-smoke.py
+  --release-notes <body.md> --material-fix-manifest <manifest.json>
+  --channel-body github_release=<gh.md> --channel-body feishu_guide=<doc.md>`
+  that no surfaced material fix is omitted across languages or channels.
+
 Keep user-visible product changes first. When merged pull requests between the
 previous and current tags include community contributors other than project
 founder `@huangruiteng`, add a prominent `## Community Contributors` section
@@ -2020,10 +2044,18 @@ and applies a three-tier SemVer policy:
    `rubric_v1`), and non-contradictory `7.2` benchmark uplift claims
    (`claims_net_benchmark_uplift`).
 3. **Patch `(c)` maintenance release (`a' == a`, `b' == b`, `c' > c`)**:
-   inherits and re-validates the parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`)
-   against that parent series' authorized rubric and verified
-   `archive/rubrics/*.json` snapshot so ordinary hotfixes and patch PRs carry
-   zero evaluation tax without bypassing frozen rubric parity.
+   ordinary small hotfix patches (`< 15` merged PRs and `< 3` material
+   user-visible fixes in `prev_tag..candidate_ref`) inherit and re-validate the
+   parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`) at zero evaluation tax
+   without bypassing frozen rubric parity. When a patch accumulates material
+   scope (`>= 15` merged PRs or `>= 3` material user-visible fixes, enforced by
+   `loopx/control_plane/testing/patch_reevaluation_policy.py`), the gate
+   requires either a fresh candidate-matched `rubric_v1` re-evaluation
+   (preserving all 41 battlelines and anti-bloat caps without converting PR or
+   refactor counts into automatic score gains) or an explicit structured
+   `patch_inheritance_rationale` (`reason`, `reviewed_pr_range`, and
+   `no_capability_uplift_claimed: true`) explaining why parent-baseline
+   inheritance remains accurate.
 
 ## Related Docs
 

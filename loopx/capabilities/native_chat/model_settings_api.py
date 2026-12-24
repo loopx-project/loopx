@@ -50,8 +50,11 @@ class ChatModelSettingsRequestMixin:
         from .model_settings import _session_model_catalog, session_model_settings_supported
         try:
             body = self._read_json()
-            if "agent_id" not in body or set(body) - {"agent_id", "goal_id", "project_ref", "agent_model_id", "session_id"}:
+            if "agent_id" not in body or set(body) - {"agent_id", "goal_id", "project_ref", "agent_model_id", "session_id", "force_refresh"}:
                 raise ValueError("agent_id is required")
+            force_refresh = body.get("force_refresh", False)
+            if not isinstance(force_refresh, bool):
+                raise ValueError("force_refresh must be a boolean")
             agent_id = _compact_text(body.get("agent_id"), limit=80)
             if not agent_id:
                 raise ValueError("agent_id is required")
@@ -80,7 +83,11 @@ class ChatModelSettingsRequestMixin:
                         error_code="unsupported_configuration",
                         gate=None,
                     )
-                catalog = _session_model_catalog(self.server.runtime_controller, session)
+                catalog = _session_model_catalog(
+                    self.server.runtime_controller,
+                    session,
+                    force_refresh=force_refresh,
+                )
                 if catalog is None:
                     label = "Codex account" if agent_id == "codex" else agent_id
                     raise CodexChatAgentError(
@@ -107,6 +114,7 @@ class ChatModelSettingsRequestMixin:
                 result = self.server.runtime_controller.inspect_agent_model_options(
                     agent_id, work_dir=work_dir, **({"goal_id": goal_id} if goal_id else {}),
                     **({"agent_model_id": requested_model} if requested_model else {}),
+                    **({"force_refresh": True} if force_refresh else {}),
                 )
         except KeyError:
             self._send_error("chat session was not found", status=404)

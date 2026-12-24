@@ -115,9 +115,6 @@ interface HarnessOptions {
   dir?: string;
   supervisionEnabled?: boolean;
   autoReviewOnIdle?: boolean;
-  independentReviewer?: NonNullable<
-    ConstructorParameters<typeof StewardLedgerService>[0]['supervision']
-  >['independentReviewer'];
 }
 
 async function createHandoffIsolationHarness(opts: HarnessOptions = {}) {
@@ -172,7 +169,6 @@ async function createHandoffIsolationHarness(opts: HarnessOptions = {}) {
       startTimer: false,
       autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
       now: () => clockMs,
-      ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
     },
   });
   manager.mainConversationEnv = (tid) => ledger.mainConversationEnvironment(tid);

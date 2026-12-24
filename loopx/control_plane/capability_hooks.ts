@@ -665,18 +665,18 @@ export function turnStartHookMutation(result: JsonObject, localOnly = false): bo
   return mutated;
 }
 
-/** Retrying also needs a complete dispatch. Only a confirmed local observation
- * before selection may have written anything. */
-export function repeatableTurnStart(result: JsonObject, beforeSelection = false): boolean {
+/** A caller with independent proof of no task writes may account for the
+ * aggregate write bit with a complete, purely local observation. */
+export function repeatableTurnStart(result: JsonObject, allowObservation = false): boolean {
   const mutation = turnStartHookMutation(result, true);
-  if (mutation === null) return false;
+  if (mutation === null || (allowObservation && mutation !== jsonObject(result.effects)?.state_written)) return false;
   const dispatch = jsonObject(result.turn_start_capability_hook_dispatch);
   if (!dispatch) return true;
   if (!Array.isArray(dispatch.failures) || dispatch.failures.length || !Array.isArray(dispatch.results)
       || dispatch.invoked_count !== dispatch.results.length || dispatch.registered_count !== dispatch.results.length)
     return false;
   if (!mutation) return true;
-  return beforeSelection && dispatch.results.every(raw => {
+  return allowObservation && dispatch.results.every(raw => {
     const row = jsonObject(raw);
     if (row?.local_private_state_mutated === false) return true;
     const readback = jsonObject(row?.readback);

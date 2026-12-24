@@ -25,7 +25,7 @@ import {readDelegationReviewFrontierRevision} from "../work_items/replan_semanti
 import {repeatableTurnStart} from "../capability_hooks.ts";
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
-import {quotaCooldownSeconds} from "../quota/run_decision.ts";
+import {isQuotaExhaustedHostFailure, quotaCooldownSeconds} from "../quota/run_decision.ts";
 import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
@@ -602,13 +602,11 @@ function hasWorktreeRegistration(session: JsonObject): boolean {
     && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
 }
 
-function matchesReplanAttempt(prior: JsonObject, request: JsonObject, operation: string, obligation: unknown): boolean {
-  if (obligation == null) return !operation.startsWith("replan.");
+function matchesReplanAttempt(prior: JsonObject, request: JsonObject, attempt: string, obligation: unknown): boolean {
+  if (obligation == null) return !attempt.startsWith("replan.");
   if (typeof obligation !== "string" || !obligation || request.todo_id != null) return false;
   const replan = "replan." + createHash("sha256").update(obligation).digest("hex").slice(0, 40);
   // Match the current Quota obligation, including later automatic reviews.
-  const attempt = prior.status === "failed" && operation.endsWith(".precommit-retry")
-    ? operation.slice(0, -".precommit-retry".length) : operation;
   if (attempt === replan) return true;
   const prefix = replan + ".review.", index = attempt.slice(prefix.length);
   return prior.automatic_advancement === true && attempt.startsWith(prefix)
@@ -695,6 +693,59 @@ function selectionRetry(session: JsonObject, request: JsonObject, prior: JsonObj
     && isDeepStrictEqual(source.loopx_request, {...jsonObject(prior.loopx_request), turn_instance_id: instance});
 }
 
+function repeatableFailure(prior: JsonObject, result: JsonObject): boolean {
+  return prior.status === "completed" && prior.error_code == null && prior.has_error !== true
+    && result.schema_version === "loopx_turn_execution_v0" && result.mode === "run_once"
+    && result.ok === false && (result.replayed == null || result.replayed === false)
+    && repeatableTurnStart(result);
+}
+
+function preHostRefusalCode(code: unknown): boolean {
+  return code === "lock_acquire_timeout" || code === "quota_canonical_source_changed";
+}
+
+function refusedBeforeHost(result: JsonObject, effects: JsonObject, journal: unknown): boolean {
+  const selection = jsonObject(result.agent_selection);
+  const plannedLockTimeoutKey = result.error_code === "lock_acquire_timeout"
+    && typeof result.resume_turn_key === "string"
+    && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key);
+  return effects.state_written === false && effects.quota_spent === false && effects.scheduler_acknowledged === false
+    && result.effects_scope === "current_invocation" && effects.host_invoked === false
+    && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
+    && (result.resume_turn_key == null || plannedLockTimeoutKey)
+    && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
+    && result.status == null && result.result_kind == null && result.receipt == null && journal === "absent";
+}
+
+/** A historical observation, never retry permission. The ledger must separately
+ * prove that the entire handoff generation has no other activity. */
+function unstartedHandoffReview(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
+  const base = request.turn_instance_id;
+  if (request.host !== "oar" || request.work_kind !== "native_turn" || request.todo_id !== null
+      || typeof base !== "string" || !/^managed-session\.replan\.[a-f0-9]{40}$/u.test(base)
+      || !Array.isArray(basis.attempts) || !basis.attempts.length) return false;
+  let last: bigint | null = null;
+  for (const [index, value] of basis.attempts.entries()) {
+    const attempt = jsonObject(value);
+    const prior = jsonObject(attempt?.prior);
+    const result = jsonObject(jsonObject(prior?.response)?.native_loopx);
+    const instance = index === 0 ? base : `${base}.quota-retry.${index}`;
+    if (!prior || prior.session_id !== session.session_id || prior.origin !== "native_loopx"
+        || prior.automatic_advancement !== true || prior.loopx_execution !== true
+        || prior.client_turn_id !== "managed." + instance.slice("managed-session.".length)
+        || !isDeepStrictEqual(prior.loopx_request, {...request, turn_instance_id: instance})
+        || !result || result.agent_selection != null || result.turn_start_capability_hook_dispatch == null
+        || (index === 0 && result.resume_turn_key == null)
+        || !refusedReviewStart(prior, attempt?.journal)) return false;
+    for (const time of [prior.created_at, prior.started_at, prior.first_event_at, prior.completed_at]) {
+      const at = typeof time === "string" ? parseTodoTimestampMicros(time) : null;
+      if (at === null || (last !== null && at < last)) return false;
+      last = at;
+    }
+  }
+  return true;
+}
+
 /** Recheck all current work constraints for each bounded retry. */
 function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
   const prior = jsonObject(basis.prior);
@@ -704,6 +755,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const actor = requireJsonObject(request.actor, "managed actor");
   const instance = String(request.turn_instance_id);
   const operation = instance.slice("managed-session.".length);
+  const attempt = prior?.status === "failed" && operation.endsWith(".precommit-retry")
+    ? operation.slice(0, -".precommit-retry".length) : operation;
   const oarInputRefusal = request.host === "oar" && basis.oar_prestart_refusal === true
     && result?.error_code === "input_too_large"
     && typeof prior?.upstream_turn_id === "string" && prior.upstream_turn_id.length > 0;
@@ -713,7 +766,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
       || basis.cooled !== true || basis.before_start !== true
-      || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
+      || !matchesReplanAttempt(prior, request, attempt, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
   const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
@@ -747,17 +800,14 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
         })) return false;
   }
   const changed = result?.error_code === "quota_canonical_source_changed";
-  const refused = changed || result?.error_code === "lock_acquire_timeout";
+  const refused = preHostRefusalCode(result?.error_code);
   if (!sameRequest && moved && !refused) return false;
   if (prior.status === "failed") {
     return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
       && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
       && !operation.endsWith(".admission-retry");
   }
-  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
-      || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
-      || result.ok !== false || (result.replayed != null && result.replayed !== false)
-      || !effects || !repeatableTurnStart(result)) return false;
+  if (!result || !effects || !repeatableFailure(prior, result)) return false;
   if (result.error_code === "stale_goal_authority") {
     // The journal still blocks replay. Only a refused launch corroborated by
     // the original idle thread and Quota can offer a fresh admission once.
@@ -782,23 +832,15 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
       && unresolvedHostStart(current);
   }
-  if (effects.state_written !== false
-      || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
   // Admission already bound the host to this session. A refusal before any
   // model started has the same evidence on all hosts. Only legacy Codex
   // lock failures may use the original checkout migration above.
   if (refused) {
     if ((changed || !codex) && ((!sameRequest && !moved) || prior.automatic_advancement !== true)) return false;
-    const selection = jsonObject(result.agent_selection);
-    const plannedLockTimeoutKey = result.error_code === "lock_acquire_timeout"
-      && typeof result.resume_turn_key === "string"
-      && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key);
-    return result.effects_scope === "current_invocation" && effects.host_invoked === false
-      && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
-      && (result.resume_turn_key == null || plannedLockTimeoutKey)
-      && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
-      && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
+    return refusedBeforeHost(result, effects, basis.journal);
   }
+  if (effects.state_written !== false
+      || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
   const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
   const eligibility = jsonObject(receipt?.commit_eligibility);
   const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
@@ -834,13 +876,6 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && lineage?.replan_obligation_id === basis.obligation;
 }
 
-function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
-  const failureKind = jsonObject(result.host_failure)?.kind;
-  return result.status === "failed" && result.result_kind === "host_failure"
-    && (failureKind === "quota_exhausted"
-      || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
-}
-
 /** A bound retry can move with the task only when the failed attempt
  * falls inside the outgoing executor's recorded tenure. */
 function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, nowMs: number): boolean {
@@ -856,9 +891,39 @@ function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: Json
   return lower !== null && lower <= start;
 }
 
-/** Multi-wave quota-exhausted recovery for zero-write bound advancements and
- * unbound choice selections. Non-quota and partial-effect failures remain
- * strictly fail-closed; cooldown and backoff are verified here in TS. */
+function failedBeforeDispatch(turn: JsonObject): boolean {
+  return turn.status === "failed" && turn.response === null && turn.upstream_turn_id === null
+    && turn.delta_count === 0 && turn.first_event_at === null && typeof turn.error_code === "string"
+    && ["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"].includes(turn.error_code);
+}
+
+/** The short retry must follow a matching unstarted attempt in the same slot. */
+function resumeFailureAfterRefusal(
+  request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
+): boolean {
+  const first = jsonObject(basis.preparation_source);
+  if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
+      || first.origin !== "native_loopx" || first.loopx_execution !== true || first.automatic_advancement !== true
+      || retry.started_at !== null || retry.error_code !== "resume_failed"
+      || !isDeepStrictEqual(first.loopx_request, {...request, turn_instance_id: "managed-session." + slot})) return false;
+  const end = typeof first.completed_at === "string" ? parseTodoTimestampMicros(first.completed_at) : null;
+  const next = typeof retry.created_at === "string" ? parseTodoTimestampMicros(retry.created_at) : null;
+  if (end === null || next === null || end >= next || next > stop) return false;
+  if (basis.obligation == null) {
+    return failedBeforeDispatch(first) && first.started_at === null && first.error_code === "resume_failed";
+  }
+  return refusedReviewStart(first, basis.journal);
+}
+
+function refusedReviewStart(prior: JsonObject, journal: unknown): boolean {
+  const result = jsonObject(jsonObject(prior.response)?.native_loopx);
+  const effects = jsonObject(result?.effects);
+  return prior.delta_count === 0 && prior.upstream_turn_id === null && result !== null && effects !== null
+    && preHostRefusalCode(result.error_code)
+    && repeatableFailure(prior, result) && refusedBeforeHost(result, effects, journal);
+}
+
+/** One delayed retry sequence per slot, including automatic reviews. */
 function quotaRecoveryAttempt(
   session: JsonObject,
   request: JsonObject,
@@ -884,40 +949,60 @@ function quotaRecoveryAttempt(
   const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
   // Derive the next slot and backoff from the exact recorded attempt. A caller
   // cannot restart the exponential delay by submitting a smaller ordinal.
-  const attempt = /^(advancement\.(choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?)\.(precommit-retry(?:\.admission-retry)?|admission-retry|quota-retry\.([1-9][0-9]*))$/u.exec(operation);
-  if (!attempt || Boolean(attempt[2]) !== (request.advancement_choices !== undefined)
-      || completedMicros === null || nowMs === null) return {retry_allowed: false};
-  const [, slot, , suffix, sequence] = attempt;
-  const ordinal = Number(sequence ?? 0);
-  const quotaAttempt = suffix === "precommit-retry.admission-retry" ? 3 : ordinal + 2;
+  if (completedMicros === null || nowMs === null) return {retry_allowed: false};
+  const review = basis.obligation != null;
+  const numbered = /^(.+)\.quota-retry\.([1-9][0-9]*)$/u.exec(operation);
+  const preliminary = /^(.+?)\.(precommit-retry(?:\.admission-retry)?|admission-retry)$/u.exec(operation);
+  const slot = numbered?.[1] ?? preliminary?.[1] ?? operation;
+  const ordinal = Number(numbered?.[2] ?? 0);
+  const choices = request.advancement_choices !== undefined;
+  const refusedReview = review && numbered !== null && refusedReviewStart(prior, basis.journal);
+  // The ordinary precommit path handles clean primary attempts. Local hook
+  // writes need the same journal inspection as later quota retries.
+  const primary = !review && !numbered && !preliminary;
+  if (review) {
+    if (choices || request.material_review_page_ref !== undefined
+        || basis.pre_dispatch_recovery !== true
+        || (!refusedReview && (prior.started_at !== null || prior.error_code !== "resume_failed"))
+        || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
+      return {retry_allowed: false};
+    }
+  } else {
+    const task = /^advancement\.(choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.exec(slot);
+    if (!task || Boolean(task[1]) !== choices) return {retry_allowed: false};
+    if (primary && (choices || !sameRequest || basis.pre_dispatch_recovery === true
+        || effects?.state_written !== true)) return {retry_allowed: false};
+  }
+  // A review can fail on its first preparation. Tasks exhaust their short retries first.
+  const firstAttempt = review || primary ? 1 : preliminary?.[2] === "precommit-retry.admission-retry" ? 3 : 2;
+  const quotaAttempt = firstAttempt + ordinal;
   if (!Number.isSafeInteger(quotaAttempt)
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
-  const retryOperation = `${slot}.quota-retry.${ordinal + 1}`;
+  const retryOperation = primary ? `${slot}.precommit-retry` : `${slot}.quota-retry.${ordinal + 1}`;
   const afterDelay = (seconds: number) => {
     const dueMs = Number(completedMicros / 1000n) + seconds * 1000;
     return nowMs < dueMs
       ? {retry_allowed: false as const, next_eligible_at_ms: dueMs}
       : {retry_allowed: true as const, retry_operation: retryOperation};
   };
-  // A .quota-retry.<N> attempt can transiently fail before model dispatch
-  // (e.g. cold OAR resume_failed) with zero effects; recover with backoff.
-  const preDispatchCodes = new Set(["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"]);
   if (basis.pre_dispatch_recovery === true) {
-    const validTarget = request.advancement_choices !== undefined
+    const validTarget = review || choices
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
-    const preDispatchQualified = sameRequest && validTarget && ordinal > 0
-      && prior.status === "failed" && typeof prior.error_code === "string" && preDispatchCodes.has(prior.error_code)
-      && prior.response === null && prior.upstream_turn_id === null && prior.delta_count === 0
-      && prior.first_event_at === null && basis.journal === "absent";
-    if (!preDispatchQualified) return {retry_allowed: false};
+    if (!sameRequest || !validTarget || basis.journal !== "absent" || (!refusedReview && !failedBeforeDispatch(prior))) {
+      return {retry_allowed: false};
+    }
+    if (preliminary && (preliminary[2] !== "precommit-retry"
+        || !resumeFailureAfterRefusal(request, slot, basis, prior, completedMicros))) {
+      return {retry_allowed: false};
+    }
     const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));
     return afterDelay(backoffSeconds);
   }
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
       || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
-      || !effects || effects.state_written !== false || effects.quota_spent !== false
+      || !effects || (choices && effects.state_written !== false) || effects.quota_spent !== false
       || effects.scheduler_acknowledged !== false) {
     return {retry_allowed: false};
   }
@@ -931,7 +1016,8 @@ function quotaRecoveryAttempt(
     const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
     const eligibility = jsonObject(receipt?.commit_eligibility);
     const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
-    qualified = repeatableTurnStart(result) && isQuotaExhaustedHostFailure(result)
+    qualified = repeatableTurnStart(result, true) && isQuotaExhaustedHostFailure(result)
+      && (effects.state_written === false || (effects.host_invoked === true && result.replayed === false))
       && (sameRequest || (effects.host_invoked === true && result.replayed === false
         && boundQuotaHandoff(session, request, prior, nowMs)))
       && result.quota_slot_spend_count === 0 && result.agent_selection == null
@@ -1060,6 +1146,11 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || typeof request.turn_instance_id !== "string" || !/^[A-Za-z0-9._:-]{1,160}$/.test(request.turn_instance_id)
       || request.todo_id !== null && (typeof request.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(request.todo_id))) {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
+  }
+  if (params.preflight_observation !== undefined) {
+    const basis = requireJsonObject(params.preflight_observation, "original handoff preflight");
+    return {unstarted: !turn && !restoring && !absent && Object.keys(request).every(key => baseFields.includes(key))
+      && unstartedHandoffReview(session, request, basis)};
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
   const page = request.material_review_page_ref;

@@ -203,6 +203,9 @@ ordinary distribution. Do not co-install or overlay them. Return to the ordinary
 installation by switching back to its environment; preserve task state and
 reconcile the original attempt before changing an execution owner. There is no
 new default, migration, automatic upgrade, PyPI publication or platform release.
+Doctor rejects ordinary/Core installations that claim the same runtime files,
+even when both packages have the same version. Recover in a clean environment;
+uninstalling one overlapping package can remove files owned by the other.
 
 Use `loopx update check` and `loopx update plan` to read the active Python
 installation owner. To try a newer split release, install its matching package
