@@ -1,3 +1,5 @@
+import { GoalTodoEdit, type TaskEditDraftSlot } from './GoalTodoEdit';
+import { getLoopxHostId } from '../loopx/host-url';
 import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
@@ -207,6 +209,7 @@ export function GoalTodoInspector({
   todoId,
   role,
   readOnly = false,
+  editContext = null,
   allowMonitorRunNow = false,
   availableAgents,
   hasExplicitRegisteredAgents = false,
@@ -223,6 +226,7 @@ export function GoalTodoInspector({
   todoId: string;
   role?: TaskRole;
   readOnly?: boolean;
+  editContext?: string | null;
   allowMonitorRunNow?: boolean;
   availableAgents: string[];
   hasExplicitRegisteredAgents?: boolean;
@@ -247,6 +251,12 @@ export function GoalTodoInspector({
     sharedOutcomeBaselineRef.current = currentSharedOutcomeSeq;
   }
   const selectionEpoch = selectionEpochRef.current;
+  const draftHost = getLoopxHostId();
+  // The selected inspector owns plain input across transient editor unmounts, never across selections.
+  const draftKey = JSON.stringify([token, draftHost, scopeKey, selectionEpoch, editContext, readOnly]);
+  const draftOwner = useRef({ key: draftKey, slot: { current: null } as TaskEditDraftSlot });
+  if (draftOwner.current.key !== draftKey) draftOwner.current = { key: draftKey, slot: { current: null } };
+  const editDraft = draftOwner.current.slot;
   const actionTokenRef = useRef(0);
   const mountedRef = useRef(true);
   const mountAbortRef = useRef<AbortController | null>(null);
@@ -745,6 +755,13 @@ export function GoalTodoInspector({
               ref={node => { if (node) node.inert = transfer?.epoch === selectionEpoch && transfer.busy; }}>
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
+                {editContext && !readOnly && !refreshing && detail.role === 'agent' && detail.taskClass === 'advancement_task'
+                  && detail.state !== 'done' && detail.archiveState === 'active' && <GoalTodoEdit
+                    key={`${token}:${scopeKey}:${selectionEpoch}:${editContext}`} contextId={editContext} token={token} goalId={goalId} detail={detail}
+                    draft={editDraft}
+                    agentId={defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents)}
+                    disabled={Boolean(pending || sharedMonitorRun?.busy) || noRegisteredAgents}
+                    onSaved={() => { setReloadNonce(n => n + 1); onMutated(); }} />}
                 {canRunMonitorNow ? (
                   <button
                     type="button"
