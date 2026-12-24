@@ -1073,7 +1073,10 @@ def _selection_journal(root: Path, request: Mapping[str, Any], turn: Mapping[str
 def needs_settlement_journal(execution: Mapping[str, Any]) -> bool:
     """Fetch candidate writebacks only. Core validates the closeout and any fresh window."""
     kind = execution.get("result_kind")
-    return kind == "repair_required" or (kind == "replan_required" and execution.get("quota_slot_spend_count") == 0)
+    return kind == "repair_required" or (
+        kind in ("replan_required", "validated_progress")
+        and execution.get("quota_slot_spend_count") == 0
+    )
 
 
 def task_stop_observation(
