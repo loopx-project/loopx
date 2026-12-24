@@ -361,3 +361,72 @@ def test_botmux_rejects_corrupt_sections_before_provider_post_or_write(
     assert cli_trigger["external_write_performed"] is False
     assert calls == []
     assert binding_path.read_bytes() == preserved
+
+
+def test_botmux_binding_io_fails_closed_on_symlinks_non_regular_and_oversized(
+    tmp_path: Path,
+) -> None:
+    import os
+    from loopx.control_plane.goals.botmux_binding_store import (
+        BOTMUX_RUNTIME_BINDING_SCHEMA_VERSION,
+        _MAX_BOTMUX_BINDING_BYTES,
+    )
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    valid_doc = {
+        "schema_version": BOTMUX_RUNTIME_BINDING_SCHEMA_VERSION,
+        "bindings": {"goal-fixture": {"status": "configured"}},
+    }
+    ext_file = outside / "ext.json"
+    ext_file.write_text(json.dumps(valid_doc), encoding="utf-8")
+
+    # 1. Symlinked parent directory fails closed on read, write, and lock-fenced entrypoints.
+    sym_parent = tmp_path / "sym-loopx"
+    sym_parent.symlink_to(outside)
+    escaped = sym_parent / "goal-channel-runtime.json"
+    with pytest.raises(ValueError, match="parent must not be a symlink"):
+        botmux_runtime.read_botmux_runtime_binding(escaped)
+    with pytest.raises(ValueError, match="parent must not be a symlink"):
+        botmux_runtime._write_private_json_atomic(escaped, valid_doc)
+    with pytest.raises(ValueError, match="parent must not be a symlink"):
+        botmux_runtime.disable_botmux_runtime(
+            goal_id="goal-fixture", binding_path=escaped, execute=True
+        )
+    assert not (outside / "goal-channel-runtime.json").exists()
+    assert not (outside / "goal-channel-runtime.json.lock").exists()
+
+    # 2. Live and dangling symlink leaves fail closed.
+    live_link = tmp_path / "live.json"
+    live_link.symlink_to(ext_file)
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        botmux_runtime.read_botmux_runtime_binding(live_link)
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        botmux_runtime._write_private_json_atomic(live_link, valid_doc)
+    ext_file.unlink()
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        botmux_runtime.read_botmux_runtime_binding(live_link)
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        botmux_runtime._write_private_json_atomic(live_link, valid_doc)
+
+    # 3. Directory and FIFO leaves fail closed without crashing with IsADirectoryError or blocking.
+    dir_leaf = tmp_path / "dir.json"
+    dir_leaf.mkdir()
+    with pytest.raises(ValueError, match="must be a regular file"):
+        botmux_runtime.read_botmux_runtime_binding(dir_leaf)
+    with pytest.raises(ValueError, match="must be a regular file"):
+        botmux_runtime._write_private_json_atomic(dir_leaf, valid_doc)
+
+    if hasattr(os, "mkfifo"):
+        fifo_leaf = tmp_path / "fifo.json"
+        os.mkfifo(fifo_leaf)
+        with pytest.raises(ValueError, match="must be a regular file"):
+            botmux_runtime.read_botmux_runtime_binding(fifo_leaf)
+        with pytest.raises(ValueError, match="must be a regular file"):
+            botmux_runtime._write_private_json_atomic(fifo_leaf, valid_doc)
+
+    # 4. Oversized binding file fails closed before decoding.
+    big_leaf = tmp_path / "oversized.json"
+    big_leaf.write_bytes(b" " * (_MAX_BOTMUX_BINDING_BYTES + 16))
+    with pytest.raises(ValueError, match="exceeds the size limit"):
+        botmux_runtime.read_botmux_runtime_binding(big_leaf)

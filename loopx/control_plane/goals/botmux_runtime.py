@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from pathlib import Path
 
-from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
+from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_json_atomic
 from ...public_safe_text import OPAQUE_ID_PATTERN
+from ..runtime.private_permissions import protect_private_path
 from .botmux_binding_store import (
     BOTMUX_DEFAULT_ENDPOINT as BOTMUX_DEFAULT_ENDPOINT,
     BOTMUX_DEFAULT_TOKEN_ENV as BOTMUX_DEFAULT_TOKEN_ENV,
@@ -33,6 +31,7 @@ from .botmux_binding_store import (
     _now_iso as _store_now_iso,
     _operation_packet as _operation_packet,
     _persist_dispatch_receipt as _persist_dispatch_receipt,
+    _require_safe_binding_path as _require_safe_binding_path,
     _save_binding as _save_binding,
     _transition_dispatch_receipt as _transition_dispatch_receipt,
     botmux_binding_for_goal as botmux_binding_for_goal,
@@ -98,26 +97,9 @@ def _now_iso() -> str:
 
 
 def _write_private_json_atomic(path: Path, payload: PayloadView) -> None:
-    destination = path.expanduser()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-        dir=destination.parent,
-    )
-    temporary = Path(temporary_name)
-    try:
-        # Windows has no fchmod; mkstemp already created the file for this user only.
-        if hasattr(os, "fchmod"):
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(dict(payload), handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    destination = _require_safe_binding_path(path)
+    write_json_atomic(destination, payload, mode=0o600, indent=2)
+    protect_private_path(destination)
 
 
 def _atomic_write(path: Path, payload: PayloadView) -> None:
@@ -139,12 +121,13 @@ def doctor_botmux_runtime(
     requester: JsonRequester | None = None,
 ) -> Payload:
     """Verify the active botmux daemon, bot, project cwd, and chat route."""
+    safe_binding = _require_safe_binding_path(binding_path)
     active_requester = _resolve_requester(requester)
     try:
-        with exclusive_file_lock(binding_path, operation="botmux_runtime_doctor"):
+        with exclusive_file_lock(safe_binding, operation="botmux_runtime_doctor"):
             return _doctor_botmux_runtime(
                 goal_id=goal_id,
-                binding_path=binding_path,
+                binding_path=safe_binding,
                 requester=active_requester,
             )
     except LockAcquireTimeoutError as exc:
@@ -167,13 +150,14 @@ def setup_botmux_runtime(
     requester: JsonRequester | None = None,
 ) -> Payload:
     """Verify and optionally bind a Goal to a botmux bot and chat route."""
+    safe_binding = _require_safe_binding_path(binding_path)
     active_requester = _resolve_requester(requester)
     if not execute:
         return _setup_botmux_runtime(
             registry=registry,
             registry_path=registry_path,
             goal_id=goal_id,
-            binding_path=binding_path,
+            binding_path=safe_binding,
             endpoint=endpoint,
             bot_id=bot_id,
             chat_id=chat_id,
@@ -183,12 +167,12 @@ def setup_botmux_runtime(
             writer=_atomic_write,
             now_iso=_current_iso,
         )
-    with exclusive_file_lock(binding_path, operation="botmux_runtime_setup"):
+    with exclusive_file_lock(safe_binding, operation="botmux_runtime_setup"):
         return _setup_botmux_runtime(
             registry=registry,
             registry_path=registry_path,
             goal_id=goal_id,
-            binding_path=binding_path,
+            binding_path=safe_binding,
             endpoint=endpoint,
             bot_id=bot_id,
             chat_id=chat_id,
@@ -207,18 +191,19 @@ def disable_botmux_runtime(
     execute: bool = False,
 ) -> Payload:
     """Disable one Goal's botmux runtime binding (preview unless ``execute=True``)."""
+    safe_binding = _require_safe_binding_path(binding_path)
     if not execute:
         return _disable_botmux_runtime(
             goal_id=goal_id,
-            binding_path=binding_path,
+            binding_path=safe_binding,
             execute=False,
             writer=_atomic_write,
             now_iso=_current_iso,
         )
-    with exclusive_file_lock(binding_path, operation="botmux_runtime_disable"):
+    with exclusive_file_lock(safe_binding, operation="botmux_runtime_disable"):
         return _disable_botmux_runtime(
             goal_id=goal_id,
-            binding_path=binding_path,
+            binding_path=safe_binding,
             execute=True,
             writer=_atomic_write,
             now_iso=_current_iso,
@@ -237,13 +222,14 @@ def trigger_botmux_runtime(
     requester: JsonRequester | None = None,
 ) -> Payload:
     """Preview or queue one idempotent LoopX turn through the bound botmux runtime."""
+    safe_binding = _require_safe_binding_path(binding_path)
     active_requester = _resolve_requester(requester)
     if not execute:
         return _trigger_botmux_runtime(
             registry=registry,
             registry_path=registry_path,
             goal_id=goal_id,
-            binding_path=binding_path,
+            binding_path=safe_binding,
             instruction=instruction,
             turn_key=turn_key,
             execute=False,
@@ -251,12 +237,12 @@ def trigger_botmux_runtime(
             writer=_atomic_write,
             now_iso=_current_iso,
         )
-    with exclusive_file_lock(binding_path, operation="botmux_runtime_trigger"):
+    with exclusive_file_lock(safe_binding, operation="botmux_runtime_trigger"):
         return _trigger_botmux_runtime(
             registry=registry,
             registry_path=registry_path,
             goal_id=goal_id,
-            binding_path=binding_path,
+            binding_path=safe_binding,
             instruction=instruction,
             turn_key=turn_key,
             execute=True,
@@ -274,22 +260,23 @@ def status_botmux_runtime(
     requester: JsonRequester | None = None,
 ) -> Payload:
     """Inspect and optionally persist the current botmux runtime dispatch state."""
+    safe_binding = _require_safe_binding_path(binding_path)
     active_requester = _resolve_requester(requester)
     if execute:
-        with exclusive_file_lock(binding_path, operation="botmux_runtime_status"):
+        with exclusive_file_lock(safe_binding, operation="botmux_runtime_status"):
             return _status_botmux_runtime(
                 goal_id=goal_id,
-                binding_path=binding_path,
+                binding_path=safe_binding,
                 execute=True,
                 requester=active_requester,
                 writer=_atomic_write,
                 now_iso=_current_iso,
             )
     try:
-        with exclusive_file_lock(binding_path, operation="botmux_runtime_status"):
+        with exclusive_file_lock(safe_binding, operation="botmux_runtime_status"):
             return _status_botmux_runtime(
                 goal_id=goal_id,
-                binding_path=binding_path,
+                binding_path=safe_binding,
                 execute=False,
                 requester=active_requester,
                 writer=_atomic_write,

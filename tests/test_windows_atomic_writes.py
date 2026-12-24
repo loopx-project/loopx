@@ -112,9 +112,9 @@ def test_atomic_writers_skip_unsupported_windows_directory_fsync(
 ) -> None:
     target = tmp_path / f"{module.__name__.rsplit('.', 1)[-1]}.json"
     if os.name != "nt":
-        # `private_json` delegates to the kernel owner, so its Windows-unsafe
-        # `O_DIRECTORY`/`fchmod` calls now live in `file_lock.os`.
-        owner = file_lock if module is private_json else module
+        # `private_json` and `botmux_runtime` delegate to the kernel owner, so
+        # their Windows-unsafe `O_DIRECTORY`/`fchmod` calls live in `file_lock.os`.
+        owner = file_lock if module in {private_json, botmux_runtime} else module
         monkeypatch.setattr(owner, "os", _WindowsOs(target.parent))
 
     writer(target)
