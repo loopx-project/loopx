@@ -114,14 +114,16 @@ def select_best_local_pro_slot(
     Ignores free-tier, unavailable, or limit-reached slots. Never inspects or
     serializes credentials, emails, account IDs, or local file paths.
     """
-    candidates: list[dict[str, Any]] = []
+    candidates: list[tuple[float, dict[str, Any]]] = []
     inspected: list[dict[str, Any]] = []
     pro_reset_epochs: list[int] = []
 
     for row in pool_observations:
         if not isinstance(row, Mapping):
             continue
-        slot_id = _non_empty_str(row.get("slot")) or "unknown"
+        raw_slot = _non_empty_str(row.get("slot"))
+        slot_valid = raw_slot is not None
+        slot_id = raw_slot or "unknown"
         status = (_non_empty_str(row.get("status")) or "unknown").lower()
         usage = _as_mapping(row.get("usage"))
         plan_type = (_non_empty_str(usage.get("plan_type")) or _non_empty_str(row.get("plan_type")) or "unknown").lower()
@@ -129,7 +131,9 @@ def select_best_local_pro_slot(
         primary = _as_mapping(rate_limit.get("primary_window"))
 
         used_pct = _finite_float(primary.get("used_percent"))
-        remaining_pct = round(max(0.0, 100.0 - used_pct), 2) if used_pct is not None else None
+        valid_used_pct = used_pct is not None and 0.0 <= used_pct <= 100.0
+        raw_remaining_pct = (100.0 - used_pct) if valid_used_pct else None
+        remaining_pct = round(raw_remaining_pct, 2) if raw_remaining_pct is not None else None
         reset_at_raw = primary.get("reset_at")
         reset_at = (
             int(reset_at_raw)
@@ -139,15 +143,16 @@ def select_best_local_pro_slot(
         allowed = rate_limit.get("allowed")
         limit_reached = rate_limit.get("limit_reached")
 
-        if plan_type == "pro" and reset_at is not None:
+        if slot_valid and plan_type == "pro" and reset_at is not None:
             pro_reset_epochs.append(reset_at)
 
         eligible = (
-            status == "ok"
+            slot_valid
+            and status == "ok"
             and plan_type == "pro"
             and allowed is True
             and limit_reached is False
-            and remaining_pct is not None
+            and raw_remaining_pct is not None
         )
         entry = {
             "slot": slot_id,
@@ -158,12 +163,16 @@ def select_best_local_pro_slot(
             "eligible_pro": eligible,
         }
         inspected.append(entry)
-        if eligible and remaining_pct is not None:
-            candidates.append(entry)
+        if eligible and raw_remaining_pct is not None:
+            candidates.append((raw_remaining_pct, entry))
 
-    candidates.sort(key=lambda item: (-float(item["remaining_pct"]), str(item["slot"])))
-    best = candidates[0] if candidates else None
-    meets_headroom = best is not None and float(best["remaining_pct"]) >= float(min_remaining_pct)
+    candidates.sort(key=lambda item: (-item[0], str(item[1]["slot"])))
+    best_raw_remaining, best = candidates[0] if candidates else (None, None)
+    meets_headroom = (
+        best is not None
+        and best_raw_remaining is not None
+        and best_raw_remaining >= float(min_remaining_pct)
+    )
 
     return {
         "min_pro_remaining_pct": float(min_remaining_pct),

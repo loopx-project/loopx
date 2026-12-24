@@ -442,3 +442,113 @@ def test_formal_auto_fold_blocks_when_checkpoint_tool_schema_sha256_missing_or_i
     diag_rec = evaluate_abba_preflight(diag_req)
     assert diag_rec["preflight_passed"] is True
     assert diag_rec["formal_claim_eligible"] is False
+
+
+def test_pro_slot_selection_rejects_missing_slot_out_of_range_used_pct_and_rounding_inflation(
+    tmp_path: Path,
+) -> None:
+    # 1. Missing or blank slot identifier MUST NOT become eligible as synthetic "unknown".
+    missing_slot_req = _base_request(factor_name="auto_fold")
+    for row in missing_slot_req["pool_observations"]:
+        if row.get("slot") == "c":
+            del row["slot"]
+    missing_rec = evaluate_abba_preflight(missing_slot_req)
+    assert missing_rec["preflight_passed"] is False
+    assert missing_rec["formal_claim_eligible"] is False
+    assert missing_rec["selected_pro_slot"] is None
+    assert any(
+        item["slot"] == "unknown" and item["eligible_pro"] is False
+        for item in missing_rec["gates"]["local_subscription_pool"]["inspected_slots"]
+    )
+
+    req_path = tmp_path / "missing-slot.json"
+    req_path.write_text(json.dumps(missing_slot_req), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_preflight",
+            "check",
+            "--input",
+            str(req_path),
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    cli_out = json.loads(proc.stdout)
+    assert cli_out["selected_pro_slot"] is None
+    assert cli_out["formal_claim_eligible"] is False
+
+    # 2. Out-of-range used_percent (<0 or >100) MUST be excluded (never inflated to >100% remaining).
+    oob_pool = [
+        {
+            "slot": "neg",
+            "status": "ok",
+            "usage": {
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": -10.0, "reset_at": 1798360000},
+                },
+            },
+        },
+        {
+            "slot": "over",
+            "status": "ok",
+            "usage": {
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": 120.0, "reset_at": 1798360000},
+                },
+            },
+        },
+    ]
+    oob_res = select_best_local_pro_slot(oob_pool, min_remaining_pct=40.0)
+    assert oob_res["selected_slot"] is None
+    assert oob_res["headroom_sufficient"] is False
+    assert all(item["eligible_pro"] is False and item["remaining_pct"] is None for item in oob_res["inspected_slots"])
+
+    # 3. Unrounded threshold comparison: 39.996% MUST fail >= 40.0% even though round(..., 2) == 40.0; 40.0% passes.
+    edge_pool = [
+        {
+            "slot": "edge_below",
+            "status": "ok",
+            "usage": {
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": 60.004, "reset_at": 1798360000},
+                },
+            },
+        }
+    ]
+    below_res = select_best_local_pro_slot(edge_pool, min_remaining_pct=40.0)
+    assert below_res["selected_slot"] is None
+    assert below_res["headroom_sufficient"] is False
+    assert below_res["best_observed_pro_slot"] == "edge_below"
+
+    exact_pool = [
+        {
+            "slot": "edge_exact",
+            "status": "ok",
+            "usage": {
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": 60.0, "reset_at": 1798360000},
+                },
+            },
+        }
+    ]
+    exact_res = select_best_local_pro_slot(exact_pool, min_remaining_pct=40.0)
+    assert exact_res["selected_slot"] == "edge_exact"
+    assert exact_res["headroom_sufficient"] is True
