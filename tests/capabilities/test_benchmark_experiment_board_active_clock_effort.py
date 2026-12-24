@@ -282,3 +282,20 @@ def test_excluded_exceeds_wall_without_active_ratio_over_1_and_nan_overhead_fail
     agg = aggregate_selected_effort(rows_with_nan)
     assert agg["control_plane_wall_overhead_ratio"]["denominator"] == 1
     assert agg["control_plane_wall_overhead_ratio"]["under_5pct"] is None
+
+
+def test_aggregate_terminal_effort_filters_negative_non_finite_and_bool_active_clock() -> None:
+    rows = [
+        _make_row("good-1", effort={"active_compute_ms": 28_800_000, "excluded_non_active_ms": 1_200_000}),
+        _make_row("neg-row", effort={"active_compute_ms": -500, "excluded_non_active_ms": -10}),
+        _make_row("nan-row", effort={"active_compute_ms": float("nan"), "excluded_non_active_ms": float("inf")}),
+        _make_row("bool-row", effort={"active_compute_ms": True, "excluded_non_active_ms": False}),
+    ]
+    sel: Any = aggregate_selected_effort(rows)
+    term: Any = aggregate_terminal_effort(rows)
+    assert sel["active_compute_ms"]["denominator"] == 1
+    assert term["active_compute_ms"]["measured_run_count"] == 1
+    assert term["active_compute_ms"]["observed_sum"] == 28_800_000
+    assert sel["excluded_non_active_ms"]["denominator"] == 1
+    assert term["excluded_non_active_ms"]["measured_run_count"] == 1
+    assert term["excluded_non_active_ms"]["observed_sum"] == 1_200_000

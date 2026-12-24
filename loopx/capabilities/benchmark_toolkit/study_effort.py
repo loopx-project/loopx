@@ -113,7 +113,24 @@ def aggregate_terminal_effort(rows: Sequence[PayloadView]) -> Payload:
             "measured_run_count": len(values),
             "observed_sum": observed_sum,
         }
-    for field in (*ACTIVE_CLOCK_EFFORT_INT_FIELDS, *COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS):
+    for field in ACTIVE_CLOCK_EFFORT_INT_FIELDS:
+        values = [
+            value
+            for value in _reported_effort_values(rows, field)
+            if math.isfinite(float(value)) and float(value) >= 0.0
+        ]
+        if not values:
+            continue
+        try:
+            total = sum(values)
+            observed_sum = total if math.isfinite(total) else None
+        except OverflowError:
+            observed_sum = None
+        output[field] = {
+            "measured_run_count": len(values),
+            "observed_sum": observed_sum,
+        }
+    for field in COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS:
         values = _reported_effort_values(rows, field)
         if not values:
             continue
