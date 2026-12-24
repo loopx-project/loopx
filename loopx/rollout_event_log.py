@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
 
 
-def exclusive_cross_runtime_file_lock(*args: Any, **kwargs: Any) -> Any:
+def exclusive_cross_runtime_file_lock(path: Path, *args: Any, **kwargs: Any) -> Any:
     from .file_lock import (
         exclusive_cross_runtime_file_lock as _exclusive_cross_runtime_file_lock,
     )
 
-    return _exclusive_cross_runtime_file_lock(*args, **kwargs)
+    return _exclusive_cross_runtime_file_lock(path, *args, **kwargs)
 
 
 ROLLOUT_EVENT_SCHEMA_VERSION = "loopx_rollout_event_v0"

@@ -64,3 +64,11 @@ def test_authority_and_rollout_event_log_lazy_wrappers_remain_compatible() -> No
     assert authority.TEXT_OWNER_CATEGORIES == public_safe_text.TEXT_OWNER_CATEGORIES
     assert callable(rollout_event_log.exclusive_cross_runtime_file_lock)
     authority.validate_public_safe_text("project_material.note", "ordinary public prose")
+    stamp = authority.now_local_iso(timespec="microseconds")
+    assert isinstance(stamp, str) and "." in stamp
+    from unittest.mock import create_autospec
+    import pytest
+
+    spec_lock = create_autospec(rollout_event_log.exclusive_cross_runtime_file_lock)
+    with pytest.raises(TypeError):
+        spec_lock()

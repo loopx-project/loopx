@@ -33,10 +33,10 @@ def require_runtime_compatible_project_registry(*args: Any, **kwargs: Any) -> An
     return _require_runtime_compatible_project_registry(*args, **kwargs)
 
 
-def now_local_iso(*args: Any, **kwargs: Any) -> Any:
+def now_local_iso(*, timespec: str = "seconds") -> str:
     from .control_plane.runtime.time import now_local_iso as _now_local_iso
 
-    return _now_local_iso(*args, **kwargs)
+    return _now_local_iso(timespec=timespec)
 
 
 def classify_private_text(*args: Any, **kwargs: Any) -> Any:
