@@ -133,6 +133,85 @@ def _validate_billing_usd(value: object, field_name: str = "billing_usd") -> str
     return parsed
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluates continued fraction for regularized incomplete beta via modified Lentz's method."""
+    max_iter = 200
+    eps = 3.0e-13
+    fpmin = 1.0e-30
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_critical_95(df: int) -> float:
+    """Exact two-sided 95% Student's t critical value t_{0.975, df} using stdlib math only."""
+    if df < 1:
+        raise ValueError("df must be >= 1")
+    if df == 1:
+        return 1.0 / math.tan(0.025 * math.pi)
+    if df == 2:
+        return 0.95 * math.sqrt(2.0 / (1.0 - 0.95 * 0.95))
+    lo = 1.959963984540054
+    hi = 4.302652729911276  # df=2 upper bound; strictly decreasing in df
+    half_df = 0.5 * df
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        x = df / (df + mid * mid)
+        two_sided_tail = _regularized_incomplete_beta(half_df, 0.5, x)
+        if two_sided_tail > 0.05:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 def _two_sided_sign_test_p_value(wins: int, losses: int) -> float | None:
     n_non_tie = wins + losses
     if n_non_tie <= 0:
@@ -350,6 +429,7 @@ class StudyStatisticalSummary:
     median_delta: float | None
     sd_delta: float | None
     se_delta: float | None
+    ci95_t_critical: float | None
     ci95_low: float | None
     ci95_high: float | None
     wins: int
@@ -384,6 +464,9 @@ class StudyStatisticalSummary:
             "median_delta": None if self.median_delta is None else round(self.median_delta, 6),
             "sd_delta": None if self.sd_delta is None else round(self.sd_delta, 6),
             "se_delta": None if self.se_delta is None else round(self.se_delta, 6),
+            "ci95_t_critical": (
+                None if self.ci95_t_critical is None else round(self.ci95_t_critical, 6)
+            ),
             "ci95_low": None if self.ci95_low is None else round(self.ci95_low, 6),
             "ci95_high": None if self.ci95_high is None else round(self.ci95_high, 6),
             "wins": self.wins,
@@ -435,9 +518,10 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
     if n >= 2:
         sd_d: float | None = statistics.stdev(deltas)
         se_d: float | None = sd_d / math.sqrt(n)
+        t_crit: float | None = _student_t_critical_95(n - 1)
         assert mean_d is not None
-        ci95_low: float | None = mean_d - 1.96 * se_d
-        ci95_high: float | None = mean_d + 1.96 * se_d
+        ci95_low: float | None = mean_d - t_crit * se_d
+        ci95_high: float | None = mean_d + t_crit * se_d
         mde_ref: float | None = _Z_POWER_80_TWO_SIDED_05 * sd_d / math.sqrt(
             study.exploratory_reference_n
         )
@@ -445,12 +529,14 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
             req_n: int | None = math.ceil((_Z_POWER_80_TWO_SIDED_05 * sd_d / abs(mean_d)) ** 2)
         else:
             req_n = None
-        underpowered: bool | None = (
-            abs(mean_d) < mde_ref if mde_ref > 0.0 else False
-        )
+        if sd_d == 0.0:
+            underpowered: bool | None = sign_p is None or sign_p >= 0.05
+        else:
+            underpowered = abs(mean_d) < mde_ref
     else:
         sd_d = None
         se_d = None
+        t_crit = None
         ci95_low = None
         ci95_high = None
         mde_ref = None
@@ -472,12 +558,16 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
     else:
         overhead_under_5pct = None
 
+    zero_var_sign_ok = sd_d is not None and (
+        sd_d > 0.0 or (sign_p is not None and sign_p < 0.05)
+    )
     stat_pos = bool(
         n >= 2
         and mean_d is not None
         and ci95_low is not None
         and mean_d > 0.0
         and ci95_low > 0.0
+        and zero_var_sign_ok
     )
     stat_neg = bool(
         n >= 2
@@ -485,6 +575,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         and ci95_high is not None
         and mean_d < 0.0
         and ci95_high < 0.0
+        and zero_var_sign_ok
     )
 
     gaps: list[str] = []
@@ -519,6 +610,8 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         and study.evaluated_on_target_versions
         and study.task_native_acceptance_measured
         and study.equal_budget
+        and study.cold_warm_cache_measured
+        and study.actual_tokens_measured
         and study.complete_cost_measured
         and stat_pos
         and not study.default_path_regression_detected
@@ -548,6 +641,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         median_delta=median_d,
         sd_delta=sd_d,
         se_delta=se_d,
+        ci95_t_critical=t_crit,
         ci95_low=ci95_low,
         ci95_high=ci95_high,
         wins=wins,
@@ -637,21 +731,38 @@ class ReleaseGuardrailReport:
         }
 
 
+def _qualifies_for_target_coverage(
+    study: PairedStudyRecord, summary: StudyStatisticalSummary
+) -> bool:
+    return bool(
+        study.evaluated_on_target_versions
+        and study.cohort_kind in ("external_public_benchmark", "real_long_horizon_workset")
+        and summary.n_paired >= 2
+        and study.task_native_acceptance_measured
+        and study.equal_budget
+        and study.cold_warm_cache_measured
+        and study.actual_tokens_measured
+        and study.complete_cost_measured
+    )
+
+
 def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardrailReport:
     summaries = tuple(summarize_paired_study(study) for study in bundle.studies)
+    paired_records = tuple(zip(bundle.studies, summaries))
     target_studies = [s for s in summaries if s.evaluated_on_target_versions]
+    coverage_qualified = [
+        summary for study, summary in paired_records if _qualifies_for_target_coverage(study, summary)
+    ]
 
-    covered_axes = tuple(
-        sorted({s.comparison_axis for s in target_studies if s.n_paired >= 2})
-    )
+    covered_axes = tuple(sorted({s.comparison_axis for s in coverage_qualified}))
     missing_axes = tuple(ax for ax in REQUIRED_COMPARISON_AXES if ax not in covered_axes)
 
     covered_ext = tuple(
         sorted(
             {
                 s.benchmark_name
-                for s in target_studies
-                if s.cohort_kind == "external_public_benchmark" and s.n_paired >= 2
+                for s in coverage_qualified
+                if s.cohort_kind == "external_public_benchmark"
             }
         )
     )
@@ -659,8 +770,8 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
         sorted(
             {
                 s.benchmark_name
-                for s in target_studies
-                if s.cohort_kind == "real_long_horizon_workset" and s.n_paired >= 2
+                for s in coverage_qualified
+                if s.cohort_kind == "real_long_horizon_workset"
             }
         )
     )
@@ -671,6 +782,7 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
         sorted({s.benchmark_name for s in target_studies if s.qualifies_for_target_version_d2_under_5pct})
     )
 
+    same_commit = bundle.candidate_commit == bundle.baseline_commit
     any_target_regression = any(s.default_path_regression_detected for s in target_studies)
     any_target_stat_neg = any(s.statistically_negative_regression for s in target_studies)
     any_target_overhead_fail = any(
@@ -678,6 +790,8 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
     )
 
     blockers_7_2: list[str] = []
+    if same_commit:
+        blockers_7_2.append("candidate_commit_equals_baseline_commit")
     if len(qual_7_2) < MIN_EXTERNAL_PUBLIC_BENCHMARKS:
         blockers_7_2.append(
             f"need_at_least_{MIN_EXTERNAL_PUBLIC_BENCHMARKS}_qualifying_target_version_external_benchmarks:"
@@ -689,6 +803,8 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
         blockers_7_2.append("target_version_statistically_negative_regression")
 
     blockers_d2: list[str] = []
+    if same_commit:
+        blockers_d2.append("candidate_commit_equals_baseline_commit")
     if len(qual_d2) < 1:
         blockers_d2.append("missing_target_version_external_end_to_end_under_5pct_3d_overhead_proof")
     if any_target_overhead_fail:
@@ -704,6 +820,8 @@ def evaluate_release_guardrail(bundle: ReleaseGuardrailBundle) -> ReleaseGuardra
     blockers_2_5: list[str] = []
     if bundle.candidate_status != "frozen_rc":
         blockers_2_5.append(f"candidate_not_frozen_rc:{bundle.candidate_status}")
+    if same_commit:
+        blockers_2_5.append("candidate_commit_equals_baseline_commit")
     for ax in missing_axes:
         blockers_2_5.append(f"missing_target_version_axis:{ax}")
     if len(covered_ext) < MIN_EXTERNAL_PUBLIC_BENCHMARKS:

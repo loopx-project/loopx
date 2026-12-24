@@ -14,8 +14,10 @@ from benchmark.runtime.release_guardrail_eval import (
     RELEASE_GUARDRAIL_SCHEMA_VERSION,
     PairedStudyRecord,
     ReleaseGuardrailBundle,
+    _student_t_critical_95,
     evaluate_release_guardrail,
     render_release_guardrail_markdown,
+    summarize_paired_study,
 )
 from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
 
@@ -201,6 +203,9 @@ def test_historical_studies_and_microbench_do_not_satisfy_target_version_7_2_or_
     assert "target_version_study_exceeded_5pct_control_plane_overhead" in report.domain_d2_blockers
     assert "missing_target_version_external_end_to_end_under_5pct_3d_overhead_proof" in report.domain_d2_blockers
     assert "need_at_least_2_qualifying_target_version_external_benchmarks:have_0" in report.battleline_7_2_blockers
+    # Offline microbench must never satisfy the v245_vs_candidate target axis.
+    assert "v245_vs_candidate" in report.missing_axes_target_version
+    assert "missing_target_version_axis:v245_vs_candidate" in report.release_2_5_blockers
     assert "missing_target_version_axis:single_agent_vs_small_team" in report.release_2_5_blockers
 
 
@@ -275,3 +280,110 @@ def test_ci95_crossing_zero_default_regression_and_strict_validation_fail_closed
 
     with pytest.raises(ValueError, match="notes must be a string"):
         PairedStudyRecord.from_mapping(dict(base_study, notes=123))
+
+
+def test_student_t_ci_zero_variance_axis_coverage_and_same_commit_fail_closed() -> None:
+    # 1. Exact Student's t critical values match standard statistical tables.
+    assert _student_t_critical_95(1) == pytest.approx(12.7062047364, abs=1e-6)
+    assert _student_t_critical_95(2) == pytest.approx(4.3026527299, abs=1e-6)
+    assert _student_t_critical_95(5) == pytest.approx(2.5705818356, abs=1e-6)
+    assert _student_t_critical_95(14) == pytest.approx(2.1447866879, abs=1e-6)
+    assert _student_t_critical_95(29) == pytest.approx(2.0452296421, abs=1e-6)
+    assert _student_t_critical_95(45) == pytest.approx(2.0141033889, abs=1e-6)
+
+    # 2. Small-n study [0.01, 0.03] (mean=0.02, se=0.01) falsely passed under z=1.96,
+    #    but fails closed under exact t_{0.975, 1} = 12.7062 (CI crosses zero).
+    small_n = PairedStudyRecord.from_mapping(
+        _passing_study(
+            study_id="small_n_t_guard",
+            benchmark_name="lhtb",
+            cohort_kind="external_public_benchmark",
+            comparison_axis="native_vs_loopx",
+            deltas=[0.01, 0.03],
+        )
+    )
+    sum_small = summarize_paired_study(small_n)
+    assert sum_small.ci95_t_critical == pytest.approx(12.706205, abs=1e-5)
+    assert sum_small.ci95_low is not None and sum_small.ci95_low < 0.0
+    assert sum_small.statistically_positive_uplift is False
+    assert sum_small.qualifies_for_target_version_external_uplift is False
+
+    # 3. Zero-variance small-n study [0.001, 0.001] (sign_p=0.50) must NOT claim uplift or power;
+    #    n=6 unanimous [0.05]*6 (sign_p=0.03125 < 0.05) passes.
+    zero_var_small = PairedStudyRecord.from_mapping(
+        _passing_study(
+            study_id="zero_var_n2",
+            benchmark_name="lhtb",
+            cohort_kind="external_public_benchmark",
+            comparison_axis="native_vs_loopx",
+            deltas=[0.001, 0.001],
+        )
+    )
+    sum_zv2 = summarize_paired_study(zero_var_small)
+    assert sum_zv2.statistically_positive_uplift is False
+    assert sum_zv2.underpowered_at_ref_n is True
+
+    zero_var_n6 = PairedStudyRecord.from_mapping(
+        _passing_study(
+            study_id="zero_var_n6",
+            benchmark_name="lhtb",
+            cohort_kind="external_public_benchmark",
+            comparison_axis="native_vs_loopx",
+            deltas=[0.05] * 6,
+        )
+    )
+    sum_zv6 = summarize_paired_study(zero_var_n6)
+    assert sum_zv6.statistically_positive_uplift is True
+    assert sum_zv6.underpowered_at_ref_n is False
+
+    # 4. Unmeasured cache/tokens or offline_microbench cannot satisfy axis coverage or 7.2 uplift.
+    unmeasured_cache = _full_passing_bundle(candidate_status="frozen_rc")
+    unmeasured_cache["studies"][0]["cold_warm_cache_measured"] = False  # type: ignore[index]
+    rep_uc = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(unmeasured_cache))
+    assert rep_uc.allowed_for_7_2_uplift_claim is False
+    assert rep_uc.allowed_for_2_5_release_gate is False
+    assert "native_vs_loopx" in rep_uc.missing_axes_target_version
+
+    microbench_spoof = _full_passing_bundle(candidate_status="frozen_rc")
+    microbench_spoof["studies"][3]["cohort_kind"] = "offline_microbench"  # type: ignore[index]
+    rep_mb = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(microbench_spoof))
+    assert rep_mb.allowed_for_2_5_release_gate is False
+    assert "single_agent_vs_small_team" in rep_mb.missing_axes_target_version
+    assert "insufficient_target_version_real_worksets:have_0_need_1" in rep_mb.release_2_5_blockers
+
+    # 5. Offline microbench regression still blocks all three gates fail-closed.
+    microbench_reg = _full_passing_bundle(candidate_status="frozen_rc")
+    microbench_reg["studies"].append(  # type: ignore[attr-defined]
+        {
+            **_passing_study(
+                study_id="tier0_default_regression",
+                benchmark_name="microbench-m1-m6",
+                cohort_kind="offline_microbench",
+                comparison_axis="v245_vs_candidate",
+                deltas=[0.0, 0.0],
+                default_path_regression_detected=True,
+                overhead_tool=None,
+                overhead_context=None,
+                overhead_wall=None,
+            ),
+            "task_native_acceptance_measured": False,
+            "cold_warm_cache_measured": False,
+            "actual_tokens_measured": False,
+            "complete_cost_measured": False,
+        }
+    )
+    rep_mreg = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(microbench_reg))
+    assert rep_mreg.allowed_for_2_5_release_gate is False
+    assert rep_mreg.allowed_for_7_2_uplift_claim is False
+    assert rep_mreg.allowed_for_d2_under_5pct_control_tax_claim is False
+
+    # 6. Same baseline and candidate commit blocks 2.5, 7.2, and D2 even with candidate_status=frozen_rc.
+    same_sha = _full_passing_bundle(candidate_status="frozen_rc")
+    same_sha["candidate_commit"] = _V245_COMMIT
+    rep_same = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(same_sha))
+    assert rep_same.allowed_for_2_5_release_gate is False
+    assert rep_same.allowed_for_7_2_uplift_claim is False
+    assert rep_same.allowed_for_d2_under_5pct_control_tax_claim is False
+    assert "candidate_commit_equals_baseline_commit" in rep_same.release_2_5_blockers
+    assert "candidate_commit_equals_baseline_commit" in rep_same.battleline_7_2_blockers
+    assert "candidate_commit_equals_baseline_commit" in rep_same.domain_d2_blockers
