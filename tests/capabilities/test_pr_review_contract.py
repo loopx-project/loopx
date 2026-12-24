@@ -202,12 +202,14 @@ def test_execution_contract_owns_deep_review_requirements() -> None:
         "change_proportionality": ["disproportionate", "not_yet_proven"],
         "default_off_isolation": ["not_isolated", "not_yet_proven"],
         "authority_semantics": ["misleading", "not_yet_proven"],
+        "durable_smoke_value": ["redundant_or_avoidable", "not_yet_proven"],
         "semantic_alignment": ["not_yet_proven", "violated"],
     }
     assert contract["finding_contract"]["findings_first"] is True
     verdict = contract["verdict_policy"]
     assert verdict["open_pr_blocking_finding"] == "REQUEST_CHANGES"
     assert "REQUEST_CHANGES" in verdict["open_pr_unresolved_proportionality"]
+    assert "REQUEST_CHANGES" in verdict["open_pr_unresolved_test_value"]
     assert "original problem" in verdict["materially_expanded_rereview"]
     assert verdict["open_pr_non_blocking_finding"] == "APPROVE"
     assert verdict["open_pr_no_finding"] == "APPROVE"
@@ -234,6 +236,12 @@ def test_runtime_plan_requires_symbol_map_and_negative_walkthrough() -> None:
     assert plan["applicability"]["behavior_change_disclosure_required"] is True
     assert plan["applicability"]["domain_neutrality_required"] is True
     assert plan["applicability"]["guidance_vs_obligation_required"] is True
+    assert plan["applicability"]["smoke_or_example_only"] is False
+    assert plan["applicability"]["mixed_test_change"] is True
+    assert plan["applicability"]["durable_smoke_value_required"] is True
+    assert plan["applicability"]["duplication_scan_required"] is True
+    assert plan["applicability"]["batch_pattern_scan_required"] is True
+    assert plan["applicability"]["repeat_offender_escalation_required"] is False
     assert "symbol_map" in plan["required_evidence_ids"]
     assert "scope_fit" in plan["required_evidence_ids"]
     assert "change_proportionality" in plan["required_evidence_ids"]
@@ -243,6 +251,7 @@ def test_runtime_plan_requires_symbol_map_and_negative_walkthrough() -> None:
     assert "behavior_change_disclosure" in plan["required_evidence_ids"]
     assert "domain_neutrality" in plan["required_evidence_ids"]
     assert "guidance_vs_obligation" in plan["required_evidence_ids"]
+    assert "durable_smoke_value" in plan["required_evidence_ids"]
     assert set(plan["result_template"]["evidence"]) == set(
         plan["required_evidence_ids"]
     )
@@ -336,9 +345,11 @@ def test_smoke_only_plan_requires_durable_value_evidence() -> None:
     assert plan["applicability"]["code_change"] is False
     assert plan["applicability"]["docs_only"] is False
     assert plan["applicability"]["smoke_or_example_only"] is True
+    assert plan["applicability"]["mixed_test_change"] is False
     assert plan["applicability"]["durable_smoke_value_required"] is True
     assert plan["applicability"]["duplication_scan_required"] is True
     assert plan["applicability"]["batch_pattern_scan_required"] is True
+    assert plan["applicability"]["repeat_offender_escalation_required"] is True
     assert "durable_smoke_value" in plan["required_evidence_ids"]
     assert set(plan["result_template"]["evidence"]) == set(
         plan["required_evidence_ids"]
@@ -349,7 +360,11 @@ def test_runtime_plan_does_not_require_smoke_durability_gate() -> None:
     plan = build_review_plan(_item(areas={"product_runtime": 1}))
 
     assert plan["applicability"]["smoke_or_example_only"] is False
+    assert plan["applicability"]["mixed_test_change"] is False
     assert plan["applicability"]["durable_smoke_value_required"] is False
+    assert plan["applicability"]["duplication_scan_required"] is False
+    assert plan["applicability"]["batch_pattern_scan_required"] is False
+    assert plan["applicability"]["repeat_offender_escalation_required"] is False
     assert "durable_smoke_value" not in plan["required_evidence_ids"]
 
 
