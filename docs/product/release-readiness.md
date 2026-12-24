@@ -1998,27 +1998,53 @@ Evaluation Ledger under
 
 When running `loopx canary release-qualification` with `--evaluations-dir
 docs/product/releases/evaluations --prior-stable-version <prior>` (plus optional
-`--evaluation-json` and `--verify-git-tags`), the gate first verifies parity
-between `horizon.json` and `archive/rubrics/*.json` (and any embedded
-`archived_assessments` on historical snapshots), resolves the single
+`--evaluation-json`, `--verify-git-tags`, and `--diagnostic-only`), the gate
+first verifies parity between `horizon.json` and `archive/rubrics/*.json` (and
+any embedded `archived_assessments` on historical snapshots as well as
+`rolling_main_context.rubric_v1_calibration` when present), resolves the single
 authorized rubric for the evaluated `major.minor` series (`rubric_v1` across
 `v0.1.3` onward — rejecting both stale `rubric_v0` primary declarations and any
 premature future rubric declarations prior to their `effective_from_series`),
-and applies a three-tier SemVer policy:
+and applies a three-tier SemVer policy. **From `v2.5.0` onward, Major and Minor
+formal release qualification requires `--evaluations-dir` and
+`--prior-stable-version` (omitting them fails closed with
+`hold_evaluation_gate_failed`; `--diagnostic-only` allows non-release receipt
+inspection without ever returning `ready_for_release: true` for a `v2.5.0+`
+Major/Minor candidate):**
 
 1. **Major `(a)` promotion (`a' > a`)**: requires a `release_gate_qualified`
    `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`
-   and the series-authorized rubric, all arithmetic closures and `B/C/D` caps,
-   plus `major_promotion_gate` marking every `horizon.json` exit gate for the
-   prior major as `met: true` with real `evidence_ref`s and
-   `breaking_migration_contract.verified: true`.
+   and the series-authorized rubric, all arithmetic closures and `B/C/D` caps
+   (with structured verifiable `paired_evidence` for any `C > 15` on `v2.5.0+`),
+   all `v2.5.0+` non-offsettable `release_guardrails`, plus `major_promotion_gate`
+   marking every `horizon.json` exit gate for the prior major as `met: true`
+   with real `evidence_ref`s and `breaking_migration_contract.verified: true`.
 2. **Minor `(b)` feature release (`a' == a`, `b' > b`)**: requires an exact
    `release_gate_qualified` evaluation matching candidate source and `v{version}`
    metadata under the series-authorized rubric, closed `a`-Scale (`41` lines,
    `delta_from_prior` vs prior stable) and `b`-Scale (`generation_major == a`),
    enforced `B/C/D` anti-bloat caps (`B <= 16`, `C <= 15` / `12`, `D <= 12` on
-   `rubric_v1`), and non-contradictory `7.2` benchmark uplift claims
-   (`claims_net_benchmark_uplift`).
+   `rubric_v1`), verifiable `paired_evidence` for any `C > 15` on `v2.5.0+`,
+   non-contradictory `7.2` benchmark uplift claims (`claims_net_benchmark_uplift`),
+   and—effective from `v2.5.0`—the `minor_release_guardrails` contract:
+   - **Default score admission floor** (target `60.0 / 70.0`, default floor
+     `59.0 / 68.0`, `D1–D6` core `>= 65.0`, `D7` core `>= 60.0`; only score
+     floors may use an owner-approved `admission_exception` with `reason`,
+     `remediation_ref`, and `expires_at_version`).
+   - **8 non-offsettable `release_guardrails`** (zero state loss/duplicate side
+     effects, zero authority bypass/cross-session leak, zero unresolved P0 and
+     core-path P1, `v2.4.5` upgrade/rollback/abnormal/consecutive upgrade,
+     differential context correction/auth/raw recovery, real multi-agent Steward
+     closure, independent Workbench packaged verification—migrating packaged
+     user-journey coverage off `deprecated/dashboard` before deleting legacy
+     files—and same-commit 9/9 qualification + multi-surface parity). Higher
+     scores never offset an unmet guardrail or unresolved P0/core-P1 blocker.
+   - **Engineering benchmarks (recent 20 valid fixed-env runs)**: PR CI P90
+     admission `<= 12m` (target `< 8m`), Nightly CI P90 admission `<= 50m`
+     (target `< 40m`), exact `.py/.ts` control-plane twins `<= 20` with zero
+     duplicate authority (target `0`), justified & remediated
+     `module_metric_baseline.json` ceilings, and no `<5%` control-tax claim
+     without end-to-end complete-cost measurement.
 3. **Patch `(c)` maintenance release (`a' == a`, `b' == b`, `c' > c`)**:
    inherits and re-validates the parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`)
    against that parent series' authorized rubric and verified
