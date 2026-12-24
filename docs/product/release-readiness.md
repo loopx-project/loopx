@@ -2026,11 +2026,13 @@ Major/Minor candidate):**
    enforced `B/C/D` anti-bloat caps (`B <= 16`, `C <= 15` / `12`, `D <= 12` on
    `rubric_v1`), verifiable `paired_evidence` for any `C > 15` on `v2.5.0+`,
    non-contradictory `7.2` benchmark uplift claims (`claims_net_benchmark_uplift`),
-   and—effective from `v2.5.0`—the `minor_release_guardrails` contract:
+   and—effective from `v2.5.0`—the `minor_release_guardrails` contract. A missing or
+   not-yet-effective policy blocks qualification.
    - **Default score admission floor** (target `60.0 / 70.0`, default floor
      `59.0 / 68.0`, `D1–D6` core `>= 65.0`, `D7` core `>= 60.0`; only score
      floors may use an owner-approved `admission_exception` with `reason`,
-     `remediation_ref`, and `expires_at_version`).
+     `remediation_ref`, and `expires_at_version`). The exception is invalid at
+     and after that version, using numeric major/minor/patch order.
    - **8 non-offsettable `release_guardrails`** (zero state loss/duplicate side
      effects, zero authority bypass/cross-session leak, zero unresolved P0 and
      core-path P1, `v2.4.5` upgrade/rollback/abnormal/consecutive upgrade,

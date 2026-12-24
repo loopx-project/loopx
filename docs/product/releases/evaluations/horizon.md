@@ -90,7 +90,7 @@ Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, unifo
 
 Effective from `v2.5.0` (preserving `v0.1.3..v2.4.0` historical comparability untouched), Major and Minor formal release candidates are gated fail-closed on both score admission floors and non-offsettable safety/journey blockers:
 
-- **Target & Default Admission Floor**: Target **`60.0 / 70.0`** (`a`-Scale / `2.x` 31-core `b`-Scale); default admission floor **`59.0 / 68.0`** with **`D1–D6` core `>= 65.0`** and **`D7` core `>= 60.0`**. An explicit owner-approved `admission_exception` (`approved_by_owner: true`, `reason`, `remediation_ref`, `expires_at_version`) may waive score floors only—never safety/journey blockers.
+- **Target & Default Admission Floor**: Target **`60.0 / 70.0`** (`a`-Scale / `2.x` 31-core `b`-Scale); default admission floor **`59.0 / 68.0`** with **`D1–D6` core `>= 65.0`** and **`D7` core `>= 60.0`**. An explicit owner-approved `admission_exception` (`approved_by_owner: true`, `reason`, `remediation_ref`, `expires_at_version`) may waive score floors only before the specified expiry version. Safety and journey blockers always apply. A missing or delayed policy blocks formal qualification from v2.5.0 onward.
 - **Engineering Benchmarks (Measured over recent 20 valid fixed-environment runs)**:
   - PR CI P90 admission `<= 12m` (target `< 8m`); Nightly CI P90 admission `<= 50m` (target `< 40m`).
   - Exact Python/TS control-plane twins admission `<= 20` with zero duplicate authority (target `0`).

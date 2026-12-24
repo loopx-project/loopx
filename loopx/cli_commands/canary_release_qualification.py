@@ -64,10 +64,7 @@ def register_canary_release_qualification_command(
     parser.add_argument(
         "--diagnostic-only",
         action="store_true",
-        help=(
-            "Run non-release receipt diagnostics without certifying formal Major/Minor "
-            "(v2.5.0+) release readiness when --evaluations-dir is omitted."
-        ),
+        help="Inspect qualification receipts without ever certifying release readiness.",
     )
 
 

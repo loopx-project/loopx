@@ -13,7 +13,18 @@ from ..runtime.held_out_verify_tree_attestation import (
 )
 
 MINOR_RELEASE_GUARDRAILS_SCHEMA_VERSION = "loopx_minor_release_guardrails_v0"
-PAIRED_EVIDENCE_REQUIRED_SERIES = (2, 5, 0)
+FORMAL_GUARDRAILS_SERIES = (2, 5, 0)
+# The v0 policy may add checks, but cannot drop required journeys.
+_REQUIRED_GUARDRAILS = frozenset({
+    "zero_state_loss_and_duplicate_side_effects",
+    "zero_authority_bypass_and_cross_session_leak",
+    "zero_unresolved_p0_and_core_path_p1",
+    "upgrade_rollback_and_consecutive_upgrade_from_v245",
+    "differential_context_correction_auth_and_raw_recovery",
+    "real_multi_agent_steward_closure",
+    "independent_workbench_packaged_verification",
+    "same_commit_nine_qualifications_and_multi_surface_parity",
+})
 _BARE_VERSION_REF_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
 
 
@@ -352,10 +363,18 @@ def validate_series_release_guardrails(
     b_domains: Mapping[str, float] | None,
     issues: list[str],
 ) -> None:
+    version = parse_semver(expected_version)
+    if version < FORMAL_GUARDRAILS_SERIES:
+        return
     if guardrails is None:
+        issues.append("missing_minor_release_guardrails")
         return
-    if parse_semver(expected_version) < parse_semver(guardrails.effective_from_series):
+    if version < parse_semver(guardrails.effective_from_series):
+        issues.append("inactive_minor_release_guardrails")
         return
+
+    for missing in sorted(_REQUIRED_GUARDRAILS.difference(guardrails.non_offsettable_guardrails)):
+        issues.append(f"incomplete_minor_release_guardrails:{missing}")
 
     raw_exc = evaluation.get("admission_exception")
     valid_score_exception = False
@@ -380,7 +399,7 @@ def validate_series_release_guardrails(
             )
             if fields_ok and isinstance(expires, str):
                 try:
-                    parse_semver(expires)
+                    fields_ok = version < parse_semver(expires)
                 except ValueError:
                     fields_ok = False
             if fields_ok:

@@ -1690,6 +1690,72 @@ def _build_passing_v250_candidate(
     return v250
 
 
+def test_formal_policy_and_score_waiver_boundaries(tmp_path: Path) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    policy_path = dest / "horizon.json"
+    horizon = _load_json(policy_path)
+    v240 = _load_json(dest / "history" / "v2.4.0.json")
+    repo = tmp_path / "candidate"
+    source = _init_candidate_repo(repo, "2.5.0")
+    manifest = _valid_manifest_for_source(source)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    candidate_path = dest / "history" / "v2.5.0.json"
+
+    def check(doc, expected_issue=None):
+        candidate_path.write_text(json.dumps(doc), encoding="utf-8")
+        rc, payload = _run_release_qualification_cli(
+            manifest_path=manifest_path, repo=repo, evaluations_dir=dest,
+            prior_stable_version="2.4.5",
+        )
+        assert rc == int(expected_issue is not None), payload
+        assert payload["ready_for_release"] is (expected_issue is None)
+        if expected_issue:
+            assert expected_issue in payload["evaluation_gate"]["issues"]
+
+    candidate = _build_passing_v250_candidate(horizon, v240, source)
+    candidate["release_guardrails"]["unresolved_p0_count"] = 1
+    missing = copy.deepcopy(horizon)
+    missing.pop("minor_release_guardrails")
+    policy_path.write_text(json.dumps(missing), encoding="utf-8")
+    assert validate_evaluation_document(v240, horizon=missing, expected_version="2.4.0") == []
+    check(candidate, "missing_minor_release_guardrails")
+    candidate["release_guardrails"]["unresolved_p0_count"] = 0
+    check(candidate, "missing_minor_release_guardrails")
+    delayed = copy.deepcopy(horizon)
+    delayed["minor_release_guardrails"]["effective_from_series"] = "2.6.0"
+    policy_path.write_text(json.dumps(delayed), encoding="utf-8")
+    check(candidate, "inactive_minor_release_guardrails")
+    partial = copy.deepcopy(horizon)
+    omitted = "zero_authority_bypass_and_cross_session_leak"
+    partial["minor_release_guardrails"]["non_offsettable_guardrails"].remove(omitted)
+    policy_path.write_text(json.dumps(partial), encoding="utf-8")
+    check(candidate, f"incomplete_minor_release_guardrails:{omitted}")
+    policy_path.write_text(json.dumps(horizon), encoding="utf-8")
+    check(candidate)
+    diagnostic = build_exact_release_commit_qualification(
+        manifest, observed_source=source, evaluations_dir=dest, repo_root=repo,
+        prior_stable_version="2.4.5", diagnostic_only=True,
+    )
+    assert diagnostic["evaluation_gate"]["ready"] is True
+    assert diagnostic["ready_for_release"] is False
+    assert diagnostic["decision"] == "diagnostic_only_not_for_release"
+
+    low = copy.deepcopy(v240)
+    low.pop("archived_assessments", None)
+    low.update(generation_status="candidate", semver=candidate["semver"], source=source)
+    low["a_scale"]["delta_from_prior"] = 0.0
+    _equip_v25_candidate_fields(low, horizon)
+    check(low)
+    for expiry in ("2.4.5", "2.5.0", "invalid"):
+        low["admission_exception"]["expires_at_version"] = expiry
+        check(low, "invalid_admission_exception")
+    low["admission_exception"]["expires_at_version"] = "2.10.0"
+    check(low)
+    low["release_guardrails"]["unresolved_p0_count"] = 1
+    check(low, "unresolved_p0_blocker")
+
+
 def test_v250_formal_release_mandatory_gate_cli_and_non_offsettable_guardrails(
     tmp_path: Path,
 ) -> None:

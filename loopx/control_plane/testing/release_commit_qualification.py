@@ -587,13 +587,12 @@ def build_exact_release_commit_qualification(
         }
 
     evaluation_ready = evaluation_gate is None or evaluation_gate.get("ready") is True
-    diagnostic_hold = diagnostic_only and requires_formal_evaluation and evaluation_gate is None
     ready = (
         not missing
         and not failures
         and not source_mismatches
         and evaluation_ready
-        and not diagnostic_hold
+        and not diagnostic_only
     )
     if source_mismatches:
         decision = "hold_source_mismatch"
@@ -603,7 +602,7 @@ def build_exact_release_commit_qualification(
         decision = "hold_failed_qualification"
     elif not evaluation_ready:
         decision = "hold_evaluation_gate_failed"
-    elif diagnostic_hold:
+    elif diagnostic_only:
         decision = "diagnostic_only_not_for_release"
     else:
         decision = "ready_for_owner_release"

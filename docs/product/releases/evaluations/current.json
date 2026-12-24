@@ -1600,918 +1600,170 @@
         ]
       },
       "battlelines": [
-        {
-          "id": "1.1",
-          "domain_id": "D1",
-          "dimensions": {
-            "A": 22,
-            "B": 16,
-            "C": 15,
-            "D": 18
-          },
-          "score": 71,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#12188",
-            "#12241",
-            "#12243"
-          ],
-          "audit_note": "Maintenance-lock retry (#12241), idle Steward lock release (#12243), and periodic-replan hard-lease rejection (#12188) verified in v2.4.5; C capped at 15/25 under strict verifiable paired-evidence rules (down from legacy v2.4.0 C=17)."
-        },
-        {
-          "id": "1.2",
-          "domain_id": "D1",
-          "dimensions": {
-            "A": 21,
-            "B": 16,
-            "C": 15,
-            "D": 16
-          },
-          "score": 68,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10893",
-            "#11988",
-            "#12201",
-            "#12241"
-          ],
-          "audit_note": "Measured spend ceilings (#10893), double-debit-free resume (#11988), and ambiguous journal write confirmation (#12201) verified in v2.4.5; B<=16 (36 twins) and C<=15 (no paired external study)."
-        },
-        {
-          "id": "1.3",
-          "domain_id": "D1",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 14,
-            "D": 15
-          },
-          "score": 65,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#12244",
-            "#12246"
-          ],
-          "audit_note": "82k work-item lifecycle RPC slimming (#12244) and source-vs-installed config backup separation (#12246) landed in v2.4.5; post-tag #12247 tracked separately under post_tag_main_delta."
-        },
-        {
-          "id": "1.4",
-          "domain_id": "D1",
-          "dimensions": {
-            "A": 17,
-            "B": 15,
-            "C": 10,
-            "D": 11
-          },
-          "score": 53,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9487",
-            "#10374",
-            "#11007",
-            "#11122"
-          ],
-          "audit_note": "Unscoped hard-lease recovery (#11122), doctor write-scope guard (#11007), and lease-worktree recovery (#10374) landed in v2.4.5; wildcard collapse & zero-tax routine updates remain open."
-        },
-        {
-          "id": "1.5",
-          "domain_id": "D1",
-          "dimensions": {
-            "A": 17,
-            "B": 15,
-            "C": 9,
-            "D": 10
-          },
-          "score": 51,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9223",
-            "#9527"
-          ],
-          "audit_note": "Plan B server PG extraction (#9223) and remote authority inspection (#9527) landed in v2.4.5; outbound RemoteAuthority remains 3.x horizon / default-off."
-        },
-        {
-          "id": "1.6",
-          "domain_id": "D1",
-          "dimensions": {
-            "A": 9,
-            "B": 6,
-            "C": 4,
-            "D": 3
-          },
-          "score": 22,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "frontier-science-research-program-v0#T05"
-          ],
-          "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."
-        },
-        {
-          "id": "2.1",
-          "domain_id": "D2",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 12,
-            "D": 16
-          },
-          "score": 64,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": true,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9176",
-            "#11579",
-            "#11760",
-            "#11842",
-            "VT-CTX-DELIVERY-06"
-          ],
-          "audit_note": "Complete-Turn default (#9176), VT-CTX-DELIVERY-06 (#11579), Pi context delivery (#11760 / 4d5698990baf), and usage ring (#11842) verified in v2.4.5; C<=12 until complete control-plane tax <5% is measured end-to-end."
-        },
-        {
-          "id": "2.2",
-          "domain_id": "D2",
-          "dimensions": {
-            "A": 22,
-            "B": 16,
-            "C": 12,
-            "D": 17
-          },
-          "score": 67,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": true,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10362",
-            "#10755",
-            "#12151"
-          ],
-          "audit_note": "Context recovery (#10362 / 9e12344cba13), installed Codex context-read qualification (#10755 / 99e4a44ee063), and scoped acceptance read preservation (#12151) verified in v2.4.5; C<=12 pending complete-cost measurement."
-        },
-        {
-          "id": "2.3",
-          "domain_id": "D2",
-          "dimensions": {
-            "A": 18,
-            "B": 15,
-            "C": 10,
-            "D": 12
-          },
-          "score": 55,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": true,
-          "evidence_refs": [
-            "v2.4.5",
-            "#11023",
-            "#11678",
-            "#12119"
-          ],
-          "audit_note": "Turn-choice context (#11023 / e614aa983ed4), TurnEnvelope codec budget (#11678), and CLI lazy imports (#12119) landed in v2.4.5; complete control-plane tax <5% is unmeasured and legacy packet debt remains."
-        },
-        {
-          "id": "2.4",
-          "domain_id": "D2",
-          "dimensions": {
-            "A": 19,
-            "B": 16,
-            "C": 12,
-            "D": 13
-          },
-          "score": 60,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": true,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10927",
-            "#11212",
-            "#12185",
-            "#12223"
-          ],
-          "audit_note": "Lightweight stride_v3 (#10927), replan successor evidence (#11212 / cd205dc530d2), and current-goal evidence checks (#12185/#12223) landed in v2.4.5; post-tag #12095 tracked in post_tag_main_delta."
-        },
-        {
-          "id": "2.5",
-          "domain_id": "D2",
-          "dimensions": {
-            "A": 18,
-            "B": 15,
-            "C": 10,
-            "D": 11
-          },
-          "score": 54,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9213",
-            "#9503",
-            "#9947",
-            "#10659",
-            "#12239"
-          ],
-          "audit_note": "Real Todo settlement semantic-unit fold (#9503 / 39923b915408), TS single-owner consolidation (#9947), native compaction handoff (#10659 / acceba40aa6c), and offline fold fix (#12239) verified in v2.4.5; opt-in (D<=12)."
-        },
-        {
-          "id": "2.6",
-          "domain_id": "D2",
-          "dimensions": {
-            "A": 10,
-            "B": 7,
-            "C": 4,
-            "D": 4
-          },
-          "score": 25,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "frontier-science-research-program-v0#T09"
-          ],
-          "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."
-        },
-        {
-          "id": "3.1",
-          "domain_id": "D3",
-          "dimensions": {
-            "A": 19,
-            "B": 17,
-            "C": 14,
-            "D": 14
-          },
-          "score": 64,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#12185",
-            "#12217",
-            "#12223",
-            "#12232"
-          ],
-          "audit_note": "Evidence-grounded periodic review (#12185/#12217/#12223) and scoped vision reuse (#12232) verified in v2.4.5."
-        },
-        {
-          "id": "3.2",
-          "domain_id": "D3",
-          "dimensions": {
-            "A": 23,
-            "B": 21,
-            "C": 15,
-            "D": 17
-          },
-          "score": 76,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10904",
-            "#10917",
-            "#11579",
-            "#12174",
-            "loopx-core-deep"
-          ],
-          "audit_note": "VerifyTree v2 suite discovery (#10904), zero-regex meta VerifyTree (#10917), pr-review machine VerifyTree mount (#12174), and 899/899 loopx-core-deep pass in v2.4.5; C capped at 15/25 without paired causality study."
-        },
-        {
-          "id": "3.3",
-          "domain_id": "D3",
-          "dimensions": {
-            "A": 20,
-            "B": 18,
-            "C": 14,
-            "D": 15
-          },
-          "score": 67,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#11015",
-            "#11214",
-            "#11395",
-            "#11559"
-          ],
-          "audit_note": "Managed material lifecycle (#11015/#11559) and validation/network provenance binding (#11214/#11395) verified in v2.4.5."
-        },
-        {
-          "id": "3.4",
-          "domain_id": "D3",
-          "dimensions": {
-            "A": 13,
-            "B": 10,
-            "C": 5,
-            "D": 4
-          },
-          "score": 32,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10904",
-            "#12174",
-            "frontier-science-research-program-v0#T07"
-          ],
-          "audit_note": "Cross-repo L2/L3 VerifyTree physical isolation advanced (#10904/#12174); Kendall tau-b calibration and Domain RSI (T07) remain unshipped 3.x horizon."
-        },
-        {
-          "id": "3.5",
-          "domain_id": "D3",
-          "dimensions": {
-            "A": 10,
-            "B": 6,
-            "C": 4,
-            "D": 4
-          },
-          "score": 24,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "frontier-science-research-program-v0#T04"
-          ],
-          "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."
-        },
-        {
-          "id": "4.1",
-          "domain_id": "D4",
-          "dimensions": {
-            "A": 22,
-            "B": 16,
-            "C": 15,
-            "D": 18
-          },
-          "score": 71,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10197",
-            "#11874",
-            "#12238",
-            "#12243"
-          ],
-          "audit_note": "Archived Chat manager return recovery (#10197 / af2e4d7dec73), Steward profile (#11874), confirmed-transfer loop fix (#12238), and idle lock fix (#12243) verified in v2.4.5; C capped at 15/25 (down from legacy v2.4.0 C=17)."
-        },
-        {
-          "id": "4.2",
-          "domain_id": "D4",
-          "dimensions": {
-            "A": 21,
-            "B": 16,
-            "C": 14,
-            "D": 16
-          },
-          "score": 67,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#11798",
-            "#11886",
-            "#11911",
-            "#12018",
-            "#12202"
-          ],
-          "audit_note": "Single-task handoff preview, required-file/authority checks, and current-handoff recovery (#11798/#11886/#11911/#12018/#12202) verified in v2.4.5."
-        },
-        {
-          "id": "4.3",
-          "domain_id": "D4",
-          "dimensions": {
-            "A": 20,
-            "B": 17,
-            "C": 13,
-            "D": 15
-          },
-          "score": 65,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10644",
-            "#10775",
-            "#12217"
-          ],
-          "audit_note": "Goal acceptance tree (#10775), shared-goal TS twin retirement (#10644), and periodic review gap comparison (#12217) verified in v2.4.5."
-        },
-        {
-          "id": "4.4",
-          "domain_id": "D4",
-          "dimensions": {
-            "A": 18,
-            "B": 15,
-            "C": 10,
-            "D": 11
-          },
-          "score": 54,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#11885",
-            "#11895",
-            "#12170"
-          ],
-          "audit_note": "Local Steward queue/steer (#11885), managed-send (#11895 / f18ab23e6d1c), and restart queue recovery (#12170) verified in v2.4.5; full dual-role Controller-Executor separation remains staged (D<=12)."
-        },
-        {
-          "id": "4.5",
-          "domain_id": "D4",
-          "dimensions": {
-            "A": 15,
-            "B": 11,
-            "C": 6,
-            "D": 7
-          },
-          "score": 39,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9527",
-            "#11082",
-            "#12226"
-          ],
-          "audit_note": "Remote authority inspection (#9527), SSH-bridged remote machine relay (#11082), and cross-host sidebar identity (#12226) landed in v2.4.5; cross-host shared budget & returning-worker lease remain 3.x horizon."
-        },
-        {
-          "id": "4.6",
-          "domain_id": "D4",
-          "dimensions": {
-            "A": 10,
-            "B": 6,
-            "C": 4,
-            "D": 3
-          },
-          "score": 23,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "loopx-overall-roadmap-v0#G4"
-          ],
-          "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."
-        },
-        {
-          "id": "5.1",
-          "domain_id": "D5",
-          "dimensions": {
-            "A": 22,
-            "B": 16,
-            "C": 15,
-            "D": 19
-          },
-          "score": 72,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10786",
-            "#12152",
-            "#12208",
-            "#12225"
-          ],
-          "audit_note": "AGY CLI subagent host adapter (#12152), OAR session recovery & empty-handoff retry distinction (#12208/#12225), and DSH non-blocking diagnostics (#10786) verified in v2.4.5; C capped at 15/25 (down from legacy v2.4.0 C=17)."
-        },
-        {
-          "id": "5.2",
-          "domain_id": "D5",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 15,
-            "D": 16
-          },
-          "score": 67,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9654",
-            "#9850",
-            "#11642"
-          ],
-          "audit_note": "Unified host capabilities (#9654), persistent TCP keep-alive pool (#9850), and Core managed_runtime launch unification (#11642) verified in v2.4.5; B<=16 (36 twins)."
-        },
-        {
-          "id": "5.3",
-          "domain_id": "D5",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 15,
-            "D": 18
-          },
-          "score": 69,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10949",
-            "#11017",
-            "#11917"
-          ],
-          "audit_note": "Managed subscription failover (#11017) and same-executor model/effort dial (#10949/#11917) verified in v2.4.5; C capped at 15/25 (down from legacy v2.4.0 C=16)."
-        },
-        {
-          "id": "5.4",
-          "domain_id": "D5",
-          "dimensions": {
-            "A": 21,
-            "B": 15,
-            "C": 15,
-            "D": 15
-          },
-          "score": 66,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#11401",
-            "#11406",
-            "#11843",
-            "#12146",
-            "#12246"
-          ],
-          "audit_note": "Rollout identity (#11401), worktree remount/locale/lease (#11406/#11843/#12146), and backup origin isolation (#12246) landed, but exact v2.4.5 tag carried a Windows desktop Rust test compile regression (fixed post-tag in #12276) and C is capped at 15/25 (-1 vs v2.4.0)."
-        },
-        {
-          "id": "5.5",
-          "domain_id": "D5",
-          "dimensions": {
-            "A": 12,
-            "B": 7,
-            "C": 5,
-            "D": 5
-          },
-          "score": 29,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10713",
-            "#11148",
-            "#11644"
-          ],
-          "audit_note": "Reference extension & TS extension doctor (#10713/#11644) and JEV SDK RFC (#11148) landed; L1->L4 third-party adoption standard remains 4.x horizon."
-        },
-        {
-          "id": "6.1",
-          "domain_id": "D6",
-          "dimensions": {
-            "A": 22,
-            "B": 16,
-            "C": 15,
-            "D": 19
-          },
-          "score": 72,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9927",
-            "#10254",
-            "#10272",
-            "#12197",
-            "#12246"
-          ],
-          "audit_note": "Upgrade readback polish (#9927 / fe72f95f8a81), macOS App auto-install (#10254/#10272), consecutive rolling chat upgrades (#12197), and live 2.4.4->2.4.5 PyPI/updater verification; C capped at 15/25 (down from legacy v2.4.0 C=16)."
-        },
-        {
-          "id": "6.2",
-          "domain_id": "D6",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 14,
-            "D": 14
-          },
-          "score": 64,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9927",
-            "#10254",
-            "#10272",
-            "#11732",
-            "#11912"
-          ],
-          "audit_note": "Workbench default macOS App (#10254/#10272), titlebar back button (#11732), and port-occupied diagnostics (#11912 / e8064395e309) landed; B held at 16 due to Windows desktop Rust test regression on exact v2.4.5 tag (fixed post-tag in #12276)."
-        },
-        {
-          "id": "6.3",
-          "domain_id": "D6",
-          "dimensions": {
-            "A": 20,
-            "B": 17,
-            "C": 14,
-            "D": 15
-          },
-          "score": 66,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#11525",
-            "#11986",
-            "#12154"
-          ],
-          "audit_note": "Restrained long-horizon Goal pulse (#11525), stopped-Goal sidebar folding (#11986), and desktop queue collapse (#12154) verified in v2.4.5."
-        },
-        {
-          "id": "6.4",
-          "domain_id": "D6",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 14,
-            "D": 14
-          },
-          "score": 64,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10857",
-            "#11022",
-            "#11398",
-            "#11948",
-            "#11991"
-          ],
-          "audit_note": "Full-history research timeline (#10857), usage comparison (#11022), Workbench research observations (#11398), and on-demand task receipts/checked replies (#11948/#11991) verified in v2.4.5."
-        },
-        {
-          "id": "6.5",
-          "domain_id": "D6",
-          "dimensions": {
-            "A": 16,
-            "B": 13,
-            "C": 9,
-            "D": 10
-          },
-          "score": 48,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10254",
-            "#10852",
-            "deprecated/dashboard-464-files-unretired"
-          ],
-          "audit_note": "LoopX.app switched default surface to Workbench (#10254 / e202b8a55a1b) and legacy dashboard quarantined (#10852), but 464 deprecated/dashboard files and packaged release smoke coupling remain unretired (D<=12, B<=16)."
-        },
-        {
-          "id": "6.6",
-          "domain_id": "D6",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 14,
-            "D": 15
-          },
-          "score": 65,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9727",
-            "#9899",
-            "#10052",
-            "#10054",
-            "#12189"
-          ],
-          "audit_note": "Lark replay Worker reconciliation (#9727 / 4d190e2c7c84), native Feishu CLI (#9899), flat group dedup & dual-mention ownership (#10052 / a0d67ec943a3, #10054 / 56afaef23974), and reply format config (#12189) verified in v2.4.5."
-        },
-        {
-          "id": "7.1",
-          "domain_id": "D7",
-          "dimensions": {
-            "A": 21,
-            "B": 16,
-            "C": 14,
-            "D": 15
-          },
-          "score": 66,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10129",
-            "#10695",
-            "#11929",
-            "#12118",
-            "#12182"
-          ],
-          "audit_note": "Microbench verifier gate (#10129), Windows long paths (#10695), unfinished checkpoint cut rejection (#11929), M5 microbench (#12118), and staged A/B/C/D comparison evaluator (#12182) verified in v2.4.5."
-        },
-        {
-          "id": "7.2",
-          "domain_id": "D7",
-          "dimensions": {
-            "A": 16,
-            "B": 12,
-            "C": 9,
-            "D": 9
-          },
-          "score": 46,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5#explicit-non-claim"
-          ],
-          "audit_note": "Explicit non-claim in v2.4.5: zero paired external public benchmark uplift (Delta J > 0) or complete-cost study landed; held strictly at v2.4.0 baseline (46)."
-        },
-        {
-          "id": "7.3",
-          "domain_id": "D7",
-          "dimensions": {
-            "A": 11,
-            "B": 7,
-            "C": 5,
-            "D": 5
-          },
-          "score": 28,
-          "paired_public_evidence": false,
-          "default_off": true,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "frontier-science-research-program-v0#T01"
-          ],
-          "audit_note": "No e-process or sequential confidence-sequence implementation landed in v2.4.0..v2.4.5; held strictly at v2.4.0 baseline (28)."
-        },
-        {
-          "id": "8.1",
-          "domain_id": "D8",
-          "dimensions": {
-            "A": 20,
-            "B": 17,
-            "C": 12,
-            "D": 14
-          },
-          "score": 63,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#10709",
-            "#10711",
-            "#10713",
-            "#10897",
-            "#12212"
-          ],
-          "audit_note": "Domain-pack local smoke/workspace/reference extension (#10709/#10711/#10713), single Core operator interface (#10897), and pack-aligned skills (#12212) verified in v2.4.5; post-tag #12110 tracked in post_tag_main_delta."
-        },
-        {
-          "id": "8.2",
-          "domain_id": "D8",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 15,
-            "D": 16
-          },
-          "score": 67,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#11747",
-            "#12163",
-            "#12174",
-            "#12177",
-            "#12178"
-          ],
-          "audit_note": "Anti-entropy RFC & slow-lane checklist (#11747/#12163), pr-review machine VerifyTree mount (#12174), pytest teardown fix (#12177), and bridge metric ratchet (#12178) verified in v2.4.5; B<=16 (36 twins, 51 module-metric ceilings, recent-20 PR P90 41.3m / Nightly dispatch P90 64.6m) and C<=15."
-        },
-        {
-          "id": "8.3",
-          "domain_id": "D8",
-          "dimensions": {
-            "A": 20,
-            "B": 16,
-            "C": 15,
-            "D": 16
-          },
-          "score": 67,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": true,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9012",
-            "#12178",
-            "#12205"
-          ],
-          "audit_note": "Zero-Any extension cleanup (#9012), bridge metric ratchet (#12178), Ruff F401 cleanup (#12205), and 10 community contributors in v2.4.5; B<=16 and C<=15 without paired study."
-        },
-        {
-          "id": "8.4",
-          "domain_id": "D8",
-          "dimensions": {
-            "A": 18,
-            "B": 14,
-            "C": 9,
-            "D": 10
-          },
-          "score": 51,
-          "paired_public_evidence": false,
-          "default_off": false,
-          "dual_stack_or_ci_over_budget": false,
-          "kv_cache_or_control_tax_regression": false,
-          "evidence_refs": [
-            "v2.4.5",
-            "#9223",
-            "saas-opportunity-assessment.md"
-          ],
-          "audit_note": "Physical Open-Core server PG extraction (#9223) landed; external adoption funnel remains unmeasured (C held at 9)."
-        }
+        {"id": "1.1", "domain_id": "D1", "dimensions": {"A": 22, "B": 16, "C": 15, "D": 18}, "score": 71,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#12188", "#12241", "#12243"],
+         "audit_note": "Maintenance-lock retry (#12241), idle Steward lock release (#12243), and periodic-replan hard-lease rejection (#12188) verified in v2.4.5; C capped at 15/25 under strict verifiable paired-evidence rules (down from legacy v2.4.0 C=17)."},
+        {"id": "1.2", "domain_id": "D1", "dimensions": {"A": 21, "B": 16, "C": 15, "D": 16}, "score": 68,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10893", "#11988", "#12201", "#12241"],
+         "audit_note": "Measured spend ceilings (#10893), double-debit-free resume (#11988), and ambiguous journal write confirmation (#12201) verified in v2.4.5; B<=16 (36 twins) and C<=15 (no paired external study)."},
+        {"id": "1.3", "domain_id": "D1", "dimensions": {"A": 20, "B": 16, "C": 14, "D": 15}, "score": 65,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#12244", "#12246"],
+         "audit_note": "82k work-item lifecycle RPC slimming (#12244) and source-vs-installed config backup separation (#12246) landed in v2.4.5; post-tag #12247 tracked separately under post_tag_main_delta."},
+        {"id": "1.4", "domain_id": "D1", "dimensions": {"A": 17, "B": 15, "C": 10, "D": 11}, "score": 53,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9487", "#10374", "#11007", "#11122"],
+         "audit_note": "Unscoped hard-lease recovery (#11122), doctor write-scope guard (#11007), and lease-worktree recovery (#10374) landed in v2.4.5; wildcard collapse & zero-tax routine updates remain open."},
+        {"id": "1.5", "domain_id": "D1", "dimensions": {"A": 17, "B": 15, "C": 9, "D": 10}, "score": 51,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9223", "#9527"],
+         "audit_note": "Plan B server PG extraction (#9223) and remote authority inspection (#9527) landed in v2.4.5; outbound RemoteAuthority remains 3.x horizon / default-off."},
+        {"id": "1.6", "domain_id": "D1", "dimensions": {"A": 9, "B": 6, "C": 4, "D": 3}, "score": 22,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["frontier-science-research-program-v0#T05"],
+         "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."},
+        {"id": "2.1", "domain_id": "D2", "dimensions": {"A": 20, "B": 16, "C": 12, "D": 16}, "score": 64,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": true,
+         "evidence_refs": ["v2.4.5", "#9176", "#11579", "#11760", "#11842", "VT-CTX-DELIVERY-06"],
+         "audit_note": "Complete-Turn default (#9176), VT-CTX-DELIVERY-06 (#11579), Pi context delivery (#11760 / 4d5698990baf), and usage ring (#11842) verified in v2.4.5; C<=12 until complete control-plane tax <5% is measured end-to-end."},
+        {"id": "2.2", "domain_id": "D2", "dimensions": {"A": 22, "B": 16, "C": 12, "D": 17}, "score": 67,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": true,
+         "evidence_refs": ["v2.4.5", "#10362", "#10755", "#9498"],
+         "audit_note": "Context recovery (#10362 / 9e12344cba13), installed Codex context-read qualification (#10755 / 99e4a44ee063), and scoped acceptance read preservation (#9498 / 0cc37e521995) verified in v2.4.5; C<=12 pending complete-cost measurement."},
+        {"id": "2.3", "domain_id": "D2", "dimensions": {"A": 18, "B": 15, "C": 10, "D": 12}, "score": 55,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": true,
+         "evidence_refs": ["v2.4.5", "#11023", "#11678", "#12119"],
+         "audit_note": "Turn-choice context (#11023 / e614aa983ed4), TurnEnvelope codec budget (#11678), and CLI lazy imports (#12119) landed in v2.4.5; complete control-plane tax <5% is unmeasured and legacy packet debt remains."},
+        {"id": "2.4", "domain_id": "D2", "dimensions": {"A": 19, "B": 16, "C": 12, "D": 13}, "score": 60,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": true,
+         "evidence_refs": ["v2.4.5", "#10927", "#11212", "#12185", "#12223"],
+         "audit_note": "Lightweight stride_v3 (#10927), replan successor evidence (#11212 / cd205dc530d2), and current-goal evidence checks (#12185/#12223) landed in v2.4.5; post-tag #12095 tracked in post_tag_main_delta."},
+        {"id": "2.5", "domain_id": "D2", "dimensions": {"A": 18, "B": 15, "C": 10, "D": 11}, "score": 54,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9213", "#9503", "#9947", "#10659", "#12239"],
+         "audit_note": "Real Todo settlement semantic-unit fold (#9503 / 39923b915408), TS single-owner consolidation (#9947), native compaction handoff (#10659 / acceba40aa6c), and offline fold fix (#12239) verified in v2.4.5; opt-in (D<=12)."},
+        {"id": "2.6", "domain_id": "D2", "dimensions": {"A": 10, "B": 7, "C": 4, "D": 4}, "score": 25,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["frontier-science-research-program-v0#T09"],
+         "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."},
+        {"id": "3.1", "domain_id": "D3", "dimensions": {"A": 19, "B": 17, "C": 14, "D": 14}, "score": 64,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#12185", "#12217", "#12223", "#12232"],
+         "audit_note": "Evidence-grounded periodic review (#12185/#12217/#12223) and scoped vision reuse (#12232) verified in v2.4.5."},
+        {"id": "3.2", "domain_id": "D3", "dimensions": {"A": 23, "B": 21, "C": 15, "D": 17}, "score": 76,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10904", "#10917", "#11579", "#12174", "loopx-core-deep"],
+         "audit_note": "VerifyTree v2 suite discovery (#10904), zero-regex meta VerifyTree (#10917), pr-review machine VerifyTree mount (#12174), and 899/899 loopx-core-deep pass in v2.4.5; C capped at 15/25 without paired causality study."},
+        {"id": "3.3", "domain_id": "D3", "dimensions": {"A": 20, "B": 18, "C": 14, "D": 15}, "score": 67,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#11015", "#11214", "#11395", "#11559"],
+         "audit_note": "Managed material lifecycle (#11015/#11559) and validation/network provenance binding (#11214/#11395) verified in v2.4.5."},
+        {"id": "3.4", "domain_id": "D3", "dimensions": {"A": 13, "B": 10, "C": 5, "D": 4}, "score": 32,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10904", "#12174", "frontier-science-research-program-v0#T07"],
+         "audit_note": "Cross-repo L2/L3 VerifyTree physical isolation advanced (#10904/#12174); Kendall tau-b calibration and Domain RSI (T07) remain unshipped 3.x horizon."},
+        {"id": "3.5", "domain_id": "D3", "dimensions": {"A": 10, "B": 6, "C": 4, "D": 4}, "score": 24,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["frontier-science-research-program-v0#T04"],
+         "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."},
+        {"id": "4.1", "domain_id": "D4", "dimensions": {"A": 22, "B": 16, "C": 15, "D": 18}, "score": 71,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10197", "#11874", "#12238", "#12243"],
+         "audit_note": "Archived Chat manager return recovery (#10197 / af2e4d7dec73), Steward profile (#11874), confirmed-transfer loop fix (#12238), and idle lock fix (#12243) verified in v2.4.5; C capped at 15/25 (down from legacy v2.4.0 C=17)."},
+        {"id": "4.2", "domain_id": "D4", "dimensions": {"A": 21, "B": 16, "C": 14, "D": 16}, "score": 67,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#11798", "#11886", "#11911", "#12018", "#12202"],
+         "audit_note": "Single-task handoff preview, required-file/authority checks, and current-handoff recovery (#11798/#11886/#11911/#12018/#12202) verified in v2.4.5."},
+        {"id": "4.3", "domain_id": "D4", "dimensions": {"A": 20, "B": 17, "C": 13, "D": 15}, "score": 65,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10644", "#10775", "#12217"],
+         "audit_note": "Goal acceptance tree (#10775), shared-goal TS twin retirement (#10644), and periodic review gap comparison (#12217) verified in v2.4.5."},
+        {"id": "4.4", "domain_id": "D4", "dimensions": {"A": 18, "B": 15, "C": 10, "D": 11}, "score": 54,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#11885", "#11895", "#12170"],
+         "audit_note": "Local Steward queue/steer (#11885), managed-send (#11895 / f18ab23e6d1c), and restart queue recovery (#12170) verified in v2.4.5; full dual-role Controller-Executor separation remains staged (D<=12)."},
+        {"id": "4.5", "domain_id": "D4", "dimensions": {"A": 15, "B": 11, "C": 6, "D": 7}, "score": 39,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9527", "#11082", "#12226"],
+         "audit_note": "Remote authority inspection (#9527), SSH-bridged remote machine relay (#11082), and cross-host sidebar identity (#12226) landed in v2.4.5; cross-host shared budget & returning-worker lease remain 3.x horizon."},
+        {"id": "4.6", "domain_id": "D4", "dimensions": {"A": 10, "B": 6, "C": 4, "D": 3}, "score": 23,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["loopx-overall-roadmap-v0#G4"],
+         "audit_note": "4.x horizon; no shipped runtime change in v2.4.5."},
+        {"id": "5.1", "domain_id": "D5", "dimensions": {"A": 22, "B": 16, "C": 15, "D": 19}, "score": 72,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10786", "#12152", "#12208", "#12225"],
+         "audit_note": "AGY CLI subagent host adapter (#12152), OAR session recovery & empty-handoff retry distinction (#12208/#12225), and DSH non-blocking diagnostics (#10786) verified in v2.4.5; C capped at 15/25 (down from legacy v2.4.0 C=17)."},
+        {"id": "5.2", "domain_id": "D5", "dimensions": {"A": 20, "B": 16, "C": 15, "D": 16}, "score": 67,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9654", "#9850", "#11642"],
+         "audit_note": "Unified host capabilities (#9654), persistent TCP keep-alive pool (#9850), and Core managed_runtime launch unification (#11642) verified in v2.4.5; B<=16 (36 twins)."},
+        {"id": "5.3", "domain_id": "D5", "dimensions": {"A": 20, "B": 16, "C": 15, "D": 18}, "score": 69,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10949", "#11017", "#11917"],
+         "audit_note": "Managed subscription failover (#11017) and same-executor model/effort dial (#10949/#11917) verified in v2.4.5; C capped at 15/25 (down from legacy v2.4.0 C=16)."},
+        {"id": "5.4", "domain_id": "D5", "dimensions": {"A": 21, "B": 15, "C": 15, "D": 15}, "score": 66,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#11401", "#11406", "#11843", "#12146", "#12246"],
+         "audit_note": "Rollout identity (#11401), worktree remount/locale/lease (#11406/#11843/#12146), and backup origin isolation (#12246) landed, but exact v2.4.5 tag carried a Windows desktop Rust test compile regression (fixed post-tag in #12276) and C is capped at 15/25 (-1 vs v2.4.0)."},
+        {"id": "5.5", "domain_id": "D5", "dimensions": {"A": 12, "B": 7, "C": 5, "D": 5}, "score": 29,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10713", "#11148", "#11644"],
+         "audit_note": "Reference extension & TS extension doctor (#10713/#11644) and JEV SDK RFC (#11148) landed; L1->L4 third-party adoption standard remains 4.x horizon."},
+        {"id": "6.1", "domain_id": "D6", "dimensions": {"A": 22, "B": 16, "C": 15, "D": 19}, "score": 72,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9927", "#10254", "#10272", "#12197", "#12246"],
+         "audit_note": "Upgrade readback polish (#9927 / fe72f95f8a81), macOS App auto-install (#10254/#10272), consecutive rolling chat upgrades (#12197), and live 2.4.4->2.4.5 PyPI/updater verification; C capped at 15/25 (down from legacy v2.4.0 C=16)."},
+        {"id": "6.2", "domain_id": "D6", "dimensions": {"A": 20, "B": 16, "C": 14, "D": 14}, "score": 64,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9927", "#10254", "#10272", "#11732", "#11912"],
+         "audit_note": "Workbench default macOS App (#10254/#10272), titlebar back button (#11732), and port-occupied diagnostics (#11912 / e8064395e309) landed; B held at 16 due to Windows desktop Rust test regression on exact v2.4.5 tag (fixed post-tag in #12276)."},
+        {"id": "6.3", "domain_id": "D6", "dimensions": {"A": 20, "B": 17, "C": 14, "D": 15}, "score": 66,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#11525", "#11986", "#12154"],
+         "audit_note": "Restrained long-horizon Goal pulse (#11525), stopped-Goal sidebar folding (#11986), and desktop queue collapse (#12154) verified in v2.4.5."},
+        {"id": "6.4", "domain_id": "D6", "dimensions": {"A": 20, "B": 16, "C": 14, "D": 14}, "score": 64,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10857", "#11022", "#11398", "#11948", "#11991"],
+         "audit_note": "Full-history research timeline (#10857), usage comparison (#11022), Workbench research observations (#11398), and on-demand task receipts/checked replies (#11948/#11991) verified in v2.4.5."},
+        {"id": "6.5", "domain_id": "D6", "dimensions": {"A": 16, "B": 13, "C": 9, "D": 10}, "score": 48,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10254", "#10852", "deprecated/dashboard-464-files-unretired"],
+         "audit_note": "LoopX.app switched default surface to Workbench (#10254 / e202b8a55a1b) and legacy dashboard quarantined (#10852), but 464 deprecated/dashboard files and packaged release smoke coupling remain unretired (D<=12, B<=16)."},
+        {"id": "6.6", "domain_id": "D6", "dimensions": {"A": 20, "B": 16, "C": 14, "D": 15}, "score": 65,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9727", "#9899", "#10052", "#10054", "#12189"],
+         "audit_note": "Lark replay Worker reconciliation (#9727 / 4d190e2c7c84), native Feishu CLI (#9899), flat group dedup & dual-mention ownership (#10052 / a0d67ec943a3, #10054 / 56afaef23974), and reply format config (#12189) verified in v2.4.5."},
+        {"id": "7.1", "domain_id": "D7", "dimensions": {"A": 21, "B": 16, "C": 14, "D": 15}, "score": 66,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10129", "#10695", "#11929", "#12118", "#12182"],
+         "audit_note": "Microbench verifier gate (#10129), Windows long paths (#10695), unfinished checkpoint cut rejection (#11929), M5 microbench (#12118), and staged A/B/C/D comparison evaluator (#12182) verified in v2.4.5."},
+        {"id": "7.2", "domain_id": "D7", "dimensions": {"A": 16, "B": 12, "C": 9, "D": 9}, "score": 46,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5#explicit-non-claim"],
+         "audit_note": "Explicit non-claim in v2.4.5: zero paired external public benchmark uplift (Delta J > 0) or complete-cost study landed; held strictly at v2.4.0 baseline (46)."},
+        {"id": "7.3", "domain_id": "D7", "dimensions": {"A": 11, "B": 7, "C": 5, "D": 5}, "score": 28,
+         "paired_public_evidence": false, "default_off": true, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["frontier-science-research-program-v0#T01"],
+         "audit_note": "No e-process or sequential confidence-sequence implementation landed in v2.4.0..v2.4.5; held strictly at v2.4.0 baseline (28)."},
+        {"id": "8.1", "domain_id": "D8", "dimensions": {"A": 20, "B": 17, "C": 12, "D": 14}, "score": 63,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#10709", "#10711", "#10713", "#10897", "#11429"],
+         "audit_note": "Domain-pack local smoke/workspace/reference extension (#10709/#10711/#10713), single Core operator interface (#10897), and packaging Domain Pack handlers in root distributions (#11429 / 6a3aff4220fa) verified in v2.4.5; post-tag #12110 tracked in post_tag_main_delta."},
+        {"id": "8.2", "domain_id": "D8", "dimensions": {"A": 20, "B": 16, "C": 15, "D": 16}, "score": 67,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#11747", "#12163", "#12174", "#12177", "#12178"],
+         "audit_note": "Anti-entropy RFC & slow-lane checklist (#11747/#12163), pr-review machine VerifyTree mount (#12174), pytest teardown fix (#12177), and bridge metric ratchet (#12178) verified in v2.4.5; B<=16 (36 twins, 51 module-metric ceilings, recent-20 PR P90 41.3m / Nightly dispatch P90 64.6m) and C<=15."},
+        {"id": "8.3", "domain_id": "D8", "dimensions": {"A": 20, "B": 16, "C": 15, "D": 16}, "score": 67,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": true, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9012", "#12178", "#12205"],
+         "audit_note": "Zero-Any extension cleanup (#9012), bridge metric ratchet (#12178), Ruff F401 cleanup (#12205), and 10 community contributors in v2.4.5; B<=16 and C<=15 without paired study."},
+        {"id": "8.4", "domain_id": "D8", "dimensions": {"A": 18, "B": 14, "C": 9, "D": 10}, "score": 51,
+         "paired_public_evidence": false, "default_off": false, "dual_stack_or_ci_over_budget": false, "kv_cache_or_control_tax_regression": false,
+         "evidence_refs": ["v2.4.5", "#9223", "saas-opportunity-assessment.md"],
+         "audit_note": "Physical Open-Core server PG extraction (#9223) landed; external adoption funnel remains unmeasured (C held at 9)."}
       ],
       "observed_anti_bloat_metrics": {
         "measured_at": "2026-12-24",
