@@ -110,8 +110,8 @@ def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
     return None
 
 
-def _matching_journal(
-    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str = "validated_progress",
+def _original_journal(
+    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str, status: str,
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
     """Match one original task, Turn, host and Goal lifetime before reading its answer."""
     request = turn["loopx_request"]
@@ -122,7 +122,7 @@ def _matching_journal(
     goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
     registry, root = native_goal_source(controller, goal)
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
-    if not journal or journal.get("status") != "committed" or journal.get("result_kind") != kind:
+    if not journal or journal.get("status") != status or journal.get("result_kind") != kind:
         return None
     plan = journal["plan"]
     if not isinstance(plan, Mapping) or not isinstance(journal.get("host"), Mapping):
@@ -137,6 +137,17 @@ def _matching_journal(
             or journal["turn_key"] != key or journal["host"]["kind"] != request.get("host")
             or (goal_ref or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
         return None
+    return registry, root, identity, journal
+
+
+def _matching_journal(
+    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str = "validated_progress",
+) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
+    matched = _original_journal(controller, turn, failure, kind=kind, status="committed")
+    if not matched:
+        return None
+    registry, root, identity, journal = matched
+    goal, agent, key = identity.goal_id, identity.agent_id, journal["turn_key"]
     inspected = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
     decision = inspected.get("recovery_decision")
     if (inspected.get("journal_consistent") is not True or inspected.get("journal_status") != "committed"

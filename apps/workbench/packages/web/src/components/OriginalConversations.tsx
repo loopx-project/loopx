@@ -55,7 +55,7 @@ import type { DraftNote } from './Composer';
 import { Popover } from './Popover';
 import { permissionLabel } from './HandoffPicker';
 import { ManagedPermissionShield, useManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
+import { IconAlertTriangle, IconClock, IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
@@ -1554,6 +1554,7 @@ function AgentConversations({
               ? () => void handleAdvanceTurn() : undefined)
           : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
             ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
+          : message.waitReason ? <TurnPause reason={message.waitReason} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
         {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
           <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
@@ -1911,4 +1912,19 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
+}
+
+export function TurnPause({ reason }: { reason: NonNullable<ManagerMessage['waitReason']> }) {
+  const pending = reason === 'wait';
+  const Icon = pending ? IconClock : IconAlertTriangle;
+  return <div className={`original-pause${pending ? ' is-pending' : ''}`} role="note">
+    <span aria-hidden="true"><Icon size={17} /></span>
+    <div>
+      <div className="original-pause-title">
+        <strong>{t(`loopx.original.pause.${reason}`)}</strong>
+        <small>{t('loopx.original.pause.uncharged')}</small>
+      </div>
+      <p>{t(`loopx.original.pause.${reason}.next`)}</p>
+    </div>
+  </div>;
 }

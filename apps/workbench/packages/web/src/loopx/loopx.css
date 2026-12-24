@@ -1438,6 +1438,25 @@ button.goal-task-session { padding-inline: 7px; }
 .original-messages { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 16px; }
 .original-messages .message-time { margin: 4px 0 0; }
 .original-messages .goal-failure { margin: 0; }
+.original-pause {
+  --tone: var(--warn);
+  display: flex; align-items: flex-start; gap: 10px; width: fit-content; max-width: 100%;
+  padding: 12px 16px 12px 12px; border-radius: 14px;
+  background: color-mix(in srgb, var(--tone) 5%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--tone) 22%, var(--border));
+  color: var(--text); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.original-pause.is-pending { --tone: var(--muted); }
+.original-pause > span {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px;
+  border-radius: 50%; color: var(--tone); background: color-mix(in srgb, var(--tone) 10%, transparent);
+}
+.original-pause-title { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; min-height: 28px; }
+.original-pause-title small {
+  font-size: 12px; border-radius: 999px; padding: 1px 8px; background: var(--surface); color: var(--muted);
+  border: 1px solid var(--border);
+}
+.original-pause p { margin: 3px 0 0; font-size: 13px; line-height: 1.65; }
 /* Automated LoopX wake-ups are metadata in the transcript, not human chat bubbles. */
 .original-messages .original-loopx-system-turn {
   align-items: center; justify-content: flex-start; flex-direction: row; flex-wrap: wrap;
