@@ -652,6 +652,8 @@ def quota_recovery_probe(
             return None
         pre_dispatch = _is_zero_effect_pre_dispatch_failed_turn(prior)
         native = completed_native_execution(prior)
+        if operation == slot and pre_dispatch:
+            return None  # Initial preparation failures use the existing bounded retry.
         if not pre_dispatch and (not native or not _is_quota_exhausted_native(native)):
             return None
         request = service._request(sid, actor["agent_id"], operation, todo_id)
@@ -732,7 +734,8 @@ def _delayed_retry(
     })
     candidate = result.get("retry_operation")
     if (result.get("retry_allowed") is True and isinstance(candidate, str)
-            and candidate.startswith(slot + ADVANCEMENT_QUOTA_RETRY_PREFIX)
+            and (candidate.startswith(slot + ADVANCEMENT_QUOTA_RETRY_PREFIX)
+                 or candidate == slot + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
             and MANAGED_OPERATION_ID_RE.fullmatch(candidate)
             and service.store.turn_for_client(request["actor"]["session_id"], "managed." + candidate) is None):
         return candidate, None

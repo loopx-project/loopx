@@ -197,6 +197,18 @@ def _selection_admission() -> dict[str, Any]:
     return admit_params
 
 
+def _local_observation(native: dict[str, Any]) -> dict[str, Any]:
+    native["effects"]["state_written"] = True
+    row = {"schema_version": "loopx_turn_start_capability_hook_result_v0", "phase": "turn_start",
+           "status": "observed", "local_private_state_mutated": True, "external_writes_performed": False,
+           "readback": {"ok": True, "state_written": True, "todo_write_performed": False}}
+    native["turn_start_capability_hook_dispatch"] = {
+        "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+        "invoked_count": 1, "registered_count": 1, "failures": [], "results": [row],
+    }
+    return row
+
+
 @pytest.mark.parametrize("code", ["quota_canonical_source_changed", "goal_authority_unavailable"])
 def test_unbound_selection_before_dispatch_rechecks_original_offer(tmp_path, monkeypatch, code):
     params = _selection_admission()
@@ -211,13 +223,7 @@ def test_unbound_selection_before_dispatch_rechecks_original_offer(tmp_path, mon
     native["effects"].update(host_invoked=False, state_written=True)
     native["agent_selection"]["host_invoked"] = False
     native["error_code"] = code
-    row = {"schema_version": "loopx_turn_start_capability_hook_result_v0", "phase": "turn_start",
-           "status": "observed", "local_private_state_mutated": True, "external_writes_performed": False,
-           "readback": {"ok": True, "state_written": True, "todo_write_performed": False}}
-    native["turn_start_capability_hook_dispatch"] = {
-        "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
-        "invoked_count": 1, "registered_count": 1, "failures": [], "results": [row],
-    }
+    row = _local_observation(native)
     events = [{"kind": "turn.queued"}, {"kind": "agent.phase", "payload": {"phase": "manager_context"}},
               {"kind": "manager.context"}, {"kind": "native_loopx.result", "payload": native},
               {"kind": "turn.completed", "payload": {"response": prior["response"]}}]
@@ -663,6 +669,32 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
         assert effect_runtime_result("collaboration.session.managed_turn.admit", params) == {
             "retry_allowed": True, "retry_operation": base_op + f".quota-retry.{next_number}",
         }
+
+    # A local PR observation can coincide with the original refusal or a later wave.
+    # The task journal stays empty. Both the due time and the successor must survive.
+    for suffix, delay, successor in (("", 600, ".precommit-retry"), (".quota-retry.1", 2400, ".quota-retry.2")):
+        due = completed_ms + delay * 1000
+        params = make_params(now_ms=due - 1)
+        retry = params["continuation_retry"]
+        del retry["quota_attempt"]
+        prior = retry["prior"]
+        prior["loopx_request"] = params["request"] = {**req, "turn_instance_id": "managed-session." + base_op + suffix}
+        prior["client_turn_id"] = "managed." + base_op + suffix
+        native = prior["response"]["native_loopx"]
+        row = _local_observation(native)
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False, "next_eligible_at_ms": due}
+        retry["now_ms"] = due
+        assert effect_runtime_result(admit, params) == {"retry_allowed": True, "retry_operation": base_op + successor}
+        for source, field in ((row["readback"], "todo_write_performed"), (row, "external_writes_performed"),
+                              (retry["inspection"]["recorded_effects"], "state_written"),
+                              (native["effects"], "quota_spent"), (native["effects"], "scheduler_acknowledged")):
+            source[field] = True
+            assert effect_runtime_result(admit, params) == {"retry_allowed": False}
+            source[field] = False
+        del row["readback"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
+        del native["turn_start_capability_hook_dispatch"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
 
     # Explicit quota_reset_seconds (4h) overrides fallback backoff.
     reset_early = effect_runtime_result(
