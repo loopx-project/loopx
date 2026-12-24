@@ -2085,3 +2085,25 @@ test('briefing takes precedence over exploration, rebinds live counts and only d
   assert.equal(canvas().findAllByProps({ className: 'gs-track-discuss' }).length, 0);
   assert.doesNotMatch(says(canvas()), /Discuss rollout/);
 });
+
+test('visual comparison switches in place on a read-only Goal and restores both panes', async () => {
+  const { surface, dataModel } = await new DemoApi().getGoalSurface('demo-checkout', 'decide');
+  const ctx = { ...context(dataModel, () => assert.fail('view changes are local')), writable: false };
+  const renderer = await render(canvas({ surface, ctx }));
+  try {
+    const root = renderer.root;
+    const group = root.findByProps({ className: 'gs-visual-modes' });
+    const modes = group.findAllByType('button');
+    const panes = root.findAllByProps({ className: 'gs-visual-pane' });
+    assert.deepEqual(panes.map(pane => pane.props['data-side']), ['before', 'after']);
+    assert.deepEqual(modes.map(button => button.props['aria-pressed']), [true, false, false]);
+    for (const index of [1, 2, 0]) {
+      await act(async () => modes[index].props.onClick());
+      assert.deepEqual(modes.map(button => button.props['aria-pressed']), [0, 1, 2].map(i => i === index));
+      assert.equal(root.findByProps({ className: 'gs-visual' }).props['data-view'], ['both', 'before', 'after'][index]);
+      assert.deepEqual(root.findAllByProps({ className: 'gs-visual-pane' }), panes);
+    }
+  } finally {
+    await unmountAll();
+  }
+});

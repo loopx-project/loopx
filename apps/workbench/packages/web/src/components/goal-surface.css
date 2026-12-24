@@ -311,6 +311,14 @@
 
 /* VisualBeforeAfter: two frames; each row is a line of what the screen says. */
 .gs-visual { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.gs-visual-modes { display: flex; flex-wrap: wrap; gap: 2px; margin-inline-start: auto; }
+.gs-visual-modes .gs-stage { min-height: 36px; padding-inline: 10px; }
+.gs-visual-modes .gs-stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Share a grid cell to keep the taller frame's space while switching sides. */
+.gs-visual:not([data-view='both']) { grid-template-columns: minmax(0, 1fr); }
+.gs-visual:not([data-view='both']) .gs-visual-pane { grid-area: 1 / 1; }
+.gs-visual[data-view='before'] [data-side='after'],
+.gs-visual[data-view='after'] [data-side='before'] { visibility: hidden; }
 .gs-visual-pane {
   display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px;
   border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--gs-well);

@@ -551,6 +551,7 @@ function VisualPane({ side, title, tag, shade, rows, cta, image }: {
 }
 
 function VisualBeforeAfter({ component, resolve }: NodeProps<A2UIVisualBeforeAfter>) {
+  const [view, setView] = useState<'both' | 'before' | 'after'>('both');
   const title = text(resolve(component.title)) ?? t('a2ui.visual.title');
   const data = resolve(component.data);
   if (!isRecord(data)) return <section className="gs-card"><h3 className="gs-title">{title}</h3><Empty>{t('a2ui.visual.empty')}</Empty></section>;
@@ -562,8 +563,15 @@ function VisualBeforeAfter({ component, resolve }: NodeProps<A2UIVisualBeforeAft
   };
   const words = (value: unknown): string => text(value) ?? '';
   return <section className="gs-card">
-    <h3 className="gs-title">{title}</h3>
-    <div className="gs-visual">
+    <div className="gs-card-head">
+      <h3 className="gs-title">{title}</h3>
+      <div className="gs-visual-modes" role="group" aria-label={title}>
+        {(['both', 'before', 'after'] as const).map(mode =>
+          <button key={mode} type="button" className="gs-stage" aria-pressed={view === mode}
+            onClick={() => setView(mode)}>{t(`a2ui.visual.${mode}`)}</button>)}
+      </div>
+    </div>
+    <div className="gs-visual" data-view={view}>
       <VisualPane side="before" title={words(data.beforeTitle)} tag={words(data.beforeTag)} shade={toneOf(data.beforeTone)} rows={rows(data.beforeRows)} cta={words(data.beforeCta)} image={image(data.beforeImageUrl)} />
       <VisualPane side="after" title={words(data.afterTitle)} tag={words(data.afterTag)} shade={toneOf(data.afterTone)} rows={rows(data.afterRows)} cta={words(data.afterCta)} image={image(data.afterImageUrl)} />
     </div>
