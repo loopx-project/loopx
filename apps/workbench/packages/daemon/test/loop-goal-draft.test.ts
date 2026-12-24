@@ -46,7 +46,7 @@ function fixture(agentIds: string[] = []) {
     asks.push({ agent, prompt, model: opts.model, signal: opts.signal });
     return reply;
   };
-  return { data, cwd, outside, store, manager, asks, drafts, onAsk, async close() { await manager.shutdown(); store.close(); rmSync(data, { recursive: true, force: true }); rmSync(cwd, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); } };
+  return { data, cwd, outside, store, manager, adapters, asks, drafts, onAsk, async close() { await manager.shutdown(); store.close(); rmSync(data, { recursive: true, force: true }); rmSync(cwd, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); } };
 }
 
 test('goal draft: malformed bodies are refused before any model is asked', async () => {
@@ -139,6 +139,72 @@ test('goal draft: a model that fails, times out or overreaches hands back the st
   } finally { await f.close(); }
 });
 
+test('P2 deadline: hanging listAgents consumes the unified timeout and late resolution never starts ask', async () => {
+  const f = fixture(['writer', 'hanging']);
+  f.store.saveHubSetting('loopDiscovery', { agent: 'writer', model: null });
+  let askCalls = 0;
+  const ask = async () => { askCalls += 1; return modelReply(); };
+  let releaseDiscovery!: () => void;
+  const discovery = new Promise<boolean>(resolve => { releaseDiscovery = () => resolve(true); });
+  f.adapters.get('hanging')!.available = () => discovery;
+  const draft = f.drafts({ ask, modelTimeoutMs: 40 });
+  const releaseWatchdog = setTimeout(releaseDiscovery, 1500);
+  let releaseAbortDiscovery: (() => void) | undefined;
+  try {
+    const started = Date.now();
+    const result = await draft.draft({ ...candidate, agent: 'writer', model: null });
+    assert.equal(result.generatedBy, 'rules');
+    assert.equal(result.fallbackReason, 'timeout');
+    assert.ok(Date.now() - started < 1000, 'the deadline fires while the unrelated adapter is still hanging');
+    assert.equal(askCalls, 0);
+
+    releaseDiscovery();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(askCalls, 0, 'a late listAgents resolution must not start a model call after timeout');
+
+    const abortDiscovery = new Promise<boolean>(resolve => { releaseAbortDiscovery = () => resolve(true); });
+    f.adapters.get('hanging')!.available = () => abortDiscovery;
+    const abortDraft = f.drafts({ ask, modelTimeoutMs: 5000 });
+    const controller = new AbortController();
+    const abortStarted = Date.now();
+    const pending = abortDraft.draft({ ...candidate, agent: 'writer', model: null }, controller.signal);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    controller.abort(new Error('client gone'));
+    await assert.rejects(pending, /client gone/);
+    assert.ok(Date.now() - abortStarted < 1000, 'external abort still rejects during candidate discovery');
+    releaseAbortDiscovery?.();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(askCalls, 0, 'aborted discovery must not start a late model call');
+  } finally {
+    clearTimeout(releaseWatchdog);
+    releaseDiscovery();
+    releaseAbortDiscovery?.();
+    await f.close();
+  }
+});
+
+test('goal draft: discovery time is deducted from the timeout passed to askOnce', async () => {
+  const f = fixture(['writer']);
+  f.store.saveHubSetting('loopDiscovery', { agent: 'writer', model: null });
+  const listAgents = f.manager.listAgents.bind(f.manager);
+  f.manager.listAgents = async () => {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    return listAgents();
+  };
+  const timeouts: number[] = [];
+  f.manager.askOnce = async (_agent, _prompt, opts) => {
+    timeouts.push(opts.timeoutMs ?? -1);
+    return modelReply();
+  };
+  const draft = f.drafts({ modelTimeoutMs: 500 });
+  try {
+    const result = await draft.draft(candidate);
+    assert.equal(result.generatedBy, 'model');
+    assert.deepEqual(timeouts.length, 1);
+    assert.ok(timeouts[0] > 0 && timeouts[0] < 500, `askOnce gets only the remaining budget: ${timeouts[0]}`);
+  } finally { await f.close(); }
+});
+
 test('goal draft: a README symlinked out of the allowed workdirs is not read; a link that stays inside is', async () => {
   const f = fixture(['writer']);
   const secret = 'SYNTHETIC-OUTSIDE-README-LINE';
@@ -183,7 +249,9 @@ test('goal draft: the manager is asked through askOnce without recording the pro
     assert.equal(result.agent, 'codex');
     assert.equal(result.model, null);
     assert.equal(result.title, starter.draft.title);
-    assert.deepEqual(seen[0].opts, { model: null, title: 'Loop goal draft', signal: seen[0].opts.signal, recordPrompt: false, timeoutMs: 20_000 });
+    const { timeoutMs, ...askOptions } = seen[0].opts;
+    assert.deepEqual(askOptions, { model: null, title: 'Loop goal draft', signal: seen[0].opts.signal, recordPrompt: false });
+    assert.ok(typeof timeoutMs === 'number' && timeoutMs > 0 && timeoutMs <= 20_000, `askOnce receives the remaining deadline: ${String(timeoutMs)}`);
     assert.equal(seen[0].agent, 'codex');
     assert.equal(f.store.db.prepare('SELECT COUNT(*) AS n FROM events').get()!.n, 0, 'the question and its answer are not recorded by the hub');
     assert.equal(f.store.db.prepare('SELECT COUNT(*) AS n FROM threads').get()!.n, 0);

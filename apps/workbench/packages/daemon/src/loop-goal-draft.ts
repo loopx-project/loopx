@@ -292,31 +292,46 @@ export class LoopGoalDraft {
     });
     externalAbort.catch(() => {});
     const onExternalAbort = () => {
-      controller.abort(abortError());
-      rejectExternal?.(abortError());
+      const error = abortError();
+      controller.abort(error);
+      rejectExternal?.(error);
     };
     if (externalSignal) externalSignal.addEventListener('abort', onExternalAbort, { once: true });
 
+    const timeoutMs = this.options.modelTimeoutMs ?? (input.source.freeform ? FREEFORM_DEFAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+    const deadlineAt = Date.now() + timeoutMs;
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
+    // One deadline covers both adapter discovery and the model call. Starting it only after
+    // listAgents() would let one unrelated hanging adapter consume the whole request indefinitely.
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new Error('model_timeout'));
+      }, timeoutMs);
+    });
+    timeoutPromise.catch(() => {});
     try {
       const candidatePromise = this.resolveCandidate(input);
       candidatePromise.catch(() => {});
-      const resolution = await Promise.race([candidatePromise, externalAbort]);
+      const resolution = await Promise.race([candidatePromise, timeoutPromise, externalAbort]);
       if (externalSignal?.aborted) throw abortError();
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        timedOut = true;
+        controller.abort();
+        return rules('timeout');
+      }
       if (resolution.kind === 'error') return rules('error');
       if (resolution.kind === 'no_agent') return rules('no_agent');
 
       const { agent, model } = resolution.candidate;
-      const timeoutMs = this.options.modelTimeoutMs ?? (input.source.freeform ? FREEFORM_DEFAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
       const prompt = this.prompt(input);
       const askPromise = this.options.ask
         ? this.options.ask(agent, prompt, { model, signal: controller.signal })
-        : this.manager.askOnce(agent, prompt, { model, title: 'Loop goal draft', signal: controller.signal, recordPrompt: false, timeoutMs });
+        : this.manager.askOnce(agent, prompt, { model, title: 'Loop goal draft', signal: controller.signal, recordPrompt: false, timeoutMs: remainingMs });
       askPromise.catch(() => {});
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { timedOut = true; reject(new Error('model_timeout')); controller.abort(); }, timeoutMs);
-      });
       const reply = await Promise.race([askPromise, timeoutPromise, externalAbort]);
       const result = input.source.freeform ? this.refinedFreeform(reply) : this.refined(reply, input);
       return { ...result, agent, model };

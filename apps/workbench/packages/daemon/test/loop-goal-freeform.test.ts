@@ -442,7 +442,8 @@ test('freeform: invalid agent/model fields return 400 and default timeout is 30_
     assert.equal(ok.generatedBy, 'model');
     assert.equal(ok.agent, 'codex');
     assert.equal(ok.model, null);
-    assert.deepEqual(timeouts, [30_000]);
+    assert.equal(timeouts.length, 1);
+    assert.ok(timeouts[0] > 20_000 && timeouts[0] <= 30_000, `freeform retains its 30s default less discovery time: ${timeouts[0]}`);
   } finally { await f.close(); }
 });
 
