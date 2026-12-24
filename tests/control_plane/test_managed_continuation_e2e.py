@@ -17,7 +17,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
-    "delayed", "delayed-choice", "observed-quota", "selected-quota", "selected-contract", "rejected-retry",
+    "delayed", "delayed-choice", "observed-quota", "selected-quota", "selected-contract", "rejected-retry", "retry-contract",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
@@ -189,12 +189,12 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
         if policy["type"] == "workspaceWrite":
-            if mode == "selected-contract" and len(dispatches) == 2:
+            if (mode, len(dispatches)) in (("selected-contract", 2), ("retry-contract", 4)):
                 invalid = json.loads(progress)
                 invalid.pop("agent_vision_json")
                 invalid["vision_unchanged_reason"] = "x" * 241
                 return {"message": json.dumps(invalid)}
-            if (mode in ("selected-quota", "rejected-retry") and len(dispatches) == 2) or (mode == "observed-quota" and len(dispatches) == 1):
+            if (mode in ("selected-quota", "rejected-retry", "retry-contract") and len(dispatches) == 2) or (mode == "observed-quota" and len(dispatches) == 1):
                 from loopx.hosts.errors import CodexChatAgentError
 
                 raise CodexChatAgentError("Individual quota reached. Resets in 2h0m0s.", gate=None, error_code="quota_exhausted")
@@ -208,7 +208,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 return {"message": json.dumps({"result_kind": "wait", "classification": "observation",
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
-        if mode == "selected-contract" and "host_result_contract validation" in prompt:
+        if mode in ("selected-contract", "retry-contract") and "host_result_contract validation" in prompt:
             # The optional in-Turn correction is unavailable. It must not be
             # mistaken for another selection or another writable dispatch.
             corrections.append(policy["type"])
@@ -380,9 +380,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
         assert "rounding rule" in offers[0][choices[0]]
-    if mode == "rejected-retry":
+    if mode in ("rejected-retry", "retry-contract"):
         choices.append(choices[0])
-        _check_rejected_retry(controller, first_done, dispatches, monkeypatch)
+        _check_choice_retry(controller, first_done, dispatches, monkeypatch, mode)
         return
     if mode in ("observed-quota", "selected-quota", "selected-contract"):
         from datetime import datetime
@@ -983,8 +983,8 @@ def _check_agent_advance(controller, stopped, direct, task, monkeypatch):
                 {"replayed": True}):
         assert not qualifies([cutover], {**direct, "response": {"native_loopx": {**progress, **bad}}})
 
-def _check_rejected_retry(controller, first, dispatches, monkeypatch):
-    """A refused worker followed by an unbound selector has one admission left."""
+def _check_choice_retry(controller, first, dispatches, monkeypatch, mode):
+    """An unbound selector and a retry that reached validation require different evidence."""
     from loopx.capabilities.native_chat import managed_goal_continuation as mc, managed_retry as retry, steward_monitor_turns
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 
@@ -998,23 +998,41 @@ def _check_rejected_retry(controller, first, dispatches, monkeypatch):
     monkeypatch.setattr(retry, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
 
-    def submit(op):
+    def submit(op, todo=None):
         turn, created = service.submit(
-            sid, agent_id=actor["agent_id"], operation_id=op, _automatic=True, _advancement_choices=revisions,
+            sid, agent_id=actor["agent_id"], operation_id=op, _automatic=True,
+            todo_id=todo, _advancement_choices=None if todo else revisions,
             _observed_activity_at=controller.store.load_session(sid)["last_activity_at"],
         )
         assert created
         return controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
 
+    def decision(tid, instance):
+        session = controller.store.load_session(sid)
+        return mc._bound_continuation_decision(
+            controller, actor=actor, session=session, todo_id=tid, turn_instance_id=instance,
+            allowed_reply_routes=mc.authorized_continuation_reply_routes(session),
+        )
+
     def resolve():
         return mc._next_advancement(
             controller.store, actor, base=operation, todo_ids=set(revisions), choices=revisions,
             recover=retry.recovery_probe(service, actor, choices=revisions),
-            controller=controller, decision_for=lambda *_: None,
+            controller=controller, decision_for=decision,
         )
 
     assert resolve() == operation + ".precommit-retry"
     rejected = submit(resolve())["response"]["native_loopx"]
+    if mode == "retry-contract":
+        assert rejected["result_kind"] == "validation_failed" and rejected["quota_slot_spend_count"] == 0
+        selected = rejected["agent_selection"]["todo_id"]
+        sibling, = set(revisions) - {selected}
+        for task in (sibling, selected):
+            assert resolve() is None
+            direct = submit(revisions[task], task)["response"]["native_loopx"]
+            assert direct["result_kind"] == "validated_progress" and direct["quota_slot_spend_count"] == 1
+        assert resolve() == operation + ".progress.1"
+        return
     assert rejected["error_code"] == "action_selection_required" and rejected["agent_selection"]["todo_id"] is None
     assert rejected["effects"]["state_written"] and not rejected["effects"]["quota_spent"]
     with monkeypatch.context() as patch:
@@ -1024,5 +1042,5 @@ def _check_rejected_retry(controller, first, dispatches, monkeypatch):
     assert resolve() == recovered == resolve()
     result = submit(recovered)["response"]["native_loopx"]
     assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
-    assert resolve() is None
+    assert resolve() == operation + ".progress.1"
     assert [scope for _, scope in dispatches].count("workspaceWrite") == 2

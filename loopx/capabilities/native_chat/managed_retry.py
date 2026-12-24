@@ -1014,6 +1014,10 @@ def progress_after_failed_choice(
         progress = _indexed_progress(store, actor, tid, turn, following, controller, index, revision=choices[tid])
         if progress:
             return progress
+    # Only a verified settlement on this exact revision can bridge a
+    # retried choice. Keep the legacy gap checks scoped to primary attempts.
+    if turn.get("client_turn_id") != "managed." + operation:
+        return None
     if index is not None and failed.get("status") == "failed":
         return _progress_after_wait(store, actor, tid, turn, following, controller=controller, index=index)
     key = failed.get("resume_turn_key")
