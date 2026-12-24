@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 
 from loopx.control_plane.heartbeat.automation_upgrade import (
-    SCHEMA, _atomic, apply_offline, build_plan, recover_offline,
+    SCHEMA, _atomic, apply_offline, build_plan, read_bounded_plan_file, recover_offline,
 )
 from loopx.upgrade import codex_home
 from loopx.control_plane.heartbeat.installed_prompt_update import require_closed_app as _require_offline
@@ -33,7 +33,7 @@ def run(args: argparse.Namespace, registry: Path) -> dict:
             return snapshot(registry=registry, home=home, runtime_root=args.runtime_root, cli_bin=args.cli_bin)
         if not args.plan_file:
             raise ValueError("sync-installed --execute requires the private pre-update --plan-file")
-        before = json.loads(args.plan_file.read_text(encoding="utf-8"))
+        before = read_bounded_plan_file(args.plan_file)
         if args.automation_id:
             before["entries"] = [entry for entry in before.get("entries", [])
                                  if entry["automation_id"] in args.automation_id]
@@ -58,7 +58,7 @@ def run(args: argparse.Namespace, registry: Path) -> dict:
                 rollback=args.action == "rollback") for identifier in args.automation_id]}
     if not args.plan_file:
         raise ValueError("apply requires a reviewed --plan-file")
-    plan = json.loads(args.plan_file.expanduser().read_text(encoding="utf-8"))
+    plan = read_bounded_plan_file(args.plan_file)
     if plan.get("schema_version") != SCHEMA or plan.get("codex_home") != str(home):
         raise ValueError("plan schema or host-home mismatch")
     # Regenerate using current registry/profile inputs: a saved plan is not a

@@ -5,6 +5,7 @@ a qualified local compatibility adapter.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 from contextlib import closing
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import shlex
 import sqlite3
+import stat
 import tempfile
 import tomllib
 from typing import Any
@@ -41,6 +43,135 @@ _LEGACY_INSTRUCTION = (
     "失败或结果不完整则停止并报告，不执行任务或记账。"
 )
 _BOOTSTRAP_INSTRUCTION = BOOTSTRAP_INSTRUCTION
+_AUTOMATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}")
+_MAX_MANIFEST_BYTES = 256_000
+_MAX_JOURNAL_BYTES = 2 * 1024 * 1024
+MAX_PLAN_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _validate_automation_id(automation_id: str) -> None:
+    if not isinstance(automation_id, str) or not _AUTOMATION_ID_RE.fullmatch(automation_id):
+        raise ValueError("invalid automation id")
+
+
+def _ensure_unlinked_regular_leaf(path: Path, *, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"symlink {label} is not supported")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"non-regular {label} is not supported")
+
+
+def _ensure_unlinked_store_dir(home: Path, *parts: str, label: str, create: bool = False) -> Path:
+    current = home
+    for part in parts:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            if not create:
+                return home.joinpath(*parts)
+            current.mkdir(mode=0o700, exist_ok=True)
+            st = os.lstat(current)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink {label} is not supported")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"non-directory {label} is not supported")
+    return current
+
+
+def _open_bounded_regular_text(
+    root: Path | None,
+    path: Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> str:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    non_block = getattr(os, "O_NONBLOCK", 0)
+    dir_flag = getattr(os, "O_DIRECTORY", 0)
+    open_flags = os.O_RDONLY | non_block | no_follow
+
+    if (
+        root is not None
+        and os.open in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+    ):
+        try:
+            relative = path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"{label} escapes host home") from exc
+        rel_parts = relative.parts
+        if not rel_parts or any(part in {"", ".", ".."} or "\x00" in part for part in rel_parts):
+            raise ValueError(f"invalid {label} path")
+        try:
+            parent_fd = os.open(root, os.O_RDONLY | dir_flag)
+        except NotADirectoryError as exc:
+            raise ValueError(f"invalid {label} root directory") from exc
+        try:
+            for part in rel_parts[:-1]:
+                try:
+                    child_fd = os.open(part, os.O_RDONLY | dir_flag | no_follow, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                        raise ValueError(f"symlink {label} is not supported") from exc
+                    raise
+                os.close(parent_fd)
+                parent_fd = child_fd
+            try:
+                fd = os.open(rel_parts[-1], open_flags, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"symlink {label} is not supported") from exc
+                raise
+        finally:
+            os.close(parent_fd)
+    else:
+        if root is not None:
+            try:
+                relative = path.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(f"{label} escapes host home") from exc
+            if relative.parts[:-1]:
+                _ensure_unlinked_store_dir(root, *relative.parts[:-1], label=label, create=False)
+        _ensure_unlinked_regular_leaf(path, label=label)
+        try:
+            fd = os.open(path, open_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"symlink {label} is not supported") from exc
+            raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular {label} is not supported")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{label} exceeds the supported offline size")
+    except BaseException:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} exceeds the supported offline size")
+    return raw.decode("utf-8")
+
+
+def read_bounded_plan_file(path: Path, *, max_bytes: int | None = None) -> dict[str, Any]:
+    """Read a reviewed private plan JSON file without following symlinks or blocking on FIFOs."""
+    limit = MAX_PLAN_FILE_BYTES if max_bytes is None else max_bytes
+    target = Path(path).expanduser()
+    text = _open_bounded_regular_text(None, target, max_bytes=limit, label="plan file")
+    payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise ValueError("plan file must contain a JSON object")
+    return payload
 
 
 def digest(value: str) -> str:
@@ -64,6 +195,7 @@ def bootstrap_prompt(*, registry: Path, goal_id: str, agent_id: str,
 
 
 def _atomic(path: Path, text: str) -> None:
+    _ensure_unlinked_regular_leaf(path, label="target file")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".loopx-")
     try:
@@ -73,7 +205,8 @@ def _atomic(path: Path, text: str) -> None:
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         if os.name == "posix":
-            directory = os.open(path.parent, os.O_RDONLY)
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            directory = os.open(path.parent, dir_flags)
             try:
                 os.fsync(directory)
             finally:
@@ -158,14 +291,14 @@ def _connect(path: Path, *, writable: bool = False) -> sqlite3.Connection:
 
 
 def _read(home: Path, automation_id: str, connection: sqlite3.Connection) -> tuple[str, dict, dict]:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", automation_id):
-        raise ValueError("invalid automation id")
+    _validate_automation_id(automation_id)
     path = home / "automations" / automation_id / "automation.toml"
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError("symlink automation stores are not supported")
-    source = path.read_text(encoding="utf-8")
-    if len(source.encode("utf-8")) > 256_000:
-        raise ValueError("automation manifest exceeds the supported offline size")
+    source = _open_bounded_regular_text(
+        home,
+        path,
+        max_bytes=_MAX_MANIFEST_BYTES,
+        label="automation manifest",
+    )
     item = tomllib.loads(source)
     row = connection.execute("SELECT * FROM automations WHERE id=?", (automation_id,)).fetchone()
     if row is None or item.get("id") != automation_id:
@@ -192,11 +325,14 @@ def build_plan(*, registry: Path, home: Path | None = None,
     from loopx.registry import registry_goals
 
     home = (home or codex_home()).expanduser().resolve()
+    automations_dir = _ensure_unlinked_store_dir(
+        home, "automations", label="automation stores", create=False
+    )
     goals = {str(goal["id"]): goal for goal in registry_goals(load_registry(registry))}
     entries = []
     database = codex_automation_database(home)
     with closing(_connect(database)) as connection:
-        for path in sorted((home / "automations").glob("*/automation.toml")):
+        for path in sorted(automations_dir.glob("*/automation.toml")):
             entry: dict[str, Any] = {"automation_id": path.parent.name}
             try:
                 source, item, row = _read(home, path.parent.name, connection)
@@ -249,9 +385,12 @@ def apply_offline(*, home: Path, automation_id: str, expected_prompt_sha256: str
     The historical Python name is retained for the explicit offline CLI.
     """
     home = home.expanduser().resolve()
-    journal = home / "loopx-automation-backups" / (automation_id + ".json")
-    if journal.is_symlink() or journal.parent.is_symlink():
-        raise ValueError("symlink backup stores are not supported")
+    _validate_automation_id(automation_id)
+    backup_dir = _ensure_unlinked_store_dir(
+        home, "loopx-automation-backups", label="backup stores", create=False
+    )
+    journal = backup_dir / (automation_id + ".json")
+    _ensure_unlinked_regular_leaf(journal, label="backup stores")
     database = codex_automation_database(home)
     if expected_database is not None and database.name != expected_database:
         raise ValueError("automation database changed after preview; refresh the plan")
@@ -268,17 +407,20 @@ def apply_offline(*, home: Path, automation_id: str, expected_prompt_sha256: str
         if journal.exists():
             raise ValueError("previous migration journal exists; recover or rollback it first")
         replacement = _replace_prompt(source, desired_prompt)
+        _ensure_unlinked_store_dir(
+            home, "loopx-automation-backups", label="backup stores", create=True
+        )
         # Entire originals stay private for recovery; no raw prompts in receipts.
         _atomic(journal, json.dumps({"schema_version": SCHEMA, "automation_id": automation_id,
             "database_name": database.name, "before": source, "after": replacement, "row": row}, ensure_ascii=False))
-        if path.read_text(encoding="utf-8") != source:
+        if _open_bounded_regular_text(home, path, max_bytes=_MAX_MANIFEST_BYTES, label="automation manifest") != source:
             raise ValueError("automation manifest changed during migration; journal retained")
         changed = connection.execute("UPDATE automations SET prompt=? WHERE id=? AND prompt=?",
                                      (desired_prompt, automation_id, item["prompt"]))
         if changed.rowcount != 1:
             raise ValueError("automation prompt compare-and-swap failed")
         _atomic(path, replacement)
-        if path.read_text(encoding="utf-8") != replacement:
+        if _open_bounded_regular_text(home, path, max_bytes=_MAX_MANIFEST_BYTES, label="automation manifest") != replacement:
             raise ValueError("automation manifest changed during readback; journal retained")
         _read(home, automation_id, connection)
         connection.commit()
@@ -292,26 +434,41 @@ def apply_offline(*, home: Path, automation_id: str, expected_prompt_sha256: str
 
 def recover_offline(*, home: Path, automation_id: str, rollback: bool = False) -> dict:
     home = home.expanduser().resolve()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", automation_id):
-        raise ValueError("invalid automation id")
+    _validate_automation_id(automation_id)
     journal = home / "loopx-automation-backups" / (automation_id + ".json")
-    if journal.is_symlink() or journal.parent.is_symlink():
-        raise ValueError("symlink backup stores are not supported")
-    saved = json.loads(journal.read_text(encoding="utf-8"))
-    if saved.get("schema_version") != SCHEMA or saved.get("automation_id") != automation_id:
+    saved = json.loads(
+        _open_bounded_regular_text(
+            home,
+            journal,
+            max_bytes=_MAX_JOURNAL_BYTES,
+            label="backup stores",
+        )
+    )
+    if (
+        not isinstance(saved, dict)
+        or saved.get("schema_version") != SCHEMA
+        or saved.get("automation_id") != automation_id
+        or not isinstance(saved.get("before"), str)
+        or not isinstance(saved.get("after"), str)
+        or not isinstance(saved.get("row"), dict)
+    ):
         raise ValueError("invalid migration journal")
     before, after = saved["before"], saved["after"]
     prompts = [tomllib.loads(text)["prompt"] for text in (before, after)]
     path = home / "automations" / automation_id / "automation.toml"
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError("symlink automation stores are not supported")
+    current_manifest = _open_bounded_regular_text(
+        home,
+        path,
+        max_bytes=_MAX_MANIFEST_BYTES,
+        label="automation stores",
+    )
     database = codex_automation_database(home)
     if saved.get("database_name", "codex-dev.db") != database.name:
         raise ValueError("automation database changed since migration; reconcile through the App")
     with closing(_connect(database, writable=True)) as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute("SELECT * FROM automations WHERE id=?", (automation_id,)).fetchone()
-        if row is None or row["prompt"] not in prompts or path.read_text(encoding="utf-8") not in (before, after):
+        if row is None or row["prompt"] not in prompts or current_manifest not in (before, after):
             raise ValueError("automation changed since migration; recovery refuses to overwrite it")
         original = saved["row"]
         if any(row[key] != value for key, value in original.items() if key != "prompt"):
