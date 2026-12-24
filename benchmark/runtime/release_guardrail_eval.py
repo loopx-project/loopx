@@ -108,6 +108,12 @@ def _require_finite_float(value: object, field_name: str) -> float:
     return parsed
 
 
+def _optional_non_neg_int(value: object, field_name: str) -> int | None:
+    if value is None:
+        return None
+    return _require_non_neg_int(value, field_name)
+
+
 def _optional_non_neg_finite_float(value: object, field_name: str) -> float | None:
     if value is None:
         return None
@@ -222,6 +228,120 @@ def _two_sided_sign_test_p_value(wins: int, losses: int) -> float | None:
 
 
 @dataclass(frozen=True)
+class CompleteCostTelemetry:
+    """Optional structured complete-cost & stage-time telemetry for a paired study."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cold_cache_tasks: int | None = None
+    warm_cache_tasks: int | None = None
+    model_and_tool_seconds: float | None = None
+    control_seconds: float | None = None
+    verification_seconds: float | None = None
+    recovery_seconds: float | None = None
+    wall_seconds: float | None = None
+    human_intervention_count: int | None = None
+
+    def __post_init__(self) -> None:
+        _optional_non_neg_int(self.input_tokens, "cost_telemetry.input_tokens")
+        _optional_non_neg_int(self.output_tokens, "cost_telemetry.output_tokens")
+        _optional_non_neg_int(self.cache_read_tokens, "cost_telemetry.cache_read_tokens")
+        _optional_non_neg_int(self.cache_write_tokens, "cost_telemetry.cache_write_tokens")
+        _optional_non_neg_int(self.cold_cache_tasks, "cost_telemetry.cold_cache_tasks")
+        _optional_non_neg_int(self.warm_cache_tasks, "cost_telemetry.warm_cache_tasks")
+        _optional_non_neg_finite_float(
+            self.model_and_tool_seconds, "cost_telemetry.model_and_tool_seconds"
+        )
+        _optional_non_neg_finite_float(self.control_seconds, "cost_telemetry.control_seconds")
+        _optional_non_neg_finite_float(
+            self.verification_seconds, "cost_telemetry.verification_seconds"
+        )
+        _optional_non_neg_finite_float(self.recovery_seconds, "cost_telemetry.recovery_seconds")
+        _optional_non_neg_finite_float(self.wall_seconds, "cost_telemetry.wall_seconds")
+        _optional_non_neg_int(
+            self.human_intervention_count, "cost_telemetry.human_intervention_count"
+        )
+
+    @classmethod
+    def from_mapping(cls, raw: object) -> CompleteCostTelemetry:
+        if not isinstance(raw, Mapping):
+            raise ValueError("cost_telemetry must be a JSON object")
+        return cls(
+            input_tokens=_optional_non_neg_int(
+                raw.get("input_tokens"), "cost_telemetry.input_tokens"
+            ),
+            output_tokens=_optional_non_neg_int(
+                raw.get("output_tokens"), "cost_telemetry.output_tokens"
+            ),
+            cache_read_tokens=_optional_non_neg_int(
+                raw.get("cache_read_tokens"), "cost_telemetry.cache_read_tokens"
+            ),
+            cache_write_tokens=_optional_non_neg_int(
+                raw.get("cache_write_tokens"), "cost_telemetry.cache_write_tokens"
+            ),
+            cold_cache_tasks=_optional_non_neg_int(
+                raw.get("cold_cache_tasks"), "cost_telemetry.cold_cache_tasks"
+            ),
+            warm_cache_tasks=_optional_non_neg_int(
+                raw.get("warm_cache_tasks"), "cost_telemetry.warm_cache_tasks"
+            ),
+            model_and_tool_seconds=_optional_non_neg_finite_float(
+                raw.get("model_and_tool_seconds"), "cost_telemetry.model_and_tool_seconds"
+            ),
+            control_seconds=_optional_non_neg_finite_float(
+                raw.get("control_seconds"), "cost_telemetry.control_seconds"
+            ),
+            verification_seconds=_optional_non_neg_finite_float(
+                raw.get("verification_seconds"), "cost_telemetry.verification_seconds"
+            ),
+            recovery_seconds=_optional_non_neg_finite_float(
+                raw.get("recovery_seconds"), "cost_telemetry.recovery_seconds"
+            ),
+            wall_seconds=_optional_non_neg_finite_float(
+                raw.get("wall_seconds"), "cost_telemetry.wall_seconds"
+            ),
+            human_intervention_count=_optional_non_neg_int(
+                raw.get("human_intervention_count"), "cost_telemetry.human_intervention_count"
+            ),
+        )
+
+    def derived_control_wall_overhead_ratio(self) -> float | None:
+        if (
+            self.control_seconds is not None
+            and self.wall_seconds is not None
+            and self.wall_seconds > 0.0
+        ):
+            return self.control_seconds / self.wall_seconds
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "cold_cache_tasks": self.cold_cache_tasks,
+            "warm_cache_tasks": self.warm_cache_tasks,
+            "model_and_tool_seconds": (
+                None if self.model_and_tool_seconds is None else round(self.model_and_tool_seconds, 3)
+            ),
+            "control_seconds": (
+                None if self.control_seconds is None else round(self.control_seconds, 3)
+            ),
+            "verification_seconds": (
+                None if self.verification_seconds is None else round(self.verification_seconds, 3)
+            ),
+            "recovery_seconds": (
+                None if self.recovery_seconds is None else round(self.recovery_seconds, 3)
+            ),
+            "wall_seconds": None if self.wall_seconds is None else round(self.wall_seconds, 3),
+            "human_intervention_count": self.human_intervention_count,
+        }
+
+
+@dataclass(frozen=True)
 class PairedStudyRecord:
     study_id: str
     benchmark_name: str
@@ -246,6 +366,7 @@ class PairedStudyRecord:
     default_path_regression_detected: bool = False
     exploratory_reference_n: int = DEFAULT_EXPLORATORY_REFERENCE_N
     notes: str = ""
+    cost_telemetry: CompleteCostTelemetry | None = None
 
     def __post_init__(self) -> None:
         _require_safe_id(self.study_id, "study_id")
@@ -285,6 +406,10 @@ class PairedStudyRecord:
         _require_int_ge(self.exploratory_reference_n, 2, "exploratory_reference_n")
         if not isinstance(self.notes, str):
             raise ValueError("notes must be a string")
+        if self.cost_telemetry is not None and not isinstance(
+            self.cost_telemetry, CompleteCostTelemetry
+        ):
+            raise ValueError("cost_telemetry must be a CompleteCostTelemetry or None")
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> PairedStudyRecord:
@@ -300,6 +425,10 @@ class PairedStudyRecord:
         raw_notes = raw.get("notes", "")
         if not isinstance(raw_notes, str):
             raise ValueError("notes must be a string")
+        raw_telemetry = raw.get("cost_telemetry")
+        telemetry = (
+            None if raw_telemetry is None else CompleteCostTelemetry.from_mapping(raw_telemetry)
+        )
         return cls(
             study_id=_require_safe_id(raw.get("study_id"), "study_id"),
             benchmark_name=_require_safe_id(raw.get("benchmark_name"), "benchmark_name"),
@@ -357,6 +486,7 @@ class PairedStudyRecord:
                 "exploratory_reference_n",
             ),
             notes=raw_notes,
+            cost_telemetry=telemetry,
         )
 
 
@@ -450,6 +580,9 @@ class StudyStatisticalSummary:
     default_path_regression_detected: bool
     billing_usd: str | float
     study_gaps: tuple[str, ...]
+    derived_control_wall_overhead_ratio: float | None = None
+    telemetry_consistent: bool = True
+    cost_telemetry: CompleteCostTelemetry | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -496,6 +629,15 @@ class StudyStatisticalSummary:
             "qualifies_for_target_version_d2_under_5pct": self.qualifies_for_target_version_d2_under_5pct,
             "default_path_regression_detected": self.default_path_regression_detected,
             "billing_usd": self.billing_usd,
+            "derived_control_wall_overhead_ratio": (
+                None
+                if self.derived_control_wall_overhead_ratio is None
+                else round(self.derived_control_wall_overhead_ratio, 6)
+            ),
+            "telemetry_consistent": self.telemetry_consistent,
+            "cost_telemetry": (
+                None if self.cost_telemetry is None else self.cost_telemetry.to_dict()
+            ),
             "study_gaps": list(self.study_gaps),
         }
 
@@ -543,10 +685,22 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         req_n = None
         underpowered = True if n > 0 else None
 
+    derived_wall_overhead = (
+        study.cost_telemetry.derived_control_wall_overhead_ratio()
+        if study.cost_telemetry is not None
+        else None
+    )
+    wall_candidates = [
+        r
+        for r in (study.control_plane_wall_overhead_ratio, derived_wall_overhead)
+        if r is not None
+    ]
+    effective_wall_overhead = max(wall_candidates) if wall_candidates else None
+
     overhead_dims = (
         study.control_plane_tool_overhead_ratio,
         study.control_plane_context_overhead_ratio,
-        study.control_plane_wall_overhead_ratio,
+        effective_wall_overhead,
     )
     measured_overheads = [r for r in overhead_dims if r is not None]
     all_3d_measured = len(measured_overheads) == 3
@@ -557,6 +711,30 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         overhead_under_5pct = True
     else:
         overhead_under_5pct = None
+
+    telemetry_gaps: list[str] = []
+    if study.cost_telemetry is not None:
+        tel = study.cost_telemetry
+        if study.actual_tokens_measured and (
+            tel.input_tokens is None
+            or tel.output_tokens is None
+            or (n > 0 and tel.input_tokens == 0 and tel.output_tokens == 0)
+        ):
+            telemetry_gaps.append("telemetry_missing_actual_tokens")
+        if study.cold_warm_cache_measured and (
+            tel.cold_cache_tasks is None
+            and tel.warm_cache_tasks is None
+            and tel.cache_read_tokens is None
+            and tel.cache_write_tokens is None
+        ):
+            telemetry_gaps.append("telemetry_missing_cold_warm_cache")
+        if study.complete_cost_measured and (
+            tel.wall_seconds is None
+            or tel.wall_seconds <= 0.0
+            or tel.human_intervention_count is None
+        ):
+            telemetry_gaps.append("telemetry_missing_complete_cost_fields")
+    telemetry_consistent = len(telemetry_gaps) == 0
 
     zero_var_sign_ok = sd_d is not None and (
         sd_d > 0.0 or (sign_p is not None and sign_p < 0.05)
@@ -593,6 +771,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         gaps.append("missing_actual_token_accounting")
     if not study.complete_cost_measured:
         gaps.append("missing_complete_cost_accounting")
+    gaps.extend(telemetry_gaps)
     if overhead_under_5pct is False:
         gaps.append("control_plane_overhead_exceeded_5pct")
     elif overhead_under_5pct is None:
@@ -613,6 +792,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         and study.cold_warm_cache_measured
         and study.actual_tokens_measured
         and study.complete_cost_measured
+        and telemetry_consistent
         and stat_pos
         and not study.default_path_regression_detected
         and not stat_neg
@@ -624,6 +804,7 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         and study.cold_warm_cache_measured
         and study.actual_tokens_measured
         and study.complete_cost_measured
+        and telemetry_consistent
         and overhead_under_5pct is True
         and not study.default_path_regression_detected
         and not stat_neg
@@ -662,6 +843,9 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         default_path_regression_detected=study.default_path_regression_detected,
         billing_usd=study.billing_usd,
         study_gaps=tuple(gaps),
+        derived_control_wall_overhead_ratio=derived_wall_overhead,
+        telemetry_consistent=telemetry_consistent,
+        cost_telemetry=study.cost_telemetry,
     )
 
 
@@ -743,6 +927,7 @@ def _qualifies_for_target_coverage(
         and study.cold_warm_cache_measured
         and study.actual_tokens_measured
         and study.complete_cost_measured
+        and summary.telemetry_consistent
     )
 
 
@@ -902,6 +1087,42 @@ def render_release_guardrail_markdown(report: ReleaseGuardrailReport) -> str:
             f"{ci_str} | {s.wins}/{s.ties}/{s.losses} | {_fmt_opt(s.mde_at_ref_n_80pct_power)} | "
             f"`{s.control_plane_overhead_under_5pct}` | `{gaps_str}` |"
         )
+    telemetry_rows = [s for s in report.studies if s.cost_telemetry is not None]
+    if telemetry_rows:
+        lines.extend(
+            [
+                "",
+                "## Complete Cost & Telemetry",
+                "",
+                "| Study | In/Out Tokens | Cache R/W Tokens | Cold/Warm Tasks | Model+Tool / Ctrl / Verify / Rec / Wall (s) | Human | Derived Ctrl/Wall |",
+                "|---|---|---|---|---|---:|---:|",
+            ]
+        )
+        for s in telemetry_rows:
+            tel = s.cost_telemetry
+            assert tel is not None
+            io_str = f"{tel.input_tokens if tel.input_tokens is not None else 'n/a'}/{tel.output_tokens if tel.output_tokens is not None else 'n/a'}"
+            cache_str = f"{tel.cache_read_tokens if tel.cache_read_tokens is not None else 'n/a'}/{tel.cache_write_tokens if tel.cache_write_tokens is not None else 'n/a'}"
+            cw_str = f"{tel.cold_cache_tasks if tel.cold_cache_tasks is not None else 'n/a'}/{tel.warm_cache_tasks if tel.warm_cache_tasks is not None else 'n/a'}"
+            sec_str = " / ".join(
+                _fmt_opt(v, 1)
+                for v in (
+                    tel.model_and_tool_seconds,
+                    tel.control_seconds,
+                    tel.verification_seconds,
+                    tel.recovery_seconds,
+                    tel.wall_seconds,
+                )
+            )
+            human_str = "n/a" if tel.human_intervention_count is None else str(tel.human_intervention_count)
+            derived_str = (
+                "n/a"
+                if s.derived_control_wall_overhead_ratio is None
+                else f"{s.derived_control_wall_overhead_ratio * 100.0:.2f}%"
+            )
+            lines.append(
+                f"| `{s.study_id}` | `{io_str}` | `{cache_str}` | `{cw_str}` | `{sec_str}` | {human_str} | `{derived_str}` |"
+            )
     if report.release_2_5_blockers or report.battleline_7_2_blockers or report.domain_d2_blockers:
         lines.extend(["", "## Claim Blockers", ""])
         for label, items in (
@@ -956,6 +1177,7 @@ __all__ = [
     "MIN_REAL_LONG_HORIZON_WORKSETS",
     "RELEASE_GUARDRAIL_SCHEMA_VERSION",
     "REQUIRED_COMPARISON_AXES",
+    "CompleteCostTelemetry",
     "PairedStudyRecord",
     "ReleaseGuardrailBundle",
     "ReleaseGuardrailReport",

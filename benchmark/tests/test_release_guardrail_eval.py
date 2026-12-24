@@ -12,6 +12,7 @@ import pytest
 
 from benchmark.runtime.release_guardrail_eval import (
     RELEASE_GUARDRAIL_SCHEMA_VERSION,
+    CompleteCostTelemetry,
     PairedStudyRecord,
     ReleaseGuardrailBundle,
     _student_t_critical_95,
@@ -387,3 +388,75 @@ def test_student_t_ci_zero_variance_axis_coverage_and_same_commit_fail_closed() 
     assert "candidate_commit_equals_baseline_commit" in rep_same.release_2_5_blockers
     assert "candidate_commit_equals_baseline_commit" in rep_same.battleline_7_2_blockers
     assert "candidate_commit_equals_baseline_commit" in rep_same.domain_d2_blockers
+
+
+def test_complete_cost_telemetry_derivation_consistency_and_validation() -> None:
+    good_telemetry = {
+        "input_tokens": 180000,
+        "output_tokens": 42000,
+        "cache_read_tokens": 120000,
+        "cache_write_tokens": 15000,
+        "cold_cache_tasks": 2,
+        "warm_cache_tasks": 4,
+        "model_and_tool_seconds": 3400.0,
+        "control_seconds": 60.0,
+        "verification_seconds": 120.0,
+        "recovery_seconds": 20.0,
+        "wall_seconds": 3600.0,
+        "human_intervention_count": 0,
+    }
+
+    # 1. Omitting control_plane_wall_overhead_ratio derives it from control_seconds/wall_seconds
+    #    (60 / 3600 = 1.667% < 5%), passing all gates and rendering the Markdown telemetry table.
+    derived_bundle = _full_passing_bundle(candidate_status="frozen_rc")
+    derived_bundle["studies"][0]["control_plane_wall_overhead_ratio"] = None  # type: ignore[index]
+    derived_bundle["studies"][0]["cost_telemetry"] = dict(good_telemetry)  # type: ignore[index]
+    rep_ok = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(derived_bundle))
+    assert rep_ok.allowed_for_2_5_release_gate is True
+    assert rep_ok.allowed_for_7_2_uplift_claim is True
+    assert rep_ok.allowed_for_d2_under_5pct_control_tax_claim is True
+    assert rep_ok.studies[0].derived_control_wall_overhead_ratio == pytest.approx(60.0 / 3600.0, abs=1e-6)
+    assert rep_ok.studies[0].telemetry_consistent is True
+    md = render_release_guardrail_markdown(rep_ok)
+    assert "## Complete Cost & Telemetry" in md
+    assert "180000/42000" in md
+    assert "1.67%" in md
+    assert classify_private_text(md, categories=TEXT_OWNER_CATEGORIES) is None
+
+    # 2. Measured control_seconds/wall_seconds >= 5% overrides a lower hand-entered wall ratio
+    #    and blocks D2 and 2.5 fail-closed.
+    high_ctrl = _full_passing_bundle(candidate_status="frozen_rc")
+    high_ctrl["studies"][0]["control_plane_wall_overhead_ratio"] = 0.015  # type: ignore[index]
+    high_ctrl["studies"][0]["cost_telemetry"] = dict(good_telemetry, control_seconds=240.0, wall_seconds=3600.0)  # type: ignore[index]
+    rep_hi = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(high_ctrl))
+    assert rep_hi.studies[0].control_plane_overhead_under_5pct is False
+    assert "control_plane_overhead_exceeded_5pct" in rep_hi.studies[0].study_gaps
+    assert rep_hi.allowed_for_d2_under_5pct_control_tax_claim is False
+    assert rep_hi.allowed_for_2_5_release_gate is False
+
+    # 3. Contradictory boolean flags vs telemetry (zero tokens, missing cache, missing wall/human)
+    #    fail-closed on 7.2, D2, and target axis coverage.
+    bad_tel_bundle = _full_passing_bundle(candidate_status="frozen_rc")
+    bad_tel_bundle["studies"][0]["cost_telemetry"] = {  # type: ignore[index]
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "wall_seconds": 0.0,
+    }
+    rep_bad = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(bad_tel_bundle))
+    assert rep_bad.studies[0].telemetry_consistent is False
+    assert "telemetry_missing_actual_tokens" in rep_bad.studies[0].study_gaps
+    assert "telemetry_missing_cold_warm_cache" in rep_bad.studies[0].study_gaps
+    assert "telemetry_missing_complete_cost_fields" in rep_bad.studies[0].study_gaps
+    assert rep_bad.allowed_for_7_2_uplift_claim is False
+    assert rep_bad.allowed_for_2_5_release_gate is False
+    assert "native_vs_loopx" in rep_bad.missing_axes_target_version
+
+    # 4. Strict validation rejects non-object, bool, negative, and non-finite telemetry fields.
+    with pytest.raises(ValueError, match="cost_telemetry must be a JSON object"):
+        CompleteCostTelemetry.from_mapping("not-a-dict")
+    with pytest.raises(ValueError, match="cost_telemetry.input_tokens"):
+        CompleteCostTelemetry.from_mapping({"input_tokens": True})
+    with pytest.raises(ValueError, match="cost_telemetry.wall_seconds"):
+        CompleteCostTelemetry.from_mapping({"wall_seconds": float("nan")})
+    with pytest.raises(ValueError, match="cost_telemetry.human_intervention_count"):
+        CompleteCostTelemetry.from_mapping({"human_intervention_count": -1})
