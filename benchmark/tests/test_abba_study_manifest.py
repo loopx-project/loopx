@@ -560,3 +560,41 @@ def test_identical_baseline_and_treatment_values_rejected_on_json_restore(
     with pytest.raises(ValueError, match="treatment_value must be a non-empty string"):
         AbbaStudyManifest.from_mapping(blank_raw)
 
+    # JSON null in treatment_value + B1/B2 factor_settings MUST fail closed (never stringify to "None").
+    null_treat_raw = json.loads(json.dumps(raw))
+    null_grp = null_treat_raw["groups"][0]
+    null_grp["treatment_value"] = None
+    for slot in null_grp["slots"]:
+        if slot["arm"] == "treatment":
+            slot["factor_settings"][null_grp["factor"]] = None
+    with pytest.raises(ValueError, match="treatment_value must be a non-empty string"):
+        AbbaStudyManifest.from_mapping(null_treat_raw)
+
+    null_path = tmp_path / "null_treatment.json"
+    null_path.write_text(json.dumps(null_treat_raw), encoding="utf-8")
+    null_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "audit",
+            "--manifest-json",
+            str(null_path),
+            "--fail-on-violations",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert null_proc.returncode != 0
+
+    # JSON null in slot factor_settings alone or baseline_value MUST also fail closed.
+    null_slot_raw = json.loads(json.dumps(raw))
+    null_slot_raw["groups"][0]["slots"][1]["factor_settings"][null_slot_raw["groups"][0]["factor"]] = None
+    with pytest.raises(ValueError, match="factor_settings.*must be a non-empty string"):
+        AbbaStudyManifest.from_mapping(null_slot_raw)
+
+    null_base_raw = json.loads(json.dumps(raw))
+    null_base_raw["groups"][0]["baseline_value"] = None
+    with pytest.raises(ValueError, match="baseline_value must be a non-empty string"):
+        AbbaStudyManifest.from_mapping(null_base_raw)

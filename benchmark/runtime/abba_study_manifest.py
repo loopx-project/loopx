@@ -230,6 +230,9 @@ class AbbaSlotRecord:
             raise ValueError(f"Invalid slot status: {self.status}")
         if set(self.factor_settings.keys()) != set(ABBA_FACTORS):
             raise ValueError(f"factor_settings must contain exactly {ABBA_FACTORS}")
+        for key, val in self.factor_settings.items():
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"factor_settings[{key}] must be a non-empty string")
         _optional_non_neg_finite(self.active_compute_seconds, "active_compute_seconds")
         _optional_non_neg_finite(self.excluded_non_active_seconds, "excluded_non_active_seconds")
         _optional_finite(self.score, "score")
@@ -271,11 +274,18 @@ class AbbaSlotRecord:
         raw_settings = raw.get("factor_settings")
         if not isinstance(raw_settings, Mapping):
             raise ValueError("factor_settings must be an object")
+        factor_settings: dict[str, str] = {}
+        for k, v in raw_settings.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError("factor_settings keys must be non-empty strings")
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"factor_settings[{k}] must be a non-empty string")
+            factor_settings[k] = v
         return cls(
             slot_id=_require_safe_id(raw.get("slot_id"), "slot_id"),
             position=str(raw.get("position", "")),
             arm=str(raw.get("arm", "")),
-            factor_settings={str(k): str(v) for k, v in raw_settings.items()},
+            factor_settings=factor_settings,
             status=str(raw.get("status", "planned")),
             active_compute_seconds=_optional_non_neg_finite(
                 raw.get("active_compute_seconds"), "active_compute_seconds"
@@ -407,9 +417,18 @@ class AbbaGroupManifest:
         raw_slots = raw.get("slots")
         if not isinstance(raw_slots, list):
             raise ValueError("Group manifest 'slots' must be a list")
+        raw_factor = raw.get("factor")
+        if not isinstance(raw_factor, str) or not raw_factor.strip():
+            raise ValueError("factor must be a non-empty string")
+        raw_baseline = raw.get("baseline_value")
+        if not isinstance(raw_baseline, str) or not raw_baseline.strip():
+            raise ValueError("baseline_value must be a non-empty string")
+        raw_treatment = raw.get("treatment_value")
+        if not isinstance(raw_treatment, str) or not raw_treatment.strip():
+            raise ValueError("treatment_value must be a non-empty string")
         return cls(
             group_id=_require_safe_id(raw.get("group_id"), "group_id"),
-            factor=str(raw.get("factor", "")),
+            factor=raw_factor,
             checkpoint_label=_require_safe_id(raw.get("checkpoint_label"), "checkpoint_label"),
             task_id=_require_safe_id(raw.get("task_id"), "task_id"),
             stage=_require_safe_id(raw.get("stage"), "stage"),
@@ -421,8 +440,8 @@ class AbbaGroupManifest:
             min_active_compute_seconds=float(
                 raw.get("min_active_compute_seconds", MIN_ACTIVE_COMPUTE_SECONDS)
             ),
-            baseline_value=str(raw.get("baseline_value", "")),
-            treatment_value=str(raw.get("treatment_value", "")),
+            baseline_value=raw_baseline,
+            treatment_value=raw_treatment,
             slots=tuple(AbbaSlotRecord.from_mapping(item) for item in raw_slots),
             score_polarity=_require_score_polarity(raw.get("score_polarity")),
         )
