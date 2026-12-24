@@ -283,14 +283,38 @@
 .acceptance-tree-direction { color: var(--vt-muted, var(--muted)); font-size: 12px; }
 .acceptance-tree-metric-stats { color: var(--vt-muted, var(--muted)); font-variant-numeric: tabular-nums; }
 .acceptance-tree-metric-stats strong { color: var(--text); font-weight: 550; }
+.acceptance-tree-metric-best { display: inline-flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .acceptance-tree-metric-best strong { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.acceptance-tree-metric-historical { display: inline-flex; align-items: baseline; gap: 5px; flex-wrap: wrap; font-size: 12px; }
+.acceptance-tree-anchor {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: 500 11px/18px var(--mono);
+}
 .acceptance-tree-curve { width: 100%; height: auto; max-height: 104px; display: block; overflow: visible; }
 .acceptance-tree-curve .curve-axis { stroke: var(--border); stroke-width: 1; }
 .acceptance-tree-curve .curve-baseline { stroke: var(--vt-muted, var(--muted)); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.6; }
+.acceptance-tree-curve .curve-historical-best { stroke: var(--warn); stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.75; }
 .acceptance-tree-curve .curve-ratchet { stroke: var(--text); stroke-width: 2; }
+.acceptance-tree-curve .curve-rollback-drop { stroke: var(--vt-muted, var(--muted)); stroke-width: 1; stroke-dasharray: 2 2; opacity: 0.55; }
+.acceptance-tree-curve .curve-point-best-ring { fill: none; stroke: var(--text); stroke-width: 1.25; opacity: 0.45; }
 .acceptance-tree-curve .curve-point.is-promoted { fill: var(--text); }
 .acceptance-tree-curve .curve-point.is-regressed { fill: var(--vt-muted, var(--muted)); opacity: 0.5; }
 .acceptance-tree-curve .curve-point.is-diagnostic_only { fill: var(--surface); stroke: var(--warn); stroke-width: 1.8; }
+.acceptance-tree-trajectory-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: var(--vt-muted, var(--muted));
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
 
 .acceptance-tree-signal {
   display: flex;

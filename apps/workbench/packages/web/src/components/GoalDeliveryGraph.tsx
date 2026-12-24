@@ -374,9 +374,16 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
     }
   };
 
-  const ratioText = ratio.deferred > 0
-    ? t('loopx.delivery.ratioDeferred', ratio.done, ratio.total, ratio.deferred)
-    : t('loopx.delivery.ratio', ratio.done, ratio.total);
+  const coreRows = rows.filter(row => row.source === 'core');
+  const coreDone = coreRows.filter(row => row.group === 'completed').length;
+  const coreTotal = coreRows.length;
+  const localDone = data.executionTasks?.completed ?? 0;
+  const localTotal = data.executionTasks?.total ?? 0;
+  const ratioText = coreTotal > 0 && localTotal > 0
+    ? t('loopx.delivery.coreAndLocalRatio', coreDone, coreTotal, localDone, localTotal)
+    : ratio.deferred > 0
+      ? t('loopx.delivery.ratioDeferred', ratio.done, ratio.total, ratio.deferred)
+      : t('loopx.delivery.ratio', ratio.done, ratio.total);
 
   const segments = [
     { key: 'completed', count: counts.completed, label: t('loopx.delivery.completedCount', counts.completed) },
@@ -389,7 +396,12 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
     <div className="gs-between gd-header">
       <h3 className="gs-title">{t(data.mountedVerifyTree ? 'loopx.delivery.results' : 'loopx.delivery.title')}</h3>
       {ratio.total > 0 && (
-        <span className={`gd-ratio-pill${ratio.deferred > 0 ? ' has-deferred' : ''}`} data-testid="delivery-ratio-pill">
+        <span
+          className={`gd-ratio-pill${ratio.deferred > 0 ? ' has-deferred' : ''}`}
+          data-testid="delivery-ratio-pill"
+          data-core-ratio={coreTotal > 0 ? `${coreDone}/${coreTotal}` : undefined}
+          data-dispatch-ratio={localTotal > 0 ? `${localDone}/${localTotal}` : undefined}
+        >
           {ratioText}
         </span>
       )}
