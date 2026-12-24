@@ -1432,3 +1432,95 @@ def test_score_polarity_and_paired_ineligible_cross_contract_guards(tmp_path: Pa
             evidence_tier="long_horizon_real_subscription",
         )
     assert not blocked_out.exists()
+
+
+def test_duplicate_or_missing_abba_slot_demotes_pair_to_diagnostic_with_anomalies() -> None:
+    ckpt_sha = "c" * 64
+    plan = build_abba_schedule(checkpoint_sha256=ckpt_sha, arm_ids=["arm0_baseline", "arm1_auto_fold"])
+    ckpt_info = {"task_id": "vliw_kernel_optimization", "stage": "deep_high_context", "score": 1098.0}
+
+    def _row(slot: dict) -> dict:
+        return {
+            "slot_index": slot["slot_index"],
+            "pair_id": slot["pair_id"],
+            "abba_position": slot["abba_position"],
+            "arm_id": slot["arm_id"],
+            "restore_mode": slot["restore_mode"],
+            "driver_kind": "custom_external_driver",
+            "driver_name": "real_subscription_driver",
+            "effective_turns": 20,
+            "attempted_fingerprints": ["fp-1"],
+            "peak_score": 1090.0 if slot["arm_id"] == "arm1_auto_fold" else 1098.0,
+            "final_score": 1090.0 if slot["arm_id"] == "arm1_auto_fold" else 1098.0,
+            "total_wall_seconds": 30000.0,
+            "execution_intervals": [
+                {"kind": "control_plane", "start_s": 0.0, "end_s": 100.0},
+                {"kind": "active_compute", "start_s": 100.0, "end_s": 28900.0},
+            ],
+            "mechanism_activation": {
+                "activated": None if slot["arm_id"] == "arm0_baseline" else True,
+                "triggered_count": 0 if slot["arm_id"] == "arm0_baseline" else 1,
+                "fallback_reasons": [],
+                "receipts": [] if slot["arm_id"] == "arm0_baseline" else ["sha256:r1"],
+            },
+            "billing_usd": "unknown",
+        }
+
+    # 1. Complete A1/B1/B2/A2 control -> formal_eligible=True, abba_slot_integrity_ok=True.
+    complete_rows = [_row(s) for s in plan["slots"]]
+    ok_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=complete_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert ok_summary["all_pairs_formal_eligible"] is True
+    assert ok_summary["abba_pairs"][0]["abba_slot_integrity_ok"] is True
+    assert ok_summary["abba_pairs"][0]["slot_integrity_anomalies"] == []
+    assert ok_summary["abba_pairs"][0]["qualification"] == "formal_abba"
+
+    # 2. Replacing A2 with a duplicate of A1 MUST demote to diagnostic_only and record anomalies.
+    dup_a1_rows = [complete_rows[0], complete_rows[1], complete_rows[2], dict(complete_rows[0])]
+    dup_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=dup_a1_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    pair_dup = dup_summary["abba_pairs"][0]
+    assert dup_summary["all_pairs_formal_eligible"] is False
+    assert pair_dup["formal_eligible"] is False
+    assert pair_dup["abba_slot_integrity_ok"] is False
+    assert pair_dup["qualification"] == "diagnostic_only"
+    assert "missing_abba_positions:A2" in pair_dup["slot_integrity_anomalies"]
+    assert "duplicate_abba_positions:A1" in pair_dup["slot_integrity_anomalies"]
+    assert "duplicate_slot_index:1" in pair_dup["slot_integrity_anomalies"]
+    assert "plan_slot_identity_mismatch" in pair_dup["slot_integrity_anomalies"]
+    assert any(
+        c["note"] == "incomplete_or_duplicate_abba_slots_diagnostic_only"
+        and "missing_abba_positions:A2" in c["anomalies"]
+        for c in dup_summary["counterexamples"]
+    )
+
+    # 3. Missing A2 (3 rows) or arm/slot mismatch against plan MUST also demote to diagnostic_only.
+    missing_a2_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=complete_rows[:3],
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert missing_a2_summary["all_pairs_formal_eligible"] is False
+    assert missing_a2_summary["abba_pairs"][0]["qualification"] == "diagnostic_only"
+    assert "missing_abba_positions:A2" in missing_a2_summary["abba_pairs"][0]["slot_integrity_anomalies"]
+
+    swapped_arm_rows = [dict(r) for r in complete_rows]
+    swapped_arm_rows[3]["arm_id"] = "arm1_auto_fold"
+    swapped_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=swapped_arm_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert swapped_summary["all_pairs_formal_eligible"] is False
+    assert swapped_summary["abba_pairs"][0]["abba_slot_integrity_ok"] is False
+    assert "plan_slot_identity_mismatch" in swapped_summary["abba_pairs"][0]["slot_integrity_anomalies"]

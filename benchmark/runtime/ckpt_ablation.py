@@ -1383,10 +1383,16 @@ def summarize_ablation_results(
         }
 
     # ABBA paired comparisons per pair_id (mean(B1, B2) - mean(A1, A2))
+    planned_slots_by_pair: dict[str, list[dict[str, Any]]] = {}
+    for planned_slot in plan.get("slots") or []:
+        if isinstance(planned_slot, dict) and isinstance(planned_slot.get("pair_id"), str):
+            planned_slots_by_pair.setdefault(planned_slot["pair_id"], []).append(planned_slot)
+
     pairs_by_id: dict[str, list[dict[str, Any]]] = {}
     for entry in enriched_slots:
         pairs_by_id.setdefault(entry["pair_id"], []).append(entry)
 
+    required_positions = ("A1", "B1", "B2", "A2")
     abba_pairs: list[dict[str, Any]] = []
     counterexamples: list[dict[str, Any]] = []
     for pair_id, rows in sorted(pairs_by_id.items()):
@@ -1395,6 +1401,40 @@ def summarize_ablation_results(
         if not a_rows or not b_rows:
             continue
         treatment_id = b_rows[0]["arm_id"]
+        slot_integrity_anomalies: list[str] = []
+        pos_counts: dict[str, int] = {}
+        slot_idx_counts: dict[Any, int] = {}
+        observed_triples: list[tuple[Any, Any, Any]] = []
+        for r in rows:
+            pos = str(r.get("abba_position") or "")
+            pos_counts[pos] = pos_counts.get(pos, 0) + 1
+            s_idx = r.get("slot_index")
+            slot_idx_counts[s_idx] = slot_idx_counts.get(s_idx, 0) + 1
+            observed_triples.append((s_idx, pos, r.get("arm_id")))
+        missing_pos = [p for p in required_positions if pos_counts.get(p, 0) == 0]
+        if missing_pos:
+            slot_integrity_anomalies.append("missing_abba_positions:" + ",".join(missing_pos))
+        dup_pos = sorted(p for p, cnt in pos_counts.items() if cnt > 1)
+        if dup_pos:
+            slot_integrity_anomalies.append("duplicate_abba_positions:" + ",".join(dup_pos))
+        extra_pos = sorted(p for p in pos_counts if p not in required_positions)
+        if extra_pos:
+            slot_integrity_anomalies.append("unexpected_abba_positions:" + ",".join(extra_pos))
+        dup_idx = sorted(str(i) for i, cnt in slot_idx_counts.items() if cnt > 1)
+        if dup_idx:
+            slot_integrity_anomalies.append("duplicate_slot_index:" + ",".join(dup_idx))
+        planned_rows = planned_slots_by_pair.get(pair_id, [])
+        if not planned_rows:
+            slot_integrity_anomalies.append("unplanned_pair_id")
+        else:
+            expected_triples = [
+                (s.get("slot_index"), str(s.get("abba_position") or ""), s.get("arm_id"))
+                for s in planned_rows
+            ]
+            if sorted(observed_triples, key=str) != sorted(expected_triples, key=str):
+                slot_integrity_anomalies.append("plan_slot_identity_mismatch")
+        abba_slot_integrity_ok = len(slot_integrity_anomalies) == 0
+
         a_delta = statistics.fmean(
             _score_improvement_delta(float(r["peak_score"]), base_score, higher_is_better=resolved_higher)
             for r in a_rows
@@ -1415,6 +1455,7 @@ def summarize_ablation_results(
         formal_slot_floor = max(effective_min_active, FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS)
         pair_active_met = (
             evidence_tier == "long_horizon_real_subscription"
+            and abba_slot_integrity_ok
             and len(rows) == 4
             and all(
                 r["active_compute_accounting"]["active_compute_verified"]
@@ -1433,6 +1474,7 @@ def summarize_ablation_results(
 
         formal_eligible = (
             evidence_tier == "long_horizon_real_subscription"
+            and abba_slot_integrity_ok
             and pair_active_met
             and treatment_activated is True
         )
@@ -1446,6 +1488,9 @@ def summarize_ablation_results(
             "baseline_dead_end_repeat_rate": round(a_repeat, 6),
             "treatment_dead_end_repeat_rate": round(b_repeat, 6),
             "dead_end_repeat_rate_reduction": round(a_repeat - b_repeat, 6),
+            "abba_slot_integrity_ok": abba_slot_integrity_ok,
+            "slot_integrity_anomalies": slot_integrity_anomalies,
+            "qualification": "formal_abba" if formal_eligible else "diagnostic_only",
             "formal_active_budget_met": pair_active_met,
             "treatment_mechanism_activated": treatment_activated,
             "formal_eligible": formal_eligible,
@@ -1458,7 +1503,14 @@ def summarize_ablation_results(
                 "abba_paired_net_gain": paired_gain,
                 "note": "non_positive_post_ckpt_gain_retained",
             })
-        if evidence_tier == "long_horizon_real_subscription" and not pair_active_met:
+        if not abba_slot_integrity_ok:
+            counterexamples.append({
+                "pair_id": pair_id,
+                "treatment_arm_id": treatment_id,
+                "anomalies": slot_integrity_anomalies,
+                "note": "incomplete_or_duplicate_abba_slots_diagnostic_only",
+            })
+        elif evidence_tier == "long_horizon_real_subscription" and not pair_active_met:
             counterexamples.append({
                 "pair_id": pair_id,
                 "treatment_arm_id": treatment_id,
