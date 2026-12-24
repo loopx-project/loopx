@@ -1,64 +1,69 @@
 from __future__ import annotations
 
-from .contracts import (
-    CAPABILITY_HOOK_REGISTRATION_SCHEMA_VERSION,
-    INTERACTION_PROJECTION_HOOK_DISPATCH_SCHEMA_VERSION,
-    INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION,
-    POST_WRITEBACK_HOOK_DISPATCH_SCHEMA_VERSION,
-    POST_WRITEBACK_HOOK_INPUT_SCHEMA_VERSION,
-    POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION,
-    POST_WRITEBACK_HOOK_REGISTRATION_SCHEMA_VERSION,
-    POST_WRITEBACK_HOOK_RESULT_SCHEMA_VERSION,
-    POST_WRITEBACK_SOURCE_REJECTION_DIAGNOSTIC_CODE,
-    TURN_START_HOOK_DISPATCH_SCHEMA_VERSION,
-    TURN_START_HOOK_REGISTRATION_SCHEMA_VERSION,
-    TURN_START_HOOK_RESULT_SCHEMA_VERSION,
-    InteractionProjectionHookRegistration,
-    InteractionProjectionProducer,
-    PostWritebackHookRegistration,
-    PostWritebackProducer,
-    PostWritebackSourceRejected,
-    TurnContextHookRegistration,
-    TurnStartContextProjector,
-    TurnStartHookRegistration,
-    TurnStartProducer,
-    hook_failure,
-)
-from .dispatch import (
-    dispatch_interaction_projection_hooks,
-    dispatch_turn_start_hooks,
-)
-from .post_writeback import (
-    bounded_post_writeback_transport_contracts,
-    bounded_post_writeback_transport_outcomes,
-    decode_post_writeback_preflight,
-    dispatch_post_writeback_hooks,
-    enter_legacy_post_writeback_guard,
-    legacy_post_writeback_lock_target,
-    post_writeback_contract_placeholder,
-    post_writeback_failure_dispatch,
-    post_writeback_finalize_params,
-    post_writeback_provider_outcome,
-    post_writeback_receipt_snapshot,
-    post_writeback_runtime_failure,
-    post_writeback_transport_rejected_outcome,
-)
-from .request_scope import (
-    CapabilityHookRequestScope,
-    capability_hook_request_scope,
-    current_hook_registry_snapshots,
-    current_hook_request_scope,
-    invalidate_hook_registry_snapshot,
-    load_scoped_registry,
-)
-from .turn_context import (
-    capability_result_fields,
-    dispatch_turn_context_hooks,
-    host_context_projection,
-    project_turn_context,
-    turn_context_binding_source,
-    turn_context_source,
-)
+from importlib import import_module
+
+_EXPORTS: dict[str, str] = {
+    "CAPABILITY_HOOK_REGISTRATION_SCHEMA_VERSION": ".contracts",
+    "INTERACTION_PROJECTION_HOOK_DISPATCH_SCHEMA_VERSION": ".contracts",
+    "INTERACTION_PROJECTION_HOOK_RESULT_SCHEMA_VERSION": ".contracts",
+    "POST_WRITEBACK_HOOK_DISPATCH_SCHEMA_VERSION": ".contracts",
+    "POST_WRITEBACK_HOOK_INPUT_SCHEMA_VERSION": ".contracts",
+    "POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION": ".contracts",
+    "POST_WRITEBACK_HOOK_REGISTRATION_SCHEMA_VERSION": ".contracts",
+    "POST_WRITEBACK_HOOK_RESULT_SCHEMA_VERSION": ".contracts",
+    "POST_WRITEBACK_SOURCE_REJECTION_DIAGNOSTIC_CODE": ".contracts",
+    "TURN_START_HOOK_DISPATCH_SCHEMA_VERSION": ".contracts",
+    "TURN_START_HOOK_REGISTRATION_SCHEMA_VERSION": ".contracts",
+    "TURN_START_HOOK_RESULT_SCHEMA_VERSION": ".contracts",
+    "InteractionProjectionHookRegistration": ".contracts",
+    "InteractionProjectionProducer": ".contracts",
+    "PostWritebackHookRegistration": ".contracts",
+    "PostWritebackProducer": ".contracts",
+    "PostWritebackSourceRejected": ".contracts",
+    "TurnContextHookRegistration": ".contracts",
+    "TurnStartContextProjector": ".contracts",
+    "TurnStartHookRegistration": ".contracts",
+    "TurnStartProducer": ".contracts",
+    "hook_failure": ".contracts",
+    "dispatch_interaction_projection_hooks": ".dispatch",
+    "dispatch_turn_start_hooks": ".dispatch",
+    "bounded_post_writeback_transport_contracts": ".post_writeback",
+    "bounded_post_writeback_transport_outcomes": ".post_writeback",
+    "decode_post_writeback_preflight": ".post_writeback",
+    "dispatch_post_writeback_hooks": ".post_writeback",
+    "enter_legacy_post_writeback_guard": ".post_writeback",
+    "legacy_post_writeback_lock_target": ".post_writeback",
+    "post_writeback_contract_placeholder": ".post_writeback",
+    "post_writeback_failure_dispatch": ".post_writeback",
+    "post_writeback_finalize_params": ".post_writeback",
+    "post_writeback_provider_outcome": ".post_writeback",
+    "post_writeback_receipt_snapshot": ".post_writeback",
+    "post_writeback_runtime_failure": ".post_writeback",
+    "post_writeback_transport_rejected_outcome": ".post_writeback",
+    "CapabilityHookRequestScope": ".request_scope",
+    "capability_hook_request_scope": ".request_scope",
+    "current_hook_registry_snapshots": ".request_scope",
+    "current_hook_request_scope": ".request_scope",
+    "invalidate_hook_registry_snapshot": ".request_scope",
+    "load_scoped_registry": ".request_scope",
+    "capability_result_fields": ".turn_context",
+    "dispatch_turn_context_hooks": ".turn_context",
+    "host_context_projection": ".turn_context",
+    "project_turn_context": ".turn_context",
+    "turn_context_binding_source": ".turn_context",
+    "turn_context_source": ".turn_context",
+}
+
+
+def __getattr__(name: str) -> object:
+    submodule = _EXPORTS.get(name)
+    if submodule is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(submodule, __name__), name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_EXPORTS))
 
 __all__ = [
     "CAPABILITY_HOOK_REGISTRATION_SCHEMA_VERSION",
