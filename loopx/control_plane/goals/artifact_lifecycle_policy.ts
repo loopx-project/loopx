@@ -20,20 +20,28 @@ import {
   type DeliveryOutcome,
 } from "../work_items/delivery_outcome.ts";
 import { projectGoalAcceptanceObservation } from "./acceptance_observation_policy.ts";
+import {
+  GOAL_ARTIFACT_LIFECYCLE_PROJECTION_SCHEMA_VERSION,
+  PHASE_CLOSED,
+  PHASE_CLOSING,
+  PHASE_QUALIFYING,
+  PHASE_STARTING,
+  PHASE_WAITING_OWNER,
+} from "./lifecycle_board_policy.ts";
+
+export {
+  GOAL_ARTIFACT_LIFECYCLE_PROJECTION_SCHEMA_VERSION,
+  PHASE_CLOSED,
+  PHASE_CLOSING,
+  PHASE_QUALIFYING,
+  PHASE_STARTING,
+  PHASE_WAITING_OWNER,
+};
 
 export const GOAL_ARTIFACT_LIFECYCLE_POLICY_REQUEST_SCHEMA =
   "goal_artifact_lifecycle_policy_request_v0";
 export const GOAL_ARTIFACT_LIFECYCLE_POLICY_RESULT_SCHEMA =
   "goal_artifact_lifecycle_policy_result_v0";
-export const GOAL_ARTIFACT_LIFECYCLE_PROJECTION_SCHEMA_VERSION =
-  "goal_artifact_lifecycle_projection_v0";
-
-// Derived labels, not a stored enum.
-export const PHASE_STARTING = "starting";
-export const PHASE_QUALIFYING = "qualifying";
-export const PHASE_WAITING_OWNER = "waiting_owner";
-export const PHASE_CLOSING = "closing";
-export const PHASE_CLOSED = "closed";
 
 export const GUARD_KIND_OWNER_DECISION = "owner_decision";
 export const GUARD_KIND_EVIDENCE = "evidence_precondition";
@@ -46,7 +54,7 @@ const TERMINAL_GOAL_STATUSES = new Set<string>([
   "complete",
 ]);
 
-const POLICY_OPERATIONS = ["project", "project_batch"] as const;
+const ARTIFACT_LIFECYCLE_OPERATIONS = ["project", "project_batch"] as const;
 
 function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -333,7 +341,7 @@ export function evaluateGoalArtifactLifecyclePolicy(
   }
   const operation = requireStringLiteral(
     request.operation,
-    POLICY_OPERATIONS,
+    ARTIFACT_LIFECYCLE_OPERATIONS,
     "operation",
     "operation must be 'project' or 'project_batch'",
   );
