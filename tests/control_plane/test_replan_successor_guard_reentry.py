@@ -97,7 +97,7 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, 
         ):
             args = (*args, "--context-delivery", "off")
         result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json", *args], cwd=ROOT,
+            "--runtime-root", str(runtime), "--format", "json", *args], cwd=project,
             env=_cli_subprocess_env(), capture_output=True, text=True, timeout=60)
         payload = json.loads(result.stdout)
         assert result.returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
