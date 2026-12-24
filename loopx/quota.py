@@ -1094,7 +1094,9 @@ def record_quota_monitor_poll(
     if normalized_observation_todo_id is None:
         resolve_target = cast(
             Callable[..., tuple[str | None, str | None]],
-            globals().get("resolve_monitor_poll_target") or __getattr__("resolve_monitor_poll_target"),
+            globals()["resolve_monitor_poll_target"]
+            if "resolve_monitor_poll_target" in globals()
+            else __getattr__("resolve_monitor_poll_target"),
         )
         normalized_observation_todo_id, recovery_effect_id = resolve_target(
             registry_path=registry_path, runtime_root=runtime_root, goal_id=safe_goal_id,
@@ -1120,7 +1122,9 @@ def record_quota_monitor_poll(
     effective_todo_id = normalized_observation_todo_id or (normalized_receipt_todo_id if not target_key else None)
     record_monitor_poll = cast(
         Callable[..., dict[str, object]],
-        globals().get("record_quota_monitor_poll_for_decision") or __getattr__("record_quota_monitor_poll_for_decision"),
+        globals()["record_quota_monitor_poll_for_decision"]
+        if "record_quota_monitor_poll_for_decision" in globals()
+        else __getattr__("record_quota_monitor_poll_for_decision"),
     )
     result: dict[str, object] = record_monitor_poll(
         before, status_payload, goal_id=safe_goal_id,

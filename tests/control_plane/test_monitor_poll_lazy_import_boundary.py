@@ -73,3 +73,48 @@ def test_quota_monitor_poll_classification_and_lazy_reexport_parity() -> None:
         is monitor_poll.record_quota_monitor_poll_for_decision
     )
     assert quota_mod.resolve_monitor_poll_target is monitor_poll.resolve_monitor_poll_target
+
+
+def test_record_quota_monitor_poll_honors_falsy_bound_callables(monkeypatch, tmp_path) -> None:
+    import loopx.quota as quota_mod
+    from loopx.control_plane.quota import monitor_poll
+
+    class FalsyResolver(list):
+        def __call__(self, *args, **kwargs):
+            self.append((args, kwargs))
+            return ("todo_falsy_resolved", None)
+
+    class FalsyRecorder(list):
+        def __call__(self, *args, **kwargs):
+            self.append((args, kwargs))
+            return {"ok": True, "dry_run": True, "recorded_via": "falsy_recorder"}
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("underlying monitor_poll function must not be called")
+
+    falsy_resolve = FalsyResolver()
+    falsy_record = FalsyRecorder()
+    assert not bool(falsy_resolve) and not bool(falsy_record)
+
+    monkeypatch.setattr(monitor_poll, "resolve_monitor_poll_target", _boom)
+    monkeypatch.setattr(monitor_poll, "record_quota_monitor_poll_for_decision", _boom)
+    monkeypatch.setattr(quota_mod, "resolve_monitor_poll_target", falsy_resolve, raising=False)
+    monkeypatch.setattr(quota_mod, "record_quota_monitor_poll_for_decision", falsy_record, raising=False)
+    monkeypatch.setattr(quota_mod, "overlay_active_turn_retries", lambda status, **_kw: status)
+    monkeypatch.setattr(
+        quota_mod,
+        "build_quota_should_run",
+        lambda *_a, **_kw: {"ok": True, "goal_id": "demo-goal", "runtime_root": str(tmp_path)},
+    )
+
+    result = quota_mod.record_quota_monitor_poll(
+        {"ok": True, "runtime_root": str(tmp_path), "goals": []},
+        registry_path=tmp_path / "registry.json",
+        goal_id="demo-goal",
+        execute=False,
+    )
+    assert result["recorded_via"] == "falsy_recorder"
+    assert len(falsy_resolve) == 1
+    assert len(falsy_record) == 1
+    assert quota_mod.resolve_monitor_poll_target is falsy_resolve
+    assert quota_mod.record_quota_monitor_poll_for_decision is falsy_record
