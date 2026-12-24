@@ -36,7 +36,7 @@ PROJECT_ASSET_HANDOFF_STATE_TRACE_CHECK_KEYS: tuple[str, ...] = (
 )
 
 _LOCAL_PATH_LITERAL_ANCHORS = (
-    "/Users/", "/home/", "/Volumes/", "/private/", "/tmp/", "/var/", "/etc/",
+    "/users/", "/home/", "/volumes/", "/private/", "/tmp/", "/var/", "/etc/",
     "/opt/", "/srv/", "/mnt/", "/root/", "/data/", "/workspace/", "/workspaces/",
     ":/", ":\\", "\\\\",
 )
@@ -390,14 +390,15 @@ def attach_active_state_project_asset_fields(
     return attached
 
 
-def _has_local_path_surface_fast(text: str) -> bool:
-    if not any(anchor in text for anchor in _LOCAL_PATH_LITERAL_ANCHORS):
+def _has_local_path_surface_fast(text: str, *, lower: str | None = None) -> bool:
+    lowered = text.lower() if lower is None else lower
+    if not any(anchor in lowered for anchor in _LOCAL_PATH_LITERAL_ANCHORS):
         return False
     return LOCAL_PATH_SURFACE_PATTERN.search(text) is not None
 
 
-def _has_secret_like_surface_fast(text: str) -> bool:
-    lower = text.lower()
+def _has_secret_like_surface_fast(text: str, *, lower: str | None = None) -> bool:
+    lower = text.lower() if lower is None else lower
     if "://" in lower and "@" in lower:
         if SECRET_LIKE_SURFACE_PATTERN.search(text) is not None:
             return True
@@ -425,7 +426,11 @@ def _has_secret_like_surface_fast(text: str) -> bool:
 
 def project_asset_summary_is_public_safe(project_asset: Mapping[str, object]) -> bool:
     text = repr(project_asset)
-    return not _has_local_path_surface_fast(text) and not _has_secret_like_surface_fast(text)
+    lower = text.lower()
+    return (
+        not _has_local_path_surface_fast(text, lower=lower)
+        and not _has_secret_like_surface_fast(text, lower=lower)
+    )
 
 
 def project_asset_handoff_check_projection(item: dict[str, object]) -> dict[str, object] | None:
