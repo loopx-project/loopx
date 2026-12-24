@@ -1,8 +1,8 @@
 # RFC：机制收敛与经验复用闭环（v0）
 
-- **RFC 状态：** Accepted（合并后生效；合并前是讨论提案）
+- **RFC 状态：** Accepted（Phase 1 结构收敛已在 `main` 收口）
 - **替代 / 关闭：** 无
-- **交付成熟度：** 合并后 Partial：既有源码读取链路支持普通执行关联；方法收益及剩余目标架构尚未取得资格。
+- **交付成熟度：** Phase 1 结构收敛已在 `main` 收口（C1/C4/C9 Turn 统一、TypeScript 无状态读取/心跳/会话绑定权威归口与管家可选督办 `#11625`）；活跃的 Goal Frontier 与验证演进由 [goal-frontier-evidence-and-vision-v0](goal-frontier-evidence-and-vision-v0.zh-CN.md)（`#11976`）与 [verify-tree-v0](verify-tree-v0.zh-CN.md) 承接；未启用的预测校准与策略学习延后至后续独立 RFC。
 - **作者 / 归属：** LoopX maintainers；源码事实由路径支持，目标架构和取舍为 AI 辅助提案，待维护者审阅确认。
 - **创建日期 / 最近规范修订：** 2026-11-14 / 2026-12-12
 - **实现基线：** `8d7d234c6f55fa45fa5db0ad5a156dcaaf726d32`（第 4 节的 `main` 均指此版本）。
