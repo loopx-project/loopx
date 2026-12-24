@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ...file_lock import exclusive_file_lock
-from ...paths import registry_project_root
+from ...file_lock import exclusive_file_lock, write_json_atomic
+from ...paths import registry_project_root, validate_goal_id_path_segment
 from ..effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_projection_result,
@@ -21,6 +21,7 @@ from ..quota.decision_summary import quota_decision_agent_id
 from ..quota.effective_action import EffectiveAction
 from ..quota.effect_program import ReceiptBoundReplayPhase
 from ..quota.goal_boundary import registry_goal_by_id
+from ..runtime.private_permissions import protect_private_path
 from ..runtime.read_scope_cache import (
     active_portfolio_read_cache,
     shared_work_source_cache_key,
@@ -35,6 +36,7 @@ PEER_COORDINATION_CURSOR_SCHEMA = "peer_coordination_cursor_v0"
 PEER_COORDINATION_DIGEST_DISABLE_ENV = "LOOPX_PEER_COORDINATION_DIGEST"
 
 _SAFE_SEGMENT_RE = re.compile(r"^[^\\/\s]+$")
+_MAX_PEER_COORDINATION_CURSOR_BYTES = 65_536
 _DISABLED_TOKENS = frozenset({"0", "false", "off", "disabled", "no"})
 _SKIPPED_EFFECTIVE_ACTIONS = frozenset(
     {
@@ -49,9 +51,171 @@ _SKIPPED_EFFECTIVE_ACTIONS = frozenset(
 
 def _safe_single_segment(value: str, label: str) -> str:
     text = str(value or "").strip()
-    if not text or not _SAFE_SEGMENT_RE.match(text) or ".." in text:
+    if (
+        not text
+        or text in {".", ".."}
+        or ".." in text
+        or not _SAFE_SEGMENT_RE.match(text)
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+    ):
         raise ValueError(f"{label} must be a safe single segment")
     return text
+
+
+def _is_reparse_point(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _cursor_dir_chain(
+    runtime_root: Path, *, goal_id: str
+) -> tuple[Path, str, tuple[Path, Path, Path]]:
+    safe_goal = _safe_single_segment(validate_goal_id_path_segment(goal_id), "goal_id")
+    root = runtime_root.expanduser()
+    goals_dir = root / "goals"
+    goal_dir = goals_dir / safe_goal
+    cursor_dir = goal_dir / "peer-coordination-cursors"
+    return root, safe_goal, (goals_dir, goal_dir, cursor_dir)
+
+
+def _existing_safe_cursor_dir(runtime_root: Path, *, goal_id: str) -> Path | None:
+    try:
+        _, _, chain = _cursor_dir_chain(runtime_root, goal_id=goal_id)
+    except ValueError:
+        return None
+    for directory in chain:
+        try:
+            st = os.lstat(directory)
+        except OSError:
+            return None
+        if _is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+            return None
+    return chain[-1]
+
+
+def _validate_existing_cursor_ancestors(runtime_root: Path, *, goal_id: str) -> Path:
+    _, _, chain = _cursor_dir_chain(runtime_root, goal_id=goal_id)
+    for directory in chain:
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            break
+        if _is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                "peer coordination cursor directory must not be a symlink or non-directory"
+            )
+    return chain[-1]
+
+
+def _ensure_safe_cursor_dir(runtime_root: Path, *, goal_id: str) -> Path:
+    root, _, chain = _cursor_dir_chain(runtime_root, goal_id=goal_id)
+    root.mkdir(parents=True, exist_ok=True)
+    for directory in chain:
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            directory.mkdir(exist_ok=True)
+            st = os.lstat(directory)
+        if _is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                "peer coordination cursor directory must not be a symlink or non-directory"
+            )
+    cursor_dir = chain[-1]
+    protect_private_path(cursor_dir, directory=True)
+    return cursor_dir
+
+
+def _require_regular_cursor_leaf(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if _is_reparse_point(st):
+        raise ValueError("peer coordination cursor path must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("peer coordination cursor path must be a regular file")
+    return True
+
+
+def _existing_regular_cursor_file(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+) -> Path | None:
+    cursor_dir = _existing_safe_cursor_dir(runtime_root, goal_id=goal_id)
+    if cursor_dir is None:
+        return None
+    normalized_agent = normalize_todo_claimed_by(agent_id)
+    if normalized_agent is None:
+        return None
+    try:
+        safe_agent = _safe_single_segment(normalized_agent, "agent_id")
+    except ValueError:
+        return None
+    candidate = cursor_dir / f"{safe_agent}.json"
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        return None
+    if _is_reparse_point(st) or not stat.S_ISREG(st.st_mode):
+        return None
+    return candidate
+
+
+def _read_cursor_bytes_fail_closed(cursor_dir: Path, filename: str) -> bytes | None:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    if no_follow:
+        flags = os.O_RDONLY | no_follow | o_nonblock
+        dir_fd: int | None = None
+        fd = -1
+        try:
+            if o_directory and os.open in os.supports_dir_fd:
+                dir_fd = os.open(cursor_dir, os.O_RDONLY | o_directory | no_follow)
+                fd = os.open(filename, flags, dir_fd=dir_fd)
+            else:
+                fd = os.open(cursor_dir / filename, flags)
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_size > _MAX_PEER_COORDINATION_CURSOR_BYTES
+            ):
+                return None
+            handle = os.fdopen(fd, "rb")
+            fd = -1
+            with handle:
+                raw = handle.read(_MAX_PEER_COORDINATION_CURSOR_BYTES + 1)
+            return None if len(raw) > _MAX_PEER_COORDINATION_CURSOR_BYTES else raw
+        except OSError:
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+    path = cursor_dir / filename
+    try:
+        linfo = os.lstat(path)
+        if (
+            _is_reparse_point(linfo)
+            or not stat.S_ISREG(linfo.st_mode)
+            or linfo.st_size > _MAX_PEER_COORDINATION_CURSOR_BYTES
+        ):
+            return None
+        with open(path, "rb") as handle:
+            finfo = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(finfo.st_mode)
+                or (finfo.st_dev, finfo.st_ino) != (linfo.st_dev, linfo.st_ino)
+                or finfo.st_size > _MAX_PEER_COORDINATION_CURSOR_BYTES
+            ):
+                return None
+            raw = handle.read(_MAX_PEER_COORDINATION_CURSOR_BYTES + 1)
+        return None if len(raw) > _MAX_PEER_COORDINATION_CURSOR_BYTES else raw
+    except OSError:
+        return None
 
 
 def peer_coordination_cursor_path(
@@ -62,18 +226,12 @@ def peer_coordination_cursor_path(
 ) -> Path:
     """Return the runtime-scoped cursor file path for one registered Goal Agent."""
 
-    safe_goal = _safe_single_segment(goal_id, "goal_id")
+    _, _, chain = _cursor_dir_chain(runtime_root, goal_id=goal_id)
     normalized_agent = normalize_todo_claimed_by(agent_id)
     if normalized_agent is None:
         raise ValueError("agent_id must be a public-safe agent id")
     safe_agent = _safe_single_segment(normalized_agent, "agent_id")
-    return (
-        runtime_root.expanduser()
-        / "goals"
-        / safe_goal
-        / "peer-coordination-cursors"
-        / f"{safe_agent}.json"
-    )
+    return chain[-1] / f"{safe_agent}.json"
 
 
 _MAX_DELIVERED_TURN_IDS = 32
@@ -114,18 +272,29 @@ def read_peer_coordination_cursor_state(
     """Read seen opportunity IDs and delivered Turn IDs; fail open if absent/corrupt."""
 
     try:
-        path = peer_coordination_cursor_path(
-            runtime_root, goal_id=goal_id, agent_id=agent_id
-        )
-        raw = path.read_text(encoding="utf-8")
-        payload = json.loads(raw)
-    except (OSError, ValueError):
+        _, safe_goal, _ = _cursor_dir_chain(runtime_root, goal_id=goal_id)
+        normalized_agent = normalize_todo_claimed_by(agent_id)
+        if normalized_agent is None:
+            return [], []
+        safe_agent = _safe_single_segment(normalized_agent, "agent_id")
+    except ValueError:
+        return [], []
+    cursor_dir = _existing_safe_cursor_dir(runtime_root, goal_id=safe_goal)
+    if cursor_dir is None:
+        return [], []
+    raw = _read_cursor_bytes_fail_closed(cursor_dir, f"{safe_agent}.json")
+    if raw is None:
+        return [], []
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return [], []
     if not isinstance(payload, Mapping):
         return [], []
     if (
         payload.get("schema_version") != PEER_COORDINATION_CURSOR_SCHEMA
-        or payload.get("goal_id") != goal_id
+        or payload.get("goal_id") != safe_goal
+        or payload.get("agent_id") != normalized_agent
     ):
         return [], []
     return (
@@ -159,47 +328,42 @@ def write_peer_coordination_cursor(
     """Persist normalized seen IDs and delivered Turn IDs atomically, skipping no-op writes."""
 
     normalized = _normalize_opportunity_ids(seen_opportunity_ids)
-    path = peer_coordination_cursor_path(
-        runtime_root, goal_id=goal_id, agent_id=agent_id
-    )
+    _, safe_goal, _ = _cursor_dir_chain(runtime_root, goal_id=goal_id)
+    normalized_agent = normalize_todo_claimed_by(agent_id)
+    if normalized_agent is None:
+        raise ValueError("agent_id must be a public-safe agent id")
+    safe_agent = _safe_single_segment(normalized_agent, "agent_id")
+    cursor_dir = _validate_existing_cursor_ancestors(runtime_root, goal_id=safe_goal)
+    path = cursor_dir / f"{safe_agent}.json"
+    leaf_exists = _require_regular_cursor_leaf(path)
+
     existing_seen, existing_turns = read_peer_coordination_cursor_state(
-        runtime_root, goal_id=goal_id, agent_id=agent_id
+        runtime_root, goal_id=safe_goal, agent_id=normalized_agent
     )
     normalized_turns = (
         existing_turns
         if delivered_turn_ids is None
         else _normalize_turn_ids(delivered_turn_ids)
     )
-    if path.exists():
+    if leaf_exists:
         if existing_seen == normalized and existing_turns == normalized_turns:
             return False
     elif not normalized and not normalized_turns:
         return False
 
-    normalized_agent = normalize_todo_claimed_by(agent_id)
-    if normalized_agent is None:
-        raise ValueError("agent_id must be a public-safe agent id")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensured_dir = _ensure_safe_cursor_dir(runtime_root, goal_id=safe_goal)
+    path = ensured_dir / f"{safe_agent}.json"
+    _require_regular_cursor_leaf(path)
     record: dict[str, Any] = {
         "schema_version": PEER_COORDINATION_CURSOR_SCHEMA,
-        "goal_id": goal_id,
+        "goal_id": safe_goal,
         "agent_id": normalized_agent,
         "seen_opportunity_ids": normalized,
     }
     if normalized_turns:
         record["delivered_turn_ids"] = normalized_turns
-    serialized = json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".peer-cursor-", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    finally:
-        Path(tmp_name).unlink(missing_ok=True)
+    write_json_atomic(path, record, mode=0o600, indent=2, sort_keys=True)
+    protect_private_path(path)
     return True
 
 
@@ -546,12 +710,24 @@ def _commit_peer_coordination_cursor(
         displayed.intersection_update(active)
     try:
         path = peer_coordination_cursor_path(runtime_root, goal_id=goal_id, agent_id=agent_id)
+        _validate_existing_cursor_ancestors(runtime_root, goal_id=goal_id)
+        leaf_exists = _require_regular_cursor_leaf(path)
     except ValueError:
         return False
-    if not displayed and not path.exists():
+    if not displayed and not leaf_exists:
+        return False
+    try:
+        _ensure_safe_cursor_dir(runtime_root, goal_id=goal_id)
+        _require_regular_cursor_leaf(path)
+    except ValueError:
         return False
 
     with exclusive_file_lock(path, timeout_seconds=0.25, operation="peer_coordination_cursor_delivery"):
+        try:
+            _validate_existing_cursor_ancestors(runtime_root, goal_id=goal_id)
+            leaf_exists = _require_regular_cursor_leaf(path)
+        except ValueError:
+            return False
         existing_seen, existing_turns = read_peer_coordination_cursor_state(
             runtime_root, goal_id=goal_id, agent_id=agent_id
         )
@@ -561,7 +737,7 @@ def _commit_peer_coordination_cursor(
                 return False
             seen.intersection_update(active)
         next_seen = sorted(seen | displayed)
-        receipt_present = bool(next_seen or existing_turns) if active is None else bool(displayed) or path.exists()
+        receipt_present = bool(next_seen or existing_turns) if active is None else bool(displayed) or leaf_exists
         next_turns = (
             _normalize_turn_ids([*existing_turns, clean_turn_id])
             if clean_turn_id and receipt_present else existing_turns
@@ -658,12 +834,18 @@ def maybe_commit_turn_peer_coordination_cursor(
     displayed_ids = displayed_opportunity_ids_from_digest(delivered_digest)
     digest_emitted = delivered_digest is not None
     try:
-        cursor_file = peer_coordination_cursor_path(
+        peer_coordination_cursor_path(
             runtime_root, goal_id=goal_id, agent_id=normalized_agent
         )
     except ValueError:
         return False
-    if not digest_emitted and not cursor_file.exists():
+    if (
+        not digest_emitted
+        and _existing_regular_cursor_file(
+            runtime_root, goal_id=goal_id, agent_id=normalized_agent
+        )
+        is None
+    ):
         return False
     project = resolve_goal_project_root(
         registry_goal=registry_goal,
