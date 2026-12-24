@@ -291,9 +291,11 @@ export function GoalSurfaceOverview({
   useEffect(() => {
     if (liveTree && liveTree.goalId === goal.goalId && baseTree && baseTree.revision > liveTree.tree.revision) {
       setLiveTree(null);
-      if (baseTree.pendingOwnerGate) setGateResolved(false);
     }
-  }, [liveTree, baseTree, goal.goalId]);
+    if (gateResolved && tree?.pendingOwnerGate) {
+      setGateResolved(false);
+    }
+  }, [liveTree, baseTree, goal.goalId, gateResolved, tree?.pendingOwnerGate]);
 
   const { directions, reading, scene } = goalHome(detail ?? null, goal.objective ? goal : { ...goal, objective: goal.title }, tree, data);
   const [step, ...ideas] = directions;

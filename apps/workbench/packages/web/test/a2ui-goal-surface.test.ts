@@ -2230,157 +2230,176 @@ test('GoalSurfaceOverview renders in-place owner-gate decision frame, resolves w
 test('GoalSurfaceRenderer keeps resolved owner-gate collapsed across double refreshKey hops and stale cached surfaces', async context => {
   context.after(unmountAll);
   for (const decision of ['approve', 'reject'] as const) {
-    const pendingTree = {
-      schemaVersion: 'loopx_goal_acceptance_tree_v0' as const,
-      goalId: 'g-double',
-      revision: 3,
-      objective: 'Keep P95 under 180ms',
-      firstScreenMode: 'compact_gates' as const,
-      activeTier: 'owner_gated' as const,
-      pairedAbbaActive: false,
-      outOfTreeSealActive: false,
-      l4BranchingActive: false,
-      milestoneStatus: 'awaiting_owner_gate',
-      gates: [
-        { id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated' as const, verdict: 'failed' as const, thresholdLabel: '<= 180ms', counterexampleRef: null, sealedHoldout: true, externalPackId: null, addedBy: 'owner' as const },
-      ],
-      metrics: [],
-      pendingOwnerGate: {
-        gateId: 'gate-p95',
-        requestedBy: 'codex',
-        requestedAt: '2026-12-22T08:00:00Z',
-        reason: 'Agent asks to relax P95 threshold.',
-        violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
-      },
-      turnGuidance: null,
-    };
-    const overviewGoal: LoopxGoal = {
-      goalId: 'g-double', title: 'Keep P95 under 180ms', status: 'pending_approval', activationState: 'active',
-      objective: 'Keep P95 under 180ms', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
-    };
-    const api = new Api('');
-    const currentDetail = detail({ goalId: 'g-double', title: 'Keep P95 under 180ms', status: 'pending_approval', waitingOn: 'owner' });
-    let surfaceTree: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = pendingTree;
-    context.mock.method(api, 'getGoalDetail', async () => structuredClone(currentDetail));
-    context.mock.method(api, 'listStitchLoops', async () => []);
-    context.mock.method(api, 'getGoalSurface', async () => ({
-      ...stageEnvelope('g-double', 'explore', valid()),
-      source: 'synthesized',
-      dataModel: {
-        goal: { id: 'g-double', title: 'Keep P95 under 180ms', status: surfaceTree.pendingOwnerGate ? 'pending_approval' : 'active' },
-        acceptanceTree: surfaceTree,
-        evidence: [],
-      },
-    }));
-
-    const calls: Array<{ method: string; body?: Record<string, unknown> }> = [];
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-      const method = init?.method ?? 'GET';
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
-      calls.push({ method, body });
-      const resolved = method === 'POST' && body?.action === 'resolve-tree-gate';
-      return new Response(JSON.stringify({
-        ok: true,
-        goal_id: 'g-double',
-        provider_revision: resolved ? 'rev-4' : 'rev-3',
-        goal_acceptance_contract: {
-          lifecycle_state: 'active',
-          outcomes: [],
-          checks: null,
-          acceptance_tree: {
-            schema_version: 'loopx_goal_acceptance_tree_v0',
-            revision: resolved ? 4 : 3,
-            objective: 'Keep P95 under 180ms',
-            first_screen_mode: 'compact_gates',
-            active_tier: resolved ? 'default_on' : 'owner_gated',
-            paired_abba_active: false,
-            out_of_tree_seal_active: false,
-            l4_branching_active: false,
-            milestone_status: resolved ? 'in_progress' : 'awaiting_owner_gate',
-            gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed', threshold: { operator: '<=', value: 180, unit: 'ms' }, counterexample_ref: null, sealed_holdout_ref: 'sealed:p95', external_pack_id: null, added_by: 'owner' }],
-            metrics: [],
-            pending_owner_gate: resolved ? null : {
-              gate_id: 'gate-p95',
-              requested_by_agent_id: 'codex',
-              requested_at: '2026-12-22T08:00:00Z',
-              reason: 'Agent asks to relax P95 threshold.',
-              violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
-            },
-            turn_guidance: null,
-          },
-        },
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-    }) as typeof fetch;
-
-    try {
-      let currentRefreshKey = 0;
-      let renderer!: ReturnType<typeof create>;
-      const renderAt = (rk: number, treeProp: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = pendingTree) => React.createElement(GoalSurfaceRenderer, {
-        api,
-        hostId: 'local',
-        token: 'tok-owner',
+    for (const arrivalOrder of ['reader-first', 'canvas-first'] as const) {
+      const pendingTree = {
+        schemaVersion: 'loopx_goal_acceptance_tree_v0' as const,
         goalId: 'g-double',
-        refreshKey: rk,
-        reader: { goal: overviewGoal, tree: treeProp, writable: true, onOpen() {} },
-        onClassic() {},
-        onChanged() {
-          // Simulate GoalDetails.handleMutated synchronous localRefresh (+1).
-          currentRefreshKey += 1;
-          renderer.update(renderAt(currentRefreshKey));
+        revision: 3,
+        objective: 'Keep P95 under 180ms',
+        firstScreenMode: 'compact_gates' as const,
+        activeTier: 'owner_gated' as const,
+        pairedAbbaActive: false,
+        outOfTreeSealActive: false,
+        l4BranchingActive: false,
+        milestoneStatus: 'awaiting_owner_gate',
+        gates: [
+          { id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated' as const, verdict: 'failed' as const, thresholdLabel: '<= 180ms', counterexampleRef: null, sealedHoldout: true, externalPackId: null, addedBy: 'owner' as const },
+        ],
+        metrics: [],
+        pendingOwnerGate: {
+          gateId: 'gate-p95',
+          requestedBy: 'codex',
+          requestedAt: '2026-12-22T08:00:00Z',
+          reason: 'Agent asks to relax P95 threshold.',
+          violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
         },
-      });
-      renderer = await render(renderAt(0));
-      await settle();
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 1);
-
-      // Click approve/reject -> triggers onChanged (+1), while surface still returns stale cached revision 3.
-      await act(async () => {
-        renderer.root.findByProps({ 'data-testid': `gs-decision-${decision}` }).props.onClick();
-      });
-      await settle();
-      assert.equal(calls.filter(c => c.method === 'POST').length, 1);
-      assert.deepEqual(calls.find(c => c.method === 'POST')?.body?.document, { decision });
-      assert.equal(renderer.root.findAllByProps({ className: 'gs-state gs-skeleton' }).length, 0, `${decision}: no skeleton flash on hop 1`);
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}: stale rev 3 cache must not resurrect card on hop 1`);
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 1, `${decision}: quiet confirmation stays visible on hop 1`);
-
-      // Simulate GoalDetails parent status.json update bumping snapshot.version a second time (+2) with stale rev 3 surface.
-      currentRefreshKey += 1;
-      await act(async () => { renderer.update(renderAt(currentRefreshKey)); });
-      assert.equal(renderer.root.findAllByProps({ className: 'gs-state gs-skeleton' }).length, 0, `${decision}: no skeleton unmount on hop 2`);
-      await settle();
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}: card stays collapsed after double refresh + stale cache`);
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 1, `${decision}: quiet confirmation persists across double refresh`);
-
-      // Split-revision refresh: keep surfaceTree stale at rev 3 while ONLY reader.tree advances to rev 5
-      // with a new pending gate. The rev 4 quiet confirmation must yield to the newer rev 5 detail tree.
-      const detailRev5Tree: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = {
-        ...pendingTree,
-        revision: 5,
-        pendingOwnerGate: { ...pendingTree.pendingOwnerGate, gateId: 'gate-new', reason: 'New gate at rev 5' },
+        turnGuidance: null,
       };
-      currentRefreshKey += 1;
-      await act(async () => { renderer.update(renderAt(currentRefreshKey, detailRev5Tree)); });
-      await settle();
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 1, `${decision}: newer detail revision gate surfaces even while surfaceTree stays stale at rev 3`);
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 0);
-
-      // Symmetric split-revision check: surfaceTree advances to rev 6 while reader.tree stays at rev 5.
-      surfaceTree = {
-        ...pendingTree,
-        revision: 6,
-        pendingOwnerGate: null,
-        milestoneStatus: 'in_progress',
-        activeTier: 'default_on',
+      const overviewGoal: LoopxGoal = {
+        goalId: 'g-double', title: 'Keep P95 under 180ms', status: 'pending_approval', activationState: 'active',
+        objective: 'Keep P95 under 180ms', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
       };
-      currentRefreshKey += 1;
-      await act(async () => { renderer.update(renderAt(currentRefreshKey, detailRev5Tree)); });
-      await settle();
-      assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}: newer rev 6 surfaceTree supersedes older rev 5 detailTree`);
-      unmountAll();
-    } finally {
-      globalThis.fetch = realFetch;
+      const api = new Api('');
+      const currentDetail = detail({ goalId: 'g-double', title: 'Keep P95 under 180ms', status: 'pending_approval', waitingOn: 'owner' });
+      let surfaceTree: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = pendingTree;
+      context.mock.method(api, 'getGoalDetail', async () => structuredClone(currentDetail));
+      context.mock.method(api, 'listStitchLoops', async () => []);
+      context.mock.method(api, 'getGoalSurface', async () => ({
+        ...stageEnvelope('g-double', 'explore', valid()),
+        source: 'synthesized',
+        dataModel: {
+          goal: { id: 'g-double', title: 'Keep P95 under 180ms', status: surfaceTree.pendingOwnerGate ? 'pending_approval' : 'active' },
+          acceptanceTree: surfaceTree,
+          evidence: [],
+        },
+      }));
+
+      const calls: Array<{ method: string; body?: Record<string, unknown> }> = [];
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+        calls.push({ method, body });
+        const resolved = method === 'POST' && body?.action === 'resolve-tree-gate';
+        return new Response(JSON.stringify({
+          ok: true,
+          goal_id: 'g-double',
+          provider_revision: resolved ? 'rev-4' : 'rev-3',
+          goal_acceptance_contract: {
+            lifecycle_state: 'active',
+            outcomes: [],
+            checks: null,
+            acceptance_tree: {
+              schema_version: 'loopx_goal_acceptance_tree_v0',
+              revision: resolved ? 4 : 3,
+              objective: 'Keep P95 under 180ms',
+              first_screen_mode: 'compact_gates',
+              active_tier: resolved ? 'default_on' : 'owner_gated',
+              paired_abba_active: false,
+              out_of_tree_seal_active: false,
+              l4_branching_active: false,
+              milestone_status: resolved ? 'in_progress' : 'awaiting_owner_gate',
+              gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed', threshold: { operator: '<=', value: 180, unit: 'ms' }, counterexample_ref: null, sealed_holdout_ref: 'sealed:p95', external_pack_id: null, added_by: 'owner' }],
+              metrics: [],
+              pending_owner_gate: resolved ? null : {
+                gate_id: 'gate-p95',
+                requested_by_agent_id: 'codex',
+                requested_at: '2026-12-22T08:00:00Z',
+                reason: 'Agent asks to relax P95 threshold.',
+                violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
+              },
+              turn_guidance: null,
+            },
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+
+      try {
+        let currentRefreshKey = 0;
+        let renderer!: ReturnType<typeof create>;
+        const renderAt = (rk: number, treeProp: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = pendingTree) => React.createElement(GoalSurfaceRenderer, {
+          api,
+          hostId: 'local',
+          token: 'tok-owner',
+          goalId: 'g-double',
+          refreshKey: rk,
+          reader: { goal: overviewGoal, tree: treeProp, writable: true, onOpen() {} },
+          onClassic() {},
+          onChanged() {
+            // Simulate GoalDetails.handleMutated synchronous localRefresh (+1).
+            currentRefreshKey += 1;
+            renderer.update(renderAt(currentRefreshKey));
+          },
+        });
+        renderer = await render(renderAt(0));
+        await settle();
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 1);
+
+        // Click approve/reject -> triggers onChanged (+1), while surface still returns stale cached revision 3.
+        await act(async () => {
+          renderer.root.findByProps({ 'data-testid': `gs-decision-${decision}` }).props.onClick();
+        });
+        await settle();
+        assert.equal(calls.filter(c => c.method === 'POST').length, 1);
+        assert.deepEqual(calls.find(c => c.method === 'POST')?.body?.document, { decision });
+        assert.equal(renderer.root.findAllByProps({ className: 'gs-state gs-skeleton' }).length, 0, `${decision}/${arrivalOrder}: no skeleton flash on hop 1`);
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}/${arrivalOrder}: stale rev 3 cache must not resurrect card on hop 1`);
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 1, `${decision}/${arrivalOrder}: quiet confirmation stays visible on hop 1`);
+
+        // Simulate GoalDetails parent status.json update bumping snapshot.version a second time (+2) with stale rev 3 surface.
+        currentRefreshKey += 1;
+        await act(async () => { renderer.update(renderAt(currentRefreshKey)); });
+        assert.equal(renderer.root.findAllByProps({ className: 'gs-state gs-skeleton' }).length, 0, `${decision}/${arrivalOrder}: no skeleton unmount on hop 2`);
+        await settle();
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}/${arrivalOrder}: card stays collapsed after double refresh + stale cache`);
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 1, `${decision}/${arrivalOrder}: quiet confirmation persists across double refresh`);
+
+        // Split-revision refresh directly from rev 4 resolved state:
+        // - reader-first: surfaceTree stays stale at rev 3 while ONLY reader.tree advances to rev 5 with a new pending gate.
+        // - canvas-first: reader.tree stays stale at rev 3 while ONLY surfaceTree advances to rev 5 with a new pending gate.
+        const rev5Reason = `New gate via ${arrivalOrder} at rev 5`;
+        const rev5Tree: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = {
+          ...pendingTree,
+          revision: 5,
+          pendingOwnerGate: { ...pendingTree.pendingOwnerGate, gateId: `gate-${arrivalOrder}-rev5`, reason: rev5Reason },
+        };
+        if (arrivalOrder === 'canvas-first') {
+          surfaceTree = rev5Tree;
+        }
+        currentRefreshKey += 1;
+        await act(async () => {
+          renderer.update(renderAt(currentRefreshKey, arrivalOrder === 'reader-first' ? rev5Tree : pendingTree));
+        });
+        await settle();
+        const rev5Frames = renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' });
+        assert.equal(rev5Frames.length, 1, `${decision}/${arrivalOrder}: newer rev 5 pending gate surfaces while the other source stays stale at rev 3`);
+        assert.ok(says(rev5Frames[0]).includes(rev5Reason), `${decision}/${arrivalOrder}: rev 5 gate shows new reason`);
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 0, `${decision}/${arrivalOrder}: rev 4 confirmation disappears when rev 5 gate arrives`);
+        assert.equal(calls.filter(c => c.method === 'POST').length, 1, `${decision}/${arrivalOrder}: still strictly one write POST`);
+
+        // Symmetric rev 6 clearance from the opposite source: rev 6 without pending gate supersedes rev 5 and never resurrects rev 4 banner.
+        const rev6ResolvedTree: NonNullable<GoalSurfaceDataModel['acceptanceTree']> = {
+          ...pendingTree,
+          revision: 6,
+          pendingOwnerGate: null,
+          milestoneStatus: 'in_progress',
+          activeTier: 'default_on',
+        };
+        if (arrivalOrder === 'reader-first') {
+          surfaceTree = rev6ResolvedTree;
+        }
+        currentRefreshKey += 1;
+        await act(async () => {
+          renderer.update(renderAt(currentRefreshKey, arrivalOrder === 'reader-first' ? rev5Tree : rev6ResolvedTree));
+        });
+        await settle();
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, `${decision}/${arrivalOrder}: rev 6 resolved tree supersedes older rev 5 pending tree`);
+        assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 0, `${decision}/${arrivalOrder}: old rev 4 confirmation stays cleared after rev 5->rev 6`);
+        assert.equal(calls.filter(c => c.method === 'POST').length, 1, `${decision}/${arrivalOrder}: total owner-gate writes across entire flow remains 1`);
+        unmountAll();
+      } finally {
+        globalThis.fetch = realFetch;
+      }
     }
   }
 });
