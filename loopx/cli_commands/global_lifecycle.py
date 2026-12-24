@@ -67,7 +67,8 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-COMMAND = "/loopx-global-lifecycle"
+_GLOBAL_LIFECYCLE_SUBCOMMAND = "global-lifecycle"
+COMMAND = f"/loopx-{_GLOBAL_LIFECYCLE_SUBCOMMAND}"
 GAP_LIMIT = 8
 
 
