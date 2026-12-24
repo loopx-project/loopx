@@ -4,6 +4,8 @@ from copy import deepcopy
 import json
 from typing import Any
 
+import pytest
+
 from loopx.control_plane import effect_runtime
 from loopx.control_plane.status import agent_lane_projection as projection_mod
 from loopx.control_plane.todos import contract as contract_mod
@@ -307,3 +309,74 @@ def test_todo_contract_diagnostics_omits_none_fields_with_exact_parity(monkeypat
     unsliced_bytes = len(json.dumps(unsliced_rows).encode("utf-8"))
     sliced_bytes = len(json.dumps(captured_payloads[0]["todos"]).encode("utf-8"))
     assert sliced_bytes * 1.5 < unsliced_bytes
+
+
+def test_compact_status_bounds_todos_only_project_asset_empty_intersection_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = "LOCAL_ONLY_TODO_BODY_MARKER"
+
+    def build_payload(body_len: int, *, include_top_frontier: bool) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "goal_id": "goal-todos-only",
+            "status": "active",
+            "project_asset": {
+                "agent_todos": {
+                    "open_count": 1,
+                    "items": [{"todo_id": "todo_1", "text": f"{marker}:{'x' * body_len}"}],
+                }
+            },
+        }
+        if include_top_frontier:
+            item["goal_frontier_projection"] = {
+                "schema_version": "goal_frontier_projection_v1",
+                "effective_action": "normal_run",
+                "debug_extra": "kept-or-compacted",
+            }
+        return {"ok": True, "attention_queue": {"items": [item]}}
+
+    real_call = projection_mod.effect_runtime_result
+    for include_top_frontier in (False, True):
+        wire_sizes: list[tuple[int, int]] = []
+        for body_len in (256, 32768):
+            raw = build_payload(body_len, include_top_frontier=include_top_frontier)
+            expected = real_call(
+                "status.agent_lane_projection.compact",
+                {
+                    "agent_id": "peer-a",
+                    "attention_queue": deepcopy(raw["attention_queue"]),
+                    "run_history": None,
+                    "agent_management_projection": None,
+                },
+            )
+            expected_payload = deepcopy(raw)
+            if isinstance(expected, dict) and expected.get("applied") and isinstance(expected.get("updates"), dict):
+                updates = expected["updates"]
+                if "attention_queue_items" in updates:
+                    expected_payload["attention_queue"]["items"] = updates["attention_queue_items"]
+                for key in ("run_history", "agent_management_projection", "agent_lane_status_payload_compaction"):
+                    if key in updates:
+                        expected_payload[key] = updates[key]
+
+            captured_io: list[tuple[str, str]] = []
+
+            def spy(action: str, params: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+                res = real_call(action, params, *args, **kwargs)
+                captured_io.append((json.dumps(params), json.dumps(res)))
+                return res
+
+            monkeypatch.setattr(projection_mod, "effect_runtime_result", spy)
+            compacted = deepcopy(raw)
+            projection_mod.compact_agent_lane_status_payload_for_display(compacted, agent_id="peer-a")
+            monkeypatch.setattr(projection_mod, "effect_runtime_result", real_call)
+
+            assert compacted == expected_payload
+            assert "__loopx_nonempty_asset__" not in compacted["attention_queue"]["items"][0]["project_asset"]
+            assert len(captured_io) == 1
+            req_json, res_json = captured_io[0]
+            assert marker not in req_json
+            assert marker not in res_json
+            wire_sizes.append((len(req_json), len(res_json)))
+
+        # Scaling local todo body 128x must not grow wire request or response bytes.
+        assert wire_sizes[0] == wire_sizes[1]

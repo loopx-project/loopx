@@ -165,20 +165,24 @@ def _slice_goal_channel_for_wire(channel: object) -> object:
     }
 
 
+_EMPTY_PROJECT_ASSET_WIRE_PLACEHOLDER_KEY = "__loopx_nonempty_asset__"
+
+
 def _slice_attention_queue_for_wire(
     queue: object,
-) -> tuple[object, list[tuple[frozenset[str] | None, frozenset[str] | None]] | None]:
+) -> tuple[object, list[tuple[frozenset[str] | None, frozenset[str] | None, bool]] | None]:
     if not isinstance(queue, dict) or not isinstance(queue.get("items"), list):
         return queue, None
     sliced_items: list[object] = []
-    sent_specs: list[tuple[frozenset[str] | None, frozenset[str] | None]] = []
+    sent_specs: list[tuple[frozenset[str] | None, frozenset[str] | None, bool]] = []
     for entry in queue["items"]:
         if not isinstance(entry, dict):
             sliced_items.append(entry)
-            sent_specs.append((None, None))
+            sent_specs.append((None, None, False))
             continue
         sliced_entry: dict[str, Any] = {}
         sent_asset_keys: frozenset[str] | None = None
+        used_asset_placeholder = False
         for key in _ATTENTION_ITEM_WIRE_KEYS:
             if key not in entry:
                 continue
@@ -195,11 +199,13 @@ def _slice_attention_queue_for_wire(
                     sliced_entry[key] = asset_slice
                     sent_asset_keys = frozenset(asset_slice)
                 else:
-                    sliced_entry[key] = value
+                    sliced_entry[key] = {_EMPTY_PROJECT_ASSET_WIRE_PLACEHOLDER_KEY: True}
+                    sent_asset_keys = frozenset()
+                    used_asset_placeholder = True
             else:
                 sliced_entry[key] = value
         sliced_items.append(sliced_entry)
-        sent_specs.append((frozenset(sliced_entry), sent_asset_keys))
+        sent_specs.append((frozenset(sliced_entry), sent_asset_keys, used_asset_placeholder))
     return {"items": sliced_items}, sent_specs
 
 
@@ -284,10 +290,10 @@ def compact_agent_lane_status_payload_for_display(
         if isinstance(raw_items, list):
             for idx, new_item in enumerate(updates["attention_queue_items"]):
                 if idx < len(raw_items) and isinstance(raw_items[idx], dict) and isinstance(new_item, dict):
-                    sent_keys, sent_asset_keys = (
+                    sent_keys, sent_asset_keys, used_asset_placeholder = (
                         sent_item_specs[idx]
                         if sent_item_specs is not None and idx < len(sent_item_specs)
-                        else (None, None)
+                        else (None, None, False)
                     )
                     if sent_keys is None:
                         raw_items[idx].clear()
@@ -315,6 +321,8 @@ def compact_agent_lane_status_payload_for_display(
                             else:
                                 merged_asset.pop(asset_key, None)
                         for asset_key, asset_value in new_asset.items():
+                            if used_asset_placeholder and asset_key == _EMPTY_PROJECT_ASSET_WIRE_PLACEHOLDER_KEY:
+                                continue
                             if asset_key not in sent_asset_keys:
                                 merged_asset[asset_key] = asset_value
                         raw_items[idx]["project_asset"] = merged_asset
