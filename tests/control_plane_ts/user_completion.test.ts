@@ -114,3 +114,62 @@ test("native Gate closure without a decision preserves requirements and grants n
   });
   assert.deepEqual(target, before);
 });
+
+test("approval clears covered terminal outcomes even when required_decision_scopes has no match", () => {
+  for (const priorOutcome of ["reject", "cancel"] as const) {
+    const prior = {schema_version: "todo_decision_scope_outcome_v0", decision_scope: scope,
+      outcome: priorOutcome, source_todo_id: "todo_prior_gate"};
+    const bare = {...target, required_decision_scopes: [], decision_scope_outcomes: [prior]};
+    const direct = planUserCompletion(gate, [bare, gate], "approve");
+    assert.deepEqual(direct.updates.decision_scope_outcomes, []);
+    assert.equal(direct.updates.status, "open");
+    assert.equal(direct.decision_scope_resolution, null);
+    assert.equal(direct.unblock_resume?.state, "resumed");
+
+    const broadGate = {...gate, todo_id: "todo_broad_gate",
+      decision_scope: {...scope, granularity: "goal", scope_key: "*"}};
+    const broad = planUserCompletion(broadGate, [bare, broadGate], "approve");
+    assert.deepEqual(broad.updates.decision_scope_outcomes, []);
+    assert.equal(broad.updates.status, "open");
+    assert.equal(broad.unblock_resume?.state, "resumed");
+
+    const action = {...gate, todo_id: "todo_other_action", task_class: "user_action", decision_scope: undefined};
+    const whileBlocked = planUserCompletion(gate, [bare, gate, action], "approve");
+    assert.equal(whileBlocked.unblock_resume?.state, "other_user_blockers_active");
+    assert.deepEqual(whileBlocked.updates.decision_scope_outcomes, []);
+    const afterGate = {...bare, ...whileBlocked.updates};
+    const afterAction = planUserCompletion(action, [afterGate, action], null);
+    assert.equal(afterAction.unblock_resume?.state, "resumed");
+    assert.equal(afterAction.updates.status, "open");
+  }
+
+  const covered = {schema_version: "todo_decision_scope_outcome_v0", decision_scope: scope,
+    outcome: "reject", source_todo_id: "todo_prior_scope"};
+  const independent = {schema_version: "todo_decision_scope_outcome_v0", decision_scope: other,
+    outcome: "reject", source_todo_id: "todo_prior_other"};
+  const mixed = {...target, required_decision_scopes: [other], decision_scope_outcomes: [covered, independent]};
+  const partial = planUserCompletion(gate, [mixed, gate], "approve");
+  assert.equal(partial.decision_scope_resolution, null);
+  assert.equal(partial.unblock_resume?.state, "decision_requirements_remaining");
+  assert.deepEqual(partial.updates.decision_scope_outcomes, [independent]);
+  const otherGate = {...gate, todo_id: "todo_other_gate", decision_scope: other};
+  const final = planUserCompletion(otherGate, [{...mixed, ...partial.updates}, otherGate], "approve");
+  assert.deepEqual(final.updates.required_decision_scopes, []);
+  assert.deepEqual(final.updates.decision_scope_outcomes, []);
+  assert.equal(final.unblock_resume?.state, "resumed");
+
+  const openWithStale = {...target, status: "open", required_decision_scopes: [], decision_scope_outcomes: [covered]};
+  const clearedOpen = planUserCompletion(gate, [openWithStale, gate], "approve");
+  assert.equal(clearedOpen.unblock_resume?.state, "target_not_blocked");
+  assert.deepEqual(clearedOpen.updates, {decision_scope_outcomes: []});
+
+  const blockerWithStale = {...target, task_class: "blocker", required_decision_scopes: [], decision_scope_outcomes: [covered]};
+  const clearedBlocker = planUserCompletion(gate, [blockerWithStale, gate], "approve");
+  assert.equal(clearedBlocker.unblock_resume?.state, "explicit_blocker_repair_required");
+  assert.deepEqual(clearedBlocker.updates, {decision_scope_outcomes: []});
+
+  const unrelatedGate = {...gate, todo_id: "todo_unrelated_gate", decision_scope: other};
+  const untouched = planUserCompletion(unrelatedGate, [openWithStale, unrelatedGate], "approve");
+  assert.equal(untouched.unblock_resume?.state, "target_not_blocked");
+  assert.deepEqual(untouched.updates, {});
+});
