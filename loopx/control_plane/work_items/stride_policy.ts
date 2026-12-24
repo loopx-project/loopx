@@ -164,7 +164,8 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
   const compact = input.schema_version === COMPACT_STRIDE_DECISION_SCHEMA;
   if (historical && input.axis_reasons === undefined) return normalizeHistoricalStrideDecision(input, bounded);
   exactFields(input, ["schema_version", "strategy_version", "reference_context_id", "reference_obligation_id", "basis",
-    "axes", ...(historical ? ["axis_reasons"] : ["action", "meta_goal"]), "next_probe", "previous_review", "explore_review"], "stride_decision");
+    "axes", ...(historical ? ["axis_reasons"] : ["action", "meta_goal"]), "next_probe", "previous_review", "explore_review",
+    ...(!historical ? ["comparison_review"] : [])], "stride_decision");
   const strategyVersion = compact && input.strategy_version === undefined
     ? LIVE_STRIDE_STRATEGY
     : input.strategy_version;
@@ -267,6 +268,29 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
       (output.explore_review as JsonObject).selected_candidate = candidate;
       usage["stride_decision.explore_review.selected_candidate"] = JSON.stringify(candidate).length;
     }
+  }
+  if (input.comparison_review != null) {
+    const review = requireJsonObject(input.comparison_review, "stride_decision.comparison_review");
+    exactFields(review, ["disposition", "surfaces", "reason"], "comparison_review");
+    requireStringLiteral(review.disposition, decisionSchema.comparison_dispositions, "comparison_review.disposition");
+    if (!Array.isArray(review.surfaces) || review.surfaces.length > decisionSchema.comparison_surface_limit) {
+      throw new EffectRuntimeRequestError(
+        `comparison_review.surfaces accepts at most ${decisionSchema.comparison_surface_limit} repeated surfaces`,
+      );
+    }
+    const surfaces: string[] = [];
+    for (const item of review.surfaces) {
+      const normalized = requireNonEmptyString(item, "comparison_review.surfaces[]");
+      if (surfaces.includes(normalized)) {
+        throw new EffectRuntimeRequestError("comparison_review.surfaces must not contain duplicates");
+      }
+      surfaces.push(normalized);
+    }
+    const reason = checked("comparison_review.reason", review.reason, decisionSchema.comparison_reason_limit);
+    output.comparison_review = {disposition: review.disposition, surfaces, reason};
+    usage["stride_decision.comparison_review.disposition"] = String(review.disposition).length;
+    usage["stride_decision.comparison_review.surfaces"] = surfaces.join("").length;
+    usage["stride_decision.comparison_review.reason"] = reason.length;
   }
   return [output, usage];
 }
@@ -381,6 +405,15 @@ type ReviewFollowthrough = {
   observedTodoIds: Set<string>;
   todoIdsByRef: Map<string, Set<string>>;
 };
+
+function repeatedComparisonSurfaces(context: JsonObject): JsonObject[] {
+  const comparison = jsonObject(context.work_comparison);
+  const rows = Array.isArray(comparison?.repeated_surfaces) ? comparison.repeated_surfaces : [];
+  return rows
+    .map(jsonObject)
+    .filter((row): row is JsonObject => row !== null && typeof row.surface === "string" && row.surface.trim().length > 0)
+    .slice(0, decisionSchema.comparison_surface_limit);
+}
 
 function reviewFollowthrough(context: JsonObject, continuingTodo?: unknown): ReviewFollowthrough {
   const follow = jsonObject(context.decision_followthrough);
@@ -500,48 +533,75 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
   const basis = context.explore_basis as JsonObject | undefined;
   const explore = decision.explore_review as JsonObject | undefined;
   if (!basis) {
-    if (!explore) return null;
-    const emptyRefs = Array.isArray(explore.considered_refs) && explore.considered_refs.length === 0;
-    const noPages = !Array.isArray(explore.result_pages) || explore.result_pages.length === 0;
-    return explore.revision === null
-      && (explore.disposition === "no_applicable_evidence" || explore.disposition === "unavailable")
-      && emptyRefs && noPages && explore.selected_candidate == null
-      ? null
-      : "Explore review requires a delivered scoped basis.";
-  }
-  if (!explore || explore.revision !== basis.revision) return "Explore review requires the delivered evidence revision.";
-  const considered = explore.considered_refs as string[];
-  if (basis.availability === "unavailable") {
-    return explore.disposition !== "unavailable" || considered.length ? "Unavailable Explore evidence must remain unknown." : null;
-  }
-  if (explore.disposition === "unavailable") return "Available Explore evidence cannot be declared unreadable.";
-  const allowed = new Set((basis.finding_refs as JsonObject[]).map(row => row.finding_id));
-  const candidates = comparisonCandidates(basis.comparison_candidates);
-  for (const card of candidates) for (const outcome of card.outcomes as JsonObject[]) allowed.add(outcome.finding_id);
-  const deliveredPages = Array.isArray(context.explore_result_pages) ? context.explore_result_pages as JsonObject[] : [];
-  for (const page of (explore.result_pages ?? []) as JsonObject[]) {
-    const resolved = deliveredPages.find(row => row.revision === page.revision &&
-      row.offset === page.offset && row.limit === page.limit && row.todo_id === page.todo_id);
-    if (!resolved || page.todo_id === undefined && page.revision !== (basis.result_page as JsonObject | null)?.revision) {
-      return page.todo_id === undefined
-        ? "Explore result pages require current source replay; reread global pages under the original Turn."
-        : "Explore task result pages require current source replay; reread scoped pages under the original Turn.";
+    if (explore) {
+      const emptyRefs = Array.isArray(explore.considered_refs) && explore.considered_refs.length === 0;
+      const noPages = !Array.isArray(explore.result_pages) || explore.result_pages.length === 0;
+      if (!(explore.revision === null
+        && (explore.disposition === "no_applicable_evidence" || explore.disposition === "unavailable")
+        && emptyRefs && noPages && explore.selected_candidate == null)) {
+        return "Explore review requires a delivered scoped basis.";
+      }
     }
-    for (const ref of resolved.finding_refs as string[]) allowed.add(ref);
-    candidates.push(...comparisonCandidates(resolved.comparison_candidates));
+  } else {
+    if (!explore || explore.revision !== basis.revision) return "Explore review requires the delivered evidence revision.";
+    const considered = explore.considered_refs as string[];
+    if (basis.availability === "unavailable") {
+      if (explore.disposition !== "unavailable" || considered.length) {
+        return "Unavailable Explore evidence must remain unknown.";
+      }
+    } else {
+      if (explore.disposition === "unavailable") return "Available Explore evidence cannot be declared unreadable.";
+      const allowed = new Set((basis.finding_refs as JsonObject[]).map(row => row.finding_id));
+      const candidates = comparisonCandidates(basis.comparison_candidates);
+      for (const card of candidates) for (const outcome of card.outcomes as JsonObject[]) allowed.add(outcome.finding_id);
+      const deliveredPages = Array.isArray(context.explore_result_pages) ? context.explore_result_pages as JsonObject[] : [];
+      for (const page of (explore.result_pages ?? []) as JsonObject[]) {
+        const resolved = deliveredPages.find(row => row.revision === page.revision &&
+          row.offset === page.offset && row.limit === page.limit && row.todo_id === page.todo_id);
+        if (!resolved || page.todo_id === undefined && page.revision !== (basis.result_page as JsonObject | null)?.revision) {
+          return page.todo_id === undefined
+            ? "Explore result pages require current source replay; reread global pages under the original Turn."
+            : "Explore task result pages require current source replay; reread scoped pages under the original Turn.";
+        }
+        for (const ref of resolved.finding_refs as string[]) allowed.add(ref);
+        candidates.push(...comparisonCandidates(resolved.comparison_candidates));
+      }
+      if (considered.some(ref => !allowed.has(ref))) return "Explore review cites an undelivered or foreign finding.";
+      if (explore.selected_candidate != null) {
+        const selected = selectedCandidate(explore.selected_candidate);
+        if (!candidates.some(card => card.todo_id === selected.todo_id && (card.outcomes as JsonObject[]).some(outcome =>
+          ["node_id", "finding_id", "source_sha256"].every(key => outcome[key] === selected[key])))) {
+          return "Selected candidate requires the current Todo's explicit link to the exact scoped result; reread changed sources.";
+        }
+        // The existing Vision Todo plan and followthrough owner retain execution
+        // lineage. This optional claim cannot invent work or grant its admission.
+        if (!Array.isArray(todoDelta) || !todoDelta.includes(`retain:${selected.todo_id}`)) {
+          return "Selected candidate must be retained as the same existing Todo in agent_vision.todo_delta.";
+        }
+      }
+    }
   }
-  if (considered.some(ref => !allowed.has(ref))) return "Explore review cites an undelivered or foreign finding.";
-  if (explore.selected_candidate != null) {
-    const selected = selectedCandidate(explore.selected_candidate);
-    if (!candidates.some(card => card.todo_id === selected.todo_id && (card.outcomes as JsonObject[]).some(outcome =>
-      ["node_id", "finding_id", "source_sha256"].every(key => outcome[key] === selected[key])))) {
-      return "Selected candidate requires the current Todo's explicit link to the exact scoped result; reread changed sources.";
+  const repeated = repeatedComparisonSurfaces(context);
+  const comparisonReview = jsonObject(decision.comparison_review);
+  if (!repeated.length) {
+    if (comparisonReview !== null) {
+      const emptySurfaces = Array.isArray(comparisonReview.surfaces) && comparisonReview.surfaces.length === 0;
+      if (!(comparisonReview.disposition === "unrelated" && emptySurfaces)) {
+        return "Comparison review requires projected repeated surfaces.";
+      }
     }
-    // The existing Vision Todo plan and followthrough owner retain execution
-    // lineage. This optional claim cannot invent work or grant its admission.
-    if (!Array.isArray(todoDelta) || !todoDelta.includes(`retain:${selected.todo_id}`)) {
-      return "Selected candidate must be retained as the same existing Todo in agent_vision.todo_delta.";
-    }
+    return null;
+  }
+  if (comparisonReview === null) {
+    return "Comparison review is required when work_comparison projects repeated surfaces.";
+  }
+  const allowedSurfaces = new Set(repeated.map(row => String(row.surface)));
+  const citedSurfaces = Array.isArray(comparisonReview.surfaces) ? comparisonReview.surfaces.map(String) : [];
+  if (!citedSurfaces.length || citedSurfaces.some(surface => !allowedSurfaces.has(surface))) {
+    return "Comparison review must cite projected repeated surfaces.";
+  }
+  if (String(comparisonReview.reason ?? "").trim().startsWith("Example only:")) {
+    return "Comparison review reason must replace the example placeholder with your actual assessment.";
   }
   return null;
 }
@@ -561,6 +621,7 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     .filter((ref): ref is string => ref !== null)
     .slice(0, STRIDE_REVIEW_REFERENCE_LIMIT);
   const basis = context.explore_basis as JsonObject | undefined;
+  const repeated = repeatedComparisonSurfaces(context);
   const openMetaGoals = Array.isArray(context.todo_meta_goals) ? context.todo_meta_goals.flatMap(row => {
     const goal = jsonObject(jsonObject(row)?.meta_goal);
     return goal !== null && goal.resolution === undefined ? [goal] : [];
@@ -593,6 +654,11 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
       : "Example only: inspect subsequent work and evidence; unknowns are valid only when no bound-Todo history is available."};
   if (basis) example.explore_review = {revision: basis.revision, disposition: basis.availability === "unavailable" ? "unavailable" : "deferred",
     considered_refs: [], reason: "Example only: inspect applicable findings, counterexamples and alternatives, then replace."};
+  if (repeated.length) example.comparison_review = {
+    disposition: "unrelated",
+    surfaces: [String(repeated[0].surface)],
+    reason: "Example only: state why repeated edits are unrelated, or name the shared mechanism and distinguishing check.",
+  };
   const compactExample: JsonObject = {schema_version: COMPACT_STRIDE_DECISION_SCHEMA,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
@@ -602,8 +668,10 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     next_probe: contrast ?? {scope: "One decisive check.", minimum_evidence: "Verified outcome and failure evidence."}};
   if (previous) compactExample.previous_review = example.previous_review;
   if (basis) compactExample.explore_review = example.explore_review;
+  if (repeated.length) compactExample.comparison_review = example.comparison_review;
   const compactRequiredFields = ["schema_version", "reference_context_id", "reference_obligation_id",
-    "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : [])];
+    "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : []),
+    ...(repeated.length ? ["comparison_review"] : [])];
   return {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     compact_schema: COMPACT_STRIDE_DECISION_SCHEMA,
     compact_authoring: {schema_version: COMPACT_STRIDE_DECISION_SCHEMA,
@@ -614,7 +682,8 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     axis_names: decisionSchema.axis_names, actions: decisionSchema.actions,
     basis_options: decisionSchema.basis_options,
     required_fields: ["schema_version", "strategy_version", "reference_context_id", "reference_obligation_id",
-      "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : [])],
+      "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : []),
+      ...(repeated.length ? ["comparison_review"] : [])],
     axis_plan_limit: decisionSchema.axis_plan_limit,
     axis_reason_limit: decisionSchema.axis_reason_limit, probe_field_limits: STRIDE_PROBE_LIMITS,
     decision_value_review: {...decisionValueReview},
@@ -645,6 +714,10 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     ...(follow ? {decision_followthrough: follow} : {}),
     previous_review_options: {adoption: decisionSchema.adoption_options, information_gain: decisionSchema.information_options, goal_gain: decisionSchema.gain_options},
     explore_basis: context.explore_basis ?? null, explore_dispositions: decisionSchema.explore_dispositions,
+    ...(repeated.length ? {
+      repeated_surfaces: repeated,
+      comparison_dispositions: decisionSchema.comparison_dispositions,
+    } : {}),
     ...(basis?.harness_enabled === true ? {
       selected_candidate_option: {
         attachment: "explore_review.selected_candidate",
@@ -661,6 +734,10 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
       "Grow consolidates work/validation into one deliverable; switch names reference method and mechanism change; verify resolves grow-or-switch. " +
       "Apply via Todo commands, record verified IDs in todo_delta, retain unfinished work (retain:<todo_id>), optional meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. " +
       "Next work executes the plan; keep review interval, dependencies, authority and settlement boundaries. " +
-      "Omit previous_review when stride_control.previous_decision_ref is null; else review from post-decision evidence (decision_followthrough or scoped history). If bound-Todo followthrough exists, cite at least one canonical subsequent evidence_ref and classify at least one review axis from it; leave only unsupported axes unknown. All three unknowns are valid only when no attributable bound-Todo history exists. When stride_control.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable (null revision, no citations); else review Explore sources. review_reference_limit applies per list; unread stays unknown; examples are syntax only; claims grant no authority; due reviews cannot be bypassed.",
+      "Omit previous_review when stride_control.previous_decision_ref is null; else review from post-decision evidence (decision_followthrough or scoped history). If bound-Todo followthrough exists, cite at least one canonical subsequent evidence_ref and classify at least one review axis from it; leave only unsupported axes unknown. All three unknowns are valid only when no attributable bound-Todo history exists. When stride_control.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable (null revision, no citations); else review Explore sources. " +
+      (repeated.length
+        ? "When stride_control.repeated_surfaces is non-empty, include comparison_review citing projected surface(s) and stating why repeated edits are unrelated or naming the shared mechanism and distinguishing check. "
+        : "") +
+      "review_reference_limit applies per list; unread stays unknown; examples are syntax only; claims grant no authority; due reviews cannot be bypassed.",
   };
 }

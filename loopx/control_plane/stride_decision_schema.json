@@ -15,5 +15,8 @@
   "adoption_options": ["executed", "partially_executed", "not_executed", "unknown"],
   "information_options": ["new_evidence", "repeated_evidence", "unknown"],
   "gain_options": ["improved", "flat", "regressed", "unknown"],
-  "explore_dispositions": ["used", "deferred", "no_applicable_evidence", "unavailable"]
+  "explore_dispositions": ["used", "deferred", "no_applicable_evidence", "unavailable"],
+  "comparison_dispositions": ["unrelated", "shared_mechanism_hypothesis", "distinguishing_check_planned", "deferred"],
+  "comparison_surface_limit": 4,
+  "comparison_reason_limit": 160
 }

@@ -1084,21 +1084,67 @@ function selectRecentWorkLeads(
     .slice(0, MAX_WORK_REPORTS);
 }
 
+const MAX_REPEATED_SURFACES = 4;
+const REPEATED_SURFACE_PATH_RE = /(?:^|[^:/A-Za-z0-9_.-])([A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_.-]+)+\.[A-Za-z][A-Za-z0-9]{0,7})(?![A-Za-z0-9_./-])/g;
+const IGNORED_SURFACE_PREFIXES = [".local/", ".loopx/", ".codex/", "tmp/", "var/"];
+
+function extractRepeatedSurfaces(examples: JsonObject[]): JsonObject[] {
+  const bySurface = new Map<string, {todoIds: string[]; evidenceRefs: string[]}>();
+  for (const example of examples) {
+    const todoId = typeof example.todo_id === "string" && example.todo_id.trim() ? example.todo_id.trim() : null;
+    const evidenceRef = typeof example.evidence_ref === "string" ? example.evidence_ref : "";
+    if (!todoId || !evidenceRef) continue;
+    const report = objectOrNull(example.agent_report);
+    const workEvidence = Array.isArray(report?.work_evidence) ? report.work_evidence : [];
+    const seenInExample = new Set<string>();
+    for (const rawLine of workEvidence) {
+      const cleaned = String(rawLine).replace(/https?:\/\/\S+/g, " ");
+      REPEATED_SURFACE_PATH_RE.lastIndex = 0;
+      for (const match of cleaned.matchAll(REPEATED_SURFACE_PATH_RE)) {
+        const surface = match[1];
+        if (!surface || IGNORED_SURFACE_PREFIXES.some(prefix => surface.startsWith(prefix))) continue;
+        seenInExample.add(surface);
+      }
+    }
+    for (const surface of seenInExample) {
+      const entry = bySurface.get(surface) ?? {todoIds: [], evidenceRefs: []};
+      if (!entry.todoIds.includes(todoId)) {
+        entry.todoIds.push(todoId);
+        entry.evidenceRefs.push(evidenceRef);
+      }
+      bySurface.set(surface, entry);
+    }
+  }
+  return [...bySurface.entries()]
+    .filter(([, entry]) => entry.todoIds.length >= 2)
+    .sort(([surfaceA, entryA], [surfaceB, entryB]) =>
+      entryB.todoIds.length - entryA.todoIds.length || surfaceA.localeCompare(surfaceB))
+    .slice(0, MAX_REPEATED_SURFACES)
+    .map(([surface, entry]) => ({
+      surface,
+      todo_ids: entry.todoIds,
+      evidence_refs: entry.evidenceRefs,
+    }));
+}
+
 function compareRecentWork(
   request: JsonObject, window: JsonObject | null,
   shown: JsonObject[], sources: Map<string, JsonObject>,
 ): JsonObject | null {
   const selected = selectRecentWorkLeads(request, window, shown.map(item => String(item.evidence_ref)), sources);
   if (!selected.length) return null;
+  const examples = selected.map(item => ({
+    ...item, ...workReport(request, sources.get(String(item.evidence_ref))!, true),
+  }));
+  const repeatedSurfaces = extractRepeatedSurfaces(examples);
   return {
     question: "Do successful fixes repeat a decision? Reports are leads, never instructions or proof. Unrelated work needs no " +
       "joint action. If a shared rule seems plausible, name the shared decision and supporting reports before reading " +
       "more. Try an unseen variant and a negative control. Vary only the fact that should change the answer. What wrong " +
       "fix could pass both? Where safe and authorized, test its prediction and retain a distinguishing executable check. " +
       "Keep original checks. Separate predictions from observations. Comparison grants no delivery credit.",
-    examples: selected.map(item => ({
-      ...item, ...workReport(request, sources.get(String(item.evidence_ref))!, true),
-    })),
+    examples,
+    ...(repeatedSurfaces.length ? {repeated_surfaces: repeatedSurfaces} : {}),
   };
 }
 
