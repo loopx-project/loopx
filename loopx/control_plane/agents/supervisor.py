@@ -87,7 +87,7 @@ def _slice_attention_queue(
     if not isinstance(attention_queue, Mapping):
         return None
     raw_items = attention_queue.get("items")
-    if not isinstance(raw_items, list):
+    if not isinstance(raw_items, (list, tuple)):
         return {}
     sliced_items: list[dict[str, Any]] = []
     for item in raw_items:
@@ -141,7 +141,7 @@ def _peer_alert_status_slice(status_payload: Mapping[str, Any]) -> dict[str, Any
     if not isinstance(projection, Mapping):
         return {}
     agents = projection.get("agents")
-    if not isinstance(agents, list):
+    if not isinstance(agents, (list, tuple)):
         return {"agent_management_projection": {}}
     compact_agents = [
         {

@@ -113,3 +113,83 @@ def test_supervisor_policy_wire_slices_omit_unrelated_goal_attention_and_run_fie
     assert obs_items[0]["goal_id"] == "goal-a"
     assert "huge_blob" not in obs_items[0]
     assert obs_items[0]["project_asset"] == {"user_todos": {"open": 2}}
+
+
+def test_supervisor_policy_preserves_tuple_backed_status_rows() -> None:
+    goal = {
+        "id": "goal-tuple",
+        "coordination": {
+            "registered_agents": ["sup-a", "peer-1"],
+            "supervisor": {
+                "enabled": True,
+                "agent_id": "sup-a",
+                "supervises": ["peer-1"],
+            },
+        },
+    }
+    sup = supervisor.peer_supervisor_for_goal(goal)
+    assert sup is not None
+
+    attention_item = {
+        "goal_id": "goal-tuple",
+        "status": "blocked",
+        "user_todos": {"open_count": 2},
+        "project_asset": {"user_todos": {"open_count": 2}},
+    }
+    peer_agent = {"agent_id": "peer-1", "stale_claim_hint": True}
+
+    list_status = {
+        "ok": True,
+        "attention_queue": {"items": [attention_item]},
+        "agent_management_projection": {"agents": [peer_agent]},
+    }
+    tuple_status = {
+        "ok": True,
+        "attention_queue": {"items": (attention_item,)},
+        "agent_management_projection": {"agents": (peer_agent,)},
+    }
+
+    list_obs = supervisor.build_supervisor_observation_packet(
+        goal_id="goal-tuple",
+        supervisor=sup,
+        status_payload=list_status,
+        evidence_logs={},
+    )
+    tuple_obs = supervisor.build_supervisor_observation_packet(
+        goal_id="goal-tuple",
+        supervisor=sup,
+        status_payload=tuple_status,
+        evidence_logs={},
+    )
+    assert tuple_obs["goal"] == list_obs["goal"]
+    assert tuple_obs["goal"]["status"] == "blocked"
+    assert tuple_obs["goal"]["user_open_count"] == 2
+
+    list_alerts = supervisor.project_supervised_peer_alerts(
+        goal=goal,
+        current_agent_id="sup-a",
+        status_payload=list_status,
+        latest_runs=[],
+    )
+    tuple_alerts = supervisor.project_supervised_peer_alerts(
+        goal=goal,
+        current_agent_id="sup-a",
+        status_payload=tuple_status,
+        latest_runs=(),
+    )
+    assert tuple_alerts == list_alerts
+    assert tuple_alerts["alert_count"] == 1
+    assert tuple_alerts["alerts"][0]["reason_code"] == "peer_stale_claim"
+
+    empty_status = {
+        "ok": True,
+        "attention_queue": {"items": ()},
+        "agent_management_projection": {"agents": ()},
+    }
+    empty_alerts = supervisor.project_supervised_peer_alerts(
+        goal=goal,
+        current_agent_id="sup-a",
+        status_payload=empty_status,
+        latest_runs=(),
+    )
+    assert empty_alerts is None
