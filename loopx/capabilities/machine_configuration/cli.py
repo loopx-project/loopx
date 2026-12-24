@@ -15,8 +15,10 @@ from .contract import (
     remove_machine_configuration_namespace,
 )
 from .store import (
+    MAX_MACHINE_CONFIG_INPUT_BYTES,
     configure_machine_configuration,
     inspect_machine_configuration,
+    read_bounded_machine_config_json,
     read_machine_configuration,
     read_stored_machine_configuration,
     rollback_machine_configuration,
@@ -25,12 +27,16 @@ from .store import (
 
 def _load_json_object(path_text: str) -> dict[str, Any]:
     if path_text == "-":
-        payload = json.loads(sys.stdin.read())
-    else:
-        payload = json.loads(Path(path_text).expanduser().read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"{path_text} must contain a JSON object")
-    return payload
+        raw = sys.stdin.read(MAX_MACHINE_CONFIG_INPUT_BYTES + 1)
+        if len(raw.encode("utf-8")) > MAX_MACHINE_CONFIG_INPUT_BYTES:
+            raise ValueError(
+                f"stdin exceeds maximum size ({MAX_MACHINE_CONFIG_INPUT_BYTES} bytes)"
+            )
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError(f"{path_text} must contain a JSON object")
+        return payload
+    return read_bounded_machine_config_json(Path(path_text))
 
 
 def _render(payload: dict[str, object]) -> str:

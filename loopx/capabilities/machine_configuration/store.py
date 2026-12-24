@@ -1,28 +1,32 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ...file_lock import exclusive_file_lock
-from ...registry import atomic_write_json, read_json
+from ...file_lock import exclusive_file_lock, write_json_atomic
+from ...registry import atomic_write_json
 from ...configuration_transaction import (
     CONFIGURATION_REVISION_MISSING,
     build_configuration_update_plan,
     configuration_payload_revision,
     require_expected_configuration_plan_revision,
 )
+from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
+from ...control_plane.runtime.private_permissions import protect_private_path
 from .contract import (
     MachineConfigurationRegistry,
     machine_configuration_revision,
     normalize_machine_configuration,
     project_machine_configuration,
 )
-from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 
 
 MACHINE_CONFIGURATION_UPDATE_PLAN_SCHEMA = "machine_configuration_update_plan_v0"
@@ -36,7 +40,264 @@ MACHINE_CONFIGURATION_ROLLBACK_RECEIPT_SCHEMA = (
 
 _MISSING_REVISION = CONFIGURATION_REVISION_MISSING
 _TRANSACTION_ID_RE = re.compile(r"^machine_configuration_[0-9a-f]{24}$")
+MAX_MACHINE_CONFIGURATION_BYTES = 1024 * 1024
+MAX_MACHINE_CONFIG_INPUT_BYTES = 1024 * 1024
 JsonWriter = Callable[[Path, dict[str, Any]], None]
+
+
+def _supports_dir_fd_nofollow() -> bool:
+    return (
+        os.open in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+    )
+
+
+def _relative_parts(root: Path, path: Path, *, label: str) -> tuple[str, ...]:
+    if "\x00" in str(root) or "\x00" in str(path):
+        raise ValueError(f"{label} path contains a NUL byte")
+    try:
+        rel = path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes runtime root") from exc
+    parts = rel.parts
+    if any(part in {"", ".", ".."} or "\x00" in part for part in parts):
+        raise ValueError(f"{label} path contains an invalid component")
+    return parts
+
+
+def _open_directory_chain_fd(
+    root: Path,
+    dir_parts: tuple[str, ...],
+    *,
+    create: bool,
+    missing_ok: bool,
+    label: str,
+) -> int | None:
+    dir_flag = getattr(os, "O_DIRECTORY", 0)
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if create and not root.exists():
+        root.mkdir(parents=True, exist_ok=True)
+    try:
+        parent_fd = os.open(root, os.O_RDONLY | dir_flag)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} root must be a directory") from exc
+    try:
+        for part in dir_parts:
+            try:
+                child_fd = os.open(
+                    part, os.O_RDONLY | dir_flag | no_follow, dir_fd=parent_fd
+                )
+            except FileNotFoundError:
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=parent_fd)
+                    except FileExistsError:
+                        pass
+                    try:
+                        child_fd = os.open(
+                            part, os.O_RDONLY | dir_flag | no_follow, dir_fd=parent_fd
+                        )
+                    except OSError as exc:
+                        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                            raise ValueError(
+                                f"{label} directory must not be a symlink or non-directory"
+                            ) from exc
+                        raise
+                elif missing_ok:
+                    os.close(parent_fd)
+                    return None
+                else:
+                    raise
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    raise ValueError(
+                        f"{label} directory must not be a symlink or non-directory"
+                    ) from exc
+                raise
+            os.close(parent_fd)
+            parent_fd = child_fd
+        return parent_fd
+    except BaseException:
+        os.close(parent_fd)
+        raise
+
+
+def _ensure_unlinked_dir_chain(
+    root: Path, directory: Path, *, create: bool, label: str
+) -> Path:
+    parts = _relative_parts(root, directory, label=label)
+    if _supports_dir_fd_nofollow():
+        dir_fd = _open_directory_chain_fd(
+            root, parts, create=create, missing_ok=not create, label=label
+        )
+        if dir_fd is not None:
+            os.close(dir_fd)
+        target = root.joinpath(*parts) if parts else root
+        if create and parts:
+            current = root
+            for part in parts:
+                current = current / part
+                protect_private_path(current, directory=True)
+        return target
+
+    if create and not root.exists():
+        root.mkdir(parents=True, exist_ok=True)
+    elif not root.exists():
+        return root.joinpath(*parts) if parts else root
+    current = root
+    for part in parts:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            if not create:
+                return root.joinpath(*parts)
+            current.mkdir(mode=0o700, exist_ok=True)
+            st = os.lstat(current)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{label} directory must not be a symlink")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{label} directory must not be a non-directory")
+        if create:
+            protect_private_path(current, directory=True)
+    return current
+
+
+def _ensure_unlinked_regular_leaf(path: Path, *, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{label} must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+
+
+def _read_bounded_regular_bytes(
+    root: Path | None,
+    path: Path,
+    *,
+    max_bytes: int,
+    missing_ok: bool,
+    label: str,
+) -> bytes | None:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    non_block = getattr(os, "O_NONBLOCK", 0)
+    open_flags = os.O_RDONLY | non_block | no_follow
+
+    if root is not None and _supports_dir_fd_nofollow():
+        parts = _relative_parts(root, path, label=label)
+        if not parts:
+            raise ValueError(f"{label} must be inside runtime root")
+        parent_fd = _open_directory_chain_fd(
+            root, parts[:-1], create=False, missing_ok=missing_ok, label=label
+        )
+        if parent_fd is None:
+            return None
+        try:
+            try:
+                fd = os.open(parts[-1], open_flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                if missing_ok:
+                    return None
+                raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"{label} must not be a symlink") from exc
+                raise
+        finally:
+            os.close(parent_fd)
+    else:
+        if root is not None:
+            parts = _relative_parts(root, path, label=label)
+            if not parts:
+                raise ValueError(f"{label} must be inside runtime root")
+            _ensure_unlinked_dir_chain(
+                root, root.joinpath(*parts[:-1]), create=False, label=label
+            )
+        _ensure_unlinked_regular_leaf(path, label=label)
+        try:
+            fd = os.open(path, open_flags)
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"{label} must not be a symlink") from exc
+            raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"{label} exceeds maximum size ({st.st_size} > {max_bytes} bytes)"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+    return raw
+
+
+def _unlink_regular_under_root(root: Path, path: Path, *, label: str) -> None:
+    parts = _relative_parts(root, path, label=label)
+    if not parts:
+        raise ValueError(f"{label} must be inside runtime root")
+    if _supports_dir_fd_nofollow() and os.unlink in os.supports_dir_fd:
+        parent_fd = _open_directory_chain_fd(
+            root, parts[:-1], create=False, missing_ok=True, label=label
+        )
+        if parent_fd is None:
+            return
+        try:
+            if os.lstat in os.supports_dir_fd:
+                try:
+                    st = os.lstat(parts[-1], dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"{label} must not be a symlink")
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"{label} must be a regular file")
+            try:
+                os.unlink(parts[-1], dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+        finally:
+            os.close(parent_fd)
+        return
+    _ensure_unlinked_dir_chain(root, root.joinpath(*parts[:-1]), create=False, label=label)
+    _ensure_unlinked_regular_leaf(path, label=label)
+    path.unlink(missing_ok=True)
+
+
+def read_bounded_machine_config_json(
+    path: Path, *, max_bytes: int | None = None
+) -> dict[str, Any]:
+    """Read a JSON object from a local config input file without following symlinks or blocking on FIFOs."""
+    limit = MAX_MACHINE_CONFIG_INPUT_BYTES if max_bytes is None else max_bytes
+    target = Path(path).expanduser()
+    raw = _read_bounded_regular_bytes(
+        None, target, max_bytes=limit, missing_ok=False, label="machine configuration input"
+    )
+    assert raw is not None
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return payload
 
 
 def _digest(value: object) -> str:
@@ -94,27 +355,103 @@ def _new_rollback_id() -> str:
 
 
 def _secure_write(
-    path: Path, payload: dict[str, Any], *, writer: JsonWriter = atomic_write_json
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    writer: JsonWriter = atomic_write_json,
+    runtime_root: Path | None = None,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
+    if runtime_root is not None:
+        _ensure_unlinked_dir_chain(
+            _runtime_root(runtime_root),
+            path.parent,
+            create=True,
+            label="machine configuration",
+        )
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        protect_private_path(path.parent, directory=True)
+    _ensure_unlinked_regular_leaf(path, label="machine configuration")
+    if writer is atomic_write_json:
+        write_json_atomic(
+            path,
+            payload,
+            mode=0o600,
+            directory_mode=0o700,
+            indent=2,
+            sort_keys=True,
+        )
+        protect_private_path(path)
+        return
     writer(path, payload)
-    path.chmod(0o600)
+    _ensure_unlinked_regular_leaf(path, label="machine configuration")
+    protect_private_path(path)
 
 
 def read_machine_configuration(
     runtime_root: Path, *, registry: MachineConfigurationRegistry,
     namespace_ids: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
-    path = machine_configuration_store_path(runtime_root)
-    if not path.is_file():
-        if path.exists() or path.is_symlink():
-            raise ValueError("machine configuration must be a readable file")
+    root = _runtime_root(runtime_root)
+    path = machine_configuration_store_path(root)
+    raw = _read_bounded_regular_bytes(
+        root,
+        path,
+        max_bytes=MAX_MACHINE_CONFIGURATION_BYTES,
+        missing_ok=True,
+        label="machine configuration",
+    )
+    if raw is None:
         return None
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("machine_configuration must be an object")
     normalized: dict[str, Any] = normalize_machine_configuration(
-        read_json(path), registry=registry, namespace_ids=namespace_ids,
+        payload, registry=registry, namespace_ids=namespace_ids,
     )
     return normalized
+
+
+def _read_backup_witness_bytes(root: Path, path: Path) -> bytes | None:
+    """Read raw machine configuration bytes for backup witnessing.
+
+    Preserves qualified local aliases (an internal symlink resolving to a
+    bounded regular file inside `runtime_root`) while failing closed on
+    symlinked directories, broken symlinks, symlinks escaping `runtime_root`,
+    non-regular files (directories/FIFOs), and oversized payloads.
+    """
+    _ensure_unlinked_dir_chain(
+        root, path.parent, create=False, label="machine configuration"
+    )
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            resolved = path.resolve(strict=True)
+        except FileNotFoundError:
+            raise ValueError(
+                "machine configuration source is a broken symbolic link"
+            ) from None
+        except OSError as exc:
+            raise ValueError("machine configuration symlink is unreadable") from exc
+        if not resolved.is_relative_to(root):
+            raise ValueError("machine configuration must not be a symlink outside runtime root")
+        return _read_bounded_regular_bytes(
+            root,
+            resolved,
+            max_bytes=MAX_MACHINE_CONFIGURATION_BYTES,
+            missing_ok=False,
+            label="machine configuration",
+        )
+    return _read_bounded_regular_bytes(
+        root,
+        path,
+        max_bytes=MAX_MACHINE_CONFIGURATION_BYTES,
+        missing_ok=True,
+        label="machine configuration",
+    )
 
 
 def read_stored_machine_configuration(
@@ -127,25 +464,25 @@ def read_stored_machine_configuration(
     legacy, otherwise the transactional API cannot replace or restore it.
     """
 
-    path = machine_configuration_store_path(runtime_root)
+    root = _runtime_root(runtime_root)
+    path = machine_configuration_store_path(root)
     if source_snapshots is None:
-        if not path.is_file():
-            return None
-        payload = read_json(path)
+        raw = _read_bounded_regular_bytes(
+            root,
+            path,
+            max_bytes=MAX_MACHINE_CONFIGURATION_BYTES,
+            missing_ok=True,
+            label="machine configuration",
+        )
     else:
         # The backup caller needs the exact bytes this owner decoded, including
         # a confirmed absence. A later live read cannot witness this snapshot.
         if path not in source_snapshots:
-            try:
-                source_snapshots[path] = path.read_bytes()
-            except FileNotFoundError:
-                if path.is_symlink():
-                    raise ValueError("machine configuration source is a broken symbolic link") from None
-                source_snapshots[path] = None
+            source_snapshots[path] = _read_backup_witness_bytes(root, path)
         raw = source_snapshots[path]
-        if raw is None:
-            return None
-        payload = json.loads(raw.decode("utf-8"))
+    if raw is None:
+        return None
+    payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("machine_configuration must be an object")
     return payload
@@ -276,14 +613,17 @@ def plan_machine_configuration_update(
 
 def _restore_prior_state(
     *,
+    runtime_root: Path,
     store_path: Path,
     prior: Mapping[str, Any] | None,
     writer: JsonWriter,
 ) -> None:
     if prior is None:
-        store_path.unlink(missing_ok=True)
+        _unlink_regular_under_root(
+            _runtime_root(runtime_root), store_path, label="machine configuration"
+        )
         return
-    _secure_write(store_path, dict(prior), writer=writer)
+    _secure_write(store_path, dict(prior), writer=writer, runtime_root=runtime_root)
 
 
 def configure_machine_configuration(
@@ -305,9 +645,18 @@ def configure_machine_configuration(
     )
     if not execute:
         return preview
-    store_path = machine_configuration_store_path(runtime_root)
+    root = _runtime_root(runtime_root)
+    store_path = machine_configuration_store_path(root)
+    _ensure_unlinked_dir_chain(
+        root, store_path.parent, create=True, label="machine configuration"
+    )
+    _ensure_unlinked_regular_leaf(store_path, label="machine configuration")
+    _ensure_unlinked_regular_leaf(
+        store_path.with_name(f"{store_path.name}.lock"),
+        label="machine configuration lock",
+    )
     with exclusive_file_lock(store_path, operation="configure_machine_configuration"):
-        current = read_stored_machine_configuration(runtime_root)
+        current = read_stored_machine_configuration(root)
         plan = _update_plan(current=current, desired=configuration, registry=registry)
         require_expected_configuration_plan_revision(
             expected_plan_revision=expected_plan_revision,
@@ -327,8 +676,8 @@ def configure_machine_configuration(
             }
 
         transaction_id = _new_transaction_id()
-        backup_path = _backup_path(runtime_root, transaction_id)
-        receipt_path = _transaction_path(runtime_root, transaction_id)
+        backup_path = _backup_path(root, transaction_id)
+        receipt_path = _transaction_path(root, transaction_id)
         prior_revision = str(plan["current_revision"])
         backup = {
             "schema_version": MACHINE_CONFIGURATION_BACKUP_SCHEMA,
@@ -342,12 +691,12 @@ def configure_machine_configuration(
             else None
         )
         try:
-            _secure_write(backup_path, backup, writer=writer)
+            _secure_write(backup_path, backup, writer=writer, runtime_root=root)
             if desired is None:
-                store_path.unlink(missing_ok=True)
+                _unlink_regular_under_root(root, store_path, label="machine configuration")
             else:
-                _secure_write(store_path, desired, writer=writer)
-            readback = read_machine_configuration(runtime_root, registry=registry)
+                _secure_write(store_path, desired, writer=writer, runtime_root=root)
+            readback = read_machine_configuration(root, registry=registry)
             if readback != desired:
                 raise RuntimeError(
                     "machine-configuration readback did not match the requested policy"
@@ -374,12 +723,15 @@ def configure_machine_configuration(
                 ),
             }
             receipt["receipt_revision"] = _digest(receipt)
-            _secure_write(receipt_path, receipt, writer=writer)
+            _secure_write(receipt_path, receipt, writer=writer, runtime_root=root)
             return receipt
         except Exception as exc:
             try:
                 _restore_prior_state(
-                    store_path=store_path, prior=current, writer=writer
+                    runtime_root=root,
+                    store_path=store_path,
+                    prior=current,
+                    writer=writer,
                 )
             except Exception as rollback_exc:
                 raise RuntimeError(
@@ -392,10 +744,24 @@ def configure_machine_configuration(
 
 def _read_transaction(runtime_root: Path, transaction_id: str) -> dict[str, Any]:
     safe_id = _safe_transaction_id(transaction_id)
-    path = _transaction_path(runtime_root, safe_id)
-    if not path.is_file():
-        raise ValueError(f"machine-configuration transaction not found: {safe_id}")
-    receipt: dict[str, Any] = read_json(path)
+    root = _runtime_root(runtime_root)
+    path = _transaction_path(root, safe_id)
+    try:
+        raw = _read_bounded_regular_bytes(
+            root,
+            path,
+            max_bytes=MAX_MACHINE_CONFIGURATION_BYTES,
+            missing_ok=False,
+            label="machine-configuration transaction",
+        )
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"machine-configuration transaction not found: {safe_id}"
+        ) from exc
+    assert raw is not None
+    receipt: Any = json.loads(raw.decode("utf-8"))
+    if not isinstance(receipt, dict):
+        raise ValueError("machine-configuration transaction receipt is invalid")
     if (
         receipt.get("schema_version") != MACHINE_CONFIGURATION_TRANSACTION_SCHEMA
         or receipt.get("transaction_id") != safe_id
@@ -423,10 +789,24 @@ def _read_backup(
     *,
     registry: MachineConfigurationRegistry,
 ) -> dict[str, Any]:
-    path = _backup_path(runtime_root, transaction_id)
-    if receipt.get("backup_ref") != _backup_ref(transaction_id) or not path.is_file():
+    root = _runtime_root(runtime_root)
+    path = _backup_path(root, transaction_id)
+    if receipt.get("backup_ref") != _backup_ref(transaction_id):
         raise ValueError("machine-configuration transaction backup is unavailable")
-    backup = read_json(path)
+    try:
+        raw = _read_bounded_regular_bytes(
+            root,
+            path,
+            max_bytes=MAX_MACHINE_CONFIGURATION_BYTES,
+            missing_ok=False,
+            label="machine-configuration backup",
+        )
+    except FileNotFoundError as exc:
+        raise ValueError("machine-configuration transaction backup is unavailable") from exc
+    assert raw is not None
+    backup = json.loads(raw.decode("utf-8"))
+    if not isinstance(backup, dict):
+        raise ValueError("machine-configuration transaction backup is invalid")
     if (
         backup.get("schema_version") != MACHINE_CONFIGURATION_BACKUP_SCHEMA
         or backup.get("transaction_id") != transaction_id
@@ -526,11 +906,20 @@ def rollback_machine_configuration(
     if not execute:
         return preview
     safe_id = _safe_transaction_id(transaction_id)
-    store_path = machine_configuration_store_path(runtime_root)
+    root = _runtime_root(runtime_root)
+    store_path = machine_configuration_store_path(root)
+    _ensure_unlinked_dir_chain(
+        root, store_path.parent, create=True, label="machine configuration"
+    )
+    _ensure_unlinked_regular_leaf(store_path, label="machine configuration")
+    _ensure_unlinked_regular_leaf(
+        store_path.with_name(f"{store_path.name}.lock"),
+        label="machine configuration lock",
+    )
     with exclusive_file_lock(store_path, operation="rollback_machine_configuration"):
-        receipt = _read_transaction(runtime_root, safe_id)
-        backup = _read_backup(runtime_root, safe_id, receipt, registry=registry)
-        current = read_stored_machine_configuration(runtime_root)
+        receipt = _read_transaction(root, safe_id)
+        backup = _read_backup(root, safe_id, receipt, registry=registry)
+        current = read_stored_machine_configuration(root)
         plan = _rollback_plan(
             transaction_id=safe_id,
             receipt=receipt,
@@ -557,10 +946,12 @@ def rollback_machine_configuration(
 
         prior = backup.get("prior_machine_configuration")
         rollback_id = _new_rollback_id()
-        rollback_path = _runtime_root(runtime_root) / _transaction_ref(rollback_id)
+        rollback_path = root / _transaction_ref(rollback_id)
         try:
-            _restore_prior_state(store_path=store_path, prior=prior, writer=writer)
-            readback = read_stored_machine_configuration(runtime_root)
+            _restore_prior_state(
+                runtime_root=root, store_path=store_path, prior=prior, writer=writer
+            )
+            readback = read_stored_machine_configuration(root)
             if readback != prior:
                 raise RuntimeError(
                     "machine-configuration rollback readback did not match backup"
@@ -577,12 +968,15 @@ def rollback_machine_configuration(
                 "rolled_back_at": _now_iso(now),
                 "readback_verified": True,
             }
-            _secure_write(rollback_path, result, writer=writer)
+            _secure_write(rollback_path, result, writer=writer, runtime_root=root)
             return result
         except Exception as exc:
             try:
                 _restore_prior_state(
-                    store_path=store_path, prior=current, writer=writer
+                    runtime_root=root,
+                    store_path=store_path,
+                    prior=current,
+                    writer=writer,
                 )
             except Exception as restore_exc:
                 raise RuntimeError(
@@ -600,11 +994,14 @@ __all__ = [
     "MACHINE_CONFIGURATION_ROLLBACK_RECEIPT_SCHEMA",
     "MACHINE_CONFIGURATION_TRANSACTION_SCHEMA",
     "MACHINE_CONFIGURATION_UPDATE_PLAN_SCHEMA",
+    "MAX_MACHINE_CONFIGURATION_BYTES",
+    "MAX_MACHINE_CONFIG_INPUT_BYTES",
     "configure_machine_configuration",
     "inspect_machine_configuration",
     "machine_configuration_store_path",
     "plan_machine_configuration_rollback",
     "plan_machine_configuration_update",
+    "read_bounded_machine_config_json",
     "read_machine_configuration",
     "read_stored_machine_configuration",
     "rollback_machine_configuration",
