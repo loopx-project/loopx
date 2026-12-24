@@ -75,17 +75,33 @@ def _in_process_quota_cli(monkeypatch: pytest.MonkeyPatch) -> None:
 _run_cli = _orig_run_cli
 
 
-def _missing(root: Path, *, provider: str = "sqlite"):
+def _export_vision(tmp_path: Path) -> Path:
+    vision = tmp_path / "vision.json"
+    vision.write_text(json.dumps({
+        "vision_patch": {"vision_summary": "Validate the export.", "acceptance_summary": "The export exists."},
+        "path_delta": {"outcome": "continue", "prior_assumption": "The export is required.",
+                       "observed_reality": "The scoped export is still required.", "retained": ["Check the export."],
+                       "evidence_refs": ["requirement:export"]}}))
+    return vision
+
+
+def _missing(root: Path, *, provider: str = "sqlite", vision: Path | None = None, history=()):
     project, runtime, registry = _write_fixture(root, provider=provider)
     binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID)
+    vision_args = ("--agent-vision-json", str(vision)) if vision else (
+        "--vision-summary", "Validate the scoped change.", "--vision-acceptance", "Focused checks pass.")
     for args in (
         ("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-         "--vision-summary", "Validate the scoped change.", "--vision-acceptance", "Focused checks pass.",
+         *vision_args,
          "--no-global-sync", "--suppress-external-sinks"),
         ("quota", "should-run", "--codex-app", *binding, ),
     ):
         rc, result = _run_cli(registry, runtime, *args, cwd=project)
         assert rc == 0, result
+    if history:
+        with (runtime / "goals" / GOAL_ID / "runs" / "index.jsonl").open("a") as stream:
+            for row in history:
+                stream.write(json.dumps(row) + "\n")
     delivery = ("refresh-state", *binding, "--classification", "validated_change",
                 "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
                 "--no-global-sync", "--suppress-external-sinks")
@@ -412,3 +428,77 @@ except LockAcquireTimeoutError:
         assert probe(target) == "acquired"
     assert result["settlement_identity"] == original["settlement_identity"]
     assert _spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_scoped_failure_invalidates_vision_reuse_until_reread(tmp_path, provider):
+    project, runtime, registry, binding, delivery, original = _missing(
+        tmp_path, provider=provider, vision=_export_vision(tmp_path))
+
+    def cli(*args, expected=0):
+        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        assert code == expected, result
+        return result
+
+    def acceptance(action, *args, expected=0):
+        return cli("goal-acceptance", action, "--goal-id", GOAL_ID, *args, expected=expected)
+
+    document = project / "checks.json"
+    document.write_text(json.dumps({
+        "scope": {"kind": "selected_work", "todo_ids": [TODO_ID]},
+        "objective": "Deliver a verified export", "non_goals": [],
+        "criteria": [{"id": "export", "description": "Export exists", "validation_argv": [
+            sys.executable, "-c", "from pathlib import Path; assert Path('artifact').exists()"]}],
+        "bindings": [{"todo_id": TODO_ID, "criterion_ids": ["export"]}],
+    }))
+    acceptance("configure", "--document", str(document), "--expected-provider-revision",
+               acceptance("inspect")["provider_revision"], "--operation-id", "setup-checks", "--execute")
+    read = cli("checkpoint-context", *binding)
+    retry = (*delivery, "--vision-unchanged-reason", "The original route still covers this export.",
+             "--checkpoint-read-context")
+    index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    before = index.read_bytes()
+    assert not acceptance("verify", "--agent-id", AGENT_ID, "--execute", expected=1)["checks_passed"]
+    stale = cli(*retry, read["read_context_id"], expected=1)
+    assert stale["error_code"] == "checkpoint_read_context_stale"
+    assert stale["checkpoint_read_context"]["changed_components"] == ["goal"]
+    assert index.read_bytes() == before and _spend_run_count(runtime) == 0
+    failed = cli("checkpoint-context", *binding)
+    assert failed["basis"]["goal"]["acceptance"]["failed_checks"] == [
+        {"todo_id": TODO_ID, "criterion_ids": ["export"]}]
+    (project / "artifact").touch()
+    assert acceptance("verify", "--agent-id", AGENT_ID, "--execute")["checks_passed"]
+    assert cli(*retry, failed["read_context_id"], expected=1)["error_code"] == "checkpoint_read_context_stale"
+    repaired = cli("checkpoint-context", *binding)
+    assert repaired["versions"] == read["versions"]
+    decision = cli(*retry, repaired["read_context_id"])
+    assert decision["settlement_identity"] == original["settlement_identity"]
+    assert decision["vision_checkpoint"]["decision"] == "unchanged_with_reason"
+    assert decision["vision_checkpoint"]["continuity_basis"]["vision_generated_at"] == (
+        read["basis"]["agent_vision"]["generated_at"])
+    assert decision["vision_checkpoint"]["satisfied"] and not decision["vision_checkpoint"].get("acceptance_gaps")
+    assert decision.get("agent_vision") is None
+    saved = index.read_bytes()
+    assert cli(*retry, repaired["read_context_id"])["idempotent_replay"]
+    assert index.read_bytes() == saved and _spend_run_count(runtime) == 0
+
+
+def test_unchanged_vision_uses_the_baseline_read_for_this_agent_and_lifetime(tmp_path):
+    # Public synthetic history. The first two rows are in reverse wall-clock order.
+    def entry(at, **overrides):
+        return {"goal_id": GOAL_ID, "agent_id": AGENT_ID, "generated_at": at,
+                "agent_vision": {"agent_id": AGENT_ID, "state": "vision_patch_proposed",
+                                 "vision_patch": {"vision_summary": "Same route."}}, **overrides}
+
+    current = "2090-01-01T02:00:00Z"
+    history = [entry(current), entry("2090-01-01T08:00:00+08:00"),
+               entry("2090-01-02T00:00:00Z", agent_id="peer"),
+               entry("2090-01-03T00:00:00Z", goal_ref={"goal_id": GOAL_ID, "goal_instance_id": "other"})]
+    project, runtime, registry, binding, delivery, _ = _missing(tmp_path, history=history)
+    rc, read = _run_cli(registry, runtime, "checkpoint-context", *binding, cwd=project)
+    assert rc == 0, read
+    assert read["basis"]["agent_vision"]["generated_at"] == current
+    rc, saved = _run_cli(registry, runtime, *delivery, "--vision-unchanged-reason", "The scope still applies.",
+                         "--checkpoint-read-context", read["read_context_id"], cwd=project)
+    assert rc == 0, saved
+    assert saved["vision_checkpoint"]["continuity_basis"]["vision_generated_at"] == current

@@ -16,7 +16,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
@@ -290,6 +290,7 @@ export function Sidebar({
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
+  const [stoppedGoalsOpen, setStoppedGoalsOpen] = useStoredFlag(`${storagePrefix}.stoppedGoalsOpen`);
   const [storedKind, setStoredKind] = useState<SidebarTabKind | null>(() => {
     try {
       return savedKindFilter(localStorage.getItem(`${storagePrefix}.kindFilter`));
@@ -1009,7 +1010,19 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedGroup, selectedId]);
 
-  const goalSections = goalGroups.map(group => {
+  const stoppedGoalIds = new Set<string>();
+  if (byGoal && !mergedModel && directory) {
+    for (const g of directory.goals) {
+      if (g.activationState === 'stopped' || g.status === 'stopped') stoppedGoalIds.add(g.goalId);
+    }
+  }
+  const { active: activeGoalGroups, stopped: stoppedGoalGroups } = partitionLoopGoalGroups(goalGroups, stoppedGoalIds);
+  const stoppedFoldOpen = Boolean(query) || stoppedGoalsOpen;
+  const visibleStoppedGoalGroups = stoppedFoldOpen
+    ? stoppedGoalGroups
+    : stoppedGoalGroups.filter(group => group.key === selectedGroup || directory?.selectedGoalId === group.goalId);
+
+  const renderGoalSection = (group: LoopGoalGroup) => {
     const allOriginals = group.hasOriginals ? visibleOriginals.get(group.goalId) ?? [] : [];
     const groupThreads = group.items.map(item => item.thread);
     const groupThreadById = new Map(groupThreads.map(th => [th.id, th]));
@@ -1122,6 +1135,7 @@ export function Sidebar({
     const chatReason = reason ?? (goal?.activationState !== 'active' || isGoalPaused(goal) ? t('sidebar.goalInactive')
       : directory?.capabilitiesPending ? t('sidebar.agentsPending') : directory?.retryCapabilities ? t('sidebar.agentsFailed')
       : !directory?.newChat ? t('loopx.newChat.noAgent') : undefined);
+    const isStoppedGoal = Boolean(goal && (goal.activationState === 'stopped' || goal.status === 'stopped'));
     const auto = !need && !running && goal?.activationState === 'active' && !isGoalPaused(goal) && sessions.some(row => row?.continueGoal);
     const renameReason = reason ?? (!onRenameGoal ? t('sidebar.goalReadOnly') : undefined);
     return (
@@ -1152,7 +1166,7 @@ export function Sidebar({
           {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
             reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
-        {directory && !directory.readOnly && chatReason && <div className="loop-goal-reason">
+        {directory && !directory.readOnly && chatReason && (!isStoppedGoal || reason) && <div className="loop-goal-reason">
           {chatReason}
           {!reason && goal?.activationState === 'active' && directory.retryCapabilities &&
             <button type="button" className="ghost" onClick={directory.retryCapabilities}>{t('common.retry')}</button>}
@@ -1279,7 +1293,30 @@ export function Sidebar({
         </div>}
       </section>
     );
-  });
+  };
+  const stoppedGoalFold = stoppedGoalGroups.length > 0 && (
+    <section className="thread-group" data-testid="sidebar-stopped-goals">
+      <div className="group-head-row">
+        <button
+          type="button"
+          className="group-head"
+          data-testid="sidebar-stopped-goals-toggle"
+          aria-expanded={stoppedFoldOpen}
+          onClick={() => setStoppedGoalsOpen(!stoppedGoalsOpen)}
+        >
+          <IconChevron size={12} open={stoppedFoldOpen} />
+          <span className="group-name">{t('loopx.stoppedGoals', stoppedGoalGroups.length)}</span>
+        </button>
+      </div>
+      {visibleStoppedGoalGroups.map(renderGoalSection)}
+    </section>
+  );
+  const goalSections = (
+    <>
+      {activeGoalGroups.map(renderGoalSection)}
+      {stoppedGoalFold}
+    </>
+  );
 
   const groups = mergedModel ? (
     <nav className="thread-groups activity merged" aria-label={t('sidebar.merged.label')}>
@@ -1309,7 +1346,7 @@ export function Sidebar({
     </nav>
   ) : activityModel ? (
     <nav className="thread-groups activity" aria-label={t(byGoal ? 'sidebar.loopsByGoal' : 'sidebar.threadsByActivity')}>
-      {activityModel.count === 0 && !statusPartition?.need.length && !statusPartition?.working.length && !(query && goalSections.length) && empty}
+      {activityModel.count === 0 && !statusPartition?.need.length && !statusPartition?.working.length && !(query && goalGroups.length) && empty}
       {statusPartition && statusGroup('need', t('sidebar.statusGroup.need'), statusPartition.need)}
       {statusPartition && statusGroup('working', t('sidebar.statusGroup.working'), statusPartition.working)}
       {byGoal ? goalSections : <>

@@ -878,8 +878,11 @@ the fixture; retain the real negative command, recovery and settlement checks.
 
 ```bash
 uv sync --extra test
-uv run --extra test python -m ruff check tests loopx/canary loopx/control_plane loopx/domain_packs loopx/presentation
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-request-lint.toml loopx packages scripts apps
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-transport-lint.toml loopx packages/*/src
+uv run --extra test python -m ruff check tests loopx scripts packages
 uv run --extra test python -m mypy
+uv run --extra test python -m mypy --no-incremental --follow-imports=silent loopx/cli_commands/todo_event.py loopx/control_plane/todos/markdown.py
 uv run --extra test python examples/control_plane/cli-output-budget-regression-smoke.py
 uv run --extra test python -m pytest -q
 uv run --extra test loopx canary premerge --from-git-diff

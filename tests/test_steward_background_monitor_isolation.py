@@ -25,13 +25,18 @@ from loopx.control_plane.collaboration import conversation_scope
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_monitor import edit_local_watch, local_watch_row
 from test_native_steward_private import finish, steward as steward_fixture
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "stwd-bg-mon-iso-rt-"):
+        yield
+
+
 def _prepare_steward_monitor(steward_env, tmp_path: Path, monkeypatch) -> tuple[str, dict, StewardMonitor, str]:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, workspace = steward_env
     payload = json.loads(runtime.registry_path.read_text(encoding="utf-8"))
     payload["goals"] = [

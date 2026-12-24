@@ -185,6 +185,21 @@ export function readDispatchJournalEvidence(
   runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity,
   goalRefValue: unknown,
 ): JournalEvidence | null {
+  return readBoundJournal(runtimeRoot, turnKey, identity, goalRefValue)?.evidence ?? null;
+}
+
+export function readCommittedHostResult(
+  runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity, goalRef: unknown,
+): JsonObject | null {
+  const journal = readBoundJournal(runtimeRoot, turnKey, identity, goalRef)?.journal;
+  if (journal?.status !== "committed" || jsonObject(journal.receipt)?.settlement_effect_id !== identity.effect_id ||
+      jsonObject(journal.task_validation)?.status !== "passed") return null;
+  return jsonObject(journal.host_result);
+}
+
+function readBoundJournal(
+  runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity, goalRefValue: unknown,
+) {
   const digest = ENVELOPED_SHA256_PATTERN.test(turnKey) ? turnKey.slice(7) : null;
   if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0") ||
       [".", ".."].includes(identity.goal_id) || /[/\\\0]/u.test(identity.goal_id)) return null;
@@ -195,7 +210,8 @@ export function readDispatchJournalEvidence(
     try {
       if (!fstatSync(handle).isFile()) return null;
       const parsed = parseJsonSource(new TextDecoder("utf-8", {fatal: true}).decode(readFileSync(handle)));
-      return evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true);
+      const evidence = evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true);
+      return evidence ? {evidence, journal: jsonObject(parsed.value)} : null;
     } finally {
       closeSync(handle);
     }

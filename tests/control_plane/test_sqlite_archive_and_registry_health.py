@@ -40,9 +40,9 @@ from loopx.global_registry import (
 from loopx.paths import global_registry_path
 
 
-@pytest.fixture(autouse=True, scope="module")
+@pytest.fixture(scope="module", autouse=True)
 def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="sqlite-arch-health-rt-"):
+    with managed_module_sqlite_runtime(tmp_path_factory, "sqlite-archive-registry-health-runtime"):
         yield
 
 

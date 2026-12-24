@@ -5,9 +5,7 @@ from collections.abc import Callable
 from typing import Any
 from pathlib import Path
 
-from ..control_plane.runtime.byoc_zero_egress import inspect_byoc_zero_egress
-from ..doctor import collect_doctor, render_doctor_markdown
-from ..host_loop_activation import SUPPORTED_AGENT_TYPES
+from ..hosts.agent_types import SUPPORTED_AGENT_TYPES
 
 
 PrintPayload = Callable[
@@ -15,6 +13,12 @@ PrintPayload = Callable[
     None,
 ]
 AddFormat = Callable[[argparse.ArgumentParser], None]
+
+
+def collect_doctor(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from ..doctor import collect_doctor as _collect_doctor
+
+    return _collect_doctor(*args, **kwargs)
 
 
 def register_doctor_command(
@@ -74,6 +78,9 @@ def handle_doctor_command(
     if host_options and args.agent_type != "zcode":
         raise ValueError("ZCode path options require doctor --agent-type zcode.")
     output_format = getattr(args, "subcommand_format", None) or args.format
+    from ..control_plane.runtime.byoc_zero_egress import inspect_byoc_zero_egress
+    from ..doctor import render_doctor_markdown
+
     byoc = inspect_byoc_zero_egress()
     if byoc is not None and not byoc["ready"]:
         print_payload({"ok": False, "byoc_zero_egress": byoc}, output_format, _render_byoc_doctor)
@@ -107,4 +114,6 @@ def _render_byoc_doctor(payload: dict[str, Any]) -> str:
             "Use LOOPX_BYOC_ZERO_EGRESS=1 in a Linux loopback-only namespace with all "
             "capabilities dropped, no new privileges, and no inherited sockets. Usage statistics are suppressed."
         )
+    from ..doctor import render_doctor_markdown
+
     return render_doctor_markdown(payload) + "\n\nBYOC zero egress: loopback only. Usage statistics are suppressed."

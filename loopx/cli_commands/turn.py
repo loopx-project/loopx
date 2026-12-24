@@ -544,6 +544,7 @@ def _handle_turn_command_scoped(
                 )
 
             from .turn_action_selection import resolve_fresh_turn
+            from .turn_decision import resolve_turn_read
             from ..control_plane.runtime.run_index_source import turn_history_scope
 
             with turn_history_scope():
@@ -584,10 +585,10 @@ def _handle_turn_command_scoped(
                     if prepared_todo is not None:
                         # Host preparation changes canonical lease state. Plan and
                         # settle against a fresh read of the same Turn and Todo.
-                        decision_owner = read_decision_owner()
+                        decision_owner, fresh = resolve_turn_read(read_decision_owner)
                         operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
                         scheduler_context = decision_owner.scheduler_execution_context
-                        decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
+                        decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
                         preparation = decision.get("execution_preparation") or {}
                         if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
                                 or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
@@ -879,6 +880,35 @@ def _handle_turn_command_scoped(
                 print_payload(payload, output_format(args), _render_loopx_turn_plan_markdown)
                 return 0
 
+            spend_admission: dict[str, Any] | None = None
+            spend_turn_instance_id = ""
+            launch_bound: dict[str, Any] | None = None
+            if (
+                getattr(args, "host_hard_token_budget", None) is not None
+                or getattr(args, "spend_ceiling_guard", False)
+            ):
+                from .spend_ceiling_turn import prepare_turn_spend_ceiling_admission
+
+                (
+                    spend_admission,
+                    spend_turn_instance_id,
+                    launch_bound,
+                    spend_refusal,
+                ) = prepare_turn_spend_ceiling_admission(
+                    args, payload=payload, runtime_root=runtime_root,
+                )
+                if spend_refusal is not None:
+                    payload.update(spend_refusal)
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+
             from .turn_run_once import execute_turn_run_once
 
             payload = execute_turn_run_once(
@@ -907,6 +937,17 @@ def _handle_turn_command_scoped(
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint
+            if spend_admission is not None and spend_admission.get("admitted") is True:
+                from .spend_ceiling_turn import finish_turn_spend_ceiling_settlement
+
+                finish_turn_spend_ceiling_settlement(
+                    args,
+                    payload=payload,
+                    runtime_root=runtime_root,
+                    spend_admission=spend_admission,
+                    spend_turn_instance_id=spend_turn_instance_id,
+                    launch_bound=launch_bound,
+                )
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

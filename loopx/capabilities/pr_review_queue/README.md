@@ -1491,6 +1491,58 @@ A first implementation is acceptable when:
 - no raw logs, private payloads, credentials, local paths, or private source
   bodies are recorded.
 
+## Opt-in slow-lane anti-entropy checklist / 可选慢车道反熵增审查清单
+
+Anti-entropy semantic review guidance is explicit opt-in and off by default.
+Without `--anti-entropy-review`, `classifyPrReviewRiskLane` output and the
+packet are unchanged for both `fast_lane` and `slow_lane`: no checklist field,
+request marker, or risk note is attached.
+
+Enable persistently on one machine via `machine-config` (`pull_request_review.anti_entropy_review: true`),
+per Goal via `configure-goal --pr-review-anti-entropy-review`, or per invocation via
+`--anti-entropy-review` / `--no-anti-entropy-review` (CLI flag > Goal override > machine default > off).
+An omitted Goal toggle continues to inherit the live machine `anti_entropy_review` setting even when the
+Goal overrides `wait_for_ci`, `review_order`, or `agent_orders`. You can also pass `anti_entropy_review=True`
+to `build_pr_review_packet` / `anti_entropy_review: true` to `capabilities.pr_review.risk_lane.classify`:
+
+```bash
+# OFF (baseline): unchanged packet
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json
+# ON (one-shot): slow_lane rows get the 4-item checklist
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --anti-entropy-review
+# ON (persistent machine default via preview + apply; unconfigured machines remain off)
+loopx --format json machine-config preview --namespace pull_request_review --config-json pull-request-review.json
+loopx --format json machine-config apply --namespace pull_request_review --config-json pull-request-review.json --expected-plan-revision <plan_revision> --execute
+# OFF (one-shot override when machine/Goal default is true)
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --no-anti-entropy-review
+```
+
+When enabled, only `slow_lane` rows receive
+`pull_requests[].risk_lane.anti_entropy_review_checklist` with four advisory
+items, a `[Slow-Lane Anti-Entropy Review]` intro risk note requiring a
+per-item PASS/FINDING verification section against repository owners outside
+the diff, and matching `risk_notes` entries prefixed
+`[Slow-Lane Anti-Entropy:<id>]`:
+
+- `cross_stack_duplicate_implementation` — search other language stacks and
+  shared packages for an existing owner; report a parallel implementation
+  without an owner-backed convergence reason
+- `single_authority_source` — search for mirrored or derived state, policy,
+  schema, constants, or protocol definitions and cite both locations
+- `delete_first` — inspect the full diff for the superseded implementation or
+  leftover compatibility shim; list deleted symbols or report a finding
+- `temporary_directory_ttl` — search for temp/cache directories, temp-file
+  helpers, lock directories, and persisted local state; verify owner, cleanup
+  path, and bounded TTL
+
+`fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
+The checklist never changes lane thresholds or routing and adds no blocking
+gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
+the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
+requires the exact four distinct canonical ids, exact `id`/`label`/`instruction`
+fields, and non-empty strings before `loopx/pr_review.py` maps items into
+`risk_notes`.
+
 ## Configure CI waiting / 配置是否等待 CI
 
 `pull_request_review.wait_for_ci` defaults to `true`. Machine defaults use the

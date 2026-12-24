@@ -17,7 +17,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
-    "delayed", "delayed-choice",
+    "delayed", "delayed-choice", "selected-quota", "selected-contract",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
@@ -167,10 +167,21 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
         )
 
+    corrections = []
+
     def answer(adapter, prompt, sink, policy, **kwargs):
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
         if policy["type"] == "workspaceWrite":
+            if mode == "selected-contract" and len(dispatches) == 2:
+                invalid = json.loads(progress)
+                invalid.pop("agent_vision_json")
+                invalid["vision_unchanged_reason"] = "x" * 241
+                return {"message": json.dumps(invalid)}
+            if mode == "selected-quota" and len(dispatches) == 2:
+                from loopx.hosts.errors import CodexChatAgentError
+
+                raise CodexChatAgentError("Individual quota reached. Resets in 2h0m0s.", gate=None, error_code="quota_exhausted")
             if (reselected and sum(scope == "workspaceWrite" for _, scope in dispatches) == 5
                     or mode == "single-after-gate") or (
                 mode == "choose-after-gate" and sum(scope == "workspaceWrite" for _, scope in dispatches) == 2
@@ -181,6 +192,11 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 return {"message": json.dumps({"result_kind": "wait", "classification": "observation",
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
+        if mode == "selected-contract" and "host_result_contract validation" in prompt:
+            # The optional in-Turn correction is unavailable. It must not be
+            # mistaken for another selection or another writable dispatch.
+            corrections.append(policy["type"])
+            raise OSError("read-only correction unavailable")
         assert "action_portfolio" in prompt and "planning_horizon" in prompt
         if mode in ("retained", "independent", "manual"):
             assert "automatic_todo_ids" in prompt
@@ -346,6 +362,52 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
         assert "rounding rule" in offers[0][choices[0]]
+    if mode in ("selected-quota", "selected-contract"):
+        from datetime import datetime
+
+        from loopx.capabilities.native_chat import managed_goal_continuation, managed_retry
+        from loopx.capabilities.native_chat.managed_history import managed_history
+
+        failed = first_done["response"]["native_loopx"]
+        assert failed["quota_slot_spend_count"] == 0
+        if mode == "selected-contract":
+            assert failed["validation_stage"] == "host_result_contract"
+            assert "vision_unchanged_reason exceeds" in failed["reason"]
+            assert managed_retry.quota_cooldown_due_ms(first_done) is None
+        else:
+            assert failed["error_code"] == "quota_exhausted"
+        sibling, selected = ids["todo_ids"]
+        assert failed["receipt"]["lineage"]["todo_id"] == selected
+        complete_sibling(sibling, selected)
+        delay = 7_200_000 if mode == "selected-quota" else 60_000
+        due = int(datetime.fromisoformat(first_done["completed_at"]).timestamp() * 1000) + delay
+        if mode == "selected-quota":
+            assert managed_retry.quota_cooldown_due_ms(first_done) == due
+        now = due - 1
+        clock = SimpleNamespace(time_ns=lambda: now * 1_000_000)
+        monkeypatch.setattr(managed_retry, "time", clock)
+        monkeypatch.setattr(managed_goal_continuation, "time", clock)
+        controller._steward_monitor_next_check.clear()
+        assert not pump_managed_session_monitors(controller)
+        now = due
+        controller._steward_monitor_next_check.clear()
+        fresh, = pump_managed_session_monitors(controller)
+        assert fresh["loopx_request"]["todo_id"] == selected
+        assert fresh["client_turn_id"] == "managed." + first["loopx_request"]["advancement_choices"][selected]
+        done = controller.wait_for_turn(session_id=sid, turn_id=fresh["turn_id"], timeout_sec=20)
+        result = done["response"]["native_loopx"]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert result["receipt"]["turn_key"] != failed["receipt"]["turn_key"]
+        # Later progress consumes this recovery opportunity, not a permanent preference.
+        request_row = first["loopx_request"]
+        revision = request_row["advancement_choices"][selected]
+        history = managed_history(controller.store, sid, {selected: revision})
+        assert managed_retry._indexed_progress(
+            controller.store, request_row["actor"], selected, first_done, None, controller, history, revision=revision,
+        )
+        assert corrections == (["readOnly"] if mode == "selected-contract" else [])
+        assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite", *corrections, "workspaceWrite"]
+        return
     if mode in ("single-after-wait", "single-after-gate"):
         from loopx.capabilities.native_chat.steward_commands import native_agent_todos
         from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id

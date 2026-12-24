@@ -829,3 +829,60 @@ test('concurrent readStewardModel calls coalesce and saveStewardModel invalidate
   assert.equal(afterSave.config.executor_model, 'gpt-5.3-codex');
   assert.equal(reads, 2);
 });
+
+test('StewardModelPicker only shows a filter input for more than 10 models, filters case-insensitively, and resets on back or selection', async () => {
+  // Default fixture has 2 codex models: no filter input.
+  fixture();
+  const small = await renderPicker();
+  await open(small.renderer);
+  await click(small.renderer, 'steward-model-choose');
+  assert.equal(allByTestId(small.renderer.root, 'steward-model-search').length, 0);
+  await act(async () => { small.renderer.unmount(); });
+  mountedPickers.delete(small.renderer);
+  clearExecutorModelCaches();
+
+  // 11 codex models: filter input shown and works.
+  const fx = fixture();
+  const baseFetch = globalThis.fetch;
+  const manyModels = Array.from({ length: 11 }, (_, idx) => ({
+    value: idx === 10 ? 'vendor/beta-eleven' : `gpt-test-${idx + 1}`,
+    label: idx === 10 ? 'Gamma Eleven' : `GPT Test ${idx + 1}`,
+    reasoning_efforts: ['low', 'high'],
+  }));
+  manyModels[0] = { value: 'gpt-5.4', label: 'GPT-5.4', reasoning_efforts: ['low', 'high'] };
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/agent-model-options')) {
+      return Response.json({ agent_id: 'codex', supported: true, model: { options: manyModels } });
+    }
+    return baseFetch(input, init);
+  };
+
+  const { renderer } = await renderPicker();
+  await open(renderer);
+  await click(renderer, 'steward-model-choose');
+  const options = () => renderer.root.findAllByProps({ role: 'menuitemradio' });
+  const search = () => byTestId(renderer.root, 'steward-model-search');
+  assert.equal(options().length, 11);
+
+  await act(async () => { search().props.onChange({ target: { value: '  BETA-ELEVEN  ' } }); });
+  assert.equal(options().length, 1, 'case-insensitive trimmed id match');
+
+  await act(async () => { search().props.onChange({ target: { value: 'gamma' } }); });
+  assert.equal(options().length, 1, 'case-insensitive label match');
+
+  await act(async () => { search().props.onChange({ target: { value: 'no-such-model' } }); });
+  assert.equal(options().length, 0);
+  assert.ok(renderer.root.findAll(n => n.children.includes(t('common.noMatch'))).length > 0);
+
+  await click(renderer, 'steward-model-back');
+  await click(renderer, 'steward-model-choose');
+  assert.equal(search().props.value, '', 'query resets after going back');
+  assert.equal(options().length, 11);
+
+  await act(async () => { search().props.onChange({ target: { value: 'beta-eleven' } }); });
+  await click(renderer, 'steward-model-option-vendor/beta-eleven');
+  assert.equal(fx.stored.executor_model, 'vendor/beta-eleven');
+  await click(renderer, 'steward-model-choose');
+  assert.equal(search().props.value, '', 'query resets after selecting a model');
+});
