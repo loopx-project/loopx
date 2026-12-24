@@ -183,15 +183,39 @@ export function evaluateWorkItemLifecyclePolicy(params: JsonObject): JsonObject 
       result = primaryLifecyclePhase(flags, lifecyclePriority, fallback);
       break;
     }
-    case "run_flags":
-      result = runLifecycleFlags({
-        run: params.run,
-        lifecyclePriority,
-        humanReward: params.human_reward,
-        operatorGate: params.operator_gate,
-        controllerReadiness: params.controller_readiness,
-      });
+    case "run_flags": {
+      if ("items" in params) {
+        const rawItems = params.items;
+        if (!Array.isArray(rawItems) || rawItems.length > 512) {
+          throw new EffectRuntimeRequestError("run_flags items must be a bounded list");
+        }
+        const batched: string[][] = [];
+        for (const rawItem of rawItems) {
+          if (!isRecord(rawItem)) {
+            throw new EffectRuntimeRequestError("run_flags batch item must be an object");
+          }
+          batched.push(
+            runLifecycleFlags({
+              run: rawItem.run,
+              lifecyclePriority,
+              humanReward: rawItem.human_reward,
+              operatorGate: rawItem.operator_gate,
+              controllerReadiness: rawItem.controller_readiness,
+            }),
+          );
+        }
+        result = batched;
+      } else {
+        result = runLifecycleFlags({
+          run: params.run,
+          lifecyclePriority,
+          humanReward: params.human_reward,
+          operatorGate: params.operator_gate,
+          controllerReadiness: params.controller_readiness,
+        });
+      }
       break;
+    }
     case "run_phase": {
       const flags = runLifecycleFlags({
         run: params.run,

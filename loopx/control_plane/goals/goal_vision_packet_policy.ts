@@ -216,11 +216,22 @@ export function compactGoalVisionPacket(value: unknown): JsonObject | null {
   return Object.keys(compact).length > 0 ? compact : null;
 }
 
+const MAX_VISION_PACKET_BATCH_ITEMS = 512;
+
 export function evaluateGoalVisionPacketCompact(params: JsonObject): JsonObject {
   if (!isRecord(params) || params.schema_version !== GOAL_VISION_PACKET_COMPACT_REQUEST_SCHEMA) {
     throw new EffectRuntimeRequestError(
       `goal.vision_packet.compact requires schema_version=${GOAL_VISION_PACKET_COMPACT_REQUEST_SCHEMA}`,
     );
+  }
+  if ("packets" in params) {
+    if (!Array.isArray(params.packets) || params.packets.length > MAX_VISION_PACKET_BATCH_ITEMS) {
+      throw new EffectRuntimeRequestError("goal.vision_packet.compact packets must be a bounded list");
+    }
+    return {
+      schema_version: GOAL_VISION_PACKET_COMPACT_RESULT_SCHEMA,
+      packets: params.packets.map((item) => compactGoalVisionPacket(item)),
+    };
   }
   return {
     schema_version: GOAL_VISION_PACKET_COMPACT_RESULT_SCHEMA,

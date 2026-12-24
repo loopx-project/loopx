@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
 from ..effect_runtime import effect_runtime_result
+from ..runtime.json_clone import clone_json_value
 from .vision_checkpoint import (
     GOAL_VISION_BUDGET_ERROR as GOAL_VISION_BUDGET_ERROR,
     GoalVisionBudgetError as GoalVisionBudgetError,
@@ -15,6 +18,10 @@ from .vision_checkpoint import (
 GOAL_VISION_PACKET_COMPACT_METHOD = "goal.vision_packet.compact"
 GOAL_VISION_PACKET_COMPACT_REQUEST_SCHEMA = "goal_vision_packet_compact_request_v0"
 GOAL_VISION_PACKET_COMPACT_RESULT_SCHEMA = "goal_vision_packet_compact_result_v0"
+_MAX_VISION_PACKET_BATCH_ITEMS = 512
+_vision_packet_batch_cache: ContextVar[dict[int, dict[str, Any] | None] | None] = ContextVar(
+    "goal_vision_packet_batch_cache", default=None,
+)
 
 GOAL_VISION_REPLAN_SCHEMA_VERSION = "goal_vision_replan_contract_v0"
 GOAL_PATH_DELTA_SCHEMA_VERSION = "goal_path_delta_v0"
@@ -71,10 +78,59 @@ def _wire_value(value: Any) -> Any:
     return value
 
 
+@contextmanager
+def goal_vision_compaction_scope(packets: Iterable[Any]) -> Iterator[None]:
+    """Prefetch compact_goal_vision_packet for distinct packets in one TS IPC call."""
+    retained_refs: list[dict[str, Any]] = []
+    pending: list[tuple[int, dict[str, Any]]] = []
+    seen: set[int] = set()
+    for packet in packets:
+        if not isinstance(packet, dict):
+            continue
+        pid = id(packet)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        retained_refs.append(packet)
+        pending.append((pid, packet))
+    cache: dict[int, dict[str, Any] | None] = {}
+    if len(pending) >= 2:
+        for start in range(0, len(pending), _MAX_VISION_PACKET_BATCH_ITEMS):
+            chunk = pending[start : start + _MAX_VISION_PACKET_BATCH_ITEMS]
+            response = effect_runtime_result(
+                GOAL_VISION_PACKET_COMPACT_METHOD,
+                {
+                    "schema_version": GOAL_VISION_PACKET_COMPACT_REQUEST_SCHEMA,
+                    "packets": [_wire_value(pkt) for _, pkt in chunk],
+                },
+            )
+            if (
+                not isinstance(response, Mapping)
+                or response.get("schema_version") != GOAL_VISION_PACKET_COMPACT_RESULT_SCHEMA
+                or not isinstance(response.get("packets"), list)
+                or len(response["packets"]) != len(chunk)
+            ):
+                raise RuntimeError(
+                    "TypeScript goal.vision_packet.compact returned an invalid batch response"
+                )
+            for (pid, _), compacted in zip(chunk, response["packets"], strict=True):
+                cache[pid] = cast(dict[str, Any], compacted) if isinstance(compacted, dict) else None
+    token = _vision_packet_batch_cache.set(cache)
+    try:
+        yield
+    finally:
+        _vision_packet_batch_cache.reset(token)
+        retained_refs.clear()
+
+
 def compact_goal_vision_packet(value: Any) -> dict[str, Any] | None:
     """Return the public read-path shape of an agent goal-vision packet."""
     if not isinstance(value, dict):
         return None
+    scope_cache = _vision_packet_batch_cache.get()
+    if scope_cache is not None and id(value) in scope_cache:
+        cached = scope_cache[id(value)]
+        return cast(dict[str, Any], clone_json_value(cached)) if cached is not None else None
     response = effect_runtime_result(
         GOAL_VISION_PACKET_COMPACT_METHOD,
         {

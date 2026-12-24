@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
 
@@ -14,6 +13,7 @@ from ..effect_runtime import effect_runtime_result
 WORK_ITEM_LIFECYCLE_METHOD = "work_item.lifecycle.evaluate"
 WORK_ITEM_LIFECYCLE_REQUEST_SCHEMA = "work_item_lifecycle_policy_request_v0"
 WORK_ITEM_LIFECYCLE_RESULT_SCHEMA = "work_item_lifecycle_policy_result_v0"
+_MAX_LIFECYCLE_BATCH_ITEMS = 512
 
 CompactProjection = Callable[[Any], Optional[dict[str, Any]]]
 
@@ -30,34 +30,95 @@ def _wire_value(value: Any) -> Any:
     return value
 
 
-_history_lookup: ContextVar[Callable[[str, str], Any] | None] = ContextVar(
-    "lifecycle_history_lookup", default=None
+_history_cache: ContextVar[dict[tuple[str, str], Any] | None] = ContextVar(
+    "lifecycle_history_cache", default=None
+)
+_pending_batch_runs: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "lifecycle_pending_batch_runs", default=None
 )
 
 
 @contextmanager
-def lifecycle_history_scope() -> Iterator[None]:
+def lifecycle_history_scope(
+    runs: Iterable[Mapping[str, Any]] | None = None,
+) -> Iterator[None]:
     """Share identical pure policy reads only while formatting one history."""
-    @lru_cache(maxsize=128)
-    def lookup(operation: str, key: str) -> Any:
-        return _call_policy(operation, json.loads(key))
-
-    token = _history_lookup.set(lookup)
+    cache: dict[tuple[str, str], Any] = {}
+    queued = [dict(run) for run in runs if isinstance(run, Mapping)] if runs is not None else None
+    cache_token = _history_cache.set(cache)
+    runs_token = _pending_batch_runs.set(queued)
     try:
         yield
     finally:
-        _history_lookup.reset(token)
-        lookup.cache_clear()
+        _pending_batch_runs.reset(runs_token)
+        _history_cache.reset(cache_token)
+        cache.clear()
+
+
+def _prefetch_pending_run_flags(
+    lifecycle_priority: tuple[str, ...],
+    cache: dict[tuple[str, str], Any],
+) -> None:
+    queued = _pending_batch_runs.get()
+    if not queued:
+        return
+    _pending_batch_runs.set(None)
+    priority_list = list(lifecycle_priority)
+    pending: list[tuple[str, dict[str, Any]]] = []
+    seen_keys: set[str] = set()
+    for run in queued:
+        if (
+            run.get("human_reward") is not None
+            or run.get("operator_gate") is not None
+            or run.get("controller_readiness") is not None
+        ):
+            continue
+        wire_item = {
+            "run": {
+                "classification": _wire_value(run.get("classification")),
+                "project_map": {} if isinstance(run.get("project_map"), Mapping) else None,
+            },
+            "human_reward": None,
+            "operator_gate": None,
+            "controller_readiness": None,
+        }
+        payload = {"lifecycle_priority": priority_list, **wire_item}
+        key = json.dumps(payload, separators=(",", ":"))
+        if len(key) > 4096 or key in seen_keys or ("run_flags", key) in cache:
+            continue
+        seen_keys.add(key)
+        pending.append((key, wire_item))
+    if len(pending) < 2:
+        return
+    for start in range(0, len(pending), _MAX_LIFECYCLE_BATCH_ITEMS):
+        chunk = pending[start : start + _MAX_LIFECYCLE_BATCH_ITEMS]
+        results = _call_policy(
+            "run_flags",
+            {
+                "lifecycle_priority": priority_list,
+                "items": [item for _, item in chunk],
+            },
+        )
+        if not isinstance(results, list) or len(results) != len(chunk):
+            raise RuntimeError("TypeScript work_item.lifecycle.evaluate returned an invalid batch response")
+        for (key, _), flags in zip(chunk, results, strict=True):
+            cache[("run_flags", key)] = list(flags) if isinstance(flags, list) else []
 
 
 def _history_policy(operation: str, payload: dict[str, Any]) -> Any:
-    lookup = _history_lookup.get()
-    if lookup is None:
+    cache = _history_cache.get()
+    if cache is None:
         return _call_policy(operation, payload)
     key = json.dumps(payload, separators=(",", ":"))
     if len(key) > 4096:
         return _call_policy(operation, payload)
-    result = lookup(operation, key)
+    cache_key = (operation, key)
+    if cache_key in cache:
+        result = cache[cache_key]
+    else:
+        result = _call_policy(operation, payload)
+        if len(cache) < 512:
+            cache[cache_key] = result
     return list(result) if isinstance(result, list) else result
 
 
@@ -151,6 +212,9 @@ def run_lifecycle_flags(
 ) -> list[str]:
     if not isinstance(run, dict):
         return []
+    cache = _history_cache.get()
+    if cache is not None and _pending_batch_runs.get():
+        _prefetch_pending_run_flags(lifecycle_priority, cache)
     return cast(
         list[str],
         _history_policy(
