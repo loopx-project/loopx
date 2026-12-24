@@ -598,3 +598,42 @@ def test_identical_baseline_and_treatment_values_rejected_on_json_restore(
     null_base_raw["groups"][0]["baseline_value"] = None
     with pytest.raises(ValueError, match="baseline_value must be a non-empty string"):
         AbbaStudyManifest.from_mapping(null_base_raw)
+
+
+def test_checkpoint_pin_and_group_manifest_reject_non_bool_and_non_numeric_coercion() -> None:
+    valid_pin = {
+        "checkpoint_label": "vliw-deep-1098",
+        "task_id": "vliw_kernel_optimization",
+        "stage": "deep_high_context",
+        "checkpoint_sha256": "a" * 64,
+        "tool_schema_sha256": "b" * 64,
+        "frozen_judge_digest": "c" * 64,
+    }
+    # String "false" MUST NOT coerce via bool("false") == True into an eligible pin.
+    for bad_paired in ("false", "true", 0, 1, None, ["false"]):
+        bad_pin = dict(valid_pin, paired_eligible=bad_paired)
+        with pytest.raises(ValueError, match="paired_eligible must be a boolean"):
+            CheckpointPin.from_mapping(bad_pin)
+
+    # Explicit False parses cleanly and is rejected by compose_abba_study_manifest.
+    ineligible_pin = CheckpointPin.from_mapping(dict(valid_pin, paired_eligible=False))
+    assert ineligible_pin.paired_eligible is False
+    with pytest.raises(ValueError, match="Ineligible/saturated checkpoint rejected"):
+        compose_abba_study_manifest(
+            study_id="reject_ineligible",
+            checkpoints=[ineligible_pin],
+            model_id="gpt-5.4",
+        )
+
+    # Non-numeric, boolean, null, or non-finite min_active_compute_seconds MUST raise ValueError on JSON restore.
+    manifest = compose_abba_study_manifest(
+        study_id="strict_min_active",
+        checkpoints=_three_diversified_pins(),
+        model_id="gpt-5.4",
+    )
+    raw = manifest.to_dict()
+    for bad_min in (None, True, False, "28800", float("nan"), float("inf")):
+        mutated = json.loads(json.dumps(raw))
+        mutated["groups"][0]["min_active_compute_seconds"] = bad_min
+        with pytest.raises(ValueError, match="min_active_compute_seconds"):
+            AbbaStudyManifest.from_mapping(mutated)

@@ -133,6 +133,13 @@ class CheckpointPin:
             label = _sanitize_pin_label(raw["bundle_label"])
         else:
             label = _require_safe_id(raw_label, "checkpoint_label")
+        if "paired_eligible" in raw:
+            raw_paired = raw["paired_eligible"]
+            if not isinstance(raw_paired, bool):
+                raise ValueError("paired_eligible must be a boolean")
+            paired_eligible = raw_paired
+        else:
+            paired_eligible = True
         return cls(
             checkpoint_label=label,
             task_id=_require_safe_id(raw.get("task_id"), "task_id"),
@@ -140,7 +147,7 @@ class CheckpointPin:
             checkpoint_sha256=_require_hex64(raw.get("checkpoint_sha256"), "checkpoint_sha256"),
             tool_schema_sha256=_require_hex64(raw.get("tool_schema_sha256"), "tool_schema_sha256"),
             frozen_judge_digest=_require_hex64(raw.get("frozen_judge_digest"), "frozen_judge_digest"),
-            paired_eligible=bool(raw.get("paired_eligible", True)),
+            paired_eligible=paired_eligible,
             score_polarity=_require_score_polarity(raw.get("score_polarity")),
         )
 
@@ -426,6 +433,13 @@ class AbbaGroupManifest:
         raw_treatment = raw.get("treatment_value")
         if not isinstance(raw_treatment, str) or not raw_treatment.strip():
             raise ValueError("treatment_value must be a non-empty string")
+        if "min_active_compute_seconds" in raw:
+            raw_min_active = raw["min_active_compute_seconds"]
+            if isinstance(raw_min_active, bool) or not isinstance(raw_min_active, (int, float)):
+                raise ValueError("min_active_compute_seconds must be a finite number")
+            min_active_val = float(raw_min_active)
+        else:
+            min_active_val = MIN_ACTIVE_COMPUTE_SECONDS
         return cls(
             group_id=_require_safe_id(raw.get("group_id"), "group_id"),
             factor=raw_factor,
@@ -437,9 +451,7 @@ class AbbaGroupManifest:
             frozen_judge_digest=_require_hex64(raw.get("frozen_judge_digest"), "frozen_judge_digest"),
             model_id=_require_safe_id(raw.get("model_id"), "model_id"),
             reasoning_effort=_require_safe_id(raw.get("reasoning_effort"), "reasoning_effort"),
-            min_active_compute_seconds=float(
-                raw.get("min_active_compute_seconds", MIN_ACTIVE_COMPUTE_SECONDS)
-            ),
+            min_active_compute_seconds=min_active_val,
             baseline_value=raw_baseline,
             treatment_value=raw_treatment,
             slots=tuple(AbbaSlotRecord.from_mapping(item) for item in raw_slots),
