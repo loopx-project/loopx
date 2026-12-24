@@ -118,6 +118,12 @@ class InMemorySnapshotProvider:
     def fork(self, parent: CommitRef, workspace_id: str) -> OpResult:
         if parent.commit_id not in self._commits:
             return OpResult(OperationStatus.FAILED, detail=f"unknown parent commit: {parent.commit_id}")
+        existing = self._workspaces.get(workspace_id)
+        if existing is not None and (existing.dirty or existing.unknown_pending or existing.interrupted):
+            return OpResult(
+                OperationStatus.REFUSED,
+                detail=f"workspace has uncommitted or unreconciled state; discard before reuse: {workspace_id}",
+            )
         self._workspaces[workspace_id] = _WorkspaceState(
             base_commit=parent,
             working=dict(self._commits[parent.commit_id]),
@@ -170,6 +176,12 @@ class InMemorySnapshotProvider:
         return OpResult(OperationStatus.OK, commit=new_ref, detail="committed")
 
     def merge(self, source_a: CommitRef, source_b: CommitRef, base: CommitRef, workspace_id: str) -> OpResult:
+        existing = self._workspaces.get(workspace_id)
+        if existing is not None and (existing.dirty or existing.unknown_pending or existing.interrupted):
+            return OpResult(
+                OperationStatus.REFUSED,
+                detail=f"workspace has uncommitted or unreconciled state; discard before reuse: {workspace_id}",
+            )
         t_base = self._commits.get(base.commit_id)
         t_a = self._commits.get(source_a.commit_id)
         t_b = self._commits.get(source_b.commit_id)
@@ -249,6 +261,7 @@ class LocalWorktreeProvider:
         self._ws_base: dict[str, CommitRef] = {}
         self._ws_dirty: dict[str, bool] = {}
         self._ws_unknown: dict[str, bool] = {}
+        self._ws_interrupted: dict[str, bool] = {}
         self._seq = 0
         self._logical_bytes = 0
 
@@ -284,14 +297,28 @@ class LocalWorktreeProvider:
     def init_base(self, files: dict[str, FileEntry]) -> CommitRef:
         return self._store_snapshot(dict(files), None)
 
+    def _has_unreconciled_state(self, workspace_id: str) -> bool:
+        return bool(
+            self._ws_dirty.get(workspace_id)
+            or self._ws_unknown.get(workspace_id)
+            or self._ws_interrupted.get(workspace_id)
+        )
+
     def fork(self, parent: CommitRef, workspace_id: str) -> OpResult:
         if parent.commit_id not in self._meta:
             return OpResult(OperationStatus.FAILED, detail=f"unknown parent commit: {parent.commit_id}")
+        if workspace_id in self._ws_base and self._has_unreconciled_state(workspace_id):
+            return OpResult(
+                OperationStatus.REFUSED,
+                detail=f"workspace has uncommitted or unreconciled state; discard before reuse: {workspace_id}",
+            )
         entries = dict(self._meta[parent.commit_id])
         self._materialize(self._ws_dir / workspace_id, entries)
+        self._meta.pop(f"_ws:{workspace_id}", None)
         self._ws_base[workspace_id] = parent
         self._ws_dirty[workspace_id] = False
         self._ws_unknown[workspace_id] = False
+        self._ws_interrupted[workspace_id] = False
         return OpResult(OperationStatus.OK, commit=parent, detail="forked")
 
     def write_file(self, workspace_id: str, rel_path: str, entry: FileEntry) -> OpResult:
@@ -299,7 +326,7 @@ class LocalWorktreeProvider:
             return OpResult(OperationStatus.REFUSED, detail=f"external path refused: {rel_path}")
         if workspace_id not in self._ws_base:
             return OpResult(OperationStatus.FAILED, detail=f"missing workspace: {workspace_id}")
-        if self._ws_unknown.get(workspace_id):
+        if self._ws_unknown.get(workspace_id) or self._ws_interrupted.get(workspace_id):
             return OpResult(OperationStatus.UNKNOWN, detail="workspace halted pending reconciliation")
         ws_path = self._ws_dir / workspace_id / rel_path
         ws_path.parent.mkdir(parents=True, exist_ok=True)
@@ -349,6 +376,11 @@ class LocalWorktreeProvider:
         return OpResult(OperationStatus.OK, commit=ref, detail="committed")
 
     def merge(self, source_a: CommitRef, source_b: CommitRef, base: CommitRef, workspace_id: str) -> OpResult:
+        if workspace_id in self._ws_base and self._has_unreconciled_state(workspace_id):
+            return OpResult(
+                OperationStatus.REFUSED,
+                detail=f"workspace has uncommitted or unreconciled state; discard before reuse: {workspace_id}",
+            )
         t_base = self._meta.get(base.commit_id)
         t_a = self._meta.get(source_a.commit_id)
         t_b = self._meta.get(source_b.commit_id)
@@ -381,6 +413,8 @@ class LocalWorktreeProvider:
         self._materialize(self._ws_dir / workspace_id, merged)
         self._ws_base[workspace_id] = ref
         self._ws_dirty[workspace_id] = False
+        self._ws_unknown[workspace_id] = False
+        self._ws_interrupted[workspace_id] = False
         self._meta.pop(f"_ws:{workspace_id}", None)
         return OpResult(OperationStatus.OK, commit=ref, detail="merged cleanly")
 
@@ -391,7 +425,12 @@ class LocalWorktreeProvider:
         self._ws_base.pop(workspace_id, None)
         self._ws_dirty.pop(workspace_id, None)
         self._ws_unknown.pop(workspace_id, None)
+        self._ws_interrupted.pop(workspace_id, None)
         self._meta.pop(f"_ws:{workspace_id}", None)
+
+    def mark_interrupted(self, workspace_id: str) -> None:
+        if workspace_id in self._ws_base:
+            self._ws_interrupted[workspace_id] = True
 
     def export_patch(self, base: CommitRef, target: CommitRef) -> dict[str, FileEntry | None]:
         t_base = self._meta[base.commit_id]
