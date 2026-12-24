@@ -147,6 +147,56 @@ def test_workspace_discard_does_not_gc_committed_history() -> None:
     assert provider.read_file("w2", "a.txt") == FileEntry(content=b"world" * 100)
 
 
+def test_workspace_reuse_refuses_dirty_or_unknown_and_prevents_patch_leak_across_providers(tmp_path: Path) -> None:
+    mem = InMemorySnapshotProvider()
+    wt = LocalWorktreeProvider(tmp_path / "wt")
+
+    for provider in (mem, wt):
+        base = provider.init_base({"a.txt": FileEntry(content=b"base")})
+        assert provider.fork(base, "w").status is OperationStatus.OK
+        assert provider.write_file("w", "a.txt", FileEntry(content=b"dirty")).status is OperationStatus.OK
+
+        # 1) Reusing a dirty workspace ID without discard() is refused BEFORE touching disk or cache.
+        refused_dirty = provider.fork(base, "w")
+        assert refused_dirty.status is OperationStatus.REFUSED
+        assert provider.read_file("w", "a.txt") == FileEntry(content=b"dirty")
+        if isinstance(provider, LocalWorktreeProvider):
+            assert (tmp_path / "wt" / "_workspaces" / "w" / "a.txt").read_bytes() == b"dirty"
+
+        # 2) Reusing an UNKNOWN (lost-reply) workspace ID without discard() is also refused.
+        lost = provider.commit("w", simulate_lost_reply=True)
+        assert lost.status is OperationStatus.UNKNOWN
+        assert provider.fork(base, "w").status is OperationStatus.REFUSED
+
+        # 3) Explicit discard("w") + fork(base, "w") resets disk, read_file, list_entries, and export_patch cleanly.
+        provider.discard("w")
+        refork = provider.fork(base, "w")
+        assert refork.status is OperationStatus.OK
+        assert provider.read_file("w", "a.txt") == FileEntry(content=b"base")
+        if isinstance(provider, LocalWorktreeProvider):
+            assert (tmp_path / "wt" / "_workspaces" / "w" / "a.txt").read_bytes() == b"base"
+
+        assert provider.write_file("w", "b.txt", FileEntry(content=b"new")).status is OperationStatus.OK
+        c_b = provider.commit("w")
+        assert c_b.status is OperationStatus.OK and c_b.commit is not None
+        patch_b = provider.export_patch(base, c_b.commit)
+        # Old uncommitted edit to a.txt must NEVER leak into the new b.txt patch.
+        assert patch_b == {"b.txt": FileEntry(content=b"new")}
+
+        # 4) Reusing a clean (already committed, non-dirty) workspace ID resets working tree & cache consistently.
+        clean_refork = provider.fork(base, "w")
+        assert clean_refork.status is OperationStatus.OK
+        assert provider.read_file("w", "a.txt") == FileEntry(content=b"base")
+        assert provider.read_file("w", "b.txt") is None
+        if isinstance(provider, LocalWorktreeProvider):
+            assert (tmp_path / "wt" / "_workspaces" / "w" / "a.txt").read_bytes() == b"base"
+            assert not (tmp_path / "wt" / "_workspaces" / "w" / "b.txt").exists()
+        assert provider.write_file("w", "c.txt", FileEntry(content=b"only-c")).status is OperationStatus.OK
+        c_c = provider.commit("w")
+        assert c_c.status is OperationStatus.OK and c_c.commit is not None
+        assert provider.export_patch(base, c_c.commit) == {"c.txt": FileEntry(content=b"only-c")}
+
+
 def test_dod_attribution_distinguishes_positive_and_inconclusive() -> None:
     def make_set(gf_ok: bool, gw_ok: bool, nf_ok: bool, nw_ok: bool, seed: int) -> list[AttemptRecord]:
         mapping = [
