@@ -3,11 +3,17 @@
 import json
 
 import pytest
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from monitor_poll_canonical_fixture import AGENT, GOAL, _cli, _fixture, _ok, _poll_events
 
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.testing.canary_harness import read_run_index, run_json_cli
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "monitor-poll-successor-sqlite"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -17,8 +23,7 @@ from loopx.control_plane.testing.canary_harness import read_run_index, run_json_
     ("region-a", "synthetic-head-2", False),
     ("region-b", "synthetic-head-1", True),
 ], ids=["new-result-unscoped", "same-result-other-scope", "new-result-same-scope", "explicit-targets"])
-def test_poll_replay_keeps_each_successor(tmp_path, monkeypatch, provider, second_scope, second_hash, explicit_target):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_poll_replay_keeps_each_successor(tmp_path, provider, second_scope, second_hash, explicit_target):
     registry, runtime, _display, monitor, command = _fixture(tmp_path / "case", provider=provider)
 
     def successors():
@@ -74,8 +79,7 @@ def test_poll_replay_keeps_each_successor(tmp_path, monkeypatch, provider, secon
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_material_handoff_consumes_only_the_observed_deadline(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_material_handoff_consumes_only_the_observed_deadline(tmp_path, provider):
     registry, runtime, _, monitor, command = _fixture(tmp_path, provider=provider, recurring=False)
 
     # Stop after the provider wrote both successors but before the poll event.

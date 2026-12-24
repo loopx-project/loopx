@@ -16,12 +16,18 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 import test_quota_settlement_cli as fixture
 from loopx.control_plane.quota.effect_program import ReceiptBoundReplayPhase
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
 from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
 from tests.test_external_scheduler_worker import worker
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "research-stage-cont-sqlite"):
+        yield
 
 
 def _vision(evidence: str) -> dict:
@@ -99,7 +105,6 @@ print(json.dumps({"ok":True,"completed_todo_id":request["todo_id"]}))
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("owner_revises_requirements", [False, True])
 def test_stage_no_followup_runs_existing_next_stage_once(tmp_path, monkeypatch, provider, owner_revises_requirements):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     monkeypatch.chdir(project)
     monkeypatch.setenv("PYTHONPATH", str(fixture.REPO_ROOT))

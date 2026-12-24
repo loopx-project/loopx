@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime, read_fixture_todos
 from loopx.cli import main as cli_main
 from test_quota_settlement_cli import (
     AGENT_ID, ALTERNATIVE_TODO_ID, GOAL_ID, TODO_ID,
@@ -16,6 +16,12 @@ from test_quota_settlement_cli import (
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "causal-blocked-closeout-sqlite"):
+        yield
 
 MONITOR_ID = "todo_causal_monitor"
 
@@ -30,8 +36,6 @@ def test_pending_causal_wait_settles_once_and_releases_independent_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     provider: str, kind: str, defer: bool, cycle: bool, target_status: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
 
     def cli(*args: str, cwd: Path = project) -> tuple[int, dict]:

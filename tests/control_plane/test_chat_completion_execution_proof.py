@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
 from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
@@ -17,9 +17,14 @@ from loopx.control_plane.work_items.task_lease import acquire_task_lease, inspec
 from loopx.todos import add_goal_todo, list_goal_todos
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "chat-completion-proof-sqlite"):
+        yield
+
+
 def fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *,
             ttl_seconds: int = 600, validation: bool = False):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     # Create through the native owner after selecting an empty canonical store.
     # The retired Markdown writer cannot bootstrap a completion-proof fixture.
     registry, runtime, state = promoted_create_fixture(

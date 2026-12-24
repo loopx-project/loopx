@@ -3,17 +3,22 @@ from __future__ import annotations
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.quota.blocked_transition_notice import collect_blocked_transition_notices
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "selected-fallback-notice-sqlite"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("selection", ["first", "explicit", "continuity"])
 def test_native_fallback_notice_tracks_final_selection(tmp_path, monkeypatch, provider, selection):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     goal, agent = "selected-fallback", "agent-a"
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     state.write_text("---\nstatus: active\n---\n# Goal\n## Objective\nDeliver the compatible export.\n")
