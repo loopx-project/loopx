@@ -786,6 +786,130 @@ def test_material_review_recovers_journal_verified_zero_write_host_failure_when_
         },
     }
     assert continuation._is_journal_verified_zero_write_host_failure(bad_journal) is False
+
+
+def test_managed_material_review_recovery_accepts_proven_turn_start_hook_state_write_and_fails_closed():
+    from datetime import datetime, timezone
+    import pytest
+
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.control_plane.turn_driver.host_failure import build_host_failure_record
+
+    page_ref = "sha256:" + "d" * 64
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    completed_ts = datetime(2026, 12, 24, 0, 0, 0, tzinfo=timezone.utc).timestamp()
+    proven_dispatch = {
+        "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+        "phase": "turn_start",
+        "registered_count": 2,
+        "invoked_count": 2,
+        "results": [
+            {"hook_id": "lark.turn_start_inbox_sync", "local_private_state_mutated": True},
+            {"hook_id": "semantic_preference.agent_context", "local_private_state_mutated": False},
+        ],
+    }
+
+    def _make_turn(
+        *,
+        state_written: object = True,
+        host_invoked: object = True,
+        scheduler_acknowledged: object = False,
+        result_kind: str = "host_failure",
+        dispatch: object = proven_dispatch,
+        recorded_state_written: object = False,
+        completed_phases: list[str] | None = None,
+    ) -> dict[str, object]:
+        native: dict[str, object] = {
+            "status": "failed",
+            "result_kind": result_kind,
+            "effects": {
+                "host_invoked": host_invoked,
+                "state_written": state_written,
+                "quota_spent": False,
+                "scheduler_acknowledged": scheduler_acknowledged,
+            },
+            "host_failure": build_host_failure_record("executor_timeout", attempt=1),
+            "journal_observation": {
+                "journal_consistent": True,
+                "journal_status": "failed",
+                "completed_phases": [] if completed_phases is None else completed_phases,
+                "recorded_effects": {
+                    "host_invoked": None,
+                    "state_written": recorded_state_written,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
+                },
+            },
+        }
+        if dispatch is not None:
+            native["turn_start_capability_hook_dispatch"] = dispatch
+        return {
+            "status": "completed",
+            "completed_at": "2026-12-24T00:00:00Z",
+            "response": {"native_loopx": native},
+        }
+
+    hook_timeout_turn = _make_turn()
+    assert continuation._is_journal_verified_zero_write_host_failure(hook_timeout_turn) is True
+
+    turns = {"managed." + base_op: hook_timeout_turn}
+
+    class _Store:
+        def turn_for_client(self, _sid, cid):
+            return turns.get(cid)
+
+    store = _Store()
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, now=completed_ts + 5, zero_inbox_effects_fn=lambda: True,
+    ) == f"{base_op}.recovery"
+
+    # Dirty inbox still fails closed even with proven turn-start hook state write.
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as dirty_exc:
+        continuation._resolve_material_review_operation_id(
+            store, "s1", page_ref, now=completed_ts + 5, zero_inbox_effects_fn=lambda: False,
+        )
+    assert dirty_exc.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+
+    # Pre-execution failure with proven turn-start hook state write qualifies as zero-write failure.
+    pre_exec_turn = _make_turn(host_invoked=False, result_kind="quota_blocked")
+    assert continuation._is_zero_write_material_review_failure(pre_exec_turn) is True
+    assert continuation._is_zero_write_material_review_failure(
+        _make_turn(host_invoked=True, result_kind="quota_blocked")
+    ) is False
+
+    # Fail-closed counterexamples must all be rejected.
+    bad_dispatches = [
+        None,
+        {**proven_dispatch, "uncertain_local_effects": True},
+        {**proven_dispatch, "phase": "post_writeback"},
+        {**proven_dispatch, "results": [{"hook_id": "a", "local_private_state_mutated": False}]},
+        {
+            **proven_dispatch,
+            "results": [
+                {"hook_id": "a", "local_private_state_mutated": True},
+                {"hook_id": "b", "local_private_state_mutated": None},
+            ],
+        },
+    ]
+    for bad_dispatch in bad_dispatches:
+        bad_turn = _make_turn(dispatch=bad_dispatch)
+        assert continuation._is_journal_verified_zero_write_host_failure(bad_turn) is False
+        turns = {"managed." + base_op: bad_turn}
+        with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as exc_info:
+            continuation._resolve_material_review_operation_id(
+                store, "s1", page_ref, now=completed_ts + 30, zero_inbox_effects_fn=lambda: True,
+            )
+        assert exc_info.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+
+    # Journal showing task write or completed phase still fails closed.
+    assert continuation._is_journal_verified_zero_write_host_failure(
+        _make_turn(recorded_state_written=True)
+    ) is False
+    assert continuation._is_journal_verified_zero_write_host_failure(
+        _make_turn(completed_phases=["host_execute"])
+    ) is False
+
+
 def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_peer(monkeypatch, tmp_path):
     import pytest
 

@@ -3,6 +3,7 @@
 This adapter invokes capability-owned registrations. Selection, permissions,
 fact validation and cadence stay with their existing TypeScript owners.
 """
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -82,3 +83,30 @@ def attach_turn_start_effects(payload: dict[str, Any], dispatch: dict[str, Any])
         effects["state_written"] = written
     if isinstance(payload.get("boundary"), dict):
         payload["boundary"]["read_only"] = False
+
+
+def has_proven_turn_start_hook_state_write(payload: Mapping[str, Any]) -> bool:
+    """True iff ``payload`` proves ``state_written=True`` originated from deterministic turn-start hooks."""
+    dispatch = payload.get("turn_start_capability_hook_dispatch")
+    if not isinstance(dispatch, Mapping):
+        return False
+    if dispatch.get("schema_version") != "loopx_turn_start_capability_hook_dispatch_v1":
+        return False
+    if dispatch.get("phase") != "turn_start":
+        return False
+    uncertain = dispatch.get("uncertain_local_effects")
+    if uncertain is not None and uncertain is not False:
+        return False
+    results = dispatch.get("results")
+    if not isinstance(results, list) or not results:
+        return False
+    saw_mutated = False
+    for row in results:
+        if not isinstance(row, Mapping):
+            return False
+        mutated = row.get("local_private_state_mutated")
+        if not isinstance(mutated, bool):
+            return False
+        if mutated is True:
+            saw_mutated = True
+    return saw_mutated

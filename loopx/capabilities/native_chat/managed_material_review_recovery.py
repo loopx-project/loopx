@@ -11,6 +11,7 @@ from ...control_plane.turn_driver.host_failure import (
     host_failure_retry_available,
     normalize_host_failure_record,
 )
+from ..turn_start import has_proven_turn_start_hook_state_write
 from .steward_commands import native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
@@ -49,10 +50,16 @@ def _is_zero_write_material_review_failure(turn: Any) -> bool:
     if not isinstance(native, dict) or native.get("status") != "failed":
         return False
     effects = native.get("effects")
+    if not isinstance(effects, dict) or effects.get("quota_spent") is not False:
+        return False
+    state_written = effects.get("state_written")
+    if state_written is False:
+        return True
     return (
-        isinstance(effects, dict)
-        and effects.get("state_written") is False
-        and effects.get("quota_spent") is False
+        state_written is True
+        and effects.get("host_invoked") is False
+        and effects.get("scheduler_acknowledged") is False
+        and has_proven_turn_start_hook_state_write(native)
     )
 
 
@@ -69,10 +76,11 @@ def _extract_journal_verified_zero_write_host_failure(turn: Any) -> dict[str, An
     if native.get("result_kind") != "host_failure":
         return None
     effects = native.get("effects")
-    if (
-        not isinstance(effects, Mapping)
-        or effects.get("state_written") is not None
-        or effects.get("quota_spent") is not False
+    if not isinstance(effects, Mapping) or effects.get("quota_spent") is not False:
+        return None
+    state_written = effects.get("state_written")
+    if state_written is not None and not (
+        state_written is True and has_proven_turn_start_hook_state_write(native)
     ):
         return None
     observation = native.get("journal_observation")
