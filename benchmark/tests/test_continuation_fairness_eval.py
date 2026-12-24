@@ -573,3 +573,71 @@ def test_omitted_treatment_wasted_active_ms_cannot_claim_savings(tmp_path: Path)
     parsed_zero = json.loads(p_zero.stdout)
     assert parsed_zero["verdict"] == "improved"
     assert "wasted_active_compute_saved" in parsed_zero["improvement_signals"]
+
+
+def test_omitted_priority_inversion_count_cannot_claim_improvement_or_regression(tmp_path: Path) -> None:
+    common = {
+        "case_id": "inversion_case",
+        "model_id": "gpt-5.4",
+        "budget_tier": "8h_active",
+        "total_turns": 10,
+        "acceptance_met": True,
+        "first_acceptance_turn": 5,
+        "closed_proactively": False,
+        "closeout_turn": None,
+        "active_compute_ms": 1000,
+        "excluded_non_active_ms": 0,
+        "wasted_active_ms_after_acceptance": 200,
+        "agent_turn_counts": {"a": 5, "b": 5},
+        "control_plane_overhead_ratio": 0.01,
+    }
+    base_2 = tmp_path / "base_2.json"
+    base_omit = tmp_path / "base_omit.json"
+    treat_2 = tmp_path / "treat_2.json"
+    treat_omit = tmp_path / "treat_omit.json"
+    treat_0 = tmp_path / "treat_0.json"
+
+    base_2.write_text(json.dumps({"arm_id": "baseline", "cases": [{**common, "priority_inversion_count": 2}]}), encoding="utf-8")
+    base_omit.write_text(json.dumps({"arm_id": "baseline", "cases": [dict(common)]}), encoding="utf-8")
+    treat_2.write_text(json.dumps({"arm_id": "treatment", "cases": [{**common, "priority_inversion_count": 2}]}), encoding="utf-8")
+    treat_omit.write_text(json.dumps({"arm_id": "treatment", "cases": [dict(common)]}), encoding="utf-8")
+    treat_0.write_text(json.dumps({"arm_id": "treatment", "cases": [{**common, "priority_inversion_count": 0}]}), encoding="utf-8")
+
+    def _run(bp: Path, tp: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "benchmark.runtime.continuation_fairness_eval",
+                "--baseline",
+                str(bp),
+                "--treatment",
+                str(tp),
+                "--fail-on-regression",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. 2 vs 2 -> neutral (exit 0).
+    p_same = _run(base_2, treat_2)
+    assert p_same.returncode == 0, p_same.stderr
+    assert json.loads(p_same.stdout)["verdict"] == "neutral"
+
+    # 2. 2 vs omitted treatment -> fail closed (never claims priority_inversions_reduced).
+    p_omit_treat = _run(base_2, treat_omit)
+    assert p_omit_treat.returncode != 0
+    assert "priority_inversion_count measurement mismatch" in p_omit_treat.stderr
+
+    # 3. omitted baseline vs 2 -> fail closed (never falsely reports regression / exit 2 from regression).
+    p_omit_base = _run(base_omit, treat_2)
+    assert p_omit_base.returncode != 0
+    assert "priority_inversion_count measurement mismatch" in p_omit_base.stderr
+
+    # 4. 2 vs explicit 0 -> improved with priority_inversions_reduced (exit 0).
+    p_zero = _run(base_2, treat_0)
+    assert p_zero.returncode == 0, p_zero.stderr
+    parsed_zero = json.loads(p_zero.stdout)
+    assert parsed_zero["verdict"] == "improved"
+    assert "priority_inversions_reduced" in parsed_zero["improvement_signals"]

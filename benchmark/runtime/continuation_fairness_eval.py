@@ -101,6 +101,7 @@ class CaseTrajectoryRecord:
     control_plane_context_overhead_ratio: float | None = None
     control_plane_tool_overhead_ratio: float | None = None
     wasted_active_ms_measured: bool = True
+    priority_inversion_count_measured: bool = True
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.case_id, "case_id")
@@ -251,6 +252,13 @@ class CaseTrajectoryRecord:
             if not wasted_measured
             else _require_non_neg_int(raw_wasted, "wasted_active_ms_after_acceptance")
         )
+        raw_inversions = raw.get("priority_inversion_count")
+        inversions_measured = raw_inversions is not None
+        inversions_val = (
+            0
+            if not inversions_measured
+            else _require_non_neg_int(raw_inversions, "priority_inversion_count")
+        )
 
         return cls(
             case_id=_require_non_empty_str(raw.get("case_id"), "case_id"),
@@ -277,10 +285,7 @@ class CaseTrajectoryRecord:
             ),
             wasted_active_ms_after_acceptance=wasted_val,
             agent_turn_counts=agent_turn_counts,
-            priority_inversion_count=_require_non_neg_int(
-                raw.get("priority_inversion_count", 0),
-                "priority_inversion_count",
-            ),
+            priority_inversion_count=inversions_val,
             control_plane_overhead_ratio=_optional_non_neg_finite_float(
                 _pick("control_plane_overhead_ratio"),
                 "control_plane_overhead_ratio",
@@ -298,6 +303,7 @@ class CaseTrajectoryRecord:
                 "control_plane_tool_overhead_ratio",
             ),
             wasted_active_ms_measured=wasted_measured,
+            priority_inversion_count_measured=inversions_measured,
         )
 
 
@@ -613,6 +619,11 @@ def evaluate_paired_continuation_fairness(
             raise ValueError(
                 f"Comparability violation on {case_id}: wasted_active_ms_after_acceptance measurement mismatch "
                 f"(baseline_measured={b.wasted_active_ms_measured} vs treatment_measured={t.wasted_active_ms_measured})"
+            )
+        if b.priority_inversion_count_measured != t.priority_inversion_count_measured:
+            raise ValueError(
+                f"Comparability violation on {case_id}: priority_inversion_count measurement mismatch "
+                f"(baseline_measured={b.priority_inversion_count_measured} vs treatment_measured={t.priority_inversion_count_measured})"
             )
 
         delta_unnecessary: int | None = None
