@@ -1411,3 +1411,61 @@ test("work-lane-only periodic review triggers comparison for journaled lanes and
   });
   assert.equal(preWindowOnly.work_comparison, undefined);
 });
+
+test("repeated in-window Todo runs do not crowd out distinct pre-window fixes via priorEarlier", () => {
+  const makeJournaledWork = (minute: number, todo: string, keyHex: string): SourcedRow => {
+    const base = pair(minute, todo)[0];
+    return {
+      ...base,
+      delivery_outcome: "outcome_progress",
+      progress_observation: null,
+      health_check: `Work ${todo} @${minute}`,
+      _source_facts: {...base._source_facts, turn_journal_key: "sha256:" + keyHex.repeat(64)},
+    };
+  };
+  const preFixB = makeJournaledWork(30, "todo_fix_b", "a");
+  const preFixA = makeJournaledWork(31, "todo_fix_a", "b");
+  // Repeated pre-window runs of the same recurring monitor Todo before the window.
+  const preMonitorRepeats = [32, 33, 34, 35, 36, 37].map((minute, idx) =>
+    makeJournaledWork(minute, "todo_monitor", String(idx + 1)),
+  );
+  // Three in-window runs of todo_monitor leave 3 backfill slots.
+  const inWindowMonitor = [46, 47, 48].map((minute, idx) =>
+    makeJournaledWork(minute, "todo_monitor", ["c", "d", "e"][idx]!),
+  );
+  const trigger = {
+    kind: "periodic_review_due",
+    agent_id: request.agent_id,
+    oldest_counted_generated_at: inWindowMonitor[0]!.generated_at,
+    latest_generated_at: inWindowMonitor[2]!.generated_at,
+  };
+  const ctx = projectReplanContext({
+    ...request,
+    rows: [preFixB, preFixA, ...preMonitorRepeats, ...inWindowMonitor],
+    obligation: {...request.obligation, triggers: [trigger]},
+  });
+  const examples = ((ctx.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  assert.equal(examples.length, 6);
+  const todoIds = examples.map(item => String(item.todo_id));
+  assert.ok(todoIds.includes("todo_fix_a"), `expected todo_fix_a in ${JSON.stringify(todoIds)}`);
+  assert.ok(todoIds.includes("todo_fix_b"), `expected todo_fix_b in ${JSON.stringify(todoIds)}`);
+  // When the in-window Todo has only one run (no inWindowEarlier), priorEarlier still pairs across the boundary.
+  const singleInWindow = makeJournaledWork(50, "todo_series", "f");
+  const preSeriesEarlier = makeJournaledWork(40, "todo_series", "0");
+  const boundaryTrigger = {
+    kind: "periodic_review_due",
+    agent_id: request.agent_id,
+    oldest_counted_generated_at: singleInWindow.generated_at,
+    latest_generated_at: singleInWindow.generated_at,
+  };
+  const boundaryCtx = projectReplanContext({
+    ...request,
+    rows: [preFixB, preFixA, preSeriesEarlier, singleInWindow],
+    obligation: {...request.obligation, triggers: [boundaryTrigger]},
+  });
+  const boundaryIds = (((boundaryCtx.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[])
+    .map(item => String(item.todo_id));
+  assert.equal(boundaryIds.filter(id => id === "todo_series").length, 2);
+  assert.ok(boundaryIds.includes("todo_fix_a"));
+  assert.ok(boundaryIds.includes("todo_fix_b"));
+});

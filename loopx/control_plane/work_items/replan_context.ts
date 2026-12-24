@@ -1090,6 +1090,8 @@ function selectRecentWorkLeads(
   const seen = new Set<string>();
   const recent: JsonObject[] = [];
   const prior: JsonObject[] = [];
+  const priorDistinctTodos = new Set<string>();
+  const priorRepeat: JsonObject[] = [];
   const laneRecent: JsonObject[] = [];
   const lanePrior: JsonObject[] = [];
   let latest: JsonObject | undefined;
@@ -1109,7 +1111,17 @@ function selectRecentWorkLeads(
       const item = {todo_id: row.todo_id, evidence_ref};
       if (source.turn_journal_key) {
         if (inWindow) recent.push(item);
-        else if (prior.length < MAX_WORK_REPORTS) prior.push(item);
+        else {
+          const todoKey = String(row.todo_id);
+          if (!priorDistinctTodos.has(todoKey)) {
+            if (prior.length < MAX_WORK_REPORTS) {
+              priorDistinctTodos.add(todoKey);
+              prior.push(item);
+            }
+          } else if (priorRepeat.length < MAX_WORK_REPORTS) {
+            priorRepeat.push(item);
+          }
+        }
       }
       if (!latest) {
         if (inWindow) latest = item;
@@ -1139,8 +1151,27 @@ function selectRecentWorkLeads(
   const windowLeads = [...new Set([latest, inWindowOther, inWindowEarlier, ...recent]
     .filter((item): item is JsonObject => !!item))].slice(0, MAX_WORK_REPORTS);
   const windowSet = new Set(windowLeads);
-  const preWindowLeads = [...new Set([priorOther, priorEarlier, ...prior]
-    .filter((item): item is JsonObject => !!item && !windowSet.has(item)))];
+  const windowTodoIds = new Set(windowLeads.map(item => String(item.todo_id)));
+  const rawPreWindow = [...new Set([
+    priorOther,
+    ...(inWindowEarlier ? [] : [priorEarlier]),
+    ...prior,
+    ...(inWindowEarlier ? [priorEarlier] : []),
+    ...priorRepeat,
+  ].filter((item): item is JsonObject => !!item && !windowSet.has(item)))];
+  const seenPreTodos = new Set(windowTodoIds);
+  const distinctPre: JsonObject[] = [];
+  const duplicatePre: JsonObject[] = [];
+  for (const item of rawPreWindow) {
+    const todoKey = String(item.todo_id);
+    if (!seenPreTodos.has(todoKey) || (!inWindowEarlier && item === priorEarlier)) {
+      seenPreTodos.add(todoKey);
+      distinctPre.push(item);
+    } else {
+      duplicatePre.push(item);
+    }
+  }
+  const preWindowLeads = [...distinctPre, ...duplicatePre];
   const prioritizedTodos = latest && !inWindowOther && priorOther && preWindowLeads[0] === priorOther
     ? [latest, priorOther, ...windowLeads.slice(1)]
     : windowLeads;
