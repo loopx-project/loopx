@@ -12,6 +12,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -50,8 +51,17 @@ def _as_optional_float(value: object) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        parsed = float(value)
+        if math.isfinite(parsed):
+            return parsed
     return None
+
+
+def _as_optional_non_negative_float(value: object) -> float | None:
+    parsed = _as_optional_float(value)
+    if parsed is None or parsed < 0.0:
+        return None
+    return parsed
 
 
 def _as_optional_int(value: object) -> int | None:
@@ -378,7 +388,7 @@ def _extract_hardening_fields(
         or point_metadata.get("frozen_judge_digest")
         or score_receipt.get("frozen_judge_digest")
     )
-    active_compute_seconds = _as_optional_float(
+    active_compute_seconds = _as_optional_non_negative_float(
         verified.get("active_compute_seconds")
         if verified.get("active_compute_seconds") is not None
         else point_metadata.get("active_compute_seconds")

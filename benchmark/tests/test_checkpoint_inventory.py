@@ -762,3 +762,26 @@ def test_missing_active_compute_seconds_requires_reseal_while_recorded_zero_is_r
     )
     assert ci_mod.main(["--bundle", str(zero_dir), "--fail-on-reseal-needed"]) == 0
 
+    # 3. Negative or non-finite active_compute_seconds MUST fail closed (reseal_recommended + exit 3).
+    for label_suffix, bad_val in (("neg", -1.0), ("nan", float("nan")), ("inf", float("inf"))):
+        bad_dir = tmp_path / f"bad-active-{label_suffix}" / "bundle"
+        bad_dir.mkdir(parents=True)
+        rec_bad = audit_checkpoint_bundle(
+            bad_dir,
+            root=tmp_path,
+            verify_fn=lambda _p, bv=bad_val, tag=label_suffix: _make_verified(bv, f"ckpt-bad-{tag}"),
+        )
+        assert rec_bad.ok is True
+        assert rec_bad.paired_eligible is True
+        assert rec_bad.active_compute_seconds is None
+        assert rec_bad.upgrade_actions == ("record_active_compute_seconds",)
+        assert rec_bad.readiness_status == "reseal_recommended"
+
+        monkeypatch.setattr(
+            ci_mod,
+            "build_checkpoint_inventory",
+            lambda *a, bv=bad_val, tag=label_suffix, **kw: orig_build(
+                *a, verify_fn=lambda _p: _make_verified(bv, f"ckpt-bad-{tag}"), **kw
+            ),
+        )
+        assert ci_mod.main(["--bundle", str(bad_dir), "--fail-on-reseal-needed"]) == 3
