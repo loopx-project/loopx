@@ -850,3 +850,130 @@ def test_turn_work_host_failure_backoff_reuses_ts_quota_cooldown_and_guards(
     ).encode("utf-8")
     result = CappedProcessResult(returncode=1, stdout=stdout, failure_kind=None)
     assert worker._turn_work_host_failure_backoff(result) == expected_backoff
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "quota_reset_seconds", "expected_total_wait"),
+    [
+        ("quota_exhausted", 1200, 1200.0),
+        ("rate_limited", None, 60.0),
+    ],
+)
+def test_turn_work_host_failure_preserves_cooldown_across_restart_and_isolates_other_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+    quota_reset_seconds: int | None,
+    expected_total_wait: float,
+) -> None:
+    from loopx.control_plane.turn_driver.host_failure import build_host_failure_record
+    from loopx.extensions.process_runtime import CappedProcessResult
+    from tests.test_external_scheduler_worker import _args
+
+    runtime_root = tmp_path / "runtime"
+    state_file = tmp_path / "state.json"
+    args = _args(fake_cli=tmp_path / "unused", state_file=state_file, wake_cmd="unused")
+    args.runtime_root = str(runtime_root)
+    args.error_backoff_seconds = 15
+
+    now = [1000.0]
+    delays: list[float] = []
+    wake_times: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        now[0] += seconds
+
+    def _work_payload(todo_id: str) -> dict[str, object]:
+        return {
+            **_hint_payload(should_run=True),
+            "effective_action": "normal_run",
+            "goal_id": "goal",
+            "runtime_root": str(runtime_root),
+            "agent_identity": {"agent_id": "agent"},
+            "selected_todo": {"todo_id": todo_id},
+        }
+
+    turn_exec: dict[str, object] = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "failed",
+        "result_kind": "host_failure",
+        "reason": f"codex_cli_{failure_kind}",
+        "quota_slot_spend_count": 0,
+        "host_failure": build_host_failure_record(failure_kind, attempt=1),
+        "effects": {
+            "host_invoked": True,
+            "state_written": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+    }
+    if quota_reset_seconds is not None:
+        turn_exec["quota_reset_seconds"] = quota_reset_seconds
+    fail_stdout = json.dumps(
+        {"mode": "turn", "ok": False, "timed_out": False, "turn_execution": turn_exec}
+    ).encode("utf-8")
+
+    # 1. Process 1 fails on ordinary mode=turn work and is interrupted after 1s (simulated via --once).
+    def first_wake(*_a, **_kw):
+        wake_times.append(now[0])
+        return CappedProcessResult(returncode=1, stdout=fail_stdout, failure_kind=None)
+
+    monkeypatch.setattr(worker, "_run_wake", first_wake)
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *_a, **_kw: _work_payload("todo-a"))
+    args.once = True
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 1
+    assert wake_times == [1000.0]
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["turn_work_backoff"]["not_before"] == 1000.0 + expected_total_wait
+    assert saved["turn_work_backoff"]["work_identity"]["todo_id"] == "todo-a"
+
+    # 2. Restarting 1s later for the SAME work refuses early dispatch under --once (remaining 1199s / 59s).
+    now[0] = 1001.0
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 2
+    assert wake_times == [1000.0]
+
+    # 3. Stop directive while cooldown is active exits 0 immediately without waiting.
+    monkeypatch.setattr(
+        worker,
+        "run_quota_should_run",
+        lambda *_a, **_kw: _hint_payload(should_run=False, local_scheduler_directive="stop"),
+    )
+    args.once = False
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 0
+    assert delays == []
+
+    # 4. Different work (todo-b) is NOT blocked by todo-a's cooldown.
+    other_wakes: list[float] = []
+
+    def ok_wake(*_a, **_kw):
+        other_wakes.append(now[0])
+        return CappedProcessResult(returncode=0, stdout=b'{"mode":"turn","ok":true,"timed_out":false}', failure_kind=None)
+
+    monkeypatch.setattr(worker, "_run_wake", ok_wake)
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *_a, **_kw: _work_payload("todo-b"))
+    args.once = True
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 0
+    assert other_wakes == [1001.0]
+    # Restore todo-a cooldown state to verify continuous restart honors remaining 1199s / 59s.
+    state_file.write_text(json.dumps(saved), encoding="utf-8")
+
+    # 5. Restarting continuous worker at t=1001.0 for todo-a waits remaining time until t=1000+expected_total_wait.
+    def recover_wake(*_a, **_kw):
+        wake_times.append(now[0])
+        return CappedProcessResult(returncode=0, stdout=b'{"mode":"turn","ok":true,"timed_out":false}', failure_kind=None)
+
+    def quota_recover(*_a, **_kw):
+        if len(wake_times) >= 2:
+            return _hint_payload(should_run=False, local_scheduler_directive="stop")
+        return _work_payload("todo-a")
+
+    monkeypatch.setattr(worker, "_run_wake", recover_wake)
+    monkeypatch.setattr(worker, "run_quota_should_run", quota_recover)
+    args.once = False
+    assert worker.run_worker(args, sleep=sleep, clock=lambda: now[0]) == 0
+    assert wake_times == [1000.0, 1000.0 + expected_total_wait]
+    assert sum(delays) == pytest.approx(expected_total_wait - 1.0)
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "turn_work_backoff" not in final_state

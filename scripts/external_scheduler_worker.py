@@ -545,6 +545,27 @@ def _turn_work_host_failure_backoff(result: CappedProcessResult) -> int | None:
     return int(cooldown) if isinstance(cooldown, int) and not isinstance(cooldown, bool) and cooldown > 0 else None
 
 
+def _turn_work_cooldown_identity(payload: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Identify the ordinary mode=turn work unit so persisted cooldown stays scoped to that work."""
+    selected = _mapping(payload.get("selected_todo"))
+    agent_identity = _mapping(payload.get("agent_identity"))
+    agent_id = normalize_todo_claimed_by(
+        str(agent_identity.get("agent_id") or getattr(args, "agent_id", "") or "")
+    )
+    raw_runtime = payload.get("runtime_root") or getattr(args, "runtime_root", "") or ""
+    runtime_root = str(Path(raw_runtime).expanduser().resolve()) if raw_runtime else ""
+    return {
+        "registry": str(Path(args.registry).expanduser().resolve()),
+        "runtime_root": runtime_root,
+        "goal_id": str(payload.get("goal_id") or getattr(args, "goal_id", "") or ""),
+        "goal_ref": payload.get("goal_ref"),
+        "agent_id": agent_id,
+        "effective_action": str(payload.get("effective_action") or "").strip(),
+        "todo_id": str(selected.get("todo_id") or "").strip(),
+        "wake_cmd": str(getattr(args, "wake_cmd", "") or ""),
+    }
+
+
 def _uncommitted_replan_resumable_turn(
     result: CappedProcessResult, attempt: dict[str, Any],
 ) -> tuple[str, int | None] | None:
@@ -1215,6 +1236,8 @@ def _run_worker_locked(
                 wake_failure_kind = None
                 wake_failed = False
                 wake_stderr_tail = ""
+                work_identity: dict[str, Any] | None = None
+                turn_host_retry_backoff: int | None = None
                 if args.wake_cmd:
                     environment = None
                     handoff = None
@@ -1275,6 +1298,31 @@ def _run_worker_locked(
                             retry_after_error = True
                             break
                     attempt = retry_replan if retry_replan is not None else _replan_attempt(payload, args)
+                    work_identity = (
+                        _turn_work_cooldown_identity(payload, args)
+                        if not host_guard and attempt is None
+                        else None
+                    )
+                    if work_identity is not None:
+                        persisted_backoff = _mapping(state.get("turn_work_backoff"))
+                        if persisted_backoff.get("work_identity") == work_identity:
+                            try:
+                                work_delay = max(
+                                    0.0,
+                                    float(persisted_backoff.get("not_before") or 0.0) - clock(),
+                                )
+                            except (TypeError, ValueError):
+                                work_delay = 0.0
+                            if work_delay > 0:
+                                _log(
+                                    f"status=host_failure_backoff seconds={work_delay:.3f} new_wake=false"
+                                )
+                                if once:
+                                    return 2
+                                sleep(min(work_delay, 60.0))
+                                retry_after_error = True
+                                break
+                            state.pop("turn_work_backoff", None)
                     if attempt is not None:
                         attempts = state.setdefault("replan_attempts", [])
                         original = next((previous for previous in attempts
@@ -1395,6 +1443,8 @@ def _run_worker_locked(
                         _log(f"status=wake_requested_stop wake_rc={wake_rc}")
                         if host_guard:
                             state["host_attempt"].update(status="stopped", stop_exit_code=wake_rc)
+                        else:
+                            state.pop("turn_work_backoff", None)
                         save({
                             "reset_token": decision.reset_token, "unchanged_count": 0,
                             **({"last_wake_rc": wake_rc, "last_wake_status": "wake_requested_stop"}
@@ -1429,6 +1479,20 @@ def _run_worker_locked(
                     + (f" stderr_tail={shlex.quote(wake_stderr_tail)}" if wake_stderr_tail else "")
                 )
                 if wake_failed:
+                    effective_backoff: int | None = None
+                    if not host_guard:
+                        effective_backoff = max(
+                            5,
+                            int(args.error_backoff_seconds),
+                            int(turn_host_retry_backoff or 0),
+                        )
+                        if work_identity is not None and turn_host_retry_backoff is not None:
+                            state["turn_work_backoff"] = {
+                                "work_identity": work_identity,
+                                "not_before": clock() + effective_backoff,
+                            }
+                        else:
+                            state.pop("turn_work_backoff", None)
                     save({
                             "reset_token": decision.reset_token,
                             "unchanged_count": unchanged_count,
@@ -1445,18 +1509,23 @@ def _run_worker_locked(
                     if host_guard:
                         retry_after_error = True
                         break
-                    effective_backoff = max(
-                        5,
-                        int(args.error_backoff_seconds),
-                        int(turn_host_retry_backoff or 0),
-                    )
+                    assert effective_backoff is not None
                     _log(
                         "status=wake_failed_backoff "
                         f"backoff_seconds={effective_backoff}"
                     )
-                    sleep(effective_backoff)
+                    sleep(
+                        min(float(effective_backoff), 60.0)
+                        if work_identity is not None and turn_host_retry_backoff is not None
+                        else effective_backoff
+                    )
                     retry_after_error = True
                 else:
+                    if not host_guard and state.pop("turn_work_backoff", None) is not None:
+                        save({
+                            "reset_token": decision.reset_token,
+                            "unchanged_count": 0,
+                        })
                     unchanged_count = 0
                     wake_completed = bool(args.wake_cmd)
                 break
