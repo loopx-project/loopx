@@ -529,7 +529,8 @@ def start_workbench_socket_daemon(
 ) -> Any:
     """Launch an isolated Node 24 Workbench retrieval + in-memory probe oracle Unix-socket server."""
     node_bin = find_node24_binary()
-    short_dir = Path(tempfile.mkdtemp(prefix="m4w-", dir="/tmp"))
+    socket_parent = "/tmp" if Path("/tmp").is_dir() else None
+    short_dir = Path(tempfile.mkdtemp(prefix="m4w-", dir=socket_parent))
     sock_path = short_dir / "w.sock"
     call_log = short_dir / "calls.jsonl"
     probe_log = short_dir / "probes.jsonl"
