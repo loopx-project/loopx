@@ -180,11 +180,12 @@ test('handoff starts with continuation on and shows the registered minimum witho
 
 test('a long cadence is never labeled stalled while an unavailable checkout gets an explicit recovery', async () => {
   const { continuationNotice } = await import('../src/components/OriginalConversations');
-  const { t: tr, formatDateTime } = await import('../src/i18n');
+  const { t: tr } = await import('../src/i18n');
+  const { formatWakeLabel } = await import('../src/loopx/next-wake');
   const now = Date.UTC(2031, 0, 2, 2);
   const nextAt = now + 720 * 60_000;
   const snapshot = { state: 'scheduled', checkedAt: now - 200_000, nextAt, worktree: false, action: null };
-  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.earliest', formatDateTime(nextAt)), retry: false });
+  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt, now)!, retry: false });
   assert.deepEqual(continuationNotice(snapshot, nextAt + 1), { text: tr('loopx.handoff.outdated'), retry: true });
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required', checkedAt: now }, now)?.retry, false);
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required' }, now)?.retry, true);
@@ -197,7 +198,8 @@ test('a long cadence is never labeled stalled while an unavailable checkout gets
 
 test('the managed reader keeps the receiver status and its actions together outside the scrolling messages', async t => {
   const { ManagedConversation } = await import('../src/components/OriginalConversations');
-  const { t: tr, formatDateTime, localeTag } = await import('../src/i18n');
+  const { t: tr, localeTag } = await import('../src/i18n');
+  const { formatWakeLabel } = await import('../src/loopx/next-wake');
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
   Object.assign(globalThis, { React });
   t.after(() => {
@@ -255,12 +257,12 @@ test('the managed reader keeps the receiver status and its actions together outs
   const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
   assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
   const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
-  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
   // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
   assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
-  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
 });
 
 test('a recent native reply ends its long submission without renewing unrelated or expired checks', async () => {

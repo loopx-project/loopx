@@ -28,11 +28,6 @@ from pathlib import Path
 from typing import BinaryIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from loopx.control_plane.runtime.node_probe import (
-    MINIMUM_NODE_VERSION_TEXT,
-    is_supported_node_version,
-)
-from loopx.file_lock import exclusive_file_lock
 
 BUNDLED_NODE_VERSION = "24.23.0"
 NODE_DIST_BASE_URL = "https://nodejs.org/dist"
@@ -297,8 +292,8 @@ def _extract_node_binary(archive: Path, spec: NodeSidecarTarget, destination_fil
     return binary_sha
 
 
-def verify_staged_binary_version(binary_path: Path, expected_version: str = BUNDLED_NODE_VERSION) -> str:
-    """Execute ``<binary> --version`` and require exact pinned version & floor compliance."""
+def _verify_pinned_binary_version(binary_path: Path, expected_version: str = BUNDLED_NODE_VERSION) -> str:
+    """Execute the artifact without ambient Node flags and require its pinned version."""
     env = os.environ.copy()
     env.pop("NODE_OPTIONS", None)
     try:
@@ -324,6 +319,14 @@ def verify_staged_binary_version(binary_path: Path, expected_version: str = BUND
         raise SidecarStagingError(
             f"Staged Node sidecar reported {observed!r}, expected {expected_banner!r}"
         )
+    return observed
+
+
+def verify_staged_binary_version(binary_path: Path, expected_version: str = BUNDLED_NODE_VERSION) -> str:
+    """Require the pinned version and the existing runtime floor."""
+    from loopx.control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT, is_supported_node_version
+
+    observed = _verify_pinned_binary_version(binary_path, expected_version)
     if not is_supported_node_version(observed):
         raise SidecarStagingError(
             f"Staged Node sidecar {observed!r} does not satisfy minimum floor {MINIMUM_NODE_VERSION_TEXT}"
@@ -332,6 +335,8 @@ def verify_staged_binary_version(binary_path: Path, expected_version: str = BUND
 
 
 def _expected_manifest_fields(spec: NodeSidecarTarget) -> dict[str, str]:
+    from loopx.control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT
+
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "node_version": BUNDLED_NODE_VERSION,
@@ -401,6 +406,9 @@ def stage_sidecar(
     targets: Mapping[str, NodeSidecarTarget] = NODE_SIDECAR_TARGETS,
 ) -> Path:
     """Download/verify (or verify existing) and atomically stage the Node 24 sidecar."""
+    from loopx.control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT, is_supported_node_version
+    from loopx.file_lock import exclusive_file_lock
+
     if not is_supported_node_version(BUNDLED_NODE_VERSION):
         raise SidecarStagingError(
             f"Pinned BUNDLED_NODE_VERSION {BUNDLED_NODE_VERSION!r} is below "

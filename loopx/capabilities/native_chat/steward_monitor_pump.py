@@ -338,11 +338,14 @@ def _record_failure(
     return delay
 
 
-def wake_managed_continuation(controller: StewardControllerProtocol, session_id: str, turn: Mapping[str, object]) -> None:
+def wake_managed_continuation(
+    controller: StewardControllerProtocol, session_id: str, turn: Mapping[str, object], *,
+    recovered: Mapping[str, object] | None = None,
+) -> None:
     """Let the next idle tick recheck admission once. Keep every failure deadline."""
     from .managed_goal_continuation import should_wake_managed_continuation
 
-    if should_wake_managed_continuation(turn):
+    if should_wake_managed_continuation(turn, store=controller.store, recovered=recovered):
         cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
         cache.pop("session." + session_id, None)
         cache.pop("stagger." + session_id, None)
@@ -534,7 +537,7 @@ def _process_managed_session(
     witnesses: dict[str, _WitnessRecord],
     changed: list[dict[str, object]],
 ) -> None:
-    from .steward_managed_mode import ManagedSessionTurn
+    from .steward_managed_mode import ManagedContinuationPaused, ManagedSessionTurn
 
     session_id, managed_agent_id = str(session["session_id"]), session.get("managed_agent_id")
     key, deferred = "session." + session_id, "stagger." + session_id
@@ -604,6 +607,9 @@ def _process_managed_session(
                 return
             if continuation_status(controller, session)["state"] == "eligible":
                 record_check(controller, session_id, "no_new_work")
+        except ManagedContinuationPaused:
+            # Preserve the owner's pause or subsequent resume without adding a failure backoff.
+            pass
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             from ...hosts.errors import CodexChatAgentError
 

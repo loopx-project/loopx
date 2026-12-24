@@ -1,13 +1,33 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 
-from ..control_plane.projects.registry_codec import load_registry
-from ..control_plane.todos.todo_summary import canonical_todo_read_record
-from ..history import goal_registry_digest
-from ..registry import find_registry_goal
-from ..status import active_state_todo_fields
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "load_registry": ("..control_plane.projects.registry_codec", "load_registry"),
+    "canonical_todo_read_record": (
+        "..control_plane.todos.todo_summary",
+        "canonical_todo_read_record",
+    ),
+    "goal_registry_digest": ("..history", "goal_registry_digest"),
+    "find_registry_goal": ("..registry", "find_registry_goal"),
+    "active_state_todo_fields": ("..status", "active_state_todo_fields"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _goal_status_row(
@@ -55,6 +75,7 @@ def _todo_source_projection(fields: Mapping[str, object]) -> dict[str, object]:
                 "payload_compaction",
             }
         } if isinstance(summary, Mapping) else {}
+        canonical_todo_read_record = _resolve("canonical_todo_read_record")
         source_summary["items"] = [
             canonical_todo_read_record(item)
             for item in items or ()
@@ -84,11 +105,11 @@ def cached_goal_projection_miss_reason(
     cached_goal = _goal_status_row(payload, goal_id)
     if cached_goal is None:
         return "goal_registry_changed"
-    registry = load_registry(registry_path)
-    current_goal = find_registry_goal(registry, goal_id)
+    registry = _resolve("load_registry")(registry_path)
+    current_goal = _resolve("find_registry_goal")(registry, goal_id)
     if current_goal is None or cached_goal.get(
         "registry_goal_digest"
-    ) != goal_registry_digest(current_goal):
+    ) != _resolve("goal_registry_digest")(current_goal):
         return "goal_registry_changed"
     try:
         cached_projection = _todo_source_projection(
@@ -96,7 +117,7 @@ def cached_goal_projection_miss_reason(
         )
     except ValueError:
         return "invalid_goal_todo_projection"
-    current_fields = active_state_todo_fields(
+    current_fields = _resolve("active_state_todo_fields")(
         current_goal,
         runtime_root=runtime_root,
         registry_path=registry_path,

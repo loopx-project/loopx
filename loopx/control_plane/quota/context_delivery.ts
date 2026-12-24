@@ -4,6 +4,7 @@
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
+import {capturedOutcomeSelection, isRoutineNormalRun} from "./turn_envelope_scoping.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
@@ -705,24 +706,118 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
   return contextProjectionChanges(source, result, values);
 }
 
-/** Budget the whole requirement block, including open gaps. Keep small lists
- * inline. Larger lists can move to a pinned read, always before work. */
-function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
-  const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
-  const sources = jsonObject(channel?.work_context)?.sources;
-  if (!Array.isArray(sources)) return [];
-  return sources.flatMap((value, index) => {
-    const source = jsonObject(value), content = jsonObject(source?.content);
-    const requirements = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements);
-    if (source?.source !== "goal_acceptance" || source.ordering !== "before_work"
-        || content?.status !== "loaded" || content.ok === false || content.read_complete === false
-        || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
-        || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
-        || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES || bytes(requirements) <= 64_000) return [];
-    const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/"
-      + index + "/content/goal_acceptance_contract/outcome_requirements/outcomes";
-    return [{index, selector}];
+/** A managed request and its original Turn use the same selection, but
+ * different roots. Never address projected rows on the original reader. */
+export function outcomeReadPlan(task: JsonObject, source: JsonObject,
+    location: {pointer: string} | {index: number}): JsonObject | undefined {
+  if (source.source !== "goal_acceptance" || source.ordering !== "before_work") return;
+  const content = jsonObject(source.content);
+  const requirements = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements);
+  if (content?.status !== "loaded" || content.ok === false || content.read_complete === false
+      || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
+      || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
+      || bytes(requirements) <= 64_000 || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES) return;
+  const channel = jsonObject(jsonObject(task.interaction_contract)?.agent_channel);
+  const selection = channel?.delivery_allowed === true && isRoutineNormalRun(task, true)
+    && !Object.hasOwn(requirements, "read_command") && !Object.hasOwn(requirements, "opening_outcomes")
+    && capturedOutcomeSelection(task, source);
+  const recovery = "Follow next_command through EOF. Missing evidence blocks dependent work.";
+  const fields = ["content", "goal_acceptance_contract", "outcome_requirements", "outcomes"];
+  const path = "pointer" in location ? location.pointer
+    : "/request/task_context/interaction_contract/agent_channel/work_context/sources/" + location.index;
+  const selector = path + "/" + fields.join("/");
+  if (!selection && "pointer" in location) return; // Preserve the original whole-source reader.
+  if (!selection) return {selector, instruction:
+    "Before work, read all outcomes. Recover missing or uncertain rows (--select " + selector + "). " + recovery};
+  const {ids, expanded} = selection;
+  const selected = ids.flatMap((id, i) => expanded?.has(id) ? [i] : []);
+  if ("pointer" in location && selected.length === ids.length) return; // The source already is the selection.
+  const reads = selected.map(i => "--select " + selector + "/" + i);
+  const guidance = "Outcome ids in capture order (zero-based) " + JSON.stringify(ids) + ". "
+    + "Check shared constraints and gaps. Read applicable requirements, links and checks before dependent work. "
+    + "When unsure, expand via --select " + selector + "/<index>. " + recovery;
+  if ("pointer" in location) {
+    // The entire source lives in the original capture. Include every sibling
+    // along the path, including future controls. Never interpolate opaque keys.
+    const selectors: string[] = [];
+    let parent = source, prefix = path;
+    for (const child of fields) {
+      for (const key of Object.keys(parent)) {
+        if (!/^[a-zA-Z0-9_]+$/u.test(key)) return;
+        if (key !== child) selectors.push("--select " + prefix + "/" + key);
+      }
+      parent = jsonObject(parent[child]) ?? {};
+      prefix += "/" + child;
+    }
+    const plan = {before_work_select: [...selectors, ...reads].join(" "), read_instruction:
+      "Before work, append before_work_select to detail_ref.context_read for the full basis and linked rows. " + guidance};
+    return bytes(plan) <= TURN_ENVELOPE_BUDGET_BYTES ? plan : undefined;
+  }
+  // Copy original values in the host, preserving numeric precision.
+  const rows = requirements.outcomes;
+  const linked = selected.map(i => rows[i]);
+  const inline = linked.every(value => {
+    const row = jsonObject(value);
+    return row?.summary_only !== true && Array.isArray(row?.requirements);
+  }) && bytes(linked) <= TURN_ENVELOPE_BUDGET_BYTES ? selected : [];
+  return {inline, instruction: (reads.length
+    ? "Before work, read linked rows. Recover any missing or uncertain rows with " + reads.join(" ") + ". " : "") + guidance};
+}
+
+/** Leave space for the Inbox and host wrapper. This is a delivery target,
+ * never a reason to truncate an instruction or to skip a required read. */
+function managedOpeningSections(context: JsonObject, task: JsonObject, sources: unknown[],
+    reads: JsonObject[], pointers: unknown): JsonObject[] {
+  const target = 110_000;
+  let remaining = bytes(context) - (Array.isArray(pointers) ? bytes(pointers) : 0);
+  if (remaining <= target) return [];
+  const planned = new Set(reads.map(read => read.index));
+  for (const read of reads) {
+    const content = jsonObject(jsonObject(sources[Number(read.index)])?.content);
+    const outcomes = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements)?.outcomes;
+    if (Array.isArray(outcomes)) {
+      remaining -= bytes(outcomes) - bytes(read) - (Array.isArray(read.inline)
+        ? bytes(read.inline.map(i => outcomes[i])) : 0);
+    }
+  }
+  if (remaining <= target) return [];
+
+  // Keep controls, ordering and unfamiliar carriers inline. Only issue
+  // selectors for fixed field names and numeric positions in this capture.
+  if (Object.hasOwn(task, "read_before_work_command") || Object.hasOwn(task, "read_instruction")) return [];
+  const candidates: {size: number; path: Path}[] = [];
+  function offer(value: unknown, path: Path, keys: string[]): void {
+    const parent = jsonObject(value);
+    if (!parent || ["read_instruction", "read_before_work_command", "offloaded_fields"]
+      .some(key => Object.hasOwn(parent, key))) return;
+    for (const key of keys) {
+      if (parent[key] == null || typeof parent[key] !== "object") continue;
+      const size = bytes(parent[key]);
+      if (size > TURN_ENVELOPE_BUDGET_BYTES) candidates.push({size, path: [...path, key]});
+    }
+  }
+  offer(jsonObject(task.autonomous_replan_obligation)?.replan_context,
+    ["autonomous_replan_obligation", "replan_context"],
+    ["evidence", "coverage_ledger", "decision_followthrough", "todo_backlog_hygiene", "backlog_hygiene"]);
+  offer(task.capability_gate, ["capability_gate"], CANDIDATE_LANES);
+  offer(task.blocked_priority_fallback, ["blocked_priority_fallback"], ["blocked_items"]);
+  sources.forEach((value, index) => {
+    const row = jsonObject(value);
+    if (planned.has(index) || row?.ordering !== "before_work" || typeof row.source !== "string"
+        || !["goal_acceptance", "goal_state", "turn_start_capability_hook"].includes(row.source)) return;
+    const content = jsonObject(row.content);
+    if (!content || content.ok === false || content.read_complete === false
+        || (content.status != null && content.status !== "ok" && content.status !== "loaded")) return;
+    offer(row, ["interaction_contract", "agent_channel", "work_context", "sources", index], ["content"]);
   });
+  const result: JsonObject[] = [];
+  for (const {size, path} of candidates.sort((a, b) => b.size - a.size)) {
+    const selector = "/request/task_context/" + path.join("/");
+    result.push({path, selector});
+    remaining -= size - selector.length;
+    if (remaining + 1024 <= target) break; // One pinned command for the batch.
+  }
+  return result;
 }
 
 /** Hosts may confirm final-input retention, or explicitly select the native
@@ -733,9 +828,16 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
   if (request.surface === "managed_model_input" && request.include_initial_read_plan === true) {
     // The saved request wraps an already projected Quota view. Keep the same
     // source and obligations as its initial reader. Never edit the baseline.
-    const packet = jsonObject(jsonObject(request.context)?.request);
+    const context = jsonObject(request.context);
+    const packet = jsonObject(context?.request);
     const task = jsonObject(packet?.task_context);
-    const reads = requiredOutcomeReads(task);
+    const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
+    const sources = jsonObject(channel?.work_context)?.sources;
+    const reads = task && Array.isArray(sources) ? sources.flatMap((value, index) => {
+      const source = jsonObject(value);
+      const read = source && outcomeReadPlan(task, source, {index});
+      return read ? [{index, ...read}] : [];
+    }) : [];
     const plan: JsonObject = {};
     if (reads.length) plan.required_outcomes = reads;
     const details = jsonObject(task?.context_details);
@@ -744,7 +846,13 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
         && typeof source.sha256 === "string" && BARE_SHA256_PATTERN.test(source.sha256)) {
       plan.supporting_pointer_list = "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/");
     }
-    if (reads.length || (delivery.mode === "full" && plan.supporting_pointer_list)) delivery.initial_read_plan = plan;
+    if (context && task) {
+      const sections = managedOpeningSections(context, task, Array.isArray(sources) ? sources : [], reads,
+        plan.supporting_pointer_list ? jsonObject(details?.unread_context_index)?.pointers : null);
+      if (sections.length) plan.required_sections = sections;
+    }
+    if (plan.required_sections || reads.length || (delivery.mode === "full" && plan.supporting_pointer_list))
+      delivery.initial_read_plan = plan;
   }
   return publish(request, delivery, values);
 }

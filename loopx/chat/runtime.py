@@ -365,8 +365,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         ]
 
     def inspect_agent_model_options(self, agent_id: str, *, work_dir: Path, goal_id: str | None = None,
-                                    agent_model_id: str | None = None) -> dict[str, Any]:
-        return inspect_agent_model_options(self, agent_id, work_dir=work_dir, goal_id=goal_id, agent_model_id=agent_model_id)
+                                    agent_model_id: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        return inspect_agent_model_options(
+            self, agent_id, work_dir=work_dir, goal_id=goal_id,
+            agent_model_id=agent_model_id, force_refresh=force_refresh,
+        )
 
     def configure_session_model(self, session_id: str, *, model: str, effort: str | None = None,
                                 expected_agent_id: str | None = None,

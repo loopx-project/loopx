@@ -526,6 +526,25 @@ test('the surface stylesheet draws from the design tokens and nothing else', () 
   // Nothing is drawn outside a palette or a theme: the surface has no theme rule of its own.
   assert.doesNotMatch(css, /data-palette|data-theme/);
   assert.match(css, /@container/);
+  // Pruned legacy/dead selectors stay out of the A2UI and Goal stylesheets.
+  assert.doesNotMatch(css, /\.acceptance-tree-m1-note\b|\.gs-loop-error\b/);
+  const loopxCss = readFileSync(new URL('../src/loopx/loopx.css', import.meta.url), 'utf8');
+  for (const dead of [
+    '.original-managed-bar',
+    '.side-modes-row',
+    '.sidebar-kind-filter',
+    '.main-dock-capsule',
+    '.main-dock-tray',
+    '.goal-confirm-objective',
+    '.goal-detail-lark-channels',
+    '.steward-cadence-input',
+  ]) {
+    assert.ok(!loopxCss.includes(dead), `dead legacy selector ${dead} should stay pruned from loopx.css`);
+  }
+  const evidenceCss = readFileSync(new URL('../src/components/GoalEvidenceCard.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(evidenceCss, /\.goal-evidence-receipts\b|\.goal-evidence-receipt-detail\b/);
+  const surfaceCss = readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(surfaceCss, /\.goal-detail-recommendation\b|\.goals-row-chevron\b|\.goals-status-dot\b/);
 });
 
 test('the demo answers from its fixtures, which are valid surfaces, and refuses every write', async () => {

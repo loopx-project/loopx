@@ -10,7 +10,7 @@ import sys
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.runtime_shadow import (
@@ -23,10 +23,15 @@ from loopx.control_plane.testing.canary_harness import (
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "goal-acceptance-cli-runtime"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def acceptance_goal(tmp_path, monkeypatch, request):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def acceptance_goal(tmp_path, request):
     project = tmp_path / "project"
     project.mkdir()
     state = project / "state.md"
@@ -708,3 +713,64 @@ def test_goal_only_checks_keep_local_work_free_and_outcome_unmet(acceptance_goal
     assert {outcome["id"]: outcome["requirements"][0]["status"] for outcome in outcomes} == {
         "campaign": "accepted", "independent": "unverified"}
     assert {gap["outcome_id"] for gap in current["outcome_requirements"]["acceptance_gaps"]} == {"independent"}
+
+
+def test_run_tree_retries_failed_gate_before_repeating_dependent_measurement(acceptance_goal):
+    project, document, acceptance, _ = acceptance_goal
+    gate = "gate.correct"
+    dependent = "metric.speed"
+    independent = "metric.size"
+
+    def metric(name, prerequisite):
+        return {"id": name, "title": name, "metric": name, "unit": "units", "higher_is_better": True,
+                "prerequisite_gate_ids": [prerequisite], "measure_argv": [sys.executable, "-c",
+                    f"from pathlib import Path; Path('{name}').open('a').write('x'); print(Path('score').read_text())"]}
+
+    def apply(operation, action="run-tree", candidate="trial", **options):
+        code, before = acceptance("inspect")
+        assert code == 0, before
+        document.write_text(json.dumps(options))
+        code, result = acceptance(action, "--document", str(document), "--agent-id", "agent-a",
+            "--expected-provider-revision", before["provider_revision"], "--operation-id", operation, "--execute",
+            *(["--candidate-ref", candidate] if action == "run-tree" else []))
+        assert code == 0, result
+        code, after = acceptance("inspect")
+        assert code == 0 and after["provider_revision"] == result["provider_revision"]
+        tree = after["goal_acceptance_contract"]["acceptance_tree"]
+        assert tree == result["goal_acceptance_contract"]["acceptance_tree"]
+        return tree, next(row for row in tree["metrics"] if row["id"] == dependent)
+
+    def counts():
+        return tuple(len((project / name).read_text()) for name in ("checks", dependent, independent))
+
+    apply("create", "bootstrap-tree", objective="Keep valid exports fast.",
+          gates=[{"id": gate, "title": "Export is correct", "check_argv": [sys.executable, "-c",
+                 "from pathlib import Path; Path('checks').open('a').write('x'); print(Path('correct').read_text())"],
+                  "threshold": {"operator": ">=", "value": 1, "unit": "checks"}},
+                 {"id": "gate.format", "title": "Valid format", "check_argv": [sys.executable, "-c", "pass"]}],
+          metrics=[metric(dependent, gate), metric(independent, "gate.format")])
+    (project / "correct").write_text("1")
+    (project / "score").write_text("10")
+    _, baseline = apply("baseline", candidate="original")
+    assert baseline["ratchet"]["best_value"] == 10
+    (project / "score").write_text("50")
+    (project / "correct").write_text("0")
+    failed, diagnostic = apply("failed")
+    assert failed["turn_guidance"]["recommended_action"] == "repair_prerequisite_gates_before_metric_optimization"
+    assert diagnostic["history"][-1]["status"] == "diagnostic_only"
+    assert diagnostic["ratchet"]["best_candidate_ref"] == "original"
+    first = counts()
+    blocked, retry = apply("retry")
+    assert blocked["turn_guidance"] == failed["turn_guidance"]
+    assert counts() == (first[0] + 1, first[1], first[2] + 1)
+    assert retry == diagnostic
+    apply("explicit", metric_ids=[dependent])
+    assert counts() == (first[0] + 2, first[1] + 1, first[2] + 1)
+    apply("different", candidate="other")
+    assert counts() == (first[0] + 3, first[1] + 2, first[2] + 2)
+    (project / "correct").write_text("1")
+    repaired, promoted = apply("repair", candidate="other")
+    assert counts() == (first[0] + 4, first[1] + 3, first[2] + 3)
+    assert repaired["milestone_status"] == "ratchet_promoted"
+    assert promoted["ratchet"]["best_candidate_ref"] == "other"
+    assert promoted["ratchet"]["best_value"] == 50

@@ -870,3 +870,61 @@ def test_managed_model_switch_omitting_effort_clears_unsupported_inherited_effor
         assert after["requested_agent_reasoning_effort"] is None
     finally:
         cleanup()
+
+
+def test_agent_model_options_session_id_force_refresh_bypasses_oar_cache(tmp_path, monkeypatch):
+    from loopx.chat import oar_chat_adapter as adapter
+
+    adapter.clear_oar_model_options_cache()
+    _store, _controller, session, post, cleanup = _managed_session_server(
+        tmp_path, monkeypatch, agent_id="agy-cli", adapter_kind="oar_runtime",
+        upstream_mode="default", model="model-a", effort="high",
+    )
+    sid = session["session_id"]
+    calls = []
+    current = {"model": "model-a"}
+
+    def probe(runtime_id, **_kw):
+        calls.append((runtime_id, current["model"]))
+        return {
+            "available": True,
+            "models": {"kind": "ok", "models": [
+                {"id": current["model"], "displayName": current["model"], "effortLevels": ["low", "high"]},
+            ]},
+        }
+
+    monkeypatch.setattr(adapter, "default_oar_client", lambda: SimpleNamespace(probe_runtime=probe))
+    try:
+        status, body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "agy-cli", "session_id": sid,
+        })
+        assert status == 200 and [row["value"] for row in body["model"]["options"]] == ["model-a"]
+        assert len(calls) == 1
+
+        current["model"] = "model-b"
+        cached_status, cached_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "agy-cli", "session_id": sid,
+        })
+        assert cached_status == 200 and [row["value"] for row in cached_body["model"]["options"]] == ["model-a"]
+        assert len(calls) == 1
+
+        bad_status, bad_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "agy-cli", "session_id": sid, "force_refresh": "bad",
+        })
+        assert bad_status == 400 and "force_refresh" in bad_body["error"]
+        assert len(calls) == 1
+
+        refreshed_status, refreshed_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "agy-cli", "session_id": sid, "force_refresh": True,
+        })
+        assert refreshed_status == 200 and [row["value"] for row in refreshed_body["model"]["options"]] == ["model-b"]
+        assert len(calls) == 2
+
+        after_status, after_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "agy-cli", "session_id": sid,
+        })
+        assert after_status == 200 and [row["value"] for row in after_body["model"]["options"]] == ["model-b"]
+        assert len(calls) == 2
+    finally:
+        cleanup()
+        adapter.clear_oar_model_options_cache()
