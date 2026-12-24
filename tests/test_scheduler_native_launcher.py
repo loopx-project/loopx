@@ -17,11 +17,17 @@ from examples.control_plane.quota_plan_fixtures import (
 from loopx.control_plane.runtime.node_probe import node_typescript_flags
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "scheduler-native-launcher-sqlite"):
+        yield
 
 
 def _native_launcher_command(fake_bin, tmp_path):
@@ -325,7 +331,6 @@ def _launcher(
 def test_launcher_binds_ack_to_current_host_readback(
     tmp_path: Path, monkeypatch, provider: str, host: str, launcher: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     # Select the provider at creation, never reinitialize the authority already
     # created by write_cli_fixture under the same operation id.
     registry, runtime, project = write_cli_fixture(tmp_path / "fixture", scoped_agents=True, provider=provider)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime, read_fixture_todos
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -23,6 +23,12 @@ OBSERVATION_FIELDS = (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "monitor-unavailable-closeout-sqlite"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["markdown", "file", "sqlite"])
 @pytest.mark.parametrize("scenario", [
     "unavailable", "direct", "direct_stale", "capability_restore", "observed", "peer_git",
@@ -32,8 +38,6 @@ def test_unavailable_monitor_closes_original_turn_without_observation_or_debit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     provider: str, scenario: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(
         tmp_path, required_capability="network" if scenario == "capability_restore" else None,
         claimed=False,  # The replacement below authors the Monitor's claim.

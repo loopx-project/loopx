@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.history import load_index_snapshot
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
@@ -15,9 +15,14 @@ from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "todo-stride-meta-goal-sqlite"):
+        yield
+
+
 @pytest.fixture(autouse=True)
-def _isolated_stride_cli_runtime(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def _isolated_stride_cli_runtime(monkeypatch):
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", False)
 

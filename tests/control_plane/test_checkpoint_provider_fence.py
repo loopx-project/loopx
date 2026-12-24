@@ -9,7 +9,7 @@ import sys
 import time
 
 import pytest
-from canonical_authority_fixture import advance_canonical_fixture_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import advance_canonical_fixture_authority, managed_module_sqlite_runtime
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.effect_runtime import EffectRuntimeConflict
@@ -92,8 +92,13 @@ def _replace_source_goal(registry: Path, instance_id: str) -> None:
         transaction.commit(payload)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "checkpoint-provider-fence-sqlite"):
+        yield
+
+
 def fixture(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, binding, delivery, original = _missing(tmp_path, provider=provider)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     todos = [{"schema_version": "todo_item_v0", "todo_id": name, "index": index,

@@ -12,6 +12,13 @@ from loopx.capabilities.native_chat import codex_auth, managed_subscription as p
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "managed-subscriptions-sqlite"):
+        yield
 
 
 def test_subscription_reference_is_an_exact_lowercase_bare_digest():
@@ -85,9 +92,7 @@ def test_conditional_member_launch_across_controllers(steward, tmp_path, monkeyp
 
     from loopx.chat.runtime import ChatRuntimeController
     from test_native_steward_managed_mode import original, storage
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)

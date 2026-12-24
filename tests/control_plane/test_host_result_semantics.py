@@ -7,8 +7,14 @@ import sys
 import pytest
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime, read_fixture_todos
 from tests.control_plane.test_turn_host_decision_capture import _fixture_module
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "host-result-semantics-sqlite"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -31,7 +37,6 @@ from tests.control_plane.test_turn_host_decision_capture import _fixture_module
 def test_native_turn_rejects_invalid_candidate_before_writeback(
     tmp_path, monkeypatch, provider, candidate_fields, error,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     f = _fixture_module()
     project, runtime, workspace, registry = f._write_fixture(tmp_path, turn_count=2)
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]

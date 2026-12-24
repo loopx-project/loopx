@@ -19,13 +19,18 @@ from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.todos import add_goal_todo
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "chat-goal-storage-sqlite"):
+        yield
 
 
 @pytest.fixture(params=["file", "sqlite"])
 def api(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     provider, handoff_mode = request.param if isinstance(request.param, tuple) else (request.param, "hard_lease")
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
@@ -447,7 +452,6 @@ def test_a_preview_cannot_bypass_a_later_host_lease_and_requires_a_fresh_plan(ap
 def old_api(tmp_path, monkeypatch):
     from tests.control_plane.shadow_e2e_fixture import workspace
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     ws = workspace(tmp_path, bootstrap=False)
     registry = json.loads(ws.registry.read_text())
     registry["goals"][0]["coordination"].pop("runtime_shadow")

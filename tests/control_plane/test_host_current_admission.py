@@ -10,8 +10,15 @@ import pytest
 from loopx.configure_goal import configure_goal
 from loopx.control_plane.turn_driver import codex_cli, codex_operation_host
 from loopx.global_registry import sync_project_registry_to_global
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_codex_operation_launch import _bindings, _cli, _fixture
 from tests.test_loopx_turn_codex_cli import _fake_codex
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "host-current-admission-sqlite"):
+        yield
 
 
 def _quota(registry: Path, runtime: Path, project: Path) -> dict:
@@ -158,10 +165,9 @@ def test_native_launch_rechecks_same_todo_after_planning(
 def test_stdio_retry_checks_original_task_before_launch(tmp_path, monkeypatch, provider, edit_task):
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from tests.control_plane.test_turn_host_decision_capture import _fixture_module
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
