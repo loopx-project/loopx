@@ -641,3 +641,65 @@ def test_omitted_priority_inversion_count_cannot_claim_improvement_or_regression
     parsed_zero = json.loads(p_zero.stdout)
     assert parsed_zero["verdict"] == "improved"
     assert "priority_inversions_reduced" in parsed_zero["improvement_signals"]
+
+
+def test_overhead_ratio_over_1_non_bool_measured_flags_and_non_str_agent_keys_fail_closed() -> None:
+    from typing import Any
+
+    def _build(**overrides: Any) -> CaseTrajectoryRecord:
+        base: dict[str, Any] = {
+            "case_id": "bad-case",
+            "arm_id": "baseline",
+            "model_id": "gpt-5.4",
+            "budget_tier": "8h_active",
+            "total_turns": 10,
+            "acceptance_met": True,
+            "first_acceptance_turn": 5,
+            "closed_proactively": False,
+            "closeout_turn": None,
+            "active_compute_ms": 1000,
+            "excluded_non_active_ms": 0,
+            "wasted_active_ms_after_acceptance": 0,
+            "agent_turn_counts": {"a": 5, "b": 5},
+        }
+        base.update(overrides)
+        return CaseTrajectoryRecord(**base)
+
+    # 1. Overhead ratios > 1.0 (e.g. percentage 5.0 instead of 0.05) MUST fail closed.
+    for field in (
+        "control_plane_overhead_ratio",
+        "control_plane_wall_overhead_ratio",
+        "control_plane_context_overhead_ratio",
+        "control_plane_tool_overhead_ratio",
+    ):
+        with pytest.raises(ValueError, match="must be <= 1.0"):
+            _build(**{field: 1.05})
+
+    # 2. Non-bool measured flags or unmeasured flag paired with non-zero count MUST fail closed.
+    with pytest.raises(ValueError, match="wasted_active_ms_measured must be a boolean"):
+        _build(wasted_active_ms_measured="false")
+    with pytest.raises(ValueError, match="priority_inversion_count_measured must be a boolean"):
+        _build(priority_inversion_count_measured="false")
+    with pytest.raises(ValueError, match="wasted_active_ms_after_acceptance must be 0"):
+        _build(wasted_active_ms_measured=False, wasted_active_ms_after_acceptance=10)
+    with pytest.raises(ValueError, match="priority_inversion_count must be 0"):
+        _build(priority_inversion_count_measured=False, priority_inversion_count=1)
+
+    # 3. Non-string agent_turn_counts keys MUST NOT silently coerce via str(k) and collide.
+    with pytest.raises(ValueError, match="agent_turn_counts keys must be strings"):
+        CaseTrajectoryRecord.from_mapping(
+            {
+                "case_id": "non-str-key",
+                "arm_id": "baseline",
+                "model_id": "gpt-5.4",
+                "budget_tier": "8h_active",
+                "total_turns": 4,
+                "acceptance_met": True,
+                "first_acceptance_turn": 2,
+                "closed_proactively": False,
+                "closeout_turn": None,
+                "active_compute_ms": 1000,
+                "excluded_non_active_ms": 0,
+                "agent_turn_counts": {1: 2, "1": 3},
+            }
+        )

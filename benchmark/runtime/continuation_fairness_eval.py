@@ -54,7 +54,12 @@ def _require_bool(value: object, field_name: str) -> bool:
     return value
 
 
-def _optional_non_neg_finite_float(value: object, field_name: str) -> float | None:
+def _optional_non_neg_finite_float(
+    value: object,
+    field_name: str,
+    *,
+    max_value: float | None = None,
+) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -62,6 +67,8 @@ def _optional_non_neg_finite_float(value: object, field_name: str) -> float | No
     parsed = float(value)
     if not math.isfinite(parsed) or parsed < 0.0:
         raise ValueError(f"{field_name} must be a finite non-negative number")
+    if max_value is not None and parsed > max_value:
+        raise ValueError(f"{field_name} must be <= {max_value}")
     return parsed
 
 
@@ -121,19 +128,36 @@ class CaseTrajectoryRecord:
         _optional_non_neg_finite_float(
             self.control_plane_overhead_ratio,
             "control_plane_overhead_ratio",
+            max_value=1.0,
         )
         _optional_non_neg_finite_float(
             self.control_plane_wall_overhead_ratio,
             "control_plane_wall_overhead_ratio",
+            max_value=1.0,
         )
         _optional_non_neg_finite_float(
             self.control_plane_context_overhead_ratio,
             "control_plane_context_overhead_ratio",
+            max_value=1.0,
         )
         _optional_non_neg_finite_float(
             self.control_plane_tool_overhead_ratio,
             "control_plane_tool_overhead_ratio",
+            max_value=1.0,
         )
+        _require_bool(self.wasted_active_ms_measured, "wasted_active_ms_measured")
+        _require_bool(
+            self.priority_inversion_count_measured,
+            "priority_inversion_count_measured",
+        )
+        if not self.wasted_active_ms_measured and self.wasted_active_ms_after_acceptance > 0:
+            raise ValueError(
+                "wasted_active_ms_after_acceptance must be 0 when wasted_active_ms_measured is False"
+            )
+        if not self.priority_inversion_count_measured and self.priority_inversion_count > 0:
+            raise ValueError(
+                "priority_inversion_count must be 0 when priority_inversion_count_measured is False"
+            )
 
         if self.acceptance_met:
             if self.first_acceptance_turn is None:
@@ -232,7 +256,11 @@ class CaseTrajectoryRecord:
         if raw_agents is None:
             agent_turn_counts: dict[str, int] = {}
         elif isinstance(raw_agents, Mapping):
-            agent_turn_counts = {str(k): v for k, v in raw_agents.items()}
+            agent_turn_counts = {}
+            for k, v in raw_agents.items():
+                if not isinstance(k, str):
+                    raise ValueError(f"agent_turn_counts keys must be strings (got {k!r})")
+                agent_turn_counts[k] = v
         else:
             raise ValueError("agent_turn_counts must be a mapping or null")
         raw_effort = raw.get("effort")
