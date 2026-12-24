@@ -147,6 +147,14 @@ function claimScope(source: readonly Row[], selected: readonly Row[], agent: str
 // space in a bounded candidate set. It never changes the execution order.
 const P1 = todoPriorityRank("P1"), P2 = todoPriorityRank("P2");
 
+function monitorCanPreemptAdvancement(payload: JsonObject): boolean {
+  const resultHash = stripPythonWhitespace(pythonFieldText(payload, "result_hash")).toLowerCase();
+  if (resultHash === "private_boundary_no_authorized_read") return false;
+  const actionKind = stripPythonWhitespace(pythonFieldText(payload, "action_kind")).toLowerCase();
+  if (actionKind.includes("private") || actionKind.includes("local_department_doc")) return false;
+  return !(readTodoPriority(payload) ?? "").toUpperCase().includes("LOCAL");
+}
+
 function advancementChoice(executable: Row[], ids: unknown): JsonObject | undefined {
   if (!Array.isArray(ids) || ids.length < 3) return;
   const first = executable.find(row => !row.missing.length);
@@ -230,19 +238,35 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   // Never interrupt P0, displace an urgent poll, or borrow a peer's work.
   // A poll breaks the delivery anchor, even when it changed the target.
   const head = ordinaryDue[0];
+  const sameLeadGroup = (row: Row) => Boolean(!userMode && head &&
+    (!agent || (bucket(row, agent) === bucket(head, agent) && row.profileRank === head.profileRank)));
+  const preemptiveHead = !userMode
+    ? ordinaryDue.find(row => sameLeadGroup(row) && monitorCanPreemptAdvancement(row.payload))
+    : undefined;
   const deliveredAt = timestamp(history.delivered_at);
   let catchUp: Row | undefined;
   if (agent && !userMode && first && first.priority > 0 && !first.missing.length &&
       deliveredAt !== null && history.previous_delivery_todo_id && first.payload.todo_id === history.previous_delivery_todo_id &&
-      head && head.priority >= first.priority) {
+      preemptiveHead && preemptiveHead.priority >= first.priority) {
     for (const row of ordinaryDue) {
-      if (bucket(row, agent) !== bucket(head, agent) || row.profileRank !== head.profileRank) break;
+      if (!sameLeadGroup(row)) break;
+      if (!monitorCanPreemptAdvancement(row.payload)) continue;
       if (row.payload.todo_id && needsCheck(row) && Number(deliveredAt) / 1e6 >= row.schedule!.dueAt! &&
           (!catchUp || row.schedule!.dueAt! < catchUp.schedule!.dueAt!)) catchUp = row;
     }
-    if (catchUp && catchUp !== head) {
-      ordinaryDue.splice(ordinaryDue.indexOf(catchUp), 1);
-      ordinaryDue.unshift(catchUp);
+  }
+  const chosen = catchUp ?? (first ? preemptiveHead : undefined);
+  if (chosen && chosen !== head) {
+    ordinaryDue.splice(ordinaryDue.indexOf(chosen), 1);
+    ordinaryDue.unshift(chosen);
+  }
+  if (!userMode && first && admittedDue.length > 1 &&
+      !admittedDue[0].watchOnly && !monitorCanPreemptAdvancement(admittedDue[0].payload)) {
+    const auxHead = catchUp ?? admittedDue.find(row =>
+      row.watchOnly || (sameLeadGroup(row) && monitorCanPreemptAdvancement(row.payload)));
+    if (auxHead && auxHead !== admittedDue[0]) {
+      admittedDue.splice(admittedDue.indexOf(auxHead), 1);
+      admittedDue.unshift(auxHead);
     }
   }
   // Gap presentation keeps source priority/index order, independent of the
@@ -272,7 +296,7 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     ? Math.max(Number(request.source_open_count), displayed.length) : displayed.length;
   const claimVisibility = visibility(blocking, agent, backlog, visibilityLimit);
   if (agent && !userMode) {
-    if (sourceComplete && !catchUp && (!head || head.priority >= P1)) {
+    if (sourceComplete && !catchUp && (!preemptiveHead || preemptiveHead.priority >= P1)) {
       const choice = advancementChoice(executable, request.progress_todo_ids);
       if (choice) claimVisibility.advancement_choice = choice;
     }
