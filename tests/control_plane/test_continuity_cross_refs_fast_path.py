@@ -82,3 +82,30 @@ def test_extract_continuity_cross_refs_matches_plain_child_when_cwd_inside_sessi
     assert top_names == set()
     assert digests == set()
     assert by_session == {own_sess_name: {"readiness-local1"}}
+
+
+def test_extract_continuity_cross_refs_preserves_multiword_digests_with_plain_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "context-delivery"
+    root.mkdir(parents=True)
+    plain_cwd = tmp_path / "plain-cwd"
+    plain_cwd.mkdir()
+    monkeypatch.chdir(plain_cwd)
+
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+    digest_c = "e" * 64
+    doc = {
+        "note": f"referenced capture sha256:{digest_a} and digest={digest_b} then {digest_c} end",
+    }
+    top_names, digests, by_session = _extract_continuity_cross_refs(
+        doc,
+        abs_root=root,
+        resolved_root=root.resolve(),
+        own_session=None,
+    )
+    assert top_names == set()
+    assert by_session == {}
+    assert digests == {digest_a, digest_b, digest_c}

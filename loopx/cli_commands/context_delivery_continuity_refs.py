@@ -218,13 +218,14 @@ def extract_continuity_cross_refs(
             if (m_direct := hex64_token_re.search(text)) is not None:
                 digests.add(m_direct.group(1).lower())
                 continue
-            if (
+            plain_no_path_text = (
                 not cwd_under_any
                 and cwd_symlinks == frozenset()
                 and "/" not in text
                 and "\\" not in text
                 and "~" not in text
-            ):
+            )
+            if plain_no_path_text and len(text) < 64:
                 continue
             tokens = [text]
             if any(sep in text for sep in (" ", "\t", "\n")):
@@ -235,6 +236,8 @@ def extract_continuity_cross_refs(
             for tok in tokens:
                 if (m_tok := hex64_token_re.search(tok)) is not None:
                     digests.add(m_tok.group(1).lower())
+                    continue
+                if plain_no_path_text:
                     continue
                 hit_top, hit_sess = _resolve_token_refs(tok)
                 if hit_top:
