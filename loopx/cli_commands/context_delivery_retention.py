@@ -207,28 +207,28 @@ _ACTIVE_SWEEP_ROOTS: set[str] = set()
 
 def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None, bool]:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        return os.open(marker_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, 0o600), None, True
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        if getattr(exc, "errno", None) == errno.ELOOP:
-            return None, "unsafe_marker", False
-        if not isinstance(exc, PermissionError):
-            return None, "marker_unwritable", False
-    try:
-        return os.open(marker_path, os.O_RDWR | nofollow), None, False
-    except PermissionError:
+    for flags, created in (
+        (os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, True),
+        (os.O_RDWR | nofollow, False),
+        (os.O_RDONLY | nofollow, False),
+    ):
         try:
-            return os.open(marker_path, os.O_RDONLY | nofollow), None, False
+            return os.open(marker_path, flags, 0o600), None, created
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if flags & os.O_RDWR:
+                continue
+            return None, "marker_unwritable", False
         except OSError as exc:
             return None, "unsafe_marker" if getattr(exc, "errno", None) == errno.ELOOP else "marker_unwritable", False
-    except OSError as exc:
-        return None, "unsafe_marker" if getattr(exc, "errno", None) == errno.ELOOP else "marker_unwritable", False
+    return None, "marker_unwritable", False
 
 
 def _set_marker_timestamp(fd: int, marker_path: Path, current_now: float) -> None:
     try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"1")
         if os.utime in os.supports_fd:
             os.utime(fd, (current_now, current_now))
         elif os.utime in os.supports_follow_symlinks:
@@ -292,7 +292,7 @@ def _acquire_sweep_lock(
             except OSError:
                 yield "marker_unreadable"
                 return
-            if not created_marker and min_sweep_interval_seconds > 0.0:
+            if not (created_marker and locked_stat.st_size == 0) and min_sweep_interval_seconds > 0.0:
                 elapsed = current_now - locked_stat.st_mtime
                 interval = effective_sweep_interval(
                     marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,
