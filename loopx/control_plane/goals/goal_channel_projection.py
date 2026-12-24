@@ -243,7 +243,7 @@ def _project_channel_todo_summary(summary: Mapping[str, object]) -> dict[str, ob
     winner: str | None = None
     for candidate_key in _TODO_CANDIDATE_KEYS:
         raw_val = summary.get(candidate_key)
-        if isinstance(raw_val, list) and len(raw_val) > 0:
+        if isinstance(raw_val, (list, tuple)) and len(raw_val) > 0:
             winner = candidate_key
             break
     projected: dict[str, object] = {}
@@ -251,7 +251,11 @@ def _project_channel_todo_summary(summary: Mapping[str, object]) -> dict[str, ob
         key_str = str(key)
         if key_str == winner:
             projected[key_str] = _plain_json(value)
-        elif key_str in _TODO_CANDIDATE_KEYS and isinstance(value, list) and len(value) == 0:
+        elif (
+            key_str in _TODO_CANDIDATE_KEYS
+            and isinstance(value, (list, tuple))
+            and len(value) == 0
+        ):
             projected[key_str] = []
         else:
             projected[key_str] = _summarize_raw_only_value(value)
