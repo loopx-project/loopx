@@ -11,13 +11,14 @@ CASES = [
     (
         "loopx.control_plane.turn_driver.host_recovery",
         [
-            "loopx.file_lock",
             "loopx.control_plane.quota.turn_envelope",
-            "loopx.control_plane.goals.first_party_host_admission",
             "loopx.control_plane.turn_driver.recovery",
             "loopx.control_plane.turn_driver.host_process_transport",
+            "loopx.control_plane.turn_driver.session_recovery",
+            "loopx.control_plane.turn_driver.command_validation",
         ],
         "prepare_host_invocation",
+        65,
     ),
     (
         "loopx.control_plane.quota.decision_summary",
@@ -29,24 +30,24 @@ CASES = [
             "loopx.control_plane.work_items.work_lane",
         ],
         "quota_plan_items",
+        15,
     ),
     (
         "loopx.control_plane.turn_driver.codex_role_continuity",
         [
             "loopx.codex_app_thread_activity",
             "loopx.hosts.codex_rollout_file",
-            "loopx.registry",
-            "loopx.control_plane.effect_runtime",
-            "loopx.control_plane.projects.registry_codec",
             "loopx.control_plane.turn_driver.driver",
+            "loopx.control_plane.turn_driver.journal_store",
         ],
         "resolve_role_predecessor",
+        65,
     ),
 ]
 
 
 def test_recovery_summary_and_continuity_modules_defer_heavy_imports() -> None:
-    for module_name, forbidden, fn_name in CASES:
+    for module_name, forbidden, fn_name, max_mods in CASES:
         probe = f"""
 import importlib, json, sys
 mod = importlib.import_module({module_name!r})
@@ -66,7 +67,7 @@ print(json.dumps({{
         data = json.loads(proc.stdout.strip().splitlines()[-1])
         assert data["callable"] is True
         assert data["leaked"] == [], f"{module_name} eagerly loaded {data['leaked']}"
-        assert data["loopx_mods"] <= 15, f"{module_name} loaded {data['loopx_mods']} loopx modules"
+        assert data["loopx_mods"] <= max_mods, f"{module_name} loaded {data['loopx_mods']} loopx modules"
 
 
 def test_recovery_summary_and_continuity_lazy_getattr_exports_resolve() -> None:
@@ -76,3 +77,34 @@ def test_recovery_summary_and_continuity_lazy_getattr_exports_resolve() -> None:
     assert callable(host_recovery.write_bytes_atomic)
     assert callable(decision_summary.effect_runtime_result)
     assert callable(codex_role_continuity.effect_runtime_result)
+
+
+def test_recovery_summary_and_continuity_public_signatures_resolve_type_hints() -> None:
+    probe = """
+import json, typing
+from loopx.control_plane.quota.decision_summary import resolve_quota_run_decision
+from loopx.control_plane.turn_driver.codex_role_continuity import role_creation_binding
+from loopx.control_plane.turn_driver.host_recovery import (
+    _accept_codex_completion,
+    assess_host_recovery,
+    prepare_host_invocation,
+)
+
+fns = {
+    "prepare_host_invocation": prepare_host_invocation,
+    "assess_host_recovery": assess_host_recovery,
+    "_accept_codex_completion": _accept_codex_completion,
+    "role_creation_binding": role_creation_binding,
+    "resolve_quota_run_decision": resolve_quota_run_decision,
+}
+print(json.dumps({name: len(typing.get_type_hints(fn)) for name, fn in fns.items()}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    counts = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert all(count > 0 for count in counts.values()), counts

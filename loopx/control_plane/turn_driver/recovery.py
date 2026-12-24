@@ -37,7 +37,6 @@ from .turn_journal_runtime import interpret_turn_journal_projection
 
 
 LOOPX_TURN_RECOVERY_AUDIT_SCHEMA_VERSION = "loopx_turn_recovery_audit_v0"
-CLI_START_REPLAY_GUIDANCE = "Use --resume-turn-instance-id to inspect or recover the original Turn."
 
 _REPLAN_FIELD_REPAIR = (
     f"Fix the rejected fields. Keep replan_successor_json.text <= {REPLAN_SUCCESSOR_TEXT_MAX_CHARS} chars. "
@@ -46,43 +45,12 @@ _REPLAN_FIELD_REPAIR = (
 )
 
 
-@dataclass(frozen=True)
-class CliStartReplay:
-    turn_key: str
-    identity: Mapping[str, object]
-    start_sha256: str
-
-    def require_plan(self, plan: object) -> None:
-        if not isinstance(plan, Mapping) or not plan.get("cli_start_sha256"):
-            raise ValueError(f"The original CLI start cannot be verified. {CLI_START_REPLAY_GUIDANCE}")
-        transaction = plan.get("transaction")
-        if not isinstance(transaction, Mapping) or transaction.get("turn_key") != self.turn_key:
-            raise HeartbeatReceiptIdentityConflictError("Host dispatch key and Turn journal disagree")
-        settlement = transaction.get("settlement_plan")
-        if not isinstance(settlement, Mapping) or settlement.get("identity") != self.identity:
-            raise HeartbeatReceiptIdentityConflictError("Host dispatch journal and Turn receipt disagree")
-        if plan["cli_start_sha256"] != self.start_sha256:
-            raise HeartbeatReceiptIdentityConflictError(
-                f"This Turn instance belongs to a different CLI invocation. {CLI_START_REPLAY_GUIDANCE}"
-            )
-
-
 class TurnRecoveryBlockedError(ValueError):
     """A typed journal recovery refusal with its public-safe decision."""
 
     def __init__(self, decision: Mapping[str, Any], message: str) -> None:
         super().__init__(message)
         self.decision = dict(decision)
-
-
-@dataclass(frozen=True)
-class TurnRecoveryAssessment:
-    """One typed decision plus the request and provider check it consumed."""
-
-    inspection: dict[str, object]
-    decision: dict[str, Any]
-    request: dict[str, Any]
-    error: ValueError | None
 
 
 def host_attempt_requirements(
@@ -526,3 +494,8 @@ def build_turn_recovery_audit(
             "host_invoked": host_invoked,
         },
     }
+from ._recovery_types import (
+    CLI_START_REPLAY_GUIDANCE as CLI_START_REPLAY_GUIDANCE,
+    CliStartReplay as CliStartReplay,
+    TurnRecoveryAssessment as TurnRecoveryAssessment,
+)

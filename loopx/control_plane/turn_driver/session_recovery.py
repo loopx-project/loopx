@@ -21,10 +21,7 @@ HOST_RECOVERY_KINDS = frozenset({"resume_session"})
 # Receive the checked complete decision for a current request, or its original
 # envelope for historical input. The provider resolves its existing Session;
 # the shared lineage owner below still decides whether that binding matches.
-SessionBindingResolver = Callable[
-    [Mapping[str, Any]],
-    Mapping[str, Any] | None,
-]
+from ._recovery_types import SessionBindingResolver as SessionBindingResolver
 
 
 def require_host_recovery_kind(value: str) -> str:

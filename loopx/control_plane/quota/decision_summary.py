@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import importlib
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from dataclasses import dataclass
 
-if TYPE_CHECKING:
-    from .effect_program import ReceiptBoundReplayPhase
+from .._settlement_enums import ReceiptBoundReplayPhase
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "actions_are_projection_aligned": ("...state_projection", "actions_are_projection_aligned"),
@@ -17,7 +16,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "goal_frontier_is_terminal_no_followup": ("..goals.goal_frontier", "goal_frontier_is_terminal_no_followup"),
     "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
     "EffectiveAction": (".effective_action", "EffectiveAction"),
-    "ReceiptBoundReplayPhase": (".effect_program", "ReceiptBoundReplayPhase"),
     "normalize_todo_claimed_by": ("..todos.contract", "normalize_todo_claimed_by"),
     "work_lane_contract_is_due_monitor_attempt": (
         "..work_items.work_lane",
@@ -104,7 +102,7 @@ def quota_decision_agent_id(decision: dict[str, Any]) -> str | None:
         if isinstance(decision.get("agent_identity"), dict)
         else {}
     )
-    return _resolve("normalize_todo_claimed_by")(agent_identity.get("agent_id"))
+    return cast(str | None, _resolve("normalize_todo_claimed_by")(agent_identity.get("agent_id")))
 
 
 # A Goal whose declared active state file is gone cannot be advanced by an

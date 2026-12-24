@@ -7,12 +7,10 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ..content_digest import BARE_SHA256_PATTERN
-
-if TYPE_CHECKING:
-    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "indexed_active_codex_rollout": ("...codex_app_thread_activity", "indexed_active_codex_rollout"),
@@ -22,7 +20,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     ),
     "find_registry_goal": ("...registry", "find_registry_goal"),
     "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
-    "FirstPartyHostGoalAdmission": ("..goals.first_party_host_admission", "FirstPartyHostGoalAdmission"),
     "capture_first_party_host_goal_ref": (
         "..goals.first_party_host_admission",
         "capture_first_party_host_goal_ref",
@@ -137,7 +134,7 @@ def require_original_controller_attachment(
 def _scope(source: Mapping[str, Any]) -> str:
     policy = source["session"]["context_policy"]
     binding_scope = _resolve("SessionBindingScope")
-    return binding_scope(policy.get("binding_scope", binding_scope.TODO)).value
+    return str(binding_scope(policy.get("binding_scope", binding_scope.TODO)).value)
 
 
 def native_role_input_sha256(observation: Mapping[str, Any], role: str) -> str | None:

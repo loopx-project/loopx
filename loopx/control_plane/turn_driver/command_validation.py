@@ -17,10 +17,7 @@ from .transaction import STOP_RESULT_KINDS, LoopXTurnResultKind
 HOST_ARG_MAX_COUNT = 32
 HOST_ARG_MAX_CHARS = 1_024
 
-TaskValidator = Callable[
-    [Mapping[str, Any], Mapping[str, Any]],
-    Mapping[str, Any],
-]
+from ._recovery_types import TaskValidator as TaskValidator
 
 
 class CodexRoleValidatorUnavailable(ValueError):

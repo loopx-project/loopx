@@ -9,6 +9,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
 
+from ._settlement_enums import (
+    ReceiptBoundMonitorPhase as ReceiptBoundMonitorPhase,
+    ReceiptBoundReplayPhase as ReceiptBoundReplayPhase,
+    ReceiptBoundTerminalPhase as ReceiptBoundTerminalPhase,
+)
 from .effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
 
@@ -19,21 +24,6 @@ SCOPED_SETTLEMENT_IDENTITY_SCHEMA_VERSION = "quota_settlement_identity_v1"
 SETTLEMENT_PLAN_SCHEMA_VERSION = "quota_settlement_plan_v1"
 SETTLEMENT_RECEIPT_SCHEMA_VERSION = "quota_settlement_receipt_v1"
 
-
-class ReceiptBoundMonitorPhase(StrEnum):
-    POLL_DUE = "poll_due"
-    SETTLEMENT_PENDING = "settlement_pending"
-    SETTLED = "settled"
-
-
-class ReceiptBoundReplayPhase(StrEnum):
-    OPEN = "open"
-    SETTLEMENT_PENDING = "settlement_pending"
-    SETTLED = "settled"
-
-
-# Compatibility alias for callers that predate ordinary-completion replay.
-ReceiptBoundTerminalPhase = ReceiptBoundReplayPhase
 
 
 def receipt_bound_monitor_phase(

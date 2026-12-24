@@ -10,31 +10,27 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ..content_digest import BARE_SHA256_PATTERN
-
-if TYPE_CHECKING:
-    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
-    from .command_validation import TaskValidator
-    from .recovery import CliStartReplay, TurnRecoveryAssessment
-    from .session_recovery import SessionBindingResolver
+from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ._recovery_types import (
+    CliStartReplay,
+    SessionBindingResolver,
+    TaskValidator,
+    TurnRecoveryAssessment,
+)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "write_bytes_atomic": ("...file_lock", "write_bytes_atomic"),
     "COMPLETE_TURN_PLAN_SCHEMA_VERSION": ("..quota.turn_envelope", "COMPLETE_TURN_PLAN_SCHEMA_VERSION"),
-    "FirstPartyHostGoalAdmission": ("..goals.first_party_host_admission", "FirstPartyHostGoalAdmission"),
     "record_failed_host_stage_journal": (".host_failure", "record_failed_host_stage_journal"),
-    "CliStartReplay": (".recovery", "CliStartReplay"),
-    "TurnRecoveryAssessment": (".recovery", "TurnRecoveryAssessment"),
     "accept_recovered_host_result": (".recovery", "accept_recovered_host_result"),
     "assess_existing_turn_recovery": (".recovery", "assess_existing_turn_recovery"),
     "assess_locked_turn_recovery": (".recovery", "assess_locked_turn_recovery"),
     "host_attempt_requirements": (".recovery", "host_attempt_requirements"),
-    "SessionBindingResolver": (".session_recovery", "SessionBindingResolver"),
     "TRANSACTION_PHASES": (".transaction", "TRANSACTION_PHASES"),
     "LoopXTurnResultKind": (".turn_contract_generated", "LoopXTurnResultKind"),
-    "TaskValidator": (".command_validation", "TaskValidator"),
     "normalize_host_argv": (".command_validation", "normalize_host_argv"),
     "open_regular_capture": (".decision_capture", "open_regular_capture"),
     "private_capture_uid": (".decision_capture", "private_capture_uid"),
@@ -413,11 +409,11 @@ def assess_host_recovery(
         if candidate is not None and goal_admission is not None:
             with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
                 pass
-        return _resolve("accept_recovered_host_result")(
+        return bool(_resolve("accept_recovered_host_result")(
             journal, plan, candidate, validator=validate_loopx_turn_host_result,
             completion_lifecycle_configured=completion_lifecycle_configured,
             persist_journal=persist_journal,
-        )
+        ))
 
     assessment, original_result_recovered = _resolve("assess_locked_turn_recovery")(
         journal,
