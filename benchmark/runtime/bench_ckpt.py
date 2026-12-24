@@ -189,11 +189,8 @@ def compute_frozen_judge_digest(
     ext_root = external_state.resolve(strict=True)
     file_hashes: list[dict[str, Any]] = []
     for idx, (tpl_tok, raw_tok) in enumerate(zip(scorer_template_argv, scorer_argv, strict=True)):
-        if idx == 0:
-            # Executable token (e.g. @PYTHON or /usr/bin/env) is already captured in scorer_template_argv.
-            continue
         candidate_raws = [raw_tok]
-        if "=" in raw_tok and not raw_tok.startswith(("/", "=")):
+        if idx > 0 and "=" in raw_tok and not raw_tok.startswith(("/", "=")):
             _, value_part = raw_tok.split("=", 1)
             if value_part:
                 candidate_raws.append(value_part)
@@ -208,6 +205,16 @@ def compute_frozen_judge_digest(
                 elif ext_cand.is_file() and not ext_cand.is_symlink():
                     cand = ext_cand
             if cand.is_file() and not cand.is_symlink():
+                if idx == 0:
+                    # System executables (e.g. @PYTHON or /usr/bin/env) outside both archive roots are
+                    # already represented via scorer_template_argv; executable judge scripts inside
+                    # workspace or external_state MUST be content-hashed.
+                    resolved_cand = cand.resolve()
+                    if not (
+                        resolved_cand.is_relative_to(ws_root)
+                        or resolved_cand.is_relative_to(ext_root)
+                    ):
+                        continue
                 resolved_file = cand
                 break
         if resolved_file is not None:

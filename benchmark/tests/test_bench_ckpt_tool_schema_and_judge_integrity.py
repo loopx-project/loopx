@@ -545,3 +545,77 @@ def test_frozen_judge_digest_hashes_key_value_config_file_arguments(tmp_path: Pa
     assert pack_kv_2["score"] == pytest.approx(2.0)
     assert pack_kv_2["frozen_judge_digest"] != pack_kv_1["frozen_judge_digest"]
     assert pack_pos_2["frozen_judge_digest"] != pack_pos_1["frozen_judge_digest"]
+
+
+def test_frozen_judge_digest_hashes_direct_executable_script_in_argv0(tmp_path: Path) -> None:
+    fx = _build_fixture(tmp_path, score_value=1.0)
+    ws = fx["workspace"]
+    ext = fx["external_state"]
+    direct_judge = ext / "direct_judge.py"
+    script_v1 = (
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({'score': 1.0, 'passed': True}))\n"
+    )
+    direct_judge.write_text(script_v1, encoding="utf-8")
+    direct_judge.chmod(0o755)
+
+    pack_1 = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "argv0-1",
+        task_id="argv0_judge_test",
+        stage="mid",
+        workspace=ws,
+        external_state=ext,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[str(direct_judge)],
+    )
+    assert pack_1["score"] == pytest.approx(1.0)
+
+    # Relocating the identical executable judge script to another directory MUST keep the digest invariant.
+    ws_reloc = tmp_path.resolve() / "argv0-reloc-ws"
+    ext_reloc = tmp_path.resolve() / "argv0-reloc-ext"
+    ws_reloc.mkdir()
+    ext_reloc.mkdir()
+    (ws_reloc / "kernel.py").write_text((ws / "kernel.py").read_text(encoding="utf-8"), encoding="utf-8")
+    reloc_judge = ext_reloc / "direct_judge.py"
+    reloc_judge.write_text(script_v1, encoding="utf-8")
+    reloc_judge.chmod(0o755)
+    pack_reloc = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "argv0-reloc",
+        task_id="argv0_judge_test",
+        stage="mid",
+        workspace=ws_reloc,
+        external_state=ext_reloc,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[str(reloc_judge)],
+    )
+    assert pack_reloc["frozen_judge_digest"] == pack_1["frozen_judge_digest"]
+
+    # Mutating the executable judge script at scorer_argv[0] (1.0 -> 2.0) MUST change frozen_judge_digest.
+    script_v2 = (
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({'score': 2.0, 'passed': True}))\n"
+    )
+    direct_judge.write_text(script_v2, encoding="utf-8")
+    direct_judge.chmod(0o755)
+    pack_2 = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "argv0-2",
+        task_id="argv0_judge_test",
+        stage="mid",
+        workspace=ws,
+        external_state=ext,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[str(direct_judge)],
+    )
+    assert pack_2["score"] == pytest.approx(2.0)
+    assert pack_2["frozen_judge_digest"] != pack_1["frozen_judge_digest"]
