@@ -148,3 +148,40 @@ def test_partial_dimensions_and_invalid_values_preserve_na_and_filter_legacy_row
     assert "| partial_case | treatment | partial | 8.50h | n/a | pass | 2.50% | n/a | n/a | incomplete |" in section
     assert "| partial_fail_case | treatment | partial_fail | 8.50h | n/a | pass | n/a | 7.67% | n/a | fail |" in section
     assert "| invalid_case | treatment | invalid | n/a | n/a | n/a | n/a | n/a | n/a | n/a |" in section
+
+
+def test_factorial_contrast_non_finite_rate_and_diff_render_na() -> None:
+    board = _base_board([_make_run(case_id="contrast_case")])
+    board["factorial_contrasts"] = [
+        {
+            "case_id": "nan_rate_case",
+            "primary_metric": "score",
+            "factorial_contrast_countable": False,
+            "reason_codes": ["non_finite_rate"],
+            "interaction_contrast": {
+                "metric_contrasts": {
+                    "score": {
+                        "difference_in_differences_rate": float("nan"),
+                        "difference_in_differences": float("inf"),
+                    }
+                }
+            },
+        },
+        {
+            "case_id": "finite_rate_case",
+            "primary_metric": "score",
+            "factorial_contrast_countable": True,
+            "reason_codes": [],
+            "interaction_contrast": {
+                "metric_contrasts": {
+                    "score": {
+                        "difference_in_differences_rate": 0.045,
+                    }
+                }
+            },
+        },
+    ]
+    rendered = render_benchmark_experiment_board_markdown(board)
+    assert "| nan_rate_case | n/a | False | non_finite_rate |" in rendered
+    assert "nan pp" not in rendered and "inf pp" not in rendered
+    assert "| finite_rate_case | 4.5 pp | True | none |" in rendered

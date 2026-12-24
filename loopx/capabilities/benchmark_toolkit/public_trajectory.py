@@ -7,6 +7,7 @@ runner, whose compact receipt already contains the lifecycle counters needed her
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -288,7 +289,7 @@ def _as_non_neg_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     parsed = float(value)
-    return parsed if parsed >= 0.0 and parsed == parsed and parsed != float("inf") else None
+    return parsed if math.isfinite(parsed) and parsed >= 0.0 else None
 
 
 def _active_clock_and_overhead_rows(runs: Sequence[object]) -> list[list[str]]:
@@ -474,10 +475,16 @@ def render_benchmark_experiment_board_markdown(payload: PayloadView) -> str:
         interaction_value: object = "n/a"
         if isinstance(primary, Mapping):
             rate = primary.get("difference_in_differences_rate")
-            if isinstance(rate, (int, float)) and not isinstance(rate, bool):
-                interaction_value = f"{rate * 100:g} pp"
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)):
+                interaction_value = f"{float(rate) * 100:g} pp"
             else:
-                interaction_value = primary.get("difference_in_differences", "n/a")
+                raw_did = primary.get("difference_in_differences")
+                if isinstance(raw_did, (int, float)) and not isinstance(raw_did, bool):
+                    interaction_value = raw_did if math.isfinite(float(raw_did)) else "n/a"
+                elif raw_did is None:
+                    interaction_value = "n/a"
+                else:
+                    interaction_value = raw_did
         contrast_rows.append(
             [
                 str(item.get("case_id")),
