@@ -370,3 +370,65 @@ def test_whitespace_padded_catalog_ids_preserve_primary_metric_and_score_polarit
             raw_case["primary_metric"] = {"name": "best_score"}
     with pytest.raises(ValueError, match=r"primary_metric requires.*higher_is_better"):
         plan_diversified_campaign(broken_catalog, budget_tier="long_horizon", formal_abba=True)
+
+
+def test_small_sample_historical_monotony_share_1_0_never_claims_avoided_or_formal() -> None:
+    catalog = load_golden_cases_catalog()
+
+    # CLI with --max-cases 1 --domain-axis systems_optimization selects only historical monotony case FFmpeg
+    # (historical_monotony_share=1.0) and MUST fail closed on formal planning instead of claiming avoided/formal.
+    proc_formal = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.diversified_campaign_planner",
+            "--max-cases",
+            "1",
+            "--domain-axis",
+            "systems_optimization",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_formal.returncode != 0
+    assert "diversity_gate_failed" in proc_formal.stderr
+
+    # Explicit --diagnostic mode is permitted for inspection, yet MUST reflect actual share=1.0 honestly.
+    proc_diag = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.diversified_campaign_planner",
+            "--max-cases",
+            "1",
+            "--domain-axis",
+            "systems_optimization",
+            "--diagnostic",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_diag.returncode == 0, proc_diag.stderr
+    diag_plan = json.loads(proc_diag.stdout)
+    assert diag_plan["formal_abba"] is False
+    assert diag_plan["diversity_audit"]["historical_monotony_share"] == pytest.approx(1.0)
+    assert diag_plan["diversity_audit"]["monotony_avoided"] is False
+    assert diag_plan["diversity_audit"]["diversity_gate_passed"] is False
+    assert all(
+        b["formal_eligible_policy"] == "diagnostic_only" for b in diag_plan["abba_schedule"]
+    )
+
+    # A 1-case non-monotony selection (e.g. compiler_scheduling -> VLIW) has share=0.0 and passes cleanly.
+    vliw_only = plan_diversified_campaign(
+        catalog,
+        budget_tier="long_horizon",
+        max_cases=1,
+        domain_axes=("compiler_scheduling",),
+        formal_abba=True,
+    )
+    assert vliw_only["diversity_audit"]["historical_monotony_share"] == pytest.approx(0.0)
+    assert vliw_only["diversity_audit"]["monotony_avoided"] is True
+    assert vliw_only["diversity_audit"]["diversity_gate_passed"] is True
+    assert vliw_only["formal_abba"] is True

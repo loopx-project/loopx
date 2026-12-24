@@ -159,7 +159,7 @@ def plan_diversified_campaign(
         if str(item["case_key"]) in _HISTORICAL_MONOTONY_KEYS
     ]
     monotony_share = round(len(monotony_hits) / float(len(selected_cases)), 4) if selected_cases else 0.0
-    monotony_avoided = (len(selected_cases) < 4) or (monotony_share < 0.5)
+    monotony_avoided = monotony_share < 0.5
     diversity_gate_passed = (distinct_benchmark_count >= min_benchmarks) and monotony_avoided
 
     if formal_abba and budget_tier != "smoke" and not monotony_avoided:
