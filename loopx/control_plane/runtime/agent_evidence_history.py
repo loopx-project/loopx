@@ -311,3 +311,121 @@ def build_agent_scoped_evidence_log(
         "items": frontier_rows,
     }
     return selected
+
+
+def build_agent_scoped_evidence_logs_batch(
+    *,
+    goal_id: str,
+    agent_ids: Iterable[str],
+    rollout_events: Iterable[Mapping[str, Any]],
+    history_runs: Iterable[Mapping[str, Any]],
+    todo_id: str | None = None,
+    since: str | None = None,
+    event_kinds: Iterable[str] | None = None,
+    limit: int = 24,
+) -> dict[str, dict[str, Any]]:
+    """Build agent-scoped evidence logs for many peers in one O(1) runtime crossing."""
+    raw_peers = list(agent_ids)
+    if not raw_peers:
+        return {}
+    safe_goal_id = _compact_text(goal_id, limit=180)
+    if not safe_goal_id:
+        raise ValueError("goal_id is required")
+    peer_map: list[tuple[str, str]] = []
+    unique_safe_agents: list[str] = []
+    seen_safe_agents: set[str] = set()
+    for peer in raw_peers:
+        safe_agent = _compact_text(peer, limit=180)
+        if not safe_agent:
+            raise ValueError("agent_id is required")
+        peer_map.append((peer, safe_agent))
+        if safe_agent not in seen_safe_agents:
+            seen_safe_agents.add(safe_agent)
+            unique_safe_agents.append(safe_agent)
+    safe_todo_id = _compact_text(todo_id, limit=180) if todo_id else None
+    since_dt = parse_timestamp(since)
+    if since and since_dt is None:
+        raise ValueError(f"invalid --since timestamp: {since}")
+    wire_kinds = [str(_unwrap(kind)) for kind in (event_kinds or ()) if kind]
+
+    rollout_list: Sequence[Mapping[str, Any]] = (
+        rollout_events
+        if isinstance(rollout_events, Sequence)
+        else [dict(event) for event in rollout_events]
+    )
+    run_list: Sequence[Mapping[str, Any]] = (
+        history_runs
+        if isinstance(history_runs, Sequence)
+        else [dict(run) for run in history_runs]
+    )
+    safe_agent_cache: dict[str, str | None] = {}
+    logs_by_agent = _invoke_policy(
+        "build_evidence_logs_batch",
+        {
+            "goal_id": safe_goal_id,
+            "agent_ids": unique_safe_agents,
+            "todo_id": safe_todo_id,
+            "since": since if since_dt else None,
+            "event_kinds": wire_kinds,
+            "limit": max(0, int(limit)),
+            "select_only": True,
+            "rollout_events": [_wire_rollout_event_key(e) for e in rollout_list],
+            "history_runs": [
+                _wire_history_run_key(r, safe_agent_cache=safe_agent_cache)
+                for r in run_list
+            ],
+        },
+    ).get("logs_by_agent")
+    if not isinstance(logs_by_agent, dict):
+        raise RuntimeError(
+            "Invalid TypeScript batch agent evidence logs policy response"
+        )
+
+    rollout_row_cache: dict[int, dict[str, Any]] = {}
+    run_row_cache: dict[int, dict[str, Any]] = {}
+
+    def _rollout_row(index: int) -> dict[str, Any]:
+        cached = rollout_row_cache.get(index)
+        if cached is None:
+            cached = _safe_rollout_event_row(rollout_list[index])
+            rollout_row_cache[index] = cached
+        return dict(cached)
+
+    def _run_row(index: int) -> dict[str, Any]:
+        cached = run_row_cache.get(index)
+        if cached is None:
+            cached = _safe_run_history_row(run_list[index])
+            run_row_cache[index] = cached
+        return dict(cached)
+
+    materialized: dict[str, dict[str, Any]] = {}
+    for safe_agent in unique_safe_agents:
+        selected = logs_by_agent.get(safe_agent)
+        if not isinstance(selected, dict):
+            raise RuntimeError(
+                "Invalid TypeScript batch agent evidence logs policy response"
+            )
+        selected_copy = dict(selected)
+        selected_ledger = selected_copy.pop("selected_ledger", [])
+        selected_frontier = selected_copy.pop("selected_frontier", [])
+        ledger_rows = [
+            _rollout_row(entry["index"])
+            if entry["source"] == "rollout_event_log"
+            else _run_row(entry["index"])
+            for entry in selected_ledger
+        ]
+        frontier_rows: list[dict[str, Any]] = []
+        for winner in selected_frontier:
+            row = _run_row(winner["index"])
+            row["agent_id"] = winner["agent_id"]
+            frontier_rows.append(row)
+        selected_copy["ledger"] = ledger_rows
+        selected_copy["other_agent_frontier"] = {
+            "schema_version": "other_agent_frontier_v0",
+            "policy": "goal_frontier_only",
+            "item_count": len(frontier_rows),
+            "items": frontier_rows,
+        }
+        materialized[safe_agent] = selected_copy
+
+    return {peer: materialized[safe_agent] for peer, safe_agent in peer_map}

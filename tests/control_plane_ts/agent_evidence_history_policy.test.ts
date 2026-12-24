@@ -176,6 +176,43 @@ test("runtime.agent_evidence_history.project handler dispatches and fails closed
   );
   assert.deepEqual(response.receipts, []);
 
+  const batchResponse = (await dispatchEffectRuntimeMethod(
+    handlers,
+    "runtime.agent_evidence_history.project",
+    {
+      schema_version: AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA,
+      operation: "build_evidence_logs_batch",
+      goal_id: "goal-batch",
+      agent_ids: ["agent-1", "agent-2"],
+      todo_id: "todo_abc",
+      limit: 6,
+      rollout_events: [],
+      history_runs: [
+        {
+          goal_id: "goal-batch",
+          agent_id: "agent-1",
+          generated_at: "2026-08-18T02:00:00Z",
+          classification: "TODO_ABC",
+        },
+        {
+          goal_id: "goal-batch",
+          agent_id: "agent-1",
+          generated_at: "2026-08-18T03:00:00Z",
+          classification: "todo_abcd",
+        },
+        {
+          goal_id: "goal-batch",
+          agent_id: "agent-2",
+          generated_at: "2026-08-18T04:00:00Z",
+          classification: "todo_abc",
+        },
+      ],
+    },
+  )) as Record<string, unknown>;
+  const logsByAgent = batchResponse.logs_by_agent as Record<string, Record<string, unknown>>;
+  assert.equal(logsByAgent["agent-1"].run_history_ref_count, 1);
+  assert.equal(logsByAgent["agent-2"].run_history_ref_count, 1);
+
   assert.throws(
     () =>
       evaluateAgentEvidenceHistoryPolicy({

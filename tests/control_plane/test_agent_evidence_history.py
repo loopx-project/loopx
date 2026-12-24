@@ -420,3 +420,117 @@ def test_agent_evidence_history_uses_o1_rpc_and_accepts_containers_and_enums(
     )
     assert calls == [("runtime.agent_evidence_history.project", "project_read_receipts")]
     assert len(receipts) == 6
+
+
+def test_build_agent_scoped_evidence_logs_batch_and_uppercase_todo_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.runtime import agent_evidence_history
+    from loopx.control_plane.runtime.agent_evidence_history import (
+        build_agent_scoped_evidence_logs_batch,
+    )
+
+    calls: list[tuple[str, str]] = []
+    real_rpc = agent_evidence_history.effect_runtime_projection_result
+
+    def spy_rpc(method: str, params: dict) -> object:
+        calls.append((method, str(params.get("operation"))))
+        return real_rpc(method, params)
+
+    monkeypatch.setattr(
+        agent_evidence_history, "effect_runtime_projection_result", spy_rpc
+    )
+
+    # Whole-field uppercase TODO_ABC matches todo_abc while todo_abcd does not.
+    todo_runs = [
+        {
+            "goal_id": "goal-norm",
+            "agent_id": "agent-a",
+            "generated_at": "2026-08-18T01:00:00Z",
+            "classification": "TODO_ABC",
+        },
+        {
+            "goal_id": "goal-norm",
+            "agent_id": "agent-a",
+            "generated_at": "2026-08-18T02:00:00Z",
+            "classification": "todo_abc",
+        },
+        {
+            "goal_id": "goal-norm",
+            "agent_id": "agent-a",
+            "generated_at": "2026-08-18T03:00:00Z",
+            "classification": "todo_abcd",
+        },
+    ]
+    todo_log = build_agent_scoped_evidence_log(
+        goal_id="goal-norm",
+        agent_id="agent-a",
+        rollout_events=[],
+        history_runs=todo_runs,
+        todo_id="todo_abc",
+    )
+    assert todo_log["run_history_ref_count"] == 2
+    assert [row["classification"] for row in todo_log["ledger"]] == ["todo_abc", "TODO_ABC"]
+
+    # Supervisor batching: 1 peer vs 10 peers both take exactly 1 RPC and match single-agent output.
+    peers = [f"peer-{idx:02d}" for idx in range(10)]
+    rollout_events = [
+        {
+            "agent_id": peers[idx % 10],
+            "event_kind": "validation",
+            "recorded_at": f"2026-08-18T00:{idx // 60:02d}:{idx % 60:02d}Z",
+            "summary": f"Rollout event {idx}",
+        }
+        for idx in range(100)
+    ]
+    history_runs = [
+        {
+            "goal_id": "goal-sup",
+            "agent_id": peers[idx % 10],
+            "generated_at": f"2026-08-18T01:{idx:02d}:00Z",
+            "classification": f"run-{idx}",
+        }
+        for idx in range(30)
+    ] + [
+        {
+            "goal_id": "other-goal",
+            "agent_id": peers[0],
+            "generated_at": "2026-08-18T09:00:00Z",
+            "classification": "cross-goal-ignored",
+        }
+    ]
+
+    for peer_slice in (peers[:1], peers):
+        calls.clear()
+        batched = build_agent_scoped_evidence_logs_batch(
+            goal_id="goal-sup",
+            agent_ids=peer_slice,
+            rollout_events=rollout_events,
+            history_runs=history_runs,
+            limit=6,
+        )
+        assert calls == [("runtime.agent_evidence_history.project", "build_evidence_logs_batch")]
+        assert list(batched.keys()) == peer_slice
+        for peer in peer_slice:
+            single = build_agent_scoped_evidence_log(
+                goal_id="goal-sup",
+                agent_id=peer,
+                rollout_events=rollout_events,
+                history_runs=history_runs,
+                limit=6,
+            )
+            assert batched[peer] == single
+            assert all(row.get("goal_id", "goal-sup") == "goal-sup" for row in batched[peer]["ledger"])
+            assert batched[peer]["other_agent_frontier"]["item_count"] == 3
+
+    # Empty history still returns valid empty envelopes per peer in 1 RPC.
+    calls.clear()
+    empty_batch = build_agent_scoped_evidence_logs_batch(
+        goal_id="goal-sup",
+        agent_ids=peers[:2],
+        rollout_events=[],
+        history_runs=[],
+        limit=6,
+    )
+    assert calls == [("runtime.agent_evidence_history.project", "build_evidence_logs_batch")]
+    assert all(log["matched_count"] == 0 and log["other_agent_frontier"]["item_count"] == 0 for log in empty_batch.values())
