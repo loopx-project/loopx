@@ -123,7 +123,7 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
   "canonical_snapshot_changed", "canonical snapshot changed; restart the complete read, never append a newer page");
   let collection: ReturnType<typeof canonicalTodoCollection>;
   try {
-    collection = canonicalTodoCollection(head.head, goal, input.include_leases);
+    collection = canonicalTodoCollection(head.head, goal, input.include_leases, true);
   } catch (error) {
     // The request is already decoded. A rejected persisted contract belongs to
     // the reader/authority boundary, not to the caller's request arguments.

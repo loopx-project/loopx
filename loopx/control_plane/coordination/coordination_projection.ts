@@ -12,6 +12,10 @@ import {
   requireAuthorityStoreId,
 } from "./authority_store_codec.ts";
 import {
+  getVerifiedSqliteTodoReadModel,
+  recordVerifiedSqliteTodoReadModel,
+} from "./sqlite_authority_head_cache.ts";
+import {
   TODO_DOMAIN_READ_RECORD_SCHEMA,
   TODO_DOMAIN_RECORD_CONTRACT,
   TODO_CANONICAL_READ_RECORD_FIELDS,
@@ -379,16 +383,37 @@ export class CoordinationProjectionRead {
   private coordination: CoordinationProjectionIndex | undefined;
   private readonly head: JsonObject;
   private readonly goalId: string;
+  private readonly trustedFreshSnapshot: boolean;
 
-  constructor(head: JsonObject, goalId: string) {
+  constructor(head: JsonObject, goalId: string, trustedFreshSnapshot = false) {
     this.head = head;
     this.goalId = goalId;
+    this.trustedFreshSnapshot = trustedFreshSnapshot;
   }
 
   get todoIndex(): CoordinationTodoProjectionIndex {
-    const index = this.todos ??= indexCoordinationProjectionTodos(this.head, this.goalId);
+    if (this.todos === undefined) {
+      if (
+        this.trustedFreshSnapshot &&
+        getVerifiedSqliteTodoReadModel(this.head, this.goalId) !== undefined &&
+        this.head.goal_id === this.goalId &&
+        Array.isArray(this.head.todos)
+      ) {
+        const todos = new Map<string, JsonObject>();
+        const todoIds: string[] = [];
+        for (const candidate of this.head.todos) {
+          const record = candidate as JsonObject;
+          const todoId = record.todo_id as string;
+          todos.set(todoId, record);
+          todoIds.push(todoId);
+        }
+        this.todos = { todos, todo_ids: todoIds };
+      } else {
+        this.todos = indexCoordinationProjectionTodos(this.head, this.goalId);
+      }
+    }
     this.todosExposed = true;
-    return index;
+    return this.todos;
   }
 
   get coordinationIndex(): CoordinationProjectionIndex {
@@ -397,8 +422,18 @@ export class CoordinationProjectionRead {
   }
 
   validateTodoReadModel(): JsonObject {
+    if (this.trustedFreshSnapshot && !this.todosExposed && this.todos === undefined) {
+      const cached = getVerifiedSqliteTodoReadModel(this.head, this.goalId);
+      if (cached !== undefined) {
+        return structuredClone(cached);
+      }
+    }
     const index = this.todos ??= indexCoordinationProjectionTodos(this.head, this.goalId);
-    return validateIndexedTodoReadModel(this.head, index, !this.todosExposed).readModel;
+    const readModel = validateIndexedTodoReadModel(this.head, index, !this.todosExposed).readModel;
+    if (this.trustedFreshSnapshot && !this.todosExposed) {
+      recordVerifiedSqliteTodoReadModel(this.head, this.goalId, structuredClone(readModel));
+    }
+    return readModel;
   }
 }
 

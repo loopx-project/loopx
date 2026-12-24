@@ -1,4 +1,5 @@
 import { resolve, sep } from "node:path";
+import type { JsonObject } from "../effect_program.ts";
 
 /**
  * Bounded in-process proof cache for live SQLite authority heads.
@@ -26,6 +27,8 @@ const MAX_VERIFIED_HEAD_ENTRIES = 16;
 const MAX_CACHED_PROJECTION_BYTES = 2 * 1024 * 1024;
 const MAX_CACHED_PROOF_BYTES = 4 * 1024 * 1024;
 const verifiedHeads = new Map<string, VerifiedSqliteHeadProof>();
+const verifiedProjectionProofs = new WeakMap<JsonObject, { key: string; proof: VerifiedSqliteHeadProof }>();
+const verifiedTodoReadModels = new WeakMap<VerifiedSqliteHeadProof, Map<string, JsonObject>>();
 
 function proofByteLength(proof: VerifiedSqliteHeadProof): number {
   let bytes = 0;
@@ -113,4 +116,40 @@ export function evictVerifiedSqliteHead(pathOrPrefix?: string): void {
       verifiedHeads.delete(key);
     }
   }
+}
+
+export function tagVerifiedSqliteProjection(projection: JsonObject, dbPath: string): void {
+  const key = resolve(dbPath);
+  const proof = verifiedHeads.get(key);
+  if (proof !== undefined) {
+    verifiedProjectionProofs.set(projection, { key, proof });
+  }
+}
+
+export function getVerifiedSqliteTodoReadModel(
+  projection: JsonObject,
+  goalId: string,
+): JsonObject | undefined {
+  const tagged = verifiedProjectionProofs.get(projection);
+  if (tagged === undefined || verifiedHeads.get(tagged.key) !== tagged.proof) {
+    return undefined;
+  }
+  return verifiedTodoReadModels.get(tagged.proof)?.get(goalId);
+}
+
+export function recordVerifiedSqliteTodoReadModel(
+  projection: JsonObject,
+  goalId: string,
+  readModel: JsonObject,
+): void {
+  const tagged = verifiedProjectionProofs.get(projection);
+  if (tagged === undefined || verifiedHeads.get(tagged.key) !== tagged.proof) {
+    return;
+  }
+  let byGoal = verifiedTodoReadModels.get(tagged.proof);
+  if (byGoal === undefined) {
+    byGoal = new Map();
+    verifiedTodoReadModels.set(tagged.proof, byGoal);
+  }
+  byGoal.set(goalId, readModel);
 }

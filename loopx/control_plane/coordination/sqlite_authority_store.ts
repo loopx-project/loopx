@@ -12,6 +12,7 @@ import {
 import {
   matchVerifiedSqliteHead,
   recordVerifiedSqliteHead,
+  tagVerifiedSqliteProjection,
 } from "./sqlite_authority_head_cache.ts";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -1224,6 +1225,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
         .get(authorityStateCheckpointCursor(cursor).toString())) {
         const digest = row.state_digest as string;
         const projection = JSON.parse(row.projection as string) as JsonObject;
+        tagVerifiedSqliteProjection(projection, this.path);
         return {state: {cursor, projection, digest}, provider_revision: `${identity}:${cursor}`, identity};
       }
     }
@@ -1279,6 +1281,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
         rawEvents: retained.events,
         rawReceipts: retained.receipts,
       });
+      tagVerifiedSqliteProjection(projection, this.path);
     }
     return {state: {cursor, projection, digest}, provider_revision: `${identity}:${cursor}`, identity};
   }
