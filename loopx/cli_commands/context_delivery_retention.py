@@ -338,6 +338,9 @@ def _select_fresh_cohort(
     inspected_aged_dirs = 0
     inspected_bytes = 0
     skipped_for_budget = 0
+    if runtime_root is not None and protected_cache:
+        from ..control_plane.quota.settlement import prefetch_admission_settlement_cache
+        prefetch_admission_settlement_cache((adm for s in aged_shallow if (c := protected_cache.get(s.name)) is not None for adm in c.admissions), runtime_root=runtime_root, settlement_cache=settlement_cache)
 
     for index, shallow in enumerate(aged_shallow):
         if (

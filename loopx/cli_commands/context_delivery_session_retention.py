@@ -768,6 +768,9 @@ def prune_session_and_auxiliary_captures(
         aged_sess.sort(key=lambda r: (r[0], r[2]))
         abs_session, resolved_session = _resolved_variants(sdir)
         skipped_for_budget = 0
+        if runtime_root is not None and protected_cache:
+            from ..control_plane.quota.settlement import prefetch_admission_settlement_cache
+            prefetch_admission_settlement_cache((adm for r in aged_sess if (c := protected_cache.get(f"{sess_prefix}{r[2]}")) is not None for adm in c.admissions), runtime_root=runtime_root, settlement_cache=settlement_cache)
         for idx, (mtime, mtime_ns, cname, cpath, pfx) in enumerate(aged_sess):
             if len(cand_by_key) >= del_rem or bytes_rem <= 0 or ref_scan_rem <= 0:
                 surviving_roots.extend(r[3] for r in aged_sess[idx:])
@@ -831,6 +834,9 @@ def prune_session_and_auxiliary_captures(
         if k not in aged_mgr_names:
             protected_cache.pop(k, None)
     mgr_skipped = 0
+    if runtime_root is not None and protected_cache:
+        from ..control_plane.quota.settlement import prefetch_admission_settlement_cache
+        prefetch_admission_settlement_cache((adm for r in aged_mgr if (c := protected_cache.get(r[2])) is not None for adm in c.admissions), runtime_root=runtime_root, settlement_cache=settlement_cache)
     for idx, (mtime, mtime_ns, mname, mpath) in enumerate(aged_mgr):
         if len(cand_by_key) >= del_rem or bytes_rem <= 0 or ref_scan_rem <= 0:
             surviving_roots.extend(r[3] for r in aged_mgr[idx:])

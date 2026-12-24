@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -42,6 +42,10 @@ from .effect_program import (
 QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA = (
     "loopx_quota_settlement_readback_request_v0"
 )
+QUOTA_SETTLEMENT_BATCH_STATUS_REQUEST_SCHEMA = (
+    "loopx_quota_settlement_batch_status_request_v0"
+)
+_MAX_SETTLEMENT_BATCH_STATUS_ITEMS = 512
 QUOTA_SETTLEMENT_READBACK_RESULT_SCHEMA = (
     "loopx_quota_settlement_readback_result_v0"
 )
@@ -523,6 +527,8 @@ __all__ = [
     "build_codex_app_settlement_plan",
     "build_turn_scoped_cli_settlement_plan",
     "read_heartbeat_settlement",
+    "read_heartbeat_settlements_settled_batch",
+    "prefetch_admission_settlement_cache",
     "settlement_binding_args",
     "settlement_result_payload",
     "settlement_step_command",
@@ -842,3 +848,116 @@ def read_heartbeat_settlement(
         native_inbox_directory_matches=payload["native_inbox_directory_matches"] is True
         if "native_inbox_directory_matches" in payload else None,
     )
+
+
+def read_heartbeat_settlements_settled_batch(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    items: Sequence[Mapping[str, str | None]],
+    tolerate_malformed_history: bool = False,
+) -> list[bool]:
+    """Check settled status for many admissions under one Goal snapshot per chunk."""
+    if not items:
+        return []
+    resolved_root = runtime_root.expanduser().resolve()
+    out: list[bool] = []
+    with quota_accounting_admission(
+        runtime_root=resolved_root,
+        registry_path=None,
+        goal_id=goal_id,
+        goal_ref=None,
+        operation="read",
+    ) as admission:
+        for start in range(0, len(items), _MAX_SETTLEMENT_BATCH_STATUS_ITEMS):
+            chunk = items[start : start + _MAX_SETTLEMENT_BATCH_STATUS_ITEMS]
+            wire_items = [
+                {
+                    "agent_id": item.get("agent_id"),
+                    "todo_id": item.get("todo_id"),
+                    "turn_instance_id": item.get("turn_instance_id"),
+                    "replan_obligation_id": item.get("replan_obligation_id"),
+                }
+                for item in chunk
+            ]
+            try:
+                payload = effect_runtime_result(
+                    "quota.settlement.read",
+                    {
+                        "schema_version": QUOTA_SETTLEMENT_BATCH_STATUS_REQUEST_SCHEMA,
+                        "runtime_root": str(resolved_root),
+                        "goal_id": goal_id,
+                        "tolerate_malformed_history": bool(tolerate_malformed_history),
+                        "items": wire_items,
+                        **({"source_admission": dict(admission)} if admission is not None else {}),
+                    },
+                    large_local_snapshot=True,
+                )
+                settled = payload.get("settled") if isinstance(payload, Mapping) else None
+                if (
+                    isinstance(settled, list)
+                    and len(settled) == len(chunk)
+                    and all(isinstance(flag, bool) for flag in settled)
+                ):
+                    out.extend(settled)
+                else:
+                    out.extend([False] * len(chunk))
+            except Exception:
+                out.extend([False] * len(chunk))
+    return out
+
+
+def prefetch_admission_settlement_cache(
+    admissions: Iterable[Any],
+    *,
+    runtime_root: Path | None,
+    settlement_cache: dict[tuple[str, str, str, str], bool],
+) -> None:
+    """Populate ``settlement_cache`` in one TS snapshot read per Goal."""
+    if runtime_root is None:
+        return
+    try:
+        resolved_target = runtime_root.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return
+    by_goal: dict[str, list[tuple[tuple[str, str, str, str], dict[str, str | None]]]] = {}
+    seen: set[tuple[str, str, str, str]] = set(settlement_cache.keys())
+    for admission in admissions:
+        raw_root = getattr(admission, "runtime_root", None)
+        goal_id = getattr(admission, "goal_id", None)
+        turn_id = getattr(admission, "turn_instance_id", None)
+        if not raw_root or not goal_id or not turn_id:
+            continue
+        try:
+            if Path(raw_root).expanduser().resolve() != resolved_target:
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        agent_id = getattr(admission, "agent_id", None)
+        todo_id = getattr(admission, "todo_id", None)
+        cache_key = (goal_id, turn_id, agent_id or "", todo_id or "")
+        if cache_key in seen:
+            continue
+        seen.add(cache_key)
+        by_goal.setdefault(goal_id, []).append(
+            (
+                cache_key,
+                {
+                    "agent_id": agent_id,
+                    "todo_id": todo_id,
+                    "turn_instance_id": turn_id,
+                    "replan_obligation_id": getattr(admission, "replan_obligation_id", None),
+                },
+            )
+        )
+    for goal_id, pairs in by_goal.items():
+        if len(pairs) < 2:
+            continue
+        flags = read_heartbeat_settlements_settled_batch(
+            resolved_target,
+            goal_id=goal_id,
+            items=[item for _, item in pairs],
+            tolerate_malformed_history=True,
+        )
+        for (cache_key, _), flag in zip(pairs, flags, strict=True):
+            settlement_cache[cache_key] = flag

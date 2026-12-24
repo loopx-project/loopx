@@ -113,6 +113,11 @@ export const QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA =
   "loopx_quota_settlement_readback_request_v0";
 export const QUOTA_SETTLEMENT_READBACK_RESULT_SCHEMA =
   "loopx_quota_settlement_readback_result_v0";
+export const QUOTA_SETTLEMENT_BATCH_STATUS_REQUEST_SCHEMA =
+  "loopx_quota_settlement_batch_status_request_v0";
+export const QUOTA_SETTLEMENT_BATCH_STATUS_RESULT_SCHEMA =
+  "loopx_quota_settlement_batch_status_result_v0";
+const MAX_SETTLEMENT_BATCH_STATUS_ITEMS = 512;
 
 // Where the guard compiles the repair for an owed prior Turn. The repair lane
 // depends on the bound Todo's facts, which this read model does not read, so
@@ -2063,7 +2068,63 @@ export function readQuotaSettlementForAdmittedOwnerFromSnapshot(
   return readQuotaSettlementFromRequest(decodeRequest(value, owner), snapshot, options);
 }
 
+async function readQuotaSettlementBatchStatus(value: unknown): Promise<JsonObject> {
+  const input = requireJsonObject(value, "quota settlement batch status request");
+  const runtimeRoot = requireNonEmptyString(input.runtime_root, "runtime_root");
+  if (!isAbsolute(runtimeRoot)) {
+    throw new EffectRuntimeRequestError("runtime_root must be an absolute path");
+  }
+  const goalId = requireNonEmptyString(input.goal_id, "goal_id");
+  const tolerateMalformed = input.tolerate_malformed_history === true;
+  const rawItems = input.items;
+  if (!Array.isArray(rawItems) || rawItems.length > MAX_SETTLEMENT_BATCH_STATUS_ITEMS) {
+    throw new EffectRuntimeRequestError("items must be a bounded list of settlement status probes");
+  }
+  if (rawItems.length === 0) {
+    return {schema_version: QUOTA_SETTLEMENT_BATCH_STATUS_RESULT_SCHEMA, settled: []};
+  }
+  const owner = parseQuotaAccountingOwner(input, runtimeRoot, goalId);
+  return await withQuotaAccountingOwner(owner, async () => {
+    const snapshot = await readQuotaSettlementSnapshot(runtimeRoot, goalId, undefined, tolerateMalformed);
+    const settled: boolean[] = [];
+    for (const rawItem of rawItems) {
+      try {
+        const item = requireJsonObject(rawItem, "settlement batch status item");
+        const req = decodeRequest({
+          schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+          runtime_root: runtimeRoot,
+          goal_id: goalId,
+          agent_id: item.agent_id ?? null,
+          todo_id: item.todo_id ?? null,
+          turn_instance_id: item.turn_instance_id ?? null,
+          replan_obligation_id: item.replan_obligation_id ?? null,
+          infer_turn_instance_id: false,
+          allow_unbound_binding: false,
+          include_record_bodies: false,
+          tolerate_malformed_history: tolerateMalformed,
+        }, owner);
+        const readback = readQuotaSettlementFromRequest(req, snapshot, {nameOwedPriorTurn: false});
+        if (readback.found !== true) {
+          settled.push(false);
+          continue;
+        }
+        const progressState = jsonObject(readback.progress)?.state;
+        settled.push(
+          progressState === "settled"
+            || (progressState == null && String(readback.replay_phase ?? "") === "settled"),
+        );
+      } catch {
+        settled.push(false);
+      }
+    }
+    return {schema_version: QUOTA_SETTLEMENT_BATCH_STATUS_RESULT_SCHEMA, settled};
+  });
+}
+
 export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
+  if (jsonObject(value)?.schema_version === QUOTA_SETTLEMENT_BATCH_STATUS_REQUEST_SCHEMA) {
+    return await readQuotaSettlementBatchStatus(value);
+  }
   if (jsonObject(value)?.schema_version === "loopx_quota_history_qualification_request_v0") {
     const input = jsonObject(value)!, runs = input.runs, observedAt = input.observed_at;
     if (!Array.isArray(runs) || (observedAt != null && typeof observedAt !== "string")) {
