@@ -454,7 +454,11 @@ def _next_advancement(
             continue
         operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
         cache: dict[str, Mapping[str, object] | None] = {}
-        candidate_operation = resolve_advancement_attempt_id(store, actor, operation, cache=cache, controller=controller)
+        past = index is not None and index.has_later_attempt(base, step)
+        probe = None if past else recover
+        candidate_operation = resolve_advancement_attempt_id(
+            store, actor, operation, cache=cache, controller=controller, recheck=probe if choices else None,
+        )
         if candidate_operation is not None:
             if index is not None and index.missing_attempt_is_gap(base, step, candidate_operation):
                 return None  # A previously discovered successor disappeared.
@@ -473,27 +477,24 @@ def _next_advancement(
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
         if latest is not None and latest is cache.get(operation):
-            if recover is not None:
-                # Re-read an existing retry even in the prefix, but never probe
-                # already advanced slots for a fresh dispatch or current failure.
-                past = index is not None and index.has_later_attempt(base, step)
-                retry, latest = retry_candidate(store, actor, operation, latest, None if past else recover)
-                if retry is not None:
-                    if index is not None and index.missing_attempt_is_gap(base, step, retry):
-                        return None
-                    candidate_operation = retry
-                    if not attempts:
-                        return retry
-                    break
-                client_id = latest.get("client_turn_id")
-                if isinstance(client_id, str) and client_id.startswith("managed."):
-                    latest_op = client_id.removeprefix("managed.")
+            # Read persisted retries even when binding a choice. Only the idle
+            # pump can offer a missing attempt, never a read-only recheck.
+            retry, latest = retry_candidate(store, actor, operation, latest, probe)
+            if retry is not None:
+                if index is not None and index.missing_attempt_is_gap(base, step, retry):
+                    return None
+                candidate_operation = retry
+                if not attempts:
+                    return retry
+                break
+            client_id = latest.get("client_turn_id")
+            if isinstance(client_id, str) and client_id.startswith("managed."):
+                latest_op = client_id.removeprefix("managed.")
             if latest_op == operation:
                 due_ms = quota_cooldown_due_ms(latest)
                 if controller is not None and due_ms is not None and due_ms > time.time_ns() // 1_000_000:
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
         if latest is not None and quota_recover is not None and (latest_op != operation or not choices):
-            past = index is not None and index.has_later_attempt(base, step)
             quota_retry = None if past else quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
@@ -536,7 +537,7 @@ def _next_advancement(
             result = recovered_bound_repair(controller, turn)
         slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
         substituted = False
-        if choices and controller is not None and first is turn and (
+        if choices and controller is not None and (
             result is None or (max_turns is None and result.get("result_kind") == "repair_required")
         ):
             later = progress_after_failed_choice(controller, store, actor, choices, slot, turn, following, index=index)
