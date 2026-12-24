@@ -38,20 +38,23 @@ managed host off its resolved execution profile.
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import json
 import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..file_lock import exclusive_file_lock
+from ..file_lock import exclusive_file_lock, write_json_atomic
 from ..paths import RuntimeRouteStatus, default_runtime_route, select_default_runtime_root
-from ..registry import atomic_write_json, read_json
 from .operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
     OPERATOR_ENDPOINT_ENV_VAR,
 )
+from .runtime.private_permissions import protect_private_path
 
 OPERATOR_PROVIDER_STORE_SCHEMA = "operator_provider_credential_v0"
 OPERATOR_PROVIDER_PROJECTION_SCHEMA = "operator_provider_credential_projection_v0"
@@ -72,6 +75,7 @@ STATUS_INVALID = "invalid"
 # unbounded value would land in a prompt-adjacent readback and a lock file.
 _VALUE_LIMIT = 4096
 _BASE_URL_LIMIT = 512
+_MAX_CREDENTIAL_FILE_BYTES = 16_384
 _URL_SCHEMES = ("http://", "https://")
 
 REPAIR_WRITE_OPERATOR_CREDENTIAL = (
@@ -154,6 +158,140 @@ def normalize_operator_provider(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_reparse_point(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _credential_dir_chain(
+    runtime_root: Path | None = None,
+) -> tuple[Path, tuple[Path, Path], Path]:
+    root = machine_runtime_root(runtime_root)
+    machine_dir = root / "machine"
+    creds_dir = machine_dir / "credentials"
+    return root, (machine_dir, creds_dir), creds_dir / "operator_provider.json"
+
+
+def _validate_existing_credential_chain(chain: tuple[Path, Path]) -> bool:
+    for directory in chain:
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            return False
+        if _is_reparse_point(st):
+            raise ValueError(
+                "operator provider credential directory must not be a symlink"
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                "operator provider credential directory is not a directory"
+            )
+    return True
+
+
+def _ensure_safe_credential_dir(root: Path, chain: tuple[Path, Path]) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    for directory in chain:
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            directory.mkdir(exist_ok=True, mode=0o700)
+            st = os.lstat(directory)
+        if _is_reparse_point(st):
+            raise ValueError(
+                "operator provider credential directory must not be a symlink"
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                "operator provider credential directory is not a directory"
+            )
+    creds_dir = chain[-1]
+    protect_private_path(creds_dir, directory=True)
+    return creds_dir
+
+
+def _require_safe_credential_leaf(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if _is_reparse_point(st):
+        raise ValueError("operator provider credential must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("operator provider credential must be a regular file")
+    return True
+
+
+def _read_credential_bytes_fail_closed(
+    path: Path, chain: tuple[Path, Path]
+) -> bytes | None:
+    if not _validate_existing_credential_chain(chain):
+        return None
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    symlink_errnos = {errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)}
+    if no_follow:
+        flags = os.O_RDONLY | no_follow | o_nonblock
+        dir_fd: int | None = None
+        fd = -1
+        try:
+            if o_directory and os.open in os.supports_dir_fd:
+                dir_fd = os.open(path.parent, os.O_RDONLY | o_directory | no_follow)
+                fd = os.open(path.name, flags, dir_fd=dir_fd)
+            else:
+                fd = os.open(path, flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("operator provider credential must be a regular file")
+            if st.st_size > _MAX_CREDENTIAL_FILE_BYTES:
+                raise ValueError("operator provider credential exceeds the size limit")
+            handle = os.fdopen(fd, "rb")
+            fd = -1
+            with handle:
+                raw = handle.read(_MAX_CREDENTIAL_FILE_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in symlink_errnos:
+                raise ValueError(
+                    "operator provider credential must not be a symlink"
+                ) from None
+            if exc.errno == errno.EISDIR:
+                raise ValueError(
+                    "operator provider credential must be a regular file"
+                ) from None
+            raise
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
+    else:
+        try:
+            linfo = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if _is_reparse_point(linfo):
+            raise ValueError("operator provider credential must not be a symlink")
+        if not stat.S_ISREG(linfo.st_mode):
+            raise ValueError("operator provider credential must be a regular file")
+        if linfo.st_size > _MAX_CREDENTIAL_FILE_BYTES:
+            raise ValueError("operator provider credential exceeds the size limit")
+        with open(path, "rb") as handle:
+            finfo = os.fstat(handle.fileno())
+            if not stat.S_ISREG(finfo.st_mode) or (finfo.st_dev, finfo.st_ino) != (
+                linfo.st_dev,
+                linfo.st_ino,
+            ):
+                raise ValueError("operator provider credential must be a regular file")
+            if finfo.st_size > _MAX_CREDENTIAL_FILE_BYTES:
+                raise ValueError("operator provider credential exceeds the size limit")
+            raw = handle.read(_MAX_CREDENTIAL_FILE_BYTES + 1)
+    if len(raw) > _MAX_CREDENTIAL_FILE_BYTES:
+        raise ValueError("operator provider credential exceeds the size limit")
+    return raw
+
+
 def read_operator_provider(runtime_root: Path | None = None) -> dict[str, Any] | None:
     """Read the stored credential, or ``None`` when this machine has none.
 
@@ -163,10 +301,17 @@ def read_operator_provider(runtime_root: Path | None = None) -> dict[str, Any] |
     unreadable".
     """
 
-    path = operator_provider_store_path(runtime_root)
-    if not path.is_file():
+    _, chain, path = _credential_dir_chain(runtime_root)
+    raw = _read_credential_bytes_fail_closed(path, chain)
+    if raw is None:
         return None
-    return normalize_operator_provider(read_json(path))
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("operator provider credential is not valid UTF-8 JSON") from exc
+    if not isinstance(decoded, Mapping):
+        raise ValueError("operator provider credential must be a JSON object")
+    return normalize_operator_provider(decoded)
 
 
 def operator_provider_fingerprint(api_key: str | None) -> str | None:
@@ -204,18 +349,55 @@ def operator_provider_revision(record: Mapping[str, Any] | None) -> str:
     return f"sha256:{digest}"
 
 
-def _secure_write(path: Path, payload: dict[str, Any]) -> None:
+def _secure_write(
+    root: Path,
+    chain: tuple[Path, Path],
+    path: Path,
+    payload: dict[str, Any],
+) -> None:
     """Write a credential so only its owner can read it, or not at all."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
-    atomic_write_json(path, payload)
-    path.chmod(0o600)
+    _ensure_safe_credential_dir(root, chain)
+    _require_safe_credential_leaf(path)
+    write_json_atomic(path, payload, mode=0o600, indent=2)
+    protect_private_path(path)
 
 
-def _remove_operator_provider(path: Path) -> None:
-    if path.is_file():
-        path.unlink()
+def _remove_operator_provider(chain: tuple[Path, Path], path: Path) -> None:
+    if not _validate_existing_credential_chain(chain):
+        return
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    if (
+        no_follow
+        and o_directory
+        and os.lstat in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    ):
+        dir_fd = -1
+        try:
+            try:
+                dir_fd = os.open(path.parent, os.O_RDONLY | o_directory | no_follow)
+            except FileNotFoundError:
+                return
+            try:
+                st = os.lstat(path.name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return
+            if _is_reparse_point(st):
+                raise ValueError("operator provider credential must not be a symlink")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("operator provider credential must be a regular file")
+            try:
+                os.unlink(path.name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
+        return
+    if _require_safe_credential_leaf(path):
+        path.unlink(missing_ok=True)
 
 
 def write_operator_provider(
@@ -235,8 +417,12 @@ def write_operator_provider(
     credential the operator did not mean to touch.
     """
 
-    path = operator_provider_store_path(runtime_root)
+    root, chain, path = _credential_dir_chain(runtime_root)
+    _ensure_safe_credential_dir(root, chain)
+    _require_safe_credential_leaf(path)
     with exclusive_file_lock(path, operation="write_operator_provider"):
+        _validate_existing_credential_chain(chain)
+        _require_safe_credential_leaf(path)
         stored = read_operator_provider(runtime_root)
         current: dict[str, Any] = dict(stored) if stored is not None else {
             "schema_version": OPERATOR_PROVIDER_STORE_SCHEMA,
@@ -255,9 +441,9 @@ def write_operator_provider(
         if normalized[PROVIDER_KEY_FIELD] is None and normalized[BASE_URL_FIELD] is None:
             # An empty record configures nothing, and leaving it behind would
             # make "this machine has a credential" read as configured.
-            _remove_operator_provider(path)
+            _remove_operator_provider(chain, path)
         else:
-            _secure_write(path, normalized)
+            _secure_write(root, chain, path, normalized)
     return operator_provider_projection(runtime_root, environ=environ)
 
 
@@ -268,9 +454,11 @@ def clear_operator_provider(
 ) -> dict[str, Any]:
     """Remove this machine's stored credential and return the readback."""
 
-    path = operator_provider_store_path(runtime_root)
-    with exclusive_file_lock(path, operation="clear_operator_provider"):
-        _remove_operator_provider(path)
+    _, chain, path = _credential_dir_chain(runtime_root)
+    if _validate_existing_credential_chain(chain):
+        _require_safe_credential_leaf(path)
+        with exclusive_file_lock(path, operation="clear_operator_provider"):
+            _remove_operator_provider(chain, path)
     return operator_provider_projection(runtime_root, environ=environ)
 
 
