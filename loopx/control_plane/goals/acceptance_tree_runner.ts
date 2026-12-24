@@ -32,6 +32,7 @@ import {
 } from "../verify_tree/leaf_runner.ts";
 import {
   PAIRED_ABBA_VARIANCE_THRESHOLD,
+  repeatedBlockedMetrics,
   type AcceptanceTreeState,
   type GateNode,
   type MetricNode,
@@ -477,8 +478,9 @@ export async function runAcceptanceTreeLeaves(
   const executedMetricIds: string[] = [];
   const skippedMetricIds: string[] = [];
 
+  const blocked = metricFilter ? null : repeatedBlockedMetrics(options.tree, options.candidateRef, gateResults);
   for (const metric of options.tree.metrics) {
-    if (metricFilter && !metricFilter.has(metric.id)) {
+    if (metricFilter ? !metricFilter.has(metric.id) : blocked?.has(metric.id)) {
       skippedMetricIds.push(metric.id);
       continue;
     }

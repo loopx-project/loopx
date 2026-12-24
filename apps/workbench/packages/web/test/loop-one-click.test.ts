@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Api } from '../src/api';
-import { canLaunchManagedGoal, canLaunchManagedGoalPermission, launchGoalCapability, uploadLaunchFiles, type GoalAgentCapability } from '../src/loopx/launch';
+import { canLaunchManagedGoal, canLaunchManagedGoalPermission, confirmedFullAccessDefault, defaultGoalPermission, fetchGoalCapabilities, launchGoalCapability, uploadLaunchFiles, type GoalAgentCapability } from '../src/loopx/launch';
 import { t } from '../src/i18n';
 import type { LoopDiscoveryCandidate } from '../src/loopx/discovery';
 import { goalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
-import { createGoalFromComposer, createLoopOneClick, OneClickError } from '../src/loopx/one-click';
+import { createGoalFromComposer, createLoopOneClick, needsLaunchReview, OneClickError } from '../src/loopx/one-click';
 import { starterTemplates } from '../src/loopx/starter-templates';
 
 // Synthetic contract fixture, never a fallback for the production endpoints.
@@ -736,4 +736,192 @@ test('a missing launch receipt only offers an explicit choice within the origina
       assert.equal(ui.root.findAllByProps({ 'data-managed-start': 'true' }).length, 0);
     } finally { await act(async () => ui?.unmount()); }
   }
+});
+
+test('confirmedFullAccessDefault and needsLaunchReview reuse confirmed managed_loop defaults while keeping all negative guards', async ctx => {
+  const { setLoopxHostId } = await import('../src/loopx/host-url');
+  ctx.after(() => setLoopxHostId(null));
+
+  const agyCap: GoalAgentCapability = {
+    agent: 'agy',
+    goalAgentId: 'agy-cli',
+    available: true,
+    reviewedLaunch: { executorId: 'agy-cli' },
+    loopDefault: 'full_access',
+    managedDefaultOnly: false,
+    permissions: [
+      { id: 'read_only', available: true },
+      { id: 'workspace_auto', available: true, isDefault: true },
+      { id: 'full_access', available: true },
+    ],
+  };
+
+  assert.equal(confirmedFullAccessDefault(agyCap), true);
+  assert.equal(confirmedFullAccessDefault(undefined), false);
+  assert.equal(confirmedFullAccessDefault({ ...agyCap, available: false }), false);
+  assert.equal(confirmedFullAccessDefault({ ...agyCap, managedDefaultOnly: true }), false);
+  assert.equal(confirmedFullAccessDefault({ ...agyCap, managedDefaultOnly: undefined }), false);
+  assert.equal(confirmedFullAccessDefault({ ...agyCap, loopDefault: undefined }), false);
+  assert.equal(confirmedFullAccessDefault({ ...agyCap, loopDefault: 'workspace_auto' }), false);
+  assert.equal(confirmedFullAccessDefault({ ...agyCap, loopDefault: 'read_only' }), false);
+  assert.equal(confirmedFullAccessDefault({
+    ...agyCap,
+    permissions: agyCap.permissions.map(p => p.id === 'full_access' ? { ...p, available: false } : p),
+  }), false);
+
+  setLoopxHostId('remote-host');
+  assert.equal(confirmedFullAccessDefault(agyCap), false);
+  setLoopxHostId(null);
+
+  const reviewed = { executorId: 'agy-cli' };
+  // Negative guards: read_only always needs review.
+  assert.equal(needsLaunchReview('read_only', undefined, undefined, true), true);
+  assert.equal(needsLaunchReview('read_only', reviewed, 'read_only', true), true);
+  // Negative guards: non-reviewed executors skip review for writable levels.
+  assert.equal(needsLaunchReview('workspace_auto', undefined, undefined, false), false);
+  assert.equal(needsLaunchReview('full_access', undefined, undefined, false), false);
+  // Negative guards: reviewed executor at workspace_auto always needs review.
+  assert.equal(needsLaunchReview('workspace_auto', reviewed, undefined, true), true);
+  assert.equal(needsLaunchReview('workspace_auto', reviewed, 'workspace_auto', true), true);
+  // Reviewed executor at full_access: confirmed default allows direct launch only when selected is unset.
+  assert.equal(needsLaunchReview('full_access', reviewed, undefined, false), true);
+  assert.equal(needsLaunchReview('full_access', reviewed, undefined, true), false);
+  assert.equal(needsLaunchReview('full_access', reviewed, 'full_access', false), false);
+  assert.equal(needsLaunchReview('full_access', reviewed, 'full_access', true), false);
+  // Explicit user downgrade in selected cannot be overridden by confirmedDefault.
+  assert.equal(needsLaunchReview('full_access', reviewed, 'workspace_auto', true), true);
+  assert.equal(needsLaunchReview('full_access', reviewed, 'read_only', true), true);
+
+  // End-to-end check from /capabilities + /machine-configuration through confirmedFullAccessDefault.
+  const baseAgents: GoalAgentCapability[] = [
+    {
+      agent: 'agy',
+      goalAgentId: 'agy-cli',
+      available: true,
+      reviewedLaunch: { executorId: 'agy-cli' },
+      permissions: [
+        { id: 'workspace_auto', available: true, isDefault: true },
+        { id: 'full_access', available: true },
+      ],
+    },
+  ];
+  let localOwner = true;
+  let stored: Record<string, unknown> = {
+    schema_version: 'managed_loop_defaults_v1',
+    permission_mode: 'unrestricted_explicit',
+    confirm_unrestricted: true,
+    all_supported_executors: true,
+  };
+  ctx.mock.method(globalThis, 'fetch', async (url: unknown) => {
+    if (String(url).endsWith('/capabilities')) return Response.json({ agents: baseAgents.map(a => ({ ...a })), localOwner });
+    return Response.json({ revision: 'rev-1', machine_configuration: { namespaces: { managed_loop: stored } } });
+  });
+  const check = async () => {
+    const cap = (await fetchGoalCapabilities('tok'))[0]!;
+    const perm = defaultGoalPermission(cap);
+    return {
+      perm,
+      confirmed: confirmedFullAccessDefault(cap),
+      review: needsLaunchReview(perm, cap.reviewedLaunch, undefined, confirmedFullAccessDefault(cap)),
+    };
+  };
+
+  assert.deepEqual(await check(), { perm: 'full_access', confirmed: true, review: false });
+  stored = { ...stored, confirm_unrestricted: false };
+  assert.deepEqual(await check(), { perm: 'workspace_auto', confirmed: false, review: true });
+  stored = { ...stored, confirm_unrestricted: true, all_supported_executors: false };
+  assert.deepEqual(await check(), { perm: 'workspace_auto', confirmed: false, review: true });
+  stored = { schema_version: 'managed_loop_defaults_v1', permission_mode: 'workspace_write', confirm_unrestricted: false, all_supported_executors: true };
+  assert.deepEqual(await check(), { perm: 'workspace_auto', confirmed: false, review: true });
+  stored = { schema_version: 'managed_loop_defaults_v1', permission_mode: 'read_only', confirm_unrestricted: false, all_supported_executors: true };
+  assert.deepEqual(await check(), { perm: 'read_only', confirmed: false, review: true });
+  stored = { schema_version: 'managed_loop_defaults_v1', permission_mode: 'unrestricted_explicit', confirm_unrestricted: true, all_supported_executors: true };
+  localOwner = false;
+  assert.deepEqual(await check(), { perm: 'workspace_auto', confirmed: false, review: true });
+});
+
+test('LoopStarters re-verifies confirmed full_access defaults before launching reviewed executors', async context => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { LoopStarters } = await import('../src/components/LoopStarters');
+  Object.assign(globalThis, { React });
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const status = { id: 'scan-confirmed', state: 'ready' as const, cwd: '/workspace/example', steps: [], candidates: [candidate] };
+  const api = {
+    ...h.api, demo: false,
+    loopDiscovery: async () => status,
+    discoverLoops: async () => status,
+    dismissLoopCandidate: async (id: string) => ({ ok: true as const, dismissed: id }),
+  } as unknown as Api;
+  const customized: Array<Record<string, unknown>> = [];
+  const created: Array<Record<string, unknown>> = [];
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const settle = async () => { await new Promise<void>(resolve => setTimeout(resolve, 10)); await flush(); };
+  const renderStarters = (props: Partial<React.ComponentProps<typeof LoopStarters>> = {}) => React.createElement(LoopStarters, {
+    api, cwd: '/workspace/example', token: 'test-token', agent: 'agy', model: null, effort: null,
+    reviewedLaunch: { executorId: 'agy-cli' },
+    selectedPermission: undefined,
+    confirmedFullAccess: true,
+    permissionFor: () => 'full_access' as const,
+    onCreated: item => { created.push(item as unknown as Record<string, unknown>); },
+    onCustomize: prefill => { customized.push(prefill as unknown as Record<string, unknown>); },
+    ...props,
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(renderStarters()); await flush(); });
+  context.after(() => act(() => ui.unmount()));
+  const templateCard = () => ui.root.findAllByProps({ className: 'loop-starter-card' })[0]!;
+  const click = async (node: { props: any }) => {
+    await act(async () => { node.props.onClick(); await settle(); });
+  };
+
+  // Without verifyConfirmedFullAccess, fail closed and open GoalConfirm.
+  await click(templateCard());
+  assert.equal(customized.length, 1);
+  assert.equal(created.length, 0);
+  assert.equal(h.calls.length, 0);
+
+  // When verification returns false (e.g. drifted off full_access), open GoalConfirm without launching.
+  await act(async () => { ui.update(renderStarters({ verifyConfirmedFullAccess: async () => false })); await flush(); });
+  await click(templateCard());
+  assert.equal(customized.length, 2);
+  assert.equal(created.length, 0);
+  assert.equal(h.calls.length, 0);
+
+  // When verification throws review_changed, show alert and do not launch.
+  await act(async () => {
+    ui.update(renderStarters({ verifyConfirmedFullAccess: async () => { throw new Error(t('loopx.controller.profile.launch.review_changed')); } }));
+    await flush();
+  });
+  await click(templateCard());
+  assert.equal(created.length, 0);
+  assert.equal(h.calls.length, 0);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+
+  // When user explicitly downgraded selectedPermission, still open GoalConfirm even if confirmedFullAccess is true.
+  await act(async () => {
+    ui.update(renderStarters({ selectedPermission: 'workspace_auto', verifyConfirmedFullAccess: async () => true }));
+    await flush();
+  });
+  await click(templateCard());
+  assert.equal(customized.length, 3);
+  assert.equal(created.length, 0);
+  assert.equal(h.calls.length, 0);
+
+  // When fresh verification confirms full_access, launch directly without opening GoalConfirm.
+  let verifies = 0;
+  await act(async () => {
+    ui.update(renderStarters({
+      selectedPermission: undefined,
+      verifyConfirmedFullAccess: async () => { verifies++; return true; },
+    }));
+    await flush();
+  });
+  await click(templateCard());
+  assert.equal(verifies, 1);
+  assert.equal(created.length, 1);
+  assert.equal(customized.length, 3);
+  assert.equal(h.calls.find(call => call.url.endsWith('/launch/preview'))?.body?.unrestrictedExecutor, 'agy-cli');
+  assert.equal(h.calls.find(call => call.url.endsWith('/launch/apply'))?.body?.permission, 'full_access');
 });
