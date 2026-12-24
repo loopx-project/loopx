@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from ...chat.store import ChatSessionStore
     from .managed_progress import ProgressReadback
 
+_WAIT_COPY = "本轮等待后续执行条件。"
 LEGACY_FALLBACK = "本轮任务尚未完成；执行状态已保留。"
 # Older execution receipts carry this public binding diagnostic only as text.
 # Translate only the known literal. Arbitrary executor errors may be private.
@@ -31,7 +32,7 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     if result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait":
         return "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
     if result.get("status") == "stopped" and kind == "wait":
-        return "本轮等待后续执行条件。"
+        return _WAIT_COPY
     if result.get("status") == "stopped" and kind == "user_action_required":
         summary = "本轮已暂停，执行器请求协助。具体待办和负责人可在目标的任务列表中查看。"
     elif result.get("error_code") == "turn_todo_selection_deferred":
@@ -79,7 +80,13 @@ _FAILURE_COPIES = frozenset(
     })
     for invoked, written, journal in product((True, False, None), (True, False, None), ("unavailable", None))
 )
-_PROJECTION_FIELDS = frozenset(("progress_recovered", "progress_summary", "progress_recovery_phase"))
+_WAIT_REASONS = {
+    "no_typed_host_result": "助手没有提交可核验的结果。请让助手核对已有工作并补交结果。",
+    "missing_host_execution_evidence": "结果缺少工作证据。请让助手补充改动记录或验证结果。",
+    "unsupported_host_result_kind": "无法识别助手提交的结果类型。请让助手按任务要求重新提交已有结果。",
+}
+_GENERATED_COPIES = _FAILURE_COPIES | {_WAIT_COPY, LEGACY_FALLBACK}
+_PROJECTION_FIELDS = frozenset(("wait_reason", "progress_recovered", "progress_summary", "progress_recovery_phase"))
 _RECOVERED = {
     "durable_writeback": "本轮进展已补写。首次写回未完成。",
     "quota_spend": "已确认本轮额度记录，任务进展已保留。",
@@ -99,24 +106,69 @@ def _recovery_feedback(result: Mapping[str, object]) -> dict[str, object]:
     return {"progress_recovered": True, "text": "本轮进展已恢复。"}
 
 
-def _recovered(
-    turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
-) -> ProgressReadback | None:
-    from .managed_progress import recovered_progress_readback
-
+def _same_session(turn: Mapping[str, object], store: ChatSessionStore) -> bool:
     session_id = turn.get("session_id")
     request = turn.get("loopx_request")
     actor = request.get("actor") if isinstance(request, Mapping) else None
     if (not isinstance(actor, Mapping) or turn.get("status") != "completed"
             or not isinstance(session_id, str) or actor.get("session_id") != session_id):
-        return None
+        return False
     try:
         session = store.load_session(session_id)
         if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
             ("session_id", "session_id"), ("goal_id", "goal_id"),
             ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
         )):
-            return None
+            return False
+        return True
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _wait_feedback(
+    turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController,
+) -> dict[str, object]:
+    """Only display known diagnostics from this stopped attempt. Never echo host prose."""
+    from ...control_plane.turn_driver.transaction import LOOPX_TURN_RESULT_SCHEMA_VERSION
+    from .managed_progress import _original_journal
+
+    receipt, effects = result.get("receipt"), result.get("effects")
+    if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
+            or receipt.get("status") != "stopped"
+            or receipt.get("result_kind") != "wait" or receipt.get("turn_key") != result.get("resume_turn_key")
+            or not isinstance(effects, Mapping) or effects.get("quota_spent") is not False
+            or type(result.get("quota_slot_spend_count")) is not int or result["quota_slot_spend_count"] != 0):
+        return {}
+    try:
+        matched = _original_journal(controller, turn, result, kind="wait", status="stopped")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return {}
+    if not matched:
+        return {}
+    _, _, identity, journal = matched
+    lineage = receipt.get("lineage")
+    if (journal.get("receipt") != receipt or not isinstance(lineage, Mapping)
+            or any(lineage.get(k) != v for k, v in (
+                ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
+        return {}
+    host = journal.get("host_result")
+    if (not isinstance(host, Mapping) or host.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION
+            or host.get("turn_key") != receipt["turn_key"] or host.get("result_kind") != "wait"):
+        return {}
+    reason = host.get("classification")
+    if not isinstance(reason, str) or reason not in _WAIT_REASONS:
+        return {"wait_reason": "wait", "text": "本轮已暂停。请查看任务中的待办条件。"}
+    return {"wait_reason": reason, "text": _WAIT_REASONS[reason]}
+
+
+def _recovered(
+    turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
+) -> ProgressReadback | None:
+    from .managed_progress import recovered_progress_readback
+
+    if not _same_session(turn, store):
+        return None
+    try:
         return recovered_progress_readback(store, turn, controller=controller)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         # A missing or temporarily unavailable proof leaves the old answer visible.
@@ -147,6 +199,10 @@ def _feedback(
     is_interval_wait = result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait"
     if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
         return {}
+    if (store is not None and controller is not None and result.get("result_kind") == "wait"
+            and result.get("status") == "stopped"
+            and result.get("ok") is True and _same_session(turn, store)):
+        return _wait_feedback(turn, result, controller)
     if store is not None and result.get("ok") is False and not is_interval_wait:
         progress = _recovered(turn, store, controller)
         if progress:
@@ -191,7 +247,7 @@ def project_native_turn_feedback(
         if row.get("message_id") == f"settled.{turn_id}":
             continue
         original = row.get("message_id") == f"managed.{turn_id}.completed" and row.get("origin") is None
-        if text != LEGACY_FALLBACK and not (original and text in _FAILURE_COPIES):
+        if text != LEGACY_FALLBACK and not (original and text in _GENERATED_COPIES):
             continue
         if load_turn is None:
             load_turn = getattr(store, "load_turn", None)
@@ -225,7 +281,7 @@ def project_native_terminal_feedback(
             or response != turn.get("response")):
         return event
     text = response.get("message")
-    if not isinstance(text, str) or (text not in _FAILURE_COPIES and text != LEGACY_FALLBACK):
+    if not isinstance(text, str) or text not in _GENERATED_COPIES:
         return event
 
     def already_shown(tid: str) -> bool:
@@ -237,6 +293,6 @@ def project_native_terminal_feedback(
             return True  # Unavailable history cannot authorize another copy.
 
     update = _feedback(turn, text, store=store, controller=controller, already_shown=already_shown)
-    if not update.get("progress_recovered"):
+    if not (update.get("progress_recovered") or update.get("wait_reason")):
         return event
     return {**event, "payload": {**payload, "response": {**response, "message": update["text"]}}}
