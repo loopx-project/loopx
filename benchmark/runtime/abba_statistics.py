@@ -215,6 +215,14 @@ def evaluate_abba_block(
     formal_slot_active_seconds_min: float = FORMAL_SLOT_ACTIVE_SECONDS_MIN,
 ) -> dict[str, Any]:
     """Audit and compute drift-cancelled ABBA statistics for one [A1, B1, B2, A2] block."""
+    formal_floor = _finite_float(formal_slot_active_seconds_min)
+    if formal_floor is None or formal_floor < FORMAL_SLOT_ACTIVE_SECONDS_MIN:
+        raise ValueError(
+            "formal_slot_active_seconds_min_below_8h_floor: "
+            f"{formal_slot_active_seconds_min!r} < {FORMAL_SLOT_ACTIVE_SECONDS_MIN}s; "
+            "formal 8h ABBA threshold cannot be lowered below 28800s"
+        )
+    formal_slot_active_seconds_min = formal_floor
     block_id = _non_empty_str(block.get("block_id")) or "unknown-block"
     factor_name = _non_empty_str(block.get("factor_name")) or "unknown_factor"
     benchmark_family = (_non_empty_str(block.get("benchmark_family")) or "unknown").lower()
@@ -706,6 +714,14 @@ def evaluate_abba_campaign(
     seed: int = DEFAULT_RANDOM_SEED,
 ) -> dict[str, Any]:
     """Evaluate a multi-factor, multi-benchmark ABBA campaign end to end."""
+    formal_floor = _finite_float(formal_slot_active_seconds_min)
+    if formal_floor is None or formal_floor < FORMAL_SLOT_ACTIVE_SECONDS_MIN:
+        raise ValueError(
+            "formal_slot_active_seconds_min_below_8h_floor: "
+            f"{formal_slot_active_seconds_min!r} < {FORMAL_SLOT_ACTIVE_SECONDS_MIN}s; "
+            "formal 8h ABBA threshold cannot be lowered below 28800s"
+        )
+    formal_slot_active_seconds_min = formal_floor
     evaluated_blocks = [
         evaluate_abba_block(block, formal_slot_active_seconds_min=formal_slot_active_seconds_min)
         for block in blocks

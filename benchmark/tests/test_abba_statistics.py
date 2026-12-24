@@ -572,3 +572,57 @@ def test_duplicate_block_ids_are_rejected_to_prevent_pseudoreplication(tmp_path:
     distinct_rep = evaluate_abba_campaign(distinct, campaign_id="distinct-6")
     assert distinct_rep["overview"]["formal_8h_blocks"] == 6
     assert distinct_rep["factor_summaries"]["auto_fold"]["formal_randomization_test"]["p_value_two_sided"] == pytest.approx(0.03125)
+
+
+def test_formal_slot_min_seconds_cannot_be_lowered_below_28800_floor(tmp_path: Path) -> None:
+    # 6 distinct auto_fold blocks with 3600s/slot active compute (scores 10, 12, 12, 10).
+    short_blocks = [
+        _make_block(
+            f"short-block-{idx}",
+            (10.0, 12.0, 12.0, 10.0),
+            factor_name="auto_fold",
+            slot_overrides={
+                pos: {"active_sec": 3600.0, "wall_sec": 4200.0}
+                for pos in ("A1", "B1", "B2", "A2")
+            },
+        )
+        for idx in range(6)
+    ]
+
+    # 1. Under default 28,800s floor, all 6 blocks stay diagnostic_only (0 formal_8h_blocks, no formal claim).
+    default_rep = evaluate_abba_campaign(short_blocks, campaign_id="short-default")
+    assert default_rep["overview"]["formal_8h_blocks"] == 0
+    assert default_rep["overview"]["diagnostic_only_blocks"] == 6
+    assert default_rep["overview"]["formal_claim_eligible"] is False
+    assert default_rep["factor_summaries"]["auto_fold"]["formal_randomization_test"]["p_value_two_sided"] is None
+
+    # 2. Attempting to lower formal_slot_active_seconds_min below 28,800s MUST fail closed in API & CLI.
+    with pytest.raises(ValueError, match="formal_slot_active_seconds_min_below_8h_floor"):
+        evaluate_abba_block(short_blocks[0], formal_slot_active_seconds_min=3600.0)
+    with pytest.raises(ValueError, match="formal_slot_active_seconds_min_below_8h_floor"):
+        evaluate_abba_campaign(short_blocks, campaign_id="short-lowered", formal_slot_active_seconds_min=3600.0)
+
+    short_path = tmp_path / "short.json"
+    short_path.write_text(json.dumps({"campaign_id": "short-cli", "blocks": short_blocks}), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_statistics",
+            "evaluate",
+            "--input",
+            str(short_path),
+            "--formal-slot-min-seconds",
+            "3600",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "formal_slot_active_seconds_min_below_8h_floor" in proc.stderr
+
+    # 3. Raising the floor above 28,800s (e.g. 36,000s = 10h) remains allowed and demotes 28,920s blocks.
+    strict_block = _make_block("strict-10h", (10.0, 12.0, 12.0, 10.0), factor_name="auto_fold")
+    strict_ev = evaluate_abba_block(strict_block, formal_slot_active_seconds_min=36_000.0)
+    assert strict_ev["qualification"] == "diagnostic_only"
