@@ -1352,7 +1352,7 @@ test('prFromLoopOrDetail preserves running testStatus only during active buildin
   const raw = JSON.parse(readFileSync(file, 'utf8'));
   raw.loops[0].cycle.stage = 'building';
   raw.loops[0].cycle.build = {
-    sandboxKey: '/data00/private/wt-active-1',
+    sandboxKey: '/srv/private/wt-active-1',
     branch: 'codex/live-build',
     agent: 'codex',
     startedAt: new Date().toISOString(),

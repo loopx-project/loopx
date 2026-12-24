@@ -5787,6 +5787,7 @@ export const zh = {
   'a2ui.build.worktreesTitle': '多 Agent 工作树执行',
   'a2ui.build.worktreesSummary': (running: number, passed: number, failed: number, total: number) =>
     `${running} 运行中 · ${passed} 通过 · ${failed} 失败 / 共 ${total} 项`,
+  'a2ui.build.worktreesWindow': (shown: number, total: number) => `显示最新 ${shown} / ${total} 项`,
   'a2ui.build.status.running': '运行中',
   'a2ui.build.status.passed': '测试通过',
   'a2ui.build.status.failed': '执行失败',

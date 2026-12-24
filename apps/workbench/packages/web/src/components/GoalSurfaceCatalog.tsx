@@ -622,15 +622,21 @@ function DiffPreview({ component, resolve, ctx }: NodeProps<A2UIDiffPreview>) {
   const number = hasPr ? numeric(pr.number) : null;
   const shown = expanded ? lines : lines.slice(0, DIFF_ROWS);
 
-  const runningCount = worktrees.filter(item => classifyWorktreeTask(item) === 'running').length;
-  const passedCount = worktrees.filter(item => classifyWorktreeTask(item) === 'passed').length;
-  const failedCount = worktrees.filter(item => classifyWorktreeTask(item) === 'failed').length;
+  const executionTasks = ctx.data.executionTasks;
+  const runningCount = executionTasks?.running ?? 0;
+  const passedCount = executionTasks?.completed ?? 0;
+  const failedCount = executionTasks?.failed ?? 0;
+  const totalCount = executionTasks?.total ?? worktrees.length;
+  const hasMoreTasks = totalCount > worktrees.length;
 
   return <section className="gs-card gs-diff">
     {worktrees.length > 0 && <div className="gs-worktrees" data-testid="build-worktrees">
       <div className="gs-card-head">
         <h3 className="gs-title">{t('a2ui.build.worktreesTitle')}</h3>
-        <span className="gs-meta">{t('a2ui.build.worktreesSummary', runningCount, passedCount, failedCount, ctx.data.executionTasks?.total ?? worktrees.length)}</span>
+        <span className="gs-meta" data-testid="build-worktrees-summary">
+          {t('a2ui.build.worktreesSummary', runningCount, passedCount, failedCount, totalCount)}
+          {hasMoreTasks && ` · ${t('a2ui.build.worktreesWindow', worktrees.length, totalCount)}`}
+        </span>
       </div>
       <ul className="gs-worktree-list">{worktrees.map(task => {
         const displayStatus = classifyWorktreeTask(task);

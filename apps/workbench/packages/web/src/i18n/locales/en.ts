@@ -5795,6 +5795,7 @@ export const en: Messages = {
   'a2ui.build.worktreesTitle': 'Worktree executions',
   'a2ui.build.worktreesSummary': (running: number, passed: number, failed: number, total: number) =>
     `${running} running · ${passed} passed · ${failed} failed / ${total} total`,
+  'a2ui.build.worktreesWindow': (shown: number, total: number) => `latest ${shown} of ${total} shown`,
   'a2ui.build.status.running': 'Running',
   'a2ui.build.status.passed': 'Passed',
   'a2ui.build.status.failed': 'Failed',

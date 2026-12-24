@@ -5785,6 +5785,7 @@ export const ja: Messages = {
   'a2ui.build.worktreesTitle': 'ワークツリー実行状態',
   'a2ui.build.worktreesSummary': (running: number, passed: number, failed: number, total: number) =>
     `実行中 ${running} · 合格 ${passed} · 失敗 ${failed} / 計 ${total} 件`,
+  'a2ui.build.worktreesWindow': (shown: number, total: number) => `最新 ${shown} / ${total} 件を表示`,
   'a2ui.build.status.running': '実行中',
   'a2ui.build.status.passed': '合格',
   'a2ui.build.status.failed': '失敗',

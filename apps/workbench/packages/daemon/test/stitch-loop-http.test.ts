@@ -318,10 +318,10 @@ test('live progress projects sanitized worktree/branch metadata and never fakes 
      parent_goal_id, parent_thread_id, status, result_summary, error_message, created_at, updated_at, settled_at)
     VALUES (?, ?, '', '[]', ?, ?, '', '', 'worktree', ?, 'g-wt', NULL, ?, ?, ?, '00', ?, ?)`);
   write.run('wt-1', 'Active build', 'codex', 'gpt-5.3-codex',
-    JSON.stringify({ worktree: { root: '/data00/private/repo/.local/worktrees/wt-builder-1', branch: 'codex/fix-tls' } }),
+    JSON.stringify({ worktree: { root: '/srv/private/repo/.local/worktrees/wt-builder-1', branch: 'codex/fix-tls' } }),
     'running', null, null, '02', null);
   write.run('wt-2', 'Stale settled running row', 'codex', 'gpt-5.3-codex',
-    JSON.stringify({ worktree: { root: '/home/secret/repo/.local/worktrees/wt-stale', branch: 'codex/stale' } }),
+    JSON.stringify({ worktree: { root: '/srv/secret/repo/.local/worktrees/wt-stale', branch: 'codex/stale' } }),
     'running', null, null, '01', '2026-12-22T05:00:00Z');
   const { api } = await startApi(undefined, undefined, () => ({ title: 'Worktree Goal' }), dataDir, { store });
   const { dataModel } = await api('/api/loopx/goal-surfaces/g-wt?stage=review');
@@ -335,9 +335,52 @@ test('live progress projects sanitized worktree/branch metadata and never fakes 
   assert.equal(stale.status, 'idle', 'settled task with stale running status is clamped to non-running');
   assert.equal(stale.worktree, 'wt-stale');
   assert.equal(stale.branch, 'codex/stale');
-  assert.doesNotMatch(JSON.stringify(dataModel), /\/data00\/|\/home\/secret\//, 'absolute worktree paths must never leak');
+  assert.doesNotMatch(JSON.stringify(dataModel), /\/srv\//, 'absolute worktree paths must never leak');
   const staleCheck = dataModel.deliveryChecks.find((row: { id: string }) => row.id === 'wt-2');
   assert.notEqual(staleCheck.group, 'running');
+});
+
+test('execution aggregates count all running and failed tasks beyond the bounded 20-row detail window', async t => {
+  const dataDir = join(scratch, 'progress-windowed-counts');
+  const store = new Store(dataDir);
+  const manager = { subscribe: () => () => {} } as unknown as ThreadManager;
+  const dispatch = new StewardDispatchService({ store, manager });
+  const supervision = new StewardSupervisionService({ store, manager, dispatch, dataDir, enabled: false });
+  t.after(() => { supervision.dispose(); dispatch.dispose(); store.close(); });
+  const write = store.db.prepare(`INSERT INTO steward_tasks
+    (id, title, objective, done_when_json, agent, model, source_cwd, resolved_cwd, workspace_policy, workspace_resolved_json,
+     parent_goal_id, parent_thread_id, status, result_summary, error_message, created_at, updated_at, settled_at)
+    VALUES (?, ?, '', '[]', 'codex', NULL, '', '', 'none', '{}', 'g-window', NULL, ?, NULL, NULL, '00', ?, ?)`);
+  const add = (id: string, status: string, updatedAt: string, settledAt: string | null = null) =>
+    write.run(id, id, status, updatedAt, settledAt);
+  for (let i = 0; i < 23; i++) add(`run-${String(i).padStart(2, '0')}`, 'running', String(10 + i));
+
+  const { api } = await startApi(undefined, undefined, () => ({ title: 'Windowed Goal' }), dataDir, { store });
+  const read = async () => (await api('/api/loopx/goal-surfaces/g-window?stage=review')).dataModel.executionTasks;
+
+  let progress = await read();
+  assert.equal(progress.total, 23);
+  assert.equal(progress.running, 23);
+  assert.equal(progress.failed, 0);
+  assert.equal(progress.items.length, 20, 'the detail list stays bounded at 20');
+  assert.ok(progress.items.every((row: { status: string }) => row.status === 'running'));
+
+  // The failed receipt is older than every running row and cannot enter the detail window.
+  add('failed-old', 'failed', '00');
+  // A recently updated but settled stale running row does not inflate the active count.
+  add('settled-running', 'running', '33', '2026-12-22T05:00:00Z');
+  progress = await read();
+  assert.equal(progress.total, 25);
+  assert.equal(progress.running, 23);
+  assert.equal(progress.failed, 1);
+  assert.equal(progress.completed, 0);
+  assert.equal(progress.items.length, 20);
+  assert.equal(progress.items.filter((row: { status: string }) => row.status === 'running').length, 19);
+  assert.ok(!progress.items.some((row: { status: string }) => row.status === 'failed'));
+  const settled = progress.items.find((row: { id: string }) => row.id === 'settled-running');
+  assert.equal(settled.status, 'idle');
+  assert.equal(progress.focus.id, 'failed-old', 'the omitted failure is still available as focus');
+  assert.equal(progress.focus.status, 'failed');
 });
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {

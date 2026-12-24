@@ -2148,6 +2148,46 @@ test('Slice 2: Build DiffPreview renders honest multi-agent worktrees and test s
   assert.doesNotMatch(text, /0 files · \+0 \/ -0/, 'empty diff omits noisy zero-file stats');
 });
 
+test('Build DiffPreview keeps full aggregate counts when only the latest 20 task rows are returned', async tc => {
+  tc.after(unmountAll);
+  setLocale('zh');
+  const diffSpec = spec([{ id: 'diff', type: 'DiffPreview', pr: bind('/pr') }], 'diff');
+  const task = (id: string, status: string, settledAt: string | null = null) => ({
+    id, title: id, status, awaitingReview: false, agent: 'codex', model: null,
+    updatedAt: '2026-12-22T06:38:00Z', settledAt, resultSummary: null, errorMessage: null,
+  });
+  const latestRunning = Array.from({ length: 20 }, (_, index) => task(`run-${String(index).padStart(2, '0')}`, 'running'));
+  const executionTasks = (overrides: Record<string, unknown>) => ({
+    total: 23, running: 23, completed: 0, failed: 0, awaitingReview: 0,
+    updatedAt: '2026-12-22T06:38:00Z', items: latestRunning, ...overrides,
+  });
+  const view = (tasks: ReturnType<typeof executionTasks>) => canvas({
+    surface: diffSpec, ctx: context({ goal: { id: 'g-window', title: 'Windowed tasks' }, executionTasks: tasks }), fallback: null,
+  });
+  const page = await render(view(executionTasks({})));
+  const summary = () => says(page.root.findByProps({ 'data-testid': 'build-worktrees-summary' }));
+  const expectedSummary = (running: number, completed: number, failed: number, total: number) =>
+    `${t('a2ui.build.worktreesSummary', running, completed, failed, total)} · ${t('a2ui.build.worktreesWindow', 20, total)}`;
+
+  assert.equal(page.root.findAllByProps({ className: 'gs-worktree-row' }).length, 20, 'detail list remains bounded at 20');
+  assert.equal(summary(), expectedSummary(23, 0, 0, 23), 'all 23 running tasks come from the aggregate counter');
+  assert.match(summary(), /23 运行中/);
+  assert.doesNotMatch(summary(), /20 运行中/);
+
+  const settled = task('settled-running', 'running', '2026-12-22T05:00:00Z');
+  const itemsWithSettled = [...latestRunning.slice(1), settled];
+  await act(async () => page.update(view(executionTasks({
+    total: 25, running: 23, failed: 1, items: itemsWithSettled,
+  }))));
+  const rows = page.root.findAllByProps({ className: 'gs-worktree-row' });
+  assert.equal(rows.length, 20);
+  assert.equal(rows.filter(row => row.props['data-status'] === 'running').length, 19);
+  assert.equal(rows.find(row => says(row).includes('settled-running'))?.props['data-status'], 'untested');
+  assert.ok(rows.every(row => row.props['data-status'] !== 'failed'), 'the older failed task is outside the 20-row window');
+  assert.equal(summary(), expectedSummary(23, 0, 1, 25), 'the out-of-window failure remains in the aggregate summary');
+  assert.match(summary(), /1 失败/);
+});
+
 test('Slice 2: Watch MetricCard delta suppression, integer TrendChart ticks, and monochrome/semantic tone', async tc => {
   tc.after(unmountAll);
   setLocale('zh');
