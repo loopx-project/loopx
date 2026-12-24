@@ -592,6 +592,12 @@ def test_report_candidate_normalization_and_prompt_rules_reject_surface_only_set
     )
     assert adv_shorthand["delivery_batch_scale"] == "single_surface"
 
+    for unknown_scale in ("multi", "many", "two", "ambiguous_scale"):
+        unchanged = normalize_report_kernel_candidate(
+            {"result_kind": "validated_completion", "delivery_batch_scale": unknown_scale}
+        )
+        assert unchanged["delivery_batch_scale"] == unknown_scale
+
 
 @pytest.mark.usefixtures("_load_projector_consumers")
 def test_correlated_report_replan_probe_governance_reuses_restricted_inbox_projector(

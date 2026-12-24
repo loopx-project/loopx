@@ -644,9 +644,9 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
         scale = raw_scale.strip() if isinstance(raw_scale, str) else None
         if scale == "multi_surface_or_implementation":
             normalized["delivery_batch_scale"] = "multi_surface"
-        elif scale is not None and scale not in DELIVERY_BATCH_SCALE_CHOICES:
+        elif scale == "single":
             normalized["delivery_batch_scale"] = "single_surface"
-        elif scale is not None:
+        elif scale in DELIVERY_BATCH_SCALE_CHOICES:
             normalized["delivery_batch_scale"] = scale
     if normalized.get("delivery_outcome") == DeliveryOutcome.SURFACE_ONLY.value:
         normalized["delivery_outcome"] = DeliveryOutcome.OUTCOME_PROGRESS.value
