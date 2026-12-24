@@ -16,10 +16,12 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, cast
 
-if TYPE_CHECKING:
-    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..goals.first_party_host_admission import (
+    FirstPartyHostGoalAdmission,
+    FirstPartyHostRuntimeRejected,
+)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "CodexChatAgentError": ("...chat.agent", "CodexChatAgentError"),
@@ -29,14 +31,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "CODEX_APP_SERVER_HOST_CAPABILITIES": (
         "...hosts.codex_capabilities",
         "CODEX_APP_SERVER_HOST_CAPABILITIES",
-    ),
-    "FirstPartyHostGoalAdmission": (
-        "..goals.first_party_host_admission",
-        "FirstPartyHostGoalAdmission",
-    ),
-    "FirstPartyHostRuntimeRejected": (
-        "..goals.first_party_host_admission",
-        "FirstPartyHostRuntimeRejected",
     ),
     "operations": (".managed_operation_host", None),
     "_checked_prompt_context": (".codex_cli", "_checked_prompt_context"),
@@ -318,8 +312,8 @@ def run_codex_operation_host(
             check_running=check_running,
         )
         check_running(final=True)
-        return _resolve("normalize_codex_result")(request, result)
-    except _resolve("FirstPartyHostRuntimeRejected"):
+        return cast(dict[str, Any], _resolve("normalize_codex_result")(request, result))
+    except FirstPartyHostRuntimeRejected:
         if session is not None and native_turn_id:
             try:
                 session.interrupt(native_turn_id)

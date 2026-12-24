@@ -12,11 +12,10 @@ import importlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
-    from .operation_requests import BoundOperationRequest
+from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from .operation_requests import BoundOperationRequest
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ChatActionStore": ("..collaboration.action_store", "ChatActionStore"),
@@ -34,11 +33,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "pending_operation_handoffs": ("..collaboration.operation_handoff", "pending_operation_handoffs"),
     "require_current_operation_scope": ("..collaboration.operation_wake", "require_current_operation_scope"),
     "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
-    "FirstPartyHostGoalAdmission": (
-        "..goals.first_party_host_admission",
-        "FirstPartyHostGoalAdmission",
-    ),
-    "BoundOperationRequest": (".operation_requests", "BoundOperationRequest"),
 }
 
 
