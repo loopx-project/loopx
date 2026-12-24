@@ -460,3 +460,66 @@ def test_complete_cost_telemetry_derivation_consistency_and_validation() -> None
         CompleteCostTelemetry.from_mapping({"wall_seconds": float("nan")})
     with pytest.raises(ValueError, match="cost_telemetry.human_intervention_count"):
         CompleteCostTelemetry.from_mapping({"human_intervention_count": -1})
+
+
+def test_d2_requires_min_pairs_and_equal_budget_stage_times_and_unit_wall_ratio() -> None:
+    # 1. Empty study (n=0) or unequal_budget MUST NOT qualify for D2 <5% control-tax claim.
+    empty_d2 = PairedStudyRecord.from_mapping(
+        _passing_study(
+            study_id="empty_d2_spoof",
+            benchmark_name="lhtb",
+            cohort_kind="external_public_benchmark",
+            comparison_axis="v245_vs_candidate",
+            deltas=[],
+        )
+    )
+    sum_empty = summarize_paired_study(empty_d2)
+    assert sum_empty.qualifies_for_target_version_d2_under_5pct is False
+
+    unequal_d2 = PairedStudyRecord.from_mapping(
+        {
+            **_passing_study(
+                study_id="unequal_d2_spoof",
+                benchmark_name="lhtb",
+                cohort_kind="external_public_benchmark",
+                comparison_axis="v245_vs_candidate",
+                deltas=[0.05] * 6,
+            ),
+            "equal_budget": False,
+        }
+    )
+    sum_unequal = summarize_paired_study(unequal_d2)
+    assert sum_unequal.qualifies_for_target_version_d2_under_5pct is False
+
+    # 2. Missing stage times (model_and_tool/control/verification/recovery) or all-zero cache telemetry
+    #    with n>0 MUST fail telemetry_consistent when complete_cost_measured/cold_warm_cache_measured are True.
+    missing_stage = _full_passing_bundle(candidate_status="frozen_rc")
+    missing_stage["studies"][0]["cost_telemetry"] = {  # type: ignore[index]
+        "input_tokens": 10000,
+        "output_tokens": 2000,
+        "cold_cache_tasks": 0,
+        "warm_cache_tasks": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "wall_seconds": 600.0,
+        "human_intervention_count": 0,
+    }
+    rep_ms = evaluate_release_guardrail(ReleaseGuardrailBundle.from_mapping(missing_stage))
+    assert rep_ms.studies[0].telemetry_consistent is False
+    assert "telemetry_missing_complete_cost_fields" in rep_ms.studies[0].study_gaps
+    assert "telemetry_missing_cold_warm_cache" in rep_ms.studies[0].study_gaps
+    assert rep_ms.allowed_for_7_2_uplift_claim is False
+    assert rep_ms.allowed_for_2_5_release_gate is False
+
+    # 3. control_plane_wall_overhead_ratio > 1.0 (e.g. percentage 5.0 instead of 0.05) MUST fail closed.
+    with pytest.raises(ValueError, match="control_plane_wall_overhead_ratio must be <= 1.0"):
+        PairedStudyRecord.from_mapping(
+            _passing_study(
+                study_id="bad_wall_pct",
+                benchmark_name="lhtb",
+                cohort_kind="external_public_benchmark",
+                comparison_axis="v245_vs_candidate",
+                deltas=[0.05] * 6,
+                overhead_wall=5.0,
+            )
+        )

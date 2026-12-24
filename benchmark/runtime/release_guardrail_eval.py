@@ -399,7 +399,7 @@ class PairedStudyRecord:
         _optional_unit_ratio(
             self.control_plane_context_overhead_ratio, "control_plane_context_overhead_ratio"
         )
-        _optional_non_neg_finite_float(
+        _optional_unit_ratio(
             self.control_plane_wall_overhead_ratio, "control_plane_wall_overhead_ratio"
         )
         _require_bool(self.default_path_regression_detected, "default_path_regression_detected")
@@ -472,7 +472,7 @@ class PairedStudyRecord:
                 raw.get("control_plane_context_overhead_ratio"),
                 "control_plane_context_overhead_ratio",
             ),
-            control_plane_wall_overhead_ratio=_optional_non_neg_finite_float(
+            control_plane_wall_overhead_ratio=_optional_unit_ratio(
                 raw.get("control_plane_wall_overhead_ratio"),
                 "control_plane_wall_overhead_ratio",
             ),
@@ -722,15 +722,28 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
         ):
             telemetry_gaps.append("telemetry_missing_actual_tokens")
         if study.cold_warm_cache_measured and (
-            tel.cold_cache_tasks is None
-            and tel.warm_cache_tasks is None
-            and tel.cache_read_tokens is None
-            and tel.cache_write_tokens is None
+            (
+                tel.cold_cache_tasks is None
+                and tel.warm_cache_tasks is None
+                and tel.cache_read_tokens is None
+                and tel.cache_write_tokens is None
+            )
+            or (
+                n > 0
+                and (tel.cold_cache_tasks or 0) == 0
+                and (tel.warm_cache_tasks or 0) == 0
+                and (tel.cache_read_tokens or 0) == 0
+                and (tel.cache_write_tokens or 0) == 0
+            )
         ):
             telemetry_gaps.append("telemetry_missing_cold_warm_cache")
         if study.complete_cost_measured and (
             tel.wall_seconds is None
             or tel.wall_seconds <= 0.0
+            or tel.model_and_tool_seconds is None
+            or tel.control_seconds is None
+            or tel.verification_seconds is None
+            or tel.recovery_seconds is None
             or tel.human_intervention_count is None
         ):
             telemetry_gaps.append("telemetry_missing_complete_cost_fields")
@@ -800,6 +813,8 @@ def summarize_paired_study(study: PairedStudyRecord) -> StudyStatisticalSummary:
     qualifies_d2 = bool(
         study.cohort_kind == "external_public_benchmark"
         and study.evaluated_on_target_versions
+        and n >= 2
+        and study.equal_budget
         and study.task_native_acceptance_measured
         and study.cold_warm_cache_measured
         and study.actual_tokens_measured
