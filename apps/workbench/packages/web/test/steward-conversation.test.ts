@@ -823,12 +823,24 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
     assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
 
     for (const control of ['.steward-permission-trigger', '.steward-permission-panel', '.steward-model-trigger', '.steward-model-panel']) {
-      await act(async () => findBox().props.onFocus({ target: { closest: (selector: string) => selector.split(', ').includes(control) } }));
+      const target = {
+        closest(this: unknown, selector: string) {
+          if (this !== target) throw new TypeError('Illegal invocation');
+          return selector.split(', ').includes(control);
+        },
+      };
+      await act(async () => findBox().props.onFocus({ target }));
       assert.equal(isCollapsed(), true, control);
     }
 
     // 2. Focus expands into full multi-line composer with @ label; blur while empty collapses back.
-    await act(async () => { findBox().props.onFocus(); });
+    const textareaTarget = {
+      closest(this: unknown) {
+        if (this !== textareaTarget) throw new TypeError('Illegal invocation');
+        return null;
+      },
+    };
+    await act(async () => { findBox().props.onFocus({ target: textareaTarget }); });
     assert.equal(isCollapsed(), false, 'focusing composer expands it');
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 1, 'expanded composer shows @ label');
     await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
