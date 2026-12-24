@@ -10,10 +10,40 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .control_plane.projects.registry_codec import mutate_project_registry
-from .control_plane.todos.contract import normalize_todo_claimed_by
-from .history import load_registry
-from .registry import find_registry_goal, registry_goals
+
+def mutate_project_registry(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.projects.registry_codec import (
+        mutate_project_registry as _mutate_project_registry,
+    )
+
+    return _mutate_project_registry(*args, **kwargs)
+
+
+def normalize_todo_claimed_by(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.todos.contract import (
+        normalize_todo_claimed_by as _normalize_todo_claimed_by,
+    )
+
+    return _normalize_todo_claimed_by(*args, **kwargs)
+
+
+def load_registry(*args: Any, **kwargs: Any) -> Any:
+    from .history import load_registry as _load_registry
+
+    return _load_registry(*args, **kwargs)
+
+
+def find_registry_goal(*args: Any, **kwargs: Any) -> Any:
+    from .registry import find_registry_goal as _find_registry_goal
+
+    return _find_registry_goal(*args, **kwargs)
+
+
+def registry_goals(*args: Any, **kwargs: Any) -> Any:
+    from .registry import registry_goals as _registry_goals
+
+    return _registry_goals(*args, **kwargs)
+
 
 HOST_THREAD_ID_ENV: dict[str, str] = {
     "codex-app": "CODEX_THREAD_ID",

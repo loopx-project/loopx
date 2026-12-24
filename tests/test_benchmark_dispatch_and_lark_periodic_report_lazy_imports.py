@@ -83,4 +83,7 @@ def test_lazy_exports_preserve_attribute_access_and_monkeypatch(monkeypatch) -> 
 
     sentinel = object()
     monkeypatch.setattr(periodic_report_cli, "deliver_periodic_report_to_miaoda", sentinel)
-    assert periodic_report_cli._lazy("deliver_periodic_report_to_miaoda") is sentinel
+    assert periodic_report_cli._resolve("deliver_periodic_report_to_miaoda") is sentinel
+    board_sentinel = object()
+    monkeypatch.setattr(benchmark_experiment_board, "build_benchmark_experiment_board", board_sentinel)
+    assert benchmark_experiment_board._lazy("build_benchmark_experiment_board") is board_sentinel

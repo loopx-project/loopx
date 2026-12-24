@@ -14,6 +14,7 @@ import type {
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
 import { turnAnswer } from './coordination.js';
+import { turnOrigin, turnOutcome } from './lifecycle.js';
 import type { Store } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -661,16 +662,40 @@ export class StewardDispatchService {
     return task;
   }
 
-  markTaskReworkRunning(taskId: string, turnId: string | null): StewardTaskRecord | null {
-    const task = this.getTask(taskId);
-    if (!task) return null;
-    const now = new Date().toISOString();
-    task.status = 'running';
-    if (turnId) task.lastTurnId = turnId;
-    task.settledAt = null;
-    task.updatedAt = now;
-    this.updateTask(task);
-    return task;
+  // Bind the child before turn.started. A fast worker can settle before startTurn resolves.
+  async sendSupervisedTurn(
+    taskId: string,
+    input: { threadId: string; message: string; expectedLastTurnId: string | null },
+    beforeStart: (turnId: string) => void,
+    taskHint?: StewardTaskRecord,
+  ): Promise<string> {
+    let candidate: string | undefined;
+    try {
+      const sent = await this.agentSend(input, turnId => {
+        const task = this.latestTaskForThread(input.threadId);
+        if (!input.expectedLastTurnId || task?.id !== taskId || task.lastTurnId !== input.expectedLastTurnId ||
+            (task.status !== 'failed' && task.status !== 'idle')) {
+          throw new HttpError(409, 'user_intervened');
+        }
+        // ThreadManager holds the same SQLite transaction for the expected-turn guard,
+        // supervision budget, task binding, session admission and turn.started event.
+        beforeStart(turnId);
+        task.status = 'running';
+        task.lastTurnId = turnId;
+        task.settledAt = null;
+        task.updatedAt = new Date().toISOString();
+        this.updateTask(task);
+        candidate = turnId;
+      }, taskHint);
+      if (!candidate || sent.turnId !== candidate) throw new HttpError(409, 'user_intervened');
+      return candidate;
+    } catch (err) {
+      // A lost response is a successful send only for this exact committed start.
+      if (!candidate || !this.deps.store.listTurnEvents(input.threadId, candidate).some(e => e.type === 'turn.started')) {
+        throw err;
+      }
+      return candidate;
+    }
   }
 
   dispose(): void {
@@ -839,19 +864,22 @@ export class StewardDispatchService {
               .some(ev => ev.type === 'turn.started' && Date.parse(ev.ts) < Date.parse(row.created_at))
       );
       const unstarted = !!row.thread_id && (predecessorOnly || (row.started_at === null && row.last_turn_id === null));
+      // The worker may have finished after dispatch unsubscribed while its
+      // thread projection still says running. Repair only its exact receipt,
+      // without replaying notifications, retries or stop-loss.
+      const lastTurnId = unstarted ? null : row.last_turn_id;
+      const terminal = thread && lastTurnId ? this.deps.store.turnEndEvent(thread.id, lastTurnId) : null;
+      if (terminal && terminal.data.code !== 'interrupted' && this.settleWorkerTurn(row, terminal, now, { recovering: true })) {
+        if (row.lock_dir) lockDirs.add(row.lock_dir);
+        continue;
+      }
+
       if (unstarted || !thread || thread.status !== 'running') {
+        if (row.lock_dir) lockDirs.add(row.lock_dir);
+
         const nextStatus: StewardTaskStatus = unstarted || thread?.status === 'error' ? 'failed' : 'idle';
-        // Preserve the child thread's actual terminal timestamp rather than stamping daemon boot `now`.
-        const lastTurnId =
-          unstarted ? null : row.last_turn_id ?? (row.thread_id ? this.deps.store.listTurns(row.thread_id).at(-1)?.turnId ?? null : null);
-        const lastTerminalTs =
-          row.thread_id && lastTurnId
-            ? this.deps.store
-                .listTurnEvents(row.thread_id, lastTurnId)
-                .filter((ev) => ev.type === 'turn.done' || ev.type === 'turn.error')
-                .at(-1)?.ts ?? null
-            : null;
-        const settledAt = unstarted ? now : lastTerminalTs ?? thread?.updatedAt ?? row.updated_at ?? row.started_at ?? row.created_at ?? now;
+        const interruptedAt = terminal?.data.code === 'interrupted' ? terminal.ts : null;
+        const settledAt = unstarted ? now : interruptedAt ?? thread?.updatedAt ?? row.updated_at ?? row.started_at ?? row.created_at ?? now;
         this.deps.store.db
           .prepare(
             `UPDATE steward_tasks
@@ -865,7 +893,6 @@ export class StewardDispatchService {
           .run(nextStatus, predecessorOnly ? 'Interrupted before queued turn binding was confirmed'
             : unstarted ? 'Interrupted before queued turn started' : null,
             lastTurnId, unstarted ? null : row.started_at, settledAt, now, row.id);
-        if (row.lock_dir) lockDirs.add(row.lock_dir);
       }
     }
     for (const lockDir of lockDirs) {
@@ -2918,7 +2945,7 @@ export class StewardDispatchService {
   }
 
   /** Send a direct follow-up message to an existing Workbench thread with optional concurrency fence. */
-  async agentSend(input: StewardAgentSendInput, beforeStart?: () => void, task?: StewardTaskRecord): Promise<StewardAgentSendResult> {
+  async agentSend(input: StewardAgentSendInput, beforeStart?: (turnId: string) => void, task?: StewardTaskRecord): Promise<StewardAgentSendResult> {
     const threadId = (input.threadId ?? '').trim();
     const message = (input.message ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
@@ -2945,7 +2972,7 @@ export class StewardDispatchService {
       queue: input.queue === true,
       ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
     }, undefined, false, undefined, admission ? (turnId) => {
-      beforeStart?.();
+      beforeStart?.(turnId);
       admission(turnId);
     } : beforeStart);
     return {
@@ -2977,15 +3004,15 @@ export class StewardDispatchService {
 
   // Resolving a local approval can finish the prompt before the adapter
   // acknowledges Stop. Hold that result until we know whether to cancel it.
-  private async interruptWorker(threadId: string, task: StewardTaskRecord | null) {
-    if (!task || task.status !== 'running') return this.deps.manager.cancelTurn(threadId);
+  private async interruptWorker(threadId: string, task: StewardTaskRecord | null, authorize?: () => void) {
+    if (!task || task.status !== 'running') return this.deps.manager.cancelTurn(threadId, { authorize });
     const turnId = task.lastTurnId ?? this.deps.store.listTurns(threadId).at(-1)?.turnId ?? null;
     const current = this.pendingInterrupts.get(task.id);
     const stop: WorkerInterrupt = current?.turnId === turnId ? current : { turnId, requests: 0, accepted: false };
     stop.requests++;
     this.pendingInterrupts.set(task.id, stop);
     try {
-      const result = await this.deps.manager.cancelTurn(threadId);
+      const result = await this.deps.manager.cancelTurn(threadId, { authorize });
       stop.accepted = true;
       return result;
     } finally {
@@ -3003,11 +3030,12 @@ export class StewardDispatchService {
    * only transitions to `cancelled` and wakes the next FIFO waiter once the Turn is confirmed stopped
    * or emits its matching terminal event.
    */
-  async agentInterrupt(threadIdRaw: string): Promise<StewardAgentInterruptResult> {
+  async agentInterrupt(threadIdRaw: string, authorize?: () => void): Promise<StewardAgentInterruptResult> {
     const threadId = (threadIdRaw ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
     const thread = this.deps.store.getThread(threadId);
     if (!thread) throw new HttpError(404, 'thread_not_found');
+    authorize?.();
 
     const wasRunning = thread.status === 'running';
     // A pending draft may be newer than the task whose turn is being stopped.
@@ -3018,7 +3046,7 @@ export class StewardDispatchService {
     const target = row ? rowToTask(row) : null;
     const activeTask = target?.startedAt || target?.lastTurnId ? target : null;
     const lockDir = activeTask?.status === 'running' ? activeTask.lockDir : null;
-    const cancelled = await this.interruptWorker(threadId, activeTask);
+    const cancelled = await this.interruptWorker(threadId, activeTask, authorize);
     // Allow immediate-stop adapters' prompt() microtasks to run turn.done + finally before inspecting state.
     await Promise.resolve();
     await Promise.resolve();
@@ -3049,6 +3077,31 @@ export class StewardDispatchService {
     };
   }
 
+  /** Persist the bound worker's result. A concurrent control is marked only on its start. */
+  private settleWorkerTurn(row: StewardTaskRow, ev: StoredEvent, now: string, opts: { recovering?: boolean; stopped?: boolean }): StewardTaskStatus | null {
+    if (!row.thread_id || row.thread_id !== ev.threadId || !row.last_turn_id || row.last_turn_id !== ev.turnId) return null;
+    const end = turnOutcome(ev);
+    if (!ev.turnId || !end || end.imported || end.fromTerminal || ev.data.control === true) return null;
+    const [start] = this.deps.store.listTurnEvents(ev.threadId, ev.turnId, 0, ev.seq, 1);
+    // `last_turn_id` is the admission fence. Timestamp equality is possible on
+    // SQLite's millisecond clock, while an older predecessor is strictly before
+    // the task row and must never be adopted.
+    if (start?.type !== 'turn.started' || (opts.recovering && Date.parse(start.ts) < Date.parse(row.created_at))) return null;
+    const origin = turnOrigin(start);
+    if (origin.imported || origin.fromTerminal || origin.control) return null;
+
+    const status = opts.stopped || end.outcome === 'cancelled' ? 'cancelled' : end.outcome === 'ok' ? 'idle' : 'failed';
+    const error = status === 'failed' ? end.message : null;
+    const summary = status === 'idle'
+      ? turnAnswer(this.deps.store.voiceAnswerEvents(ev.threadId, ev.turnId), ev.turnId, 400)
+      : error;
+    this.deps.store.db.prepare(
+      `UPDATE steward_tasks SET status = ?, result_summary = COALESCE(?, result_summary), error_message = ?, settled_at = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(status, clipResultSummary(summary), error, ev.ts, now, row.id);
+    return status;
+  }
+
   private onThreadEvent(ev: StoredEvent): void {
     if (this.disposed) return;
     if (
@@ -3065,29 +3118,20 @@ export class StewardDispatchService {
       }
       return;
     }
-    if (ev.type !== 'turn.done' && ev.type !== 'turn.error') return;
+    if (!ev.turnId || (ev.type !== 'turn.done' && ev.type !== 'turn.error')) return;
     const rows = this.deps.store.db
-      .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running' AND ${STARTED_TASK}`)
-      .all(ev.threadId) as unknown as StewardTaskRow[];
+      .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND last_turn_id = ? AND status = 'running'`)
+      .all(ev.threadId, ev.turnId) as unknown as StewardTaskRow[];
     if (rows.length === 0) return;
 
     const now = new Date().toISOString();
-    const isError = ev.type === 'turn.error';
-    const stopReason = typeof ev.data?.stopReason === 'string' ? ev.data.stopReason : null;
-    const errMsg = isError && typeof ev.data?.message === 'string' ? ev.data.message : null;
-    const answerSummary = isError
-      ? clipResultSummary(errMsg)
-      : clipResultSummary(turnAnswer(this.deps.store.listEvents(ev.threadId), ev.turnId, 400));
     const lockDirs = new Set<string>();
     const notifyParents = new Set<string>();
     const settledTasks: Array<{ id: string; nextStatus: StewardTaskStatus }> = [];
 
     for (const row of rows) {
-      // Only settle and release directory occupancy on the SAME Turn's terminal event.
-      if (row.last_turn_id && ev.turnId && row.last_turn_id !== ev.turnId) continue;
-
       const stop = this.pendingInterrupts.get(row.id);
-      const interruptMatches = stop && (!stop.turnId || !ev.turnId || stop.turnId === ev.turnId);
+      const interruptMatches = stop && (!stop.turnId || stop.turnId === ev.turnId);
       if (interruptMatches) {
         if (!stop.accepted) {
           stop.terminal ??= ev;
@@ -3096,29 +3140,8 @@ export class StewardDispatchService {
         this.pendingInterrupts.delete(row.id);
       }
 
-      const nextStatus: StewardTaskStatus = interruptMatches
-        ? 'cancelled'
-        : isError
-          ? 'failed'
-          : stopReason === 'cancelled'
-            ? 'cancelled'
-            : 'idle';
-
-      this.deps.store.db
-        .prepare(
-          `UPDATE steward_tasks SET status = ?, last_turn_id = COALESCE(?, last_turn_id),
-           result_summary = COALESCE(?, result_summary),
-           error_message = ?, settled_at = ?, updated_at = ? WHERE id = ?`,
-        )
-        .run(
-          nextStatus,
-          ev.turnId ?? null,
-          nextStatus === 'cancelled' ? null : answerSummary,
-          nextStatus === 'cancelled' ? null : errMsg,
-          now,
-          now,
-          row.id,
-        );
+      const nextStatus = this.settleWorkerTurn(row, ev, now, { stopped: interruptMatches });
+      if (!nextStatus) continue;
       this.deps.loopx?.inlineTurns?.changed(row.parent_goal_id ?? undefined);
       settledTasks.push({ id: row.id, nextStatus });
       if (row.lock_dir) lockDirs.add(row.lock_dir);
@@ -3133,7 +3156,7 @@ export class StewardDispatchService {
 
     for (const settled of settledTasks) {
       if (settled.nextStatus !== 'failed') continue;
-      if (isError && ev.data?.code === 'interrupted') continue;
+      if (ev.type === 'turn.error' && ev.data?.code === 'interrupted') continue;
       const updated = this.getTask(settled.id);
       if (!updated || !updated.planId) continue;
       if (this.supervisionHooks?.isTransientRetryEligible(updated)) continue;

@@ -29,23 +29,10 @@ from ..todos.todo_semantics import (
     todo_item_task_class,
 )
 from ..todos.todo_summary import todo_successor_todo_ids
-
-REPAIR_DELTA_KIND_CHOICES = (
-    "effective_action",
-    "interaction_contract",
-    "runnable_todo_set",
-    "user_gate",
-    "blocker",
-    "successor_or_supersede",
-    "capability_gate",
-    "monitor_target",
-    "active_state_next_action",
-    "goal_vision_patch",
-    "goal_boundary_projection",
-    "no_followup",
-    "watch_lane_continuation",
-    "exploration_exhausted",
+from .refresh_cli_constants import (
+    REPAIR_DELTA_KIND_CHOICES as REPAIR_DELTA_KIND_CHOICES,
 )
+
 REPAIR_DELTA_CONTRACT_SCHEMA_VERSION = "repair_delta_contract_v0"
 
 FRONTIER_REPLAN_ACK_DELTA_KINDS = frozenset(

@@ -8,44 +8,48 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "render_periodic_report_markdown": (
-        "...capabilities.periodic_report.cli",
+        "loopx.capabilities.periodic_report.cli",
         "render_periodic_report_markdown",
     ),
-    "load_registry": ("...history", "load_registry"),
-    "resolve_runtime_root": ("...paths", "resolve_runtime_root"),
-    "default_extension_state_file": ("..runtime", "default_extension_state_file"),
-    "resolve_extension_activation": ("..runtime", "resolve_extension_activation"),
-    "LARK_EXTENSION_ID": (".", "LARK_EXTENSION_ID"),
-    "LARK_GOAL_CHANNEL_PERMISSION": (".", "LARK_GOAL_CHANNEL_PERMISSION"),
-    "LARK_MIAODA_HTML_PERMISSION": (".", "LARK_MIAODA_HTML_PERMISSION"),
-    "LarkCliUnavailableError": (".cli_resolution", "LarkCliUnavailableError"),
-    "build_lark_command_runner": (".cli_resolution", "build_lark_command_runner"),
-    "resolve_lark_cli": (".cli_resolution", "resolve_lark_cli"),
+    "load_registry": ("loopx.history", "load_registry"),
+    "resolve_runtime_root": ("loopx.paths", "resolve_runtime_root"),
+    "default_extension_state_file": ("loopx.extensions.runtime", "default_extension_state_file"),
+    "resolve_extension_activation": ("loopx.extensions.runtime", "resolve_extension_activation"),
+    "LARK_EXTENSION_ID": ("loopx.extensions.lark", "LARK_EXTENSION_ID"),
+    "LARK_GOAL_CHANNEL_PERMISSION": ("loopx.extensions.lark", "LARK_GOAL_CHANNEL_PERMISSION"),
+    "LARK_MIAODA_HTML_PERMISSION": ("loopx.extensions.lark", "LARK_MIAODA_HTML_PERMISSION"),
+    "LarkCliUnavailableError": ("loopx.extensions.lark.cli_resolution", "LarkCliUnavailableError"),
+    "build_lark_command_runner": ("loopx.extensions.lark.cli_resolution", "build_lark_command_runner"),
+    "resolve_lark_cli": ("loopx.extensions.lark.cli_resolution", "resolve_lark_cli"),
     "deliver_periodic_report_to_miaoda": (
-        ".miaoda_report",
+        "loopx.extensions.lark.miaoda_report",
         "deliver_periodic_report_to_miaoda",
     ),
     "deliver_periodic_report_to_goal_channel": (
-        ".periodic_report_delivery",
+        "loopx.extensions.lark.periodic_report_delivery",
         "deliver_periodic_report_to_goal_channel",
     ),
 }
 
 
-def __getattr__(name: str) -> Any:
-    spec = _LAZY_EXPORTS.get(name)
-    if spec is None:
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module_name, attr_name = spec
-    value = getattr(import_module(module_name, __package__), attr_name)
-    globals()[name] = value
-    return value
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
 
 
-def _lazy(name: str) -> Any:
-    return globals()[name] if name in globals() else __getattr__(name)
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -114,8 +118,8 @@ def _resolved_goal_channel_runtime_root(
     runtime_root_arg: str | None,
 ) -> tuple[Path, Path]:
     resolved_registry = registry_path.expanduser().resolve()
-    runtime_root = _lazy("resolve_runtime_root")(
-        _lazy("load_registry")(resolved_registry),
+    runtime_root = _resolve("resolve_runtime_root")(
+        _resolve("load_registry")(resolved_registry),
         runtime_root_arg,
         registry_path=resolved_registry,
     )
@@ -137,13 +141,13 @@ def _goal_channel_payload(
         "execute": bool(args.execute),
     }
     if args.execute:
-        resolution = _lazy("resolve_lark_cli")()
+        resolution = _resolve("resolve_lark_cli")()
         if not resolution.available or not resolution.command:
-            raise _lazy("LarkCliUnavailableError")(
+            raise _resolve("LarkCliUnavailableError")(
                 resolution.error_code or "lark_cli_not_installed"
             )
-        call_args["runner"] = _lazy("build_lark_command_runner")(resolution)
-    return _lazy("deliver_periodic_report_to_goal_channel")(
+        call_args["runner"] = _resolve("build_lark_command_runner")(resolution)
+    return _resolve("deliver_periodic_report_to_goal_channel")(
         _load_json_object(args.request_json),
         **call_args,
     )
@@ -162,14 +166,14 @@ def _miaoda_payload(
         "lark_profile": args.lark_profile,
     }
     if args.execute:
-        resolution = _lazy("resolve_lark_cli")(explicit=args.lark_cli_bin)
+        resolution = _resolve("resolve_lark_cli")(explicit=args.lark_cli_bin)
         if not resolution.available or not resolution.command:
-            raise _lazy("LarkCliUnavailableError")(
+            raise _resolve("LarkCliUnavailableError")(
                 resolution.error_code or "lark_cli_not_installed"
             )
         call_args["cli_bin"] = resolution.command
-        call_args["runner"] = _lazy("build_lark_command_runner")(resolution)
-    return _lazy("deliver_periodic_report_to_miaoda")(
+        call_args["runner"] = _resolve("build_lark_command_runner")(resolution)
+    return _resolve("deliver_periodic_report_to_miaoda")(
         _load_json_object(args.request_json),
         **call_args,
     )
@@ -196,12 +200,12 @@ def handle_lark_periodic_report_command(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
             )
-        required_permission = _lazy("LARK_GOAL_CHANNEL_PERMISSION")
+        required_permission = _resolve("LARK_GOAL_CHANNEL_PERMISSION")
         if not goal_channel_command:
-            required_permission = _lazy("LARK_MIAODA_HTML_PERMISSION")
-        extension_activation = _lazy("resolve_extension_activation")(
-            _lazy("LARK_EXTENSION_ID"),
-            state_file=_lazy("default_extension_state_file")(
+            required_permission = _resolve("LARK_MIAODA_HTML_PERMISSION")
+        extension_activation = _resolve("resolve_extension_activation")(
+            _resolve("LARK_EXTENSION_ID"),
+            state_file=_resolve("default_extension_state_file")(
                 resolved_runtime_root or runtime_root_arg
             ),
             required_permissions=(required_permission,),
@@ -215,7 +219,7 @@ def handle_lark_periodic_report_command(
                 runtime_root=resolved_runtime_root,
                 extension_activation=extension_activation,
             )
-            print_payload(payload, output_format(args), _lazy("render_periodic_report_markdown"))
+            print_payload(payload, output_format(args), _resolve("render_periodic_report_markdown"))
             return 0 if payload.get("ok") else 1
         payload = _miaoda_payload(
             args,
@@ -228,7 +232,7 @@ def handle_lark_periodic_report_command(
             "command": args.periodic_report_command,
             "error": str(exc),
         }
-    print_payload(payload, output_format(args), _lazy("render_periodic_report_markdown"))
+    print_payload(payload, output_format(args), _resolve("render_periodic_report_markdown"))
     return 0 if payload.get("ok") else 1
 
 

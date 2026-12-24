@@ -187,6 +187,7 @@ def project_current_canonical_todos(
             if not execute:
                 break
             confirmed = read_canonical_todos_if_promoted(
+                omit_confirmed_todos=True,
                 runtime_root=runtime_root, goal_id=goal_id,
                 projection_readback={
                     "provider_revision": provider_revision,

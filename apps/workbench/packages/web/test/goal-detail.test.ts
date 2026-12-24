@@ -73,7 +73,7 @@ const withHistory = (goals: unknown[]) => parseGoalDetail({ ...scoped({}), run_h
 test('host observations belong to the selected Goal and expose only the display fields', () => {
   const selected = activity([{ ...host('turn_open'), last_event_at: observedAt, thread_id: 'opaque' }, host('idle'), host('archived')]);
   assert.deepEqual(withHistory([{ id: 'other', host_thread_activity: activity([]) }, { id: goalId, host_thread_activity: selected }]), {
-    observedAt, complete: true, threads: ['turn_open', 'idle', 'archived'].map((state, i) => ({
+    observedAt, complete: true, bindingsComplete: true, threads: ['turn_open', 'idle', 'archived'].map((state, i) => ({
       agent: 'reviewer', host: 'codex-app', state, lastEventAt: i === 0 ? observedAt : null,
     })),
   });
@@ -82,8 +82,13 @@ test('host observations belong to the selected Goal and expose only the display 
 });
 
 test('unknown, unrecognized, malformed and capped host rows leave coverage incomplete', () => {
-  for (const observation of [activity([host('unknown')]), activity([host('future-state')]), activity([{}]), activity([host('idle')], 'incomplete')]) {
-    assert.equal(withHistory([{ id: goalId, host_thread_activity: observation }])?.complete, false);
+  for (const [observation, bindingsComplete] of [
+    [activity([host('unknown')]), true], [activity([host('future-state')]), true],
+    [activity([{}]), false], [activity([host('idle')], 'incomplete'), false],
+  ] as const) {
+    const result = withHistory([{ id: goalId, host_thread_activity: observation }]);
+    assert.equal(result?.complete, false);
+    assert.equal(result?.bindingsComplete, bindingsComplete);
   }
   assert.equal(withHistory([{ id: goalId, host_thread_activity: activity([]) }]), null);
   assert.equal(withHistory([{ id: goalId }]), null);

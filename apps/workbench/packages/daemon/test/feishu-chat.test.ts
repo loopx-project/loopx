@@ -2338,3 +2338,32 @@ test('a turn is told once in the chat; a later question of the same turn is the 
     assert.equal(h.replies().filter(call => /等你批准|等你回答/.test(replyText(call))).length, 1, 'the chat does not announce a wait after the turn ended');
   } finally { await h.close(); }
 });
+
+test('a queued approval rechecks the current owner and enabled state before writing', async () => {
+  const h = await setup();
+  try {
+    h.settings();
+    h.deliver(event('om_queued_owner', 'approve install'));
+    await h.sent(1);
+    const messageId = botMessageIdFor(h.replies()[0]);
+    const id = h.manager.listPendingApprovals()[0].approvalId;
+    const click = cardAction(messageId, { a: 'approval', id, opt: 'allow' });
+    for (const change of [{ owner: 'ou_new_owner' }, { enabled: false }]) {
+      h.settings();
+      // Change the SQLite-backed settings between event admission and the queue's next microtask.
+      h.chat['handleEventLine'](click);
+      h.settings(change);
+      await h.chat['cards'].enqueueCardMessageAction(messageId, async () => {});
+      assert.deepEqual(h.manager.listPendingApprovals().map(a => a.approvalId), [id]);
+      assert.equal(h.cardUpdates().length, 0);
+      assert.deepEqual(h.store.hubSetting('feishu.handledCardActions', {}), {});
+    }
+    h.settings();
+    h.deliver(click);
+    await h.sent(2);
+    assert.equal(h.manager.listPendingApprovals().length, 0);
+    assert.deepEqual(h.cardVersions(messageId).map(tagOf), ['已批准']);
+  } finally {
+    await h.close();
+  }
+});

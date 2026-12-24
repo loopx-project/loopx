@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from test_monitor_followthrough_contract import AGENT_ID, GOAL_ID, _write_fixture
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -19,6 +19,12 @@ from loopx.control_plane.turn_driver.decision_capture import (
     read_context_capture_file,
     read_context_read_reference,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="mon-target-tx-rt-"):
+        yield
 
 
 def _read_guard_capture(payload):
@@ -45,7 +51,6 @@ def _monitor(**fields):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("target_repetitions", [1, 40_000, 120_000, 360_000])
 def test_real_large_authority_returns_complete_target(tmp_path, monkeypatch, provider, target_repetitions):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = _write_fixture(tmp_path, canonical=False)
     goal_source = state.read_text(encoding="utf-8")
     note = "Measured evidence 演示 " * target_repetitions
@@ -204,7 +209,6 @@ def test_foreign_result_cannot_replace_the_source_record(tmp_path, monkeypatch):
 def test_replan_observation_checks_the_exact_agent_scope_beyond_the_first_due_item(tmp_path, monkeypatch, provider):
     from loopx.control_plane.quota.monitor_poll import _decision_packet
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = _write_fixture(tmp_path, canonical=False)
     first = _monitor(todo_id="todo_first", target_key="first", index=1, priority="P0")
     target = _monitor(priority="P1", required_capabilities=["network"])

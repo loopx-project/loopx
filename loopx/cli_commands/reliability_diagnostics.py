@@ -3,33 +3,69 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..capabilities.reliability_diagnostics import (
-    CAPABILITY_ID,
-    OBSERVER_ENVELOPE_SCHEMA_VERSION,
-    OBSERVER_STATS_SCHEMA_VERSION,
-    EnvelopeRejection,
-    ObserverEnvelopeError,
-    append_ledger_records,
-    build_diagnostic_projection,
-    build_integrity_receipt,
-    ledger_ref,
-    normalize_observer_envelope,
-    normalize_observer_stats,
-    parse_ndjson_lines,
-    read_ledger,
-    read_ledger_records,
-)
-from ..capabilities.reliability_diagnostics.ledger import resolve_ledger_path
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CAPABILITY_ID": ("..capabilities.reliability_diagnostics", "CAPABILITY_ID"),
+    "OBSERVER_ENVELOPE_SCHEMA_VERSION": (
+        "..capabilities.reliability_diagnostics",
+        "OBSERVER_ENVELOPE_SCHEMA_VERSION",
+    ),
+    "OBSERVER_STATS_SCHEMA_VERSION": (
+        "..capabilities.reliability_diagnostics",
+        "OBSERVER_STATS_SCHEMA_VERSION",
+    ),
+    "EnvelopeRejection": ("..capabilities.reliability_diagnostics", "EnvelopeRejection"),
+    "ObserverEnvelopeError": ("..capabilities.reliability_diagnostics", "ObserverEnvelopeError"),
+    "append_ledger_records": ("..capabilities.reliability_diagnostics", "append_ledger_records"),
+    "build_diagnostic_projection": (
+        "..capabilities.reliability_diagnostics",
+        "build_diagnostic_projection",
+    ),
+    "build_integrity_receipt": (
+        "..capabilities.reliability_diagnostics",
+        "build_integrity_receipt",
+    ),
+    "ledger_ref": ("..capabilities.reliability_diagnostics", "ledger_ref"),
+    "normalize_observer_envelope": (
+        "..capabilities.reliability_diagnostics",
+        "normalize_observer_envelope",
+    ),
+    "normalize_observer_stats": (
+        "..capabilities.reliability_diagnostics",
+        "normalize_observer_stats",
+    ),
+    "parse_ndjson_lines": ("..capabilities.reliability_diagnostics", "parse_ndjson_lines"),
+    "read_ledger": ("..capabilities.reliability_diagnostics", "read_ledger"),
+    "read_ledger_records": ("..capabilities.reliability_diagnostics", "read_ledger_records"),
+    "resolve_ledger_path": (
+        "..capabilities.reliability_diagnostics.ledger",
+        "resolve_ledger_path",
+    ),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 PrintPayload = Callable[
     [dict[str, Any], str, Callable[[dict[str, Any]], str]], str | None
@@ -47,7 +83,7 @@ class _AcceptedIngestRecord:
 
 
 class _IngestRecordRejected(ValueError):
-    def __init__(self, reason: EnvelopeRejection) -> None:
+    def __init__(self, reason: Any) -> None:
         super().__init__(reason.value)
         self.reason = reason
 
@@ -125,12 +161,13 @@ def _normalize_stats_for_ingest(
     record: dict[str, Any],
     goal_id: str,
 ) -> _AcceptedIngestRecord:
+    rejection_enum = _lazy("EnvelopeRejection")
     try:
-        normalized = normalize_observer_stats(record)
+        normalized = _lazy("normalize_observer_stats")(record)
     except ValueError as exc:
-        raise _IngestRecordRejected(EnvelopeRejection.SCHEMA_MISMATCH) from exc
+        raise _IngestRecordRejected(rejection_enum.SCHEMA_MISMATCH) from exc
     if normalized.goal_id != goal_id:
-        raise _IngestRecordRejected(EnvelopeRejection.IDENTITY_INVALID)
+        raise _IngestRecordRejected(rejection_enum.IDENTITY_INVALID)
     return _AcceptedIngestRecord(normalized.as_dict(), "stats")
 
 
@@ -138,24 +175,26 @@ def _normalize_envelope_for_ingest(
     record: dict[str, Any],
     goal_id: str,
 ) -> _AcceptedIngestRecord:
+    rejection_enum = _lazy("EnvelopeRejection")
     try:
-        normalized = normalize_observer_envelope(record)
-    except ObserverEnvelopeError as exc:
+        normalized = _lazy("normalize_observer_envelope")(record)
+    except _lazy("ObserverEnvelopeError") as exc:
         raise _IngestRecordRejected(exc.reason) from exc
     if normalized.goal_id != goal_id:
-        raise _IngestRecordRejected(EnvelopeRejection.IDENTITY_INVALID)
+        raise _IngestRecordRejected(rejection_enum.IDENTITY_INVALID)
     return _AcceptedIngestRecord(normalized.as_dict(), "envelope")
 
 
 def _normalize_ingest_record(record: Any, goal_id: str) -> _AcceptedIngestRecord:
+    rejection_enum = _lazy("EnvelopeRejection")
     if not isinstance(record, dict):
-        raise _IngestRecordRejected(EnvelopeRejection.SCHEMA_MISMATCH)
+        raise _IngestRecordRejected(rejection_enum.SCHEMA_MISMATCH)
     schema = record.get("schema_version")
-    if schema == OBSERVER_STATS_SCHEMA_VERSION:
+    if schema == _lazy("OBSERVER_STATS_SCHEMA_VERSION"):
         return _normalize_stats_for_ingest(record, goal_id)
-    if schema == OBSERVER_ENVELOPE_SCHEMA_VERSION:
+    if schema == _lazy("OBSERVER_ENVELOPE_SCHEMA_VERSION"):
         return _normalize_envelope_for_ingest(record, goal_id)
-    raise _IngestRecordRejected(EnvelopeRejection.SCHEMA_MISMATCH)
+    raise _IngestRecordRejected(rejection_enum.SCHEMA_MISMATCH)
 
 
 def _expand_path(value: str | Path, flag: str) -> Path:
@@ -172,12 +211,12 @@ def _ingest(path: Path, goal_id: str, source: str) -> dict[str, Any]:
         lines = sys.stdin.read().splitlines()
     else:
         lines = _expand_path(source, "--input").read_text(encoding="utf-8").splitlines()
-    parsed, malformed = parse_ndjson_lines(lines)
+    parsed, malformed = _lazy("parse_ndjson_lines")(lines)
     accepted_records: list[dict[str, Any]] = []
     accepted_by_kind = {"envelope": 0, "stats": 0}
     rejected_by_reason: dict[str, int] = {}
 
-    def reject(reason: EnvelopeRejection) -> None:
+    def reject(reason: Any) -> None:
         rejected_by_reason[reason.value] = rejected_by_reason.get(reason.value, 0) + 1
 
     for record in parsed:
@@ -190,23 +229,25 @@ def _ingest(path: Path, goal_id: str, source: str) -> dict[str, Any]:
         accepted_by_kind[accepted.kind] += 1
 
     if malformed:
-        rejected_by_reason[EnvelopeRejection.SCHEMA_MISMATCH.value] = (
-            rejected_by_reason.get(EnvelopeRejection.SCHEMA_MISMATCH.value, 0)
+        schema_mismatch = _lazy("EnvelopeRejection").SCHEMA_MISMATCH.value
+        rejected_by_reason[schema_mismatch] = (
+            rejected_by_reason.get(schema_mismatch, 0)
             + malformed
         )
-    appended = append_ledger_records(path, accepted_records)
+    append_records = _lazy("append_ledger_records")
+    appended = append_records(path, accepted_records)
     rejected_event_count = sum(rejected_by_reason.values())
     gate_recorded = rejected_event_count > 0
     if gate_recorded:
         # The gate record is intentionally not an observer schema. The ledger
         # reader retains it as a durable invalid-record reason instead of
         # silently forgetting input that the ingest boundary refused.
-        appended += append_ledger_records(
+        appended += append_records(
             path,
             [
                 {
                     "schema_version": INGEST_VIOLATION_SCHEMA_VERSION,
-                    "capability_id": CAPABILITY_ID,
+                    "capability_id": _lazy("CAPABILITY_ID"),
                     "goal_id": goal_id,
                     "emitted_at": _now(),
                     "malformed_line_count": malformed,
@@ -219,7 +260,7 @@ def _ingest(path: Path, goal_id: str, source: str) -> dict[str, Any]:
         "ok": True,
         "command": "ingest",
         "goal_id": goal_id,
-        "ledger_ref": ledger_ref(goal_id),
+        "ledger_ref": _lazy("ledger_ref")(goal_id),
         "appended_record_count": appended,
         "accepted_envelope_count": accepted_by_kind["envelope"],
         "passthrough_stats_count": accepted_by_kind["stats"],
@@ -243,7 +284,7 @@ def _resolve_diagnostics_runtime_root(
         if not str(runtime_root_arg).strip():
             raise ValueError("--runtime-root must be a non-empty path")
         try:
-            return resolve_runtime_root(
+            return _lazy("resolve_runtime_root")(
                 {}, runtime_root_arg, registry_path=registry_path
             )
         except RuntimeError as exc:
@@ -251,8 +292,8 @@ def _resolve_diagnostics_runtime_root(
                 f"--runtime-root could not expand home directory: {exc}"
             ) from exc
     try:
-        return resolve_runtime_root(
-            load_registry(registry_path),
+        return _lazy("resolve_runtime_root")(
+            _lazy("load_registry")(registry_path),
             None,
             registry_path=registry_path,
         )
@@ -276,12 +317,12 @@ def handle_reliability_diagnostics_command(
     try:
         runtime_root = _resolve_diagnostics_runtime_root(registry_path, runtime_root_arg)
         command = args.reliability_diagnostics_command
-        path = resolve_ledger_path(runtime_root, goal_id, for_write=command == "ingest")
+        path = _lazy("resolve_ledger_path")(runtime_root, goal_id, for_write=command == "ingest")
         if command == "ingest":
             payload = _ingest(path, goal_id, str(args.input))
         else:
-            records, malformed = read_ledger_records(path)
-            reading = read_ledger(
+            records, malformed = _lazy("read_ledger_records")(path)
+            reading = _lazy("read_ledger")(
                 records, goal_id=goal_id, malformed_line_count=malformed
             )
             payload = {
@@ -291,23 +332,23 @@ def handle_reliability_diagnostics_command(
                 "ledger_ref": path.relative_to(runtime_root.expanduser()).as_posix(),
             }
             if command == "receipt":
-                payload["receipt"] = build_integrity_receipt(reading)
+                payload["receipt"] = _lazy("build_integrity_receipt")(reading)
             else:
                 expected_binding = None
                 if args.expected_binding is not None:
                     expected_binding = json.loads(args.expected_binding)
                     if not isinstance(expected_binding, dict):
                         raise ValueError("expected_binding must be a JSON object")
-                payload["projection"] = build_diagnostic_projection(
+                payload["projection"] = _lazy("build_diagnostic_projection")(
                     reading,
                     as_of=args.as_of,
                     expected_binding=expected_binding,
                     max_observation_age_ms=args.max_observation_age_ms,
                 )
                 if args.with_receipt:
-                    payload["receipt"] = build_integrity_receipt(reading)
+                    payload["receipt"] = _lazy("build_integrity_receipt")(reading)
     except (OSError, ValueError) as exc:
-        print(f"error: {CAPABILITY_ID}: {exc}", file=sys.stderr)
+        print(f"error: {_lazy('CAPABILITY_ID')}: {exc}", file=sys.stderr)
         return 2
     print_payload(payload, output_format(args), _render)
     return 0

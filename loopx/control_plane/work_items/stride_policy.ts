@@ -382,7 +382,7 @@ type ReviewFollowthrough = {
   todoIdsByRef: Map<string, Set<string>>;
 };
 
-function reviewFollowthrough(context: JsonObject): ReviewFollowthrough {
+function reviewFollowthrough(context: JsonObject, continuingTodo?: unknown): ReviewFollowthrough {
   const follow = jsonObject(context.decision_followthrough);
   const previous = jsonObject(follow?.previous_decision);
   const ordinary = jsonObject(follow?.ordinary_work);
@@ -396,8 +396,24 @@ function reviewFollowthrough(context: JsonObject): ReviewFollowthrough {
     ...(Array.isArray(retention?.todo_ids)
       ? retention.todo_ids.filter((todo): todo is string => typeof todo === "string" && todo.trim().length > 0) : []),
   ]);
+  // A change of route may explicitly assign the comparison to a different Todo.
+  if (typeof previous?.todo_id === "string" && jsonObject(previous.path_delta)?.outcome === "replan" &&
+      Array.isArray(follow?.planned_work)) {
+    for (const item of follow.planned_work) {
+      const todo = jsonObject(item)?.todo_id;
+      if (typeof todo === "string") retainedTodoIds.add(todo);
+    }
+  }
   const observedTodoIds = new Set<string>(Array.isArray(retention?.observed_todo_ids)
     ? retention.observed_todo_ids.filter((todo): todo is string => typeof todo === "string" && todo.trim().length > 0) : []);
+  // A retained binding without observations may report unknown. A sibling's
+  // work must neither force a claim nor serve as its only support.
+  if (typeof continuingTodo === "string" && continuingTodo === previous?.todo_id &&
+      Array.isArray(retention?.todo_ids) && retention.todo_ids.includes(continuingTodo) &&
+      !observedTodoIds.has(continuingTodo)) {
+    retainedTodoIds.clear();
+    retainedTodoIds.add(continuingTodo);
+  }
   const todoIdsByRef = new Map<string, Set<string>>();
   for (const row of rows) {
     if (typeof row.evidence_ref !== "string" || typeof row.todo_id !== "string") continue;
@@ -409,7 +425,8 @@ function reviewFollowthrough(context: JsonObject): ReviewFollowthrough {
 }
 
 /** Context binding checks shape and declared provenance, never truth of Agent claims. */
-export function strideReviewMismatch(decision: JsonObject, context: JsonObject, sourceReview?: unknown, todoDelta?: unknown): string | null {
+export function strideReviewMismatch(decision: JsonObject, context: JsonObject, sourceReview?: unknown, todoDelta?: unknown,
+  continuingTodo?: unknown): string | null {
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = follow?.previous_decision as JsonObject | undefined;
   const review = decision.previous_review as JsonObject | undefined;
@@ -417,7 +434,7 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
   if (!previous && review) return "A previous decision review cannot claim an undelivered decision.";
   if (previous && review) {
     const rows = (value: unknown): JsonObject[] => Array.isArray(value) ? value as JsonObject[] : [];
-    const followthrough = reviewFollowthrough(context);
+    const followthrough = reviewFollowthrough(context, continuingTodo);
     const {retainedTodoIds, observedTodoIds, todoIdsByRef: followthroughTodoIds} = followthrough;
     const relevantFollowthrough = (row: JsonObject): boolean => retainedTodoIds.size === 0 ||
       typeof row.todo_id === "string" && retainedTodoIds.has(row.todo_id);
@@ -434,7 +451,6 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
       ...(Array.isArray(work.ordinary_evidence_refs) ? work.ordinary_evidence_refs : []),
     ]));
     let hasDeclaredWork = planned.length > 0;
-    let sourceReplayHasTodoScope = false;
     if (sourceReview !== undefined) {
       const source = requireJsonObject(sourceReview, "stride review evidence");
       if (source.previous_decision_ref !== previous.evidence_ref || typeof source.has_declared_work !== "boolean"
@@ -442,28 +458,28 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
         return "Previous-decision evidence must be replayed against the current scoped source.";
       }
       hasDeclaredWork = source.has_declared_work;
-      allowed.clear(); subsequent.clear(); linked.clear();
+      allowed.clear(); subsequent.clear(); linked.clear(); followthroughTodoIds.clear();
       for (const [index, value] of source.citations.entries()) {
         const row = requireJsonObject(value, "stride review citation");
         if (row.evidence_ref !== cited[index] || typeof row.available !== "boolean"
           || typeof row.subsequent !== "boolean" || typeof row.declared_work !== "boolean"
-          || row.declared_work && !row.subsequent || row.subsequent && !row.available) {
+          || !Array.isArray(row.linked_todo_ids) || row.linked_todo_ids.some(id => typeof id !== "string")
+          || row.declared_work && !row.linked_todo_ids.length || row.linked_todo_ids.length && !row.subsequent
+          || row.subsequent && !row.available) {
           return "Previous-decision evidence replay is inconsistent.";
         }
         if (row.available) allowed.add(row.evidence_ref);
         if (row.subsequent) subsequent.add(row.evidence_ref);
         if (row.declared_work) linked.add(row.evidence_ref);
-        if (Array.isArray(row.linked_todo_ids)) {
-          sourceReplayHasTodoScope = true;
-          followthroughTodoIds.set(row.evidence_ref,
-            new Set(row.linked_todo_ids.filter((todo): todo is string => typeof todo === "string")));
-        }
+        followthroughTodoIds.set(row.evidence_ref, new Set(row.linked_todo_ids));
       }
     }
     if (cited.some(ref => !allowed.has(ref))) return "Previous-decision claims cite an undelivered or unavailable evidence reference.";
+    // Replay can resolve explicitly replanned targets beyond the planned_work display limit.
+    const replanned = jsonObject(previous.path_delta)?.outcome === "replan";
     const citesRelevantSubsequent = cited.some(ref => subsequent.has(ref) &&
-      (retainedTodoIds.size === 0 || [...(followthroughTodoIds.get(ref) ?? [])].some(todo => retainedTodoIds.has(todo)) ||
-        sourceReview !== undefined && !sourceReplayHasTodoScope));
+      (retainedTodoIds.size === 0 || (replanned && linked.has(ref)) ||
+        [...(followthroughTodoIds.get(ref) ?? [])].some(todo => retainedTodoIds.has(todo))));
     if (cited.length > 0 && retainedTodoIds.size > 0 && !citesRelevantSubsequent) {
       return "Previous-decision review evidence must resolve to subsequent work on the bound Todo; omit evidence_refs when no such history exists, or cite its canonical decision_followthrough evidence_ref.";
     }
@@ -534,9 +550,13 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   if (context.stride_strategy !== undefined) normalizeStrideStrategy(context.stride_strategy);
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = (follow?.previous_decision as JsonObject | undefined)?.evidence_ref ?? null;
-  const followthrough = reviewFollowthrough(context);
+  const boundTodo = jsonObject(follow?.previous_decision)?.todo_id;
+  const followthrough = reviewFollowthrough(context, boundTodo);
+  const prioritizeBound = typeof boundTodo === "string" && followthrough.observedTodoIds.has(boundTodo);
   const reviewEvidenceRefs = followthrough.rows
     .filter(row => followthrough.retainedTodoIds.size === 0 || followthrough.retainedTodoIds.has(String(row.todo_id)))
+    // Put the original binding ahead of sibling results before applying the citation cap.
+    .sort((a, b) => prioritizeBound ? Number(b.todo_id === boundTodo) - Number(a.todo_id === boundTodo) : 0)
     .map(row => typeof row.evidence_ref === "string" ? row.evidence_ref : null)
     .filter((ref): ref is string => ref !== null)
     .slice(0, STRIDE_REVIEW_REFERENCE_LIMIT);
@@ -546,14 +566,26 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     return goal !== null && goal.resolution === undefined ? [goal] : [];
   }) : [];
   const hasMeasuredQuestion = openMetaGoals.some(goal => jsonObject(goal.measurement_basis)?.verification != null);
+  // Compact and full writebacks must carry the same testable contrast even
+  // when the next worker sees only the plan. Examples never gate a decision.
+  const contrast = context.work_comparison ? {
+    scope: "Compare methods on the same pair: vary one fact so the new case should change and the control should hold.",
+    minimum_evidence: "Target path reached, both outcomes per method and cost. Propose missing coverage. Unrun cases stay unknown.",
+  } : undefined;
+  const cost_bound = "Bound all implementation and validation costs.";
+  const nextProbe = contrast ? {...contrast,
+    prediction: "The shortcut misses the new case or breaks the control.",
+    adoption_criterion: "Prefer the simplest method that fixes the miss and preserves the control within budget.", cost_bound,
+  } : {scope: "One complete decision-relevant check.", prediction: "Distinguish the remaining explanations.",
+    adoption_criterion: "Applicable evidence supports the next slice.", cost_bound,
+    minimum_evidence: "Verified outcome, relevant failure evidence and attributable cost."};
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
       work_slice: {plan: "Complete the work and checks for the adoption decision.", reason: "Resolve adoption uncertainty before expanding."},
       route_distance: {plan: "Vary only the unresolved assumption in the current method.", reason: "Evidence leaves the replacement route uncertain."},
       validation_scope: {plan: "Verify the disputed outcome and failure case under the same constraints.", reason: "Obtain new independent evidence."}},
-    next_probe: {scope: "One complete decision-relevant check.", prediction: "Distinguish the remaining explanations.",
-      adoption_criterion: "Applicable evidence supports the next slice.", cost_bound: "Bound all implementation and validation costs.", minimum_evidence: "Verified outcome, relevant failure evidence and attributable cost."}};
+    next_probe: nextProbe};
   if (previous) example.previous_review = {reference_decision_ref: previous,
     adoption: "unknown", information_gain: reviewEvidenceRefs.length ? "new_evidence" : "unknown", goal_gain: "unknown",
     evidence_refs: reviewEvidenceRefs, lesson: reviewEvidenceRefs.length
@@ -567,7 +599,7 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
       work_slice: "Complete bounded slice and checks.",
       route_distance: "Vary unresolved assumption only.",
       validation_scope: "Verify outcome and failure case."},
-    next_probe: {scope: "One decisive check.", minimum_evidence: "Verified outcome and failure evidence."}};
+    next_probe: contrast ?? {scope: "One decisive check.", minimum_evidence: "Verified outcome and failure evidence."}};
   if (previous) compactExample.previous_review = example.previous_review;
   if (basis) compactExample.explore_review = example.explore_review;
   const compactRequiredFields = ["schema_version", "reference_context_id", "reference_obligation_id",

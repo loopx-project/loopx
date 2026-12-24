@@ -118,9 +118,13 @@ json.dump(dict(schema_version="loopx_turn_result_v0", turn_key=request["turn_key
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("due", ["2001", "2099"], ids=["overdue", "future"])
+@pytest.mark.parametrize(("due", "checked"), [
+    pytest.param("2001", "", id="overdue"),
+    pytest.param("2001", "last_checked_at=2000-12-31T23%3A59%3A59Z ", id="previous-cycle"),
+    pytest.param("2099", "", id="future"),
+])
 def test_peer_watch_survives_managed_summary_offload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, due: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, due: str, checked: str,
 ) -> None:
     import shlex
 
@@ -140,7 +144,7 @@ def test_peer_watch_survives_managed_summary_offload(
         "- [ ] [P2] Check input.",
         "  <!-- loopx:todo todo_id=todo_peer_watch status=open claimed_by=observer "
         "task_class=continuous_monitor action_kind=monitor target_key=source watch_only=true "
-        f"next_due_at={due}-01-01T00%3A00%3A00Z priority=P2 -->",
+        f"{checked}next_due_at={due}-01-01T00%3A00%3A00Z priority=P2 -->",
     ))
     config = json.loads(registry.read_text(encoding="utf-8"))
     config["goals"][0]["coordination"]["registered_agents"].append("observer")

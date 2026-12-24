@@ -178,6 +178,8 @@ class ClaudeCodeAdapter:
     _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
+    idle_timeout_sec: float | None = None
+    hard_timeout_sec: float | None = None
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
 
     @property
@@ -199,6 +201,8 @@ class ClaudeCodeAdapter:
         context_summary: str = "",
         model: str | None = None,
         oar_client: OarSessionClient | None = None,
+        idle_timeout_sec: float | None = None,
+        hard_timeout_sec: float | None = None,
     ) -> "ClaudeCodeAdapter":
         resolved = claude_bin if Path(claude_bin).is_absolute() and Path(claude_bin).exists() else shutil.which(claude_bin)
         if not resolved:
@@ -217,6 +221,7 @@ class ClaudeCodeAdapter:
             model=model,
             resumed=bool(resume_thread_id),
             oar_client=oar_client,
+            idle_timeout_sec=idle_timeout_sec, hard_timeout_sec=hard_timeout_sec,
         )
 
     def capabilities(self) -> dict[str, Any]:
@@ -330,7 +335,7 @@ class ClaudeCodeAdapter:
                     client, session_key, lambda: {"sessionKey": session_key, "input": prompt_text,
                                                   **({"images": images} if images else {})},
                     on_event=on_stream_event,
-                    timeout=600.0,
+                    timeout=self.hard_timeout_sec, idle_timeout=self.idle_timeout_sec,
                 )
             except OarHostError as exc:
                 terminal = (

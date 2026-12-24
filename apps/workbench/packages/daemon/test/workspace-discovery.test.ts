@@ -68,7 +68,10 @@ test('overlapping admissions keep their own roots and release them when the oper
   const release = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   let detached: Promise<string[]> | undefined;
+  const outside = dirs.rootsRevision;
+  assert.ok(outside);
   const first = dirs.withCurrentRoots(async () => {
+    assert.equal(dirs.rootsRevision, undefined, 'a private grant must not seed shared idle state');
     assert.ok(isWithinWorkdirs(project, dirs.all()));
     detached = finish.promise.then(() => dirs.roots());
     started.resolve();
@@ -76,6 +79,7 @@ test('overlapping admissions keep their own roots and release them when the oper
     assert.deepEqual(dirs.roots(), [fixed, project]);
   });
   await started.promise;
+  assert.equal(dirs.rootsRevision, outside);
   grants = [];
   await dirs.withCurrentRoots(async () => {
     assert.deepEqual(dirs.roots(), [fixed]);
