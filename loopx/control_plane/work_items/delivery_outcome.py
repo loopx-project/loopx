@@ -205,6 +205,7 @@ def explain_turn_scoped_settlement_gap(
         if normalize_progress_identifier(observation.get("work_item_id")) != expected_work_item:
             return (
                 "the blocked observation must carry the settlement work item; "
+                f"expected={expected_work_item}, "
                 f"work_item_id={observation.get('work_item_id') or 'missing'}"
             )
     return TURN_SCOPED_SETTLEMENT_GAP_FALLBACK

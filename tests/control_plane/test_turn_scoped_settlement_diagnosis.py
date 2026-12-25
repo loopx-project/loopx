@@ -99,6 +99,17 @@ def test_gap_diagnosis_names_the_ambiguous_settlement_identity():
     assert "--todo-id or --replan-obligation-id" in message
 
 
+def test_gap_diagnosis_names_expected_replan_obligation_when_todo_id_supplied():
+    message = explain_turn_scoped_settlement_gap(
+        "outcome_gap",
+        _blocked_observation(work_item_id=WORK_ITEM_ID),
+        replan_obligation_id="replan-owed-settlement",
+    )
+    assert message is not None
+    assert "expected=replan-owed-settlement" in message
+    assert f"work_item_id={WORK_ITEM_ID}" in message
+
+
 def _settlement_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     project = tmp_path / "project"
     state = project / ".codex" / "goals" / GOAL_ID / "ACTIVE_GOAL_STATE.md"
