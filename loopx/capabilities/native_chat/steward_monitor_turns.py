@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager
 from itertools import count
 from pathlib import Path
 import time
-from typing import Literal, NoReturn, Protocol, overload
+from typing import NoReturn, Protocol
 
 from ...chat.store import ChatSessionStore, _atomic_write_json
 from ...control_plane.runtime.time import timestamp_age_at_least
@@ -48,163 +48,35 @@ ADVANCEMENT_QUOTA_RETRY_PREFIX = ".quota-retry."
 class StewardTodoRecord(dict[str, object]):
     """Typed dict container for Steward monitor and follow-up Todo items."""
 
-    @overload
-    def __getitem__(
-        self,
-        key: Literal[
-            "todo_id",
-            "target_key",
-            "next_due_at",
-            "status",
-            "created_at",
-            "updated_at",
-            "note",
-            "task_class",
-            "claimed_by",
-            "priority",
-        ],
-        /,
-    ) -> str: ...
-
-    @overload
-    def __getitem__(self, key: str, /) -> object: ...
-
-    def __getitem__(self, key: str, /) -> object:
-        return super().__getitem__(key)
-
-    @overload
-    def get(
-        self,
-        key: Literal[
-            "todo_id",
-            "target_key",
-            "next_due_at",
-            "status",
-            "created_at",
-            "updated_at",
-            "note",
-            "task_class",
-            "claimed_by",
-            "priority",
-            "result_hash",
-            "text",
-            "task_repository",
-            "cadence",
-            "action_kind",
-        ],
-        default: str | None = None,
-        /,
-    ) -> str | None: ...
-
-    @overload
-    def get(
-        self, key: Literal["resume_ready"], default: bool | None = None, /
-    ) -> bool | None: ...
-
-    @overload
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-    def get(self, key: str, default: object = None, /) -> object:
-        return super().get(key, default)
-
 
 class StewardTurnRecord(dict[str, object]):
     """Typed dict container for persisted Steward Chat turn records."""
 
-    @overload
-    def __getitem__(self, key: Literal["session_id", "turn_id"], /) -> str: ...
-
-    @overload
-    def __getitem__(self, key: str, /) -> object: ...
-
-    def __getitem__(self, key: str, /) -> object:
-        return super().__getitem__(key)
-
-    @overload
-    def get(
-        self,
-        key: Literal["loopx_request", "response"],
-        default: dict[str, object] | None = None,
-        /,
-    ) -> dict[str, object] | None: ...
-
-    @overload
-    def get(
-        self,
-        key: Literal["status", "error_code", "error", "completed_at"],
-        default: str | None = None,
-        /,
-    ) -> str | None: ...
-
-    @overload
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-    def get(self, key: str, default: object = None, /) -> object:
-        return super().get(key, default)
-
 
 class StewardSessionStoreProtocol(Protocol):
-    def _locked_session_path(
-        self, session_id: str, operation: str
-    ) -> AbstractContextManager[Path]: ...
-
+    def _locked_session_path(self, session_id: str, operation: str) -> AbstractContextManager[Path]: ...
     def create_session(
-        self,
-        *,
-        goal_id: str | None,
-        agent_id: str,
-        adapter_kind: str,
-        upstream_thread_id: str,
-        channel_id: str | None = None,
-        session_id: str | None = None,
-        executor_endpoint_id: str | None = None,
-        steward_context: None = None,
+        self, *, goal_id: str | None, agent_id: str, adapter_kind: str, upstream_thread_id: str,
+        channel_id: str | None = None, session_id: str | None = None,
+        executor_endpoint_id: str | None = None, steward_context: None = None,
     ) -> object: ...
-
     def load_session(self, session_id: str) -> Mapping[str, object] | None: ...
-
-    def turn_for_client(
-        self, session_id: str, client_turn_id: str
-    ) -> Mapping[str, object] | None: ...
-
-    def load_turn(
-        self, session_id: str, turn_id: str
-    ) -> Mapping[str, object] | None: ...
-
+    def turn_for_client(self, session_id: str, client_turn_id: str) -> Mapping[str, object] | None: ...
+    def load_turn(self, session_id: str, turn_id: str) -> Mapping[str, object] | None: ...
     def queued_turns(self, session_id: str) -> Sequence[Mapping[str, object]]: ...
-
     def list_sessions(self) -> Sequence[Mapping[str, object]]: ...
-
-    def append_event(
-        self,
-        session_id: str,
-        turn_id: str,
-        *,
-        kind: str,
-        payload: dict[str, object],
-    ) -> object: ...
+    def append_event(self, session_id: str, turn_id: str, *, kind: str, payload: dict[str, object]) -> object: ...
 
 
 class StewardBindingsProtocol(Protocol):
     path: Path
-
     def resolve(
-        self,
-        *,
-        binding_id: str,
-        session: dict[str, object],
-        include_observation: bool,
-        origin: str,
-        source_ref: object,
-        sender_ref: object,
-        private_human_message: bool,
-        session_context: object,
+        self, *, binding_id: str, session: dict[str, object], include_observation: bool,
+        origin: str, source_ref: object, sender_ref: object,
+        private_human_message: bool, session_context: object,
     ) -> dict[str, object]: ...
-
     def read(self) -> Mapping[str, object]: ...
-
     def _core(self, command: str, payload: dict[str, object]) -> dict[str, object]: ...
-
     def steward_scope(self, session: dict[str, object]) -> list[str] | None: ...
 
 
@@ -223,80 +95,40 @@ class StewardControllerProtocol(Protocol):
     lock: AbstractContextManager[object]
     closed: StewardClosedSignalProtocol
     project_contexts: StewardProjectContextsProtocol
-
     def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None: ...
 
 
 class StewardHostProtocol(Protocol):
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
-
     def _admit(
-        self,
-        request: dict[str, object],
-        *,
-        turn: dict[str, object] | None = None,
+        self, request: dict[str, object], *, turn: dict[str, object] | None = None,
         observed: dict[str, object] | None = None,
     ) -> Mapping[str, object]: ...
 
 
 class StewardMonitorProtocol(Protocol):
     def todos(self, actor: Mapping[str, object]) -> list[StewardTodoRecord]: ...
-
-    def due_monitors(
-        self,
-        actor: Mapping[str, object],
-        *,
-        todos: Sequence[StewardTodoRecord] | None = None,
-    ) -> list[StewardTodoRecord]: ...
-
-    def runnable_advancement_todos(
-        self,
-        actor: Mapping[str, object],
-        *,
-        todos: Sequence[StewardTodoRecord] | None = None,
-    ) -> list[StewardTodoRecord]: ...
+    def due_monitors(self, actor: Mapping[str, object], *, todos: Sequence[StewardTodoRecord] | None = None) -> list[StewardTodoRecord]: ...
+    def runnable_advancement_todos(self, actor: Mapping[str, object], *, todos: Sequence[StewardTodoRecord] | None = None) -> list[StewardTodoRecord]: ...
 
 
-class StewardReadTodosFn(Protocol):
-    def __call__(self, actor: Mapping[str, object]) -> list[StewardTodoRecord]: ...
+StewardReadTodosFn = Callable[[Mapping[str, object]], list[StewardTodoRecord]]
+StewardReleaseLeaseFn = Callable[[Mapping[str, object], Mapping[str, object], Mapping[str, object]], None]
+StewardNativeCommandFn = Callable[[StewardControllerProtocol, list[str]], dict[str, object]]
 
 
 class StewardAcquireLeaseFn(Protocol):
     def __call__(
-        self,
-        actor: Mapping[str, object],
-        todo: Mapping[str, object],
-        key: str,
-        *,
-        expected_version: int | None = None,
-    ) -> dict[str, object]: ...
-
-
-class StewardReleaseLeaseFn(Protocol):
-    def __call__(
-        self,
-        actor: Mapping[str, object],
-        todo: Mapping[str, object],
-        lease: Mapping[str, object],
-    ) -> None: ...
-
-
-class StewardNativeCommandFn(Protocol):
-    def __call__(
-        self, controller: StewardControllerProtocol, argv: list[str]
+        self, actor: Mapping[str, object], todo: Mapping[str, object], key: str, *, expected_version: int | None = None,
     ) -> dict[str, object]: ...
 
 
 def _coerce_turn_record(raw: Mapping[str, object] | None) -> StewardTurnRecord | None:
-    if not isinstance(raw, Mapping):
-        return None
-    return StewardTurnRecord({str(k): v for k, v in raw.items()})
+    return StewardTurnRecord({str(k): v for k, v in raw.items()}) if isinstance(raw, Mapping) else None
 
 
 def _coerce_dict(raw: object) -> dict[str, object]:
-    if not isinstance(raw, Mapping):
-        return {}
-    return {str(k): v for k, v in raw.items()}
+    return {str(k): v for k, v in raw.items()} if isinstance(raw, Mapping) else {}
 
 
 def lookup_steward_monitor_turn(
