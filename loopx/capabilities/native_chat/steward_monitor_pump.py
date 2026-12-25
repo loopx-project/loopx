@@ -349,12 +349,14 @@ def wake_managed_continuation(
         cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
         cache.pop("session." + session_id, None)
         cache.pop("stagger." + session_id, None)
+        _ensure_dict_cache(controller, "_steward_monitor_idle_streak").pop(session_id, None)
         if callable(notify := getattr(controller, "_steward_monitor_pump_notify", None)):
             notify()
 
 
 def clear_steward_monitor_check_hints(controller: StewardControllerProtocol, owner_key: str) -> None:
     """Reset ephemeral pump throttle and failure-backoff hints for one owner."""
+    _ensure_dict_cache(controller, "_steward_monitor_idle_streak").pop(owner_key, None)
     exact_keys = {
         owner_key, f"session.{owner_key}", f"stagger.{owner_key}",
         *(_failure_key(lane, owner_key) for lane in ("binding", "report", "continuation.session", *_SESSION_FAILURE_LANES)),
@@ -599,17 +601,32 @@ def _process_managed_session(
     elif enrolled:
         from .managed_goal_continuation import advance_idle_session, continuation_status, record_check
 
+        idle_streaks: dict[str, int] = _ensure_dict_cache(controller, "_steward_monitor_idle_streak")
         cache.pop(deferred, None)
         try:
             accepted = advance_idle_session(service, request["actor"], cancelled=cancelled)
             wctx.clear(goal_fail_key)
             if accepted is not None:
+                idle_streaks.pop(session_id, None)
                 launching.add(launch_resource(controller.store, session))
                 record_check(controller, session_id, "submitted")
                 changed.append(_coerce_dict(accepted))
                 return
-            if continuation_status(controller, session)["state"] == "eligible":
+            status = continuation_status(controller, session)
+            state = status.get("state")
+            if state == "eligible":
                 record_check(controller, session_id, "no_new_work")
+                state = "no_new_work"
+            if state == "scheduled" and isinstance(status.get("next_eligible_at_ms"), int):
+                idle_streaks.pop(session_id, None)
+                remaining_s = (status["next_eligible_at_ms"] / 1000.0) - datetime.now(timezone.utc).timestamp()
+                if remaining_s > _DEFAULT_POLL_INTERVAL_SECONDS:
+                    cache[key] = max(cache.get(key, 0.0), time.monotonic() + min(600.0, remaining_s))
+            elif state in {"retained_wait", "no_new_work", "blocked", "waiting"}:
+                streak = idle_streaks.get(session_id, 0) + 1
+                idle_streaks[session_id] = streak
+                backoff_s = min(300.0, _DEFAULT_POLL_INTERVAL_SECONDS * (1 << min(3, streak - 1)))
+                cache[key] = max(cache.get(key, 0.0), time.monotonic() + backoff_s)
         except ManagedContinuationPaused:
             # Preserve the owner's pause or subsequent resume without adding a failure backoff.
             pass
