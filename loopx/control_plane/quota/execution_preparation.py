@@ -31,6 +31,9 @@ from ..work_items.action_selection_contract import (
     action_portfolio_requires_explicit_selection,
 )
 from ..work_items.task_lease import lease_is_active
+from .quota_regular_file_io import read_regular_file_bytes
+
+_MAX_REGISTRY_BYTES = 16 * 1024 * 1024
 
 if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback, SettlementIdentity
@@ -262,7 +265,12 @@ def _run_administrative_closeout_commit(
             targets = [shadow_maintenance_lock_target(root, goal_id), root / "goals" / goal_id / "rollout-event-log.jsonl"]
             for target in targets:
                 locks.enter_context(exclusive_cross_runtime_file_lock(target, timeout_seconds=0, operation=operation))
-            raw = reg_path.read_bytes()
+            raw = read_regular_file_bytes(
+                reg_path,
+                max_bytes=_MAX_REGISTRY_BYTES,
+                label="administrative closeout registry",
+                allow_hard_links=True,
+            )
             witnesses = [cross_runtime_lock_witness(target) for target in targets]
             lifetime_sources: list[dict[str, Any]] = []
             if source_admission is None:
@@ -271,7 +279,13 @@ def _run_administrative_closeout_commit(
                 upstream = admission.legacy_source_admission
                 while upstream is not None:
                     src_path = upstream.registry_path
-                    lifetime_sources.append({"path": str(src_path), "sha256": hashlib.sha256(src_path.read_bytes()).hexdigest(),
+                    src_bytes = read_regular_file_bytes(
+                        src_path.expanduser().resolve(),
+                        max_bytes=_MAX_REGISTRY_BYTES,
+                        label="legacy lifetime registry",
+                        allow_hard_links=True,
+                    )
+                    lifetime_sources.append({"path": str(src_path), "sha256": hashlib.sha256(src_bytes).hexdigest(),
                                              "payload": load_project_registry(src_path)})
                     witnesses.append(cross_runtime_lock_witness(src_path))
                     upstream = upstream.legacy_source_admission
