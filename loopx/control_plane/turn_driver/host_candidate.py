@@ -1135,6 +1135,19 @@ def _bound_evidence_chunks(
     return bounded
 
 
+def _pin_turn_evidence(
+    fields: dict[str, list[str]], turn_key: str, resolve: Callable[[], Path | None] | None,
+) -> str | None:
+    if not fields or resolve is None or (root := resolve()) is None:
+        return None
+    from .decision_capture import capture_context_recovery
+
+    digest = capture_context_recovery(
+        {"turn_key": turn_key, "evidence": fields}, runtime_root=root, index_and_select=False,
+    ).get("sha256")
+    return digest if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest) else None
+
+
 def normalize_turn_evidence_candidate(
     candidate: Mapping[str, object], *, turn_key: str = "",
     runtime_root_resolver: Callable[[], Path | None] | None = None,
@@ -1142,6 +1155,24 @@ def normalize_turn_evidence_candidate(
     """Canonicalize fresh evidence before kernel validation. Never reinterpret receipts."""
     normalized = dict(candidate)
     kind = normalized.get("result_kind")
+    if (kind == "wait" and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key)
+            and normalized.get("turn_key", turn_key) == turn_key):
+        # A separate resumption condition can stand alone. Keep it intact and
+        # pin the complete explanation before replacing any optional prose.
+        from ...authority import validate_public_safe_text
+
+        summary, action = normalized.get("summary"), normalized.get("next_action")
+        if (isinstance(summary, str) and len(summary.strip()) > TEXT_LIMITS["summary"]
+                and isinstance(action, str) and 0 < len(action.strip()) <= TEXT_LIMITS["next_action"]):
+            try:
+                validate_public_safe_text("host_result.summary", summary)
+                validate_public_safe_text("host_result.next_action", action)
+            except ValueError:
+                return normalized
+            digest = _pin_turn_evidence({"summary": [summary]}, turn_key, runtime_root_resolver)
+            if digest:
+                normalized["summary"] = f"sha256:{digest}"
+        return normalized
     if not isinstance(kind, str) or (kind not in MATERIAL_KINDS and kind != "validated_completion"):
         return normalized
     prepared_by_field: dict[str, tuple[list[str], list[str]]] = {}
@@ -1157,15 +1188,7 @@ def normalize_turn_evidence_candidate(
             prepared_by_field[field] = prepared
             if len(prepared[1]) > max_items or sum(len(c) for c in prepared[1][:max_items]) > max_total_chars:
                 overflow_fields[field] = prepared[0]
-    recovery_sha256: str | None = None
-    if overflow_fields and runtime_root_resolver is not None and (runtime_root := runtime_root_resolver()) is not None:
-        from .decision_capture import capture_context_recovery
-
-        digest = capture_context_recovery(
-            {"turn_key": turn_key, "evidence": overflow_fields}, runtime_root=runtime_root, index_and_select=False,
-        ).get("sha256")
-        if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest):
-            recovery_sha256 = digest
+    recovery_sha256 = _pin_turn_evidence(overflow_fields, turn_key, runtime_root_resolver)
     for field, (_, chunks) in prepared_by_field.items():
         if field in overflow_fields and not recovery_sha256 and isinstance(normalized[field], str):
             continue  # Leave unpinned scalar overflow for strict kernel validation.

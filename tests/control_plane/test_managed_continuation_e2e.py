@@ -183,6 +183,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
         monkeypatch.setattr(turn_start, "attach_turn_start_effects", observe)
 
+    wait_detail = "The cart has no verified subtotal. " * 15 + "Do not submit the order."
     corrections = []
 
     def answer(adapter, prompt, sink, policy, **kwargs):
@@ -206,7 +207,13 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             ):
                 return {"message": json.dumps({"result_kind": "user_action_required", "classification": "missing_input",
                     "summary": "Coupon terms unavailable.", "next_action": "Supply the coupon terms."})}
-            if mode in ("all-waits", "single-after-wait") or waited and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
+            if mode == "all-waits":
+                answer = {"result_kind": "wait", "next_action": "Resume when a verified subtotal arrives."}
+                if sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
+                    assert "optional for wait" in prompt and "reason and resume condition" in prompt
+                    answer["summary"] = wait_detail
+                return {"message": json.dumps(answer)}
+            if mode == "single-after-wait" or waited and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
                 return {"message": json.dumps({"result_kind": "wait", "classification": "observation",
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
@@ -495,7 +502,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"]
         return
     if mode == "all-waits":
-        assert first_done["response"]["native_loopx"]["result_kind"] == "wait"
+        stop = first_done["response"]["native_loopx"]
+        assert (stop["status"], stop["result_kind"], stop["quota_slot_spend_count"]) == ("stopped", "wait", 0)
+        captures = [json.loads(path.read_bytes()) for path in (runtime / "context-delivery").glob("recovery-*/required-context.json")]
+        assert [x["evidence"]["summary"] for x in captures if x.get("turn_key") == stop["receipt"]["turn_key"]] == [[wait_detail]]
         for remaining in (2, 1):
             controller._steward_monitor_next_check.clear()
             next_turn, = pump_managed_session_monitors(controller)
