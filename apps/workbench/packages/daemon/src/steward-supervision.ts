@@ -1177,11 +1177,15 @@ export class StewardSupervisionService {
       );
   }
 
-  private isInternalThread(thread: ThreadView): boolean {
-    const routerId = this.opts.manager.personal.router.status().threadId;
+  private isInternalThread(
+    thread: ThreadView,
+    precomputed?: { routerId: string | null; summaryIds: ReadonlySet<string> },
+  ): boolean {
+    const routerId = precomputed ? precomputed.routerId : this.opts.manager.personal.router.status().threadId;
     if (routerId && thread.id === routerId) return true;
+    const summaryIds = precomputed ? precomputed.summaryIds : this.opts.store.summaryThreadIds();
+    if (summaryIds.has(thread.id)) return true;
     if (this.opts.store.isRouterThread(thread.id) || this.opts.store.isReviewThread(thread.id)) return true;
-    if (this.opts.store.summaryThreadIds().has(thread.id)) return true;
     return false;
   }
 
@@ -1908,9 +1912,13 @@ export class StewardSupervisionService {
     this.quiescentTickStamp = null;
     this.ticking = true;
     try {
+      const internalCtx = {
+        routerId: this.opts.manager.personal.router.status().threadId,
+        summaryIds: this.opts.store.summaryThreadIds(),
+      };
       const threads = this.opts.manager
         .listThreads({ archived: false })
-        .filter((t) => !this.isInternalThread(t) && !this.isGoalManagedThread(t));
+        .filter((t) => !this.isInternalThread(t, internalCtx) && !this.isGoalManagedThread(t));
       const threadMap = new Map(threads.map((t) => [t.id, t]));
 
       // 0. Reconcile server-persisted standing loop supervision intents before firing retries/scans.
