@@ -261,7 +261,15 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
       || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
         "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "selection_rejection",
         "turn_instance_id", "replayed", "turn_start_capability_hook_dispatch"].includes(k))
-      || !repeatableTurnStart(event, completed))
+      || !repeatableTurnStart(
+        event,
+        completed && (
+          (choice.host_invoked === false && effects.state_written)
+          || event.error_code === "action_selection_required"
+          || rejectedChoice
+          || event.turn_start_capability_hook_dispatch !== undefined
+        ),
+      ))
     return false;
   const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
   if (choice.host_invoked === false) {
