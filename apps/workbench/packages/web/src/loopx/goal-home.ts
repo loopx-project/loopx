@@ -251,7 +251,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       'draft', taskLabel, item.title);
   }
   if (!delivery) {
-    const check = data?.deliveryChecks?.find(row => row.source === 'core' && row.group !== 'other' && row.group !== 'completed');
+    const check = data?.deliveryChecks?.find(row => row.source === 'core' && row.group !== 'other' && row.group !== 'completed' && row.group !== 'deferred');
     if (check) {
       const action = check.group === 'failed' ? 'fix' : check.group === 'awaitingReview' ? 'verify' : 'follow';
       add('todo:' + check.id, t(`loopx.delivery.${action}`, check.title), taskLabel, 'tasks', taskLabel, check.title);

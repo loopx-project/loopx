@@ -4,7 +4,7 @@
  * / compact vertical causal spine (phone <640px) + structured actionable lanes
  * + collapsed completed pills. Zero LLM calls, pure CSS semantic tokens.
  */
-import { useContext, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useContext, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { isSafeHttpsUrl, type DeliveryCheck, type DeliveryCheckLink } from '../../../daemon/src/adapters/loopx/goal-progress';
 import { compileDeliveryGraph, type DeliveryGraphItem, type DeliveryGraphNode } from '../a2ui/delivery-graph';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
@@ -76,13 +76,19 @@ function statusLabelForItem(item: DeliveryGraphItem): string {
   return t(`loopx.delivery.status.${item.group}`);
 }
 
-function edgePath(from: DeliveryGraphNode, to: DeliveryGraphNode): string {
+function edgePath(from: DeliveryGraphNode, to: DeliveryGraphNode, y1Offset?: number, y2Offset?: number): string {
   const x1 = from.x + from.w;
-  const y1 = from.y + from.h / 2;
+  const y1 = y1Offset ?? (from.y + from.h / 2);
   const x2 = to.x - 4;
-  const y2 = to.y + to.h / 2;
+  const y2 = y2Offset ?? (to.y + to.h / 2);
   const dx = Math.max(20, (x2 - x1) * 0.5);
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+function escapeSelectorAttr(value: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, '\\$&');
 }
 
 function LinkChips({ links }: { links: DeliveryCheckLink[] }) {
@@ -136,7 +142,7 @@ function BlockingCard({ item, highlighted, onOpenFile }: {
   return <li
     className={`gd-card-row is-${item.group === 'failed' ? 'failed' : 'attention'}${highlighted ? ' is-selected' : ''}`}
     data-group={item.group}
-    data-item-id={item.id}
+    data-item-id={item.key}
   >
     <details className="gs-check-text gd-item-details">
       <summary className="gd-card-summary">
@@ -177,28 +183,30 @@ function PrChipRow({ item, highlighted, onOpenFile }: {
   return <li
     className={`gd-pr-row${highlighted ? ' is-selected' : ''}`}
     data-group={item.group}
-    data-item-id={item.id}
+    data-item-id={item.key}
   >
     <details className="gs-check-text gd-item-details">
       <summary className="gd-pr-summary">
-        <span className="gd-pr-chips">
-          {prLinks.map(link => (
-            <a
-              key={link.href}
-              className="gd-link-chip is-pr"
-              href={link.href}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={event => event.stopPropagation()}
-            >
-              <span>{link.label}</span>
-              <IconExternal size={11} />
-            </a>
-          ))}
+        <span className="gd-pr-main">
+          <span className="gd-pr-chips">
+            {prLinks.map(link => (
+              <a
+                key={link.href}
+                className="gd-link-chip is-pr"
+                href={link.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={event => event.stopPropagation()}
+              >
+                <span>{link.label}</span>
+                <IconExternal size={11} />
+              </a>
+            ))}
+          </span>
+          <span className="gd-pr-title">{item.title}</span>
+          {otherLinks.length > 0 && <LinkChips links={otherLinks} />}
+          <span className={`gd-status-dot is-${item.group}`}>{statusText}</span>
         </span>
-        <span className="gd-pr-title">{item.title}</span>
-        {otherLinks.length > 0 && <LinkChips links={otherLinks} />}
-        <span className={`gd-status-dot is-${item.group}`}>{statusText}</span>
         <IconChevron open size={15} />
       </summary>
       <ItemBody item={item} statusText={statusText} onOpenFile={onOpenFile} />
@@ -217,7 +225,7 @@ function DeferredRow({ item, highlighted, onOpenFile }: {
   return <li
     className={`gd-deferred-row${highlighted ? ' is-selected' : ''}`}
     data-group="deferred"
-    data-item-id={item.id}
+    data-item-id={item.key}
   >
     <details className="gs-check-text gd-item-details">
       <summary className="gd-deferred-summary">
@@ -255,7 +263,7 @@ function OtherRow({ item, highlighted, onOpenFile }: {
   return <li
     className={`gs-check gd-plain-row${highlighted ? ' is-selected' : ''}`}
     data-group={item.group}
-    data-item-id={item.id}
+    data-item-id={item.key}
   >
     <details className="gs-check-text gd-item-details">
       <summary>
@@ -281,6 +289,10 @@ function SpineBadgeIcon({ tone }: { tone: DeliveryGraphNode['tone'] }) {
 export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps) {
   const actions = useContext(GoalItemActions);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const rawUid = useId();
+  const markerPrefix = `gd-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const flowMarkerId = `${markerPrefix}-arrow-flow`;
+  const blockMarkerId = `${markerPrefix}-arrow-block`;
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [completedOpen, setCompletedOpen] = useState(false);
 
@@ -290,21 +302,66 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
   );
   const { counts, ratio, graph, spine } = model;
   const nodeById = useMemo(() => new Map(graph.nodes.map(node => [node.id, node])), [graph.nodes]);
-  const selectedNode = selectedNodeId ? nodeById.get(selectedNodeId) ?? null : null;
+  const activeSelectedNodeId = selectedNodeId && nodeById.has(selectedNodeId) ? selectedNodeId : null;
+  const selectedNode = activeSelectedNodeId ? nodeById.get(activeSelectedNodeId) ?? null : null;
   const highlightedIds = useMemo(
     () => new Set(selectedNode?.itemIds ?? []),
     [selectedNode],
   );
 
+  const edgeEndpoints = useMemo(() => {
+    const incoming = new Map<string, string[]>();
+    const outgoing = new Map<string, string[]>();
+    for (const edge of graph.edges) {
+      const to = nodeById.get(edge.to);
+      const from = nodeById.get(edge.from);
+      if (!to || !from) continue;
+      const inList = incoming.get(edge.to) ?? [];
+      inList.push(edge.id);
+      incoming.set(edge.to, inList);
+      const outList = outgoing.get(edge.from) ?? [];
+      outList.push(edge.id);
+      outgoing.set(edge.from, outList);
+    }
+    const sortByOtherY = (edgeIds: string[], pick: 'from' | 'to') =>
+      edgeIds.sort((aId, bId) => {
+        const a = graph.edges.find(e => e.id === aId)!;
+        const b = graph.edges.find(e => e.id === bId)!;
+        const ay = nodeById.get(a[pick])?.y ?? 0;
+        const by = nodeById.get(b[pick])?.y ?? 0;
+        return ay - by;
+      });
+    for (const list of incoming.values()) sortByOtherY(list, 'from');
+    for (const list of outgoing.values()) sortByOtherY(list, 'to');
+    const coords = new Map<string, { y1: number; y2: number }>();
+    for (const edge of graph.edges) {
+      const from = nodeById.get(edge.from);
+      const to = nodeById.get(edge.to);
+      if (!from || !to) continue;
+      const outList = outgoing.get(edge.from) ?? [edge.id];
+      const inList = incoming.get(edge.to) ?? [edge.id];
+      const outIdx = outList.indexOf(edge.id);
+      const inIdx = inList.indexOf(edge.id);
+      const y1 = outList.length <= 1
+        ? from.y + from.h / 2
+        : from.y + 12 + ((from.h - 24) * outIdx) / (outList.length - 1);
+      const y2 = inList.length <= 1
+        ? to.y + to.h / 2
+        : to.y + 12 + ((to.h - 24) * inIdx) / (inList.length - 1);
+      coords.set(edge.id, { y1, y2 });
+    }
+    return coords;
+  }, [graph.edges, nodeById]);
+
   const onActivateNode = (node: DeliveryGraphNode) => {
-    const next = selectedNodeId === node.id ? null : node.id;
+    const next = activeSelectedNodeId === node.id ? null : node.id;
     setSelectedNodeId(next);
     if (next === null) return;
     if (node.targetLane === 'completed') setCompletedOpen(true);
     const container = rootRef.current;
     if (!container) return;
     const selector = node.itemIds.length === 1
-      ? `[data-item-id="${CSS.escape ? CSS.escape(node.itemIds[0]) : node.itemIds[0]}"]`
+      ? `[data-item-id="${escapeSelectorAttr(node.itemIds[0])}"]`
       : `[data-lane="${node.targetLane}"]`;
     const target = container.querySelector<HTMLElement>(selector);
     if (target) target.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
@@ -378,10 +435,10 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
             aria-label={t('loopx.delivery.graphLabel')}
           >
             <defs>
-              <marker id="gd-arrow-flow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <marker id={flowMarkerId} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 1 1.5 L 7 4 L 1 6.5 z" className="gd-marker-flow" />
               </marker>
-              <marker id="gd-arrow-block" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <marker id={blockMarkerId} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 1 1.5 L 7 4 L 1 6.5 z" className="gd-marker-block" />
               </marker>
             </defs>
@@ -390,14 +447,16 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
               const from = nodeById.get(edge.from);
               const to = nodeById.get(edge.to);
               if (!from || !to) return null;
-              const isRelated = selectedNodeId !== null && (edge.from === selectedNodeId || edge.to === selectedNodeId);
+              const isRelated = activeSelectedNodeId !== null && (edge.from === activeSelectedNodeId || edge.to === activeSelectedNodeId);
+              const pts = edgeEndpoints.get(edge.id);
+              const markerId = edge.kind === 'causal_block' ? blockMarkerId : flowMarkerId;
               return (
                 <path
                   key={edge.id}
-                  d={edgePath(from, to)}
+                  d={edgePath(from, to, pts?.y1, pts?.y2)}
                   className={`gd-edge is-${edge.kind}${edge.dashed ? ' is-dashed' : ''}${isRelated ? ' is-active' : ''}`}
                   fill="none"
-                  markerEnd={`url(#${edge.dashed ? 'gd-arrow-block' : 'gd-arrow-flow'})`}
+                  markerEnd={`url(#${markerId})`}
                 />
               );
             })}
@@ -407,7 +466,7 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
               const maxUnits = Math.max(10, Math.floor((node.w - 28) / 7.2));
               const displayTitle = visualTruncate(rawTitle, maxUnits);
               const meta = nodeMetaText(node);
-              const selected = selectedNodeId === node.id;
+              const selected = activeSelectedNodeId === node.id;
               return (
                 <g
                   key={node.id}
@@ -449,7 +508,7 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
           {spine.map(({ node, children }) => {
             const title = nodeTitleText(node);
             const meta = nodeMetaText(node);
-            const selected = selectedNodeId === node.id;
+            const selected = activeSelectedNodeId === node.id;
             return (
               <li key={node.id} className={`gd-spine-entry is-${node.tone}`}>
                 <button
@@ -473,8 +532,8 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
                         <li key={child.id}>
                           <button
                             type="button"
-                            className={`gd-spine-child is-${child.tone}${selectedNodeId === child.id ? ' is-selected' : ''}`}
-                            aria-pressed={selectedNodeId === child.id}
+                            className={`gd-spine-child is-${child.tone}${activeSelectedNodeId === child.id ? ' is-selected' : ''}`}
+                            aria-pressed={activeSelectedNodeId === child.id}
                             onClick={() => onActivateNode(child)}
                           >
                             <IconPause size={11} />
@@ -502,7 +561,7 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
         <h4 className="gd-lane-head is-attention">{t('loopx.delivery.actionLane')} · {model.blockingItems.length}</h4>
         <ul className="gd-lane-list">
           {model.blockingItems.map(item => (
-            <BlockingCard key={item.key} item={item} highlighted={highlightedIds.has(item.id)} onOpenFile={actions?.openFile} />
+            <BlockingCard key={item.key} item={item} highlighted={highlightedIds.has(item.key)} onOpenFile={actions?.openFile} />
           ))}
         </ul>
       </div>
@@ -513,7 +572,7 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
         <h4 className="gd-lane-head is-active">{t('loopx.delivery.prLane')} · {model.prReviewItems.length}</h4>
         <ul className="gd-lane-list gd-pr-list">
           {model.prReviewItems.map(item => (
-            <PrChipRow key={item.key} item={item} highlighted={highlightedIds.has(item.id)} onOpenFile={actions?.openFile} />
+            <PrChipRow key={item.key} item={item} highlighted={highlightedIds.has(item.key)} onOpenFile={actions?.openFile} />
           ))}
         </ul>
       </div>
@@ -524,7 +583,7 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
         <h4 className="gd-lane-head is-deferred">{t('loopx.delivery.deferredLane')} · {model.deferredItems.length}</h4>
         <ul className="gd-lane-list">
           {model.deferredItems.map(item => (
-            <DeferredRow key={item.key} item={item} highlighted={highlightedIds.has(item.id)} onOpenFile={actions?.openFile} />
+            <DeferredRow key={item.key} item={item} highlighted={highlightedIds.has(item.key)} onOpenFile={actions?.openFile} />
           ))}
         </ul>
       </div>
@@ -535,7 +594,7 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
         <h4 className="gd-lane-head">{t('loopx.delivery.otherLane')} · {model.otherOpenItems.length}</h4>
         <ul className="gs-checks gd-plain-list">
           {model.otherOpenItems.map(item => (
-            <OtherRow key={item.key} item={item} highlighted={highlightedIds.has(item.id)} onOpenFile={actions?.openFile} />
+            <OtherRow key={item.key} item={item} highlighted={highlightedIds.has(item.key)} onOpenFile={actions?.openFile} />
           ))}
         </ul>
       </div>
@@ -557,12 +616,12 @@ export function GoalDeliveryGraph({ rows, data, detail }: GoalDeliveryGraphProps
         </summary>
         <ul className="gd-completed-pills">
           {model.completedItems.map(item => {
-            const highlighted = highlightedIds.has(item.id);
+            const highlighted = highlightedIds.has(item.key);
             return (
               <li
                 key={item.key}
                 className={`gd-completed-pill-item${highlighted ? ' is-selected' : ''}`}
-                data-item-id={item.id}
+                data-item-id={item.key}
               >
                 <details className="gd-completed-pill-details">
                   <summary className="gd-completed-pill">

@@ -109,10 +109,85 @@ test('deferred is never counted as completed across deliveryChecks, goal-detail,
   assert.deepEqual(deferred.waitingOn.map(ref => ref.id), ['u-decide']);
 
   // Causal edge connects decision -> deferred in the SVG graph.
-  const decisionNode = model.graph.nodes.find(n => n.itemIds.includes('u-decide'))!;
-  const deferredNode = model.graph.nodes.find(n => n.itemIds.includes('a-slice3b'))!;
+  const decisionNode = model.graph.nodes.find(n => n.itemIds.includes('core:u-decide'))!;
+  const deferredNode = model.graph.nodes.find(n => n.itemIds.includes('core:a-slice3b'))!;
   assert.ok(decisionNode && deferredNode);
   assert.ok(model.graph.edges.some(edge => edge.from === decisionNode.id && edge.to === deferredNode.id && edge.dashed && edge.kind === 'deferred_wait'));
+});
+
+test('P1 regressions: percent-encoded >512 URLs, long PR numbers, markdown-wrapped URLs, duplicate core/dispatch IDs, Goal switch reset, and PrChipRow chevron', async () => {
+  // P1-1: UTF-8 percent-encoded URL expands past 512 chars after new URL(...) -> rejected cleanly.
+  const expandingUtf8 = `https://example.com/${'中'.repeat(60)}`;
+  assert.ok(expandingUtf8.length < 512);
+  assert.ok(new URL(expandingUtf8).href.length > 512);
+  assert.deepEqual(extractSafeDeliveryLinks([expandingUtf8]), []);
+
+  // P1-1: Overlong PR numbers (>16 digits) never emit oversized PR labels.
+  const longPr = `https://github.com/acme/loopx/pull/${'1'.repeat(80)}`;
+  const longLinks = extractSafeDeliveryLinks([longPr]);
+  assert.equal(longLinks.length, 1);
+  assert.equal(longLinks[0].kind, 'url');
+  assert.ok(longLinks[0].label.length <= 64);
+
+  // P1-3: Markdown backticks and asterisks do not corrupt extracted PR URLs.
+  const mdLinks = extractSafeDeliveryLinks([
+    'Review `https://github.com/acme/loopx/pull/123` and **https://github.com/acme/loopx/pull/456**',
+  ]);
+  assert.deepEqual(mdLinks, [
+    { kind: 'pr', label: '#123', href: 'https://github.com/acme/loopx/pull/123' },
+    { kind: 'pr', label: '#456', href: 'https://github.com/acme/loopx/pull/456' },
+  ]);
+
+  // P1-2: Duplicate bare IDs across core and dispatch never collide in node IDs, itemIds, or causal resolution.
+  const dupRows = deliveryChecks([
+    { id: 'dup-1', text: 'Core decision', status: 'open', role: 'user', blocks: ['def-x'] },
+    { id: 'def-x', text: 'Wait on core', status: 'deferred', role: 'agent', resume_when: 'todo_done:dup-1' },
+  ], [{
+    id: 'dup-1',
+    title: 'Dispatch work',
+    status: 'running',
+    awaitingReview: false,
+    agent: 'dev',
+    model: null,
+    resultSummary: null,
+    errorMessage: null,
+    updatedAt: 'now',
+    settledAt: null,
+  }]);
+  const dupModel = compileDeliveryGraph({ rows: dupRows });
+  const nodeIds = dupModel.graph.nodes.map(n => n.id);
+  assert.equal(new Set(nodeIds).size, nodeIds.length, 'graph node IDs must be unique');
+  const coreDecision = dupModel.items.find(item => item.key === 'core:dup-1')!;
+  const dispatchItem = dupModel.items.find(item => item.key === 'dispatch:dup-1')!;
+  assert.deepEqual(coreDecision.blocksDownstream.map(r => r.key), ['core:def-x']);
+  assert.equal(dispatchItem.blocksDownstream.length, 0);
+
+  // P1-4: Switching Goals resets completedOpen and selectedNodeId.
+  const makeGoalData = (goalId: string) => ({
+    goal: { id: goalId, title: `Goal ${goalId}` },
+    deliveryChecks: deliveryChecks([
+      { id: 'd1', text: `${goalId} done 1`, status: 'done', role: 'agent' },
+      { id: 'd2', text: `${goalId} done 2`, status: 'done', role: 'agent' },
+      { id: 'd3', text: `${goalId} done 3`, status: 'done', role: 'agent' },
+      { id: 'p1', text: `${goalId} PR https://github.com/acme/loopx/pull/777`, status: 'awaiting_review', role: 'agent' },
+    ], []),
+  });
+  const renderer = await renderEl(React.createElement(DeliveryChecks, { data: makeGoalData('goal-a') }));
+  const doneNode = renderer.root.findByProps({ 'data-node-kind': 'completed_summary' });
+  await act(async () => { doneNode.props.onClick(); });
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'delivery-completed-pills' }).props.open, true);
+
+  // P1-5: PrChipRow wraps content in .gd-pr-main and keeps chevron as direct sibling in .gd-pr-summary.
+  const prSummary = renderer.root.findByProps({ className: 'gd-pr-summary' });
+  assert.equal(prSummary.children.length, 2);
+  assert.equal((prSummary.children[0] as ReactTestInstance).props.className, 'gd-pr-main');
+
+  // Switch to goal-b: completed pills must reset to collapsed.
+  await act(async () => {
+    renderer.update(React.createElement(DeliveryChecks, { data: makeGoalData('goal-b') }));
+  });
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'delivery-completed-pills' }).props.open, false);
+  renderer.unmount();
 });
 
 test('30-item board aggregates cleanly into <= 8 SVG nodes with conserved lanes', () => {

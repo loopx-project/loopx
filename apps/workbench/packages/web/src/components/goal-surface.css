@@ -823,7 +823,7 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gd-marker-block { fill: var(--warn); }
 .gd-edge { stroke: var(--gs-line-2); stroke-width: 1.5; transition: stroke 0.14s ease, opacity 0.14s ease; }
 .gd-edge.is-dashed { stroke-dasharray: 4 3; stroke: color-mix(in srgb, var(--warn) 68%, var(--gs-ink-2)); }
-.gd-edge.is-deferred_wait { stroke: color-mix(in srgb, var(--gs-ink-2) 72%, transparent); }
+.gd-edge.is-deferred_wait { stroke: color-mix(in srgb, var(--gs-ink-2) 60%, transparent); }
 .gd-edge.is-active { stroke-width: 2.2; opacity: 1; }
 
 .gd-node { cursor: pointer; outline: none; }
@@ -925,6 +925,10 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 }
 
 .gd-item-details > summary { padding: 8px 11px; min-height: 40px; align-items: flex-start; }
+.gd-item-details > summary > svg:last-child { flex: none; margin-inline-start: auto; margin-top: 2px; }
+.gs-delivery .gd-item-details:not([open]) > summary > :is(.gd-card-main, .gd-plain-summary, .gd-pr-main) {
+  display: flex; -webkit-line-clamp: unset; -webkit-box-orient: initial; overflow: visible;
+}
 .gd-card-summary, .gd-deferred-summary { align-items: flex-start; gap: 8px; }
 .gd-card-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 .gd-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
@@ -961,7 +965,8 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gd-link-chip.is-pr:hover { border-color: var(--gs-d-active); }
 .gd-link-chip.is-gist { border-color: var(--gs-line-2); color: var(--gs-ink); }
 
-.gd-pr-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.gd-pr-summary { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }
+.gd-pr-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .gd-pr-title { flex: 1 1 160px; min-width: 0; font-size: 13px; font-weight: 500; color: var(--gs-ink); overflow-wrap: anywhere; }
 .gd-status-dot { font-size: 12px; font-weight: 550; color: var(--gs-ink-2); white-space: nowrap; }
 .gd-status-dot.is-awaitingReview { color: var(--gs-d-warn); }

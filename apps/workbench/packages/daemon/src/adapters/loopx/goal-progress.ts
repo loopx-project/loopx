@@ -78,7 +78,7 @@ const MAX_DELIVERY_IDS = 8;
 const MAX_DELIVERY_LINKS = 4;
 const MAX_DELIVERY_ID_LEN = 120;
 const MAX_DELIVERY_URL_LEN = 512;
-const URL_IN_TEXT = /https:\/\/[^\s<>()[\]{}"'，。；：、）】」]+/giu;
+const URL_IN_TEXT = /https:\/\/[^\s<>()[\]{}"'`*，。；：、）】」]+/giu;
 const PRIORITY_PREFIX = /^\s*\[(P[0-4])\]\s*/i;
 const TODO_DONE_PREFIX = 'todo_done:';
 
@@ -95,7 +95,7 @@ export function isSafeHttpsUrl(raw: unknown): raw is string {
 }
 
 function classifyHttpsLink(rawUrl: string): DeliveryCheckLink | null {
-  const trimmed = rawUrl.replace(/[.,;:!?)\]}，。；：、）】」]+$/u, '').trim();
+  const trimmed = rawUrl.replace(/[.,;:!?)\]}*`，。；：、）】」]+$/u, '').trim();
   if (!isSafeHttpsUrl(trimmed)) return null;
   let url: URL;
   try {
@@ -103,10 +103,11 @@ function classifyHttpsLink(rawUrl: string): DeliveryCheckLink | null {
   } catch {
     return null;
   }
+  if (!isSafeHttpsUrl(url.href)) return null;
   const host = url.hostname.toLowerCase();
   if (host === 'github.com' || host === 'www.github.com') {
     const pr = /^\/[^/]+\/[^/]+\/pull\/(\d+)(?:\/|$)/i.exec(url.pathname);
-    if (pr) return { kind: 'pr', label: `#${pr[1]}`, href: url.href };
+    if (pr && pr[1].length <= 16) return { kind: 'pr', label: `#${pr[1]}`, href: url.href };
   }
   if (host === 'gist.github.com') {
     return { kind: 'gist', label: 'Gist', href: url.href };
@@ -150,13 +151,18 @@ export function extractSafeDeliveryLinks(sources: readonly unknown[], limit = MA
 
 export function stripDeliveryUrls(value: string): string {
   return value
+    .replace(/(?:\*\*|__|`)\s*https:\/\/[^\s<>()[\]{}"'`*，。；：、）】」]+\s*(?:\*\*|__|`)/giu, '')
     .replace(URL_IN_TEXT, '')
     .replace(/\(\s*\)/g, '')
     .replace(/（\s*）/g, '')
     .replace(/\[\s*\]/g, '')
+    .replace(/``/g, '')
+    .replace(/\*\*/g, '')
+    .replace(/(?:[,，;；]\s*){2,}/gu, ', ')
     .replace(/(?:\s*[·•—–-]\s*)+(?=[，。；：、）】」)]|$)/gu, '')
+    .replace(/\s+([,，;；。])/gu, '$1')
     .replace(/\s+/g, ' ')
-    .replace(/^[\s:：·•—–,-]+|[\s:：·•—–,-]+$/gu, '')
+    .replace(/^[\s:：·•—–,，;；-]+|[\s:：·•—–,，;；-]+$/gu, '')
     .trim();
 }
 
@@ -266,7 +272,7 @@ export function deliveryChecks(todos: DeliveryTodoInput[], tasks: ExecutionTask[
   }
   for (const { id, title, status, awaitingReview, resultSummary, errorMessage } of tasks) {
     const links = extractSafeDeliveryLinks([title, resultSummary, errorMessage]);
-    const cleanTitle = progressText(stripDeliveryUrls(title), 240) || title;
+    const cleanTitle = progressText(stripDeliveryUrls(title), 240) || links[0]?.label || progressText(title, 240) || id;
     checks.push({
       id,
       title: cleanTitle,

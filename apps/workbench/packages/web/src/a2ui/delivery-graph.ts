@@ -19,6 +19,7 @@ export type DeliveryTone = 'completed' | 'attention' | 'failed' | 'active' | 'de
 
 export interface DeliveryRelationRef {
   id: string;
+  key: string;
   title: string;
   group: DeliveryCheck['group'];
 }
@@ -268,21 +269,26 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
     };
   });
 
-  // Build bidirectional causal index.
+  // Build bidirectional causal index (prefer core rows over dispatch rows on duplicate bare IDs).
   const byId = new Map<string, DeliveryGraphItem>();
+  const byKey = new Map<string, DeliveryGraphItem>();
   for (const item of items) {
-    if (!byId.has(item.id)) byId.set(item.id, item);
+    byKey.set(item.key, item);
+    const existing = byId.get(item.id);
+    if (!existing || (existing.source !== 'core' && item.source === 'core')) {
+      byId.set(item.id, item);
+    }
   }
   const addRelation = (upstreamId: string, downstreamId: string) => {
     if (upstreamId === downstreamId) return;
     const upstream = byId.get(upstreamId);
     const downstream = byId.get(downstreamId);
-    if (!upstream || !downstream) return;
-    if (!upstream.blocksDownstream.some(ref => ref.id === downstream.id)) {
-      upstream.blocksDownstream.push({ id: downstream.id, title: downstream.title, group: downstream.group });
+    if (!upstream || !downstream || upstream.key === downstream.key) return;
+    if (!upstream.blocksDownstream.some(ref => ref.key === downstream.key)) {
+      upstream.blocksDownstream.push({ id: downstream.id, key: downstream.key, title: downstream.title, group: downstream.group });
     }
-    if (!downstream.waitingOn.some(ref => ref.id === upstream.id)) {
-      downstream.waitingOn.push({ id: upstream.id, title: upstream.title, group: upstream.group });
+    if (!downstream.waitingOn.some(ref => ref.key === upstream.key)) {
+      downstream.waitingOn.push({ id: upstream.id, key: upstream.key, title: upstream.title, group: upstream.group });
     }
   };
   for (const item of items) {
@@ -359,11 +365,11 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
       if (completedItems.length === 1 || (completedItems.length <= 2 && roomForIndividualCompleted >= 1)) {
         for (const item of completedItems) {
           rawNodes.push({
-            id: `n-done-${item.id}`,
+            id: `n-done-${item.key}`,
             col: 0,
             kind: 'item',
             tone: 'completed',
-            itemIds: [item.id],
+            itemIds: [item.key],
             count: 1,
             title: shortNodeTitle(item.title),
             targetLane: 'completed',
@@ -375,7 +381,7 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
           col: 0,
           kind: 'completed_summary',
           tone: 'completed',
-          itemIds: completedItems.map(item => item.id),
+          itemIds: completedItems.map(item => item.key),
           count: completedItems.length,
           targetLane: 'completed',
         });
@@ -394,11 +400,11 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
       if (blockingItems.length <= slotsForBlocking && blockingItems.length <= 3) {
         for (const item of blockingItems) {
           rawNodes.push({
-            id: `n-block-${item.id}`,
+            id: `n-block-${item.key}`,
             col: 1,
             kind: 'item',
             tone: toneForItem(item),
-            itemIds: [item.id],
+            itemIds: [item.key],
             count: 1,
             title: shortNodeTitle(item.title),
             ...(item.blocksDownstream.length > 0 ? { blocksCount: item.blocksDownstream.length } : {}),
@@ -413,11 +419,11 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
         const rest = blockingItems.slice(directCount);
         for (const item of direct) {
           rawNodes.push({
-            id: `n-block-${item.id}`,
+            id: `n-block-${item.key}`,
             col: 1,
             kind: 'item',
             tone: toneForItem(item),
-            itemIds: [item.id],
+            itemIds: [item.key],
             count: 1,
             title: shortNodeTitle(item.title),
             ...(item.blocksDownstream.length > 0 ? { blocksCount: item.blocksDownstream.length } : {}),
@@ -431,7 +437,7 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
             col: 1,
             kind: 'blocking_cluster',
             tone: rest.some(item => item.group === 'failed') ? 'failed' : 'attention',
-            itemIds: rest.map(item => item.id),
+            itemIds: rest.map(item => item.key),
             count: rest.length,
             targetLane: 'blocking',
           });
@@ -444,11 +450,11 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
       if (prReviewItems.length === 1) {
         const item = prReviewItems[0];
         rawNodes.push({
-          id: `n-pr-${item.id}`,
+          id: `n-pr-${item.key}`,
           col: 1,
           kind: 'item',
           tone: toneForItem(item),
-          itemIds: [item.id],
+          itemIds: [item.key],
           count: 1,
           title: shortNodeTitle(item.title),
           meta: prSummaryMeta([item]),
@@ -460,7 +466,7 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
           col: 1,
           kind: 'pr_cluster',
           tone: 'active',
-          itemIds: prReviewItems.map(item => item.id),
+          itemIds: prReviewItems.map(item => item.key),
           count: prReviewItems.length,
           meta: prSummaryMeta(prReviewItems),
           targetLane: 'pr',
@@ -473,11 +479,11 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
       if (otherOpenItems.length === 1) {
         const item = otherOpenItems[0];
         rawNodes.push({
-          id: `n-open-${item.id}`,
+          id: `n-open-${item.key}`,
           col: 1,
           kind: 'item',
           tone: toneForItem(item),
-          itemIds: [item.id],
+          itemIds: [item.key],
           count: 1,
           title: shortNodeTitle(item.title),
           meta: item.priority,
@@ -489,7 +495,7 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
           col: 1,
           kind: 'active_cluster',
           tone: otherOpenItems.some(item => item.group === 'awaitingReview') ? 'attention' : 'active',
-          itemIds: otherOpenItems.map(item => item.id),
+          itemIds: otherOpenItems.map(item => item.key),
           count: otherOpenItems.length,
           targetLane: 'other',
         });
@@ -503,11 +509,11 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
       if (deferredItems.length <= Math.min(2, remainingBeforeOutcome)) {
         for (const item of deferredItems) {
           rawNodes.push({
-            id: `n-def-${item.id}`,
+            id: `n-def-${item.key}`,
             col: 2,
             kind: 'deferred',
             tone: 'deferred',
-            itemIds: [item.id],
+            itemIds: [item.key],
             count: 1,
             title: shortNodeTitle(item.title),
             targetLane: 'deferred',
@@ -519,11 +525,11 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
         const rest = deferredItems.slice(showDirect);
         for (const item of direct) {
           rawNodes.push({
-            id: `n-def-${item.id}`,
+            id: `n-def-${item.key}`,
             col: 2,
             kind: 'deferred',
             tone: 'deferred',
-            itemIds: [item.id],
+            itemIds: [item.key],
             count: 1,
             title: shortNodeTitle(item.title),
             targetLane: 'deferred',
@@ -534,7 +540,7 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
           col: 2,
           kind: 'deferred_cluster',
           tone: 'deferred',
-          itemIds: rest.map(item => item.id),
+          itemIds: rest.map(item => item.key),
           count: rest.length,
           targetLane: 'deferred',
         });
@@ -564,7 +570,7 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
   const colIndexMap = new Map<number, number>();
   presentCols.forEach((c, idx) => colIndexMap.set(c, idx));
   const colCount = Math.max(1, presentCols.length);
-  const colGapX = colCount >= 4 ? 34 : colCount === 3 ? 52 : 76;
+  const colGapX = colCount >= 4 ? 46 : colCount === 3 ? 56 : 76;
   const availW = SVG_WIDTH - PAD_X * 2 - colGapX * Math.max(0, colCount - 1);
   const nodeW = Math.min(200, Math.max(128, Math.floor(availW / colCount)));
   const totalGraphW = colCount * nodeW + Math.max(0, colCount - 1) * colGapX;
@@ -611,9 +617,9 @@ export function compileDeliveryGraph({ rows, detail, tasks }: DeliveryGraphInput
     for (const downstream of nodes) {
       if (upstream.id === downstream.id || !downstream.itemIds.length || downstream.col < upstream.col) continue;
       if (upstream.col === downstream.col) continue;
-      const hasLink = upstream.itemIds.some(upId => {
-        const up = byId.get(upId);
-        return up?.blocksDownstream.some(ref => downstream.itemIds.includes(ref.id));
+      const hasLink = upstream.itemIds.some(upKey => {
+        const up = byKey.get(upKey);
+        return up?.blocksDownstream.some(ref => downstream.itemIds.includes(ref.key));
       });
       if (hasLink) {
         addEdge(

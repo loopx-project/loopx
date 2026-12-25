@@ -858,7 +858,7 @@ test('deliveryChecks emits deferred, dependency edges, and https-only links matc
     {
       todo_id: 'a-pr',
       role: 'agent',
-      text: 'Ship PR https://github.com/acme/loopx/pull/12145 and data:text/html,bad',
+      text: 'Ship PR `https://github.com/acme/loopx/pull/12145` and data:text/html,bad https://example.com/' + '中'.repeat(60),
       status: 'awaiting_review',
     },
     {

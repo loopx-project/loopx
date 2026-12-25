@@ -91,7 +91,7 @@ export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.
   }
   return <section className="gs-card gs-delivery" data-testid="goal-delivery">
     {rows.length > 0 || hasTasks ? (
-      <GoalDeliveryGraph rows={rows} data={data} detail={detail} />
+      <GoalDeliveryGraph key={data.goal.id} rows={rows} data={data} detail={detail} />
     ) : (
       <div className="gs-between">
         <h3 className="gs-title">{t(data.mountedVerifyTree ? 'loopx.delivery.results' : 'loopx.delivery.title')}</h3>
