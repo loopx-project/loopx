@@ -1,5 +1,6 @@
 import { t } from '../i18n';
 import { shortenPaths } from '../paths';
+import { isSubagentSpawnTool } from '../../../daemon/src/subagent-tool';
 import {
   STEWARD_NOISE_STATUS_LABELS,
   stripStewardStatusActorPrefix,
@@ -410,6 +411,14 @@ function formatToolStep(
   if (!toolName) {
     const fallback = t('loopx.workSteps.untitled');
     return { title: fallback, groupKey: `tool:${fallback}`, mergeable: true, activityKind: 'tool' };
+  }
+  if (isSubagentSpawnTool(toolName)) {
+    return {
+      title: t('loopx.workSteps.actionToolCall', toolName),
+      groupKey: `subagent:${toolName.toLowerCase()}`,
+      mergeable: false,
+      activityKind: 'tool',
+    };
   }
   return {
     title: t('loopx.workSteps.actionToolCall', toolName),

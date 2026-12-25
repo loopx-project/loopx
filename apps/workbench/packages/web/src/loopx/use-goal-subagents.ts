@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Api, Thread } from '../api';
+import { isAsyncSubagentManagedSession, type ManagedSessionSubagentsResponse } from './managed-subagents';
+import type { OriginalConversation } from './original-conversations';
 
 type Observation = Awaited<ReturnType<Api['threadSubagents']>>;
 
@@ -62,5 +64,74 @@ export function useGoalSubagents(api: Api, threads: readonly Thread[], event: st
     parentRunning.current = running;
     refresh.current?.();
   }, [scope, running, revision, event]);
+  return snapshot?.scope === scope ? snapshot.result : undefined;
+}
+
+/** Background observation of native host subagents for LoopX managed sessions in the sidebar. */
+export function useManagedSessionSubagents(
+  api: Api,
+  sessions: readonly OriginalConversation[],
+): ManagedSessionSubagentsResponse | undefined {
+  const members = useMemo(
+    () => sessions
+      .filter(isAsyncSubagentManagedSession)
+      .slice(0, 64)
+      .sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0)),
+    [sessions],
+  );
+  const identity = JSON.stringify(members.map(session => session.sessionId));
+  const revision = JSON.stringify(members.map(session => [session.sessionId, Boolean(session.activeTurnId)]));
+  const running = members.some(session => Boolean(session.activeTurnId));
+  const scope = useMemo(
+    () => ({ api, ids: JSON.parse(identity) as string[] }),
+    [api, identity],
+  );
+  const [snapshot, setSnapshot] = useState<{ scope: typeof scope; result: ManagedSessionSubagentsResponse }>();
+  const refresh = useRef<() => void>();
+  const parentRunning = useRef(running);
+
+  useEffect(() => {
+    if (scope.api.demo || !scope.ids.length) return;
+    const owner = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending = false;
+    let again = false;
+    let childRunning = false;
+    const read = async () => {
+      if (document.hidden || owner.signal.aborted) return;
+      if (pending) { again = true; return; }
+      clearTimeout(timer);
+      pending = true;
+      try {
+        const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(600_000)]);
+        const result = await scope.api.managedSessionSubagents(scope.ids, signal);
+        signal.throwIfAborted();
+        childRunning = Object.values(result.bySession).some(rows => rows.some(row => row.status === 'running'));
+        setSnapshot({ scope, result });
+      } catch { /* A missed observation does not establish that native work ended. */ }
+      if (owner.signal.aborted) return;
+      pending = false;
+      if (again) {
+        again = false;
+        void read();
+      } else {
+        timer = setTimeout(read, parentRunning.current || childRunning ? 3000 : 10_000);
+      }
+    };
+    refresh.current = read;
+    document.addEventListener('visibilitychange', read);
+    return () => {
+      refresh.current = undefined;
+      document.removeEventListener('visibilitychange', read);
+      clearTimeout(timer);
+      owner.abort();
+    };
+  }, [scope]);
+
+  useEffect(() => {
+    parentRunning.current = running;
+    refresh.current?.();
+  }, [scope, running, revision]);
+
   return snapshot?.scope === scope ? snapshot.result : undefined;
 }

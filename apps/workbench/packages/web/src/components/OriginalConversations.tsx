@@ -4,6 +4,7 @@ import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Api, type ObservedHostSubagent } from '../api';
 import { formatDateTime, t } from '../i18n';
 import {
   OriginalConversationReadError,
@@ -70,10 +71,11 @@ import { cadenceLabel } from './AgentHandoffDialog';
 import { clockLabel, splitNotes, splitUserQuote } from '../timeline';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
-import { StewardWorkSteps } from './StewardWorkSteps';
+import { StewardWorkSteps, type ManagedSubagentStepContext } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
-import type { Api } from '../api';
 import { TurnGitChangesCard, type OpenGitRequest } from './TurnGitChangesCard';
+import type { DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
+import { isAsyncSubagentManagedSession, isSubagentSpawnStep } from '../loopx/managed-subagents';
 
 export const ORIGINAL_POLL_BASE_MS = 10_000;
 export const ORIGINAL_POLL_MAX_MS = 60_000;
@@ -590,7 +592,7 @@ function OriginalMessageActions({
 }
 
 function AgentConversations({
-  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -609,6 +611,8 @@ function AgentConversations({
   initialLaunch?: InitialAgentLaunch | null;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  api?: Api;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onAskGoalSteward?: (text: string) => void;
 } & ManagedHeaderAccess) {
   const effectiveRoots = useMemo(
@@ -696,6 +700,87 @@ function AgentConversations({
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
   activeTurnRef.current = activeTurn;
   const activeTurnId = activeTurn?.turnId;
+  const subagentSessionId = selected?.sessionId ?? null;
+  const hostKey = getLoopxHostId();
+  const subagentApi = useMemo(
+    () => api ?? (token ? new Api(token, '', hostKey || null) : null),
+    [api, token, hostKey],
+  );
+  const isAsyncManaged = isAsyncSubagentManagedSession(observed) || isAsyncSubagentManagedSession(selected);
+  const hasLiveSubagentStep = Boolean(liveTurn?.workSteps?.some(isSubagentSpawnStep));
+  const [storedSubagentSession, setStoredSubagentSession] = useState<string | null>(null);
+  const storedSubagentDetected = Boolean(subagentSessionId && storedSubagentSession === subagentSessionId);
+  const onSubagentStepDetected = useCallback(() => {
+    if (subagentSessionId) setStoredSubagentSession(subagentSessionId);
+  }, [subagentSessionId]);
+  const [observedSubagentsState, setObservedSubagentsState] = useState<{ sessionId: string; rows: ObservedHostSubagent[] } | null>(null);
+  const managedSubagentRows = useMemo(
+    () => (subagentSessionId && observedSubagentsState?.sessionId === subagentSessionId
+      ? observedSubagentsState.rows
+      : undefined),
+    [subagentSessionId, observedSubagentsState],
+  );
+  const shouldObserveSubagents = Boolean(
+    active
+    && subagentApi
+    && !subagentApi.demo
+    && subagentSessionId
+    && isAsyncManaged
+    && (Boolean(activeTurnId) || hasLiveSubagentStep || storedSubagentDetected),
+  );
+  useEffect(() => {
+    if (!shouldObserveSubagents || !subagentApi || !subagentSessionId) return;
+    const owner = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending = false;
+    const poll = async () => {
+      if (owner.signal.aborted || pending) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      clearTimeout(timer);
+      pending = true;
+      let anyRunning = false;
+      try {
+        const result = await subagentApi.managedSessionSubagents([subagentSessionId], owner.signal);
+        if (owner.signal.aborted) return;
+        const rows = result.bySession[subagentSessionId] ?? [];
+        anyRunning = rows.some(row => row.status === 'running');
+        setObservedSubagentsState({ sessionId: subagentSessionId, rows });
+      } catch {
+        // Keep last honest observation; missed polls never fabricate terminal state.
+      } finally {
+        pending = false;
+      }
+      if (owner.signal.aborted) return;
+      if (activeTurnRef.current || anyRunning) {
+        timer = setTimeout(() => { void poll(); }, 4_000);
+      }
+    };
+    const onVisible = () => {
+      if (!owner.signal.aborted && typeof document !== 'undefined' && !document.hidden) {
+        void poll();
+      }
+    };
+    void poll();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisible);
+    }
+    return () => {
+      clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisible);
+      }
+      owner.abort();
+    };
+  }, [shouldObserveSubagents, subagentApi, subagentSessionId, activeTurnId, hasLiveSubagentStep, storedSubagentDetected]);
+  const subagentContext = useMemo<ManagedSubagentStepContext | undefined>(() => {
+    if (!subagentSessionId || !isAsyncManaged) return undefined;
+    return {
+      goalId,
+      sessionId: subagentSessionId,
+      observed: managedSubagentRows,
+      onOpenSubagent,
+    };
+  }, [goalId, subagentSessionId, isAsyncManaged, managedSubagentRows, onOpenSubagent]);
   // A failed manual advance can race Core's own wake-up. A newly observed live turn makes that
   // old 409 historical; errors from an interrupt on the same turn do not re-run this transition.
   const clearTransientControlErrors = (sessionId: string) => {
@@ -1377,6 +1462,7 @@ function AgentConversations({
           earlierSteps={liveTurn.earlierSteps}
           roots={effectiveRoots}
           onOpenFile={onOpenFile}
+          subagentContext={subagentContext}
         />
         {liveTurn.answer && <div className="original-live-answer">
           <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
@@ -1391,6 +1477,8 @@ function AgentConversations({
   const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId, undefined, {
     roots: effectiveRoots,
     onOpenFile,
+    subagentContext,
+    onSubagentStepDetected: isAsyncManaged ? onSubagentStepDetected : undefined,
   });
   const notice = !activeTurn && control?.continueGoal
     ? continuationNotice(control.continuation, Date.now(), history) : null;
@@ -1907,11 +1995,13 @@ function AgentConversations({
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  api?: Api;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onAskGoalSteward?: (text: string) => void;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
@@ -1919,18 +2009,20 @@ export function LaunchedConversation({ binding, token, active, onOpened, headerS
   if (!agentId || isLinked(access) && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
-      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   threadId?: string;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  api?: Api;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onAskGoalSteward?: (text: string) => void;
 }) {
   const { goalId, agentId, goalInstanceId } = handoff.source;
@@ -1954,12 +2046,12 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
-      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void>; onAskGoalSteward?: (text: string) => void } & ManagedHeaderAccess) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void>; api?: Api; onOpenSubagent?: (entry: DispatchedAgentEntry) => void; onAskGoalSteward?: (text: string) => void } & ManagedHeaderAccess) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
   const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
@@ -2251,7 +2343,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
-      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
 }

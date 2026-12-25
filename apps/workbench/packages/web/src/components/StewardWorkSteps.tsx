@@ -1,9 +1,18 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ObservedHostSubagent } from '../api';
 import { t } from '../i18n';
 import { shortenPaths } from '../paths';
 import { stepElapsedLabel, workSections, type WorkEntry } from '../timeline';
 import { EntityMarkdown, useFileLinkAction } from './EntityMarkdown';
 import { WorkRun, useWorkDisclosure, useWorkDuration } from './WorkTimeline';
+import type { DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
+import {
+  buildInlineSubagentEntry,
+  isSubagentSpawnStep,
+  matchSubagentSteps,
+  parseSubagentStepDetail,
+  resolveInlineSubagentStatus,
+} from '../loopx/managed-subagents';
 import type { ManagerTurnState } from '../loopx/manager';
 import { workActions, type ManagerWorkStep } from '../loopx/manager-steps';
 import {
@@ -11,6 +20,13 @@ import {
   resolveStewardProgressLabel,
 } from '../loopx/steward-work-steps';
 import { ActivityIcon, IconChevron } from './icons';
+
+export interface ManagedSubagentStepContext {
+  goalId: string;
+  sessionId: string;
+  observed?: readonly ObservedHostSubagent[];
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
+}
 
 /** Only this small label ticks while live; the tool rows and markdown do not rerender every second. */
 function StewardWorkLabel({
@@ -63,6 +79,8 @@ export interface StewardWorkStepsProps {
   roots?: readonly string[];
   /** Optional host file opener; falls back to copying the path when absent or on error. */
   onOpenFile?: (path: string) => Promise<void>;
+  /** Optional managed-session subagent observation context for inline clickable subagent cards. */
+  subagentContext?: ManagedSubagentStepContext;
 }
 
 /** Live progress for both steward and managed turns. */
@@ -78,6 +96,7 @@ export function StewardWorkSteps({
   compactLive = false,
   roots,
   onOpenFile,
+  subagentContext,
 }: StewardWorkStepsProps) {
   const { open, toggle } = useWorkDisclosure(live, false, false, !compactLive);
   const actions = useMemo(() => workActions(steps), [steps]);
@@ -203,7 +222,13 @@ export function StewardWorkSteps({
             className={`core-work-timeline-scroll${isLivePeek && peekOverflow ? ' is-overflow' : ''}`}
           >
             <div ref={innerRef} className="core-work-timeline-inner">
-              <CoreWorkTimeline steps={steps} live={live} roots={roots} onOpenFile={onOpenFile} />
+              <CoreWorkTimeline
+                steps={steps}
+                live={live}
+                roots={roots}
+                onOpenFile={onOpenFile}
+                subagentContext={subagentContext}
+              />
             </div>
           </div>
         </div>
@@ -222,13 +247,19 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({
   live,
   roots,
   onOpenFile,
+  subagentContext,
 }: {
   steps: readonly ManagerWorkStep[];
   live: boolean;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  subagentContext?: ManagedSubagentStepContext;
 }) {
   const byId = new Map(steps.map(step => [step.id, step]));
+  const matchedSubagents = useMemo(
+    () => (subagentContext ? matchSubagentSteps(steps, subagentContext.observed) : new Map<string, ObservedHostSubagent>()),
+    [steps, subagentContext],
+  );
   const entries: WorkEntry[] = [];
   const summaries = new Set<WorkEntry>();
   for (const step of steps) {
@@ -254,6 +285,8 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({
       live={live}
       roots={roots}
       onOpenFile={onOpenFile}
+      subagentContext={subagentContext}
+      matchedSubagents={matchedSubagents}
     />
   );
   return <>{workSections(entries).map(section => {
@@ -262,9 +295,35 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({
     }
     if (section.kind === 'note') return <WorkNote key={section.key} text={section.text} />;
     if (section.kind !== 'run') return null;
-    return <WorkRun key={section.key} steps={section.steps}>
-      {() => rows(section.steps.map(step => byId.get(step.id)!))}
-    </WorkRun>;
+    if (!subagentContext) {
+      return <WorkRun key={section.key} steps={section.steps}>
+        {() => rows(section.steps.map(step => byId.get(step.id)!))}
+      </WorkRun>;
+    }
+    const chunks: Array<{ kind: 'run'; steps: typeof section.steps } | { kind: 'subagent'; step: ManagerWorkStep }> = [];
+    for (const entryStep of section.steps) {
+      const fullStep = byId.get(entryStep.id)!;
+      if (isSubagentSpawnStep(fullStep)) {
+        chunks.push({ kind: 'subagent', step: fullStep });
+      } else {
+        const last = chunks[chunks.length - 1];
+        if (last && last.kind === 'run') last.steps.push(entryStep);
+        else chunks.push({ kind: 'run', steps: [entryStep] });
+      }
+    }
+    return chunks.map((chunk, idx) => (
+      chunk.kind === 'subagent'
+        ? (
+          <div key={`${section.key}:sa:${chunk.step.id}`} className="managed-subagent-inline-wrap">
+            {rows([chunk.step])}
+          </div>
+        )
+        : (
+          <WorkRun key={`${section.key}:run:${idx}`} steps={chunk.steps}>
+            {() => rows(chunk.steps.map(step => byId.get(step.id)!))}
+          </WorkRun>
+        )
+    ));
   })}</>;
 });
 
@@ -298,16 +357,131 @@ function FileTargetButton({
   );
 }
 
+function subagentStatusLabel(status: ReturnType<typeof resolveInlineSubagentStatus>): string {
+  switch (status) {
+    case 'running': return t('status.running');
+    case 'completed': return t('mainConv.dock.status.completed');
+    case 'failed': return t('mainConv.dock.status.failed');
+    case 'cancelled': return t('loopx.subagentCard.cancelled');
+    case 'launched': return t('loopx.subagentCard.launched');
+  }
+}
+
+function InlineSubagentCard({
+  step,
+  rawDetail,
+  context,
+  observed,
+  detailId,
+  isExpanded,
+  onToggleDetail,
+}: {
+  step: ManagerWorkStep;
+  rawDetail: string | null;
+  context: ManagedSubagentStepContext;
+  observed?: ObservedHostSubagent;
+  detailId: string;
+  isExpanded: boolean;
+  onToggleDetail: () => void;
+}) {
+  const parsed = useMemo(() => parseSubagentStepDetail(step), [step]);
+  const status = resolveInlineSubagentStatus(step, observed);
+  const entry = useMemo(
+    () => buildInlineSubagentEntry(context.goalId, context.sessionId, step, observed),
+    [context.goalId, context.sessionId, step, observed],
+  );
+  const roleLabel = observed?.role || parsed.role || parsed.typeName || t('loopx.subagentCard.defaultRole');
+  const metaParts = [parsed.typeName ?? observed?.typeName, parsed.model].filter(
+    (part): part is string => Boolean(part && part !== roleLabel),
+  );
+  const canInspect = Boolean(entry.conversationId && context.onOpenSubagent);
+  const tone = status === 'running' ? 'is-running' : status === 'failed' ? 'is-failed' : status === 'completed' ? 'is-completed' : 'is-settled';
+
+  return (
+    <li
+      className={`step ${status} managed-subagent-card-item`}
+      data-work-step={step.id}
+      data-subagent-card="true"
+      data-subagent-status={status}
+      data-subagent-conversation-id={entry.conversationId ?? undefined}
+    >
+      <div className="managed-subagent-card">
+        <div className="managed-subagent-card-main">
+          <span className={`managed-subagent-card-icon ${tone}`} aria-hidden="true">
+            <ActivityIcon kind="tool" size={14} />
+          </span>
+          <div className="managed-subagent-card-copy">
+            <strong className="managed-subagent-card-role" title={roleLabel}>{roleLabel}</strong>
+            {metaParts.length > 0 ? (
+              <span className="managed-subagent-card-meta" title={metaParts.join(' · ')}>
+                {metaParts.join(' · ')}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <div className="managed-subagent-card-side">
+          <span className={`managed-subagent-card-status ${tone}`} role="status">
+            {status === 'running' ? <span className="managed-subagent-card-dot" aria-hidden="true" /> : null}
+            <span>{subagentStatusLabel(status)}</span>
+          </span>
+          {canInspect ? (
+            <button
+              type="button"
+              className="managed-subagent-card-action"
+              data-testid="inline-subagent-open"
+              onClick={event => {
+                event.stopPropagation();
+                context.onOpenSubagent?.(entry);
+              }}
+            >
+              <span>{t('loopx.subagentCard.inspect')}</span>
+              <IconChevron size={12} />
+            </button>
+          ) : rawDetail ? (
+            <button
+              type="button"
+              className="managed-subagent-card-detail-toggle"
+              aria-label={t('loopx.workSteps.inspect')}
+              title={t('loopx.workSteps.inspect')}
+              aria-expanded={isExpanded}
+              aria-controls={detailId}
+              onClick={event => {
+                event.stopPropagation();
+                onToggleDetail();
+              }}
+            >
+              <IconChevron size={12} open={isExpanded} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {!canInspect && isExpanded && rawDetail ? (
+        <div id={detailId} className="step-detail steward-work-step-detail managed-subagent-card-detail">
+          <div className="step-detail-content">
+            <pre className="steward-work-step-code">
+              <code>{rawDetail}</code>
+            </pre>
+          </div>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 function StepList({
   groups,
   live,
   roots,
   onOpenFile,
+  subagentContext,
+  matchedSubagents,
 }: {
   groups: ReturnType<typeof groupStewardWorkSteps>;
   live: boolean;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  subagentContext?: ManagedSubagentStepContext;
+  matchedSubagents: ReadonlyMap<string, ObservedHostSubagent>;
 }) {
   const panelId = useId();
   const rootList = useMemo(
@@ -330,6 +504,20 @@ function StepList({
         const single = group.items.length === 1 ? group.items[0]! : null;
         const isExpanded = group.expandable && expandedIds.has(group.id);
         const detailId = `${panelId}-detail-${group.id}`;
+        if (single && subagentContext && isSubagentSpawnStep(single.step)) {
+          return (
+            <InlineSubagentCard
+              key={group.id}
+              step={single.step}
+              rawDetail={single.rawDetail}
+              context={subagentContext}
+              observed={matchedSubagents.get(single.step.id)}
+              detailId={detailId}
+              isExpanded={isExpanded}
+              onToggleDetail={() => toggleRow(group.id)}
+            />
+          );
+        }
         const badge = group.state === 'failed'
           ? (group.exitCode !== undefined && group.exitCode !== 0
             ? t('loopx.workSteps.exit', group.exitCode)
