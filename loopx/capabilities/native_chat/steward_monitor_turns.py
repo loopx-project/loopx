@@ -648,8 +648,10 @@ def latest_advancement_attempt(
     actor: Mapping[str, object],
     operation: str,
     cache: dict[str, Mapping[str, object] | None],
+    *,
+    index: object | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
-    """Return the latest persisted attempt (including numbered .quota-retry.N) for one slot."""
+    """Return the latest persisted attempt (including .precommit-retry and .quota-retry.N) for one slot."""
     from .steward_turn import native_steward_client_id
 
     latest_quota: tuple[str, Mapping[str, object]] | None = None
@@ -661,9 +663,15 @@ def latest_advancement_attempt(
         latest_quota = (token, turn)
     if latest_quota is not None:
         return latest_quota
+    indexed_progress = getattr(index, "progress", None)
     for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):
         token = operation + suffix
-        turn = cache.get(token)
+        if not suffix or (isinstance(indexed_progress, Mapping) and ("managed." + token) not in indexed_progress):
+            turn = cache.get(token)
+        else:
+            expected_client = native_steward_client_id(actor, token)
+            found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+            turn = found if (found is not None and found.get("client_turn_id") == expected_client) else None
         if turn is not None:
             return token, turn
     return None
