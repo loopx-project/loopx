@@ -43,6 +43,7 @@ _WORKER_EXITED_ERROR = (
 )
 _POST_CONTEXT_WATCH_ERRORS = frozenset({
     "steward monitor external signal source temporarily unavailable",
+    "the selected App identity could not be verified",
     # Allow correlation of an old failed recovery carrier. Core still checks
     # the original journal, lease and native receipts before any observation.
     "the native steward operation was not committed: monitor_poll_admission_rejected: "
