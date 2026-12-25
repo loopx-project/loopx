@@ -5264,3 +5264,392 @@ button.goal-distance-chip:hover {
   .steward-composer .composer-bar:has(.split-send) .steward-mention-btn { padding-inline: 7px; }
   .split-send-primary { padding-inline: 9px; }
 }
+
+/* Loop page proactive User Todo dock & topbar attention badge (WCAG AA >= 4.5:1 light & dark). */
+:root {
+  --todo-dock-amber-solid: #9a4f00;
+  --todo-dock-amber-solid-fg: #ffffff;
+  --todo-dock-amber-bg: #fff5e6;
+  --todo-dock-amber-fg: #7a3e00;
+  --todo-dock-amber-border: #e5c394;
+}
+:root[data-theme='dark'] {
+  --todo-dock-amber-solid: #e6a95c;
+  --todo-dock-amber-solid-fg: #171717;
+  --todo-dock-amber-bg: #2f2416;
+  --todo-dock-amber-fg: #f3c481;
+  --todo-dock-amber-border: #664a24;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --todo-dock-amber-solid: #e6a95c;
+    --todo-dock-amber-solid-fg: #171717;
+    --todo-dock-amber-bg: #2f2416;
+    --todo-dock-amber-fg: #f3c481;
+    --todo-dock-amber-border: #664a24;
+  }
+}
+
+.topbar-goal-detail-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.topbar-goal-detail-btn.attention .topbar-badge {
+  position: static;
+  margin-inline-start: 2px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 18px;
+  background: var(--todo-dock-amber-solid);
+  color: var(--todo-dock-amber-solid-fg);
+}
+
+.goal-todo-dock {
+  width: min(100%, var(--content-w, 48rem));
+  margin: 0 auto 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+  min-width: 0;
+}
+.goal-todo-dock.is-quiet-feedback {
+  border-color: var(--border);
+}
+.goal-todo-dock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 10px;
+  min-width: 0;
+}
+.goal-todo-dock-trigger {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.goal-todo-dock-trigger:focus-visible,
+.goal-todo-dock-ghost:focus-visible,
+.goal-todo-dock-primary:focus-visible,
+.goal-todo-dock-row-action:focus-visible,
+.goal-todo-dock-hidden-link:focus-visible,
+.goal-todo-dock-icon-btn:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+.goal-todo-dock-count {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--todo-dock-amber-solid);
+  color: var(--todo-dock-amber-solid-fg);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.goal-todo-dock-summary {
+  flex: none;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.goal-todo-dock-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.goal-todo-dock-blocking-summary {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--todo-dock-amber-bg);
+  color: var(--todo-dock-amber-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.goal-todo-dock-head-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.goal-todo-dock-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.goal-todo-dock-ghost:hover:not(:disabled) {
+  background: var(--hover);
+}
+.goal-todo-dock-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--text);
+  color: var(--surface);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.goal-todo-dock-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+.goal-todo-dock-primary:disabled,
+.goal-todo-dock-row-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.goal-todo-dock-alert {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.goal-todo-dock-alert.is-error {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.goal-todo-dock-alert > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.goal-todo-dock-feedback {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.goal-todo-dock-feedback.is-error {
+  color: var(--danger);
+}
+.goal-todo-dock-icon-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.goal-todo-dock-icon-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.goal-todo-dock-body {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+.goal-todo-dock-empty {
+  margin: 0;
+  padding: 12px 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.goal-todo-dock-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.goal-todo-dock-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  min-width: 0;
+}
+.goal-todo-dock-row + .goal-todo-dock-row {
+  border-top: 1px solid var(--border);
+}
+.goal-todo-dock-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.goal-todo-dock-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.goal-todo-dock-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.goal-todo-dock-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.goal-todo-dock-tag.is-priority {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.goal-todo-dock-tag.is-blocking {
+  background: var(--todo-dock-amber-bg);
+  color: var(--todo-dock-amber-fg);
+}
+.goal-todo-dock-tag.is-auto {
+  background: var(--loop-pill-mist-bg);
+  color: var(--loop-pill-mist-fg);
+}
+.goal-todo-dock-tag.is-hold {
+  background: var(--todo-dock-amber-bg);
+  color: var(--todo-dock-amber-fg);
+  border: 1px solid var(--todo-dock-amber-border);
+}
+.goal-todo-dock-row-action {
+  flex: none;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.goal-todo-dock-row-action:hover:not(:disabled) {
+  background: var(--hover);
+}
+.goal-todo-dock-hidden-link {
+  align-self: flex-start;
+  margin: 0 10px 8px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.goal-todo-dock-hidden-link:hover {
+  color: var(--text);
+}
+.goal-todo-dock-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.goal-todo-dock-guardrail {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.goal-todo-dock-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+@media (max-width: 640px) {
+  .goal-todo-dock {
+    width: calc(100% - 16px);
+    margin: 0 8px 6px;
+  }
+  .goal-todo-dock-bar {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+  .goal-todo-dock-preview {
+    display: none;
+  }
+  .goal-todo-dock-blocking-summary {
+    display: none;
+  }
+  .goal-todo-dock-footer {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .goal-todo-dock-footer-actions {
+    margin-inline-start: 0;
+    justify-content: flex-end;
+  }
+}

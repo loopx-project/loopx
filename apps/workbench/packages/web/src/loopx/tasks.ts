@@ -33,6 +33,12 @@ export {
 
 export type TaskState = 'open' | 'blocked' | 'deferred' | 'done';
 
+export interface DecisionScope {
+  kind: string;
+  granularity: string;
+  scopeKey: string;
+}
+
 export interface Task {
   id: string;
   role: TaskRole;
@@ -49,6 +55,7 @@ export interface Task {
   taskClass: string | null;
   actionKind: string | null;
   taskDomain: string | null;
+  decisionScope?: DecisionScope | null;
   archived: boolean;
   updatedAt: string | null;
   completedAt: string | null;
@@ -206,6 +213,22 @@ function resumeTodoDependency(resumeWhen: string | null): string | null {
   return id || null;
 }
 
+export function parseDecisionScope(raw: unknown): DecisionScope | null {
+  if (typeof raw === 'string') {
+    const parts = raw.trim().toLowerCase().split(':', 3);
+    if (parts.length !== 3) return null;
+    const [kind, granularity, scopeKey] = parts;
+    if (!kind || !granularity || !scopeKey) return null;
+    return { kind, granularity, scopeKey };
+  }
+  const obj = rec(raw);
+  const kind = str(obj.kind)?.trim().toLowerCase() ?? null;
+  const granularity = str(obj.granularity)?.trim().toLowerCase() ?? null;
+  const scopeKey = str(obj.scope_key ?? obj.scopeKey)?.trim().toLowerCase() ?? null;
+  if (!kind || !granularity || !scopeKey) return null;
+  return { kind, granularity, scopeKey };
+}
+
 export function isTaskDone(status: string | null) {
   return status === 'done' || status === 'completed' || status === 'verified';
 }
@@ -231,6 +254,7 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const blockedBy = uniqueIds([...strList(r.blocked_by), depFromResume]);
   const blocks = uniqueIds([...strList(r.blocks), ...successorTodoIds, unblocksTodoId]);
   const archiveState = str(r.archive_state);
+  const decisionScope = parseDecisionScope(r.decision_scope);
   return {
     id, role, state, priority, status: status ?? undefined,
     reviewMaterials: parseReviewMaterials(r.review_materials),
@@ -242,6 +266,7 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
     taskClass: str(r.task_class),
     actionKind: str(r.action_kind),
     taskDomain: str(r.task_domain),
+    ...(decisionScope ? { decisionScope } : {}),
     archived: archiveState !== null && archiveState !== 'active',
     updatedAt: str(r.updated_at),
     completedAt: str(r.completed_at),

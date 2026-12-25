@@ -100,7 +100,12 @@ type Args<K extends MessageKey> = Messages[K] extends (...args: infer A) => stri
 
 /** The message for `key` in the language on screen, with its values filled in. */
 export function t<K extends MessageKey>(key: K, ...args: Args<K>): string {
-  const message: string | ((...a: never[]) => string) = DICTIONARIES[current][key] ?? zh[key];
+  return tFor(current, key, ...args);
+}
+
+/** The message for `key` in an explicit locale without mutating global state. */
+export function tFor<K extends MessageKey>(loc: Locale, key: K, ...args: Args<K>): string {
+  const message: string | ((...a: never[]) => string) = DICTIONARIES[loc][key] ?? zh[key];
   return typeof message === 'function' ? (message as (...a: unknown[]) => string)(...args) : message;
 }
 
