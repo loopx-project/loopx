@@ -21,7 +21,7 @@ external chat integrations:
 ## Prerequisites
 
 - Python 3.11+ and `uv`
-- Node.js 22+ (used by the TypeScript control-plane manifest owner)
+- Node.js 24 LTS (`>=24.21.0`, used by the TypeScript control-plane manifest owner)
 - A clean clone of LoopX with test dependencies synced:
 
 ```bash
@@ -45,12 +45,21 @@ uv run --extra test python examples/loop-packs/run-standard-packs.py --pack exac
 uv run --extra test python examples/loop-packs/run-standard-packs.py --pack long-horizon-ablation --format json
 ```
 
-To verify manifest schemas and BYOC zero-egress qualification without running
-subprocesses:
+To verify manifest schemas and synthetic offline BYOC zero-egress preview
+qualification without running subprocesses, or to validate your own custom
+`manifest.json` file:
 
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
 ```
+
+> **Qualification boundary:** The starter runner evaluates manifests against a
+> clearly labeled synthetic offline BYOC guard preview
+> (`byoc_observation_mode: "synthetic_offline_preview"`) so external
+> contributors can run all checks locally without modifying host networking.
+> For live host BYOC zero-egress enforcement, run inside an isolated
+> loopback-only environment with `LOOPX_BYOC_ZERO_EGRESS=1`.
 
 ## Anatomy of a Standard Pack
 
@@ -80,3 +89,4 @@ Each pack under `examples/loop-packs/<slug>/manifest.json` follows
   [Testing and Quality](../development/testing-and-quality.md).
 - **Try live repository workflows:** follow [Getting started](getting-started.md)
   or [Newcomer command path](newcomer-command-path.md).
+- **中文指南：** [标准 Loop Pack：5 分钟中立快速上手](standard-loop-packs.zh-CN.md).

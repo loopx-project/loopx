@@ -10,18 +10,21 @@ No Lark credentials, cloud APIs, or personal LoopX registries are required.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKS_DIR = Path(__file__).resolve().parent
+MAX_MANIFEST_BYTES = 262_144
+SMOKE_TIMEOUT_SECONDS = 120
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -73,17 +76,74 @@ def _isolated_smoke_env(temp_home: Path) -> dict[str, str]:
     return env
 
 
-def verify_standard_pack(
-    spec: StandardPackSpec, *, validate_only: bool = False
+def _load_manifest_regular_file(
+    path: Path, *, max_bytes: int = MAX_MANIFEST_BYTES
 ) -> dict[str, Any]:
-    manifest_path = REPO_ROOT / spec.manifest_relpath
-    smoke_path = REPO_ROOT / spec.smoke_relpath
-    raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    """Read a manifest JSON object fail-closed (no symlinks, FIFOs, or oversized files)."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        raise ValueError(
+            f"unable to open manifest as a regular file: {exc.strerror or exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("manifest path must be a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"manifest file exceeds the {max_bytes}-byte size ceiling"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"manifest file exceeds the {max_bytes}-byte size ceiling"
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+    try:
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"manifest file must be valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("manifest file must contain a JSON object")
+    return parsed
+
+
+def verify_manifest_file(
+    manifest_path: Path,
+    *,
+    slug: str = "custom",
+    check_repo_entrypoints: bool = False,
+) -> dict[str, Any]:
+    """Validate and preview-qualify a single manifest JSON file fail-closed."""
+    try:
+        raw_manifest = _load_manifest_regular_file(manifest_path)
+    except ValueError as exc:
+        return {
+            "slug": slug,
+            "ok": False,
+            "stage": "manifest_read",
+            "error": str(exc),
+        }
 
     validation = validate_domain_pack_manifest(raw_manifest)
     if not validation.get("ok"):
         return {
-            "slug": spec.slug,
+            "slug": slug,
             "ok": False,
             "stage": "manifest_validation",
             "violations": validation.get("violations", []),
@@ -91,25 +151,26 @@ def verify_standard_pack(
 
     manifest = validation["manifest"]
     capability_ids = [cap["capability_id"] for cap in manifest["capabilities"]]
-    missing_entrypoints = [
-        cap["entrypoint"]
-        for cap in manifest["capabilities"]
-        if not (REPO_ROOT / cap["entrypoint"]).is_file()
-    ]
-    if missing_entrypoints:
-        return {
-            "slug": spec.slug,
-            "ok": False,
-            "stage": "entrypoint_check",
-            "missing_entrypoints": missing_entrypoints,
-        }
+    if check_repo_entrypoints:
+        missing_entrypoints = [
+            cap["entrypoint"]
+            for cap in manifest["capabilities"]
+            if not (REPO_ROOT / cap["entrypoint"]).is_file()
+        ]
+        if missing_entrypoints:
+            return {
+                "slug": slug,
+                "ok": False,
+                "stage": "entrypoint_check",
+                "missing_entrypoints": missing_entrypoints,
+            }
 
     qualification = qualify_domain_pack_execution(
         raw_manifest,
         env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
         byoc_guard={
             "ready": True,
-            "reason": "loopback_only",
+            "reason": "offline_preview_synthetic",
             "telemetry_suppressed": True,
         },
         mounted_verify_tree_packs=[],
@@ -117,39 +178,68 @@ def verify_standard_pack(
     )
     if not qualification.get("qualified"):
         return {
-            "slug": spec.slug,
+            "slug": slug,
             "ok": False,
             "stage": "qualification",
+            "byoc_observation_mode": "synthetic_offline_preview",
             "violations": qualification.get("violations", []),
         }
 
-    record: dict[str, Any] = {
-        "slug": spec.slug,
+    return {
+        "slug": slug,
         "pack_id": manifest["pack_id"],
         "title": manifest["title"],
         "manifest_digest": validation["manifest_digest"],
         "receipt_digest": qualification["receipt_digest"],
-        "smoke": spec.smoke_relpath,
-        "guide": spec.guide_relpath,
+        "byoc_observation_mode": "synthetic_offline_preview",
+        "grants_goal_authority": False,
+        "grants_merge_authority": False,
         "smoke_executed": False,
         "duration_seconds": 0.0,
         "ok": True,
     }
+
+
+def verify_standard_pack(
+    spec: StandardPackSpec, *, validate_only: bool = False
+) -> dict[str, Any]:
+    manifest_path = REPO_ROOT / spec.manifest_relpath
+    smoke_path = REPO_ROOT / spec.smoke_relpath
+    record = verify_manifest_file(
+        manifest_path,
+        slug=spec.slug,
+        check_repo_entrypoints=True,
+    )
+    if not record["ok"]:
+        return record
+
+    record["smoke"] = spec.smoke_relpath
+    record["guide"] = spec.guide_relpath
     if validate_only:
         return record
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"loopx-pack-{spec.slug}-") as tmp:
-        completed = subprocess.run(
-            [sys.executable, str(smoke_path)],
-            cwd=REPO_ROOT,
-            env=_isolated_smoke_env(Path(tmp)),
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                [sys.executable, str(smoke_path)],
+                cwd=REPO_ROOT,
+                env=_isolated_smoke_env(Path(tmp)),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=SMOKE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            record["smoke_executed"] = True
+            record["duration_seconds"] = round(time.monotonic() - started, 3)
+            record["ok"] = False
+            record["stage"] = "smoke_timeout"
+            record["stderr_tail"] = f"smoke timed out after {SMOKE_TIMEOUT_SECONDS}s"
+            return record
+
     record["smoke_executed"] = True
     record["duration_seconds"] = round(time.monotonic() - started, 3)
     record["returncode"] = completed.returncode
@@ -171,9 +261,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Select one standard pack or 'all' (default: all).",
     )
     parser.add_argument(
+        "--manifest",
+        help="Validate and offline-preview-qualify a single custom manifest.json file.",
+    )
+    parser.add_argument(
         "--validate-only",
         action="store_true",
-        help="Validate manifests and qualification receipts without running smokes.",
+        help="Validate manifests and preview qualification receipts without running smokes.",
     )
     parser.add_argument(
         "--format",
@@ -186,20 +280,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    selected = (
-        STANDARD_PACKS
-        if args.pack == "all"
-        else (STANDARD_PACK_BY_SLUG[args.pack],)
-    )
-    results = [
-        verify_standard_pack(spec, validate_only=args.validate_only)
-        for spec in selected
-    ]
+    if args.manifest:
+        results = [verify_manifest_file(Path(args.manifest).expanduser(), slug="custom")]
+        validate_only = True
+    else:
+        selected = (
+            STANDARD_PACKS
+            if args.pack == "all"
+            else (STANDARD_PACK_BY_SLUG[args.pack],)
+        )
+        results = [
+            verify_standard_pack(spec, validate_only=args.validate_only)
+            for spec in selected
+        ]
+        validate_only = args.validate_only
+
     all_ok = all(item["ok"] for item in results)
     summary = {
         "schema_version": "loopx_standard_loop_packs_run_v0",
         "ok": all_ok,
-        "validate_only": args.validate_only,
+        "validate_only": validate_only,
+        "byoc_observation_mode": "synthetic_offline_preview",
         "packs": results,
     }
     if args.format == "json":
@@ -207,10 +308,19 @@ def main(argv: list[str] | None = None) -> int:
     else:
         for item in results:
             status = "PASS" if item["ok"] else "FAIL"
-            mode = "validated" if not item.get("smoke_executed") else f"{item['duration_seconds']:.2f}s"
+            mode = (
+                "validated"
+                if not item.get("smoke_executed")
+                else f"{item['duration_seconds']:.2f}s"
+            )
             print(f"[{status}] {item['slug']} ({item.get('pack_id', '?')}) {mode}")
             if not item["ok"]:
-                print(f"  stage={item.get('stage')} detail={item.get('stderr_tail') or item.get('violations')}")
+                detail = (
+                    item.get("error")
+                    or item.get("stderr_tail")
+                    or item.get("violations")
+                )
+                print(f"  stage={item.get('stage')} detail={detail}")
     return 0 if all_ok else 1
 
 

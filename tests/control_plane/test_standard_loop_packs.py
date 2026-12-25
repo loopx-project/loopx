@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
 
 from loopx.control_plane.domain_pack_manifest import (
     qualify_domain_pack_execution,
@@ -50,7 +51,7 @@ def test_standard_loop_pack_manifests_are_valid_neutral_and_non_escalating() -> 
             env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
             byoc_guard={
                 "ready": True,
-                "reason": "loopback_only",
+                "reason": "offline_preview_synthetic",
                 "telemetry_suppressed": True,
             },
             mounted_verify_tree_packs=[],
@@ -59,7 +60,7 @@ def test_standard_loop_pack_manifests_are_valid_neutral_and_non_escalating() -> 
         assert receipt["qualified"] is True, receipt
 
 
-def test_standard_loop_pack_runner_validate_only_and_single_pack_execution() -> None:
+def test_standard_loop_pack_runner_executes_all_three_packs_and_labels_preview() -> None:
     validated_proc = subprocess.run(
         [sys.executable, str(RUNNER), "--validate-only", "--format", "json"],
         cwd=REPO_ROOT,
@@ -70,18 +71,12 @@ def test_standard_loop_pack_runner_validate_only_and_single_pack_execution() -> 
     validated_payload = json.loads(validated_proc.stdout)
     assert validated_payload["ok"] is True
     assert validated_payload["validate_only"] is True
+    assert validated_payload["byoc_observation_mode"] == "synthetic_offline_preview"
     assert [item["slug"] for item in validated_payload["packs"]] == list(EXPECTED_PACKS)
     assert all(len(item["manifest_digest"]) == 64 for item in validated_payload["packs"])
 
     exec_proc = subprocess.run(
-        [
-            sys.executable,
-            str(RUNNER),
-            "--pack",
-            "exact-head-pr-review",
-            "--format",
-            "json",
-        ],
+        [sys.executable, str(RUNNER), "--pack", "all", "--format", "json"],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
@@ -89,9 +84,85 @@ def test_standard_loop_pack_runner_validate_only_and_single_pack_execution() -> 
     )
     exec_payload = json.loads(exec_proc.stdout)
     assert exec_payload["ok"] is True
-    assert len(exec_payload["packs"]) == 1
-    assert exec_payload["packs"][0]["slug"] == "exact-head-pr-review"
-    assert exec_payload["packs"][0]["smoke_executed"] is True
+    assert [item["slug"] for item in exec_payload["packs"]] == list(EXPECTED_PACKS)
+    for item in exec_payload["packs"]:
+        assert item["ok"] is True, item
+        assert item["smoke_executed"] is True
+        assert item["byoc_observation_mode"] == "synthetic_offline_preview"
+        assert item["grants_goal_authority"] is False
+        assert item["grants_merge_authority"] is False
+
+
+def test_standard_loop_pack_runner_custom_manifest_and_fail_closed_io(
+    tmp_path: Path,
+) -> None:
+    valid_manifest = PACKS_ROOT / "issue-fix" / "manifest.json"
+    ok_proc = subprocess.run(
+        [sys.executable, str(RUNNER), "--manifest", str(valid_manifest), "--format", "json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    ok_payload = json.loads(ok_proc.stdout)
+    assert ok_payload["ok"] is True
+    assert ok_payload["packs"][0]["pack_id"] == "standard.issue_fix"
+
+    # Symlink rejected fail-closed.
+    link_path = tmp_path / "manifest-link.json"
+    link_path.symlink_to(valid_manifest)
+    sym_proc = subprocess.run(
+        [sys.executable, str(RUNNER), "--manifest", str(link_path), "--format", "json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert sym_proc.returncode == 1
+    sym_payload = json.loads(sym_proc.stdout)
+    assert sym_payload["ok"] is False
+    assert sym_payload["packs"][0]["stage"] == "manifest_read"
+
+    # Malformed JSON returns structured error without traceback.
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{invalid", encoding="utf-8")
+    bad_proc = subprocess.run(
+        [sys.executable, str(RUNNER), "--manifest", str(bad_json), "--format", "json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_proc.returncode == 1
+    assert json.loads(bad_proc.stdout)["packs"][0]["stage"] == "manifest_read"
+
+    # Oversized manifest rejected fail-closed.
+    big_file = tmp_path / "oversized.json"
+    big_file.write_bytes(b" " * (262_144 + 32))
+    big_proc = subprocess.run(
+        [sys.executable, str(RUNNER), "--manifest", str(big_file), "--format", "json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert big_proc.returncode == 1
+    assert "ceiling" in json.loads(big_proc.stdout)["packs"][0]["error"].lower()
+
+    # FIFO rejected without blocking.
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "manifest.fifo"
+        os.mkfifo(fifo_path)
+        fifo_proc = subprocess.run(
+            [sys.executable, str(RUNNER), "--manifest", str(fifo_path), "--format", "json"],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert fifo_proc.returncode == 1
+        assert json.loads(fifo_proc.stdout)["packs"][0]["stage"] == "manifest_read"
 
 
 def test_standard_loop_pack_runner_rejects_unknown_pack() -> None:
@@ -103,3 +174,17 @@ def test_standard_loop_pack_runner_rejects_unknown_pack() -> None:
         check=False,
     )
     assert rejected.returncode != 0
+
+
+def test_bilingual_standard_loop_pack_guides_declare_node24_and_stay_neutral() -> None:
+    en_guide = (REPO_ROOT / "docs" / "guides" / "standard-loop-packs.md").read_text(
+        encoding="utf-8"
+    )
+    zh_guide = (
+        REPO_ROOT / "docs" / "guides" / "standard-loop-packs.zh-CN.md"
+    ).read_text(encoding="utf-8")
+    assert "24.21.0" in en_guide
+    assert "24.21.0" in zh_guide
+    assert "Node.js 22" not in en_guide
+    assert "synthetic_offline_preview" in en_guide
+    assert "synthetic_offline_preview" in zh_guide

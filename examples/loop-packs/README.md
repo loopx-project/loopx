@@ -17,19 +17,21 @@ From a fresh checkout (after `uv sync --extra test`):
 uv run --extra test python examples/loop-packs/run-standard-packs.py
 ```
 
-Run a single pack or emit machine-readable JSON:
+Run a single pack, validate a custom manifest file, or emit machine-readable JSON:
 
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py --pack exact-head-pr-review --format json
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
 ```
 
 Every run:
 
-1. Validates each `manifest.json` through the TypeScript single owner
-   (`loopx/control_plane/domain_pack/manifest.ts`) and verifies non-escalating
+1. Reads each `manifest.json` fail-closed (rejecting symlinks, FIFOs, oversized
+   files, and malformed JSON), validates it through the TypeScript single owner
+   (`loopx/control_plane/domain_pack/manifest.ts`), and verifies non-escalating
    authority (`grants_goal_authority: false`, `grants_merge_authority: false`)
-   plus BYOC zero-egress qualification.
+   plus clearly labeled synthetic offline BYOC preview qualification.
 2. Executes each pack's verification smoke inside an isolated temporary `HOME`
    and `LOOPX_RUNTIME_ROOT` so your personal LoopX state is never touched.
 
