@@ -1186,7 +1186,7 @@ def task_stop_observation(
     *, latest: bool = False,
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
-    needs_window = (_choice_needs_progress(execution) or execution.get("result_kind") == "wait"
+    needs_window = (_choice_needs_progress(execution) or execution.get("result_kind") in ("wait", "user_action_required")
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
