@@ -16,6 +16,7 @@ export interface ManagedUpstreamSessionMeta {
   coreSessionId: string;
   goalId: string | null;
   managedAgentId: string | null;
+  executorEndpointId: string | null;
   adapterKind: string | null;
 }
 
@@ -46,6 +47,7 @@ interface AttachedSessionsPayload {
     core_session_id?: unknown;
     goal_id?: unknown;
     managed_agent_id?: unknown;
+    executor_endpoint_id?: unknown;
     adapter_kind?: unknown;
   }>;
   managed_upstream_complete?: unknown;
@@ -73,9 +75,22 @@ export function isValidManagedSubagentId(value: unknown): value is string {
   );
 }
 
+function mapRuntimeToken(value: string | null | undefined): 'agy' | 'codex' | null {
+  const normalized = (value ?? '').trim().toLowerCase();
+  if (normalized === 'agy' || normalized === 'agy-cli' || normalized === 'antigravity') return 'agy';
+  if (normalized === 'codex' || normalized === 'codex-cli') return 'codex';
+  return null;
+}
+
+function resolveOarHost(meta: { executorEndpointId?: string | null; managedAgentId?: string | null }): 'agy' | 'codex' | null {
+  const endpoint = (meta.executorEndpointId ?? '').trim();
+  if (endpoint) return mapRuntimeToken(endpoint);
+  return mapRuntimeToken(meta.managedAgentId);
+}
+
 /** Strictly map Core managed session metadata to a daemon async-subagent adapter ID. */
 export function daemonSubagentAdapterId(
-  meta: { managedAgentId?: string | null; adapterKind?: string | null },
+  meta: { managedAgentId?: string | null; executorEndpointId?: string | null; adapterKind?: string | null },
 ): 'agy' | 'codex' | null {
   const adapterKind = (meta.adapterKind ?? '').trim().toLowerCase();
   if (adapterKind) {
@@ -85,12 +100,12 @@ export function daemonSubagentAdapterId(
     if (adapterKind === 'codex_app_server' || adapterKind === 'codex' || adapterKind === 'codex-cli') {
       return 'codex';
     }
+    if (adapterKind === 'oar_runtime') {
+      return resolveOarHost(meta);
+    }
     return null;
   }
-  const agent = (meta.managedAgentId ?? '').trim().toLowerCase();
-  if (agent === 'agy' || agent === 'agy-cli' || agent === 'antigravity') return 'agy';
-  if (agent === 'codex' || agent === 'codex-cli') return 'codex';
-  return null;
+  return resolveOarHost(meta);
 }
 
 function cleanOptionalText(value: unknown): string | null {
@@ -113,6 +128,7 @@ function parseUpstreamRows(payload: AttachedSessionsPayload): Map<string, Manage
       coreSessionId,
       goalId: cleanOptionalText(row.goal_id),
       managedAgentId: cleanOptionalText(row.managed_agent_id),
+      executorEndpointId: cleanOptionalText(row.executor_endpoint_id),
       adapterKind: cleanOptionalText(row.adapter_kind),
     });
   }
@@ -136,8 +152,8 @@ export class ManagedSessionSubagents {
   private readonly cacheTtlMs: number;
   private readonly observationTimeoutMs: number;
   private readonly fallbackCwd: () => string;
-  private cache: { fetchedAt: number; complete: boolean; sessions: Map<string, ManagedUpstreamSessionMeta> } | null = null;
-  private inFlightMeta: Promise<Map<string, ManagedUpstreamSessionMeta>> | null = null;
+  private cache: { fetchedAt: number; sessions: Map<string, ManagedUpstreamSessionMeta> } | null = null;
+  private inFlightMeta: Promise<{ sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean }> | null = null;
   private readonly reads = new Map<string, ObservationRead>();
 
   constructor(private readonly opts: ManagedSubagentsOptions) {
@@ -146,18 +162,21 @@ export class ManagedSessionSubagents {
     this.fallbackCwd = opts.fallbackCwd ?? (() => process.cwd());
   }
 
-  private async fetchMetadata(force = false): Promise<Map<string, ManagedUpstreamSessionMeta>> {
+  private async fetchMetadata(force = false): Promise<{ sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean }> {
     const now = Date.now();
     if (!force && this.cache && now - this.cache.fetchedAt < this.cacheTtlMs) {
-      return this.cache.sessions;
+      return { sessions: this.cache.sessions, complete: true };
     }
     if (!this.inFlightMeta) {
       this.inFlightMeta = coreJson<AttachedSessionsPayload>('/api/attached-sessions', {}, this.opts.core)
         .then((payload) => {
           const parsed = parseUpstreamRows(payload ?? {});
           const complete = payload?.managed_upstream_complete !== false && Array.isArray(payload?.managed_upstream_sessions);
-          this.cache = { fetchedAt: Date.now(), complete, sessions: parsed };
-          return parsed;
+          // Never cache incomplete scans as authoritative.
+          if (complete) {
+            this.cache = { fetchedAt: Date.now(), sessions: parsed };
+          }
+          return { sessions: parsed, complete };
         })
         .finally(() => {
           this.inFlightMeta = null;
@@ -236,7 +255,8 @@ export class ManagedSessionSubagents {
 
     let sessions: Map<string, ManagedUpstreamSessionMeta>;
     try {
-      sessions = await this.fetchMetadata(false);
+      const fetched = await this.fetchMetadata(false);
+      sessions = fetched.sessions;
     } catch {
       if (this.cache) sessions = this.cache.sessions;
       else return empty;
@@ -255,6 +275,7 @@ export class ManagedSessionSubagents {
     const reads: Array<{ meta: ManagedUpstreamSessionMeta; read: ObservationRead }> = [];
     for (const meta of selected) {
       sessionMeta[meta.coreSessionId] = { goalId: meta.goalId, managedAgentId: meta.managedAgentId };
+      if (!isValidManagedSubagentId(meta.upstreamSessionId)) continue;
       const adapterId = daemonSubagentAdapterId(meta);
       const adapter = adapterId ? this.opts.adapters.get(adapterId) : undefined;
       if (!adapter?.observeSubagents) continue;
@@ -304,24 +325,30 @@ export class ManagedSessionSubagents {
       throw new HttpError(400, 'invalid subagent conversation id');
     }
 
-    let sessions: Map<string, ManagedUpstreamSessionMeta>;
+    let fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean };
     try {
-      sessions = await this.fetchMetadata(false);
+      fetched = await this.fetchMetadata(false);
     } catch {
       throw new HttpError(502, 'LoopX Core unavailable');
     }
 
-    let meta = sessions.get(coreSessionId);
+    let meta = fetched.sessions.get(coreSessionId);
     if (!meta) {
       try {
-        sessions = await this.fetchMetadata(true);
+        fetched = await this.fetchMetadata(true);
       } catch {
         throw new HttpError(502, 'LoopX Core unavailable');
       }
-      meta = sessions.get(coreSessionId);
+      meta = fetched.sessions.get(coreSessionId);
     }
     if (!meta) {
+      if (!fetched.complete) {
+        throw new HttpError(503, 'LoopX Core session scan incomplete');
+      }
       throw new HttpError(404, 'managed session not found');
+    }
+    if (!isValidManagedSubagentId(meta.upstreamSessionId)) {
+      throw new HttpError(404, 'invalid upstream session for managed session');
     }
 
     const adapterId = daemonSubagentAdapterId(meta);

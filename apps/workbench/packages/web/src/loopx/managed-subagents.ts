@@ -6,9 +6,15 @@ import {
   type ObservedHostSubagent,
   type ObservedHostSubagentStatus,
 } from '../../../daemon/src/subagent-tool';
+import { t } from '../i18n';
 import type { DispatchedAgentEntry, DispatchedAgentState } from './goal-dispatch-activity';
 import type { ManagerWorkStep } from './manager-steps';
 import type { OriginalConversation } from './original-conversations';
+
+export interface SubagentTurnWindow {
+  startedAt?: string | null;
+  endedAt?: string | null;
+}
 
 export interface ParsedSubagentStepMeta {
   toolName: string;
@@ -118,16 +124,32 @@ function normalizeMatchKey(value: string | undefined): string {
   return (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+const TURN_WINDOW_PRE_MS = 10_000;
+const TURN_WINDOW_POST_MS = 30_000;
+
+function rowInTurnWindow(row: ObservedHostSubagent, window?: SubagentTurnWindow): boolean {
+  if (!window) return true;
+  const rowMs = Date.parse(row.startedAt ?? '');
+  if (!Number.isFinite(rowMs)) return true;
+  const startMs = Date.parse(window.startedAt ?? '');
+  const endMs = Date.parse(window.endedAt ?? '');
+  if (Number.isFinite(startMs) && rowMs < startMs - TURN_WINDOW_PRE_MS) return false;
+  if (Number.isFinite(endMs) && rowMs > endMs + TURN_WINDOW_POST_MS) return false;
+  return true;
+}
+
 /**
  * Match inline `invoke_subagent` steps to daemon-observed host subagents:
  * 1. Exact `conversationId` match (when present in step detail).
  * 2. Exact `callId` match (`step.id === row.callId`).
  * 3. Safe unique-role fallback ONLY when exactly one unmatched step and one
- *    unmatched observed row share the exact normalized role (and compatible typeName).
+ *    unmatched observed row (within the optional turn window) share the exact
+ *    normalized role (and compatible typeName).
  */
 export function matchSubagentSteps(
   steps: readonly Pick<ManagerWorkStep, 'id' | 'kind' | 'title' | 'detail'>[],
   observedRows: readonly ObservedHostSubagent[] = [],
+  turnWindow?: SubagentTurnWindow,
 ): Map<string, ObservedHostSubagent> {
   const matched = new Map<string, ObservedHostSubagent>();
   if (!observedRows.length) return matched;
@@ -168,7 +190,7 @@ export function matchSubagentSteps(
   }
   const rowRoleCounts = new Map<string, number>();
   observedRows.forEach((row, i) => {
-    if (usedRows.has(i)) return;
+    if (usedRows.has(i) || !rowInTurnWindow(row, turnWindow)) return;
     const roleKey = normalizeMatchKey(row.role);
     if (!roleKey) return;
     rowRoleCounts.set(roleKey, (rowRoleCounts.get(roleKey) ?? 0) + 1);
@@ -180,7 +202,7 @@ export function matchSubagentSteps(
     if (!roleKey || stepRoleCounts.get(roleKey) !== 1 || rowRoleCounts.get(roleKey) !== 1) continue;
     const typeKey = normalizeMatchKey(parsed.typeName);
     const rowIdx = observedRows.findIndex((row, i) => {
-      if (usedRows.has(i)) return false;
+      if (usedRows.has(i) || !rowInTurnWindow(row, turnWindow)) return false;
       if (normalizeMatchKey(row.role) !== roleKey) return false;
       const rowType = normalizeMatchKey(row.typeName);
       return !typeKey || !rowType || typeKey === rowType;
@@ -217,7 +239,7 @@ export function buildInlineSubagentEntry(
   const role = sanitizeSubagentLabel(observed?.role ?? parsed.role, 80) ?? null;
   const typeName = sanitizeSubagentLabel(observed?.typeName ?? parsed.typeName, 40) ?? null;
   const conversationId = observed?.conversationId ?? parsed.conversationId ?? null;
-  const displayName = role || typeName || parsed.toolName || 'Subagent';
+  const displayName = role || typeName || parsed.toolName || t('loopx.subagentCard.defaultRole');
   const live = state === 'running' || state === 'dispatched';
   return {
     id: `managed:${coreSessionId}:${conversationId ?? observed?.callId ?? step.id}`,
@@ -265,7 +287,7 @@ export function buildManagedSubagentEntries(
       const role = sanitizeSubagentLabel(row.role, 80) ?? null;
       const typeName = sanitizeSubagentLabel(row.typeName, 40) ?? null;
       const conversationId = row.conversationId ?? null;
-      const displayName = role || typeName || 'Subagent';
+      const displayName = role || typeName || t('loopx.subagentCard.defaultRole');
       const live = row.status === 'running';
       list.push({
         id: `managed:${coreSessionId}:${conversationId ?? row.callId}`,

@@ -132,6 +132,28 @@ test('matchSubagentSteps uses exact callId and safe unique-role fallback without
   assert.equal(matched.get('step-role-unique')?.conversationId, childB);
   assert.equal(matched.get('dup-1'), undefined);
   assert.equal(matched.get('dup-2'), undefined);
+
+  // Tier 1 exact ConversationId match works even when step.id != row.callId.
+  const convMatched = matchSubagentSteps(
+    [{ id: 'oar-call-99', kind: 'tool', title: 'invoke_subagent', detail: `Role: Researcher\nConversationId: ${childA}` }],
+    [{ callId: 'agy-step-1-0', conversationId: childA, role: 'Researcher', status: 'running' }],
+  );
+  assert.equal(convMatched.get('oar-call-99')?.conversationId, childA);
+
+  // Tier 3 turn-window scoping prevents Turn 2 from matching Turn 1's completed subagent with the same role.
+  const crossTurn = matchSubagentSteps(
+    [{ id: 'oar-call-t2', kind: 'tool', title: 'invoke_subagent', detail: 'Role: Codebase Researcher\nTypeName: research' }],
+    [{
+      callId: 'agy-step-1-0',
+      conversationId: childA,
+      role: 'Codebase Researcher',
+      typeName: 'research',
+      status: 'completed',
+      startedAt: '2026-12-20T08:00:00.000Z',
+    }],
+    { startedAt: '2026-12-20T08:10:00.000Z', endedAt: '2026-12-20T08:12:00.000Z' },
+  );
+  assert.equal(crossTurn.get('oar-call-t2'), undefined);
 });
 
 test('resolveInlineSubagentStatus stays honest when unobserved and respects observed statuses', () => {
@@ -206,7 +228,7 @@ test('StewardWorkSteps renders inline clickable subagent cards without misleadin
       state: 'completed',
       title: 'invoke_subagent',
       duration_ms: 0,
-      detail: 'Role: Unobserved Helper\nTypeName: self',
+      detail: 'Role: Unobserved Helper\nTypeName: self\nPrompt: SECRET_PROMPT_TEXT_MUST_NEVER_RENDER',
     },
   ];
   const observed: ObservedHostSubagent[] = [
@@ -250,12 +272,19 @@ test('StewardWorkSteps renders inline clickable subagent cards without misleadin
     source: 'managed_session',
   });
 
-  // Card 2: unobserved subagent honestly reports 'launched' instead of completed.
+  // Card 2: unobserved subagent honestly reports 'launched' instead of completed, and expanding never leaks Prompt.
   assert.equal(cards[1]!.props['data-subagent-status'], 'launched');
   assert.equal(
     cards[1]!.findAll(node => node.type === 'button' && node.props['data-testid'] === 'inline-subagent-open').length,
     0,
   );
+  const expandBtn = cards[1]!.find(node => node.type === 'button' && node.props.className === 'managed-subagent-card-detail-toggle');
+  await act(async () => {
+    expandBtn.props.onClick({ stopPropagation() {} });
+  });
+  const expandedText = textOf(cards[1]);
+  assert.ok(expandedText.includes('Unobserved Helper'));
+  assert.equal(expandedText.includes('SECRET_PROMPT_TEXT_MUST_NEVER_RENDER'), false);
   await act(async () => { view.unmount(); });
 }));
 

@@ -47,12 +47,33 @@ function closeServer(server: Server): Promise<void> {
   return new Promise(resolve => server.close(() => resolve()));
 }
 
-test('daemonSubagentAdapterId strictly maps adapter_kind and managed_agent_id (fail-closed)', () => {
+test('daemonSubagentAdapterId strictly maps adapter_kind, oar_runtime, executor_endpoint_id, and managed_agent_id', () => {
   assert.equal(daemonSubagentAdapterId({ adapterKind: 'antigravity_ls', managedAgentId: 'researcher' }), 'agy');
   assert.equal(daemonSubagentAdapterId({ adapterKind: 'antigravity', managedAgentId: 'custom' }), 'agy');
   assert.equal(daemonSubagentAdapterId({ adapterKind: 'codex_app_server', managedAgentId: 'coder' }), 'codex');
+  // Real Core oar_runtime managed sessions.
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'agy-cli' }), 'agy');
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'codex' }), 'codex');
+  assert.equal(
+    daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'worker-1', executorEndpointId: 'agy-cli' }),
+    'agy',
+  );
+  assert.equal(
+    daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'worker-2', executorEndpointId: 'codex-cli' }),
+    'codex',
+  );
+  // Negative oar_runtime hosts fail closed.
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'claude-code' }), null);
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'pi' }), null);
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'opencode' }), null);
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'oar_runtime', managedAgentId: 'agy-cli', executorEndpointId: 'claude-code' }), null);
+  // Explicit unsupported adapter_kind always fails closed.
   assert.equal(daemonSubagentAdapterId({ adapterKind: 'acp', managedAgentId: 'agy' }), null);
   assert.equal(daemonSubagentAdapterId({ adapterKind: 'claude_code', managedAgentId: 'agy-cli' }), null);
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'claude_code_cli', managedAgentId: 'agy-cli' }), null);
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'kiro_cli', managedAgentId: 'agy' }), null);
+  assert.equal(daemonSubagentAdapterId({ adapterKind: 'deepseek_harness_segment', managedAgentId: 'codex' }), null);
+  // Absent adapter_kind fallback.
   assert.equal(daemonSubagentAdapterId({ adapterKind: null, managedAgentId: 'agy' }), 'agy');
   assert.equal(daemonSubagentAdapterId({ adapterKind: null, managedAgentId: 'agy-cli' }), 'agy');
   assert.equal(daemonSubagentAdapterId({ adapterKind: null, managedAgentId: 'antigravity' }), 'agy');
@@ -176,7 +197,8 @@ test('managed-sessions subagent endpoints observe real agy transcripts and enfor
             core_session_id: coreSessionId,
             goal_id: 'goal-managed-agy',
             managed_agent_id: 'worker-agy',
-            adapter_kind: 'antigravity_ls',
+            executor_endpoint_id: 'agy-cli',
+            adapter_kind: 'oar_runtime',
           },
           {
             session_id: '99999999-9999-4999-8999-999999999999',
@@ -303,6 +325,83 @@ test('managed-sessions subagent endpoints observe real agy transcripts and enfor
     assert.equal(badSess.status, 400);
   } finally {
     clearAgySubagentObserverCache();
+    await closeServer(httpServer);
+    await closeServer(coreServer);
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('managed-sessions does not cache incomplete scans and returns 503 for missing session on incomplete history()', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-managed-incomplete-'));
+  const dataDir = join(root, 'data');
+  const workdir = join(root, 'workspace');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  let calls = 0;
+  let complete = false;
+  const coreServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/attached-sessions') {
+      calls++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        bindings: [],
+        managed_upstream_complete: complete,
+        managed_upstream_sessions: complete
+          ? [{
+            session_id: parentUpstreamId,
+            core_session_id: coreSessionId,
+            goal_id: 'goal-managed-agy',
+            managed_agent_id: 'agy-cli',
+            executor_endpoint_id: 'agy-cli',
+            adapter_kind: 'oar_runtime',
+          }]
+          : [],
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const coreUrl = new URL(await listen(coreServer));
+  const store = new Store(dataDir);
+  const workdirs = new Workdirs([workdir], join(dataDir, 'workdirs.json'), join(dataDir, 'scratch'));
+  const adapters = new Map([['agy', new AgyAdapter(['agy'], { LOOPX_WORKBENCH_AGY_HOME: join(root, 'agy-empty') })]]);
+  const loopx = new LoopxService({ dataDir, adapters, dirs: workdirs, core: coreUrl });
+  const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(dataDir));
+  loopx.attach(manager);
+  const token = 'synthetic-token-incomplete';
+  const httpServer = createHttpServer({
+    manager,
+    token,
+    linkTokens: new LinkTokens(dataDir),
+    loopx,
+    coreUrl,
+    webDir: null,
+    version: 'test',
+  });
+  const baseUrl = await listen(httpServer);
+  const authHeaders = { Authorization: `Bearer ${token}` };
+
+  try {
+    // Incomplete scan returns 503 (never false 404) and is NOT cached.
+    const r1 = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/${encodeURIComponent(coreSessionId)}/subagents/${encodeURIComponent(childConvId)}/history`,
+      { headers: authHeaders },
+    );
+    assert.equal(r1.status, 503);
+    assert.equal(calls, 2); // initial fetch + forced refresh both ran because incomplete wasn't cached.
+
+    // Next list() must refetch (not serve cached incomplete snapshot) and see the recovered session.
+    complete = true;
+    const r2 = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents`, { headers: authHeaders });
+    assert.equal(r2.status, 200);
+    assert.equal(calls, 3);
+    const body = await r2.json() as { sessionMeta: Record<string, { goalId: string | null }> };
+    assert.equal(body.sessionMeta[coreSessionId]?.goalId, 'goal-managed-agy');
+  } finally {
     await closeServer(httpServer);
     await closeServer(coreServer);
     store.close();

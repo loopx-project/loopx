@@ -184,7 +184,13 @@ export function StoredTurnWork({
                 live={false}
                 roots={roots}
                 onOpenFile={onOpenFile}
-                subagentContext={subagentContext}
+                subagentContext={subagentContext ? {
+                  ...subagentContext,
+                  turnWindow: {
+                    startedAt: activeBounds?.startedAt ?? null,
+                    endedAt: activeBounds?.endedAt ?? null,
+                  },
+                } : undefined}
               />
               {result.steps.length > visible && <HistoryMore onClick={() => setVisible(n => n + PAGE_SIZE)} />}
             </>)}

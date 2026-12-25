@@ -12,6 +12,7 @@ import {
   matchSubagentSteps,
   parseSubagentStepDetail,
   resolveInlineSubagentStatus,
+  type SubagentTurnWindow,
 } from '../loopx/managed-subagents';
 import type { ManagerTurnState } from '../loopx/manager';
 import { workActions, type ManagerWorkStep } from '../loopx/manager-steps';
@@ -25,6 +26,7 @@ export interface ManagedSubagentStepContext {
   goalId: string;
   sessionId: string;
   observed?: readonly ObservedHostSubagent[];
+  turnWindow?: SubagentTurnWindow;
   onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
 }
 
@@ -257,7 +259,9 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({
 }) {
   const byId = new Map(steps.map(step => [step.id, step]));
   const matchedSubagents = useMemo(
-    () => (subagentContext ? matchSubagentSteps(steps, subagentContext.observed) : new Map<string, ObservedHostSubagent>()),
+    () => (subagentContext
+      ? matchSubagentSteps(steps, subagentContext.observed, subagentContext.turnWindow)
+      : new Map<string, ObservedHostSubagent>()),
     [steps, subagentContext],
   );
   const entries: WorkEntry[] = [];
@@ -369,7 +373,6 @@ function subagentStatusLabel(status: ReturnType<typeof resolveInlineSubagentStat
 
 function InlineSubagentCard({
   step,
-  rawDetail,
   context,
   observed,
   detailId,
@@ -377,7 +380,6 @@ function InlineSubagentCard({
   onToggleDetail,
 }: {
   step: ManagerWorkStep;
-  rawDetail: string | null;
   context: ManagedSubagentStepContext;
   observed?: ObservedHostSubagent;
   detailId: string;
@@ -394,6 +396,16 @@ function InlineSubagentCard({
   const metaParts = [parsed.typeName ?? observed?.typeName, parsed.model].filter(
     (part): part is string => Boolean(part && part !== roleLabel),
   );
+  const safeDetailLines = useMemo(() => {
+    const lines: string[] = [];
+    if (parsed.toolName) lines.push(`Tool: ${parsed.toolName}`);
+    if (roleLabel) lines.push(`Role: ${roleLabel}`);
+    const typeName = parsed.typeName ?? observed?.typeName;
+    if (typeName) lines.push(`TypeName: ${typeName}`);
+    if (parsed.model) lines.push(`Model: ${parsed.model}`);
+    if (entry.conversationId) lines.push(`ConversationId: ${entry.conversationId}`);
+    return lines;
+  }, [parsed.toolName, parsed.typeName, parsed.model, observed?.typeName, roleLabel, entry.conversationId]);
   const canInspect = Boolean(entry.conversationId && context.onOpenSubagent);
   const tone = status === 'running' ? 'is-running' : status === 'failed' ? 'is-failed' : status === 'completed' ? 'is-completed' : 'is-settled';
 
@@ -437,7 +449,7 @@ function InlineSubagentCard({
               <span>{t('loopx.subagentCard.inspect')}</span>
               <IconChevron size={12} />
             </button>
-          ) : rawDetail ? (
+          ) : safeDetailLines.length > 0 ? (
             <button
               type="button"
               className="managed-subagent-card-detail-toggle"
@@ -455,11 +467,11 @@ function InlineSubagentCard({
           ) : null}
         </div>
       </div>
-      {!canInspect && isExpanded && rawDetail ? (
+      {!canInspect && isExpanded && safeDetailLines.length > 0 ? (
         <div id={detailId} className="step-detail steward-work-step-detail managed-subagent-card-detail">
           <div className="step-detail-content">
             <pre className="steward-work-step-code">
-              <code>{rawDetail}</code>
+              <code>{safeDetailLines.join('\n')}</code>
             </pre>
           </div>
         </div>
@@ -509,7 +521,6 @@ function StepList({
             <InlineSubagentCard
               key={group.id}
               step={single.step}
-              rawDetail={single.rawDetail}
               context={subagentContext}
               observed={matchedSubagents.get(single.step.id)}
               detailId={detailId}

@@ -114,8 +114,8 @@ export function useManagedSessionSubagents(
       if (again) {
         again = false;
         void read();
-      } else {
-        timer = setTimeout(read, parentRunning.current || childRunning ? 3000 : 10_000);
+      } else if (parentRunning.current || childRunning) {
+        timer = setTimeout(read, 3000);
       }
     };
     refresh.current = read;

@@ -713,13 +713,16 @@ function AgentConversations({
   const onSubagentStepDetected = useCallback(() => {
     if (subagentSessionId) setStoredSubagentSession(subagentSessionId);
   }, [subagentSessionId]);
-  const [observedSubagentsState, setObservedSubagentsState] = useState<{ sessionId: string; rows: ObservedHostSubagent[] } | null>(null);
+  const [observedSubagentsState, setObservedSubagentsState] = useState<{ api: Api; sessionId: string; rows: ObservedHostSubagent[] } | null>(null);
   const managedSubagentRows = useMemo(
-    () => (subagentSessionId && observedSubagentsState?.sessionId === subagentSessionId
+    () => (subagentApi && subagentSessionId
+      && observedSubagentsState?.api === subagentApi
+      && observedSubagentsState.sessionId === subagentSessionId
       ? observedSubagentsState.rows
       : undefined),
-    [subagentSessionId, observedSubagentsState],
+    [subagentApi, subagentSessionId, observedSubagentsState],
   );
+  const lastAnyRunningRef = useRef(false);
   const shouldObserveSubagents = Boolean(
     active
     && subagentApi
@@ -729,30 +732,38 @@ function AgentConversations({
     && (Boolean(activeTurnId) || hasLiveSubagentStep || storedSubagentDetected),
   );
   useEffect(() => {
-    if (!shouldObserveSubagents || !subagentApi || !subagentSessionId) return;
+    if (!shouldObserveSubagents || !subagentApi || !subagentSessionId) {
+      lastAnyRunningRef.current = false;
+      return;
+    }
     const owner = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending = false;
+    let failures = 0;
     const poll = async () => {
       if (owner.signal.aborted || pending) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       clearTimeout(timer);
       pending = true;
-      let anyRunning = false;
+      let anyRunning = lastAnyRunningRef.current;
       try {
         const result = await subagentApi.managedSessionSubagents([subagentSessionId], owner.signal);
         if (owner.signal.aborted) return;
         const rows = result.bySession[subagentSessionId] ?? [];
+        failures = 0;
         anyRunning = rows.some(row => row.status === 'running');
-        setObservedSubagentsState({ sessionId: subagentSessionId, rows });
+        lastAnyRunningRef.current = anyRunning;
+        setObservedSubagentsState({ api: subagentApi, sessionId: subagentSessionId, rows });
       } catch {
-        // Keep last honest observation; missed polls never fabricate terminal state.
+        // Keep last honest observation; transient failures retry with capped backoff instead of stopping live polling.
+        failures += 1;
       } finally {
         pending = false;
       }
       if (owner.signal.aborted) return;
       if (activeTurnRef.current || anyRunning) {
-        timer = setTimeout(() => { void poll(); }, 4_000);
+        const delayMs = failures === 0 ? 4_000 : failures === 1 ? 8_000 : 15_000;
+        timer = setTimeout(() => { void poll(); }, delayMs);
       }
     };
     const onVisible = () => {
@@ -1462,7 +1473,10 @@ function AgentConversations({
           earlierSteps={liveTurn.earlierSteps}
           roots={effectiveRoots}
           onOpenFile={onOpenFile}
-          subagentContext={subagentContext}
+          subagentContext={subagentContext ? {
+            ...subagentContext,
+            turnWindow: { startedAt: liveTurn.startedAt, endedAt: null },
+          } : undefined}
         />
         {liveTurn.answer && <div className="original-live-answer">
           <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
