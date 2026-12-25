@@ -680,3 +680,89 @@ test('GoalTodoDock resets state on token change, never leaks token, and handles 
 
   act(() => renderer.unmount());
 });
+
+test('GoalTodoDock supports 3 typed lanes: Core direct resolve (0 tokens) then guarded agent supervise', async () => {
+  const postCalls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST' && url.includes('/api/chat/goals/goal-alpha/todo-supervise')) {
+      postCalls.push(url);
+      return responseJson({
+        ok: true,
+        goal_id: 'goal-alpha',
+        executed: true,
+        completed_todo_ids: ['u-direct'],
+        unblocked_todo_ids: ['a-wait'],
+        failed_todos: [],
+        agent_supervise_ids: ['u-agent'],
+        hard_gate_hold_ids: ['u-hold'],
+      });
+    }
+    return responseJson(statusPayloadFor([
+      {
+        todo_id: 'u-direct',
+        role: 'user',
+        title: 'Close verified stale note',
+        status: 'open',
+        priority: 'P1',
+        task_class: 'user_action',
+        supervise_recommendation: {
+          schema_version: 'todo_supervise_recommendation_v0',
+          action: 'complete',
+          reversible: true,
+          summary: 'Verified obsolete',
+        },
+      },
+      {
+        todo_id: 'u-agent',
+        role: 'user',
+        title: 'Apply review feedback',
+        status: 'open',
+        priority: 'P2',
+        task_class: 'user_action',
+      },
+      {
+        todo_id: 'u-hold',
+        role: 'user',
+        title: 'Merge PR #88',
+        status: 'open',
+        priority: 'P0',
+        task_class: 'user_gate',
+      },
+    ]));
+  }) as typeof fetch;
+
+  const sent: string[] = [];
+  let changed = 0;
+  const renderer = renderDock({
+    attentionOpenCount: 3,
+    canReply: true,
+    onAutoSupervise: async (instruction) => { sent.push(instruction); },
+    onChanged: () => { changed += 1; },
+  });
+  await flush();
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-expand-btn' }).props.onClick();
+    await tick();
+  });
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-row-u-direct' }).props['data-lane'], 'direct_typed_resolve');
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-row-u-agent' }).props['data-lane'], 'agent_supervise');
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-row-u-hold' }).props['data-lane'], 'hard_gate_hold');
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-footer-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+
+  assert.equal(postCalls.length, 1);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.includes('u-agent'));
+  assert.ok(!sent[0]!.includes('u-direct'), 'direct-resolved id must not be re-dispatched to agent');
+  assert.ok(!sent[0]!.includes('u-hold'), 'hard-gate id must never be dispatched to agent');
+  assert.equal(changed, 1);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' }).props['data-expanded'], 'false');
+
+  act(() => renderer.unmount());
+});

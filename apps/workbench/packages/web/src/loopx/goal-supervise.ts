@@ -1,12 +1,13 @@
 /**
  * Pure planner for the Loop page proactive User Todo dock and one-click auto-supervise flow.
- * Relies strictly on typed Core fields (`taskClass`, `actionKind`, `decisionScope`, dependency links)
- * with fail-closed classification — never prose/title/regex scraping.
+ * Mirrors Core TypeScript authority (`loopx/control_plane/todos/supervise_plan.ts`) strictly
+ * from typed fields (`taskClass`, `actionKind`, `decisionScope`, `superviseRecommendation`,
+ * dependency links) with fail-closed classification — never prose/title/regex scraping.
  */
 import { tFor, type Locale } from '../i18n';
 import type { GoalTasks, Task } from './tasks';
 
-export type UserTodoLane = 'hard_gate_hold' | 'agent_supervise';
+export type UserTodoLane = 'direct_typed_resolve' | 'agent_supervise' | 'hard_gate_hold';
 
 /**
  * Explicitly reversible decision_scope kinds eligible for auto-supervision.
@@ -47,6 +48,8 @@ export interface GoalSupervisionPlan {
   hiddenOpenCount: number;
   blockingCount: number;
   items: GoalSupervisionItem[];
+  directResolve: GoalSupervisionItem[];
+  agentSupervise: GoalSupervisionItem[];
   autoEligible: GoalSupervisionItem[];
   hardGateHold: GoalSupervisionItem[];
   summaryTodo: GoalSupervisionItem | null;
@@ -111,6 +114,11 @@ export function classifyUserTodoLane(task: Task): UserTodoLane {
     }
   }
 
+  const rec = task.superviseRecommendation;
+  if (task.state === 'open' && rec && rec.reversible === true && rec.action === 'complete') {
+    return 'direct_typed_resolve';
+  }
+
   return 'agent_supervise';
 }
 
@@ -126,6 +134,8 @@ export function buildGoalSupervisionPlan(
       hiddenOpenCount: safeFallback,
       blockingCount: 0,
       items: [],
+      directResolve: [],
+      agentSupervise: [],
       autoEligible: [],
       hardGateHold: [],
       summaryTodo: null,
@@ -154,7 +164,11 @@ export function buildGoalSupervisionPlan(
   const hiddenOpenCount = Math.max(0, tasks.user.hiddenOpen);
   const openCount = listedOpenCount + hiddenOpenCount;
   // Deferred and blocked user todos remain visible in `items` but are excluded from auto-supervision.
-  const autoEligible = items.filter(item => item.lane === 'agent_supervise' && item.task.state === 'open');
+  const directResolve = items.filter(item => item.lane === 'direct_typed_resolve' && item.task.state === 'open');
+  const agentSupervise = items.filter(item => item.lane === 'agent_supervise' && item.task.state === 'open');
+  const autoEligible = items.filter(
+    item => (item.lane === 'direct_typed_resolve' || item.lane === 'agent_supervise') && item.task.state === 'open',
+  );
   const hardGateHold = items.filter(item => item.lane === 'hard_gate_hold');
 
   return {
@@ -163,6 +177,8 @@ export function buildGoalSupervisionPlan(
     hiddenOpenCount,
     blockingCount: items.filter(item => item.blocking).length,
     items,
+    directResolve,
+    agentSupervise,
     autoEligible,
     hardGateHold,
     summaryTodo: items[0] ?? null,
@@ -176,9 +192,12 @@ function compactTitle(title: string): string {
 export function buildAutoSuperviseInstruction(
   plan: GoalSupervisionPlan,
   loc: Locale = 'zh',
+  onlyIds?: readonly string[],
 ): string {
-  if (plan.autoEligible.length === 0) return '';
-  const todoLines = plan.autoEligible.map(({ task }) => `- \`${task.id}\`: ${compactTitle(task.title)}`).join('\n');
+  const allowedSet = onlyIds ? new Set(onlyIds) : null;
+  const targets = plan.agentSupervise.filter(item => !allowedSet || allowedSet.has(item.task.id));
+  if (targets.length === 0) return '';
+  const todoLines = targets.map(({ task }) => `- \`${task.id}\`: ${compactTitle(task.title)}`).join('\n');
   const hiddenNote = plan.hiddenOpenCount > 0
     ? tFor(loc, 'loopx.todoDock.promptHiddenNote', plan.hiddenOpenCount)
     : '';

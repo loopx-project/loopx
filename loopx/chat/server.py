@@ -1092,6 +1092,53 @@ class ChatRequestHandler(
             return
         self._send_json(payload)
 
+    def _goal_todo_supervise(self, goal_id: str, *, execute: bool) -> None:
+        from urllib.parse import unquote
+        from ..control_plane.todos.supervise import execute_goal_todo_supervise, plan_goal_todo_supervise
+
+        resolved_goal_id = unquote(goal_id).strip()
+        if not resolved_goal_id:
+            return self._send_error("goal_id is required", status=400)
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        if execute:
+            owner = self.headers.get_all("X-LoopX-Local-Owner", []) == ["1"]
+            if not owner:
+                return self._send_error("Owner access required for todo supervise execution.", status=403, error_code="owner_required")
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                return self._send_error(str(exc), status=400)
+            if body.get("read_only") is True or query.get("read_only") == ["true"]:
+                return self._send_error("Read-only callers cannot execute todo supervise.", status=403, error_code="read_only")
+            actor_agent_id = _compact_text(body.get("agent_id"), limit=120) or None
+        else:
+            actor_agent_id = None
+        runtime_root_arg = (
+            str(self.server.runtime_root_override)
+            if self.server.runtime_root_override is not None
+            else None
+        )
+        try:
+            self._registry_and_goal(resolved_goal_id)
+            if execute:
+                payload = execute_goal_todo_supervise(
+                    registry_path=self.server.registry_path,
+                    goal_id=resolved_goal_id,
+                    runtime_root_arg=runtime_root_arg,
+                    actor_agent_id=actor_agent_id,
+                )
+            else:
+                payload = plan_goal_todo_supervise(
+                    registry_path=self.server.registry_path,
+                    goal_id=resolved_goal_id,
+                    runtime_root_arg=runtime_root_arg,
+                )
+        except ValueError as exc:
+            return self._send_error(str(exc), status=400)
+        except Exception as exc:  # noqa: BLE001
+            return self._send_error(str(exc) or "Todo supervise failed.", status=500)
+        self._send_json(payload, status=200 if payload.get("ok") else 409)
+
     def _goal_channel_extension_ready(self) -> str | None:
         try:
             registry = load_registry(self.server.registry_path)
@@ -1252,6 +1299,8 @@ class ChatRequestHandler(
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
             return self._project_collaboration(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "todo-supervise":
+            return self._goal_todo_supervise(parts[3], execute=False)
         if path == DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH:
             return self._handle_extension_presentation_surfaces()
         if path == DEFAULT_EXTENSION_PROJECTION_PATH:
@@ -1470,6 +1519,8 @@ class ChatRequestHandler(
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
             return self._project_collaboration(parts[3], apply=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "todo-supervise":
+            return self._goal_todo_supervise(parts[3], execute=True)
         if self._dispatch_zcode_goal(path, apply=True):
             return
         post_dispatch: dict[str, Callable[[], None]] = {

@@ -39,6 +39,25 @@ export interface DecisionScope {
   scopeKey: string;
 }
 
+export interface TodoSuperviseRecommendation {
+  schemaVersion: string;
+  action: 'complete' | 'delegate';
+  summary: string;
+  reversible: boolean;
+  note?: string;
+}
+
+export interface GoalSuperviseExecuteReceipt {
+  ok: boolean;
+  goalId: string;
+  executed: boolean;
+  completedTodoIds: string[];
+  unblockedTodoIds: string[];
+  failedTodos: Array<{ todoId: string; error: string }>;
+  agentSuperviseIds: string[];
+  hardGateHoldIds: string[];
+}
+
 export interface Task {
   id: string;
   role: TaskRole;
@@ -57,6 +76,7 @@ export interface Task {
   taskDomain: string | null;
   decisionScope?: DecisionScope | null;
   decisionScopeMalformed?: boolean;
+  superviseRecommendation?: TodoSuperviseRecommendation | null;
   archived: boolean;
   updatedAt: string | null;
   completedAt: string | null;
@@ -236,6 +256,36 @@ export function parseDecisionScope(raw: unknown): DecisionScope | null {
   return { kind, granularity, scopeKey };
 }
 
+export function parseSuperviseRecommendation(raw: unknown): TodoSuperviseRecommendation | null {
+  let candidate: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  const obj = rec(candidate);
+  const schemaVersion = str(obj.schema_version ?? obj.schemaVersion) ?? 'todo_supervise_recommendation_v0';
+  if (schemaVersion !== 'todo_supervise_recommendation_v0') return null;
+  const action = str(obj.action)?.trim().toLowerCase();
+  if (action !== 'complete' && action !== 'delegate') return null;
+  if (typeof obj.reversible !== 'boolean') return null;
+  const summary = str(obj.summary)?.trim();
+  if (!summary || summary.length > 240) return null;
+  const note = str(obj.note)?.trim();
+  if (note && note.length > 400) return null;
+  return {
+    schemaVersion,
+    action,
+    summary,
+    reversible: obj.reversible,
+    ...(note ? { note } : {}),
+  };
+}
+
 export function isTaskDone(status: string | null) {
   return status === 'done' || status === 'completed' || status === 'verified';
 }
@@ -263,6 +313,7 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const archiveState = str(r.archive_state);
   const decisionScope = parseDecisionScope(r.decision_scope);
   const decisionScopeMalformed = !decisionScope && hasRawDecisionScope(r.decision_scope);
+  const superviseRecommendation = parseSuperviseRecommendation(r.supervise_recommendation);
   return {
     id, role, state, priority, status: status ?? undefined,
     reviewMaterials: parseReviewMaterials(r.review_materials),
@@ -276,6 +327,7 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
     taskDomain: str(r.task_domain),
     ...(decisionScope ? { decisionScope } : {}),
     ...(decisionScopeMalformed ? { decisionScopeMalformed: true } : {}),
+    ...(superviseRecommendation ? { superviseRecommendation } : {}),
     archived: archiveState !== null && archiveState !== 'active',
     updatedAt: str(r.updated_at),
     completedAt: str(r.completed_at),
@@ -362,6 +414,37 @@ export async function fetchGoalTasks(token: string | undefined, goalId: string, 
   if (!res.ok) throw new LoopxStatusError('unavailable', `status answered ${res.status}`);
   try { return parseGoalTasks(await res.json(), goalId); }
   catch (error) { throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error)); }
+}
+
+/** Execute ONLY Core-approved deterministic `direct_typed_resolve` user todos (0 LLM tokens). */
+export async function executeGoalSuperviseCore(
+  token: string | undefined,
+  goalId: string,
+  signal?: AbortSignal,
+  hostId?: string | null,
+): Promise<GoalSuperviseExecuteReceipt> {
+  const raw = await requestJson<Raw>(
+    token,
+    `/api/loopx/api/chat/goals/${encodeURIComponent(goalId)}/todo-supervise`,
+    { method: 'POST', signal, body: '{}' },
+    hostId,
+  );
+  const failedRaw = Array.isArray(raw.failed_todos) ? raw.failed_todos : [];
+  return {
+    ok: raw.ok === true,
+    goalId: str(raw.goal_id) ?? goalId,
+    executed: raw.executed === true,
+    completedTodoIds: strList(raw.completed_todo_ids),
+    unblockedTodoIds: strList(raw.unblocked_todo_ids),
+    failedTodos: failedRaw.flatMap(entry => {
+      const item = rec(entry);
+      const todoId = str(item.todo_id);
+      const error = str(item.error);
+      return todoId && error ? [{ todoId, error }] : [];
+    }),
+    agentSuperviseIds: strList(raw.agent_supervise_ids),
+    hardGateHoldIds: strList(raw.hard_gate_hold_ids),
+  };
 }
 
 // ---------------------------------------------------------------- todo APIs

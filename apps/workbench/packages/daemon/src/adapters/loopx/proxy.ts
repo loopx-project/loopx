@@ -75,6 +75,10 @@ function isGoalResults(path: string | null): boolean {
   return path !== null && /^\/api\/chat\/goal-results(?:[;/]|$)/.test(path);
 }
 
+function isGoalTodoSupervise(path: string | null): boolean {
+  return path !== null && /^\/api\/chat\/goals\/[^/]+\/todo-supervise\/*(?:;[^/]*)?$/.test(path);
+}
+
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
 export function requiresLocalOwner(path: string | null): boolean {
   return isGoalResults(path) || path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns))\/*(?:;[^/]*)?$/.test(path);
@@ -243,7 +247,8 @@ export function proxyToCore(
     const taskReturns = path === '/api/chat/todo/returns';
     const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
     const report = isGoalResults(path);
-    if (requiresLocalOwner(path) && (options?.localOwner !== true || invalidReturnRoute || (report && !localCore(core)))) {
+    const superviseWrite = req.method === 'POST' && isGoalTodoSupervise(path);
+    if ((requiresLocalOwner(path) || superviseWrite) && (options?.localOwner !== true || invalidReturnRoute || (report && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report ? 'owner_required' : 'handoff_owner' }));
       resolve();
@@ -263,7 +268,7 @@ export function proxyToCore(
     let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
     if ((canUseStewardUploads && attachmentRequest) ||
-        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns))) headers['x-loopx-local-owner'] = '1';
+        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || superviseWrite))) headers['x-loopx-local-owner'] = '1';
     // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {

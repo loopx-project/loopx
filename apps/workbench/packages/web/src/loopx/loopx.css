@@ -5272,6 +5272,8 @@ button.goal-distance-chip:hover {
   --todo-dock-amber-bg: #fff5e6;
   --todo-dock-amber-fg: #7a3e00;
   --todo-dock-amber-border: #e5c394;
+  --todo-dock-green-bg: #e7f6ec;
+  --todo-dock-green-fg: #14532d;
 }
 :root[data-theme='dark'] {
   --todo-dock-amber-solid: #e6a95c;
@@ -5279,6 +5281,8 @@ button.goal-distance-chip:hover {
   --todo-dock-amber-bg: #2f2416;
   --todo-dock-amber-fg: #f3c481;
   --todo-dock-amber-border: #664a24;
+  --todo-dock-green-bg: #162e20;
+  --todo-dock-green-fg: #8ce0aa;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
@@ -5287,6 +5291,8 @@ button.goal-distance-chip:hover {
     --todo-dock-amber-bg: #2f2416;
     --todo-dock-amber-fg: #f3c481;
     --todo-dock-amber-border: #664a24;
+    --todo-dock-green-bg: #162e20;
+    --todo-dock-green-fg: #8ce0aa;
   }
 }
 
@@ -5584,6 +5590,10 @@ button.goal-distance-chip:hover {
 .goal-todo-dock-tag.is-blocking {
   background: var(--todo-dock-amber-bg);
   color: var(--todo-dock-amber-fg);
+}
+.goal-todo-dock-tag.is-direct {
+  background: var(--todo-dock-green-bg);
+  color: var(--todo-dock-green-fg);
 }
 .goal-todo-dock-tag.is-auto {
   background: var(--loop-pill-mist-bg);

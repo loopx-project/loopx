@@ -8,6 +8,7 @@ import {
 } from '../loopx/goal-supervise';
 import {
   defaultTodoActorAgent,
+  executeGoalSuperviseCore,
   executeTodoMutationOneClick,
   fetchGoalTasks,
   knownAgents,
@@ -142,7 +143,10 @@ export function GoalTodoDock({
     return null;
   }
 
-  const canSupervise = canReply && Boolean(onAutoSupervise) && plan.autoEligible.length > 0;
+  const canDirect = canMutate && plan.directResolve.length > 0;
+  const canAgentSupervise = canReply && Boolean(onAutoSupervise) && plan.agentSupervise.length > 0;
+  const canSupervise = canDirect || canAgentSupervise;
+  const actionableCount = (canDirect ? plan.directResolve.length : 0) + (canAgentSupervise ? plan.agentSupervise.length : 0);
   const busy = busyTodoId !== null || supervising;
 
   async function handleQuickResolve(item: GoalSupervisionItem) {
@@ -202,27 +206,71 @@ export function GoalTodoDock({
   }
 
   async function handleAutoSupervise() {
-    if (!goalId || !canSupervise || !onAutoSupervise || busy) return;
-    const instruction = buildAutoSuperviseInstruction(plan, locale());
-    if (!instruction) return;
+    if (!goalId || !canSupervise || busy) return;
     const gen = ++actionGenRef.current;
     const capturedScope = scopeIdentity;
-    const eligibleCount = plan.autoEligible.length;
     setSupervising(true);
     setActionError(null);
     setNotice(null);
+    let directDoneCount = 0;
+    let remainingIds: string[] = canAgentSupervise ? plan.agentSupervise.map(item => item.task.id) : [];
+    const controller = new AbortController();
+    actionAbortRef.current?.abort();
+    actionAbortRef.current = controller;
     try {
-      await onAutoSupervise(instruction);
-      if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
-      setExpanded(false);
-      setNotice(t('loopx.todoDock.superviseSent', eligibleCount));
-      setLocalRefresh(n => n + 1);
-      onChanged?.();
+      if (canDirect) {
+        const receipt = await executeGoalSuperviseCore(token, goalId, controller.signal, hostId);
+        if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
+        directDoneCount = receipt.completedTodoIds.length;
+        if (!receipt.ok || receipt.failedTodos.length > 0) {
+          const detail = receipt.failedTodos.map(f => `${f.todoId}: ${f.error}`).join('; ');
+          setActionError(detail || t('loopx.todoDock.superviseDirectPartial', directDoneCount, receipt.failedTodos.length));
+          if (directDoneCount > 0) {
+            setLocalRefresh(n => n + 1);
+            onChanged?.();
+          }
+          return;
+        }
+        const safeAgentSet = new Set(plan.agentSupervise.map(item => item.task.id));
+        remainingIds = canAgentSupervise
+          ? receipt.agentSuperviseIds.filter(id => safeAgentSet.has(id))
+          : [];
+      }
+
+      if (canAgentSupervise && onAutoSupervise && remainingIds.length > 0) {
+        const instruction = buildAutoSuperviseInstruction(plan, locale(), remainingIds);
+        if (instruction) {
+          await onAutoSupervise(instruction);
+          if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
+          setExpanded(false);
+          setNotice(
+            directDoneCount > 0
+              ? t('loopx.todoDock.superviseMixedDone', directDoneCount, remainingIds.length)
+              : t('loopx.todoDock.superviseSent', remainingIds.length),
+          );
+          setLocalRefresh(n => n + 1);
+          onChanged?.();
+          return;
+        }
+      }
+
+      if (directDoneCount > 0) {
+        setExpanded(false);
+        setNotice(t('loopx.todoDock.superviseDirectDone', directDoneCount));
+        setLocalRefresh(n => n + 1);
+        onChanged?.();
+      }
     } catch (cause) {
       if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
       if (cause instanceof DOMException && cause.name === 'AbortError') return;
+      if (cause instanceof TodoApiError && cause.code === 'action_cancelled') return;
+      if (directDoneCount > 0) {
+        setLocalRefresh(n => n + 1);
+        onChanged?.();
+      }
       setActionError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.todoDock.superviseError'));
     } finally {
+      if (actionAbortRef.current === controller) actionAbortRef.current = null;
       if (mountedRef.current && actionGenRef.current === gen && scopeRef.current === capturedScope) {
         setSupervising(false);
       }
@@ -298,7 +346,7 @@ export function GoalTodoDock({
               aria-busy={supervising}
               onClick={() => void handleAutoSupervise()}
             >
-              {supervising ? t('loopx.todoDock.supervising') : t('loopx.todoDock.superviseShortCount', plan.autoEligible.length)}
+              {supervising ? t('loopx.todoDock.supervising') : t('loopx.todoDock.superviseShortCount', actionableCount)}
             </button>
           )}
         </div>
@@ -346,11 +394,12 @@ export function GoalTodoDock({
               {plan.items.map(item => {
                 const isGate = isNormalizedUserGateClass(item.task.taskClass);
                 const isHold = item.lane === 'hard_gate_hold';
+                const isDirect = item.lane === 'direct_typed_resolve';
                 const isRowBusy = busyTodoId === item.task.id;
                 return (
                   <li
                     key={item.task.id}
-                    className={`goal-todo-dock-row${isHold ? ' is-hold' : ''}`}
+                    className={`goal-todo-dock-row${isHold ? ' is-hold' : isDirect ? ' is-direct' : ''}`}
                     data-testid={`goal-todo-dock-row-${item.task.id}`}
                     data-lane={item.lane}
                   >
@@ -363,9 +412,15 @@ export function GoalTodoDock({
                         {item.blocking && (
                           <span className="goal-todo-dock-tag is-blocking">{t('loopx.todoDock.blockingTag')}</span>
                         )}
-                        <span className={`goal-todo-dock-tag ${isHold ? 'is-hold' : 'is-auto'}`}>
+                        <span className={`goal-todo-dock-tag ${isHold ? 'is-hold' : isDirect ? 'is-direct' : 'is-auto'}`}>
                           {isHold && <IconShieldAlert size={11} />}
-                          <span>{isHold ? t('loopx.todoDock.laneHold') : t('loopx.todoDock.laneAuto')}</span>
+                          <span>
+                            {isHold
+                              ? t('loopx.todoDock.laneHold')
+                              : isDirect
+                                ? t('loopx.todoDock.laneDirect')
+                                : t('loopx.todoDock.laneAuto')}
+                          </span>
                         </span>
                       </div>
                     </div>
@@ -420,7 +475,7 @@ export function GoalTodoDock({
                 >
                   {supervising
                     ? t('loopx.todoDock.supervising')
-                    : t('loopx.todoDock.superviseAction', plan.autoEligible.length)}
+                    : t('loopx.todoDock.superviseAction', actionableCount)}
                 </button>
               )}
             </div>
