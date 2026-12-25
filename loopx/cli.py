@@ -17,6 +17,7 @@ from .cli_commands.automation_cadence import (
 )
 
 import argparse
+import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
@@ -698,6 +699,7 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
         args,
         registry_path=registry_path,
         print_payload=print_payload,
+        registry_was_supplied=user_supplied_registry(raw_argv) or bool(os.environ.get("LOOPX_REGISTRY")),
     )
     if registry_admin_result is not None:
         return registry_admin_result

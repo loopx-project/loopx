@@ -671,6 +671,24 @@ test('unverified or failed Core writes keep a usable local chat without claiming
   }
 });
 
+test('rebindThread retries Core binding for an existing Goal thread and clears failure once recorded', async () => {
+  const { service, cli } = harness('none', { global: true, bindFailure: 'exit' });
+  const joined = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
+  assert.equal(joined.coreBinding.status, 'unavailable');
+  assert.equal(joined.coreBinding.reason, 'bind_failed');
+  // Clear simulated failure in registry so retry succeeds
+  const reg = JSON.parse(readFileSync(cli.registry, 'utf8'));
+  delete reg.goals[0].bindFailure;
+  writeFileSync(cli.registry, JSON.stringify(reg));
+  const retried = await service.rebindThread({ threadId: joined.threadId });
+  assert.deepEqual(retried, {
+    threadId: joined.threadId,
+    goalId: 'g-a',
+    coreBinding: { status: 'recorded', hostSurface: 'workbench', threadId: joined.threadId, agentId: 'writer' },
+  });
+  await rejects(service.rebindThread({ threadId: 'unknown-thread' }), 404);
+});
+
 test('a missing registry blocks workspace verification, but losing Core after creation preserves the thread', async () => {
   const input = { goalId: 'g-a', agent: 'codex' };
   const before = harness();

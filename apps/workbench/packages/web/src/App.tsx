@@ -1,4 +1,4 @@
-import { useGoalJoin, type JoinGoalResult } from './loopx/join';
+import { canRetryCoreBinding, coreBindingNoticeMessage, rebindGoalConversation, useGoalJoin, type JoinGoalResult } from './loopx/join';
 import { GoalChatCanvas } from './components/GoalChatCanvas';
 import { goalDisplayTitle } from './loopx/goal-summary';
 import { GoalItemActions } from './components/GoalItemActions';
@@ -894,9 +894,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [appearance, setAppearance, theme] = useAppearance(showcase ? 'calli.showcase.appearance' : undefined, showcase ? { mode: showcase.theme, palette: DEFAULT_APPEARANCE.palette } : undefined);
   // An error belongs to the thread (or new-thread page) it happened in, so other threads stay clean.
   // The closure keeps the thread that was open when the failing request started.
-  const [errorState, setErrorState] = useState<{ text: string; thread: string | null } | null>(null);
-  const setError = (text: string | null) => setErrorState(text ? { text, thread: selectedId } : null);
-  const error = errorState && errorState.thread === selectedId ? errorState.text : null;
+  const [errorState, setErrorState] = useState<{
+    text: string;
+    thread: string | null;
+    action?: { label: string; busyLabel?: string; run: () => Promise<void> };
+  } | null>(null);
+  const [bannerActionBusy, setBannerActionBusy] = useState(false);
+  const setError = (text: string | null) => {
+    setBannerActionBusy(false);
+    setErrorState(text ? { text, thread: selectedId } : null);
+  };
+  const activeError = errorState && errorState.thread === selectedId ? errorState : null;
+  const error = activeError?.text ?? null;
+  const errorAction = activeError?.action ?? null;
   // What a thread is busy with that has no trace of its own yet (naming it, copying it): a quiet
   // line by its title until the result lands. Confirmations that the screen already shows are not said.
   const [busyLine, setBusyLine] = useState<{ threadId: string; message: string } | null>(null);
@@ -3318,9 +3328,38 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     closeGoalDialog();
     goalsChanged();
     openGoalBoundThread(joined.goalId, thread, prefix);
+    const applyCoreBindingNotice = (binding: JoinGoalResult['coreBinding']) => {
+      if (binding === undefined || binding?.status === 'recorded') {
+        setBannerActionBusy(false);
+        setErrorState(current => current?.thread === thread.id ? null : current);
+        if (binding?.status === 'recorded') goalsChanged();
+        return;
+      }
+      const text = coreBindingNoticeMessage(binding);
+      const retryable = !readOnlySession && canRetryCoreBinding(binding);
+      setErrorState({
+        thread: thread.id,
+        text,
+        ...(retryable ? {
+          action: {
+            label: t('loopx.newChat.retryBind'),
+            busyLabel: t('loopx.newChat.retryingBind'),
+            run: async () => {
+              try {
+                const retried = await rebindGoalConversation(token, thread.id, AbortSignal.timeout(20_000), hostId);
+                if (shownApi.current !== api) return;
+                applyCoreBindingNotice(retried);
+              } catch (cause) {
+                if (shownApi.current !== api) return;
+                setErrorState(current => current?.thread === thread.id ? { ...current, text: message(cause) } : current);
+              }
+            },
+          },
+        } : {}),
+      });
+    };
     if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
-      const text = t(joined.coreBinding?.status === 'agent_not_registered' ? 'loopx.newChat.notRegistered' : 'loopx.newChat.unavailable');
-      setErrorState({ thread: thread.id, text });
+      applyCoreBindingNotice(joined.coreBinding);
     }
   };
   const joinAgent = readerGoal && !readerGoalBoundThread && readerGoal.activationState === 'active' && canNewChat
@@ -5005,9 +5044,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         {error && (
           <div className="banner" role="alert">
             <span>{error}</span>
-            <button className="icon-btn" aria-label={t('app.dismiss')} onClick={() => setError(null)}>
-              ×
-            </button>
+            <div className="banner-actions">
+              {errorAction && (
+                <button
+                  type="button"
+                  className="text-btn banner-retry"
+                  disabled={bannerActionBusy}
+                  onClick={() => {
+                    if (bannerActionBusy) return;
+                    setBannerActionBusy(true);
+                    void errorAction.run().finally(() => setBannerActionBusy(false));
+                  }}
+                >
+                  {bannerActionBusy ? (errorAction.busyLabel ?? errorAction.label) : errorAction.label}
+                </button>
+              )}
+              <button className="icon-btn" aria-label={t('app.dismiss')} onClick={() => setError(null)}>
+                ×
+              </button>
+            </div>
           </div>
         )}
 

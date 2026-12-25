@@ -610,11 +610,110 @@ def register_registry_admin_commands(subparsers: argparse._SubParsersAction) -> 
     register_registry_authority_commands(subparsers)
 
 
+class _BindingRouteError(ValueError):
+    def __init__(self, error_kind: str, message: str) -> None:
+        super().__init__(message)
+        self.error_kind = error_kind
+
+
+def _resolve_thread_binding_target(
+    *,
+    args: argparse.Namespace,
+    registry_path: Path,
+    registry_was_supplied: bool,
+) -> tuple[Path, Path, bool]:
+    """Return ``(target_registry_path, global_registry_path, sync_to_global)``."""
+    raw_registry = getattr(args, "registry", None)
+    explicit_registry = registry_was_supplied and str(raw_registry or "") != "@host-global"
+    global_path = explicit_global_registry(
+        args.runtime_root,
+        registry_path=registry_path if explicit_registry else None,
+    )
+    global_resolved = global_path.expanduser().resolve()
+
+    if explicit_registry:
+        invoked_path = registry_path.expanduser().resolve()
+        if invoked_path != global_resolved:
+            if not invoked_path.exists():
+                raise _BindingRouteError(
+                    "goal_not_found",
+                    f"{args.goal_id}: registry does not exist: {invoked_path}",
+                )
+            source_payload = load_registry(invoked_path)
+            goal = next(
+                (item for item in registry_goals(source_payload) if item.get("id") == args.goal_id),
+                None,
+            )
+            if goal is None:
+                raise _BindingRouteError(
+                    "goal_not_found",
+                    f"{args.goal_id}: registry does not contain the goal: {invoked_path}",
+                )
+            sync_to_global = bool(args.runtime_root or source_payload.get("common_runtime_root"))
+            return invoked_path, global_path, sync_to_global
+
+    if not global_path.exists():
+        raise _BindingRouteError(
+            "goal_not_found",
+            f"{args.goal_id}: registry does not contain the goal: {global_path}",
+        )
+    global_payload = load_registry(global_path)
+    global_goal = next(
+        (item for item in registry_goals(global_payload) if item.get("id") == args.goal_id),
+        None,
+    )
+    if global_goal is None:
+        raise _BindingRouteError(
+            "goal_not_found",
+            f"{args.goal_id}: registry does not contain the goal: {global_path}",
+        )
+    source_registry = global_goal.get("source_registry")
+    if not source_registry:
+        return global_resolved, global_path, False
+
+    source_path_resolved = Path(str(source_registry)).expanduser().resolve()
+    if source_path_resolved == global_resolved:
+        return global_resolved, global_path, False
+
+    goal_repo = global_goal.get("repo")
+    if not goal_repo:
+        raise _BindingRouteError(
+            "source_registry_invalid",
+            f"{args.goal_id}: global registry entry has no repo",
+        )
+    repo_path = Path(str(goal_repo)).expanduser().resolve()
+    if source_path_resolved.name != "registry.json" or source_path_resolved.parent.name != ".loopx":
+        raise _BindingRouteError(
+            "source_registry_invalid",
+            "source_registry must point to a project .loopx/registry.json",
+        )
+    try:
+        source_path_resolved.relative_to(repo_path)
+    except ValueError as exc:
+        raise _BindingRouteError(
+            "source_registry_invalid",
+            "source_registry is outside the goal repository",
+        ) from exc
+    if not source_path_resolved.exists():
+        raise _BindingRouteError(
+            "source_registry_missing",
+            f"{args.goal_id}: source_registry does not exist: {source_path_resolved}",
+        )
+    source_payload = load_registry(source_path_resolved)
+    if not any(item.get("id") == args.goal_id for item in registry_goals(source_payload)):
+        raise _BindingRouteError(
+            "source_registry_goal_missing",
+            f"{args.goal_id}: registry does not contain the goal: {source_path_resolved}",
+        )
+    return source_path_resolved, global_path, True
+
+
 def handle_registry_admin_command(
     args: argparse.Namespace,
     *,
     registry_path: Path,
     print_payload: PrintPayload,
+    registry_was_supplied: bool = False,
 ) -> int | None:
     if args.command not in REGISTRY_ADMIN_COMMANDS:
         return None
@@ -856,27 +955,22 @@ def handle_registry_admin_command(
                 raise ValueError(
                     "--with-agy-watchdog requires --host-surface agy or antigravity-app"
                 )
-            global_path = explicit_global_registry(args.runtime_root)
-            global_goal = _registry_goal(global_path, args.goal_id)
-            source_registry = global_goal.get("source_registry")
-            if not source_registry:
-                raise ValueError(f"{args.goal_id}: global registry entry has no source_registry")
-            source_path = Path(str(source_registry)).expanduser()
-            source_path_resolved = source_path.resolve()
-            goal_repo = global_goal.get("repo")
-            if not goal_repo:
-                raise ValueError(f"{args.goal_id}: global registry entry has no repo")
-            repo_path = Path(str(goal_repo)).expanduser().resolve()
-            if source_path_resolved.name != "registry.json" or source_path_resolved.parent.name != ".loopx":
-                raise ValueError("source_registry must point to a project .loopx/registry.json")
-            try:
-                source_path_resolved.relative_to(repo_path)
-            except ValueError as exc:
-                raise ValueError("source_registry is outside the goal repository") from exc
-            source_path = source_path_resolved
+            source_path, global_path, sync_to_global = _resolve_thread_binding_target(
+                args=args,
+                registry_path=registry_path,
+                registry_was_supplied=registry_was_supplied,
+            )
             if args.execute:
-                writability = probe_registry_write_path(global_path, create_parent=True)
+                write_target = global_path if sync_to_global else source_path
+                writability = probe_registry_write_path(
+                    write_target, create_parent=sync_to_global
+                )
                 if not writability.get("ok"):
+                    denied_kind = (
+                        "global_registry_write_denied"
+                        if sync_to_global or source_path == global_path.expanduser().resolve()
+                        else "registry_write_denied"
+                    )
                     payload = {
                         "ok": False,
                         "dry_run": False,
@@ -884,7 +978,7 @@ def handle_registry_admin_command(
                         "goal_id": args.goal_id,
                         "changed": False,
                         "written": False,
-                        "error_kind": "global_registry_write_denied",
+                        "error_kind": denied_kind,
                         "global_registry_writability": writability,
                         "recommended_action": writability.get("recommended_action"),
                     }
@@ -906,51 +1000,50 @@ def handle_registry_admin_command(
             payload["global_registry"] = str(global_path)
             payload["source_registry"] = str(source_path)
             if args.execute and payload.get("ok"):
-                payload["global_sync"] = sync_project_registry_to_global(
-                    registry_path=source_path,
-                    runtime_root_override=str(global_path.parent),
-                    goal_id=args.goal_id,
-                    dry_run=False,
-                )
-                source_binding = resolve_thread_agent_binding(
-                    _registry_goal(source_path, args.goal_id),
-                    host_surface=args.host_surface,
-                    thread_id=args.thread_id,
-                    exact_surface=True,
-                )
-                global_binding = resolve_thread_agent_binding(
-                    _registry_goal(global_path, args.goal_id),
-                    host_surface=args.host_surface,
-                    thread_id=args.thread_id,
-                    exact_surface=True,
-                )
+                if sync_to_global:
+                    payload["global_sync"] = sync_project_registry_to_global(
+                        registry_path=source_path,
+                        runtime_root_override=str(global_path.parent),
+                        goal_id=args.goal_id,
+                        dry_run=False,
+                    )
+                    readback_targets = (source_path, global_path)
+                else:
+                    payload["global_sync"] = {
+                        "enabled": False,
+                        "ok": True,
+                        "wrote": False,
+                    }
+                    readback_targets = (source_path,)
+                bindings_readback = [
+                    resolve_thread_agent_binding(
+                        _registry_goal(target, args.goal_id),
+                        host_surface=args.host_surface,
+                        thread_id=args.thread_id,
+                        exact_surface=True,
+                    )
+                    for target in readback_targets
+                ]
                 if args.command == "bind-agent-thread":
                     readback_verified = all(
                         binding.get("status") == "bound"
                         and binding.get("agent_id") == args.agent_id
-                        for binding in (source_binding, global_binding)
+                        for binding in bindings_readback
                     )
                 else:
-                    source_agents = _goal_registered_agents(
-                        _registry_goal(source_path, args.goal_id)
-                    )
-                    global_agents = _goal_registered_agents(
-                        _registry_goal(global_path, args.goal_id)
-                    )
-                    readback_verified = (
-                        all(
-                            binding.get("status") == "missing"
-                            for binding in (source_binding, global_binding)
-                        )
-                        and args.agent_id in source_agents
-                        and args.agent_id in global_agents
+                    readback_verified = all(
+                        binding.get("status") == "missing"
+                        for binding in bindings_readback
+                    ) and all(
+                        args.agent_id in _goal_registered_agents(_registry_goal(target, args.goal_id))
+                        for target in readback_targets
                     )
                 payload["registration_readback"] = {"verified": readback_verified}
                 payload["ok"] = bool(payload["global_sync"].get("ok")) and readback_verified
                 if not payload["ok"]:
                     payload["error_kind"] = "thread_agent_binding_readback_failed"
             else:
-                payload["global_sync"] = {"enabled": bool(args.execute), "wrote": False}
+                payload["global_sync"] = {"enabled": bool(args.execute and sync_to_global), "wrote": False}
             if with_agy_hooks or with_agy_watchdog:
                 from ..hosts.agy.hooks_sync import sync_antigravity_thread_binding
 
@@ -974,7 +1067,7 @@ def handle_registry_admin_command(
                 "error": str(exc),
                 **lock_timeout_error_fields(exc),
             }
-            if isinstance(exc, AgentNotRegisteredError):
+            if isinstance(exc, (AgentNotRegisteredError, _BindingRouteError)):
                 payload["error_kind"] = exc.error_kind
         print_payload(payload, args.format, render_register_agent_markdown)
         return 0 if payload.get("ok") else 1

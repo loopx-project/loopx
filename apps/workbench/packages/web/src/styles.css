@@ -1142,6 +1142,20 @@ html.list-open body {
   font-size: 14px;
 }
 
+.banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.banner-retry {
+  color: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
 /* ---------- Buttons ---------- */
 
 .icon-btn {
