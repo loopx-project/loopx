@@ -636,35 +636,56 @@ function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: J
 
 /** Selection may reserve cadence or save an observation even if admission
  * changes before dispatch. Neither binds a task. Always recheck the offer. */
+function unboundSelectionRejection(event: JsonObject, choiceTodoId: string): boolean {
+  try {
+    const refusal = readTurnSelectionRejection(event.selection_rejection, choiceTodoId);
+    return refusal.schema_version === "loopx_turn_selection_rejection_v0"
+      && refusal.source === "quota.should-run"
+      && refusal.requested_todo_id === choiceTodoId
+      && refusal.state === "rejected"
+      && refusal.recovery_action === "reenter_guard_without_selection"
+      && refusal.status_health_ok === true
+      && refusal.contract_error_count === 0;
+  } catch {
+    return false;
+  }
+}
+
 function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean): boolean {
   const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
   const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
   const interrupted = moved && prior.status === "interrupted" && prior.response === null;
   const effects = jsonObject(event?.effects);
+  const rejectedChoice = completed && event?.error_code === "turn_todo_selection_rejected"
+    && choice?.host_invoked === true && typeof choice.todo_id === "string" && !!choice.todo_id
+    && unboundSelectionRejection(event, choice.todo_id);
   if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
       || typeof prior.started_at !== "string" || typeof prior.first_event_at !== "string"
       || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
-      || event.effects_scope !== "current_invocation" || choice?.todo_id !== null
+      || event.effects_scope !== "current_invocation"
+      || (!rejectedChoice && choice?.todo_id !== null)
       || !effects || Object.keys(effects).length !== 4 || typeof effects.state_written !== "boolean"
       || effects.scheduler_acknowledged !== false || effects.quota_spent !== false
-      || effects.host_invoked !== choice.host_invoked || (event.replayed != null && event.replayed !== false)
+      || effects.host_invoked !== choice?.host_invoked || (event.replayed != null && event.replayed !== false)
       || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
-        "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id", "replayed",
-        "turn_start_capability_hook_dispatch"].includes(k))
-      || !(repeatableTurnStart(event, completed && choice.host_invoked === false && effects.state_written)
-        || (completed && event.error_code === "action_selection_required" && repeatableTurnStart(event, true))))
+        "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "selection_rejection",
+        "turn_instance_id", "replayed", "turn_start_capability_hook_dispatch"].includes(k))
+      || !repeatableTurnStart(event, completed))
     return false;
   const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
   if (choice.host_invoked === false) {
     return completed && unselected && Object.keys(choice).length === 2 && event.quota_reset_seconds === undefined
+      && event.selection_rejection === undefined
       && (event.error_code === "quota_canonical_source_changed" || event.error_code === "goal_authority_unavailable");
   }
   return choice.host_invoked === true
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && (unselected && (event.error_code === undefined || event.error_code === "quota_exhausted"
-        || (interrupted && event.error_code === "interrupted"))
-      || event.error_code === "action_selection_required" && event.selection_required === true
-        && event.turn_instance_id === request.turn_instance_id);
+    && ((rejectedChoice && unselected && event.quota_reset_seconds === undefined)
+      || (event.selection_rejection === undefined
+        && (unselected && (event.error_code === undefined || event.error_code === "quota_exhausted"
+            || (interrupted && event.error_code === "interrupted"))
+          || event.error_code === "action_selection_required" && event.selection_required === true
+            && event.turn_instance_id === request.turn_instance_id)));
 }
 
 /** The same failed worker receipt and ledger must qualify for both
@@ -1040,16 +1061,23 @@ function quotaRecoveryAttempt(
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
       || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
-      || !effects || (choices && effects.state_written !== false) || effects.quota_spent !== false
+      || !effects || effects.quota_spent !== false
       || effects.scheduler_acknowledged !== false) {
     return {retry_allowed: false};
   }
   let qualified = false;
   if (request.advancement_choices !== undefined) {
     const event = jsonObject(basis.selection_event);
+    const selectionQuota = event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true;
+    const selectionRejected = event?.error_code === "turn_todo_selection_rejected"
+      && basis.selection_rejected === true;
     qualified = sameRequest && request.todo_id === null && basis.journal === "absent"
       && unboundSelection(prior, request, basis, false)
-      && (event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true);
+      && (selectionQuota || selectionRejected);
+    if (qualified && selectionRejected) {
+      const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));
+      return afterDelay(backoffSeconds);
+    }
   } else if (typeof request.todo_id === "string" && !!request.todo_id) {
     qualified = result.agent_selection == null && quotaWorkerRefusal(actor, request.todo_id, result, basis)
       && (effects.state_written === false || (effects.host_invoked === true && result.replayed === false))

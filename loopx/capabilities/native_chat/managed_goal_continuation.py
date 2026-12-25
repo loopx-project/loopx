@@ -629,14 +629,31 @@ def _next_advancement(
             if wake_decision and not choices and proof and candidate_operation and max_turns is None:
                 decision = wake_decision
                 if (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
+                    from ...control_plane.runtime.time import parse_timestamp
                     from .managed_route import reviewed_after_wait
 
-                    # A malformed host reply is not an external dependency. Allow one
-                    # bound recheck without waiting for an unrelated review. The usual
-                    # journal, cooldown and Quota checks still decide eligibility.
-                    incomplete = (proof.get("incomplete_result") is True
-                                  and not proof.get("delivered_live_steer")
-                                  and (len(executions) == 1 or executions[-2].get("result_kind") != "wait"))
+                    # A malformed host reply is not an external dependency. Allow bounded
+                    # rechecks with exponential cooldown on consecutive empty replies so
+                    # transient CLI glitches recover without tight spin loops.
+                    consecutive_waits = 0
+                    for prior_exec in reversed(executions):
+                        if prior_exec.get("result_kind") == "wait":
+                            consecutive_waits += 1
+                        else:
+                            break
+                    incomplete = False
+                    if proof.get("incomplete_result") is True and not proof.get("delivered_live_steer"):
+                        if consecutive_waits <= 1:
+                            incomplete = True
+                        elif consecutive_waits <= 4:
+                            stop_dt = parse_timestamp(proof.get("stop"))
+                            if stop_dt is not None:
+                                cooldown_s = min(1800, 300 * (2 ** (consecutive_waits - 2)))
+                                retry_due_ms = int((stop_dt.timestamp() + cooldown_s) * 1000)
+                                if time.time_ns() // 1_000_000 >= retry_due_ms:
+                                    incomplete = True
+                                else:
+                                    deadline = retry_due_ms
                     if receipt is None or (receipt.result_kind == "wait" and (incomplete or reviewed_after_wait(
                         store, controller, actor, index, final_turn, final_todo,
                     ))):
