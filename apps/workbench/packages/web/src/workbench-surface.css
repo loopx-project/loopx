@@ -4666,12 +4666,6 @@
   color: var(--text);
 }
 
-.goal-sidebar-body .goal-detail-recommendation {
-  color: var(--text);
-  font-size: 13px;
-  line-height: 1.55;
-}
-
 /* Mobile / compact slide-over Goal detail drawer (sits beneath popovers at z=50 & dialogs at z=60). */
 .goal-sidebar-scrim {
   position: fixed;
@@ -4743,8 +4737,7 @@
 @media (prefers-reduced-motion: reduce) {
   .goal-sidebar-scrim,
   .goal-sidebar-drawer,
-  .loopx-card-progress-fill,
-  .goals-status-dot.is-live {
+  .loopx-card-progress-fill {
     animation: none;
     transition: none;
   }
@@ -4819,7 +4812,6 @@
 
 .loop-goals-nav-chevron,
 .goals-search-ico,
-.goals-row-chevron,
 .goals-empty-ico { display: inline-flex; flex: none; color: var(--faint); }
 
 .loop-goals-nav-trail,

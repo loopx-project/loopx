@@ -473,7 +473,8 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
             corrupt.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
             assert not check(operation, prior)
             for change in ({"agent_selection": {"host_invoked": True, "todo_id": todo}},
-                           {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}}):
+                           {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}},
+                           {"error_code": "unknown_failure"}):
                 mutated = [*events[:-2], {**events[-2], "payload": {**event, **change}}, events[-1]]
                 corrupt.setattr(store, "recovery_events", lambda *a, **kw: mutated)
                 assert not check(operation, prior)
@@ -1054,7 +1055,8 @@ def test_only_the_reviewed_queued_member_input_can_reconnect(steward, tmp_path, 
     assert [m for m in store.messages(sid) if m["role"] == "user"] == [m for m in transcript if m["role"] == "user"]
 
 
-def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch, provider):
     """A local completion echo is not an upstream answer. Verify the whole generation twice."""
     from loopx.chat.session_open import _can_recover_empty_oar_resume
     from loopx.chat.store import utc_now
@@ -1062,16 +1064,10 @@ def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch)
     from loopx.hosts.oar_client import OarHostError
 
     store, runtime, *_ = steward
-    sid, client, post, service, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    sid, client, post, service, _ = _source(steward, tmp_path, monkeypatch, provider)
     assert post()[0] == 200
     moved = store.load_session(sid)
     operation = "replan." + "1" * 40
-    request = service._request(sid, moved["managed_agent_id"], operation)
-    turn = store.accept_managed_turn(
-        sid, client_turn_id="managed." + operation, message="Review", origin="native_loopx",
-        loopx_execution=True, loopx_request=request, automatic_continuation=True,
-    ).turn
-    tid = turn["turn_id"]
     key = "sha256:" + "2" * 64
     native = {
         "ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
@@ -1083,13 +1079,25 @@ def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch)
             "failures": [], "registered_count": 0, "invoked_count": 0, "results": [],
         },
     }
-    store.update_turn(sid, tid, status="running", started_at=utc_now(), first_event_at=utc_now())
-    for kind, payload in [("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
-                          ("native_loopx.result", native)]:
-        store.append_event(sid, tid, kind=kind, payload=payload)
-    store.update_turn(sid, tid, status="completing", completed_at=utc_now(),
-                      response={"message": "Local refusal", "native_loopx": native})
-    store.finalize_managed_turn_completion(sid, tid)
+    def refuse(slot, result):
+        request = service._request(sid, moved["managed_agent_id"], slot)
+        tid = store.accept_managed_turn(
+            sid, client_turn_id="managed." + slot, message="Review", origin="native_loopx",
+            loopx_execution=True, loopx_request=request, automatic_continuation=True,
+        ).turn["turn_id"]
+        store.update_turn(sid, tid, status="running", started_at=utc_now(), first_event_at=utc_now())
+        if slot == operation:
+            store.append_event(sid, tid, kind="agent.phase", payload={"phase": "manager_context"})
+            store.append_event(sid, tid, kind="manager.context", payload={})
+        else:
+            store.append_event(sid, tid, kind="agent.phase", payload={"phase": "native_loopx_preparation"})
+        store.append_event(sid, tid, kind="native_loopx.result", payload=result)
+        store.update_turn(sid, tid, status="completing", completed_at=utc_now(),
+                          response={"message": "Local refusal", "native_loopx": result})
+        store.finalize_managed_turn_completion(sid, tid)
+        return tid, request
+
+    tid, request = refuse(operation, native)
     session = store.load_session(sid)
 
     def recover():
@@ -1116,20 +1124,23 @@ def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch)
     for changed in (trace[1:], [*trace[:2], b'{"kind":"turn.started"}\n', *trace[2:]]):
         events.write_bytes(b"".join(changed))
         assert not recover()
-    # Keep both event payloads consistent with the final response.
-    for change in [{"effects": {**native["effects"], key: True}} for key in native["effects"]] + [
-        {"turn_start_capability_hook_dispatch": None}, {"resume_turn_key": None},
-        {"error_code": "quota_canonical_source_changed"}, {"effects_scope": "original_turn"},
-    ]:
+    def reject_result(row, events, change):
+        # Keep both event payloads consistent with the final response.
         turn_row = json.loads(original[row])
         result = turn_row["response"]["native_loopx"]
         result.update(change)
-        rows = [json.loads(line) for line in trace]
+        rows = [json.loads(line) for line in original[events].splitlines()]
         rows[-2]["payload"] = result
         rows[-1]["payload"]["response"] = turn_row["response"]
         row.write_text(json.dumps(turn_row))
         events.write_text("".join(json.dumps(item) + "\n" for item in rows))
         assert not recover()
+
+    for change in [{"effects": {**native["effects"], key: True}} for key in native["effects"]] + [
+        {"turn_start_capability_hook_dispatch": None}, {"resume_turn_key": None},
+        {"error_code": "quota_canonical_source_changed"}, {"effects_scope": "original_turn"},
+    ]:
+        reject_result(row, events, change)
     events.write_bytes(original[events])
     for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
                    {"loopx_request": {**request, "actor": {**request["actor"], "agent_id": "other"}}}):
@@ -1142,6 +1153,32 @@ def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch)
     journal.write_text("{}")
     assert not recover()
     journal.unlink()
+    assert recover()
+    # A numbered retry after the lock refusal can be rejected before any host journal exists.
+    retry = {**native, "error_code": "quota_canonical_source_changed"}
+    del retry["resume_turn_key"]
+    second, second_request = refuse(operation + ".quota-retry.1", retry)
+    assert recover()
+    second_row = base / "turns" / f"{second}.json"
+    second_events = second_row.with_suffix(".events.jsonl")
+    original.update({file: file.read_bytes() for file in (messages, second_row, second_events)})
+    lines = original[messages].splitlines(keepends=True)
+    for replacement in (lines[:-1], [*lines, lines[-1]], [line for line in lines if line != echo]):
+        messages.write_bytes(b"".join(replacement))
+        assert not recover()
+    messages.write_bytes(original[messages])
+    # A consistent client id and request still cannot introduce a gap or a different review.
+    for invalid in (operation + ".quota-retry.2", "replan." + "3" * 40 + ".quota-retry.1"):
+        second_row.write_text(json.dumps({**json.loads(original[second_row]), "client_turn_id": "managed." + invalid,
+            "loopx_request": {**second_request, "turn_instance_id": "managed-session." + invalid}}))
+        assert not recover()
+    second_row.write_bytes(original[second_row])
+    second_events.write_bytes(original[second_events] + b'{"kind":"turn.started"}\n')
+    assert not recover()
+    reject_result(second_row, second_events, {"effects": {**retry["effects"], "host_invoked": True}})
+    reject_result(second_row, second_events, {"error_code": "unknown"})
+    second_row.write_bytes(original[second_row])
+    second_events.write_bytes(original[second_events])
     assert recover()
     runtime.adapters.pop(sid).close_session()
     original_open = client.open_session

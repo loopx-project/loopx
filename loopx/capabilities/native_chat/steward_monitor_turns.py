@@ -551,6 +551,7 @@ def resolve_advancement_attempt_id(
     now: float | None = None,
     cache: dict[str, Mapping[str, object] | None],
     controller: StewardControllerProtocol | None = None,
+    recheck: Callable[[str, Mapping[str, object]], bool] | None = None,
 ) -> str | None:
     from .steward_turn import native_steward_client_id
 
@@ -584,11 +585,18 @@ def resolve_advancement_attempt_id(
     )
     if retry_existing is None:
         return retry_token
-    if _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now):
+    deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)
+    response = retry_existing.get("response")
+    result = response.get("native_loopx") if isinstance(response, Mapping) else None
+    if deferred or (isinstance(result, Mapping) and result.get("error_code") == "action_selection_required"):
         retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
         found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
-        if found is None and reconciled(retry_token, retry_existing):
-            return retry_admission_token
+        if found is None:
+            # The selector may have saved an observation. Only managed
+            # admission can distinguish that from a delivery effect.
+            check = reconciled if deferred else recheck
+            if check and check(retry_token, retry_existing):
+                return retry_admission_token
     return None
 
 

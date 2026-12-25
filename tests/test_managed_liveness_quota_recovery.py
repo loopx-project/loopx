@@ -197,6 +197,18 @@ def _selection_admission() -> dict[str, Any]:
     return admit_params
 
 
+def _local_observation(native: dict[str, Any]) -> dict[str, Any]:
+    native["effects"]["state_written"] = True
+    row = {"schema_version": "loopx_turn_start_capability_hook_result_v0", "phase": "turn_start",
+           "status": "observed", "local_private_state_mutated": True, "external_writes_performed": False,
+           "readback": {"ok": True, "state_written": True, "todo_write_performed": False}}
+    native["turn_start_capability_hook_dispatch"] = {
+        "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+        "invoked_count": 1, "registered_count": 1, "failures": [], "results": [row],
+    }
+    return row
+
+
 @pytest.mark.parametrize("code", ["quota_canonical_source_changed", "goal_authority_unavailable"])
 def test_unbound_selection_before_dispatch_rechecks_original_offer(tmp_path, monkeypatch, code):
     params = _selection_admission()
@@ -211,13 +223,7 @@ def test_unbound_selection_before_dispatch_rechecks_original_offer(tmp_path, mon
     native["effects"].update(host_invoked=False, state_written=True)
     native["agent_selection"]["host_invoked"] = False
     native["error_code"] = code
-    row = {"schema_version": "loopx_turn_start_capability_hook_result_v0", "phase": "turn_start",
-           "status": "observed", "local_private_state_mutated": True, "external_writes_performed": False,
-           "readback": {"ok": True, "state_written": True, "todo_write_performed": False}}
-    native["turn_start_capability_hook_dispatch"] = {
-        "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
-        "invoked_count": 1, "registered_count": 1, "failures": [], "results": [row],
-    }
+    row = _local_observation(native)
     events = [{"kind": "turn.queued"}, {"kind": "agent.phase", "payload": {"phase": "manager_context"}},
               {"kind": "manager.context"}, {"kind": "native_loopx.result", "payload": native},
               {"kind": "turn.completed", "payload": {"response": prior["response"]}}]
@@ -664,6 +670,32 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
             "retry_allowed": True, "retry_operation": base_op + f".quota-retry.{next_number}",
         }
 
+    # A local PR observation can coincide with the original refusal or a later wave.
+    # The task journal stays empty. Both the due time and the successor must survive.
+    for suffix, delay, successor in (("", 600, ".precommit-retry"), (".quota-retry.1", 2400, ".quota-retry.2")):
+        due = completed_ms + delay * 1000
+        params = make_params(now_ms=due - 1)
+        retry = params["continuation_retry"]
+        del retry["quota_attempt"]
+        prior = retry["prior"]
+        prior["loopx_request"] = params["request"] = {**req, "turn_instance_id": "managed-session." + base_op + suffix}
+        prior["client_turn_id"] = "managed." + base_op + suffix
+        native = prior["response"]["native_loopx"]
+        row = _local_observation(native)
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False, "next_eligible_at_ms": due}
+        retry["now_ms"] = due
+        assert effect_runtime_result(admit, params) == {"retry_allowed": True, "retry_operation": base_op + successor}
+        for source, field in ((row["readback"], "todo_write_performed"), (row, "external_writes_performed"),
+                              (retry["inspection"]["recorded_effects"], "state_written"),
+                              (native["effects"], "quota_spent"), (native["effects"], "scheduler_acknowledged")):
+            source[field] = True
+            assert effect_runtime_result(admit, params) == {"retry_allowed": False}
+            source[field] = False
+        del row["readback"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
+        del native["turn_start_capability_hook_dispatch"]
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False}
+
     # Explicit quota_reset_seconds (4h) overrides fallback backoff.
     reset_early = effect_runtime_result(
         "collaboration.session.managed_turn.admit",
@@ -913,6 +945,48 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
             assert effect_runtime_result(method, {**pair, "continuation_retry": changed}) == {"retry_allowed": False}
     for delta in ({"journal": "unknown"}, {"preparation_source": {**source, "completed_at": completed_at}}):
         assert effect_runtime_result(method, {**pair, "continuation_retry": {**basis, **delta}}) == {"retry_allowed": False}
+
+    # A review can reach the short retry through a native refusal, not through a pair of resume failures.
+    slot = mr.replan_operation("current") + ".review.2"
+    review_pair = make_params(now_ms=completed_ms + 60_000, op=slot + ".precommit-retry")
+    review_pair["request"]["todo_id"] = None
+    proof = review_pair["continuation_retry"]
+    proof.pop("quota_attempt")
+    proof["obligation"] = "current"
+    proof["prior"]["created_at"] = "2026-01-15T09:59:45Z"
+    assert not effect_runtime_result(method, review_pair)["retry_allowed"]
+    parent = proof["preparation_source"] = {
+        **source, "client_turn_id": "managed." + slot, "status": "completed", "error_code": None, "has_error": False,
+        "loopx_request": {**review_pair["request"], "turn_instance_id": "managed-session." + slot},
+    }
+    effects = dict(host_invoked=False, state_written=False, quota_spent=False, scheduler_acknowledged=False)
+    native = dict(schema_version="loopx_turn_execution_v0", mode="run_once", ok=False, effects=effects,
+                  effects_scope="current_invocation", error_code="lock_acquire_timeout")
+    parent["response"] = {"native_loopx": native}
+    assert effect_runtime_result(method, review_pair)["retry_operation"] == slot + ".quota-retry.1"
+    numbered = make_params(now_ms=completed_ms + 120_000, op=slot + ".quota-retry.1")
+    numbered["request"]["todo_id"] = None
+    retry = numbered["continuation_retry"]
+    retry.update(obligation="current", quota_attempt=2)
+    refused = retry["prior"]
+    refused.update(status="completed", error_code=None, has_error=False, started_at=completed_at,
+                   response={"native_loopx": {**native, "error_code": "quota_canonical_source_changed"}})
+    assert effect_runtime_result(method, numbered)["retry_operation"] == slot + ".quota-retry.2"
+    for change in ({"obligation": "another"}, {"journal": "unknown"}, {"quota_attempt": 1},
+                   {"prior": {**refused, "upstream_turn_id": "ran"}}):
+        assert not effect_runtime_result(method, {**numbered, "continuation_retry": {**retry, **change}})["retry_allowed"]
+
+    for delta in ({"client_turn_id": "managed.other"}, {"completed_at": completed_at}, {"upstream_turn_id": "ran"},
+                  {"automatic_advancement": False}, {"loopx_request": req},
+                  *({"response": {"native_loopx": {**native, **change}}} for change in (
+                      {"error_code": "input_too_large"}, {"replayed": True}, {"receipt": {}},
+                      *({"effects": {**effects, key: True}} for key in effects),
+                  ))):
+        if "completed_at" not in delta:
+            attempt = {**numbered, "continuation_retry": {**retry, "prior": {**refused, **delta}}}
+            assert not effect_runtime_result(method, attempt)["retry_allowed"]
+        changed = {**proof, "preparation_source": {**parent, **delta}}
+        assert not effect_runtime_result(method, {**review_pair, "continuation_retry": changed})["retry_allowed"]
 
     # Non-quota-retry slot, non-absent journal, upstream started, or protocol_error MUST fail closed.
     for bad in [

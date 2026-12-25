@@ -148,11 +148,29 @@ class _Listener:
         self.pending: set[str] = set()
         self.active.command(b"I")
 
+    def _live_active(self) -> _Generation:
+        # The control loop and each route hold the same lock. Replace an
+        # exited worker only before transferring a new connection. A lost
+        # acknowledgement after transfer must never trigger a second dispatch.
+        if self.active.process.poll() is not None:
+            self._replace_active()
+        return self.active
+
+    def _replace_active(self) -> None:
+        self.active.close()
+        replacement = _Generation(self.releases, self.active.identity, self.args)
+        try:
+            replacement.command(b"F" if self.draining else b"I")
+        except (OSError, EOFError, ValueError):
+            replacement.close()
+            raise
+        self.active = replacement
+
     def route(self, conn: socket.socket) -> None:
         with conn:
             with self.lock:
                 if not self.draining:
-                    self.active.dispatch(conn)
+                    self._live_active().dispatch(conn)
                     return
             sid = _session_route(conn)
             with self.lock:
@@ -162,7 +180,7 @@ class _Listener:
                     if sid in owned and sid in self._drain(worker):
                         worker.dispatch(conn)
                         return
-                self.active.dispatch(conn)
+                self._live_active().dispatch(conn)
 
     def accept(self, listener: socket.socket) -> None:
         while True:
@@ -194,21 +212,16 @@ class _Listener:
         with self.lock:
             for worker in list(self.draining):
                 self._drain(worker)
-            try:
-                if self.active.process.poll() is not None:
-                    raise EOFError
-                if self.pending:
-                    batch = sorted(self.pending)[:128]
-                    retry = self.active.command(b"W", batch)["retry"]
-                    self.pending.difference_update(batch)
-                    self.pending.update(retry)
-            except (EOFError, ConnectionError):
-                # A worker failure never grants permission to stop the other
-                # generation or replay an accepted Turn.
-                self.active.close()
-                replacement = _Generation(self.releases, self.active.identity, self.args)
-                replacement.command(b"F" if self.draining else b"I")
-                self.active = replacement
+            worker = self._live_active()
+            if self.pending:
+                batch = sorted(self.pending)[:128]
+                try:
+                    retry = worker.command(b"W", batch)["retry"]
+                except (EOFError, ConnectionError):
+                    self._replace_active()
+                    return
+                self.pending.difference_update(batch)
+                self.pending.update(retry)
 
     def switch(self, identity: Message) -> None:
         if identity == self.active.identity:

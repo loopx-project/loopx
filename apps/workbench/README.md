@@ -29,6 +29,8 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 
 已有管家私聊连接可在「配置 → 飞书集成」核对并准备受管身份，见[准备管家](docs/prepare-steward.md)。
 
+人工任务需要稍后处理时，可在卡片或详情中选择恢复日期和时间，见[延后任务](docs/task-deferral.md)。
+
 已有 Goal 战报的每日／每周排程，可在「战报审阅」中预览并确认调整，见[排程使用说明](docs/report-schedule.md)。
 
 消息菜单中的复制为引用、整条回复引用、作为上下文和侧边追问，见[引用使用说明](docs/references.md)。
@@ -366,6 +368,8 @@ docs/             安装与 Core 连接指南
 ## 研究捕获
 
 [设置 Goal 的 PR 评审策略](docs/goal-review-policy.md)：读取 Core 的有效规则，预览并明确确认同一机器上的 Goal 覆盖。
+
+[修改已有任务的描述和优先级](docs/task-editing.md)：预览并确认修改，保留任务身份、依赖和归属，冲突或丢响应后从原机器重新读取。
 
 [查看单个 Goal 的逐 Turn 用量](docs/research-turn-usage.md)：按输入或观测耗时找到 Turn，再读取其限域计数证据。
 

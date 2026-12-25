@@ -7,7 +7,7 @@ import {join, resolve} from "node:path";
 import {createInterface} from "node:readline";
 import {repoRoot, outputDir} from "./fixture.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonCommand} from "../../scripts/test-python.mjs";
 
 // Configuration uses the real source writer and an isolated shared registry.
 // Unrelated workspace UI uses the normal fixture; no GitHub/Host/model calls.
@@ -27,8 +27,9 @@ export const prReviewAgentOrderScenario = {
   id: "pr-review-agent-order",
   async run({browser, url}) {
     const root = await mkdtemp(join(tmpdir(), "loopx-review-order-"));
-    const server = spawn(resolveTestPython({repoRoot}), ["-u", "-c", serverCode, root], {
-      cwd: repoRoot, env: {...process.env, PYTHONPATH: repoRoot}, stdio: ["ignore", "pipe", "pipe"],
+    const plan = testPythonCommand(serverCode, {repoRoot});
+    const server = spawn(plan.command, [...plan.args, root], {
+      cwd: repoRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"],
     });
     let diagnostics = "", context, timer;
     server.stderr.on("data", data => {diagnostics = (diagnostics + data).slice(-4000);});

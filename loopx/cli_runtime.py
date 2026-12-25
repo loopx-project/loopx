@@ -113,6 +113,13 @@ _INLINE_CHOICE_LIMIT = 12
 # A usage line longer than this (24 of 470 parsers; `todo` and `quota` exceed
 # 4 KB) is replaced in error output by a pointer to the command's --help.
 _ERROR_USAGE_LIMIT = 1000
+_ARGUMENT_VALIDATOR_FORMATTER = argparse.HelpFormatter(prog="", width=80)
+_STDLIB_VALIDATOR_FORMATTER_CLASSES = (
+    argparse.HelpFormatter,
+    argparse.RawDescriptionHelpFormatter,
+    argparse.RawTextHelpFormatter,
+    argparse.ArgumentDefaultsHelpFormatter,
+)
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -121,6 +128,21 @@ class LoopXArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs) -> None:
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
+
+    def add_argument(self, *args: Any, **kwargs: Any) -> argparse.Action:
+        if self.formatter_class not in _STDLIB_VALIDATOR_FORMATTER_CLASSES:
+            return super().add_argument(*args, **kwargs)
+        previous = self.__dict__.get("_validating_argument_metavar", False)
+        self._validating_argument_metavar = True
+        try:
+            return super().add_argument(*args, **kwargs)
+        finally:
+            self._validating_argument_metavar = previous
+
+    def _get_formatter(self) -> argparse.HelpFormatter:
+        if self.__dict__.get("_validating_argument_metavar"):
+            return _ARGUMENT_VALIDATOR_FORMATTER
+        return super()._get_formatter()
 
     def _hint_prog(self) -> str:
         """Keep short PATH launches, but never redirect a hint to another install."""

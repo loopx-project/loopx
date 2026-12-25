@@ -9,19 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
 from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 
 
-@pytest.fixture(autouse=True)
-def isolated_runtime(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    yield
-    restart_effect_runtime()
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "backup-source-retention-runtime"):
+        yield
 
 
 @pytest.mark.parametrize("absolute_routes", [False, True])

@@ -630,6 +630,9 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
   });
   assert.equal(controllerRequest({operation: "receipt", execution: blocked}).ok, false);
+  assert.equal(history(bound).ok, false);
+  assert.deepEqual(history(bound, window).value, {requires_window: true});
+  assert.deepEqual(history(direct, observed).value, {latest: [controllerRequest({operation: "receipt", execution: direct}).value], exhausted: false});
   assert.equal(history(blocked).ok, false);
   assert.deepEqual(history(blocked, blockedWindow).value, {requires_window: true});
   const after = (next: JsonObject, evidence?: JsonObject) => controllerRequest({
@@ -645,8 +648,26 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   });
   assert.deepEqual(checkWait(blockedWindow, blocked), [{resume_todo_id: identity.todo_id}]);
   assert.deepEqual(checkWait({...blockedWindow, observed_at_ms: due - 1}, blocked), [{...held, next_eligible_at_ms: due}]);
+  // Bound validated_progress turns can also close as typed_blocked_writeback_no_spend
+  // without quota spend; they close only their own slot and reopen on the next window
+  // without qualifying as paid progress credit.
+  const blockedProgressReceipt = {...noDebit, result_kind: "validated_progress", closeout_kind: "typed_blocked_writeback_no_spend"};
+  const blockedProgress = {...blocked, result_kind: blockedProgressReceipt.result_kind, receipt: blockedProgressReceipt};
+  const blockedProgressWindow = {...window, receipt: blockedProgressReceipt};
+  assert.equal(controllerRequest({operation: "receipt", execution: blockedProgress}).ok, false);
+  assert.equal(history(blockedProgress).ok, false);
+  assert.deepEqual(history(blockedProgress, blockedProgressWindow).value, {requires_window: true});
+  assert.deepEqual(controllerRequest({
+    operation: "progress_history", executions: [blockedProgress, progress],
+    closed_windows: {[receipt.turn_key]: blockedProgressWindow},
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  }).value, {
+    latest: [controllerRequest({operation: "receipt", execution: progress}).value], exhausted: false,
+  });
+  assert.deepEqual(checkWait(blockedProgressWindow, blockedProgress), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...blockedProgressWindow, observed_at_ms: due - 1}, blockedProgress), [{...held, next_eligible_at_ms: due}]);
   for (const patch of [{closeout_kind: "other"}, {commit_eligibility: {...noDebit.commit_eligibility, quota_spend: true}},
-    {lineage: {...identity, todo_id: "other"}}, {result_kind: "validated_progress"}]) {
+    {lineage: {...identity, todo_id: "other"}}, {result_kind: "validated_completion"}]) {
     const altered = {...blockedReceipt, ...patch};
     const run = {...blocked, result_kind: altered.result_kind, receipt: altered};
     const evidence = {...blockedWindow, receipt: altered};
@@ -715,6 +736,55 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   assert.deepEqual(checkWait({...proof, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}), [held]);
   const gated = {...receipt, result_kind: "user_action_required"};
   assert.deepEqual(checkWait({...proof, receipt: gated}, {...waiting, receipt: gated, result_kind: gated.result_kind}), [held]);
+  // The selector succeeded but the task host refused quota. Only the
+  // separately admitted task may proceed once both windows have elapsed.
+  const refused = {...choiceReceipt, settlement_effect_id: binding.effect_id, failed_phase: "host_execute", completed_phases: []};
+  const stopTime = "2026-01-01T00:00:00Z", reset = Date.parse(stopTime) + 7200_000;
+  for (const failure of [hostFailure, legacyHostFailure]) {
+    const run = {...makeChoiceCheck("quota_exhausted", failure).execution, host: {kind: "old", executable: "built-in"},
+      effects: zero, mode: "run_once", resume_turn_key: refused.turn_key, receipt: refused, quota_reset_seconds: 7200};
+    const observed = {...proof, stop: stopTime, target: "old", receipt: refused, host: run.host, automatic: true,
+      host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
+      completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
+    assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    const readback = {ok: true, state_written: true, todo_write_performed: false};
+    const hook = {schema_version: "loopx_turn_start_capability_hook_result_v0", phase: "turn_start",
+      status: "observed", local_private_state_mutated: true, external_writes_performed: false, readback};
+    const local = {...run, effects: {...zero, state_written: true}, turn_start_capability_hook_dispatch:
+      {...dispatch, failures: [], invoked_count: 1, registered_count: 1, results: [hook]}};
+    assert.deepEqual(checkWait(observed, local), [{resume_todo_id: identity.todo_id}]);
+    assert.deepEqual(checkWait({...observed, observed_at_ms: reset - 1}, local), [held]);
+    assert.deepEqual(checkWait(observed, {...local, effects: zero}), [held]);
+    readback.todo_write_performed = true;
+    assert.deepEqual(checkWait(observed, local), [held]);
+    for (const bad of [{observed_at_ms: reset - 1}, {automatic: false}, {has_result: true}, {has_attempted_effect: true},
+      {attempt: 2}, {journal_host: "another"}, {target: "another", transitions: []}, {request_instance: "wrong"},
+      {inspection: {...observed.inspection, recorded_effects: {...zero, state_written: true}}}])
+      assert.deepEqual(checkWait({...observed, ...bad}, run), [held]);
+    for (const bad of [{turn_start_capability_hook_dispatch: dispatch}, {resume_turn_key: "wrong"},
+      {settlement_result: {ok: true}}, {effects: {...zero, scheduler_acknowledged: true}}])
+      assert.deepEqual(checkWait(observed, {...run, ...bad}), [held]);
+  }
+  // The work host ran, but its response never passed the result contract.
+  // A fresh bound window may reassess the work, never reuse the invalid reply.
+  const invalid = {...refused, result_kind: "validation_failed", failed_phase: "validation",
+    completed_phases: ["host_execute", "typed_result"]};
+  const {host_failure: _unusedFailure, ...priorChoice} = makeChoiceCheck(null, hostFailure).execution;
+  const rejected = {...priorChoice, host: {kind: "old", executable: "built-in"}, result_kind: invalid.result_kind,
+    effects: zero, mode: "run_once", resume_turn_key: invalid.turn_key, receipt: invalid,
+    validation_stage: "host_result_contract"};
+  const rejectedProof = {...observed, receipt: invalid, host: rejected.host, attempt: 1,
+    completed_phases: invalid.completed_phases, validation_stage: rejected.validation_stage,
+    has_result: false, has_attempted_effect: false, inspection: {...inspection, journal_status: "failed"}};
+  assert.deepEqual(checkWait(rejectedProof, rejected), [{resume_todo_id: identity.todo_id}]);
+  for (const bad of [{observed_at_ms: due - 1}, {attempt: 2}, {automatic: false}, {has_result: true},
+    {has_attempted_effect: true}, {validation_stage: "task_postcondition"}, {task_validation: {}},
+    {host_failure: hostFailure}, {request_instance: "wrong"}, {journal_host: "another"},
+    {inspection: {...rejectedProof.inspection, recorded_effects: {...zero, state_written: true}}}])
+    assert.deepEqual(checkWait({...rejectedProof, ...bad}, rejected), [held]);
+  for (const bad of [{error_code: "quota_exhausted"}, {settlement_result: {}}, {validation: {ok: false}},
+    {turn_start_capability_hook_dispatch: dispatch}, {resume_turn_key: "wrong"}])
+    assert.deepEqual(checkWait(rejectedProof, {...rejected, ...bad}), [held]);
   const choiceRes = controllerRequest({
     operation: "scheduled_followup",
     decision: choiceDecision,

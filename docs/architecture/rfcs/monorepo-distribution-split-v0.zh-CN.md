@@ -326,6 +326,11 @@ Worker 目录之外、无需参数的单个可执行程序。Turn 绑定原验�
 
 ### 职责与安装验收
 
+普通发行包与 Core 共享运行时文件，必须使用不同环境。安装 Doctor 在两个安装顺序下
+都拒绝所有权重叠，同版本也不例外；仅含元数据的 Meta 与 Core 组合仍受支持。
+恢复时使用干净环境，因为卸载任一重叠包都可能删除共享文件。这项诊断不代表原地
+迁移通过验收，也不改变任务状态。
+
 参考领域包使用一个受支持的 Python 模块 `loopx.domain_packs.operator_runtime`。
 Core 在调用进程内检查 BYOC 隔离状态，并提供受支持的 Node 命令和算子模块 URI。
 该模块导出 `validateDomainPackManifest` 与 `runDomainPackOperator`。
@@ -675,6 +680,35 @@ Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，�
 第二个进程用新的 Turn key 恢复同一非空 Session ID，并复述第二次请求未提供的随机标记。
 该测试覆盖已完成 Turn 之间的宿主重启，未覆盖原生执行中断、完整受管 Todo 结算或全部 R1。
 
+Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-core` 环境，
+使用合成 generic-cli 宿主与独立校验器运行现有首次受检任务与进程丢失恢复测试。
+首次任务检查 Todo 回读、一次宿主调用与一次结算、按原 Turn 重放不重复副作用，
+以及拒绝无关续接。同一步骤还运行独立校验与单次重放旅程，覆盖 checkpoint vision
+结果与 journal 检查，并运行已安装 Core 的上下文连续性套件：经由 Core 入口的
+组合结算、迟到依赖后继恢复、operation inbox 读取与部分投递修订压缩。恢复用例在
+确认的宿主结果落盘后且校验进行中强杀所属 CLI；
+缺少校验器时在写入前拒绝并保留 journal，携带校验器的原 Turn 恢复无需再次调用
+宿主即可结算一次，重放不重复副作用；租约变化则拒绝结算。
+
+同一干净 Core 环境还验证最小内核的关闭态边界：无 Node 或运行中的 Effect runtime 时，
+help 与空状态查询成功，`connect` 在写入 registry 前报告 `node_unavailable`，
+`capability list` 将缺失的 capability 包报告为不可用而 Core 命令保持可用；
+深度 Doctor 同时验证 Core 发行归属，并拒绝复制出的可执行文件或缺失的运行时文件。
+
+同一步骤还使用该 wheelhouse 运行已安装 Standard 发行测试，验证
+`loopx-core[standard]` 只添加三个同版 capability wheel、移除伴生包后仍保留待处理任务
+并可按原 Turn 重放、Doctor 指纹与命令随安装变化，以及拒绝被篡改文件或无效伴生元数据。
+
+工作流还运行已安装的 Workspace 发行套件：Doctor 与 bundle 归属、peer 上下文、
+attached-session broker，以及 File 与 SQLite 回读/重放旅程——Core 接受任务后，
+`loopx-workspace` 读取原任务；移除 Workspace 后 Core 仍可按原 Turn 重放且不重复副作用。
+
+metapackage 安装步骤还验证兼容 CLI：`loopx canary release-qualification` 可用，
+并在不触发发布变更的前提下拒绝不可读的 manifest；已安装的 `loopx` 入口仍提供
+`--help` 与 `--version`。这些验证证明拆分候选上的确定性 Core 首次任务/恢复、
+最小关闭态、Standard 与 Workspace 安装旅程；原生执行中断、真实模型 Session、
+完整 R1、完整 R2 与公开发布仍保持开放。
+
 ## 10. 运维契约
 
 - `loopx doctor` 报告已安装的发行物集合与版本，并标记混合发布列车。
@@ -726,6 +760,7 @@ M0 已由 [#5191](https://github.com/loopx-project/loopx/pull/5191) 交付。M3 
 R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 PR 记录应用或推迟的相邻重构。
 
 - 检查点已移至执行台账：[Core 发现入口检查点（2026-11-19）](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.zh-CN.md)。
+- [Core Goal 来源安装检查点（2026-12-20）](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.zh-CN.md).
 
 <a id="subtraction-gate"></a>
 
@@ -854,6 +889,23 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    真实 TCP／stdio 测试覆盖缺失／不支持的启动程序以及有效的替换探针：两种情况下
    运行中的服务身份与 PID 都保持不变，直到显式停止／重启，并覆盖无运行实例回读与恢复。
    这关闭 D1 的诊断缺口，不决定运行时打包，也不扩大平台资格。
+
+   **可选运行时包生产器。** 现有
+   [拆包源码准备器](../../../packages/loopx-core/prepare.py) 现在支持
+   [`loopx-node-runtime`](../../../packages/loopx-node-runtime/README.md)。
+   同版 sdist 携带构建源码，复用 Desktop owner 的官方 Node pin、哈希校验和
+   安全解包，无需导入 Core。平台 wheel 将可执行文件、完整上游许可证及载荷哈希
+   放在 `loopx_node_runtime` 内，不安装共享 `node` 命令。
+   `python -m loopx_node_runtime` 输出私有路径，供已有 `LOOPX_NODE_BIN`
+   显式选择；安装不会启用它或重启已有服务，Node 与包版本保持独立。
+   macOS arm64 的 Node 24.23.0 wheel 为 39.54 MB；sdist 重建、干净安装、
+   显式启用、包版本升级/回退和卸载通过，既有 Core 载荷及命令保留。
+   前驱包是使用相同 Node 的本地版本夹具，并非已发布的旧版本。
+   六目标合成 wheel 测试覆盖标签、文件归属及许可证缺失/重复/符号链接拒绝；
+   本轮仅 macOS arm64 有真实执行证据。wheel 标签无法表达 Node 的 13.5 下限，
+   因此 macOS wheel 保守要求 14+。裸 Core 和 Meta 依赖保持原状；
+   Core 的 `runtime` extra、候选流水线的可选包生产、其他原生平台及公开发布
+   资格仍待完成，此生产器不关闭 D1。
 
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
    默认关闭的 context strategy 解析相同配置时不加载会话交接与结算执行代码；

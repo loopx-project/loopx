@@ -50,11 +50,13 @@ from .capabilities.pr_review_queue.review_contract import (
 )
 from .capabilities.pr_review_queue.repository_profile import (
     REPOSITORY_REVIEW_PROFILE_PATH,
+    area_classification,
     is_behavior_bearing_areas,
     match_profile_file_area,
     pr_touches_review_profile,
     resolve_pr_base_review_profile,
 )
+from .capabilities.pr_review_queue.review_contract import is_test_or_example_path
 from .control_plane.runtime.time import now_utc_iso
 from .presentation.markdown import as_dict as _as_dict
 from .presentation.markdown import as_list as _as_list
@@ -490,12 +492,18 @@ def _files(
             continue
         if not path:
             continue
+        area_name = _file_area(path, repository_profile=repository_profile)
         entry: dict[str, object] = {
             "path": _redact_text(path, limit=180),
-            "area": _file_area(path, repository_profile=repository_profile),
+            "area": area_name,
             "additions": additions,
             "deletions": deletions,
         }
+        if (
+            area_classification(area_name, repository_profile) == "test_or_example"
+            or is_test_or_example_path(path)
+        ):
+            entry["is_test_or_example"] = True
         if change_type:
             entry["change_type"] = change_type
         if previous_path:
@@ -1275,6 +1283,18 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        **(
+            {
+                "test_or_example_file_count": sum(
+                    1 for entry in files if entry.get("is_test_or_example") is True
+                ),
+                "non_test_file_count": sum(
+                    1 for entry in files if entry.get("is_test_or_example") is not True
+                ),
+            }
+            if files
+            else {}
+        ),
         **({"repository_review_profile": repository_profile} if repository_profile is not None else {}),
         **({"governance_profile_change": True} if governance_profile_change else {}),
         "pr_body_visual_evidence": assess_pr_body_visual_evidence(

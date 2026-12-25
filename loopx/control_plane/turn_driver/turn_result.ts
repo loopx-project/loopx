@@ -58,9 +58,10 @@ function settlementEffect(execution: JsonObject, expectedEffect: string | null, 
 }
 
 /** A blocked writeback closes the attempt without qualifying it as paid work. */
-export function blockedReplanWriteback(execution: JsonObject): boolean {
+export function blockedNoSpendWriteback(execution: JsonObject): boolean {
   const receipt = object(execution.receipt), eligibility = object(receipt.commit_eligibility);
-  if (execution.result_kind !== "replan_required" || receipt.closeout_kind !== "typed_blocked_writeback_no_spend"
+  if ((execution.result_kind !== "replan_required" && execution.result_kind !== "validated_progress")
+      || receipt.closeout_kind !== "typed_blocked_writeback_no_spend"
       || eligibility.quota_spend !== false || eligibility.scheduler_ack !== true || execution.replayed !== false
       || Object.hasOwn(execution, "host_failure")) return false;
   try {

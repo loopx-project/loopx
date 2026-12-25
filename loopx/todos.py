@@ -4,26 +4,6 @@ from __future__ import annotations
 
 from importlib import import_module
 
-from .control_plane.todos.completed_archive import (
-    ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE as ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE,
-)
-from .control_plane.todos.mutation_api import (
-    add_goal_todo as add_goal_todo,
-    update_goal_todo as update_goal_todo,
-    complete_goal_todo as complete_goal_todo,
-    supersede_goal_todo as supersede_goal_todo,
-    archive_completed_todos as archive_completed_todos,
-)
-from .control_plane.todos.list_readback import list_goal_todos as list_goal_todos
-from .control_plane.todos.active_state_editing import (
-    section_bounds as section_bounds,
-    todo_blocks as todo_blocks,
-)
-from .control_plane.todos.path_resolution import (
-    resolve_todo_state as resolve_todo_state,
-    resolve_todo_state_path as resolve_todo_state_path,
-)
-
 # Retain read and semantic compatibility imports without loading retired writers.
 _EXPORTS = {
     "add_goal_todo": "loopx.control_plane.todos.mutation_api",

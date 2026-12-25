@@ -253,7 +253,9 @@ def collect_status(
             for row in snapshot.records
         ):
             step_sources[current_goal_id] = (path, revision, snapshot.digest)
-        if current_goal_id == goal_filter and replan_agent:
+        # During selection the strict Turn source owns the decode. Only a
+        # standalone status needs a detached lane view for subsequent reads.
+        if source is None and current_goal_id == goal_filter and replan_agent:
             scoped_index = ScopedReplanIndex.from_index(
                 current_goal_id, replan_agent, path, revision, snapshot,
             )

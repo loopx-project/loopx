@@ -5,7 +5,7 @@ import json
 import shlex
 import stat
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, nullcontext, contextmanager
+from contextlib import AbstractContextManager, ExitStack, nullcontext, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -31,7 +31,6 @@ from ..work_items.action_selection_contract import (
     action_portfolio_requires_explicit_selection,
 )
 from ..work_items.task_lease import lease_is_active
-from ..work_items.recommendation_source_io import load_recommendation_source_goal
 
 if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback, SettlementIdentity
@@ -721,19 +720,35 @@ def _todo_superseded_for_turn(
     )
 
 
-class WritebackRegistryBusy(LockAcquireTimeoutError):
-    """Only the pre-append registry acquisition can yield this contention."""
+class WritebackLockBusy(LockAcquireTimeoutError):
+    """A pending writeback lost a nonblocking acquisition before any append."""
 
-    def __init__(self, error: LockAcquireTimeoutError, registry: Path, identity: SettlementIdentity):
+    def __init__(self, error: LockAcquireTimeoutError, identity: SettlementIdentity,
+                 wait_lock: Callable[[], AbstractContextManager[Path]]):
         super().__init__(incident=error.incident, incident_recorded=error.incident_recorded,
                          incident_channel=error.incident_channel)
-        self.registry = registry
         self.identity = identity
+        self._wait_lock = wait_lock
 
     def wait_for_release(self) -> None:
         # Outside accounting admission. Never hold this lock into the next read.
-        with exclusive_cross_runtime_file_lock(self.registry, operation="refresh-state-registry"):
+        with self._wait_lock():
             pass
+
+
+def _enter_writeback_lock(
+    locks: ExitStack, settlement: QuotaSettlementReadback,
+    acquire: Callable[..., AbstractContextManager[Path]], target: Path, operation: str,
+) -> None:
+    # Other writers can acquire these locks before the run index. Never wait
+    # in reverse order. Only acquisition, not the guarded body, is retryable.
+    try:
+        locks.enter_context(acquire(target, timeout_seconds=0, operation=operation))
+    except LockAcquireTimeoutError as error:
+        identity = settlement.identity.value
+        if identity is None or not settlement.pending_writeback_for(identity):
+            raise
+        raise WritebackLockBusy(error, identity, lambda: acquire(target, operation=operation)) from error
 
 
 @contextmanager
@@ -762,14 +777,11 @@ def guard_first_writeback_execution(
         planning_only = (getattr(settlement, "replan_execution_pending", False)
                          and not prepared_required and requested_proof is None)
 
-        # Legacy spend acquires maintenance before the run index. Try maintenance
-        # once here so this order cannot block a competing accounting process.
         with ExitStack() as locks:
-            locks.enter_context(exclusive_mutation_file_lock(
-                shadow_maintenance_lock_target(runtime_root, goal_id),
-                timeout_seconds=0,
-                operation="refresh-state-execution",
-            ))
+            _enter_writeback_lock(
+                locks, settlement, exclusive_mutation_file_lock,
+                shadow_maintenance_lock_target(runtime_root, goal_id), "refresh-state-execution",
+            )
             require_shadow_primary_write_allowed(runtime_root, goal_id)
             snapshot = None
             if not planning_only:
@@ -808,18 +820,14 @@ def guard_first_writeback_execution(
             if planning_only or (snapshot is not None and snapshot.get("handoff_mode") == "hard_lease"):
                 goal = locked_goal
                 if goal is None:
+                    from ..work_items.recommendation_source_io import load_recommendation_source_goal
+
                     source, _ = load_recommendation_source_goal(registry_path, goal_id)
                     invoked = registry_path.resolve()
                     for registry in dict.fromkeys((source, invoked)):
-                        try:
-                            locks.enter_context(exclusive_cross_runtime_file_lock(
-                                registry, timeout_seconds=0, operation="refresh-state-registry",
-                            ))
-                        except LockAcquireTimeoutError as error:
-                            identity = settlement.identity.value
-                            if identity is None or not settlement.pending_writeback_for(identity):
-                                raise
-                            raise WritebackRegistryBusy(error, registry, identity) from error
+                        _enter_writeback_lock(
+                            locks, settlement, exclusive_cross_runtime_file_lock, registry, "refresh-state-registry",
+                        )
                     current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
                     if current_source != source or goal is None:
                         raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")

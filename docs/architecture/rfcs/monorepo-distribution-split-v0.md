@@ -477,6 +477,13 @@ distribution, verify clean minimal installation, optional-package absence,
 upgrade and rollback through its supported commands. Use the TS migration
 payoff table for cross-runtime cost; do not introduce a parallel scorecard.
 
+The ordinary distribution and Core share runtime files and must use separate
+environments. Installation Doctor rejects overlapping ownership in either install
+order, including equal versions; metadata-only Meta plus Core remains supported.
+Recovery uses a clean environment, since uninstalling either overlapping package
+can delete shared files. This diagnosis does not qualify in-place migration or
+change any task state.
+
 The file-count ratchet remains an architectural guard, not the optimization
 objective. Moving a file while retaining its shim does not reduce that count;
 combining unrelated responsibilities to meet it is not a successful refactor.
@@ -933,6 +940,49 @@ resumed the same nonempty Session ID and recalled a random marker omitted from
 the second request. This covers host restart between completed Turns. Mid-turn
 native interruption, end-to-end managed Todo settlement and full R1 remain open.
 
+The Split Release Candidate workflow installs a clean `loopx-core` environment
+from the verified wheelhouse and runs the existing installed first-checked-task
+and process-loss recovery tests with a synthetic generic-cli host and independent
+validator. The first task checks Todo readback, one host invocation and one
+settlement, original-Turn replay without repeated effects, and refusal of an
+unrelated continuation. The same step also runs the independent-checks and
+replay-once journey, including checkpoint vision outcomes and journal
+inspection, plus the installed Core context continuity suite: composed
+settlement through the Core entrypoint, late dependent successor recovery,
+operation-inbox reads and partial delivery revision compaction. The recovery
+cases kill the owning CLI after a confirmed
+host result is durable and during validation; a resume without a validator
+refuses before writes and preserves the journal, an original-Turn resume with
+the validator settles once without another host invocation and replays without
+repeated effects, and lease changes refuse settlement.
+
+The same clean Core environment verifies the minimal-kernel off-state
+boundaries: without Node or a running Effect runtime, help and empty status
+succeed, `connect` reports `node_unavailable` before writing a registry, and
+`capability list` reports absent capability packages as unavailable while Core
+commands remain available. Deep Doctor also verifies Core distribution
+ownership and rejects a copied executable or a missing runtime file.
+
+The same step runs the installed Standard distribution tests against that
+wheelhouse. They verify that `loopx-core[standard]` adds only the three matching
+capability wheels, preserves a pending task across companion removal and replay,
+distinguishes Doctor fingerprints and commands, and rejects tampered files or
+invalid companion metadata.
+
+The workflow also runs the installed Workspace distribution suite: Doctor and
+bundle ownership, peer context, the attached-session broker, and the File and
+SQLite readback/replay journey where a Core task is accepted, `loopx-workspace`
+reads the original task, and removing Workspace preserves Core replay without
+repeated effects.
+
+The metapackage installation step verifies the compatibility CLI: `loopx canary
+release-qualification` is present and refuses an unreadable manifest without
+invoking release mutation, and the installed `loopx` entrypoint serves `--help`
+and `--version`. These qualify deterministic Core first-task/recovery, minimal
+off-state, Standard and Workspace installation journeys on a split candidate;
+mid-turn native interruption, real-model Sessions, full R1, full R2 and public
+release remain open.
+
 ## 10. Operational contract
 
 - `loopx doctor` reports the installed distribution set and versions and flags
@@ -1001,6 +1051,7 @@ optional. Add providers, fields or frameworks only for real callers and report
 the applied or deferred adjacent refactor in each PR.
 
 - Checkpoint moved to the execution ledger: [Core discovery checkpoint (2026-11-19)](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.md).
+- [Core Goal-source installation checkpoint (2026-12-20)](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.md).
 
 <a id="subtraction-gate"></a>
 
@@ -1184,6 +1235,28 @@ diaries in this RFC.
    unchanged until explicit stop/restart, with absent-owner readback and
    recovery. This closes a D1 diagnosis gap without deciding runtime packaging
    or qualifying more platforms.
+
+   **Optional runtime package producer.** The existing
+   [split source preparer](../../../packages/loopx-core/prepare.py) now prepares
+   [`loopx-node-runtime`](../../../packages/loopx-node-runtime/README.md).
+   Its same-release sdist carries build sources and reuses the Desktop owner's
+   official Node pins, hash verification and safe extraction without importing
+   Core. Platform wheels keep the executable, full upstream license and payload
+   hashes inside `loopx_node_runtime`; they install no shared `node` command.
+   `python -m loopx_node_runtime` prints the private path for the existing
+   explicit `LOOPX_NODE_BIN` selection. Installation does not activate it or
+   restart an existing service. Node and package versions remain separate.
+   The macOS arm64 Node 24.23.0 wheel is 39.54 MB. Its sdist rebuild, clean
+   installation, explicit activation, package-version upgrade/rollback and
+   removal pass with the existing Core payload and command preserved. The
+   predecessor is a local version fixture using the same Node, not an older
+   published release. Six-target synthetic wheel tests cover tags, payload
+   ownership and missing/duplicate/symlink license rejection; only macOS arm64
+   has real execution evidence here. macOS wheels conservatively require 14+
+   because wheel tags cannot express Node's 13.5 floor. Bare Core and Meta
+   retain their existing dependencies. Core's `runtime` extra, optional-package
+   production in the candidate workflow, other native platforms and public
+   release qualification remain open; this producer does not close D1.
 
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep

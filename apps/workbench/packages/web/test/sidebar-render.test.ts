@@ -8,6 +8,7 @@ import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import type { ExternalSession, Thread } from '../src/api.js';
 import type { AgentMarkInfo } from '../src/thread-cache.js';
 import { t } from '../src/i18n/index.js';
+import { parseLoopxStatus } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 registerHooks({ load(url, context, next) {
@@ -110,6 +111,38 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
     assert.match(branchHtml, /fork-add-row/, 'onForkSubchat action remains reachable when fork sub-rows expand');
     assert.equal((branchHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'sub-rows keep orbital infinity brand icon unique');
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
+});
+
+test('unmatched open host Turns stay read-only beside a running namesake in the same Goal', async () => {
+  const goalId = 'g-parallel';
+  const at = '2026-05-01T10:00:00Z';
+  const { goals } = parseLoopxStatus({ run_history: { goals: [{ id: goalId, title: 'Parallel Goal',
+    host_thread_activity: { schema_version: 'loopx_host_thread_activity_v0', observed_at: at, completeness: 'complete',
+      threads: ['codex-app', 'codex-cli-tui'].map(host_surface => ({ agent_id: 'codex', host_surface, state: 'turn_open' })) },
+  }] } });
+  const local: Thread = { id: 'local', title: 'Local thread', agent: 'codex', status: 'running', cwd: '/workspace',
+    cwdReal: '/workspace', queued: [], createdAt: at, updatedAt: at, agentSessionId: null, pinned: false, permissionMode: 'default',
+    model: null, effort: null, archivedAt: null, sectionId: null, forkedFrom: null, unread: false, preview: null,
+    terminalActivity: false, waiting: false, resumeCommand: null, loopxInfo: { goalId, goalTitle: 'Parallel Goal', basis: 'workbench', source: 'binding' } };
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, {
+      threads: [local], agents: [], sections: [], selectedId: local.id,
+      coreDirectory: { goals, pending: false, failure: null, retry() {}, open() {} },
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    })); });
+    const group = renderer.root.findByProps({ 'data-loop-goal': goalId });
+    const disclosures = () => group.findAll(row => row.type === 'summary' && row.props['data-dispatch-source'] === 'core_turn');
+    assert.equal(group.findAllByProps({ 'data-thread-id': local.id }).length, 1);
+    assert.equal(disclosures().length, 2);
+    for (const host of ['codex-app', 'codex-cli-tui']) {
+      assert.equal(group.findAll(node => typeof node.type === 'string' && node.children.includes(host)).length, 1);
+    }
+    await act(async () => group.findByProps({ 'aria-label': t('sidebar.collapseGoal', 'Parallel Goal') }).props.onClick());
+    assert.equal(disclosures().length, 0);
+    await act(async () => group.findByProps({ 'aria-label': t('sidebar.expandGoal', 'Parallel Goal') }).props.onClick());
+    assert.equal(disclosures().length, 2);
+  } finally { if (renderer) await act(async () => renderer.unmount()); }
 });
 
 test('managed Goal rows stay quiet beside local threads and show friendly, selectable originals on demand', async () => {

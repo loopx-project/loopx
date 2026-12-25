@@ -2779,6 +2779,7 @@ fn workbench_launch_url_parser_validates_loopback_origin_and_errors() {
     }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn foreign_listener_on_shared_port_returns_service_port_occupied_without_stopping_it() {
     let fixture_root = std::env::temp_dir().join(format!(

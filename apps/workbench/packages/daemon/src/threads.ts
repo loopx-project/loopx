@@ -485,6 +485,8 @@ export class ThreadManager {
   /** Whether an enabled extension holds `progress.report`. Wired by the daemon's entry point. */
   progressWanted: () => boolean = () => false;
   private readonly approvals = new Map<string, PendingApproval>();
+  private approvalChanges = 0;
+  get pendingApprovalRevision(): number { return this.approvalChanges; }
   /** Approval hooks are retired before terminal events or cancellation can reenter listeners. */
   private readonly approvalTurns = new Map<string, string>();
   private readonly listeners = new Set<Listener>();
@@ -4560,6 +4562,7 @@ export class ThreadManager {
     if (!p) return false;
     if (!('cancelled' in decision) && !this.approvalTurnIsCurrent(p.threadId, p.turnId)) {
       this.approvals.delete(approvalId);
+      this.approvalChanges++;
       p.resolve({ cancelled: true });
       return false;
     }
@@ -4567,6 +4570,7 @@ export class ThreadManager {
       throw new HttpError(400, `not one of the offered options: ${decision.optionId}`);
     }
     this.approvals.delete(approvalId);
+    this.approvalChanges++;
     p.resolve(decision);
     return true;
   }
@@ -5299,7 +5303,19 @@ export class ThreadManager {
         if (req.signal?.aborted || !this.approvalTurnIsCurrent(threadId, turnId)) return Promise.resolve({ cancelled: true });
         // A Goal conversation never asks the person: what its sandbox does not allow is simply refused.
         const refused = this.loopx?.refuse(threadId, req);
-        if (refused) return Promise.resolve(refused);
+        if (refused) {
+          // A refusal nobody can see reads as a stuck chat. Leave one compact line saying
+          // what the Goal permission blocked, so the turn settles with visible feedback.
+          const permission = this.loopx?.binding(threadId)?.permission;
+          this.emitThreadEvent(threadId, turnId, 'agent.notice', {
+            text: req.title,
+            readonlyRefusal: true,
+            ...(permission ? { permission } : {}),
+            // The person watching the chat needs the line on the desk, not on the phone.
+            proactive: true,
+          });
+          return Promise.resolve(refused);
+        }
         const approvalId = randomUUID();
         return new Promise<ApprovalDecision>((resolve) => {
           const cancel = () => this.resolveApproval(approvalId, { cancelled: true });
@@ -5316,6 +5332,7 @@ export class ThreadManager {
               resolve(decision);
             },
           });
+          this.approvalChanges++;
           req.signal?.addEventListener('abort', cancel, { once: true });
           this.emitThreadEvent(threadId, turnId, 'approval.request', {
             approvalId,
