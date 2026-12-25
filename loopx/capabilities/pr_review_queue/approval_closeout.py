@@ -102,6 +102,96 @@ def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], result)
 
 
+def evaluate_anti_entropy_shadow(request: dict[str, Any]) -> dict[str, Any]:
+    """Run observe-only SDLC anti-entropy shadow evaluation via TypeScript owner.
+
+    Always returns blocking=False; runtime/transport errors degrade to an
+    explicit unavailable shadow payload so callers are never blocked.
+    """
+    try:
+        payload = {"mode": "observe", **request}
+        result = effect_runtime_result(
+            "capabilities.sdlc.anti_entropy.shadow_pilot.evaluate",
+            payload,
+        )
+        if (
+            not isinstance(result, dict)
+            or result.get("schema_version") != "sdlc_anti_entropy_shadow_verdict_v0"
+            or result.get("blocking") is not False
+        ):
+            raise TypeError("typed anti-entropy shadow verdict mismatch")
+        return cast(dict[str, Any], result)
+    except Exception as error:
+        return {
+            "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
+            "mode": "observe",
+            "shadow": True,
+            "blocking": False,
+            "status": "unavailable",
+            "error": str(error)[:200],
+        }
+
+
+def evaluate_anti_entropy_shadow_for_git_diff(
+    changed_files: list[str],
+    *,
+    base_ref: str,
+    repo_root: Any,
+) -> dict[str, Any] | None:
+    """Observe-only shadow wrapper for local git diffs (used by canary premerge)."""
+    if not changed_files:
+        return None
+    from pathlib import Path
+    import subprocess
+
+    root = Path(repo_root)
+    norm = lambda raw: raw.strip().replace("\\", "/").lstrip("./")
+    deduped = list(dict.fromkeys(norm(p) for p in changed_files if norm(p)))
+    allowed = set(deduped)
+    per_file: dict[str, dict[str, Any]] = {}
+    if (root / ".git").exists():
+        base = (base_ref or "origin/main").strip() or "origin/main"
+        for diff_target in (f"{base}...HEAD", "HEAD"):
+            completed = subprocess.run(
+                ["git", "diff", "--numstat", "-M", diff_target, "--"],
+                cwd=root,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if completed.returncode != 0:
+                continue
+            for line in completed.stdout.splitlines():
+                parts = line.split("\t", 2)
+                if len(parts) != 3:
+                    continue
+                raw_add, raw_del, raw_path = parts
+                norm_path = norm(raw_path)
+                prev_path: str | None = None
+                if " => " in norm_path:
+                    before, after = norm_path.split(" => ", 1)
+                    prev_path = norm(before.strip("{}"))
+                    norm_path = norm(after.strip("{}"))
+                if norm_path not in allowed:
+                    continue
+                per_file[norm_path] = {
+                    "path": norm_path,
+                    **({"previous_path": prev_path} if prev_path else {}),
+                    "additions": int(raw_add) if raw_add.isdigit() else 0,
+                    "deletions": int(raw_del) if raw_del.isdigit() else 0,
+                }
+            if per_file:
+                break
+    shadow_files = [
+        per_file.get(path, {"path": path, "additions": 0, "deletions": 0})
+        for path in deduped
+    ]
+    return evaluate_anti_entropy_shadow({"files": shadow_files})
+
+
 def read_github_approval_closeout(*, repository: str, exact_head: str) -> dict[str, Any]:
     from .github_source import _fetch_complete_pr_files, fetch_complete_pr_reviews, run_gh_json
     from .review_body import reviewer_declaration_lines

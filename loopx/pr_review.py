@@ -1253,7 +1253,10 @@ def _normalize_pr(
     author_approved_families = conclusion.pop("author_exact_head_approved_families", None)
     selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
-    from .capabilities.pr_review_queue.approval_closeout import classify_risk_lane
+    from .capabilities.pr_review_queue.approval_closeout import (
+        classify_risk_lane,
+        evaluate_anti_entropy_shadow,
+    )
     head_oid_raw = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
     escalation_texts = _collect_verified_escalation_texts(
         pr,
@@ -1278,6 +1281,25 @@ def _normalize_pr(
         "overlap_observation_status": overlap_observation_status,
         "escalation_texts": escalation_texts,
         "anti_entropy_review": anti_entropy_review,
+    })
+    shadow_files = [
+        {
+            "path": str(entry.get("path") or ""),
+            **(
+                {"previous_path": str(entry.get("previous_path") or entry.get("previous_filename"))}
+                if entry.get("previous_path") or entry.get("previous_filename")
+                else {}
+            ),
+            "additions": max(0, int(entry.get("additions") or 0)),
+            "deletions": max(0, int(entry.get("deletions") or 0)),
+        }
+        for entry in files
+        if str(entry.get("path") or "").strip()
+    ]
+    anti_entropy_shadow = evaluate_anti_entropy_shadow({
+        "files": shadow_files,
+        "in_flight_overlaps": overlap_rows,
+        "escalation_texts": escalation_texts,
     })
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
@@ -1330,6 +1352,7 @@ def _normalize_pr(
         **({"independent_review": independent} if independent else {}),
         **({"author_exact_head_approved_families": author_approved_families} if author_approved_families else {}),
         "risk_lane": risk_lane_info,
+        "anti_entropy_shadow": anti_entropy_shadow,
         **({"in_flight_overlaps": overlap_rows} if overlap_rows else {}),
         "merge_state": str(
             pr.get("mergeStateStatus") or pr.get("mergeable") or "UNKNOWN"
