@@ -1135,34 +1135,25 @@ def _bound_evidence_chunks(
     return bounded
 
 
-def split_bounded_evidence_items(
-    raw: object, *, field: str = "evidence", recovery_sha256: str | None = None,
-    max_items: int = 8, max_item_chars: int = 240, max_total_chars: int = 1_200,
-) -> object:
-    prepared = _prepare_public_safe_evidence_chunks(raw, field=field, max_items=max_items, max_item_chars=max_item_chars)
-    return raw if prepared is None else _bound_evidence_chunks(
-        prepared[1], max_items=max_items, max_item_chars=max_item_chars,
-        max_total_chars=max_total_chars, recovery_sha256=recovery_sha256,
-    )
-
-
 def normalize_turn_evidence_candidate(
     candidate: Mapping[str, object], *, turn_key: str = "",
     runtime_root_resolver: Callable[[], Path | None] | None = None,
-    max_items: int = 8, max_item_chars: int = 240, max_total_chars: int = 1_200,
 ) -> dict[str, object]:
-    """Split over-limit evidence items and pin overflow privately by SHA-256 across all Turn hosts."""
+    """Canonicalize fresh evidence before kernel validation. Never reinterpret receipts."""
     normalized = dict(candidate)
-    if normalized.get("result_kind") not in {"validated_progress", "validated_completion", "replan_required"}:
+    kind = normalized.get("result_kind")
+    if not isinstance(kind, str) or (kind not in MATERIAL_KINDS and kind != "validated_completion"):
         return normalized
     prepared_by_field: dict[str, tuple[list[str], list[str]]] = {}
     overflow_fields: dict[str, list[str]] = {}
-    for field in HOST_RESULT_EVIDENCE_LIMITS:
-        if field in normalized and (
-            prepared := _prepare_public_safe_evidence_chunks(
-                normalized[field], field=field, max_items=max_items, max_item_chars=max_item_chars,
-            )
-        ) is not None:
+    for field, (max_items, max_item_chars, max_total_chars) in HOST_RESULT_EVIDENCE_LIMITS.items():
+        raw = normalized.get(field)
+        # One paragraph carries the same evidence as a one-item list. Validate
+        # it in full before splitting so a private tail cannot be hidden.
+        prepared = _prepare_public_safe_evidence_chunks(
+            [raw] if isinstance(raw, str) else raw, field=field, max_items=max_items, max_item_chars=max_item_chars,
+        )
+        if prepared is not None:
             prepared_by_field[field] = prepared
             if len(prepared[1]) > max_items or sum(len(c) for c in prepared[1][:max_items]) > max_total_chars:
                 overflow_fields[field] = prepared[0]
@@ -1176,6 +1167,9 @@ def normalize_turn_evidence_candidate(
         if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest):
             recovery_sha256 = digest
     for field, (_, chunks) in prepared_by_field.items():
+        if field in overflow_fields and not recovery_sha256 and isinstance(normalized[field], str):
+            continue  # Leave unpinned scalar overflow for strict kernel validation.
+        max_items, max_item_chars, max_total_chars = HOST_RESULT_EVIDENCE_LIMITS[field]
         normalized[field] = _bound_evidence_chunks(
             chunks, max_items=max_items, max_item_chars=max_item_chars, max_total_chars=max_total_chars,
             recovery_sha256=recovery_sha256 if field in overflow_fields else None,

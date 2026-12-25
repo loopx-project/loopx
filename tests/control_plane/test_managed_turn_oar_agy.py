@@ -1744,7 +1744,7 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     ]
     private_tail = "sk" + "-" + ("a" * 24)
 
-    def _reply_json(work: list[str], validation: list[str]) -> str:
+    def _reply_json(work: list[str] | str, validation: list[str] | str) -> str:
         return json.dumps(
             {
                 "result_kind": "validated_completion",
@@ -1773,10 +1773,14 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
         checks.extend([f"Diagnostic {private_tail}", "Final check passed"])
         expected.extend(["private diagnostic omitted", "Final check passed"])
 
+    # A host may return one paragraph instead of a list. Check the whole
+    # paragraph before splitting and keep the original overflow recoverable.
+    unsafe = [*overlong_validation, f"Diagnostic {private_tail}"]
+    paragraph = " ".join(overlong_validation)
     fake_client = _FakeOarClient(
         responses=[
-            _reply_json([*overlong_validation, f"Diagnostic {private_tail}"], []),
-            _reply_json(work_items, checks),
+            _reply_json(unsafe if redact_validation else " ".join(unsafe), []),
+            _reply_json(work_items if redact_validation else paragraph, checks if redact_validation else paragraph),
         ]
     )
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
@@ -1831,7 +1835,12 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     assert len(captures) == 1
     recovered = json.loads(captures[0].read_text())
     assert recovered["turn_key"] == result["receipt"]["turn_key"]
-    assert recovered["evidence"]["validation_evidence"] == expected
+    if redact_validation:
+        assert recovered["evidence"]["validation_evidence"] == expected
+    else:
+        assert recovered["evidence"] == {"work_evidence": [paragraph], "validation_evidence": [paragraph]}
+        assert host_ev["work_evidence"][-1].endswith(f"(sha256:{digest})")
+    assert result["quota_slot_spend_count"] == 1
     assert private_tail not in json.dumps(host_ev)
     assert "private-marker" not in json.dumps(host_ev)
     assert "private-marker" not in json.dumps(recovered)

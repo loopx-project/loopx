@@ -15,11 +15,6 @@ from ...control_plane.runtime.effect_client_errors import (
     EffectRuntimeResponseAmbiguous,
     EffectRuntimeTransientIOError,
 )
-from ...control_plane.turn_driver.host_candidate import (
-    append_bounded_ellipsis as append_bounded_ellipsis,
-    split_bounded_evidence_items as split_bounded_evidence_items,
-    split_evidence_text_chunks as split_evidence_text_chunks,
-)
 from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
@@ -650,13 +645,10 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
 
 
 def normalize_steward_advancement_kernel_candidate(candidate: Mapping[str, object]) -> dict[str, object]:
-    """Keep Steward advancement evidence within kernel per-item and total limits."""
+    """Normalize the Steward scale after shared candidate preparation."""
     normalized = dict(candidate)
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
-    for field in ("work_evidence", "validation_evidence"):
-        if field in normalized:
-            normalized[field] = split_bounded_evidence_items(normalized[field], field=field)
     return normalized
 
 
