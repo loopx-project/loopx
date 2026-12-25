@@ -47,15 +47,23 @@ class ChatQueueRequestMixin:
                     return
                 if set(body) == {"agent_id", "prepare_continuation"} and body["prepare_continuation"] is True:
                     result = service.prepare_continuation(session_id, agent_id=body["agent_id"])
+                elif set(body) == {"agent_id", "owner_wake"}:
+                    if body["owner_wake"] is not True:
+                        raise ValueError("owner_wake must be true")
+                    result = service.wake(session_id, agent_id=body["agent_id"])
                 elif set(body) == {"agent_id", "continue_goal", "if_session_updated_at"}:
                     if body["continue_goal"] is not True or not isinstance(body["if_session_updated_at"], str):
                         raise ValueError("invalid initial continuation request")
                     result = service.configure_continuation(session_id, **body)
                 elif set(body) in (
                     {"agent_id", "continue_goal"},
+                    {"agent_id", "continue_goal", "owner_wake"},
                     {"agent_id", "continue_goal", "reply_route"},
+                    {"agent_id", "continue_goal", "reply_route", "owner_wake"},
                     {"agent_id", "continue_goal", "reply_routes"},
+                    {"agent_id", "continue_goal", "reply_routes", "owner_wake"},
                     {"agent_id", "continue_goal", "reply_route", "reply_routes"},
+                    {"agent_id", "continue_goal", "reply_route", "reply_routes", "owner_wake"},
                 ):
                     result = service.configure_continuation(session_id, **body)
                 else:

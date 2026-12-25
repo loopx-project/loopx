@@ -1446,6 +1446,49 @@ test('managed continuation stays on the selected host during a compatibility ret
   assert.deepEqual(paths, Array(2).fill('/api/hosts/studio/proxy/loopx/api/chat/sessions/second/native-turn'));
 });
 
+test('wakeManagedSession posts thin owner_wake trigger and configureManagedContinuation falls back cleanly on 409', async ctx => {
+  const { configureManagedContinuation, wakeManagedSession } = await import('../src/loopx/original-conversations.js');
+  const seen: Record<string, unknown>[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (_input: string | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seen.push(body);
+    if (body.owner_wake === true && !('continue_goal' in body)) {
+      return Response.json({
+        ok: true,
+        session_id: 'second',
+        managed_agent_id: 'writer',
+        continue_goal: true,
+        owner_wake: true,
+      });
+    }
+    if (body.owner_wake === true && body.continue_goal === true) {
+      return Response.json({ error: 'unsupported' }, { status: 409 });
+    }
+    return Response.json({
+      ok: true,
+      session_id: 'second',
+      managed_agent_id: 'writer',
+      continue_goal: true,
+      reply_route: 'updates',
+    });
+  });
+
+  const woken = await wakeManagedSession(target, undefined, signal);
+  assert.deepEqual(woken, { ok: true, sessionId: 'second', agentId: 'writer', ownerWake: true });
+
+  const updated = await configureManagedContinuation(target, undefined, signal, {
+    continueGoal: true,
+    replyRoutes: ['updates'],
+    ownerWake: true,
+  });
+  assert.equal(updated.continueGoal, true);
+  assert.deepEqual(seen, [
+    { agent_id: 'writer', owner_wake: true },
+    { agent_id: 'writer', continue_goal: true, owner_wake: true, reply_route: 'updates' },
+    { agent_id: 'writer', continue_goal: true, reply_route: 'updates' },
+  ]);
+});
+
 test('normalizeAgentIdDraft matches Core agent registration token rules', async () => {
   const { normalizeAgentIdDraft } = await import('../src/loopx/original-conversations.js');
   assert.equal(normalizeAgentIdDraft('  Bench Pi  '), 'bench-pi');
