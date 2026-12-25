@@ -323,12 +323,20 @@ def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) 
                 facts["readback"] = {k: readback.get(k) for k in ("ok", "state_written", "todo_write_performed")}
         return facts
 
+    def failure_facts(row: Any) -> dict[str, Any]:
+        if not isinstance(row, Mapping):
+            return {}
+        return {k: row.get(k) for k in ("hook_id", "error_code")}
+
     results = dispatch.get("results")
     hook = {k: dispatch[k] for k in ("schema_version", "phase", "uncertain_local_effects") if k in dispatch}
     hook["results"] = [row_facts(row) for row in results] if isinstance(results, list) else None
     if retry:
         hook.update({k: dispatch.get(k) for k in ("registered_count", "invoked_count")})
         hook["failures"] = [] if dispatch.get("failures") == [] else None
+    elif "failures" in dispatch:
+        raw_failures = dispatch.get("failures")
+        hook["failures"] = [failure_facts(row) for row in raw_failures] if isinstance(raw_failures, list) else None
     return {field: hook}
 
 
