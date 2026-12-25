@@ -28,7 +28,7 @@ from loopx.extensions.lark.presentation.periodic_report import (  # noqa: E402
     periodic_report_lark_sink_adapter,
     periodic_report_miaoda_html_sink_adapter,
 )
-from loopx.presentation.sinks.openviking_periodic_report import (  # noqa: E402
+from loopx.extensions.openviking_periodic_report.sink import (  # noqa: E402
     periodic_report_openviking_sink_adapter,
 )
 

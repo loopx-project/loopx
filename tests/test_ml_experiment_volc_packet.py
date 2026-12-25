@@ -24,7 +24,6 @@ from loopx.domain_packs.ml_experiment import (
     render_volc_mlp_task_packet_markdown,
     upsert_ml_experiment_ledger_jsonl,
 )
-from loopx.ml_experiment import build_volc_mlp_task_packet as compat_build_volc_mlp_task_packet
 
 
 def test_volc_mlp_task_packet_redacts_private_refs() -> None:
@@ -59,8 +58,8 @@ def test_volc_mlp_task_packet_redacts_private_refs() -> None:
     assert payload["production_actions_enabled"] is False
 
 
-def test_ml_experiment_compat_module_reexports_domain_pack() -> None:
-    payload = compat_build_volc_mlp_task_packet(
+def test_volc_mlp_task_packet_minimal_fields() -> None:
+    payload = build_volc_mlp_task_packet(
         task_id="task-candidate-compat",
         task_name="external_slice_cross_screen",
         state="Running",
