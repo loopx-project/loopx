@@ -767,6 +767,9 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-kpi { color: var(--goal-body); font-size: 13.5px; min-height: 23px; }
 .gs-kpi .gs-spark { width: 58px; height: 21px; }
 .gs-kpi path { stroke: var(--goal-teal); stroke-width: 2.4; }
+.gs-focus-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+.gs-focus-actions .gs-continue { margin-top: 0; flex: 1; min-width: 180px; width: auto; }
+.gs-focus-actions .goal-accept-close { min-height: 45px; height: 45px; padding: 0 14px; border-radius: 12px; font-size: 14px; font-weight: 500; }
 .gs-continue {
   width: 100%; min-height: 45px; border-radius: 12px; font-size: 14px; font-weight: 550;
   gap: 10px; margin-top: 14px; color: var(--gs-panel); background: var(--gs-ink);

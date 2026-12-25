@@ -56,6 +56,7 @@ export interface StewardBoardProps {
   bridgeSnap?: LarkBridgeSnapshot | null;
   stewardMonitorGoal?: LoopxGoal | null;
   activeGoalDetailId?: string | null;
+  readOnlySession?: boolean;
   onOpenGoalDetail?: (goal: LoopxGoal, opts?: { section?: GoalSection | null; reportId?: string | null }) => void;
   onOpenLarkBridge?: () => void;
   onOpenStewardNotify?: () => void;
@@ -106,6 +107,7 @@ export function StewardBoard({
   bridgeSnap,
   stewardMonitorGoal,
   activeGoalDetailId,
+  readOnlySession = false,
   onOpenGoalDetail,
   onOpenLarkBridge,
   onOpenStewardNotify,
@@ -761,6 +763,7 @@ export function StewardBoard({
       bridgeSnap={bridgeSnap}
       stewardMonitorGoal={stewardMonitorGoal}
       activeGoalDetailId={activeGoalDetailId}
+      readOnlySession={readOnlySession}
       onOpenGoalDetail={onOpenGoalDetail}
       onPeekSession={onPeekSession}
       onOpenLarkBridge={onOpenLarkBridge}

@@ -128,6 +128,13 @@ test('the Goal context names the boundary and says so when the state could not b
     if (permission === 'full_access') assert.match(context, /完全访问（无沙箱）/);
   }
   assert.match(withState, /- first/);
+  assert.match(withState, /不要重复催验或重复输出 \[进度\] 待验收/);
+  assert.match(withState, /验收结项/);
+  const stoppedState = { ...projectGoalState(payload(), 'g1'), activation: 'stopped' };
+  const withStopped = goalContextBlock(binding, stoppedState);
+  assert.match(withStopped, /激活状态：已停止\/结项/);
+  assert.match(withStopped, /除非用户明确要求恢复/);
+  assert.doesNotMatch(withStopped, /验收结项/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
   assert.match(without, /读不到（loopx_unavailable）/);
   assert.doesNotMatch(without, /Agent 待办/);
@@ -270,12 +277,39 @@ test('registry membership keeps a stopped or unreadable Goal distinct from a del
   const registered = { id: 'g1', display_name: 'Release review', registry_member: true, status: 'active', activation_state: 'stopped' };
   for (const items of [[], [{ goal_id: 'g1', status: 'status_collection_failed' }]]) {
     assert.throws(() => projectGoalState({ goal_filter: 'g1', run_history: { goals: [registered] }, attention_queue: { items } }, 'g1'),
-      error => error instanceof GoalStatusUnavailable && error.goalTitle === 'Release review');
+      error => error instanceof GoalStatusUnavailable && error.goalTitle === 'Release review' && error.stopped === true);
   }
   assert.throws(() => projectGoalState({ goal_filter: 'g1', attention_queue: { items: [{ goal_id: 'g1', status: 'status_collection_failed' }] } }, 'g1'),
-    error => error instanceof GoalStatusUnavailable && error.goalTitle === undefined);
+    error => error instanceof GoalStatusUnavailable && error.goalTitle === undefined && error.stopped === false);
   const removed = { ...registered, registry_member: false, status: 'legacy-runtime' };
   assert.throws(() => projectGoalState({ ...payload(), run_history: { goals: [removed] } }, 'g1'), /goal_not_found/);
+});
+
+test('service.context emits stopped-goal guidance when GoalStatusUnavailable reports stopped', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-stopped-ctx-'));
+  const stoppedPayload = {
+    goal_filter: 'g-stop',
+    run_history: {
+      goals: [{ id: 'g-stop', display_name: 'Closed release', registry_member: true, status: 'active', activation_state: 'stopped' }],
+    },
+    attention_queue: { items: [] },
+  };
+  const service = new LoopxService({
+    dataDir,
+    adapters: new Map(),
+    dirs: { all: () => [] } as never,
+    cli: { command: [process.execPath, '-e', `require('node:fs').writeFileSync(1, ${JSON.stringify(JSON.stringify(stoppedPayload))})`, '--'] },
+  });
+  service.bindings.set('t-stop', {
+    goalId: 'g-stop', goalAgentId: 'codex', managedAgentId: null,
+    goalInstanceId: null, workspace: dataDir, permission: 'read_only',
+  });
+  const context = await service.context('t-stop');
+  assert.match(context, /Goal：Closed release（g-stop）/);
+  assert.match(context, /激活状态：已停止\/结项/);
+  assert.match(context, /除非用户明确要求恢复/);
+  assert.doesNotMatch(context, /暂时读不到/);
+  assert.doesNotMatch(context, /验收结项/);
 });
 
 test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> with named agent_id', async () => {

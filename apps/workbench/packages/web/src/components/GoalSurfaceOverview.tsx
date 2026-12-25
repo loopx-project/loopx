@@ -34,6 +34,7 @@ export interface GoalSurfaceReader extends GoalConversationActions, GoalDispatch
   tree: AcceptanceTreeView | null;
   turns?: GoalTurns;
   cadence?: CadenceContext & { machineAvailable?: boolean };
+  acceptClose?: ReactNode;
   onOpen: (section: HomeDestination, target?: HomeTarget) => void;
 }
 
@@ -319,10 +320,13 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         {reading && <Sparkline points={reading.history} />}
       </div>}
       {basis && <p className="gs-proof">{proof}</p>}
-      <button type="button" className="gs-continue" onClick={open}>
-        {decision ? t('loopx.home.decision') : !actions ? t('loopx.tabTasks') : gate ? t('loopx.home.respond') : t('loopx.home.continue')}
-        <IconArrowRight size={17} />
-      </button>
+      <div className="gs-focus-actions">
+        <button type="button" className="gs-continue" onClick={open}>
+          {decision ? t('loopx.home.decision') : !actions ? t('loopx.tabTasks') : gate ? t('loopx.home.respond') : t('loopx.home.continue')}
+          <IconArrowRight size={17} />
+        </button>
+        {!finished && !stopped && reader.acceptClose}
+      </div>
     </section>
     <GoalVerification data={data} detail={detail} tree={tree} onOpenAcceptance={() => onOpen('acceptance')} />
     {last && (last.status === 'verified' || last.status === 'completed') && !!last.artifacts?.length &&

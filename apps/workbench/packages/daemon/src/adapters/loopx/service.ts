@@ -519,7 +519,16 @@ export class LoopxService implements LoopxHooks {
         : {}),
     };
     try { return goalContextBlock(binding, await this.states.get(binding.goalId), undefined, opts); }
-    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), opts); }
+    catch (err) {
+      if (err instanceof GoalStatusUnavailable && err.stopped) {
+        return goalContextBlock(binding, null, undefined, {
+          ...opts,
+          stopped: true,
+          stoppedTitle: err.goalTitle,
+        });
+      }
+      return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), opts);
+    }
   }
 
   refuse(threadId: string, request: ApprovalRequest): { optionId: string } | { cancelled: true } | null {

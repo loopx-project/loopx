@@ -4,22 +4,26 @@ import { Dialog } from './Dialog';
 import { Popover } from './Popover';
 import { applyLifecycle, previewLifecycle, ActionError, type LifecycleOperation, type LifecycleProposal } from '../loopx/actions';
 import type { LoopxGoal } from '../loopx/status';
+import { GoalAcceptCloseDialog } from './GoalAcceptClose';
 import { IconChevron } from './icons';
 
 /**
- * The Goal's own lifecycle: stop, resume, delete. Every operation is a typed action — the core
- * previews it, the person confirms what the preview said, and only the apply changes anything.
+ * The Goal's own lifecycle: stop, resume, accept & close, delete. Every operation is a typed action —
+ * the core previews it, the person confirms what the preview said, and only the apply changes anything.
  * Delete is offered only on a stopped Goal because the core refuses it otherwise; the menu says
  * so instead of failing on confirm.
  */
-export function GoalLifecycle({ token, goal, onChanged, placement = 'above' }: {
+export function GoalLifecycle({ token, goal, onChanged, placement = 'above', reviewThreadIds, onMarkThreadsDone }: {
   token: string | undefined;
   goal: LoopxGoal;
   onChanged: () => void;
   placement?: 'above' | 'below';
+  reviewThreadIds?: readonly string[];
+  onMarkThreadsDone?: (threadIds: readonly string[]) => Promise<void>;
 }) {
   const [previewing, setPreviewing] = useState<LifecycleOperation | null>(null);
   const [pending, setPending] = useState<{ operation: LifecycleOperation; proposal: LifecycleProposal } | null>(null);
+  const [acceptCloseOpen, setAcceptCloseOpen] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -29,6 +33,10 @@ export function GoalLifecycle({ token, goal, onChanged, placement = 'above' }: {
     dialog.current?.querySelector<HTMLButtonElement>('.dialog-actions button:last-child')?.focus();
     return () => { trigger.current?.focus({ preventScroll: true }); };
   }, [pending?.proposal.proposalId]);
+
+  useEffect(() => {
+    setAcceptCloseOpen(false);
+  }, [goal.goalId]);
 
   const stopped = goal.activationState !== 'active';
 
@@ -99,6 +107,9 @@ export function GoalLifecycle({ token, goal, onChanged, placement = 'above' }: {
         <button type="button" className="pop-item" disabled={stopped || previewing !== null} onClick={() => { close(); void start('stop'); }}>
           <span>{t('loopx.lifecycle.stop')}</span>
         </button>
+        <button type="button" className="pop-item is-accept-close" disabled={stopped || previewing !== null} onClick={() => { close(); setError(null); setAcceptCloseOpen(true); }}>
+          <span>{t('loopx.acceptClose.action')}</span>
+        </button>
         <button type="button" className="pop-item" disabled={!stopped || previewing !== null} onClick={() => { close(); void start('resume'); }}>
           <span>{t('loopx.lifecycle.resume')}</span>
         </button>
@@ -127,6 +138,18 @@ export function GoalLifecycle({ token, goal, onChanged, placement = 'above' }: {
         {error ? <p className="goal-failure" role="alert">{error}</p> : null}
       </div>
     </Dialog></div> : null}
+    {acceptCloseOpen ? (
+      <GoalAcceptCloseDialog
+        key={goal.goalId}
+        token={token}
+        goal={goal}
+        reviewThreadIds={reviewThreadIds}
+        onMarkThreadsDone={onMarkThreadsDone}
+        onChanged={onChanged}
+        onClose={() => setAcceptCloseOpen(false)}
+        returnFocusRef={trigger}
+      />
+    ) : null}
   </>;
 }
 

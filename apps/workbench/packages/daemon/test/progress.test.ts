@@ -72,6 +72,9 @@ test('progress lines are read leniently and only the last one counts', () => {
   assert.equal(parseProgress(`[进度] 待验收：${'长'.repeat(300)}`)?.note.length, 200);
   const once = progressInstructions('hi');
   assert.ok(once.startsWith('hi\n\n<loopx-context kind="progress">'));
+  assert.match(once, /已明确确认验收通过|已停止\/结项/);
+  assert.match(once, /不要再写 \[进度\] 行/);
+  assert.match(once, /验收结项/);
   assert.equal(progressInstructions(once), once, 'never appended twice');
   assert.equal(progressInstructions('hi\n\n<loochat-progress>\nlegacy\n</loochat-progress>'), 'hi\n\n<loochat-progress>\nlegacy\n</loochat-progress>');
 });
@@ -102,8 +105,8 @@ test('with consent agents are asked, their answers move the thread, and the pers
   // Slash commands are left alone and do not withdraw; an asked, silent turn does.
   assert.equal(await turn('/compact', 'compacted'), '/compact');
   assert.equal(read().report?.stage, 'review');
-  await turn('再改一下', '改好了');
-  assert.equal(read().report, null);
+  await turn('验收完了', '已记录你的验收确认；如需停止 Goal 可在 Goal 页或对话底部点击「验收结项」。');
+  assert.equal(read().report, null, 'omitting [进度] after acceptance clears the stale 待验收 state');
 
   await turn('继续', '[进度] 需要你：缺密钥');
   assert.equal(read().report?.stage, 'blocked');
