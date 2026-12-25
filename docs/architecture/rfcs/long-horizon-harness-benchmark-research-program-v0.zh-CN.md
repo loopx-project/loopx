@@ -374,8 +374,8 @@ DeepSWE pass rate 平均成一个 LoopX 数字。
 
 ### 3.8 外部 Benchmark 调研与优先级排序（2026-11 更新）
 
-本次 2026-11-15 调研（含 2026-12-08 增补的 `Infrathon`）更新 2026-08 的六基准组合入门（§3.1–§3.7），并为后续集成排序
-（§9、§11）覆盖 EdgeBench 及 21 个外部 benchmark。排序依据四项实证标准：（1）相对纯基模
+本次 2026-11-15 调研（含 2026-12-08 增补的 `Infrathon` 与 2026-12-25 增补的 `RSIBench-Infra`）更新 2026-08 的六基准组合入门（§3.1–§3.7），并为后续集成排序
+（§9、§11）覆盖 EdgeBench 及 22 个外部 benchmark。排序依据四项实证标准：（1）相对纯基模
 scaling 仍保留的前沿区分度与上升空间；（2）verifier 确定性、抗 Goodhart 能力以及是否具备
 连续或多单元进度信号；（3）对第 2.2 节五类受治理失败机制的直接压力测试；（4）仓库就绪度
 （`benchmark/` 目录现有 `177` 个 `.py` 文件、共 `52,031` 行：`tests` `27,338` 行、`runtime/`
@@ -402,6 +402,7 @@ Stop-hook 基线对等性，并完成 E0–E2 生命周期、完整性与可计�
 | **P1** | **WideSearch** | `200`（`100 EN + 100 ZH`，`18` 个行业）；`44+` 网页 / 人类均值约 `2.3h` | 自动化原子表格评分（`Item F1` / `Row F1` + 二值 `SR`）；存在实时网页漂移非确定性 | 前沿 `SR <= 5.1%`（`o3` 多智能体 `5.1%`、单智能体 `4.5%`、`Gemini 2.5 Pro 4.3%`）；高适配扇出/完备性 harness，迭代 RSI 适配度低至中 | **适配器与 `pier` 模板已就绪**（`widesearch/` `592` 行，尚无实跑记录）；需 Linux/云端 `$HOME` 挂载（macOS `/tmp` 在 Colima 下失效）及 `permitted_solving` 网络 |
 | **P1** | **KernelBench / AlgoTune** | `KernelBench`: `250` PyTorch/CUDA 算子（`L1–L3`+`L4`）；`AlgoTune`: `154` 个 SciPy/sklearn/CVXPY 函数 | 确定性正确性校验 + GPU（`fast_p`）或 CPU 几何平均加速比 | `KernelBench` `<20% fast_1`；`AlgoTune` `AlgoTuner 1.72x`（前沿约 `2.05x`）；纯客观加速比适合进化/RLVR 循环 | **仓库 `0` 代码**；`KernelBench` 强制依赖 **NVIDIA CUDA/Triton GPU Linux/Modal**（Mac 无法运行）；`AlgoTune` 需**固定绑核的独占多核 Linux x86\_64** 计时宿主机 |
 | **P1** | **Infrathon** | `25` 个 AI Infra 优化任务（`10` 训练 + `15` 推理：`11` 个 `12h` 算子级 + `5` 个 `24h` 模块级 + `9` 个 `24h` 系统级） | GPU 判分前 CPU LLM 合规审查（经 `SFORGE_LLM_JUDGE_MODEL` 判定 `PASS`/`VIOLATION`）+ 隔离的隐藏负载 GPU Judge；预算内最佳有效标量得分 | `150` 次运行（`6` 个模型、`10,000+` H100 GPU 小时）中 **`135/150`（`90%`）** 在后半程刷新最佳有效分；系统级任务上等 GPU 时长的 Best-of-$n$ TTS 仅达单次连续 `24h` 运行的 **`79.4%`**（`2x T/2`）与 **`77.3%`**（`4x T/4`，`4/4` 配对均由连续 `24h` 胜出）；直接施压 §2.2 违规刷分、劣质本地自测与过早停止机制 | **兼容 SForge（仓内暂 `0` 行专属代码，可高度复用 `benchmark/edgebench/`）**；`sforge/` 为 `Apache-2.0`，`tasks/`、裁判与启动脚本为 **`PolyForm-Noncommercial-1.0.0`**，需按任务 manifest 准备受控 HF 评测资产（`Infrathon/Infrathon`）、独立锁定版本的上游 HF 模型权重、`infrathon/infrathon` 基础镜像及逐任务本地 launcher 预检产物；**全部 `25` 题均需 NVIDIA Hopper GPU（`0` 纯 CPU 题）**：**`11/25` 单卡（`--shared-gpu`）**、**`10/25` 双卡（累计 `21/25` `<=2` 卡）**、`3/25` `7–8` 卡、`1/25` `8` 卡 P2P |
+| **P1** | **RSIBench-Infra** *（论文 Full `20` 题 / 开源 `RSIBench-Infra-Lite` `5` 题）* | 论文 Full：`20` 题（`16` 推理 + `4` 训练，最高 `32` 卡 NVIDIA GPU / Ascend NPU）；开源 **`RSIBench-Infra-Lite`**：`5` 道单卡 H200 推理题（`SGLang`/`vLLM`/`vLLM-Omni`）；`8h`（`28800s`）求解预算 | `/logs/submission/submit_oci.tar.gz` OCI 文件系统层提交 -> 独立验证器（`54000s` 超时；长文本题 `3600s` 满窗口压测）执行确定性精度门禁 + GRM 轨迹与补丁合规否决裁判（`succ_quality.toml`，默认 `openai/gpt-5.6-sol`）；输出 `performance_score`、`reward` 与解析 SOL 归一化 `sol_score`（`Oracle=0.500`、`SOL=1.000`） | Full `20` 题全样本 `66.2%` 达 `>1.10x` 有效加速；满测（`20/20`）最强 `GPT-6 Astra + Codex` 均分 **`sol_score 0.667`**、中位加速 `1.33x`、**`>=1.1x` 占 `80%`**；`Claude Opus 5.5 + Claude Code`（Full `10/20` 得 `0.711` / Lite `3/5` 得 `0.798`）因 HTTP 400 安全策略拒答属部分覆盖；OpenCode 各模型 `0.570–0.627` 且存在真实门禁归零与 `<1.0x` 负优化反例（`infer-wan2p2ti2v-5b`、`infer-glm5p3flash-320b`、`train-qwen3-*`） | **原生 Harbor 生态（仓内暂 `0` 行专属代码，收敛至统一 `benchmark/runtime/` Harbor 入口）**；**`MIT` 许可**（基于 `laude-institute/harbor 0.21.0`、`harbor-rewardkit 0.1.7`、Harbor Hub `rsibench-infra/rsibench-infra-lite`）；`verify/README.md` 在 Lite 中明确排除训练/语音/具身/实时视频评估器；默认 `configs/harbor-modal.yaml` 单题分配 **`3x H200`**（`agent`/`benchmark`/`serve`），区别于 **`--local-mode` 单卡 `1x H200`** 及 `baseline_policy`（`reuse_resources` vs `strict`）；Git 仓未附带完整评测数据包（需按 `open-lite-data.json` SHA-256 上传 Modal Volume），Harbor Hub 内置资产并配合 `RSIBENCH_MODEL_CACHE_DIR`/`RSIBENCH_OFFLINE`；上游已发布 H200 Oracle 未启用 GRM 而正式运行强制要求 `GRM_JUDGE_*` |
 | **P2** | **ALE-Bench (SakanaAI)** *（区别于 `ALE`）* | `40` 道 AtCoder 启发式竞赛题（`C++/Rust/Py`，`300+` 用例）；`150` 步迭代 | 确定性相对启发式得分 | 单发相对迭代反馈差距显著；跨题稳定性仍落后人类高手 | **仓库暂无活跃代码**；重型多核 Linux/AWS Docker；上游赛题协议禁止打包私有测试种子与输入 |
 | **P2** | **StartupBench** | `97` 交付物任务（`DOCX/XLSX/PPTX/PDF`，`6` 域，均 `25.3` 细则） | Evidence view + 加权 Agent-as-Judge `0–100`（`>=90` 通过，`92%` 人类一致性） | 最高均分 `Kimi-k3 73.67`，最高 `pass@1` `GPT-5.6-sol 31.27%`；RSI 适配度低至中（开放交付细则） | **仓库暂无活跃代码**（§3.4/§9.4 规划中）；多轮办公产物 API + Judge 边界；非 GPU |
 | **P2** | **MLE-bench** | `75` 场 Kaggle 竞赛（`22` Lite `158 GB`，全量 `3.3 TB`）；`24h` 标准（榜单于 `2026-04` 暂停） | 确定性 Kaggle 指标 + 奖牌阈值 | 主榜 SOTA `64.44±1.18%`；旧竞赛存在训练污染风险 | **仓库暂无活跃代码**；基础设施门槛极高（`36 vCPU`、`440 GB RAM`、`24 GB A10 GPU`、`3.3 TB` 磁盘、Kaggle 鉴权与 Git LFS） |
@@ -477,9 +478,44 @@ C2/C3 或等预算帕累托主张仍须满足 §5.1/§5.3 的匹配比较与 §6
    §5.2 Raw-Artifact Reset Baseline，将每次 `SFORGE_LLM_JUDGE_MODEL` 合规审查调用计入 §6.2 完整边际成本，并锁定
    单一合格硬件档位（`h100-94gb-400w`、`h100-80gb-700w`，或按上游 `docs/NEW_HARDWARE.md` 显式区分 GPU 型号并重标定
    oracle 的 Hopper `H20 96 GB` `sm_90`，严禁跨不同 GPU 卡型混算原始吞吐或延迟得分）。
-5. **平台执行约束：** 勿在 macOS ARM64 Rosetta/QEMU 模拟下对依赖 Linux seccomp、`iptables`、
+5. **`RSIBench-Infra` 的 P1 Harbor 生态定位、Full 与 `Lite` 范围区分、部分覆盖/负优化口径及资产/GRM/成本护栏：**
+   [`GenSI-THUAIR/RSIBench-Infra`](https://github.com/GenSI-THUAIR/RSIBench-Infra)（锁定修订
+   `bb77cf14c9b1e122db8c28256936fdf8ba0f7d2f`，`MIT` 许可；论文
+   [`arXiv:2611.24395v2`](https://arxiv.org/abs/2611.24395v2)；榜单仓库
+   [`rsibench-infra/rsibench-infra.github.io`](https://github.com/rsibench-infra/rsibench-infra.github.io)
+   @ `cd8858f535ad57011312072e825d9a4ce48f60cc`）定级为 **P1**，与采用 SForge 架构及
+   `PolyForm-Noncommercial-1.0.0` 许可的 `Infrathon` 互补，作为 Harbor 生态
+   （`laude-institute/harbor 0.21.0`、`harbor-rewardkit 0.1.7`）下 `MIT` 许可的生产级推理优化
+   高优候选基准，不直接替代无云 GPU 依赖的 **P0** 基准。范围上必须严格区分论文 **Full `20` 题**
+   （`16` 推理 + `4` 训练，最高 `32` 卡 NVIDIA GPU / Ascend NPU）与当前实际开源的
+   **`RSIBench-Infra-Lite` `5` 道单卡 H200 推理题**（`infer-qwen3p8-27b`、`infer-museglimmer-30b`、
+   `infer-qwen3vl-32b`、`infer-llada2p1mini-16b`、`infer-wan2p2ti2v-5b`，跨 SGLang / vLLM /
+   vLLM-Omni；上游 `verify/README.md` 明确排除训练、语音、具身与实时视频评估器）。前沿结果须保留
+   覆盖率与负例边界：Full `20` 题全样本 `66.2%` 达 `>1.10x` 有效加速，满测（`20/20`）最强
+   `GPT-6 Astra + Codex` 均分 `sol_score 0.667`、中位加速 `1.33x`、`>=1.1x` 比例 `80%`；而
+   `Claude Opus 5.5 + Claude Code` 因 HTTP 400 安全策略拒答仅完成 Full `10/20`（`0.711`）与 Lite
+   `3/5`（`0.798`），属**部分覆盖**，不得与满测均值直接混比；OpenCode 各模型得分 `0.570–0.627`，
+   且在 `infer-wan2p2ti2v-5b`、`infer-glm5p3flash-320b`、`train-qwen3-*` 等题上存在真实精度门禁归零与
+   `<1.0x` 负优化反例。协议上采用 `8h`（`28800s`）求解预算与 `/logs/submission/submit_oci.tar.gz`
+   OCI 文件系统层提交，独立验证器（`54000s` 超时，长文本题含 `3600s` 满窗口压测）执行确定性精度门禁
+   （`LongBench v2` `24k`/`128k`/`256k` 下界、`MMMU` `847` 题、`Wan2.2` LPIPS + 时序 `25%` 正负分离
+   标定）与 GRM 轨迹+补丁合规否决裁判（`succ_quality.toml`，默认 `openai/gpt-5.6-sol`），输出
+   `performance_score`、`reward` 与解析 SOL（Speed-of-Light 理论上限）归一化 `sol_score`
+   （`Oracle = 0.500`、`SOL = 1.000`；须注意 Qwen3.8 / Muse 等部分 SOL 为前缀速率解析外推而非实测
+   可达上限）。工程与成本护栏方面：默认 `configs/harbor-modal.yaml` 单题分配 **`3x H200`**
+   （`agent`/`benchmark`/`serve`），须明确区分 `--local-mode` 的 **`1x H200` 单卡模式**及
+   `baseline_policy`（`reuse_resources` vs `strict`）；Git 源码仓未附带完整评测数据包（需按
+   `open-lite-data.json` SHA-256 上传 Modal Volume），而 Harbor Hub 数据集
+   `rsibench-infra/rsibench-infra-lite` 内置评测资产并支持 `RSIBENCH_MODEL_CACHE_DIR` /
+   `RSIBENCH_OFFLINE` 离线缓存；**上游已发布的 H200 Oracle 基线未开启 GRM 合规裁判，而正式运行强制要求
+   `GRM_JUDGE_*`**，因此 LoopX 在该基准上提出任何 `C2`/`C3` 主张前必须先核验带同一 GRM 的 Oracle
+   对等性，执行 §5.2 Raw-Artifact Reset Baseline 与 §6.2 完整边际成本记账（Modal GPU/CPU + GRM 裁判
+   API + 求解模型开销），严格锁定单一硬件档位（`H200` 与 `H20` 严禁混算），严禁将上游任务指令、参考
+   题解、评测轨迹或防污染金丝雀拷入 LoopX 仓库，并将任何云端 Modal H200 或外部裁判 API 付费实跑门控于
+   统一 `benchmark/runtime/` Harbor 入口就绪与 owner 显式预算批准。
+6. **平台执行约束：** 勿在 macOS ARM64 Rosetta/QEMU 模拟下对依赖 Linux seccomp、`iptables`、
    CUDA 或多核稳定计时的套件（`EdgeBench`、`FrontierCS-2`、`KernelBench`、`AlgoTune`、`Infrathon`、
-   `SWE-bench Pro`、`tb-science`）运行可计分对比；统一在固定配置的 Linux x86\_64（及所需专用
+   `RSIBench-Infra`、`SWE-bench Pro`、`tb-science`）运行可计分对比；统一在固定配置的 Linux x86\_64（及所需专用
    CUDA/云主机）上执行，并避免在 Colima 上使用 macOS `/tmp` 绑定挂载（见
    `widesearch/pier/README.md`）。
 
@@ -1553,6 +1589,7 @@ promotion 或修改 LoopX default。
 | 2026-11-15 | 确立 Bitter-Lesson 边界与五类受治理控制面失败机制（§2.2），要求 episode 型 RSI / 标量优化赛道的 C2/C3 主张纳入匹配且保留完整成本记账的 Raw-Artifact Reset Baseline（新实跑或合格历史复用，§5.2），并采纳 2026-11 Benchmark 组合优先级排序（§3.8）：**P0**（`EdgeBench`、`FrontierCS-2`、`LHTB / LHTB 2.0`、`LoopsBench`）、**P1**（`SWE-Marathon`、`PaperBenchX` 优先于 `PaperBench`、`ALE` 区别于 `ALE-Bench`、`WideSearch`、`KernelBench` / `AlgoTune`）、**P2**（`ALE-Bench`、`StartupBench`、`MLE-bench`、`tb-science` 仅保留单次迁移样本——因 CI 锁定 `28800s` 预算与 100% 二值 `reward.txt` 排除出 RSI），以及 **仅作对照 / 降级**（`DeepSWE`、`SWE-bench Pro`、`CORE-Bench`、`ScienceAgentBench`、`BixBench`、`FrontierScience`、已废弃 `RE-Bench`）；多臂扩展以统一 `benchmark/runtime/` + Stop-hook E0–E2 就绪及 Linux x86\_64 / GPU 宿主机为前置门槛。 |
 | 2026-11-22 | 确立闭环阻塞的**四层漏斗验证协议**（§5.5：Tier 0 离线不变量与 `benchmark/proxy_order.py` 校准仅证 E0 -> Tier 1 低于适用预算的快速效率对齐门 -> 在 §8.7 恢复接缝已证明时启用 Tier 2 静止检查点反事实标定，不存在已证明恢复接缝时保留 §8.7 从起点匹配比较路线而不伪造 checkpoint 分叉、亦不放松恢复验证 -> Tier 3 在原生 benchmark 时长或独立的预声明扩展预算探针下复现晋升，如 LHTB 2.0 原生 `3h`、FrontierCS-2 原生 `5h`、二者任一 `10h+` 扩展探针、EdgeBench `18h–20h`，区分单研究 `C2` 与跨族 `C3`）。原生预算是官方可比性与 leaderboard 合同，不是内部研究时长上限；扩展探针必须匹配所有 arm，只能报告限定于所选预算的 C2，且不得汇总或改名成原生 cell。这样既不降低 §4 C2–C4 主张门槛与 §11.2 就绪门禁，也能提前剪枝运行时与协议退化，并诚实检验长程优势。 |
 | 2026-12-08 | 将 `Infrathon`（`arXiv:2611.11995`、`InfrathonX/Infrathon`）作为 **P1** 级 GPU 长程 AI Infra RSI 候选基准纳入 §3.8（外部 benchmark 总数更新为 `21` 个），明确其与 EdgeBench 同源的 SForge 架构（`sforge/` `Apache-2.0` 与外部不入仓的 `PolyForm-Noncommercial-1.0.0` `tasks/`/裁判隔离）、三类外部资产类别与逐任务 launcher 预检边界（按任务 manifest 提供的受控 `Infrathon/Infrathon` 资产且与公开 Work fixtures 区分、按固定修订号与各自许可独立缓存的上游 HF 模型权重，以及 `infrathon/infrathon` 基础镜像配合本地 holdout 层与 quality-control 校验归档生成步骤）、四层 Hopper GPU 硬件门槛（`0` 纯 CPU 题；`11/25` 支持单卡 `--shared-gpu`，含 `2` 个 `24h` 推理系统任务与 `9` 个 `12h` 算子任务；累计 `21/25` `<=2` 卡）、§5.2 Raw-Artifact Reset Baseline + §6.2 `SFORGE_LLM_JUDGE_MODEL` 完整边际成本记账 + 单一硬件卡型可比性约束（`H100` 与重标定 `H20 96 GB` 不混算），并将任何云端/GPU 实跑门控于统一 SForge 试点 E0–E2 就绪及 owner 显式 GPU 预算授权。 |
+| 2026-12-25 | 将 `RSIBench-Infra`（`arXiv:2611.24395v2`、`GenSI-THUAIR/RSIBench-Infra` @ `bb77cf14c9b1`、`MIT` 许可）作为 **P1** 级 Harbor 生态 GPU AI Infra 长程候选基准纳入 §3.8（外部 benchmark 总数更新为 `22` 个，与 SForge/`PolyForm-Noncommercial-1.0.0` 的 `Infrathon` 互补），严格区分论文 Full `20` 题（`16` 推理 + `4` 训练，最高 `32` 卡 GPU/NPU）与实际开源的 `RSIBench-Infra-Lite` `5` 道单卡 H200 推理题（跨 SGLang/vLLM/vLLM-Omni；排除训练/语音/具身/实时视频评估器），记录部分覆盖（`Claude Opus 5.5` HTTP 400 拒答）与 `<1.0x`/门禁归零反例、`8h`（`28800s`）求解 + `/logs/submission/submit_oci.tar.gz` + `54000s` 独立验证器 + GRM 否决裁判（`succ_quality.toml`，默认 `openai/gpt-5.6-sol`）+ 解析 SOL 归一化 `sol_score`、`configs/harbor-modal.yaml` `3x H200` 与 `--local-mode` `1x H200` 及 `baseline_policy` 差异、Git 仓 `open-lite-data.json` Modal Volume 与 Harbor Hub `rsibench-infra/rsibench-infra-lite` + `RSIBENCH_MODEL_CACHE_DIR`/`RSIBENCH_OFFLINE` 资产边界、提出 `C2`/`C3` 前先核验带 GRM 的 Oracle 对等性与 §5.2/§6.2 及 `H200`/`H20` 严禁混算约束、防污染禁拷上游题目/题解/轨迹/金丝雀，并将任何云端 Modal H200 或外部裁判 API 实跑门控于统一 `benchmark/runtime/` Harbor 入口就绪与 owner 显式预算批准。 |
 
 ## 18. 参考资料
 
@@ -1594,6 +1631,10 @@ promotion 或修改 LoopX default。
 - [Infrathon 仓库](https://github.com/InfrathonX/Infrathon)
 - [Infrathon 论文](https://arxiv.org/abs/2611.11995)
 - [Infrathon 数据集](https://huggingface.co/datasets/Infrathon/Infrathon)
+- [RSIBench-Infra 项目](https://rsibench-infra.github.io/)
+- [RSIBench-Infra 仓库](https://github.com/GenSI-THUAIR/RSIBench-Infra)
+- [RSIBench-Infra 榜单仓库](https://github.com/rsibench-infra/rsibench-infra.github.io)
+- [RSIBench-Infra 论文](https://arxiv.org/abs/2611.24395v2)
 - [ALE-Bench (SakanaAI) 仓库](https://github.com/SakanaAI/ALE-Bench)
 - [ALE-Bench 论文](https://arxiv.org/abs/2506.09050)
 - [MLE-bench 仓库](https://github.com/openai/mle-bench)
