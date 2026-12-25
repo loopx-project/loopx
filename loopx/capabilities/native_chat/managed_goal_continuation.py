@@ -653,12 +653,12 @@ def _next_advancement(
             if receipt and receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
                 return
             deadline = None
-            if wake_decision and not choices and proof and candidate_operation and max_turns is None:
+            if wake_decision and not choices and candidate_operation and max_turns is None:
                 from ...control_plane.runtime.time import parse_timestamp
                 from .managed_route import reviewed_after_wait
 
                 decision = wake_decision
-                stop_dt = parse_timestamp(proof.get("stop")) or parse_timestamp(final_turn.get("completed_at"))
+                stop_dt = parse_timestamp((proof or {}).get("stop")) or parse_timestamp(final_turn.get("completed_at"))
                 superseded_stop = (
                     receipt is not None
                     and receipt.result_kind in ("wait", "user_action_required")
@@ -682,7 +682,7 @@ def _next_advancement(
                         else:
                             break
                     incomplete = False
-                    if proof.get("incomplete_result") is True and not proof.get("delivered_live_steer"):
+                    if proof and proof.get("incomplete_result") is True and not proof.get("delivered_live_steer"):
                         if consecutive_waits <= 1:
                             incomplete = True
                         elif consecutive_waits <= 4:
@@ -693,9 +693,9 @@ def _next_advancement(
                                     incomplete = True
                                 else:
                                     deadline = retry_due_ms
-                    if receipt is None or (receipt.result_kind in ("wait", "user_action_required") and (
-                        incomplete or superseded_stop or (
-                            receipt.result_kind == "wait"
+                    if (proof and receipt is None) or (receipt is not None and receipt.result_kind in ("wait", "user_action_required") and (
+                        (proof and incomplete) or superseded_stop or (
+                            proof and receipt.result_kind == "wait"
                             and reviewed_after_wait(store, controller, actor, index, final_turn, final_todo)
                         )
                     )):
@@ -707,16 +707,17 @@ def _next_advancement(
                         and (decision.get("selected_todo") or {}).get("todo_id") == final_todo):
                     due = True
                     return
-                followup = scheduled_turn_followups(
-                    continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
-                )
-                if followup and followup[0].get("resume_todo_id") == final_todo:
-                    # A reopened bound task is eligible again. Only an
-                    # earlier explicit choice can restore a selection.
-                    due = True
-                    return
-                if followup:
-                    deadline = followup[0].get("next_eligible_at_ms")
+                if proof:
+                    followup = scheduled_turn_followups(
+                        continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
+                    )
+                    if followup and followup[0].get("resume_todo_id") == final_todo:
+                        # A reopened bound task is eligible again. Only an
+                        # earlier explicit choice can restore a selection.
+                        due = True
+                        return
+                    if followup:
+                        deadline = followup[0].get("next_eligible_at_ms")
             if on_retained:
                 on_retained(previous, final_turn, False, proof)
             if on_user_action_stop and receipt is not None and receipt.result_kind == "user_action_required":

@@ -975,3 +975,76 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
     quota_turn = _make_choice_turn("failed", "host_failure", error_code="quota_exhausted")
     excl_q_wake, _ = _check_held(quota_turn, owner_wake=True)
     assert excl_q_wake == {"todo_coarse"}
+
+
+def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with_null_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When task_stop_observation returns None (e.g. user_action_required with state_written=False), owner_wake still supersedes the stop."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+
+    base = "advancement." + "e" * 40
+    actor = {"session_id": "s1", "agent_id": "worker-a", "goal_id": "g1"}
+    execution = {
+        "ok": True,
+        "status": "stopped",
+        "result_kind": "user_action_required",
+        "task_read_only": False,
+        "receipt": {"lineage": {"todo_id": "todo_coarse", "agent_id": "worker-a", "goal_id": "g1"}},
+    }
+    turns = {
+        f"managed.{base}": {
+            "turn_id": "t0",
+            "client_turn_id": f"managed.{base}",
+            "status": "completed",
+            "completed_at": "2026-12-25T10:00:00Z",
+            "_automatic_continuation": True,
+            "loopx_request": {"todo_id": "todo_coarse", "turn_instance_id": f"managed-session.{base}"},
+            "response": {"native_loopx": execution},
+        }
+    }
+    store = Mock()
+    store.load_session.return_value = {"session_id": "s1", "agent_id": "codex"}
+    store.turn_for_client.side_effect = lambda _s, cid, **_kw: turns.get(cid)
+
+    monkeypatch.setattr(continuation, "resolve_advancement_attempt_id", lambda _s, _a, op, **_kw: None if f"managed.{op}" in turns else op)
+    monkeypatch.setattr(continuation, "latest_advancement_attempt", lambda _s, _a, op, _c, **_kw: (op, turns[f"managed.{op}"]))
+    monkeypatch.setattr(continuation, "retry_candidate", lambda _s, _a, _op, latest, _p: (None, latest))
+    # Simulate real task_stop_observation returning None for user_action_required with state_written=False!
+    monkeypatch.setattr(continuation, "task_stop_observation", lambda *_a, **_kw: None)
+    monkeypatch.setattr(continuation, "_owned_execution", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        continuation,
+        "resolve_validated_progress_continuation_step",
+        lambda **kw: kw["on_stop"](SimpleNamespace(status="stopped", result_kind="user_action_required")),
+    )
+    fake_index = SimpleNamespace(
+        attempt_count=1,
+        prior_progress=lambda *_a: {},
+        has_later_attempt=lambda *_a: False,
+        missing_attempt_is_gap=lambda *_a: False,
+        unretried_progress=lambda *_a: False,
+        has_later_quota_retry=lambda *_a: False,
+        latest_stop_superseder=None,
+    )
+    wake = {"should_run": True, "selected_todo": {"todo_id": "todo_coarse"}}
+
+    # Idle tick (owner_wake=False): stays retained (None) and marks user_action_stop.
+    ua_stops: list[bool] = []
+    assert continuation._next_advancement(
+        store, actor, base=base, todo_ids={"todo_coarse"},
+        controller=SimpleNamespace(), decision_for=lambda *_a: wake,
+        on_user_action_stop=lambda: ua_stops.append(True),
+        wake_decision=wake, index=fake_index, owner_wake=False,
+    ) is None
+    assert ua_stops == [True]
+
+    # Explicit owner Retry (owner_wake=True): supersedes user_action_required even with proof=None -> advances to .progress.1!
+    resumed = continuation._next_advancement(
+        store, actor, base=base, todo_ids={"todo_coarse"},
+        controller=SimpleNamespace(), decision_for=lambda *_a: wake,
+        wake_decision=wake, index=fake_index, owner_wake=True,
+    )
+    assert resumed == f"{base}.progress.1"
