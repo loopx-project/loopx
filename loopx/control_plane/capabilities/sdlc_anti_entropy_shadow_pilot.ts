@@ -718,11 +718,24 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     ? { path_resurrections: [], symbol_resurrections: [] }
     : detectRetiredTargetResurrection({ registry, files });
   const antiGaming = assessAntiGamingRedLine({ files, boundaries });
+  // Renamed entries contribute both their current and previous path so a move
+  // out of a redline surface still routes to review. Paths are de-duplicated;
+  // file, addition and deletion counts stay on the original records.
+  const riskLanePaths: string[] = [];
+  for (const file of files) {
+    for (const candidate of [file.path, file.previous_path]) {
+      if (candidate === null) continue;
+      const normalized = normalizeRepoPath(candidate);
+      if (normalized && !riskLanePaths.includes(normalized)) {
+        riskLanePaths.push(normalized);
+      }
+    }
+  }
   const riskLaneDecision = classifyPrReviewRiskLane({
     changed_files: scopeBreakdown.whole_pr.files,
     additions: scopeBreakdown.whole_pr.additions,
     deletions: scopeBreakdown.whole_pr.deletions,
-    paths: files.map((file) => normalizeRepoPath(file.path)),
+    paths: riskLanePaths,
     in_flight_overlaps: inFlightOverlaps,
     escalation_texts: escalationTexts,
   });

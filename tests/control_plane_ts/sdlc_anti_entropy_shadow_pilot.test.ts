@@ -784,6 +784,51 @@ test("shadow pilot canonicalizes diff paths before classification and risk-lane 
   ]);
 });
 
+test("renaming out of a redline path keeps the previous path in risk-lane routing without double-counting files", async () => {
+  const receipt = await evaluateSdlcAntiEntropyShadowPilot(request({
+    files: [
+      {
+        path: "lib/plain.py",
+        previous_path: "loopx/control_plane/permission_policy.py",
+        status: "renamed",
+        additions: 1,
+        deletions: 1,
+      },
+    ],
+  }));
+  assert.equal(receipt.telemetry.risk_lane, "slow_lane");
+  assert.ok(
+    receipt.telemetry.risk_lane_reasons.includes("touches_redline_surface"),
+  );
+  assert.deepEqual(receipt.telemetry.risk_lane_decision.redline_paths, [
+    "loopx/control_plane/permission_policy.py",
+  ]);
+  assert.equal(receipt.telemetry.risk_lane_decision.changed_files, 1);
+  assert.equal(receipt.telemetry.l2_invoked, true);
+  assert.equal(receipt.telemetry.model_review_skipped_for_fast_lane, false);
+  assert.equal(receipt.telemetry.scope_breakdown.whole_pr.files, 1);
+  assert.equal(receipt.blocking, false);
+});
+
+test("renaming between non-redline paths stays on the fast lane", async () => {
+  const receipt = await evaluateSdlcAntiEntropyShadowPilot(request({
+    files: [
+      {
+        path: "lib/plain_v2.py",
+        previous_path: "lib/plain.py",
+        status: "renamed",
+        additions: 1,
+        deletions: 1,
+      },
+    ],
+  }));
+  assert.equal(receipt.telemetry.risk_lane, "fast_lane");
+  assert.equal(receipt.telemetry.l2_invoked, false);
+  assert.equal(receipt.telemetry.model_review_skipped_for_fast_lane, true);
+  assert.equal(receipt.telemetry.scope_breakdown.whole_pr.files, 1);
+  assert.equal(receipt.blocking, false);
+});
+
 test("Layer 2 adapter errors and malformed outputs fail closed into NEEDS_SEMANTIC_REVIEW without blocking", async () => {
   const throwing: SemanticArchitectureReviewer = {
     async review() {
