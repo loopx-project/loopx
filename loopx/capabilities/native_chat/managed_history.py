@@ -44,6 +44,9 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(request, Mapping):
         return {}
     ref = {"id": path.stem, "client": client, "start": started}
+    if turn.get("origin") in ("web", "lark", "api") and turn.get("status") == "completed":
+        completed = parse_timestamp(turn.get("completed_at")) or started
+        return {**ref, "stop_superseder": completed, "owner_input": True}
     result = completed_native_execution(turn) or {}
     if turn.get("_automatic_continuation") is False:
         # This is only a locator. A selected ID cannot prove progress.
@@ -64,7 +67,10 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
         # A later repair can commit the original journal without changing this immutable reply.
         if result.get("ok") is False and result.get("resume_turn_key") and result.get("journal_observation"):
             return ref
-        return ref if result.get("result_kind") == "replan_required" and result.get("status") == "committed" else {}
+        if result.get("result_kind") == "replan_required" and result.get("status") == "committed":
+            completed = parse_timestamp(turn.get("completed_at")) or started
+            return {**ref, "stop_superseder": completed}
+        return {}
     if not client.startswith("managed.advancement."):
         return {}
     if isinstance(choices, dict):
@@ -129,6 +135,7 @@ class ManagedHistory:
     bound_progress: dict[tuple[str, str], list[tuple[datetime, str]]] = field(default_factory=dict)
     explicit: dict[str, list[tuple[datetime, str]]] = field(default_factory=dict)
     replans: list[dict[str, Any]] = field(default_factory=list)
+    latest_stop_superseder: datetime | None = None
 
     def observe_attempt(self, client: str, progress: tuple[str, str, str, str, str] | None) -> None:
         self.attempt_count += 1
@@ -234,6 +241,12 @@ def managed_history(
         return index
     for item in sorted(_references(store, session), key=lambda ref: (ref["start"], ref["id"])):
         if item["id"] == active:
+            continue
+        superseder = item.get("stop_superseder")
+        if isinstance(superseder, datetime):
+            if index.latest_stop_superseder is None or superseder > index.latest_stop_superseder:
+                index.latest_stop_superseder = superseder
+        if item.get("owner_input"):
             continue
         client = item["client"]
         if client.startswith("managed.advancement."):

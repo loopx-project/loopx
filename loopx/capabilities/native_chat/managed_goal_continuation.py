@@ -41,7 +41,7 @@ from .managed_material_review_recovery import (
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
-    _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
+    _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, task_stop_observation, _owned_execution,
@@ -508,7 +508,8 @@ def _next_advancement(
                 due_ms = quota_cooldown_due_ms(latest)
                 if controller is not None and due_ms is not None and due_ms > time.time_ns() // 1_000_000:
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
-        if latest is not None and quota_recover is not None and (latest_op != operation or not choices):
+        if (latest is not None and quota_recover is not None
+                and (latest_op != operation or not choices or latest.get("error_code") == "server_restarted")):
             quota_retry = None if past else quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
@@ -1088,6 +1089,23 @@ def advance_idle_session(
     if settle_displaced_progress(service, actor, revisions, history):
         record_check(service.controller, session, "checking", **drift_facts)
         return None
+    # Respect active subscription quota cooldowns for the current executor host
+    # unconditionally (not only when held_choice_ids is non-empty), while allowing
+    # immediate recovery after a recorded executor handoff to a different host.
+    if history:
+        latest_turn = history[0]
+        latest_req = latest_turn.get("loopx_request")
+        same_host_quota = not (
+            isinstance(latest_req, Mapping)
+            and _retry_across_executors(service.store, actor, latest_req, None)
+        )
+        latest_due = quota_cooldown_due_ms(latest_turn) if same_host_quota else None
+        if latest_due is not None and latest_due > time.time_ns() // 1_000_000:
+            record_check(
+                service.controller, session, "scheduled",
+                next_eligible_at_ms=latest_due, reason="quota_exhausted", **drift_facts,
+            )
+            return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection.
     resumed_choices: set[str] = set()
@@ -1095,10 +1113,6 @@ def advance_idle_session(
         service.store, session_row, actor, guard, revisions, controller=service.controller, index=index, renewed=resumed_choices,
     )
     if held:
-        latest_due = quota_cooldown_due_ms(history[0]) if history else None
-        if latest_due is not None and latest_due > time.time_ns() // 1_000_000:
-            record_check(service.controller, session, "scheduled", next_eligible_at_ms=latest_due, **drift_facts)
-            return None
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
     # Recover original settlements first. A lease on any remaining task

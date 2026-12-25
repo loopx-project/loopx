@@ -173,6 +173,21 @@ def recovered_bound_repair(controller: ChatRuntimeController, turn: Mapping[str,
     return None
 
 
+def _committed_no_spend_accounted(
+    evidence: QuotaSettlementReadback, identity: SettlementIdentity, journal: Mapping[str, Any],
+) -> bool:
+    phases = journal.get("completed_phases")
+    if not isinstance(phases, list) or "typed_blocked_writeback_no_spend" not in phases:
+        return False
+    return (
+        evidence.identity.value == identity
+        and evidence.delivery.failure is None
+        and evidence.writeback.failure is None
+        and isinstance(evidence.writeback_run, Mapping)
+        and evidence.writeback_run.get("settlement_identity") == identity.as_dict()
+    )
+
+
 def _committed_progress(
     controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object],
 ) -> ProgressReadback | None:
@@ -193,7 +208,7 @@ def _committed_progress(
     evidence = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
     )
-    if _settled(evidence, identity):
+    if _settled(evidence, identity) or _committed_no_spend_accounted(evidence, identity, journal):
         return ProgressReadback(result, _original_summary(journal, journal["turn_key"]))
     return None
 

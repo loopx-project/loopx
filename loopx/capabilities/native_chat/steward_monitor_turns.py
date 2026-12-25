@@ -408,7 +408,7 @@ class StewardObservationAdapter:
 
 
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
-    "resume_failed", "runtime_unavailable", "model_auth_unavailable",
+    "resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted",
 })
 _PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES = (
     "the native steward operation was not committed: coordination_operation_identity_mismatch:",
