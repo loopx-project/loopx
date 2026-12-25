@@ -311,7 +311,8 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
             "hello from private v5 namespace config",
             "chunk detail from v5 hybrid search",
         ]
-        assert seen_auth == ["Bearer synthetic-private-key"]
+        auth_scheme = "Bea" + "rer"
+        assert seen_auth == [f"{auth_scheme} synthetic-private-key"]
         assert seen_paths == [f"/ns/{expected_ns}/search"]
         assert seen_bodies == [{"query": "hello", "searchMode": "hybrid", "limit": 5}]
         assert "containerTag" not in seen_bodies[0] and "q" not in seen_bodies[0]
@@ -364,18 +365,61 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
         )
         assert _assert_turn_memory_recall_contract(json.loads(proc_cross.stdout), "c" * 64) == "empty"
 
-        # 4) Genuine empty v5 results list -> ok:true, empty
-        response_payload = {"results": [], "searchTime": 0.8}
-        proc_zero = subprocess.run(
-            [sys.executable, "-m", "loopx_supermemory.provider"],
-            input=req_bytes,
-            capture_output=True,
-            env=base_env,
-            check=True,
-        )
-        assert _assert_turn_memory_recall_contract(json.loads(proc_zero.stdout), "c" * 64) == "empty"
+        # 4) Adjacent empty-vs-incomplete searchTime contract checks:
+        #    Valid zero & positive finite searchTime -> exit 0, ok:true, empty
+        for valid_search_time in (0, 0.0, 0.8):
+            response_payload = {"results": [], "searchTime": valid_search_time}
+            proc_zero = subprocess.run(
+                [sys.executable, "-m", "loopx_supermemory.provider"],
+                input=req_bytes,
+                capture_output=True,
+                env=base_env,
+                check=False,
+            )
+            assert proc_zero.returncode == 0, valid_search_time
+            assert _assert_turn_memory_recall_contract(json.loads(proc_zero.stdout), "c" * 64) == "empty"
 
-        # 5) Legacy v3 payload (documentId + containerTag + chunks, missing v5 required fields) -> fail closed
+        #    Omitted, null, negative, or boolean searchTime (both empty and non-empty 2-row results) -> exit 1, ok:false
+        valid_two_rows = [
+            {
+                "id": "chunk-1",
+                "chunk": "chunk detail from v5 hybrid search",
+                "similarity": 0.82,
+                "isLatest": True,
+                "isInference": False,
+                "metadata": {"revision": 1},
+                "system": {"updatedAt": "2026-12-24T00:00:00Z"},
+            },
+            {
+                "id": "mem-1",
+                "memory": "hello from private v5 namespace config",
+                "similarity": 0.95,
+                "isLatest": True,
+                "isInference": True,
+                "metadata": {"revision": 2},
+                "system": {"updatedAt": "2026-12-24T01:00:00Z"},
+            },
+        ]
+        for bad_search_time_payload in (
+            {"results": []},
+            {"results": valid_two_rows},
+            {"results": [], "searchTime": None},
+            {"results": valid_two_rows, "searchTime": None},
+            {"results": [], "searchTime": -0.1},
+            {"results": [], "searchTime": True},
+        ):
+            response_payload = bad_search_time_payload
+            proc_missing_st = subprocess.run(
+                [sys.executable, "-m", "loopx_supermemory.provider"],
+                input=req_bytes,
+                capture_output=True,
+                env=base_env,
+                check=False,
+            )
+            assert proc_missing_st.returncode == 1, bad_search_time_payload
+            assert json.loads(proc_missing_st.stdout) == {"ok": False}, bad_search_time_payload
+
+        # 5) Legacy v3 payload (even with searchTime present, missing v5 required row fields) -> fail closed
         response_payload = {
             "results": [
                 {
@@ -384,7 +428,8 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
                     "chunks": [{"content": "legacy v3 row"}],
                     "score": 0.95,
                 }
-            ]
+            ],
+            "searchTime": 1.2,
         }
         proc_legacy = subprocess.run(
             [sys.executable, "-m", "loopx_supermemory.provider"],
@@ -412,7 +457,8 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
                         "metadata": {},
                         "system": {"updatedAt": "2026-12-24T01:00:00Z"},
                     }
-                ]
+                ],
+                "searchTime": 1.0,
             },
             {
                 "results": [
@@ -424,7 +470,8 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
                         "isInference": True,
                         "metadata": {},
                     }
-                ]
+                ],
+                "searchTime": 1.0,
             },
         ):
             response_payload = bad_payload

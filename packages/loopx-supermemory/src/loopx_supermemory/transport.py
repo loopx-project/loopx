@@ -288,8 +288,8 @@ class SupermemoryClient:
         if not isinstance(raw_results, list):
             raise ValueError("invalid_search_response: results must be a list")
         search_time = payload.get("searchTime")
-        if search_time is not None and (not _is_finite_number(search_time) or float(search_time) < 0.0):
-            raise ValueError("invalid_search_response: searchTime must be a non-negative number")
+        if "searchTime" not in payload or not _is_finite_number(search_time) or float(search_time) < 0.0:
+            raise ValueError("invalid_search_response: searchTime must be a finite non-negative number")
         parsed: list[MemoryRecord] = []
         for row in raw_results:
             rec = _parse_v5_result_row(row, self._profile.namespace)
