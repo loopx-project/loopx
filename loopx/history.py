@@ -54,7 +54,8 @@ from .control_plane.runtime.run_index_duplicates import (
 )
 from .control_plane.runtime.json_clone import clone_json_value
 from .control_plane.runtime.run_index_source import (
-    RunIndexObserver, RunIndexSnapshot, TurnHistorySource, read_run_index_snapshot,
+    RunIndexObserver, RunIndexSnapshot, TurnHistorySource,
+    load_verified_run_index_snapshot, read_run_index_snapshot,
 )
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
@@ -674,16 +675,10 @@ def collect_history(
             return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
         source = _turn_source if not tolerate_undecodable and normalized_goal_id == current_goal_id else None
-        index_snapshot = source.verified(index_path) if source else None
-        if index_snapshot is None:
-            if source:
-                source.entry = None
-            index_snapshot = load_index_snapshot(
-                index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
-                observe_source_revision=index_observer is not None,
-            )
-            if source and index_snapshot.source_revision is not None:
-                source.entry = index_path, index_snapshot
+        index_snapshot, detach_snapshot = load_verified_run_index_snapshot(
+            index_path, load_snapshot=load_index_snapshot, tolerate_undecodable=tolerate_undecodable,
+            observe_source_revision=index_observer is not None, turn_source=source,
+        )
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
@@ -691,7 +686,7 @@ def collect_history(
         # Keep the observer's snapshot in its original overlay order.
         # Status observes raw source rows before normalization. Only the top
         # level changes here. Detach nested values in the reduced result below.
-        records = [row.copy() for row in index_snapshot.records] if source else index_snapshot.records
+        records = [row.copy() for row in index_snapshot.records] if detach_snapshot else index_snapshot.records
         runs = sorted(records, key=lambda run: _chronology_key(run.get("generated_at")))
         runs.reverse()
         for run in runs:
@@ -808,7 +803,7 @@ def collect_history(
             for field in REGISTRY_STATUS_FIELDS:
                 if meta.get(field):
                     goal_record[field] = meta.get(field)
-        if source:
+        if detach_snapshot:
             goal_record, recent_runs = clone_json_value((goal_record, recent_runs), memo={})
         goals.append(goal_record)
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -132,6 +134,26 @@ def read_run_index_snapshot(
     )
 
 
+def _verify_snapshot(path: Path, saved: RunIndexSnapshot) -> RunIndexSnapshot | None:
+    if saved.source_revision is None or saved.digest is None:
+        return None
+    # A stat hit alone is not authority. Reopen under current permissions,
+    # verify the bytes and reject a revision change during verification.
+    try:
+        with path.open("rb") as stream:
+            if _run_index_revision(os.fstat(stream.fileno())) != saved.source_revision:
+                return None
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if (
+                saved.digest == f"sha256:{digest}"
+                and _run_index_revision(os.fstat(stream.fileno())) == saved.source_revision
+            ):
+                return saved
+    except OSError:
+        pass
+    return None
+
+
 @dataclass(slots=True)
 class TurnHistorySource:
     """One strict decode during task selection. Never store derived status or quota."""
@@ -142,25 +164,62 @@ class TurnHistorySource:
         entry = self.entry
         if entry is None or entry[0] != path:
             return None
-        saved = entry[1]
-        if saved.source_revision is None:
+        return _verify_snapshot(path, entry[1])
+
+
+class VerifiedRunIndexStore:
+    """Bounded, digest-verified decoded index store for long-lived read servers.
+
+    Every lookup reopens the file under current permissions and verifies both
+    its stat revision and complete SHA-256 digest before returning a cached
+    decoded snapshot. Never stores derived status, quota, or artifact existence.
+    """
+
+    def __init__(self, *, max_entries: int = 32) -> None:
+        self._max_entries = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[Path, bool], RunIndexSnapshot] = OrderedDict()
+
+    @staticmethod
+    def _key(path: Path, *, tolerate_undecodable: bool) -> tuple[Path, bool]:
+        return path.expanduser().resolve(strict=False), bool(tolerate_undecodable)
+
+    def verified(
+        self, path: Path, *, tolerate_undecodable: bool = False,
+    ) -> RunIndexSnapshot | None:
+        key = self._key(path, tolerate_undecodable=tolerate_undecodable)
+        with self._lock:
+            saved = self._entries.get(key)
+        if saved is None:
             return None
-        # A stat hit alone is not authority. Reopen under current permissions,
-        # verify the bytes and reject a revision change during verification.
-        try:
-            with path.open("rb") as stream:
-                if _run_index_revision(os.fstat(stream.fileno())) != saved.source_revision:
-                    return None
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if (saved.digest == f"sha256:{digest}"
-                        and _run_index_revision(os.fstat(stream.fileno())) == saved.source_revision):
-                    return saved
-        except FileNotFoundError:
-            pass
+        verified = _verify_snapshot(path, saved)
+        with self._lock:
+            current = self._entries.get(key)
+            if verified is not None:
+                if current is saved:
+                    self._entries.move_to_end(key)
+                return verified
+            if current is saved:
+                self._entries.pop(key, None)
         return None
+
+    def remember(
+        self, path: Path, snapshot: RunIndexSnapshot, *, tolerate_undecodable: bool = False,
+    ) -> None:
+        if snapshot.source_revision is None or snapshot.digest is None:
+            return
+        key = self._key(path, tolerate_undecodable=tolerate_undecodable)
+        with self._lock:
+            self._entries[key] = snapshot
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
 
 turn_history_source: ContextVar[TurnHistorySource | None] = ContextVar("turn_history_source", default=None)
+status_run_index_store: ContextVar[VerifiedRunIndexStore | None] = ContextVar(
+    "status_run_index_store", default=None,
+)
 
 
 @contextmanager
@@ -172,3 +231,47 @@ def turn_history_scope() -> Iterator[None]:
     finally:
         source.entry = None
         turn_history_source.reset(token)
+
+
+@contextmanager
+def status_run_index_scope(store: VerifiedRunIndexStore) -> Iterator[None]:
+    token = status_run_index_store.set(store)
+    try:
+        yield
+    finally:
+        status_run_index_store.reset(token)
+
+
+def load_verified_run_index_snapshot(
+    path: Path,
+    *,
+    load_snapshot: Callable[..., RunIndexSnapshot],
+    tolerate_undecodable: bool,
+    observe_source_revision: bool,
+    turn_source: TurnHistorySource | None,
+) -> tuple[RunIndexSnapshot, bool]:
+    """Load an index snapshot using any active turn or server digest-verified store."""
+    index_store = status_run_index_store.get() if turn_source is None else None
+    snapshot = (
+        turn_source.verified(path)
+        if turn_source is not None
+        else index_store.verified(path, tolerate_undecodable=tolerate_undecodable)
+        if index_store is not None
+        else None
+    )
+    if snapshot is None:
+        if turn_source is not None:
+            turn_source.entry = None
+        snapshot = load_snapshot(
+            path,
+            include_artifact_status=False,
+            tolerate_undecodable=tolerate_undecodable,
+            observe_source_revision=(
+                observe_source_revision or turn_source is not None or index_store is not None
+            ),
+        )
+        if turn_source is not None and snapshot.source_revision is not None:
+            turn_source.entry = path, snapshot
+        elif index_store is not None and snapshot.source_revision is not None:
+            index_store.remember(path, snapshot, tolerate_undecodable=tolerate_undecodable)
+    return snapshot, (turn_source is not None or index_store is not None)

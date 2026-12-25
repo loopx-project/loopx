@@ -305,3 +305,74 @@ def test_reward_append_rejects_string_boolean_flag(
     payload = json.loads(raised.value.read().decode("utf-8"))
     assert payload["error"] == "write_active_state_summary must be a JSON boolean"
     assert calls == []
+
+
+def test_status_endpoint_reuses_digest_verified_run_index_and_detects_in_place_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.history as history_module
+
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    state_path = project_root / "goal-a.md"
+    state_path.write_text("# goal-a\n", encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+    runs_dir = runtime_root / "goals" / "goal-a" / "runs"
+    runs_dir.mkdir(parents=True)
+    index_path = runs_dir / "index.jsonl"
+    row1 = {"goal_id": "goal-a", "generated_at": "2026-09-17T00:00:00Z", "classification": "probe_1"}
+    row2 = {"goal_id": "goal-a", "generated_at": "2026-09-17T00:01:00Z", "classification": "probe_2"}
+    index_path.write_text(json.dumps(row1) + "\n", encoding="utf-8")
+
+    reads: list[Path] = []
+    original_load = history_module.load_index_snapshot
+
+    def count_reads(path: Path, **kwargs: object):
+        reads.append(path)
+        return original_load(path, **kwargs)
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+
+    with _status_server(tmp_path) as base_url:
+        registry = tmp_path / "registry.json"
+        registry.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "common_runtime_root": str(runtime_root),
+                    "goals": [
+                        {
+                            "id": "goal-a",
+                            "domain": "test",
+                            "status": "active",
+                            "repo": str(project_root),
+                            "state_file": state_path.name,
+                            "adapter": {"kind": "test_v0", "status": "connected-read-only"},
+                            "authority_sources": [],
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with urllib.request.urlopen(f"{base_url}{DEFAULT_STATUS_PATH}", timeout=10) as resp:
+            first = json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(f"{base_url}{DEFAULT_STATUS_PATH}", timeout=10) as resp:
+            second = json.loads(resp.read().decode("utf-8"))
+
+        assert reads == [index_path]
+        assert first["run_history"]["goals"][0]["unique_runs"] == 1
+        assert second["run_history"]["goals"][0]["unique_runs"] == 1
+        assert second["run_history"]["goals"][0]["index_digest"] == first["run_history"]["goals"][0]["index_digest"]
+
+        with index_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row2) + "\n")
+
+        with urllib.request.urlopen(f"{base_url}{DEFAULT_STATUS_PATH}", timeout=10) as resp:
+            third = json.loads(resp.read().decode("utf-8"))
+
+        assert reads == [index_path, index_path]
+        assert third["run_history"]["goals"][0]["unique_runs"] == 2
+        assert third["run_history"]["goals"][0]["index_digest"] != first["run_history"]["goals"][0]["index_digest"]

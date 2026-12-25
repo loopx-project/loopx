@@ -82,6 +82,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "resolve_runtime_root": (".paths", "resolve_runtime_root"),
     "release_runtime_identity": (".release_manifest", "release_runtime_identity"),
     "collect_status": (".status", "collect_status"),
+    "VerifiedRunIndexStore": (
+        ".control_plane.runtime.run_index_source",
+        "VerifiedRunIndexStore",
+    ),
+    "status_run_index_scope": (
+        ".control_plane.runtime.run_index_source",
+        "status_run_index_scope",
+    ),
 }
 
 
@@ -377,6 +385,7 @@ class StatusHTTPServer(DisconnectSafeHTTPServer):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.runtime_identity = _resolve("release_runtime_identity")()
+        self.run_index_store = _resolve("VerifiedRunIndexStore")()
         super().__init__(*args, **kwargs)
 
 
@@ -1346,22 +1355,31 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
             return
 
         try:
-            payload = _resolve("collect_status")(
-                registry_path=self.server.registry_path,
-                runtime_root_override=self.server.runtime_root_override,
-                limit=self.server.limit,
-                allow_missing_registry=bool(
-                    getattr(self.server, "allow_missing_registry", False)
-                ),
-                include_goal_subagent_configuration=(
-                    getattr(
-                        self.server,
-                        "goal_subagent_configuration_enabled",
-                        False,
-                    )
-                ),
-                activation_state_filter=activation_state_filter,
+            from contextlib import nullcontext
+
+            index_store = getattr(self.server, "run_index_store", None)
+            scope = (
+                _resolve("status_run_index_scope")(index_store)
+                if index_store is not None
+                else nullcontext()
             )
+            with scope:
+                payload = _resolve("collect_status")(
+                    registry_path=self.server.registry_path,
+                    runtime_root_override=self.server.runtime_root_override,
+                    limit=self.server.limit,
+                    allow_missing_registry=bool(
+                        getattr(self.server, "allow_missing_registry", False)
+                    ),
+                    include_goal_subagent_configuration=(
+                        getattr(
+                            self.server,
+                            "goal_subagent_configuration_enabled",
+                            False,
+                        )
+                    ),
+                    activation_state_filter=activation_state_filter,
+                )
             payload["local_dashboard_api"] = self._local_dashboard_api_payload()
         except Exception as exc:  # noqa: BLE001 - the HTTP layer should preserve diagnostics.
             self._send_json(

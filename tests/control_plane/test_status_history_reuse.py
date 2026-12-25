@@ -868,3 +868,147 @@ def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
     reads.clear()
     assert len(read()) == 1
     assert reads == [path]
+
+
+def test_verified_run_index_store_verifies_digest_isolates_mutations_and_bounds_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.runtime import run_index_source as source
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    registry, root = _write_fixture(tmp_path)
+    for gid in (REGISTERED_GOAL_ID, SECOND_REGISTERED_GOAL_ID):
+        initialize_canonical_source_fixture(root, gid, state_path=registry.parent.parent / f"{gid}.md")
+    goal = REGISTERED_GOAL_ID
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    row = {
+        "generated_at": "2026-09-17T00:00:00Z",
+        "agent_id": "agent-a",
+        "classification": "bounded_probe",
+        "progress_observation": {"evidence_ids": ["first"]},
+    }
+    _write_run_index(root, goal, [row])
+
+    reads: list[Path] = []
+    original_load = history_module.load_index_snapshot
+
+    def count_reads(index: Path, **kwargs: Any):
+        reads.append(index)
+        return original_load(index, **kwargs)
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+
+    store = source.VerifiedRunIndexStore(max_entries=2)
+    with source.status_run_index_scope(store):
+        first = collect_status(
+            registry_path=registry,
+            runtime_root_override=str(root),
+            limit=2,
+            goal_id=goal,
+        )
+        assert reads == [path]
+        # Mutate returned nested payload to prove detachment from cached snapshot.
+        first_run = first["run_history"]["goals"][0]["latest_runs"][0]
+        first_run["progress_observation"]["evidence_ids"].append("mutated")
+
+        second = collect_status(
+            registry_path=registry,
+            runtime_root_override=str(root),
+            limit=2,
+            goal_id=goal,
+        )
+        assert reads == [path]
+        assert second["run_history"]["goals"][0]["latest_runs"][0]["progress_observation"]["evidence_ids"] == ["first"]
+        assert second["run_history"]["goals"][0]["index_digest"] == first["run_history"]["goals"][0]["index_digest"]
+
+        # Same-stat metadata cannot excuse modified bytes: SHA-256 mismatch forces re-decode.
+        revision = source.run_index_source_revision(path)
+        with monkeypatch.context() as same_stat:
+            same_stat.setattr(source, "_run_index_revision", lambda _: revision)
+            path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+            third = collect_status(
+                registry_path=registry,
+                runtime_root_override=str(root),
+                limit=2,
+                goal_id=goal,
+            )
+            assert reads == [path, path]
+            assert third["run_history"]["goals"][0]["latest_runs"][0]["progress_observation"]["evidence_ids"] == ["other"]
+
+        # Strict mode must still fail closed on corrupt UTF-8 instead of returning cached data.
+        with path.open("ab") as stream:
+            stream.write(b"\xff")
+        with pytest.raises(UnicodeDecodeError):
+            collect_history(
+                registry_path=registry,
+                runtime_root=root,
+                goal_id=goal,
+                limit=2,
+                tolerate_undecodable=False,
+            )
+        # Tolerant mode uses a separate key and reports the damaged row.
+        tolerant = collect_history(
+            registry_path=registry,
+            runtime_root=root,
+            goal_id=goal,
+            limit=2,
+            tolerate_undecodable=True,
+        )
+        assert tolerant["goals"][0]["unreadable_index_rows"] == 1
+
+        # Deletion drops stale cache entry; recreation re-decodes cleanly.
+        path.unlink()
+        deleted = collect_status(
+            registry_path=registry,
+            runtime_root_override=str(root),
+            limit=2,
+            goal_id=goal,
+        )
+        assert deleted["run_history"]["goals"][0]["unique_runs"] == 0
+        _write_run_index(root, goal, [row])
+
+        # Bounded LRU capacity: scanning 3 goals retains at most max_entries=2.
+        collect_status(
+            registry_path=registry,
+            runtime_root_override=str(root),
+            limit=2,
+        )
+        assert len(store._entries) <= 2
+
+
+def test_turn_history_source_populates_without_index_observer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.runtime.run_index_source import TurnHistorySource
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    reads: list[Path] = []
+    original_load = history_module.load_index_snapshot
+
+    def count_reads(index: Path, **kwargs: Any):
+        reads.append(index)
+        return original_load(index, **kwargs)
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+
+    turn_source = TurnHistorySource()
+    first = collect_history(
+        registry_path=registry,
+        runtime_root=root,
+        goal_id=goal,
+        limit=2,
+        _turn_source=turn_source,
+    )
+    second = collect_history(
+        registry_path=registry,
+        runtime_root=root,
+        goal_id=goal,
+        limit=2,
+        _turn_source=turn_source,
+    )
+    assert reads == [path]
+    assert first == second

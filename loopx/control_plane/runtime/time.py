@@ -114,7 +114,7 @@ def _try_parse_fast_iso_timestamp(text: str) -> datetime | None:
     return None
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=131072)
 def _parse_timestamp_text(text: str) -> datetime | None:
     fast = _try_parse_fast_iso_timestamp(text)
     if fast is not None:
