@@ -85,7 +85,7 @@ def test_healthz_without_origin_omits_acao() -> None:
         body = response.read()
         assert response.status == 200
         assert response.getheader("Access-Control-Allow-Origin") is None
-        assert b'"ok": true' in body
+        assert json.loads(body.decode("utf-8")) == {"ok": True}
     finally:
         server.shutdown()
         thread.join(timeout=5)

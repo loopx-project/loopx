@@ -414,7 +414,7 @@ def test_ssh_hosts_http_servers_and_opt_in_observation_preserve_unobserved_alias
     }
     assert json.loads(status_raw.decode("utf-8")) == expected_default
     assert json.loads(chat_raw.decode("utf-8")) == expected_default
-    assert status_raw == json.dumps(expected_default, indent=2).encode("utf-8")
+    assert status_raw == json.dumps(expected_default, separators=(",", ":")).encode("utf-8")
     assert chat_raw == json.dumps(expected_default, separators=(",", ":")).encode("utf-8")
 
     jump_observation = {

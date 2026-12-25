@@ -120,20 +120,127 @@ _SEMANTIC_FIELDS = {
 }
 
 
+_PLAIN_SCALARS = frozenset((str, int, float, bool, type(None)))
+_PROGRESS_OUTCOMES = frozenset(("outcome_progress", "primary_goal_outcome"))
+_QUOTA_CLASSIFICATION_PREFIXES = ("quota_slot_", "quota_scheduler_")
+_SEMANTIC_SLOT_KEYS = (
+    "human_reward",
+    "recommended_action_resolution",
+    "vision_checkpoint",
+    "agent_vision",
+    "autonomous_replan_ack",
+    "replan_ack_feedback",
+    "delivery_outcome",
+    "progress_observation",
+    "blocked_retry",
+)
+_BASE_VISION_CHECKPOINT_FIELDS = {
+    "agent_id": None,
+    "decision": None,
+    "satisfied": None,
+    "triggers": {"kind": None},
+}
+_BASE_PROGRESS_OBSERVATION_FIELDS = dict.fromkeys((
+    "schema_version", "result_class", "work_item_id", "evidence_ids",
+))
+_SEMANTIC_BASE_FIELDS = {
+    **dict.fromkeys(("agent_id", "classification", "todo_id", "delivery_outcome")),
+    "human_reward": {},
+    "replan_ack_feedback": {},
+    "agent_vision": {"agent_id": None},
+    "recommended_action_resolution": {"recommended_action_source": None, "step_revision": None},
+    "vision_checkpoint": _BASE_VISION_CHECKPOINT_FIELDS,
+    "autonomous_replan_ack": _ACK_FIELDS,
+}
+
+
 def _wire_value(value: Any, fields: Mapping[str, Any] | None = None) -> Any:
-    if value is None or isinstance(value, (bool, int, float)):
+    value_type = type(value)
+    if value_type in _PLAIN_SCALARS:
         return value
+    if value_type is dict:
+        if fields is not None:
+            return {key: _wire_value(value[key], nested) for key, nested in fields.items() if key in value}
+        return {str(k): _wire_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_wire_value(item, fields) for item in value]
     if isinstance(value, Enum):
         return _wire_value(value.value, fields)
-    if isinstance(value, str):
+    if isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, Mapping):
         if fields is not None:
             return {key: _wire_value(value[key], nested) for key, nested in fields.items() if key in value}
         return {str(k): _wire_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if isinstance(value, (tuple, set, frozenset)):
         return [_wire_value(item, fields) for item in value]
     return str(value)
+
+
+def _is_truthy_wire_value(value: Any) -> bool:
+    if isinstance(value, Enum):
+        value = value.value
+    if value is None or value is False or value == "":
+        return False
+    if type(value) in (int, float):
+        return value != 0
+    if isinstance(value, (list, tuple, set, frozenset, Mapping)):
+        return len(value) > 0
+    return True
+
+
+def _wire_semantic_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project only fields the TS selector can read for each row, keeping indexes aligned."""
+
+    wired: list[dict[str, Any]] = []
+    seen_agents: set[str] = set()
+    for run in runs:
+        if not isinstance(run, Mapping):
+            wired.append(cast(dict[str, Any], _wire_value(run, _SEMANTIC_FIELDS)))
+            continue
+
+        raw_agent = run.get("agent_id")
+        raw_cls = run.get("classification")
+        # Quota-bookkeeping rows with no semantic slot keys can only establish an
+        # agent's first insertion position in the TS contexts map; subsequent rows
+        # for an already-seen exact agent_id string carry no readable state.
+        if (
+            type(raw_cls) is str
+            and raw_cls.startswith(_QUOTA_CLASSIFICATION_PREFIXES)
+            and not any(key in run for key in _SEMANTIC_SLOT_KEYS)
+        ):
+            if raw_agent is None or raw_agent == "":
+                wired.append({})
+            elif type(raw_agent) is str:
+                if raw_agent in seen_agents:
+                    wired.append({})
+                else:
+                    seen_agents.add(raw_agent)
+                    wired.append({"agent_id": raw_agent})
+            else:
+                wired.append({"agent_id": _wire_value(raw_agent)})
+            continue
+
+        if type(raw_agent) is str and raw_agent:
+            seen_agents.add(raw_agent)
+
+        # qualifySettlementHistory only inspects rows carrying blocked_retry or
+        # a truthy replan_obligation_id; omit qualification-only fields elsewhere.
+        if "blocked_retry" in run or _is_truthy_wire_value(run.get("replan_obligation_id")):
+            wired.append(cast(dict[str, Any], _wire_value(run, _SEMANTIC_FIELDS)))
+            continue
+
+        row = cast(dict[str, Any], _wire_value(run, _SEMANTIC_BASE_FIELDS))
+        if "progress_observation" in run:
+            outcome = run.get("delivery_outcome")
+            if isinstance(outcome, Enum):
+                outcome = outcome.value
+            if type(outcome) is str and outcome in _PROGRESS_OUTCOMES:
+                row["progress_observation"] = _wire_value(
+                    run["progress_observation"], _BASE_PROGRESS_OBSERVATION_FIELDS
+                )
+        wired.append(row)
+    return wired
 
 
 def _wire_runs(runs: list[dict[str, Any]], fields: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -181,7 +288,7 @@ def goal_semantic_history_from_runs(
     result = _evaluate(
         "select_semantic_history",
         {
-            "runs": _wire_runs(runs, _SEMANTIC_FIELDS),
+            "runs": _wire_semantic_runs(runs),
             "observed_at": observed_at,
         },
     )

@@ -305,3 +305,16 @@ def test_reward_append_rejects_string_boolean_flag(
     payload = json.loads(raised.value.read().decode("utf-8"))
     assert payload["error"] == "write_active_state_summary must be a JSON boolean"
     assert calls == []
+
+
+def test_status_endpoint_emits_compact_json_without_indentation_bloat(
+    tmp_path: Path,
+) -> None:
+    with _status_server(tmp_path) as base_url:
+        with urllib.request.urlopen(f"{base_url}{DEFAULT_STATUS_PATH}", timeout=5) as response:
+            raw = response.read()
+
+    payload = json.loads(raw.decode("utf-8"))
+    assert payload["ok"] is True
+    assert raw == json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert b"\n  " not in raw

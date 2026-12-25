@@ -621,3 +621,199 @@ def test_vision_batch_preserves_order_across_size_refusal_and_rejects_malformed_
         monkeypatch.setattr(retention, "_evaluate", lambda *args: {"runs": bad})
         with pytest.raises(ValueError, match="Invalid retained vision"):
             retention._project_visions(packets)
+
+
+def test_lean_semantic_wire_projection_matches_full_wire_and_shrinks_payload() -> None:
+    from enum import Enum
+    import json
+    from types import MappingProxyType
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    class OutcomeEnum(Enum):
+        PROGRESS = "outcome_progress"
+        GAP = "outcome_gap"
+
+    class ObligationEnum(Enum):
+        EMPTY = ""
+        ACTIVE = "replan-ob-enum-1"
+
+    observed_at = "2026-08-09T01:00:00Z"
+    settlement_blob = {
+        "schema_version": "settlement_identity_v0",
+        "binding_kind": "todo",
+        "goal_id": "semantic-goal",
+        "agent_id": AGENT_ID,
+        "turn_instance_id": "turn-001",
+        "todo_id": "todo_aaaaaaaaaaaaaaaaaaaaaaaa",
+        "replan_obligation_id": None,
+    }
+    runs: list[dict[str, object]] = [
+        # Agent A appears first only on a quota bookkeeping row: must preserve [AGENT_ID, OTHER_AGENT_ID] order.
+        _run(
+            "2026-08-09T00:12:00Z",
+            agent_id=AGENT_ID,
+            classification="quota_slot_spent",
+            settlement_identity=settlement_blob,
+        ),
+        # Agent B appears second with a semantic slot.
+        _run(
+            "2026-08-09T00:11:00Z",
+            agent_id=OTHER_AGENT_ID,
+            classification="state_refreshed",
+            vision_checkpoint=_checkpoint(decision="not_required"),
+            settlement_identity=settlement_blob,
+            turn_instance_id="turn-other-1",
+        ),
+        # Repeated quota bookkeeping rows for already-seen Agent A collapse to {}.
+        _run(
+            "2026-08-09T00:10:00Z",
+            agent_id=AGENT_ID,
+            classification="quota_slot_spent",
+            settlement_identity=settlement_blob,
+            turn_instance_id="turn-quota-2",
+        ),
+        _run(
+            "2026-08-09T00:09:30Z",
+            agent_id=AGENT_ID,
+            classification="quota_scheduler_noop",
+            settlement_identity=settlement_blob,
+        ),
+        # Quota-prefixed row that DOES carry a semantic key (human_reward) must NOT collapse.
+        _run(
+            "2026-08-09T00:09:00Z",
+            agent_id=AGENT_ID,
+            classification="quota_slot_spent",
+            human_reward={"decision": "correct_direction"},
+        ),
+        # Non-qualification outcome_gap row drops settlement_identity and non-progress progress_observation.
+        _run(
+            "2026-08-09T00:08:00Z",
+            agent_id=AGENT_ID,
+            classification="progress",
+            todo_id="todo_bbbbbbbbbbbbbbbbbbbbbbbb",
+            delivery_outcome=OutcomeEnum.GAP,
+            replan_obligation_id=ObligationEnum.EMPTY,
+            settlement_identity=settlement_blob,
+            turn_instance_id="turn-gap-1",
+            progress_observation={
+                "schema_version": "typed_progress_observation_v0",
+                "result_class": "blocked",
+                "work_item_id": "todo_bbbbbbbbbbbbbbbbbbbbbbbb",
+                "blocker_id": "blk-1",
+                "evidence_ids": ["ev-1"],
+                "fingerprint": "fp-unused",
+            },
+        ),
+        # Non-qualification progress row with Enum outcome keeps evidence-delivery fields only.
+        MappingProxyType(
+            _run(
+                "2026-08-09T00:07:00Z",
+                agent_id=AGENT_ID,
+                classification="progress",
+                todo_id="todo_cccccccccccccccccccccccc",
+                delivery_outcome=OutcomeEnum.PROGRESS,
+                settlement_identity=settlement_blob,
+                turn_instance_id="turn-prog-1",
+                progress_observation={
+                    "schema_version": "typed_progress_observation_v0",
+                    "result_class": "advanced",
+                    "work_item_id": "todo_cccccccccccccccccccccccc",
+                    "evidence_ids": ["ev-prog-1"],
+                    "fingerprint": "fp-drop-me",
+                },
+            )
+        ),  # type: ignore[list-item]
+        # Qualification-needed row (blocked_retry) keeps full qualification fields.
+        _run(
+            "2026-08-09T00:06:00Z",
+            agent_id=AGENT_ID,
+            classification="blocked_retry_recorded",
+            todo_id="todo_dddddddddddddddddddddddd",
+            turn_instance_id="turn-retry-1",
+            delivery_outcome="outcome_gap",
+            settlement_identity=settlement_blob,
+            progress_observation={
+                "schema_version": "typed_progress_observation_v0",
+                "result_class": "blocked",
+                "work_item_id": "todo_dddddddddddddddddddddddd",
+                "blocker_id": "blk-retry",
+                "evidence_ids": ["ev-retry"],
+            },
+            blocked_retry={
+                "schema_version": "quota_blocked_retry_v0",
+                "source": "turn_settlement",
+                "todo_id": "todo_dddddddddddddddddddddddd",
+                "observed_at": "2026-08-09T00:55:00Z",
+                "due_at": "2026-08-09T01:10:00Z",
+                "resume_when": "resume_at:2026-08-09T01:10:00Z",
+            },
+        ),
+        # Qualification-needed row (truthy Enum replan_obligation_id) keeps full qualification fields.
+        _run(
+            "2026-08-09T00:05:00Z",
+            agent_id=AGENT_ID,
+            classification="autonomous_replan",
+            replan_obligation_id=ObligationEnum.ACTIVE,
+            turn_instance_id="turn-replan-1",
+            delivery_outcome="outcome_gap",
+            settlement_identity={
+                "schema_version": "settlement_identity_v0",
+                "binding_kind": "autonomous_replan",
+                "goal_id": "semantic-goal",
+                "agent_id": AGENT_ID,
+                "turn_instance_id": "turn-replan-1",
+                "todo_id": None,
+                "replan_obligation_id": "replan-ob-enum-1",
+            },
+            vision_checkpoint={
+                "schema_version": "vision_checkpoint_v0",
+                "agent_id": AGENT_ID,
+                "satisfied": True,
+                "delivery_boundary": "semantic_closeout",
+                "decision": "satisfied",
+                "triggers": [{"kind": "material_delivery_outcome", "delivery_outcome": "outcome_gap"}],
+            },
+            autonomous_replan_ack={
+                "schema_version": "autonomous_replan_ack_v0",
+                "recorded": True,
+                "semantic_delta": {
+                    "schema_version": "replan_semantic_delta_v0",
+                    "accepted": True,
+                    "obligation_id": "replan-ob-enum-1",
+                    "observation_fingerprint": "fp-replan-1",
+                    "outcomes": ["new_concrete_blocker"],
+                    "satisfying_outcomes": ["new_concrete_blocker"],
+                },
+            },
+            progress_observation={
+                "schema_version": "typed_progress_observation_v0",
+                "result_class": "blocked",
+                "work_item_id": "replan-ob-enum-1",
+                "blocker_id": "blk-replan",
+                "evidence_ids": ["ev-replan"],
+                "fingerprint": "fp-replan-1",
+            },
+        ),
+    ]
+
+    lean_wired = retention._wire_semantic_runs(runs)
+    full_wired = retention._wire_runs(runs, retention._SEMANTIC_FIELDS)
+
+    lean_res = retention._evaluate(
+        "select_semantic_history", {"runs": lean_wired, "observed_at": observed_at},
+    )
+    full_res = retention._evaluate(
+        "select_semantic_history", {"runs": full_wired, "observed_at": observed_at},
+    )
+    assert lean_res == full_res
+    assert [entry["agent_id"] for entry in lean_res["agents"]] == [AGENT_ID, OTHER_AGENT_ID]
+    assert lean_wired[0] == {"agent_id": AGENT_ID}
+    assert lean_wired[2] == {}
+    assert lean_wired[3] == {}
+    assert "human_reward" in lean_wired[4]
+    assert "settlement_identity" not in lean_wired[5]
+    assert "progress_observation" not in lean_wired[5]
+    assert "fingerprint" not in lean_wired[6]["progress_observation"]
+    assert "settlement_identity" in lean_wired[7]
+    assert "settlement_identity" in lean_wired[8]
+    assert len(json.dumps(lean_wired)) < len(json.dumps(full_wired))
