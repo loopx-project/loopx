@@ -31,8 +31,10 @@ import {
   evaluateManagedRetryDelay,
   isManagedPreDispatchFailure,
   isManagedPreHostRefusalCode,
+  isManagedPreHostZeroEffectFailure,
   isManagedRefusedBeforeHost,
   isManagedRepeatableFailure,
+  isManagedRestartInterruptedTurn,
   isManagedUnboundSelectionRejection,
   managedTransientBackoffSeconds,
   nextManagedRetryOperation,
@@ -570,14 +572,17 @@ function quotaRecoveryAttempt(
   if (!parsed) return {retry_allowed: false};
   const slot = parsed.base_slot;
   const refusedReview = review && parsed.stage === "quota_retry" && refusedReviewStart(prior, basis.journal);
+  const restartRecovery = basis.restart_recovery === true;
+  const transientPrehost = basis.transient_prehost_recovery === true;
   if (review) {
     if (request.material_review_page_ref !== undefined
-        || basis.pre_dispatch_recovery !== true
-        || (!refusedReview && (prior.started_at !== null || prior.error_code !== "resume_failed"))
+        || (!restartRecovery && basis.pre_dispatch_recovery !== true)
+        || (!refusedReview && !restartRecovery && (prior.started_at !== null || prior.error_code !== "resume_failed"))
         || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
       return {retry_allowed: false};
     }
-  } else if (parsed.is_primary && (choices || !sameRequest || basis.pre_dispatch_recovery === true
+  } else if (parsed.is_primary && !restartRecovery && !transientPrehost
+      && (choices || !sameRequest || basis.pre_dispatch_recovery === true
       || effects?.state_written !== true)) {
     return {retry_allowed: false};
   }
@@ -586,6 +591,38 @@ function quotaRecoveryAttempt(
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
   const retryOperation = nextManagedRetryOperation(parsed);
   const afterDelay = (seconds: number) => evaluateManagedRetryDelay(completedMicros, nowMs, seconds, retryOperation);
+  if (restartRecovery) {
+    const validTarget = review || choices
+      ? request.todo_id === null
+      : typeof request.todo_id === "string" && !!request.todo_id;
+    if (!sameRequest || !validTarget || !isManagedRestartInterruptedTurn(prior)) {
+      return {retry_allowed: false};
+    }
+    const inspection = jsonObject(basis.inspection);
+    const unspentRestartJournal = basis.journal === "absent" || (
+      basis.journal === "in_progress_unspent"
+      && inspection !== null
+      && inspection.schema_version === "loopx_turn_journal_inspection_v1"
+      && inspection.ok === true
+      && inspection.goal_matches === true
+      && inspection.owner_matches === true
+      && inspection.turn_key_matches === true
+      && unresolvedHostStart(inspection)
+      && isDeepStrictEqual(inspection.effects, [])
+    );
+    if (!unspentRestartJournal) return {retry_allowed: false};
+    return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
+  }
+  if (transientPrehost) {
+    const validTarget = review || choices
+      ? request.todo_id === null
+      : typeof request.todo_id === "string" && !!request.todo_id;
+    if (!sameRequest || !validTarget || result === null || effects === null
+        || !isManagedPreHostZeroEffectFailure(prior, result, effects, basis.journal)) {
+      return {retry_allowed: false};
+    }
+    return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
+  }
   if (basis.pre_dispatch_recovery === true) {
     const validTarget = review || choices
       ? request.todo_id === null

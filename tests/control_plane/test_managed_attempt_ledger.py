@@ -121,3 +121,310 @@ console.log(JSON.stringify({{
         "refusalBad": False,
         "rejectionBadAction": False,
     }
+
+
+def test_managed_attempt_ledger_restart_and_prehost_recovery_and_no_spend_progress() -> None:
+    digest = "b" * 40
+    turn_key = "sha256:" + "c" * 64
+    admission_ts = REPO_ROOT / "loopx" / "control_plane" / "collaboration" / "managed_session_admission.ts"
+    scope_ts = REPO_ROOT / "loopx" / "control_plane" / "collaboration" / "conversation_scope.ts"
+    progress_ts = REPO_ROOT / "loopx" / "control_plane" / "collaboration" / "managed_progress.ts"
+    effect_ts = REPO_ROOT / "loopx" / "control_plane" / "effect_program.ts"
+    script = f"""
+import * as ledger from {json.dumps(LEDGER_TS.as_uri())};
+import {{ admitManagedSessionTurn }} from {json.dumps(admission_ts.as_uri())};
+import {{ goalAgentConversationIdentity }} from {json.dumps(scope_ts.as_uri())};
+import {{ recoverableProgress }} from {json.dumps(progress_ts.as_uri())};
+import {{ settlementIdentity }} from {json.dumps(effect_ts.as_uri())};
+
+const sessionId = "a".repeat(32);
+const workspace = "/workspace/repo";
+const identityMeta = goalAgentConversationIdentity({{ goal_id: "g1", managed_agent_id: "review-a" }});
+const session = {{
+  session_id: sessionId,
+  goal_id: "g1",
+  goal_instance_id: null,
+  managed_agent_id: "review-a",
+  managed_workspace_path: workspace,
+  channel_id: identityMeta.channel_id,
+  session_mode: "managed_runtime",
+  agent_id: "agy-cli",
+  executor_endpoint_id: "agy-cli",
+  adapter_kind: "oar_runtime",
+  status: "ready",
+  active_turn_id: null,
+  continue_goal: true,
+  upstream_mode: "default",
+}};
+const goal = {{
+  goal_id: "g1",
+  goal_instance_id: null,
+  workspace_path: workspace,
+  status: "active",
+  registered_agents: ["review-a"],
+}};
+const actor = {{
+  schema_version: "loopx_managed_session_actor_v0",
+  goal_id: "g1",
+  goal_instance_id: null,
+  agent_id: "review-a",
+  session_id: sessionId,
+  workspace_path: workspace,
+}};
+const op = "advancement.{digest}.progress.87";
+const request = {{
+  operation: "native_turn",
+  host: "oar",
+  actor,
+  turn_instance_id: "managed-session." + op,
+  todo_id: "todo_1",
+  validation_command: null,
+  work_kind: "native_turn",
+}};
+const restartPrior = {{
+  session_id: sessionId,
+  client_turn_id: "managed." + op,
+  origin: "native_loopx",
+  loopx_execution: true,
+  automatic_advancement: true,
+  status: "failed",
+  loopx_request: request,
+  delta_count: 0,
+  upstream_turn_id: "up-1",
+  created_at: "2026-12-25T06:22:43.000000Z",
+  started_at: "2026-12-25T06:22:43.100000Z",
+  first_event_at: "2026-12-25T06:22:43.200000Z",
+  completed_at: "2026-12-25T08:17:58.000000Z",
+  error_code: "server_restarted",
+  has_error: true,
+  response: null,
+}};
+const unresolvedInspection = {{
+  schema_version: "loopx_turn_journal_inspection_v1",
+  ok: true,
+  goal_matches: true,
+  owner_matches: true,
+  turn_key_matches: true,
+  journal_consistent: true,
+  journal_status: "in_progress",
+  completed_phases: [],
+  effects: [],
+  recorded_effects: {{
+    host_invoked: null,
+    state_written: false,
+    quota_spent: false,
+    scheduler_acknowledged: false,
+  }},
+  recovery_decision: {{
+    action: "blocked",
+    can_continue: false,
+    resume_from: "host_execute",
+    reinvoke_host: false,
+    reason: "host_outcome_unknown",
+  }},
+}};
+const nowReady = Date.parse("2026-12-25T08:20:00.000Z");
+const nowEarly = Date.parse("2026-12-25T08:18:10.000Z");
+
+const restartReady = admitManagedSessionTurn({{
+  session, goal, goal_active: true, request, queued_turn_count: 0,
+  continuation_retry: {{
+    quota_recovery: true,
+    restart_recovery: true,
+    prior: restartPrior,
+    journal: "in_progress_unspent",
+    inspection: unresolvedInspection,
+    now_ms: nowReady,
+  }},
+}});
+const restartEarly = admitManagedSessionTurn({{
+  session, goal, goal_active: true, request, queued_turn_count: 0,
+  continuation_retry: {{
+    quota_recovery: true,
+    restart_recovery: true,
+    prior: restartPrior,
+    journal: "in_progress_unspent",
+    inspection: unresolvedInspection,
+    now_ms: nowEarly,
+  }},
+}});
+const restartUnsafeJournal = admitManagedSessionTurn({{
+  session, goal, goal_active: true, request, queued_turn_count: 0,
+  continuation_retry: {{
+    quota_recovery: true,
+    restart_recovery: true,
+    prior: restartPrior,
+    journal: "in_progress_unspent",
+    inspection: {{ ...unresolvedInspection, completed_phases: ["host_execute"] }},
+    now_ms: nowReady,
+  }},
+}});
+
+const prehostPrior = {{
+  ...restartPrior,
+  status: "completed",
+  upstream_turn_id: null,
+  error_code: null,
+  has_error: false,
+  response: {{
+    native_loopx: {{
+      schema_version: "loopx_turn_execution_v0",
+      mode: "run_once",
+      ok: false,
+      effects: {{ host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false }},
+    }},
+  }},
+}};
+const prehostReady = admitManagedSessionTurn({{
+  session, goal, goal_active: true, request, queued_turn_count: 0,
+  continuation_retry: {{
+    quota_recovery: true,
+    transient_prehost_recovery: true,
+    prior: prehostPrior,
+    journal: "absent",
+    now_ms: nowReady,
+  }},
+}});
+const prehostRejectsQuota = admitManagedSessionTurn({{
+  session, goal, goal_active: true, request, queued_turn_count: 0,
+  continuation_retry: {{
+    quota_recovery: true,
+    transient_prehost_recovery: true,
+    prior: {{
+      ...prehostPrior,
+      response: {{
+        native_loopx: {{
+          ...prehostPrior.response.native_loopx,
+          error_code: "quota_exhausted",
+        }},
+      }},
+    }},
+    journal: "absent",
+    now_ms: nowReady,
+  }},
+}});
+
+const identity = settlementIdentity({{
+  goal_id: "g1",
+  agent_id: "review-a",
+  todo_id: "todo_1",
+  turn_instance_id: "managed-session." + op,
+  replan_obligation_id: null,
+}});
+const baseFacts = {{
+  prior: {{
+    session_id: sessionId,
+    client_turn_id: "managed." + op,
+    origin: "native_loopx",
+    status: "completed",
+    loopx_execution: true,
+    created_at: "2026-12-24T16:18:17.000000Z",
+    completed_at: "2026-12-24T16:21:21.000000Z",
+    _automatic_continuation: true,
+  }},
+  failure: {{
+    ok: false,
+    schema_version: "loopx_turn_execution_v0",
+    mode: "run_once",
+    error_code: "lock_acquire_timeout",
+    resume_turn_key: "{turn_key}",
+    journal_observation: {{
+      scope: "original_turn",
+      status: "observed",
+      journal_consistent: true,
+      journal_status: "in_progress",
+      completed_phases: ["host_execute", "typed_result", "validation"],
+      recorded_effects: {{ host_invoked: true, state_written: null, quota_spent: false, scheduler_acknowledged: false }},
+      recovery_decision: {{ action: "continue", can_continue: true, resume_from: "durable_writeback", reinvoke_host: false, reason: "resolve_prepared_effect" }},
+    }},
+  }},
+  journal: {{
+    schema_version: "loopx_turn_journal_v0",
+    goal_id: "g1",
+    turn_key: "{turn_key}",
+    status: "committed",
+    host: {{ kind: "oar", executable: "built-in" }},
+    host_attempt_count: 1,
+    validation_stage: "task_postcondition",
+    result_kind: "validated_progress",
+    host_result_kind: "validated_progress",
+    task_validation: {{ ok: true, status: "passed", validator_kind: "undeclared_progress_boundary" }},
+  }},
+  inspection: {{
+    schema_version: "loopx_turn_journal_inspection_v1",
+    ok: true,
+    goal_matches: true,
+    owner_matches: true,
+    turn_key_matches: true,
+    journal_consistent: true,
+    journal_status: "committed",
+    replay_legal: true,
+    completed_phases: [
+      "host_execute", "typed_result", "validation", "durable_writeback",
+      "typed_blocked_writeback_no_spend", "scheduler_apply", "scheduler_ack",
+    ],
+    recorded_effects: {{ host_invoked: true, state_written: true, quota_spent: false, scheduler_acknowledged: true }},
+    recovery_decision: {{ action: "return_existing", can_continue: false, resume_from: null, reinvoke_host: false, reason: "terminal_result_retained" }},
+  }},
+  identity,
+  selected: {{ todo_id: "todo_1", agent_id: "review-a" }},
+  admitted: {{ todo_id: "todo_1", agent_id: "review-a", claimed_by: "review-a" }},
+}};
+
+const noSpendCommittedOk = recoverableProgress(session, request, actor, baseFacts);
+const unspentWithoutPhaseRejected = recoverableProgress(session, request, actor, {{
+  ...baseFacts,
+  inspection: {{
+    ...baseFacts.inspection,
+    completed_phases: ["host_execute", "typed_result", "validation", "durable_writeback", "scheduler_apply", "scheduler_ack"],
+  }},
+}});
+
+console.log(JSON.stringify({{
+  restartReady,
+  restartEarly,
+  restartUnsafeJournal,
+  prehostReady,
+  prehostRejectsQuota,
+  noSpendCommittedOk,
+  unspentWithoutPhaseRejected,
+}}));
+"""
+    out = _run_node(script)
+    assert out["restartReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
+    assert out["restartEarly"]["retry_allowed"] is False
+    assert isinstance(out["restartEarly"].get("next_eligible_at_ms"), int)
+    assert out["restartUnsafeJournal"] == {"retry_allowed": False}
+    assert out["prehostReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
+    assert out["prehostRejectsQuota"] == {"retry_allowed": False}
+    assert out["noSpendCommittedOk"] == {}
+    assert out["unspentWithoutPhaseRejected"] is None
+
+
+def test_managed_history_stop_superseder_and_held_choice_expiry(tmp_path: Path) -> None:
+    from loopx.chat.store import ChatSessionStore
+    from loopx.capabilities.native_chat.managed_history import managed_history
+
+    store = ChatSessionStore(tmp_path)
+    created = store.create_session(
+        goal_id="g1", agent_id="agy-cli", adapter_kind="oar_runtime",
+        upstream_thread_id="t-1", executor_endpoint_id="agy-cli",
+    )
+    sid = created["session_id"]
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "g1", "goal_instance_id": None, "agent_id": "review-a",
+        "session_id": sid, "workspace_path": str(tmp_path),
+    }
+    t_owner = store.accept_managed_turn(
+        sid, client_turn_id="managed.input.owner-1", message="continue",
+        display_message="continue", origin="web", loopx_execution=True,
+        loopx_request={"operation": "native_turn", "work_kind": "owner_instruction", "actor": actor},
+    )
+    store.update_turn(sid, t_owner.turn["turn_id"], status="completed", completed_at="2026-12-25T10:05:00Z")
+    store.update_session(sid, active_turn_id=None)
+
+    index = managed_history(store, sid, {"todo_1": "advancement." + "a" * 40})
+    assert index.latest_stop_superseder is not None
+    assert index.latest_stop_superseder.isoformat() == "2026-12-25T10:05:00+00:00"
+    assert index.attempt_count == 0

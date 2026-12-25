@@ -137,6 +137,43 @@ export function isManagedPreDispatchFailure(turn: JsonObject): boolean {
     && PRE_DISPATCH_ERROR_CODES.has(turn.error_code);
 }
 
+/** True when Chat restarted mid-turn before emitting any output or response.
+ * Recovery still requires separate journal proof that zero state or quota committed. */
+export function isManagedRestartInterruptedTurn(turn: JsonObject): boolean {
+  return turn.status === "failed"
+    && turn.response === null
+    && turn.error_code === "server_restarted"
+    && turn.delta_count === 0;
+}
+
+/** True when a non-quota native execution failed before starting any host turn or writing state. */
+export function isManagedPreHostZeroEffectFailure(
+  prior: JsonObject,
+  result: JsonObject,
+  effects: JsonObject,
+  journal: unknown,
+): boolean {
+  return prior.status === "completed"
+    && prior.error_code == null
+    && prior.has_error !== true
+    && prior.upstream_turn_id === null
+    && prior.delta_count === 0
+    && result.schema_version === "loopx_turn_execution_v0"
+    && result.mode === "run_once"
+    && result.ok === false
+    && (result.replayed == null || result.replayed === false)
+    && result.error_code !== "quota_exhausted"
+    && jsonObject(result.host_failure)?.kind !== "quota_exhausted"
+    && result.status == null
+    && result.result_kind == null
+    && result.receipt == null
+    && effects.host_invoked === false
+    && effects.state_written === false
+    && effects.quota_spent === false
+    && effects.scheduler_acknowledged === false
+    && journal === "absent";
+}
+
 export function isManagedRepeatableFailure(prior: JsonObject, result: JsonObject): boolean {
   return prior.status === "completed"
     && prior.error_code == null
