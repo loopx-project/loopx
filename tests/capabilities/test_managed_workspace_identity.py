@@ -87,3 +87,62 @@ def test_old_identity_is_promoted_only_after_a_verified_observation(linked):
     with pytest.raises(ValueError, match="worktree"):
         checkout.renew_binding(store, row, target, registration)
     assert len(promoted) == 1
+
+
+def test_fast_worktree_registration_matches_git_with_zero_subprocesses(linked, monkeypatch):
+    import subprocess
+
+    store, row, project, target, branch = linked
+    git_calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def observe_run(argv, *args, **kwargs):
+        if isinstance(argv, (list, tuple)) and argv and argv[0] == "git":
+            git_calls.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    # First verify bit-for-bit equality against the git-subprocess fallback.
+    fast_pair = checkout._fast_registrations(project, target, branch)
+    assert fast_pair is not None
+    monkeypatch.setattr(checkout, "_fast_registrations", lambda *_: None)
+    git_pair = checkout._registrations(project, target, branch)
+    assert fast_pair == git_pair
+    monkeypatch.undo()
+
+    # Now verify steady-state observed_worktree / verified_worktree spawns 0 git processes.
+    row["managed_worktree_registration"] = fast_pair[0]
+    monkeypatch.setattr(subprocess, "run", observe_run)
+    assert checkout.observed_worktree(store, row) == target
+    assert checkout.verified_worktree(store, row) == (target, None)
+    assert git_calls == []
+
+    # Exotic config (e.g. [include] or core.bare=true) refuses fast-path and falls back to git.
+    config_path = project / ".git" / "config"
+    original_config = config_path.read_text(encoding="utf-8")
+    try:
+        config_path.write_text(original_config + "\n[include]\n\tpath = /nonexistent\n", encoding="utf-8")
+        assert checkout._fast_registrations(project, target, branch) is None
+        assert checkout.observed_worktree(store, row) == target
+        assert len(git_calls) >= 2
+    finally:
+        config_path.write_text(original_config, encoding="utf-8")
+
+    # Symlinked target/.git refuses fast-path.
+    dot_git = target / ".git"
+    dot_git_text = dot_git.read_text(encoding="utf-8")
+    real_pointer = target.parent / "dot-git-pointer"
+    real_pointer.write_text(dot_git_text, encoding="utf-8")
+    dot_git.unlink()
+    dot_git.symlink_to(real_pointer)
+    try:
+        assert checkout._fast_registrations(project, target, branch) is None
+    finally:
+        dot_git.unlink()
+        dot_git.write_text(dot_git_text, encoding="utf-8")
+        real_pointer.unlink()
+
+    # Switching branch or detaching HEAD still fails closed via fallback.
+    git(target, "switch", "--detach")
+    assert checkout._fast_registrations(project, target, branch) is None
+    with pytest.raises(ValueError, match="worktree"):
+        checkout.observed_worktree(store, row)

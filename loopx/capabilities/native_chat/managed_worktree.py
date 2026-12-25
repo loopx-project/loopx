@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping
@@ -63,9 +64,77 @@ def _directory_keys(directory: Path) -> tuple[str, str]:
     return old, old
 
 
+def _config_has_custom_worktree_or_bare(config_path: Path) -> bool:
+    """Reject fast-path when core.bare=true, core.worktree, or includes appear."""
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return True
+    in_core = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            if section.startswith(("include", "includeif")):
+                return True
+            in_core = section == "core"
+            continue
+        if in_core and "=" in line:
+            key, value = (part.strip().lower() for part in line.split("=", 1))
+            if key == "worktree" or (key == "bare" and value in ("true", "yes", "on", "1")):
+                return True
+    return False
+
+
+def _fast_registrations(project: Path, target: Path, branch: str) -> tuple[str, str] | None:
+    """Verify a standard linked worktree directly on disk; fall back to Git on any edge case."""
+    try:
+        if project.resolve(strict=True) != project:
+            return None
+        target_dot_git = target / ".git"
+        project_dot_git = project / ".git"
+        if not stat.S_ISREG(target_dot_git.lstat().st_mode):
+            return None
+        if not stat.S_ISDIR(project_dot_git.lstat().st_mode):
+            return None
+        pointer_text = target_dot_git.read_text(encoding="utf-8", errors="strict").strip()
+        if not pointer_text.startswith("gitdir:"):
+            return None
+        raw_git_dir = pointer_text[len("gitdir:"):].strip()
+        if not raw_git_dir or "\n" in raw_git_dir or "\r" in raw_git_dir:
+            return None
+        git_dir_candidate = Path(raw_git_dir)
+        git_dir_input = git_dir_candidate if git_dir_candidate.is_absolute() else (target / git_dir_candidate)
+        git_dir = git_dir_input.resolve(strict=True)
+        if git_dir_candidate.is_absolute() and git_dir != git_dir_candidate:
+            return None
+        commondir_raw = (git_dir / "commondir").read_text(encoding="utf-8", errors="strict").strip()
+        if not commondir_raw:
+            return None
+        common = (git_dir / commondir_raw).resolve(strict=True)
+        if project_dot_git.resolve(strict=True) != common:
+            return None
+        if (git_dir.parent != common / "worktrees"
+                or (git_dir / "gitdir").read_text(encoding="utf-8", errors="strict").strip() != str(target_dot_git)
+                or (git_dir / "HEAD").read_text(encoding="utf-8", errors="strict").strip() != "ref: refs/heads/" + branch
+                or not (common / "HEAD").is_file()
+                or not (common / "objects").is_dir()
+                or _config_has_custom_worktree_or_bare(common / "config")):
+            return None
+        current, legacy = zip(*(_directory_keys(directory) for directory in (common, git_dir, target)), strict=True)
+        return _digest(current), _digest(legacy)
+    except (OSError, ValueError, RuntimeError, UnicodeDecodeError):
+        return None
+
+
 def _registrations(project: Path, target: Path, branch: str) -> tuple[str, str]:
     if target.resolve() != target or project == target:
         raise ValueError("the managed worktree is unavailable")
+    fast = _fast_registrations(project, target, branch)
+    if fast is not None:
+        return fast
     # Observe the linked root, repository, admin directory and branch together.
     facts = (_git_command_output(target, "rev-parse", "--path-format=absolute", "--show-toplevel",
                                  "--git-common-dir", "--absolute-git-dir", "--symbolic-full-name", "HEAD") or "").splitlines()
