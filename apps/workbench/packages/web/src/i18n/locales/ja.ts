@@ -6160,6 +6160,7 @@ export const ja: Messages = {
   'loopx.todoDock.view': "表示",
   'loopx.todoDock.collapse': "閉じる",
   'loopx.todoDock.superviseShort': "自動督促",
+  'loopx.todoDock.superviseShortCount': (count: number) => `自動督促 (${count})`,
   'loopx.todoDock.superviseAction': (count: number) => `推奨案で自動督促 (${count})`,
   'loopx.todoDock.supervising': "送信中…",
   'loopx.todoDock.approve': "承認",

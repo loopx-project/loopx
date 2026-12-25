@@ -1,17 +1,39 @@
 /**
  * Pure planner for the Loop page proactive User Todo dock and one-click auto-supervise flow.
- * Relies strictly on typed Core fields (`taskClass`, `decisionScope`, dependency links) — never prose/regex scraping.
+ * Relies strictly on typed Core fields (`taskClass`, `actionKind`, `decisionScope`, dependency links)
+ * with fail-closed classification — never prose/title/regex scraping.
  */
 import { tFor, type Locale } from '../i18n';
 import type { GoalTasks, Task } from './tasks';
 
 export type UserTodoLane = 'hard_gate_hold' | 'agent_supervise';
 
-export const HARD_GATE_DECISION_SCOPE_KINDS: ReadonlySet<string> = new Set([
-  'production',
-  'public_claim',
-  'private_read',
+/**
+ * Explicitly reversible decision_scope kinds eligible for auto-supervision.
+ * Everything else (production, public_claim, private_read, write_scope, resource, other,
+ * unknown/future kinds, or malformed decision_scope payloads) fails closed to `hard_gate_hold`.
+ */
+export const AUTO_SUPERVISE_ALLOWED_DECISION_SCOPE_KINDS: ReadonlySet<string> = new Set([
+  'direction',
 ]);
+
+/**
+ * Mirrors Core `USER_GATE_ACTION_KIND_HINTS` in `loopx/control_plane/todos/user_gate.py`.
+ * Used strictly on the typed `actionKind` field when `taskClass` is absent.
+ */
+export const USER_GATE_ACTION_KIND_HINTS: readonly string[] = [
+  'approval',
+  'approve',
+  'boundary',
+  'gate',
+  'blocker',
+  'credential',
+  'private',
+  'production',
+  'leaderboard',
+  'submission',
+  'public_claim',
+];
 
 export interface GoalSupervisionItem {
   task: Task;
@@ -43,9 +65,22 @@ function priorityRank(priority: string | null | undefined): number {
   }
 }
 
+export function isNormalizedUserGateClass(taskClass: string | null | undefined): boolean {
+  return taskClass?.trim().toLowerCase() === 'user_gate';
+}
+
 export function isBlockingDownstream(task: Task, agentTasks: readonly Task[]): boolean {
-  if (task.taskClass === 'user_gate') return true;
-  if (task.blocks.length > 0) return true;
+  if (task.state === 'done' || task.archived) return false;
+  if (isNormalizedUserGateClass(task.taskClass)) return true;
+
+  const agentById = new Map(agentTasks.map(agentTask => [agentTask.id, agentTask]));
+  if (task.blocks.some(targetId => {
+    const target = agentById.get(targetId);
+    return !target || (target.state !== 'done' && !target.archived);
+  })) {
+    return true;
+  }
+
   const resumeToken = `${TODO_DONE_PREFIX}${task.id}`;
   return agentTasks.some(agentTask => {
     if (agentTask.state === 'done' || agentTask.archived) return false;
@@ -56,9 +91,26 @@ export function isBlockingDownstream(task: Task, agentTasks: readonly Task[]): b
 }
 
 export function classifyUserTodoLane(task: Task): UserTodoLane {
-  if (task.taskClass === 'user_gate') return 'hard_gate_hold';
-  const scopeKind = task.decisionScope?.kind?.trim().toLowerCase();
-  if (scopeKind && HARD_GATE_DECISION_SCOPE_KINDS.has(scopeKind)) return 'hard_gate_hold';
+  const normalizedClass = task.taskClass?.trim().toLowerCase() ?? '';
+  if (normalizedClass === 'user_gate') return 'hard_gate_hold';
+
+  // Fail closed on malformed or non-allowlisted decision_scope values even if task_class is user_action.
+  if (task.decisionScopeMalformed) return 'hard_gate_hold';
+  if (task.decisionScope) {
+    const scopeKind = task.decisionScope.kind?.trim().toLowerCase() ?? '';
+    if (!scopeKind || !AUTO_SUPERVISE_ALLOWED_DECISION_SCOPE_KINDS.has(scopeKind)) {
+      return 'hard_gate_hold';
+    }
+  }
+
+  // Mirror Core `is_user_gate_todo_item`: when task_class is absent, inspect typed action_kind only.
+  if (!normalizedClass) {
+    const actionKind = task.actionKind?.trim().toLowerCase() ?? '';
+    if (actionKind && USER_GATE_ACTION_KIND_HINTS.some(hint => actionKind.includes(hint))) {
+      return 'hard_gate_hold';
+    }
+  }
+
   return 'agent_supervise';
 }
 
@@ -101,7 +153,8 @@ export function buildGoalSupervisionPlan(
   const listedOpenCount = items.length;
   const hiddenOpenCount = Math.max(0, tasks.user.hiddenOpen);
   const openCount = listedOpenCount + hiddenOpenCount;
-  const autoEligible = items.filter(item => item.lane === 'agent_supervise');
+  // Deferred and blocked user todos remain visible in `items` but are excluded from auto-supervision.
+  const autoEligible = items.filter(item => item.lane === 'agent_supervise' && item.task.state === 'open');
   const hardGateHold = items.filter(item => item.lane === 'hard_gate_hold');
 
   return {

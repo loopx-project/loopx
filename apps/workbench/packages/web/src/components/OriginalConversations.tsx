@@ -1744,38 +1744,58 @@ function AgentConversations({
       </Popover>
     </div>
   ) : null;
+  const superviseGenRef = useRef(0);
+  const superviseAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    superviseGenRef.current += 1;
+    superviseAbortRef.current?.abort();
+    superviseAbortRef.current = null;
+  }, [selected?.sessionId]);
+
   async function handleAutoSuperviseInstruction(text: string): Promise<void> {
     const target = currentRoute ?? selected;
     if (!target || !canReply || !canSendManagedInstruction(target)) {
       throw new Error(t('loopx.original.sendError'));
     }
+    const sessionId = target.sessionId;
     const operationId = randomUuid();
-    const { signal, gen } = nextActionSignal();
-    const ack = await sendManagedInstruction(target, token, text, operationId, signal, []);
-    if (signal.aborted || actionGenRef.current !== gen) return;
-    const createdAt = new Date().toISOString();
-    const input: ManagerMessage = {
-      id: operationId,
-      turnId: ack.turnId,
-      role: 'user',
-      text,
-      createdAt,
-    };
-    setRefreshError(false);
-    setControlError(null);
-    setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === ack.turnId || item.id === input.id)
-      ? prev : { ...prev, messages: [...prev.messages, input] });
-    if (ack.status === 'queued' && activeTurnRef.current && activeTurnRef.current.turnId !== ack.turnId) {
-      queue.enqueue(ack.turnId, input);
-    } else {
-      attachTurn({
+    const gen = ++superviseGenRef.current;
+    superviseAbortRef.current?.abort();
+    const controller = new AbortController();
+    superviseAbortRef.current = controller;
+    try {
+      const ack = await sendManagedInstruction(target, token, text, operationId, controller.signal, []);
+      if (controller.signal.aborted || superviseGenRef.current !== gen || selectedRef.current?.sessionId !== sessionId) {
+        throw new DOMException('Auto-supervise request superseded', 'AbortError');
+      }
+      const createdAt = new Date().toISOString();
+      const input: ManagerMessage = {
+        id: operationId,
         turnId: ack.turnId,
-        status: ack.status,
-        eventsPath: ack.eventsPath,
-        startedAt: createdAt,
-      });
+        role: 'user',
+        text,
+        createdAt,
+      };
+      setRefreshError(false);
+      setControlError(null);
+      setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === ack.turnId || item.id === input.id)
+        ? prev : { ...prev, messages: [...prev.messages, input] });
+      if (ack.status === 'queued' && activeTurnRef.current && activeTurnRef.current.turnId !== ack.turnId) {
+        queue.enqueue(ack.turnId, input);
+      } else {
+        attachTurn({
+          turnId: ack.turnId,
+          status: ack.status,
+          eventsPath: ack.eventsPath,
+          startedAt: createdAt,
+        });
+      }
+      onGoalChanged?.();
+    } finally {
+      if (superviseAbortRef.current === controller) {
+        superviseAbortRef.current = null;
+      }
     }
-    onGoalChanged?.();
   }
 
   const reply = <>

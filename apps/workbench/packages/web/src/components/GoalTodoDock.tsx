@@ -3,13 +3,14 @@ import { locale, t } from '../i18n';
 import {
   buildAutoSuperviseInstruction,
   buildGoalSupervisionPlan,
+  isNormalizedUserGateClass,
   type GoalSupervisionItem,
 } from '../loopx/goal-supervise';
 import {
   defaultTodoActorAgent,
   executeTodoMutationOneClick,
   fetchGoalTasks,
-  isUserGateTask,
+  knownAgents,
   TodoApiError,
   type GoalTasks,
 } from '../loopx/tasks';
@@ -41,7 +42,8 @@ export function GoalTodoDock({
   onChanged,
 }: GoalTodoDockProps) {
   const canMutate = writable ?? canReply;
-  const scopeKey = `${hostId ?? ''}:${goalId ?? ''}`;
+  // Never expose raw token in DOM/attributes; keep scope identity in memory via refs/effects only.
+  const scopeIdentity = `${hostId ?? ''}\0${goalId ?? ''}\0${token ?? ''}`;
   const [tasks, setTasks] = useState<GoalTasks | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -52,8 +54,8 @@ export function GoalTodoDock({
   const [notice, setNotice] = useState<string | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
 
-  const scopeRef = useRef(scopeKey);
-  scopeRef.current = scopeKey;
+  const scopeRef = useRef(scopeIdentity);
+  scopeRef.current = scopeIdentity;
   const fetchGenRef = useRef(0);
   const actionGenRef = useRef(0);
   const actionAbortRef = useRef<AbortController | null>(null);
@@ -68,7 +70,7 @@ export function GoalTodoDock({
     };
   }, []);
 
-  // Reset all transient state whenever the bound Goal or host changes.
+  // Reset all transient state whenever the bound Goal, host, or credential changes.
   useEffect(() => {
     fetchGenRef.current += 1;
     actionGenRef.current += 1;
@@ -83,9 +85,9 @@ export function GoalTodoDock({
     setActionError(null);
     setNotice(null);
     setLocalRefresh(0);
-  }, [scopeKey]);
+  }, [scopeIdentity]);
 
-  // Clear stale task list once Core confirms 0 open items and nothing is expanded.
+  // Clear stale task list and sticky refresh/error state once Core confirms 0 open items while collapsed.
   useEffect(() => {
     if (attentionOpenCount === 0 && !expanded && localRefresh === 0 && refreshKey === 0) {
       setTasks(null);
@@ -100,19 +102,27 @@ export function GoalTodoDock({
     if (!goalId || !shouldFetch) return;
     const controller = new AbortController();
     const gen = ++fetchGenRef.current;
-    const capturedScope = scopeKey;
+    const capturedScope = scopeIdentity;
     setLoading(true);
     setLoadError(null);
     void fetchGoalTasks(token, goalId, controller.signal, hostId)
       .then(result => {
         if (!mountedRef.current || controller.signal.aborted || fetchGenRef.current !== gen || scopeRef.current !== capturedScope) return;
+        const nextPlan = buildGoalSupervisionPlan(result, attentionOpenCount);
         setTasks(result);
         setLoadError(null);
+        if (attentionOpenCount === 0 && nextPlan.openCount === 0) {
+          setExpanded(false);
+          setLocalRefresh(0);
+        }
       })
       .catch(cause => {
         if (!mountedRef.current || controller.signal.aborted || fetchGenRef.current !== gen || scopeRef.current !== capturedScope) return;
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
         setLoadError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.todoDock.loadError'));
+        if (attentionOpenCount === 0) {
+          setLocalRefresh(0);
+        }
       })
       .finally(() => {
         if (mountedRef.current && fetchGenRef.current === gen && scopeRef.current === capturedScope) {
@@ -120,7 +130,7 @@ export function GoalTodoDock({
         }
       });
     return () => controller.abort();
-  }, [goalId, token, hostId, scopeKey, shouldFetch, attentionOpenCount, refreshKey, localRefresh]);
+  }, [goalId, token, hostId, scopeIdentity, shouldFetch, attentionOpenCount, refreshKey, localRefresh]);
 
   const plan = useMemo(
     () => buildGoalSupervisionPlan(tasks, attentionOpenCount),
@@ -137,14 +147,14 @@ export function GoalTodoDock({
 
   async function handleQuickResolve(item: GoalSupervisionItem) {
     if (!goalId || !canMutate || busy) return;
-    const isGate = isUserGateTask(item.task.taskClass);
-    const availableAgents = tasks?.registeredAgents ?? [];
+    const isGate = isNormalizedUserGateClass(item.task.taskClass);
+    const availableAgents = tasks ? knownAgents(tasks) : [];
     const agentId = defaultTodoActorAgent(item.task, availableAgents, tasks?.registeredAgents !== undefined);
     const controller = new AbortController();
     actionAbortRef.current?.abort();
     actionAbortRef.current = controller;
     const gen = ++actionGenRef.current;
-    const capturedScope = scopeKey;
+    const capturedScope = scopeIdentity;
     setBusyTodoId(item.task.id);
     setActionError(null);
     setNotice(null);
@@ -196,7 +206,7 @@ export function GoalTodoDock({
     const instruction = buildAutoSuperviseInstruction(plan, locale());
     if (!instruction) return;
     const gen = ++actionGenRef.current;
-    const capturedScope = scopeKey;
+    const capturedScope = scopeIdentity;
     const eligibleCount = plan.autoEligible.length;
     setSupervising(true);
     setActionError(null);
@@ -210,6 +220,7 @@ export function GoalTodoDock({
       onChanged?.();
     } catch (cause) {
       if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
+      if (cause instanceof DOMException && cause.name === 'AbortError') return;
       setActionError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.todoDock.superviseError'));
     } finally {
       if (mountedRef.current && actionGenRef.current === gen && scopeRef.current === capturedScope) {
@@ -287,7 +298,7 @@ export function GoalTodoDock({
               aria-busy={supervising}
               onClick={() => void handleAutoSupervise()}
             >
-              {supervising ? t('loopx.todoDock.supervising') : t('loopx.todoDock.superviseShort')}
+              {supervising ? t('loopx.todoDock.supervising') : t('loopx.todoDock.superviseShortCount', plan.autoEligible.length)}
             </button>
           )}
         </div>
@@ -316,12 +327,24 @@ export function GoalTodoDock({
         <div className="goal-todo-dock-body" data-testid="goal-todo-dock-checklist">
           {loading && !tasks ? (
             <p className="goal-todo-dock-empty" role="status">{t('common.loading')}</p>
+          ) : loadError && !tasks ? (
+            <div className="goal-todo-dock-load-error" data-testid="goal-todo-dock-load-error">
+              <p className="goal-todo-dock-empty">{t('loopx.todoDock.loadError')}</p>
+              <button
+                type="button"
+                className="goal-todo-dock-ghost"
+                data-testid="goal-todo-dock-retry-btn"
+                onClick={() => setLocalRefresh(n => n + 1)}
+              >
+                {t('common.retry')}
+              </button>
+            </div>
           ) : plan.items.length === 0 ? (
             <p className="goal-todo-dock-empty">{t('loopx.todoDock.emptyList')}</p>
           ) : (
             <ul className="goal-todo-dock-list">
               {plan.items.map(item => {
-                const isGate = isUserGateTask(item.task.taskClass);
+                const isGate = isNormalizedUserGateClass(item.task.taskClass);
                 const isHold = item.lane === 'hard_gate_hold';
                 const isRowBusy = busyTodoId === item.task.id;
                 return (
@@ -364,7 +387,7 @@ export function GoalTodoDock({
             </ul>
           )}
 
-          {plan.hiddenOpenCount > 0 && (
+          {!(loadError && !tasks) && plan.hiddenOpenCount > 0 && (
             <button
               type="button"
               className="goal-todo-dock-hidden-link"

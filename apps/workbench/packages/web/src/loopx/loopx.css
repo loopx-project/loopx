@@ -5309,14 +5309,28 @@ button.goal-distance-chip:hover {
 }
 
 .goal-todo-dock {
-  width: min(100%, var(--content-w, 48rem));
-  margin: 0 auto 8px;
+  width: min(var(--content-w, 48rem), calc(100% - 32px));
+  margin: 0 auto 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
   color: var(--text);
   overflow: hidden;
   min-width: 0;
+}
+.composer > .goal-todo-dock {
+  width: 100%;
+  margin: 0 auto 6px;
+}
+@media (min-width: 900px) {
+  .composer-slot > .goal-todo-dock {
+    width: min(var(--content-w, 48rem), calc(100% - 48px));
+    margin: 0 auto 8px;
+  }
+  .composer > .goal-todo-dock {
+    width: 100%;
+    margin: 0 auto 8px;
+  }
 }
 .goal-todo-dock.is-quiet-feedback {
   border-color: var(--border);
@@ -5503,6 +5517,13 @@ button.goal-distance-chip:hover {
   color: var(--muted);
   font-size: 12.5px;
 }
+.goal-todo-dock-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-inline-end: 10px;
+}
 .goal-todo-dock-list {
   list-style: none;
   margin: 0;
@@ -5629,9 +5650,13 @@ button.goal-distance-chip:hover {
 }
 
 @media (max-width: 640px) {
-  .goal-todo-dock {
-    width: calc(100% - 16px);
-    margin: 0 8px 6px;
+  .composer-slot > .goal-todo-dock {
+    width: min(var(--content-w, 48rem), calc(100% - 32px));
+    margin: 0 auto 6px;
+  }
+  .composer > .goal-todo-dock {
+    width: 100%;
+    margin: 0 auto 6px;
   }
   .goal-todo-dock-bar {
     gap: 6px;

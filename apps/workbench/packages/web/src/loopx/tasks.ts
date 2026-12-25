@@ -56,6 +56,7 @@ export interface Task {
   actionKind: string | null;
   taskDomain: string | null;
   decisionScope?: DecisionScope | null;
+  decisionScopeMalformed?: boolean;
   archived: boolean;
   updatedAt: string | null;
   completedAt: string | null;
@@ -213,6 +214,12 @@ function resumeTodoDependency(resumeWhen: string | null): string | null {
   return id || null;
 }
 
+function hasRawDecisionScope(raw: unknown): boolean {
+  if (raw === null || raw === undefined) return false;
+  if (typeof raw === 'string') return raw.trim().length > 0;
+  return true;
+}
+
 export function parseDecisionScope(raw: unknown): DecisionScope | null {
   if (typeof raw === 'string') {
     const parts = raw.trim().toLowerCase().split(':', 3);
@@ -255,6 +262,7 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const blocks = uniqueIds([...strList(r.blocks), ...successorTodoIds, unblocksTodoId]);
   const archiveState = str(r.archive_state);
   const decisionScope = parseDecisionScope(r.decision_scope);
+  const decisionScopeMalformed = !decisionScope && hasRawDecisionScope(r.decision_scope);
   return {
     id, role, state, priority, status: status ?? undefined,
     reviewMaterials: parseReviewMaterials(r.review_materials),
@@ -267,6 +275,7 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
     actionKind: str(r.action_kind),
     taskDomain: str(r.task_domain),
     ...(decisionScope ? { decisionScope } : {}),
+    ...(decisionScopeMalformed ? { decisionScopeMalformed: true } : {}),
     archived: archiveState !== null && archiveState !== 'active',
     updatedAt: str(r.updated_at),
     completedAt: str(r.completed_at),

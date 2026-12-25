@@ -489,3 +489,194 @@ test('App.tsx wires topbar detail badge with >0 visibility guard and 9+ cap', ()
   assert.match(appSource, /selectedBoundGoalUserTodoCount\s*>\s*0/);
   assert.match(appSource, /selectedBoundGoalUserTodoCount\s*>\s*9\s*\?\s*'9\+'\s*:\s*selectedBoundGoalUserTodoCount/);
 });
+
+test('parseDecisionScope preserves malformed marker and classifyUserTodoLane fails closed', () => {
+  const parsed = parseGoalTasks(statusPayloadFor([
+    {
+      todo_id: 'u-bad-str',
+      role: 'user',
+      title: 'Malformed string scope',
+      status: 'open',
+      task_class: 'user_action',
+      decision_scope: 'not-a-valid-scope',
+    },
+    {
+      todo_id: 'u-bad-obj',
+      role: 'user',
+      title: 'Partial object scope',
+      status: 'open',
+      task_class: 'user_action',
+      decision_scope: { kind: 'direction' },
+    },
+    {
+      todo_id: 'u-empty-str',
+      role: 'user',
+      title: 'Empty scope string',
+      status: 'open',
+      task_class: 'user_action',
+      decision_scope: '   ',
+    },
+    {
+      todo_id: 'u-future',
+      role: 'user',
+      title: 'Future unknown scope',
+      status: 'open',
+      task_class: 'user_action',
+      decision_scope: { kind: 'future_risk', granularity: 'action', scope_key: 'x' },
+    },
+  ]), 'goal-alpha');
+
+  assert.equal(parsed.user.tasks[0]?.decisionScopeMalformed, true);
+  assert.equal(parsed.user.tasks[1]?.decisionScopeMalformed, true);
+  assert.equal(parsed.user.tasks[2]?.decisionScopeMalformed, undefined);
+  assert.equal(classifyUserTodoLane(parsed.user.tasks[0]!), 'hard_gate_hold');
+  assert.equal(classifyUserTodoLane(parsed.user.tasks[1]!), 'hard_gate_hold');
+  assert.equal(classifyUserTodoLane(parsed.user.tasks[2]!), 'agent_supervise');
+  assert.equal(classifyUserTodoLane(parsed.user.tasks[3]!), 'hard_gate_hold');
+
+  // Non-allowlisted Core kinds fail closed to hard_gate_hold; only 'direction' is eligible.
+  for (const kind of ['production', 'public_claim', 'private_read', 'write_scope', 'resource', 'other', 'unknown_kind']) {
+    assert.equal(
+      classifyUserTodoLane(makeTask({
+        taskClass: 'user_action',
+        decisionScope: { kind, granularity: 'action', scopeKey: 'k' },
+      })),
+      'hard_gate_hold',
+      `decisionScope.kind=${kind} must fail closed`,
+    );
+  }
+  assert.equal(
+    classifyUserTodoLane(makeTask({
+      taskClass: 'user_action',
+      decisionScope: { kind: 'direction', granularity: 'goal', scopeKey: 'draft' },
+    })),
+    'agent_supervise',
+  );
+  // Uppercase / padded task_class normalizes cleanly.
+  assert.equal(classifyUserTodoLane(makeTask({ taskClass: '  USER_GATE  ' })), 'hard_gate_hold');
+  // Absent task_class falls back to typed action_kind matching Core user_gate.py hints.
+  for (const actionKind of ['owner_approval', 'credential_grant', 'private_read', 'production_deploy', 'public_claim_publish', 'submission_review']) {
+    assert.equal(
+      classifyUserTodoLane(makeTask({ taskClass: null, actionKind })),
+      'hard_gate_hold',
+      `actionKind=${actionKind} must hold when taskClass is absent`,
+    );
+  }
+  assert.equal(
+    classifyUserTodoLane(makeTask({ taskClass: null, actionKind: 'doc_polish' })),
+    'agent_supervise',
+  );
+});
+
+test('deferred and blocked user todos stay visible but are excluded from autoEligible, and blocking skips done targets', () => {
+  const openAuto = makeTask({ id: 'u-open', state: 'open', priority: 'P2' });
+  const deferredAuto = makeTask({ id: 'u-def', state: 'deferred', priority: 'P0' });
+  const blockedAuto = makeTask({ id: 'u-blk', state: 'blocked', priority: 'P1' });
+  const doneTargetBlock = makeTask({ id: 'u-done-blk', state: 'open', blocks: ['a-done'] });
+  const liveTargetBlock = makeTask({ id: 'u-live-blk', state: 'open', blocks: ['a-live'] });
+
+  const plan = buildGoalSupervisionPlan(makeGoalTasks(
+    [openAuto, deferredAuto, blockedAuto, doneTargetBlock, liveTargetBlock],
+    [
+      makeTask({ id: 'a-done', role: 'agent', state: 'done' }),
+      makeTask({ id: 'a-live', role: 'agent', state: 'open' }),
+    ],
+  ));
+
+  assert.equal(plan.items.length, 5);
+  assert.deepEqual(
+    plan.autoEligible.map(i => i.task.id).sort(),
+    ['u-done-blk', 'u-live-blk', 'u-open'],
+  );
+  assert.equal(plan.items.find(i => i.task.id === 'u-done-blk')?.blocking, false);
+  assert.equal(plan.items.find(i => i.task.id === 'u-live-blk')?.blocking, true);
+  assert.equal(isBlockingDownstream(makeTask({ id: 'u-closed', state: 'done', taskClass: 'user_gate' }), []), false);
+});
+
+test('GoalTodoDock resets state on token change, never leaks token, and handles loadError/superseded supervise honestly', async () => {
+  let failLoad = true;
+  globalThis.fetch = (async () => {
+    if (failLoad) return responseJson({ error: 'temporary outage' }, 503);
+    return responseJson(statusPayloadFor([
+      { todo_id: 'u-auto', role: 'user', title: 'Review draft', status: 'open', task_class: 'user_action' },
+      { todo_id: 'u-hold', role: 'user', title: 'Merge PR #9', status: 'open', task_class: 'user_gate' },
+    ], [], 4));
+  }) as typeof fetch;
+
+  const renderer = renderDock({
+    token: 'secret-token-a',
+    attentionOpenCount: 2,
+    canReply: true,
+    onAutoSupervise: async () => {
+      throw new DOMException('Auto-supervise request superseded', 'AbortError');
+    },
+  });
+  await flush();
+
+  // Token must never leak into rendered output.
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes('secret-token-a'));
+
+  // Expand while loadError && !tasks -> shows honest loadError + retry button, NOT emptyList or hiddenMore.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-expand-btn' }).props.onClick();
+    await tick();
+  });
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-load-error' }));
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-retry-btn' }));
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-todo-dock-hidden-link' }).length, 0);
+
+  // Switch token -> resets expanded + loadError and fetches with new scope.
+  failLoad = false;
+  await act(async () => {
+    renderer.update(React.createElement(GoalTodoDock, {
+      goalId: 'goal-alpha',
+      token: 'secret-token-b',
+      hostId: null,
+      attentionOpenCount: 4,
+      canReply: true,
+      onOpenTasks: () => undefined,
+      onAutoSupervise: async () => {
+        throw new DOMException('Auto-supervise request superseded', 'AbortError');
+      },
+      onChanged: () => undefined,
+    }));
+    await tick();
+  });
+  await flush();
+
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' }).props['data-expanded'], 'false');
+  const collapsedBtnText = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' }).children.join('');
+  assert.ok(collapsedBtnText.includes('(1)'), `expected collapsed CTA count (1), got ${collapsedBtnText}`);
+
+  // Clicking auto-supervise when superseded (AbortError) must NOT collapse or show fake success notice.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-expand-btn' }).props.onClick();
+    await tick();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-footer-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' }).props['data-expanded'], 'true');
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-todo-dock-feedback' }).length, 0);
+
+  // Attention drops to 0 and Core returns 0 -> dock recedes cleanly to null.
+  globalThis.fetch = (async () => responseJson(statusPayloadFor([], [], 0))) as typeof fetch;
+  await act(async () => {
+    renderer.update(React.createElement(GoalTodoDock, {
+      goalId: 'goal-alpha',
+      token: 'secret-token-b',
+      hostId: null,
+      attentionOpenCount: 0,
+      canReply: true,
+      onOpenTasks: () => undefined,
+      onChanged: () => undefined,
+    }));
+    await tick();
+  });
+  await flush();
+  assert.equal(renderer.toJSON(), null);
+
+  act(() => renderer.unmount());
+});

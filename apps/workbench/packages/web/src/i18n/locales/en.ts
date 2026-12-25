@@ -6170,6 +6170,7 @@ export const en: Messages = {
   'loopx.todoDock.view': "View",
   'loopx.todoDock.collapse': "Collapse",
   'loopx.todoDock.superviseShort': "Auto-supervise",
+  'loopx.todoDock.superviseShortCount': (count: number) => `Auto-supervise (${count})`,
   'loopx.todoDock.superviseAction': (count: number) => `Auto-supervise recommended (${count})`,
   'loopx.todoDock.supervising': "Sending…",
   'loopx.todoDock.approve': "Approve",

@@ -6162,6 +6162,7 @@ export const zh = {
   'loopx.todoDock.view': "查看",
   'loopx.todoDock.collapse': "收起",
   'loopx.todoDock.superviseShort': "一键督办",
+  'loopx.todoDock.superviseShortCount': (count: number) => `一键督办 (${count})`,
   'loopx.todoDock.superviseAction': (count: number) => `按推荐自动督办 (${count})`,
   'loopx.todoDock.supervising': "正在发送…",
   'loopx.todoDock.approve': "批准",
