@@ -6,6 +6,8 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from functools import partial
 import json
 from pathlib import Path
+import sys
+import time
 from typing import Any, Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
@@ -15,13 +17,14 @@ from ...control_plane.turn_driver.decision_capture import (
     RESULT_KIND_GUIDANCE,
     InvalidCorrectionFormat,
 )
-from ...file_lock import exclusive_file_lock
+from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
 from .steward_turn_common import (
     StewardTurnHostProtocol,
     as_dict,
     as_dict_list,
     as_mapping,
     as_optional_dict,
+    delivered_live_steer,
     native_steward_client_id,
     steward_monitor_for,
 )
@@ -52,6 +55,9 @@ _INTERNAL_CONTROL_PAYLOAD_MARKERS = (
 )
 
 
+_INBOX_LOCK_RETRY_DELAYS = (1.0, 2.0)
+
+
 def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
     """Reject raw or truncated LoopX/ManagedInbox control JSON from user-visible reply promotion."""
     text = raw_visible.strip()
@@ -78,14 +84,7 @@ def _resolve_live_steered_wait_answer(
     managed_answer: str,
 ) -> str:
     """Return a safe user-visible answer for a wait Turn only after a confirmed mid-turn steer."""
-    steer_checker = getattr(store, "has_delivered_live_steer", None)
-    live_steered = False
-    if callable(steer_checker):
-        try:
-            live_steered = bool(steer_checker(session_id, turn_id))
-        except (OSError, ValueError):
-            live_steered = False
-    if not live_steered:
+    if not delivered_live_steer(store, session_id, turn_id):
         return ""
     if built.get("classification") == "no_typed_host_result":
         raw_visible = str(response.get("message") or "").strip()
@@ -722,8 +721,10 @@ def execute_steward_turn(
                 preferences = {}
             progressive = preferences.get("mode") == "on"
             compare = preferences.get("delta_delivery") == "auto"
+        from ...cli_commands.context_machine import OpeningRetention
+
+        retention = OpeningRetention()
         if file_session:
-            from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
             from ...control_plane.turn_driver.session_context import (
                 managed_session_inbox_delivery, managed_session_model_delivery,
             )
@@ -734,7 +735,7 @@ def execute_steward_turn(
                 identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation, goal_instance_id=actor.get("goal_instance_id"),
-                prune_root=maybe_prune_for_capture_location,
+                retain_capture=retention.retain,
             )
             if compare:
                 deliver_model_input = managed_session_model_delivery(**delivery_scope)
@@ -764,24 +765,53 @@ def execute_steward_turn(
                        "and report existing results when already complete.")
         receiver = None
         if local_inbox:
-            receiver = ManagedInbox(session_id if local_session and progressive else None)
-
-            try:
-                prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
-                                             runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
-                                             bulk_context_reader=local_session and isinstance(adapter, CodexAppServerAdapter) and
-                                                 getattr(adapter.session, "bulk_context_reader", False) is True,
-                                             prepare_context=prepare_inbox, receiver=receiver,
-                                             work_turn_key=(native_request.get("turn_key")
-                                                 if managed_todo_execution and not observation_only else None))
-            except (OSError, RuntimeError, ValueError):
-                # A read may already have recorded delivery. Don't retry an uncertain receipt.
-                note = "The required Inbox read is incomplete. Check the original receipts before retrying this Turn."
-                stopped = as_dict(build_result(native_request, {
-                    "result_kind": "wait", "classification": "manager_context_unreadable", "next_action": note,
-                }))
-                stop_answers[(stopped["turn_key"], "wait")] = (note, False)
-                return stopped
+            inbox_retry_delays = iter(_INBOX_LOCK_RETRY_DELAYS)
+            while True:
+                receiver = ManagedInbox(session_id if local_session and progressive else None)
+                try:
+                    prompt += managed_inbox_read(
+                        actor=actor, authority=authority, registry_path=registry_path,
+                        runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
+                        bulk_context_reader=local_session and isinstance(adapter, CodexAppServerAdapter) and
+                            getattr(adapter.session, "bulk_context_reader", False) is True,
+                        prepare_context=prepare_inbox, receiver=receiver, capture=retention.capture,
+                        work_turn_key=(native_request.get("turn_key")
+                            if managed_todo_execution and not observation_only else None),
+                    )
+                    break
+                except LockAcquireTimeoutError as exc:
+                    delay = next(inbox_retry_delays, None) if receiver.deferred_supply else None
+                    if delay is not None:
+                        time.sleep(delay)
+                        continue
+                    print(
+                        f"Managed Inbox read timed out waiting for Goal lock "
+                        f"(goal={actor.get('goal_id')}, agent={actor.get('agent_id')}, error={type(exc).__name__})",
+                        file=sys.stderr,
+                    )
+                    note = (
+                        "The required Inbox read timed out waiting for the Goal lock. "
+                        "Retry this Turn once concurrent Goal activity settles."
+                    )
+                    stopped = as_dict(build_result(native_request, {
+                        "result_kind": "wait", "classification": "manager_context_unreadable", "next_action": note,
+                    }))
+                    stop_answers[(stopped["turn_key"], "wait")] = (note, False)
+                    return stopped
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(
+                        f"Managed Inbox read failed "
+                        f"(goal={actor.get('goal_id')}, agent={actor.get('agent_id')}, error={type(exc).__name__})",
+                        file=sys.stderr,
+                    )
+                    # A read may already have recorded delivery. Don't retry an uncertain receipt.
+                    note = "The required Inbox read is incomplete. Check the original receipts before retrying this Turn."
+                    stopped = as_dict(build_result(native_request, {
+                        "result_kind": "wait", "classification": "manager_context_unreadable", "next_action": note,
+                    }))
+                    stop_answers[(stopped["turn_key"], "wait")] = (note, False)
+                    return stopped
+        retention.submit()
         from ...cli_commands.lark_inbox import capture_material_review_work_lane
         from ...control_plane.turn_driver.command_validation import MATERIAL_REVIEW_WORK_LANE_REMINDER
 
@@ -953,21 +983,23 @@ def execute_steward_turn(
             key = str(built["turn_key"])
             receiver.propose(str(response.get("message") or ""), key)
             receivers[key] = receiver
+            # Keep private decisions and read confirmations bound to the original reply.
+            may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
+                           and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
             managed_answer = str(built.get("summary") or "")
-        # An OAR transport cannot enforce this sandbox. Private Inbox decisions
-        # belong to the original reply and must not be reformatted.
+        # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
             and not adapter.uses_oar_backend
             and not report_work
             and not observation_only
-            and not (receiver is not None and receiver.has_offers)
             and may_correct
         ):
             last_run_remediation_state.update(
                 {
                     "remaining": MAX_HOST_RESULT_CORRECTIONS,
+                    "inbox_review": built["turn_key"] in receivers,
                     "turn_key": built["turn_key"],
                     "authority": authority,
                     "dispatch_governance": dispatch_governance,
@@ -1060,6 +1092,11 @@ def execute_steward_turn(
             expected_turn_key=str(native_request.get("turn_key") or ""),
             allow_completion=allow_completion,
         )
+        if last_run_remediation_state["inbox_review"]:
+            # No correction can acknowledge delivery or propose Inbox actions.
+            receivers.pop(str(native_request["turn_key"]), None)
+            if raw_kind != "replan_required":
+                return None
         if raw_kind is None:
             return None
         built, _ = _finalize_candidate_and_build_result(

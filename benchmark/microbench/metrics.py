@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import re
 import time
+from typing import Any
 
 from benchmark.runtime.session_observation import (
     CodexSessionObservationError,
@@ -29,6 +30,7 @@ from loopx.control_plane.turn_driver.epoch_prefetch import (
     count_verifiable_tokens,
 )
 
+CONTEXT_PROTOCOL = "microbench_context_behavior_v1"
 MICROBENCH_RECEIPT_SCHEMA_VERSION = "loopx_microbench_receipt_v0"
 MICROBENCH_DIFF_SCHEMA_VERSION = "loopx_microbench_differential_v0"
 
@@ -137,8 +139,23 @@ class EfficiencyMetrics:
     occupancy_measurement_kind: str = "unknown"
     occupancy_window_source: str | None = None
 
+    @property
+    def replay_input_tokens(self) -> int | None:
+        if self.occupancy_measurement_kind == "offline_context_replay_v1" and self.per_turn_context_tokens:
+            return sum(self.per_turn_context_tokens)
+        return None
+
+    @property
+    def uncached_input_tokens(self) -> int | None:
+        if self.prompt_tokens is None or self.cached_tokens is None:
+            return None
+        if 0 <= self.cached_tokens <= self.prompt_tokens:
+            return self.prompt_tokens - self.cached_tokens
+        return None
+
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
+        payload.update(replay_input_tokens=self.replay_input_tokens, uncached_input_tokens=self.uncached_input_tokens)
         per_turn = payload.get("per_turn_context_tokens")
         if isinstance(per_turn, tuple):
             payload["per_turn_context_tokens"] = list(per_turn)
@@ -156,6 +173,24 @@ def measure_text_tokens(
         return None, None
     tokens, metadata = counted
     return tokens, dict(metadata)
+
+
+def replay_context(*sessions: Sequence[object]) -> dict[str, Any]:
+    """Replay retained tool responses at each read. A new session resets the prefix."""
+    samples: list[int] = []
+    for session in sessions:
+        prefix: list[str] = []
+        for reply in session:
+            prefix.append(reply if isinstance(reply, str) else json.dumps(
+                reply, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ))
+            tokens, _ = measure_text_tokens("\n".join(prefix))
+            if tokens is None:
+                return compute_occupancy_summary(per_turn_context_tokens=None)
+            samples.append(tokens)
+    return compute_occupancy_summary(
+        per_turn_context_tokens=samples, occupancy_measurement_kind="offline_context_replay_v1",
+    )
 
 
 def _valid_counter_map(raw: object) -> dict[str, int] | None:
@@ -747,6 +782,8 @@ def compare_base_vs_head_efficiency(
         | _incomplete_metrics_from_coverage(head_telemetry_coverage)
     )
     excluded_set = set(excluded_partial)
+    if excluded_set.intersection({"prompt_tokens", "cached_tokens"}):
+        excluded_set.add("uncached_input_tokens")
     if "prompt_tokens" in excluded_set:
         excluded_set.update(
             {
@@ -760,6 +797,8 @@ def compare_base_vs_head_efficiency(
     pct_changes: dict[str, float | None] = {}
     for field_name in (
         "wire_bytes",
+        "replay_input_tokens",
+        "uncached_input_tokens",
         "prompt_tokens",
         "cached_tokens",
         "completion_tokens",

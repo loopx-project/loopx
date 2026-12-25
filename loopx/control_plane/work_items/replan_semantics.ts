@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { CAPABILITY_DISCOVERY_GUIDANCE } from "../capabilities/goal_capability_organization.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import lifecycle from "../goal_vision_lifecycle.json" with {type: "json"};
 import { jsonObject, optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import { AUTONOMOUS_VISION_CHANGE_RULE, GOAL_VISION_DURABLE_FIELDS, VISION_TODO_DELTA_ENTRY_LIMIT, visionAuthoringContract } from "../goals/vision_checkpoint.ts";
@@ -131,6 +132,33 @@ export function readDelegationReviewFrontierRevision(kind: unknown, value: unkno
   const revision = Number(value.slice(65));
   return Number.isSafeInteger(revision) ? value : null;
 }
+
+function delegationVersions(value: unknown): Map<string, number> | null {
+  const versions = new Map<string, number>();
+  for (const item of Array.isArray(value) ? value : [value]) {
+    const key = readDelegationReviewFrontierRevision(INCOMING_DELEGATION_REVIEW_KIND, item);
+    if (!key) return null;
+    const [id, revision] = key.split(":");
+    if (versions.has(id)) return null;
+    versions.set(id, Number(revision));
+  }
+  return versions.size ? versions : null;
+}
+
+/** Only an addition or a higher revision can reopen review. A null prior
+ * records no outstanding request. Missing evidence is not that observation. */
+export function newDelegationReview(prior: unknown, pending: unknown): boolean {
+  const next = delegationVersions(pending);
+  if (!next) return false;
+  if (prior === null) return true;
+  const previous = delegationVersions(prior);
+  if (!previous) return false;
+  for (const [id, revision] of next) {
+    if (revision > (previous.get(id) ?? 0)) return true;
+  }
+  return false;
+}
+
 export const AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID = "autonomous_replan_default_v0";
 export const AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION =
   "stop only the affected path when required access, destructive git, production actions, " +
@@ -218,11 +246,16 @@ export function parseDelegationReviewCheckpoints(value: unknown): JsonObject[] |
   if (typeof value !== "string" || value.length > 240) return null;
   const checkpoints: JsonObject[] = [];
   const kinds = new Set<string>();
+  let hasVision = false;
   for (const entry of value.split(",")) {
     const separator = entry.indexOf(":");
     const kind = separator === -1 ? entry : entry.slice(0, separator);
     const revision = separator === -1 ? null : entry.slice(separator + 1);
-    const vision = kind === "vision_acceptance_gap" && revision === null;
+    // The first checkpoint and a later gap carry different obligations.
+    // Preserve the admitted kind even when the writeback fills the gap.
+    const vision = kind === "vision_acceptance_gap" || kind === "vision_checkpoint_missing";
+    if (vision && (hasVision || revision !== null)) return null;
+    if (vision) hasVision = true;
     const outcome = kind === "goal_outcome_uncovered" && revision !== null && BARE_SHA256_PATTERN.test(revision);
     const delegation = readDelegationReviewFrontierRevision(kind, revision) !== null;
     if (!(vision || outcome || delegation) || kinds.has(kind)) return null;
@@ -230,7 +263,7 @@ export function parseDelegationReviewCheckpoints(value: unknown): JsonObject[] |
     checkpoints.push({kind, ...(revision === null ? {} : {frontier_revision: revision})});
   }
   if (!kinds.has(INCOMING_DELEGATION_REVIEW_KIND)) return null;
-  return kinds.size === 1 || kinds.has("vision_acceptance_gap") ? checkpoints : null;
+  return kinds.size === 1 || hasVision ? checkpoints : null;
 }
 
 export function parseReceiptReviewCheckpoints(kind: unknown, value: unknown): JsonObject[] | null {
@@ -750,6 +783,11 @@ function writebackProjection(required: SemanticOutcome[], externalReview: boolea
     required.includes("new_runnable_successor") ? {rule: AUTONOMOUS_VISION_CHANGE_RULE} : {}};
 }
 
+/** A named Vision belongs to one lane even when Todo lineage or timestamps coincide. */
+export function visionGapMatchesAgent(gap: JsonObject, agent: unknown): boolean {
+  return gap.agent_id == null || (typeof gap.agent_id === "string" && !!gap.agent_id.trim() && gap.agent_id === agent);
+}
+
 function isProseOnlyAsNeededVisionGap(gap: JsonObject): boolean {
   if (gap.kind !== "vision_acceptance_gap") return false;
   if (gap.advancement_policy !== "as_needed") return false;
@@ -796,6 +834,7 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
   const formalObligation = typeof delta.obligation_id === "string" && /^replan-[a-f0-9]{16}$/.test(delta.obligation_id);
   const acceptanceGaps = request.acceptance_gaps.map(object);
   const gaps = acceptanceGaps.map(gap => {
+    if (gap.kind === "vision_acceptance_gap" && !visionGapMatchesAgent(gap, ack.agent_id)) return false;
     // The owning state removes these duties after objective adoption or a
     // successor Vision. The ACK closing a stage can have the very timestamp
     // that opens its successor duty.
@@ -857,6 +896,7 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
         (gap.advancement_policy == null || gap.advancement_policy === "as_needed"))) {
     return result;
   }
+  // Scheduling a lane-specific recheck also requires exact identity on legacy rows.
   if (acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
       gap.source === "latest_agent_vision" && gap.agent_id !== ack.agent_id)) {
     return {...result, acknowledged: false};
@@ -945,9 +985,10 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const context = object(obligation.replan_context);
   const follow = object(context.decision_followthrough);
   const prior = object(follow.periodic_retention);
-  const priorIds = triggerKinds(obligation).includes("periodic_review_due") ? strings(prior.todo_ids) : [];
+  const kinds = triggerKinds(obligation);
+  const priorIds = kinds.includes("periodic_review_due") ? strings(prior.todo_ids) : [];
   const retentionRule = "Before retaining the same work again, compare closeout, a bounded next step and other runnable work. " +
-    "Use stride_decision.previous_review to cite subsequent work on the retained Todo when available. " +
+    "In stride_decision.previous_review cite subsequent work on the same bound Todo when available. Sibling evidence alone is insufficient. " +
     "Keep missing results unknown. Continuing with evidence is allowed.";
   if (request.operation === "requirements") {
     const strideControl = strideControlContract(object(obligation.replan_context), obligation.obligation_id);
@@ -1006,12 +1047,14 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const path = object(vision.path_delta);
   const [strideDecision] = normalizeStrideDecision(vision.stride_decision);
   const hasMetaGoal = strideDecision?.meta_goal != null;
-  const selectedComparison = object(strideDecision?.explore_review).selected_candidate != null;
+  const explore = object(strideDecision?.explore_review);
+  const selectedComparison = explore.selected_candidate != null;
   const choice = periodicReviewChoice(vision.periodic_review);
   const retained = request.bound_work_todo_id;
   if (choice && (!onlyPeriodic(obligation) || typeof retained !== "string" || !retained ||
       choice.reference_obligation_id !== obligation.obligation_id ||
-      choice.reference_context_id !== context.context_id)) {
+      typeof context.context_id !== "string" || !context.context_id ||
+      (strideDecision && choice.reference_context_id !== strideDecision.reference_context_id))) {
     throw new EffectRuntimeRequestError("periodic_review requires the current periodic-only Todo guard and review context");
   }
   const continueWork = choice?.review === false;
@@ -1024,13 +1067,14 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     (FRESH_PATH_DISPOSITIONS.has(pathOutcome) || pathOutcome === "stop") && strings(path.evidence_refs).length);
   // Vision prepare supplies the canonical lifecycle state. Re-closing a stage
   // can finish its original review, but cannot by itself establish its successor.
-  const repeatsClosedStage = vision.state === "vision_closed" && triggerKinds(obligation).includes("vision_successor_required");
+  const repeatsClosedStage = vision.state === lifecycle.stage_closed_state &&
+    kinds.includes("vision_successor_required");
   const freshPath = !repeatsClosedStage && evidenceLinkedPath && FRESH_PATH_DISPOSITIONS.has(pathOutcome);
   // Only cadence and long-chain reviews rely on retaining useful work.
   // A proposed delta cannot override a known empty lane. Blocked-backlog
   // reviews and evidence-driven replans keep their own settlement rules.
   const emptyAdvancementFrontier = freshPath && request.open_runnable_advancement_count === 0 &&
-    triggerKinds(obligation).some(kind => kind === "periodic_review_due" || kind === "long_todo_chain");
+    kinds.some(kind => kind === "periodic_review_due" || kind === "long_todo_chain");
   const runnableCount = request.open_runnable_advancement_count;
   if (continueWork && (strideDecision || !freshPath || request.runnable_bound_todo_id !== retained ||
       typeof runnableCount !== "number" || !Number.isSafeInteger(runnableCount) || runnableCount < 1 ||
@@ -1038,10 +1082,20 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       !strings(vision.todo_delta).includes("retain:" + retained))) {
     throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
   }
+  // Establish the first required baseline against the current evidence. Existing
+  // Vision reviews retain their admitted obligation across shared-pool changes.
+  const initialVision = freshPath && typeof context.context_id === "string" &&
+    kinds.includes("required_agent_vision_missing");
+  const requiresCurrentContext = requiredStrideReview || selectedComparison || hasMetaGoal || initialVision;
+  // A refinement can change the basis during this very writeback. Both
+  // periodic choices need the same current facts, even without a stride.
+  const reviewedContext = choice?.reference_context_id ??
+    (requiresCurrentContext ? strideDecision?.reference_context_id : undefined);
+  const reviewContextChanged = reviewedContext !== undefined && reviewedContext !== context.context_id;
   // Missing provenance is a recoverable review decision, not malformed input.
-  const previous = object(object(context.decision_followthrough).previous_decision);
+  const previous = object(follow.previous_decision);
   const replay = object(request.stride_review_evidence);
-  const unsupportedRepeat = continueWork && previous.todo_id === retained &&
+  const unsupportedRepeat = continueWork && !reviewContextChanged && previous.todo_id === retained &&
     ["continue", "no_change"].includes(String(object(previous.path_delta).outcome)) &&
     (replay.previous_decision_ref !== previous.evidence_ref || replay.continuation_todo_id !== retained ||
      typeof replay.evidence_ref !== "string" || !strings(path.evidence_refs).includes(replay.evidence_ref));
@@ -1051,16 +1105,26 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);
   const staleStride = !!strideDecision &&
     strideDecision.reference_obligation_id !== obligation.obligation_id;
-  const reviewContextChanged = !!strideDecision
-    && (requiredStrideReview || selectedComparison || hasMetaGoal) && strideDecision.reference_context_id !== context.context_id;
-  const observed = strings(prior.observed_todo_ids).filter(id => repeatedIds.includes(id));
+  // A review of the same binding must account for its own followthrough.
+  // Adding plan entries cannot transfer that duty to another retained Todo.
+  // Explicit route changes and reviews without a work binding keep plan scope.
+  const continuingTodo = !continueWork && typeof retained === "string" && retained === previous.todo_id &&
+    ["continue", "no_change"].includes(pathOutcome) && priorIds.includes(retained) ? retained : null;
+  const observed = strings(prior.observed_todo_ids)
+    .filter(id => continuingTodo ? id === continuingTodo : repeatedIds.includes(id));
   const repeatWithoutReview = (continueWork && repeatedIds.length > 0) ||
     (observed.length > 0 && !citesRetainedWork(observed, follow, strideDecision, request.stride_review_evidence));
-  const reviewMismatch = strideDecision
-    ? reviewContextChanged
-      ? "Stride decision references a different review context. Read the returned context_recovery before retrying the original writeback."
-      : strideReviewMismatch(strideDecision, context, request.stride_review_evidence, vision.todo_delta)
-    : null;
+  // Delegation intake keeps its admitted obligation across shared-pool
+  // changes. Check references against exactly one page, never their union.
+  const admission = object(context.explore_admission_basis);
+  const replayAdmission = !requiresCurrentContext && kinds.includes(INCOMING_DELEGATION_REVIEW_KIND) &&
+    !explore.result_pages && admission.revision && explore.revision === admission.revision &&
+    explore.revision !== object(context.explore_basis).revision;
+  const reviewMismatch = reviewContextChanged
+    ? (choice ? "periodic_review" : "Stride decision") +
+      " references a different review context. Read the returned context_recovery before retrying the original writeback."
+    : strideDecision ? strideReviewMismatch(strideDecision, replayAdmission ? {...context, explore_basis: admission} : context,
+        request.stride_review_evidence, vision.todo_delta, continuingTodo) : null;
   let outcomes = strings(observation.delta_kinds);
   if (outcomes.some(value => (CAPABILITY_OUTCOMES as readonly string[]).includes(value))) {
     throw new EffectRuntimeRequestError("capability evidence must be qualified by its owning capability, not generic progress");
@@ -1093,7 +1157,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   }
   const satisfying = repeatWithoutReview || inconsistentTerminal || ((requiredStrideReview || hasMetaGoal) && (missingStride || missingStridePath || staleStride || reviewMismatch))
     || (selectedComparison && (staleStride || reviewMismatch))
-    || unsupportedRepeat
+    || unsupportedRepeat || (choice && reviewContextChanged)
     ? [] : outcomes.filter(outcome => required.includes(outcome as SemanticOutcome));
   const emptyFrontierRefused = emptyAdvancementFrontier && !satisfying.length && !inconsistentTerminal;
   const replayRefused = (replayed || knownBlocker) && !satisfying.length && !inconsistentTerminal;
@@ -1108,7 +1172,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     // guard, change its Turn/Todo binding, or retry an unchanged proposal.
     ...(reviewContextChanged && !staleStride && !missingStride && !missingStridePath && !satisfying.length ? {
       context_recovery: {
-        received_context_id: strideDecision!.reference_context_id,
+        received_context_id: reviewedContext,
         replan_context: structuredClone(context),
         stride_control: strideControlContract(context, obligation.obligation_id),
         instruction: "The exact current review basis is available for progressive reading. Read the applicable Goal, acceptance, constraints, " +

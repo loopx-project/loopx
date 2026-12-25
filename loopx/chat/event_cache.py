@@ -34,10 +34,25 @@ def _durable_by_append_id(rows: EventRows) -> dict[str, dict[str, Any]]:
 
 def _preserve_native_preparation(turn: dict[str, Any]) -> bool:
     """Unstarted native failures need their original event sequence for recovery."""
+    if turn.get("delta_count"):
+        return False
+    request = turn.get("loopx_request")
+    if (
+        turn.get("status") == "failed"
+        and turn.get("origin") == "native_loopx"
+        and turn.get("response") is None
+        and not turn.get("upstream_turn_id")
+        and isinstance(request, dict)
+        and request.get("work_kind") == "monitor"
+    ):
+        return True
     response = turn.get("response")
     native = response.get("native_loopx") if isinstance(response, dict) else None
-    return (isinstance(native, dict) and native.get("ok") is False
-            and not turn.get("upstream_turn_id") and not turn.get("delta_count"))
+    if not isinstance(native, dict) or native.get("ok") is not False:
+        return False
+    # Chat assigns a launch ID before OAR accepts the input. Recovery needs
+    # the original phases to distinguish a refusal from prior tool activity.
+    return not turn.get("upstream_turn_id") or native.get("error_code") == "input_too_large"
 
 
 def _compacted_rows(rows: EventRows, replay_only: set[str], terminal: set[str]) -> EventRows:

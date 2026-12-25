@@ -36,6 +36,7 @@ import {
   normalizeIdempotencyKey,
   normalizeTtl,
 } from "../work_items/task_lease_acquire.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
 export const COORDINATION_TODO_CLAIM_RESULT_SCHEMA =
   "loopx_coordination_todo_claim_result_v0";
@@ -388,8 +389,8 @@ function activeLeaseForOwner(
     return false;
   }
   if (leaseOwner !== owner) return false;
-  const expiresAt = new Date(lease.expires_at);
-  return !Number.isNaN(expiresAt.valueOf()) && expiresAt.valueOf() > now.valueOf();
+  const expiresAt = parseIsoTimestamp(lease.expires_at);
+  return expiresAt !== null && expiresAt.valueOf() > now.valueOf();
 }
 
 /**

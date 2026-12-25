@@ -408,7 +408,7 @@ class StewardObservationAdapter:
 
 
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
-    "resume_failed", "runtime_unavailable", "model_auth_unavailable",
+    "resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted",
 })
 _PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES = (
     "the native steward operation was not committed: coordination_operation_identity_mismatch:",
@@ -551,6 +551,7 @@ def resolve_advancement_attempt_id(
     now: float | None = None,
     cache: dict[str, Mapping[str, object] | None],
     controller: StewardControllerProtocol | None = None,
+    recheck: Callable[[str, Mapping[str, object]], bool] | None = None,
 ) -> str | None:
     from .steward_turn import native_steward_client_id
 
@@ -584,11 +585,18 @@ def resolve_advancement_attempt_id(
     )
     if retry_existing is None:
         return retry_token
-    if _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now):
+    deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)
+    response = retry_existing.get("response")
+    result = response.get("native_loopx") if isinstance(response, Mapping) else None
+    if deferred or (isinstance(result, Mapping) and result.get("error_code") == "action_selection_required"):
         retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
         found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
-        if found is None and reconciled(retry_token, retry_existing):
-            return retry_admission_token
+        if found is None:
+            # The selector may have saved an observation. Only managed
+            # admission can distinguish that from a delivery effect.
+            check = reconciled if deferred else recheck
+            if check and check(retry_token, retry_existing):
+                return retry_admission_token
     return None
 
 
@@ -640,8 +648,10 @@ def latest_advancement_attempt(
     actor: Mapping[str, object],
     operation: str,
     cache: dict[str, Mapping[str, object] | None],
+    *,
+    index: object | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
-    """Return the latest persisted attempt (including numbered .quota-retry.N) for one slot."""
+    """Return the latest persisted attempt (including .precommit-retry and .quota-retry.N) for one slot."""
     from .steward_turn import native_steward_client_id
 
     latest_quota: tuple[str, Mapping[str, object]] | None = None
@@ -653,9 +663,15 @@ def latest_advancement_attempt(
         latest_quota = (token, turn)
     if latest_quota is not None:
         return latest_quota
+    indexed_progress = getattr(index, "progress", None)
     for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):
         token = operation + suffix
-        turn = cache.get(token)
+        if not suffix or (isinstance(indexed_progress, Mapping) and ("managed." + token) not in indexed_progress):
+            turn = cache.get(token)
+        else:
+            expected_client = native_steward_client_id(actor, token)
+            found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+            turn = found if (found is not None and found.get("client_turn_id") == expected_client) else None
         if turn is not None:
             return token, turn
     return None
@@ -719,12 +735,7 @@ def is_terminal_rearmable_followup_todo(
 
 
 _GOVERNANCE_TASK_CONTEXT_KEYS = frozenset({
-    "goal_id",
-    "agent_identity",
-    "execution_profile",
-    "task_scope",
-    "mode",
-    "state",
+    "goal_id", "agent_identity", "execution_profile", "task_scope", "mode", "state",
 })
 
 

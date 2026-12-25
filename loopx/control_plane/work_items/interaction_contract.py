@@ -829,6 +829,7 @@ def _interaction_reads_and_arbitration(
         "goal_id": payload.get("goal_id"),
         "goal_state_file": payload.get("goal_state_file"),
         "goal_acceptance_checks_present": configured_checks(acceptance) is not None,
+        "goal_acceptance_tree_present": bool(acceptance.get("acceptance_tree")),
         "goal_outcomes_present": bool(acceptance.get("outcome_requirements")),
         "goal_objective_present": bool(acceptance.get("goal_objective")),
         "selected_todo": {"todo_id": selected.get("todo_id")},
