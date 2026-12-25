@@ -64,7 +64,13 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    duplicate state machine, or
    indefinite dual-language Strangler-Fig fallback (cut over cleanly and delete
    superseded code in the same slice; stable domain providers and transport
-   adapters may stay Python with a placement rationale).
+   adapters may stay Python with a placement rationale). Across language
+   boundaries, never add parallel Python↔TS `batch` wire protocols, hand-written
+   wire allowlist/field-pruning shims, ad-hoc read-path caches/privilege bypasses,
+   or hand-rolled parsers (e.g. `.git`/lexers) around an existing canonical owner;
+   move loops to one owner side or reuse the single existing transport and delete
+   any superseded crossing in the same slice
+   ([optimization](docs/development/testing-and-quality.md#roadmap-aligned-optimization)).
 7. **Pre-work authority & in-flight PR dedup + slice budget:** Before writing
    code, search existing canonical owners (`loop_controller.ts`,
    `host_harness_capabilities.ts`, `turn_envelope.ts`, capability/package owners)
