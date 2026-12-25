@@ -1104,7 +1104,7 @@ test('approval degradation keeps the command summary visible exactly once with a
   }
 });
 
-test('approval cards preserve every option beyond six in buttons and the reply guide', () => {
+test('approval cards offer only the shared first-six choices and keep the reply guide aligned', () => {
   const options = Array.from({ length: 8 }, (_, idx) => ({
     optionId: `opt-${idx + 1}`,
     name: `Choice ${idx + 1}`,
@@ -1121,13 +1121,15 @@ test('approval cards preserve every option beyond six in buttons and the reply g
   assert.equal(fitsFeishuCardBudget(card.card), true, `eight-option approval must fit: ${cardByteLength(card.card)} bytes`);
   assert.deepEqual(
     collectCallbackValues(card.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
-    options.map(option => option.optionId).sort(),
-    'no valid approval choice beyond six may be dropped from the buttons',
+    options.slice(0, 6).map(option => option.optionId).sort(),
+    'the card offers exactly the six approval choices that callback validation accepts',
   );
-  for (const option of options) {
+  for (const option of options.slice(0, 6)) {
     assert.ok(card.cardJson.includes(option.name), `option ${option.name} must render in the card`);
     assert.ok(card.fallbackMarkdown.includes(`${option.optionId.slice(-1)}. ${option.name}`), `option ${option.optionId} must appear in the fallback reply guide`);
   }
+  assert.equal(card.cardJson.includes('Choice 7'), false, 'choices beyond six are not offered as dead buttons');
+  assert.equal(card.fallbackMarkdown.includes('Choice 7'), false, 'the reply guide only lists offered choices');
 });
 
 test('renderMarkdownElements keeps 4-space-indented code blocks and setext headings as Markdown', () => {
@@ -1269,9 +1271,15 @@ test('a 500-option card returns a valid minimal fallback instead of an oversize 
     })),
   });
   assert.equal(fitsFeishuCardBudget(approval.card), true, `500-option approval must fit: ${cardByteLength(approval.card)} bytes, ${countCardComponents(approval.card.body.elements)} components`);
-  assert.equal(approval.tier, 3);
-  // The textual fallback still surfaces every option so the user can answer by reply.
-  assert.ok(approval.fallbackMarkdown.includes('500. Choice 499'), 'the fallback reply guide lists all 500 choices');
+  // The shared approvalCardOptions cap keeps the card at the full tier with the six
+  // choices callback validation accepts, instead of an oversize payload.
+  assert.equal(approval.tier, 0);
+  assert.deepEqual(
+    collectCallbackValues(approval.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt),
+    Array.from({ length: 6 }, (_, idx) => `a-${idx}`),
+  );
+  assert.ok(approval.fallbackMarkdown.includes('6. Choice 5'), 'the reply guide lists the offered choices');
+  assert.equal(approval.fallbackMarkdown.includes('Choice 6'), false, 'unoffered choices are not listed in the reply guide');
 });
 
 test('oversize option lists keep the cancel and open-in-LoopX actions in the minimal fallback', () => {
