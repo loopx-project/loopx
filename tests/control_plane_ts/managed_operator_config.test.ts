@@ -406,3 +406,100 @@ test("stride readback reflects explicit Goal execution_profile cadence precedenc
   const refresh = missingOutcomeEval.checkpoint_context_refresh as Record<string, unknown>;
   assert.equal(refresh.preserved_best_artifact, null);
 });
+
+test("evaluateStagnationSelectiveReset counts replan_required outcome_gap while preserving progressing and untyped replan semantics", () => {
+  // 1. First replan_required + outcome_gap opens troubleshooting/retrieval gate without refreshing yet.
+  const firstGap = evaluateStagnationSelectiveReset({
+    enabled: true,
+    no_progress_turn_threshold: 2,
+    recent_turns: [
+      {
+        turn_id: "t_replan_gap_1",
+        todo_id: "todo_rg",
+        result_kind: "replan_required",
+        delivery_outcome: "outcome_gap",
+        validation_passed: true,
+        summary: "Blocked on external prerequisite",
+      },
+    ],
+  });
+  assert.equal(firstGap.consecutive_no_progress_turns, 1);
+  assert.equal(firstGap.troubleshooting_active, true);
+  assert.equal(firstGap.should_refresh_prefix, false);
+
+  // 2. Two consecutive replan_required + outcome_gap turns trigger selective refresh and never promote gap as best artifact.
+  const twoGaps = evaluateStagnationSelectiveReset({
+    enabled: true,
+    no_progress_turn_threshold: 2,
+    recent_turns: [
+      {
+        turn_id: "t_replan_gap_1",
+        todo_id: "todo_rg",
+        result_kind: "replan_required",
+        delivery_outcome: "outcome_gap",
+        validation_passed: true,
+        summary: "Blocked on external prerequisite 1",
+      },
+      {
+        turn_id: "t_replan_gap_2",
+        todo_id: "todo_rg",
+        result_kind: "replan_required",
+        delivery_outcome: "outcome_gap",
+        validation_passed: true,
+        summary: "Blocked on external prerequisite 2",
+      },
+    ],
+  });
+  assert.equal(twoGaps.consecutive_no_progress_turns, 2);
+  assert.equal(twoGaps.troubleshooting_active, true);
+  assert.equal(twoGaps.should_refresh_prefix, true);
+  const twoGapRefresh = twoGaps.checkpoint_context_refresh as Record<string, unknown>;
+  assert.equal(twoGapRefresh.preserved_best_artifact, null);
+
+  // 3. Progressing replan_required resets prior stagnation streak, keeps gate closed, and is preserved as best artifact.
+  const progressingControl = evaluateStagnationSelectiveReset({
+    enabled: true,
+    no_progress_turn_threshold: 2,
+    recent_turns: [
+      {
+        turn_id: "t_replan_gap_0",
+        todo_id: "todo_rg",
+        result_kind: "replan_required",
+        delivery_outcome: "outcome_gap",
+        validation_passed: true,
+        summary: "Prior blocked turn",
+      },
+      {
+        turn_id: "t_replan_prog",
+        todo_id: "todo_rg",
+        result_kind: "replan_required",
+        delivery_outcome: "outcome_progress",
+        validation_passed: true,
+        summary: "Delivered verified replan progression",
+      },
+    ],
+  });
+  assert.equal(progressingControl.consecutive_no_progress_turns, 0);
+  assert.equal(progressingControl.troubleshooting_active, false);
+  assert.equal(progressingControl.should_refresh_prefix, false);
+  assert.equal((progressingControl.preserved_best_artifact as Record<string, unknown>).turn_id, "t_replan_prog");
+
+  // 4. Untyped replan_required (null delivery_outcome) is not blindly counted as stagnation nor promoted as best artifact.
+  const untypedReplan = evaluateStagnationSelectiveReset({
+    enabled: true,
+    no_progress_turn_threshold: 2,
+    recent_turns: [
+      {
+        turn_id: "t_replan_untyped",
+        todo_id: "todo_rg",
+        result_kind: "replan_required",
+        delivery_outcome: null,
+        validation_passed: true,
+        summary: "Routine replan without delivery_outcome",
+      },
+    ],
+  });
+  assert.equal(untypedReplan.consecutive_no_progress_turns, 0);
+  assert.equal(untypedReplan.troubleshooting_active, false);
+  assert.equal(untypedReplan.preserved_best_artifact, null);
+});

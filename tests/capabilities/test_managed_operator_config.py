@@ -756,22 +756,25 @@ def test_session_stride_cadence_triggers_replan_with_goal_precedence_and_sibling
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("result_kind", ["validated_progress", "replan_required"])
 def test_live_managed_outcome_gap_vs_progress_drives_retrieval_gate_and_refresh_preservation(
     steward,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    result_kind: str,
 ):
     from loopx.capabilities.managed_operator_config import read_session_managed_operator_record
 
-    # Submit a real managed turn whose host reports validated_progress + outcome_gap (blocked).
+    # Submit a real managed turn whose host reports validated_progress or replan_required with outcome_gap (blocked).
     gap_candidate = {
-        "result_kind": "validated_progress",
+        "result_kind": result_kind,
         "classification": "blocked_gap_probe",
         "summary": "Blocked by external prerequisite during real managed turn.",
         "next_action": "Await prerequisite verification.",
         "delivery_batch_scale": "implementation",
         "delivery_outcome": "outcome_gap",
+        "path_delta_mode": "unchanged",
         "vision_unchanged_reason": "Blocked on the same route.",
         "progress_observation_json": json.dumps({
             "schema_version": "typed_progress_observation_v0",
@@ -812,7 +815,7 @@ def test_live_managed_outcome_gap_vs_progress_drives_retrieval_gate_and_refresh_
     accepted, created = service.submit(
         sid,
         agent_id=actor["agent_id"],
-        operation_id=f"op-gap-probe-{provider}-1",
+        operation_id=f"op-gap-probe-{provider}-{result_kind}-1",
         todo_id=todo_id,
     )
     assert created is True
@@ -824,15 +827,17 @@ def test_live_managed_outcome_gap_vs_progress_drives_retrieval_gate_and_refresh_
     assert settled["status"] == "completed"
     native_res = settled["response"]["native_loopx"]
     assert native_res["status"] == "committed", native_res
+    assert native_res["result_kind"] == result_kind
     assert native_res["delivery_outcome"] == "outcome_gap"
     assert native_res["todo_id"] == todo_id
 
-    # Persisted sidecar history carries verified delivery_outcome + todo_id; next inspection activates T_gated and counts stall=1.
+    # Persisted sidecar history carries verified result_kind + delivery_outcome + todo_id; first gap opens T_gated and counts stall=1 without refreshing yet.
     record = read_session_managed_operator_record(
         store._session_dir(sid),
         store.load_session(sid),
         current_goal_instance_id=session.get("goal_instance_id"),
     )
+    assert record["recent_turns"][-1]["result_kind"] == result_kind
     assert record["recent_turns"][-1]["delivery_outcome"] == "outcome_gap"
     assert record["recent_turns"][-1]["todo_id"] == todo_id
 
@@ -840,22 +845,22 @@ def test_live_managed_outcome_gap_vs_progress_drives_retrieval_gate_and_refresh_
     eff_ops = inspected["managed_operators"]["effective"]["metaDecisionOperators"]
     assert eff_ops["sessionRetrievalGated"]["gateTriggered"] is True
     assert eff_ops["stagnationSelectiveReset"]["consecutiveNoProgressTurns"] == 1
+    assert eff_ops["stagnationSelectiveReset"]["resetTriggeredOnTurn"] is False
 
-    # Appending 2 repair failures triggers selective refresh and NEVER promotes the blocked outcome_gap turn into preserved_best_artifact.
-    for idx in (1, 2):
-        record_session_managed_turn_outcome(
-            store=store,
-            registry_path=controller.registry_path,
-            session_id=sid,
-            turn_id=f"t_gap_repair_{idx}",
-            turn_instance_id=f"managed-session.t_gap_repair_{idx}",
-            result={
-                "todo_id": todo_id,
-                "result_kind": "repair_required",
-                "delivery_outcome": "outcome_gap",
-                "validation": {"status": "failed", "summary": f"Simulated repair {idx}"},
-            },
-        )
+    # A second consecutive blocked outcome_gap of the same result_kind hits threshold=2, triggers selective refresh, and NEVER promotes the gap turn into preserved_best_artifact.
+    record_session_managed_turn_outcome(
+        store=store,
+        registry_path=controller.registry_path,
+        session_id=sid,
+        turn_id="t_gap_second_consecutive",
+        turn_instance_id="managed-session.t_gap_second_consecutive",
+        result={
+            "todo_id": todo_id,
+            "result_kind": result_kind,
+            "delivery_outcome": "outcome_gap",
+            "validation": {"status": "passed", "summary": f"Second consecutive {result_kind} outcome_gap"},
+        },
+    )
     adopted_after_gap = adopt_session_managed_operators_for_turn(
         store=store,
         registry_path=controller.registry_path,
@@ -870,29 +875,57 @@ def test_live_managed_outcome_gap_vs_progress_drives_retrieval_gate_and_refresh_
     assert adopted_after_gap is not None
     refresh = adopted_after_gap["checkpoint_context_refresh"]
     assert refresh is not None
+    assert refresh["consecutive_no_progress_turns"] == 2
     assert refresh["preserved_best_artifact"] is None
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("result_kind", ["validated_progress", "replan_required"])
 def test_live_managed_outcome_progress_control_keeps_gate_closed_and_preserves_artifact(
     steward,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    result_kind: str,
 ):
-    progress_candidate = {
-        "result_kind": "validated_progress",
+    progress_candidate: dict[str, Any] = {
+        "result_kind": result_kind,
         "classification": "advancing_progress_control",
         "summary": "Delivered verified progress slice on managed turn.",
         "next_action": "Continue next slice.",
         "delivery_batch_scale": "implementation",
         "delivery_outcome": "outcome_progress",
-        "vision_unchanged_reason": "Advancing along current route.",
         "work_evidence": ["Delivered verified progress slice"],
         "validation_evidence": ["Independent validator passed"],
     }
+    if result_kind == "replan_required":
+        progress_candidate["path_delta_mode"] = "material_replan"
+        progress_candidate["agent_vision_json"] = json.dumps({
+            "schema_version": "goal_vision_replan_contract_v0",
+            "state": "vision_patch_proposed",
+            "vision_patch": {
+                "last_patch_summary": "Delivered verified slice and refined follow-up route.",
+            },
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0",
+                "outcome": "replan",
+                "prior_assumption": "Single-pass delivery covers next slice.",
+                "observed_reality": "Verified current slice and switched route for follow-up.",
+                "retained": ["Keep verified slice artifact"],
+                "changed": ["Refine next slice route after verified delivery"],
+                "stopped": [],
+            },
+        })
+    else:
+        progress_candidate["path_delta_mode"] = "unchanged"
+        progress_candidate["vision_unchanged_reason"] = "Advancing along current route."
     service, session, actor, todo_id, obs, _capture = managed_fixture(
-        steward, tmp_path, monkeypatch, provider, validator=False, candidate=progress_candidate
+        steward,
+        tmp_path,
+        monkeypatch,
+        provider,
+        validator=(result_kind == "replan_required"),
+        candidate=progress_candidate,
     )
     store, controller, *_ = steward
     sid = session["session_id"]
@@ -917,7 +950,7 @@ def test_live_managed_outcome_progress_control_keeps_gate_closed_and_preserves_a
     accepted, created = service.submit(
         sid,
         agent_id=actor["agent_id"],
-        operation_id=f"op-progress-ctrl-{provider}-1",
+        operation_id=f"op-progress-ctrl-{provider}-{result_kind}-1",
         todo_id=todo_id,
     )
     assert created is True
@@ -929,6 +962,7 @@ def test_live_managed_outcome_progress_control_keeps_gate_closed_and_preserves_a
     assert settled["status"] == "completed"
     native_res = settled["response"]["native_loopx"]
     assert native_res["status"] == "committed", native_res
+    assert native_res["result_kind"] == result_kind
     assert native_res["delivery_outcome"] == "outcome_progress"
     assert native_res["todo_id"] == todo_id
 

@@ -1359,7 +1359,7 @@ function isAdvancingTurnRecord(record: JsonObject): boolean {
   const outcome = typeof record.delivery_outcome === "string" ? record.delivery_outcome : "";
   if (record.validation_passed === false) return false;
   if (kind === "validated_completion") return true;
-  if (kind === "validated_progress") {
+  if (kind === "validated_progress" || kind === "replan_required") {
     return outcome === "outcome_progress" || outcome === "primary_goal_outcome";
   }
   return false;
@@ -1372,7 +1372,7 @@ function isNoProgressTurnRecord(record: JsonObject): boolean {
   if (kind === "repair_required" || kind === "iteration_failed" || kind === "validation_failed") {
     return true;
   }
-  if (kind === "validated_progress" && outcome === "outcome_gap") {
+  if ((kind === "validated_progress" || kind === "replan_required") && outcome === "outcome_gap") {
     return true;
   }
   return false;
