@@ -509,8 +509,34 @@ function unspentStateWritten(result: JsonObject): boolean {
     || (effects.state_written === true && turnStartHookMutation(result) === true);
 }
 
+function uncertainTurnStartHookWait(result: JsonObject): boolean {
+  if (result.result_kind !== "wait") return false;
+  const dispatch = jsonObject(result.turn_start_capability_hook_dispatch);
+  if (
+    dispatch?.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
+    || dispatch.phase !== "turn_start"
+    || dispatch.uncertain_local_effects !== true
+    || !Array.isArray(dispatch.failures)
+    || dispatch.failures.length === 0
+    || !Array.isArray(dispatch.results)
+  ) {
+    return false;
+  }
+  for (const rawFailure of dispatch.failures) {
+    const failure = jsonObject(rawFailure);
+    if (!text(failure?.hook_id) || !text(failure?.error_code)) return false;
+  }
+  for (const rawRow of dispatch.results) {
+    const row = jsonObject(rawRow);
+    if (row === null || row.external_writes_performed !== false) return false;
+  }
+  return true;
+}
+
 function hookStoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean {
-  if (!turnStartHookMutation(result)) return false;
+  const hookMutated = turnStartHookMutation(result) === true;
+  const hookUncertainWait = !hookMutated && uncertainTurnStartHookWait(result);
+  if (!hookMutated && !hookUncertainWait) return false;
   const binding = unspentBinding(result, evidence);
   const lineage = object(object(result.receipt).lineage);
   if (binding?.binding_kind === "autonomous_replan") {
@@ -570,7 +596,10 @@ function unspentStop(result: JsonObject, evidence: unknown): boolean {
     && object(receipt.commit_eligibility).writeback === false && object(receipt.commit_eligibility).quota_spend === false
     && (effects.state_written === false
       || (effects.state_written === true
-        && (stoppedBeforeWriteback(result, evidence) || hookStoppedBeforeWriteback(result, evidence))));
+        && (stoppedBeforeWriteback(result, evidence) || hookStoppedBeforeWriteback(result, evidence)))
+      || (effects.state_written === null
+        && uncertainTurnStartHookWait(result)
+        && hookStoppedBeforeWriteback(result, evidence)));
 }
 
 /** A resumed settlement has no second host call or selection. Keep the

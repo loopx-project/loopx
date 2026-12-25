@@ -907,3 +907,86 @@ test("only independent same-task progress can supersede a verified unspent host 
     {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
   ]) assert.deepEqual(check(bad), {eligible: false});
 });
+
+test("journal-verified zero-write wait stop with uncertain turn-start hook failure unblocks continuation fail-closed", () => {
+  const identity = {goal_id: "g", agent_id: "a", todo_id: "todo_wait_hook"};
+  const request_instance = "managed-session.advancement.wait-hook";
+  const binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
+  const receipt = {
+    schema_version: "loopx_turn_receipt_validation_v0",
+    ok: true,
+    turn_key: "sha256:wait-hook-turn",
+    lineage: identity,
+    settlement_effect_id: binding.effect_id,
+    result_kind: "wait",
+    status: "stopped",
+    commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false},
+  };
+  const zero = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const inspection = {
+    schema_version: "loopx_turn_journal_inspection_v1",
+    journal_consistent: true,
+    replay_legal: true,
+    journal_status: "stopped",
+    turn_key_matches: true,
+    goal_matches: true,
+    owner_matches: true,
+    recorded_effects: zero,
+  };
+  const proof = {
+    turn_key: receipt.turn_key,
+    request_instance,
+    receipt,
+    identity: binding,
+    inspection,
+  };
+  const hookDispatch = {
+    schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+    phase: "turn_start",
+    registered_count: 2,
+    invoked_count: 1,
+    uncertain_local_effects: true,
+    failures: [{hook_id: "lark.turn_start_inbox_sync", capability_id: "lark-event-inbox", error_code: "contract_rejected"}],
+    results: [{hook_id: "manager.context_inbox", local_private_state_mutated: false, external_writes_performed: false}],
+  };
+  const waitStop: JsonObject = {
+    ok: true,
+    schema_version: "loopx_turn_execution_v0",
+    execution_mode: "isolated-headless",
+    dry_run: false,
+    replayed: false,
+    status: "stopped",
+    result_kind: "wait",
+    receipt,
+    quota_slot_spend_count: 0,
+    effects: {...zero, state_written: null},
+    turn_start_capability_hook_dispatch: hookDispatch,
+  };
+  const progressCheck = (execution: JsonObject, stopObservation: unknown = proof) =>
+    controllerRequest({
+      operation: "progress_history",
+      budget: {lineage: identity, max_turns: "4", completed_turns: "1"},
+      executions: [execution],
+      stop_observation: stopObservation,
+    });
+
+  const accepted = progressCheck(waitStop);
+  assert.equal(accepted.ok, true);
+  assert.equal((accepted.value as JsonObject).exhausted, false);
+
+  for (const [label, badExec, badProof] of [
+    ["empty failures", {...waitStop, turn_start_capability_hook_dispatch: {...hookDispatch, failures: []}}, proof],
+    ["malformed failure", {...waitStop, turn_start_capability_hook_dispatch: {...hookDispatch, failures: [{hook_id: "lark"}]}}, proof],
+    ["external write on hook", {...waitStop, turn_start_capability_hook_dispatch: {...hookDispatch, results: [{local_private_state_mutated: false, external_writes_performed: true}]}}, proof],
+    ["non-wait stop", {...waitStop, result_kind: "user_action_required", receipt: {...receipt, result_kind: "user_action_required"}}, {...proof, receipt: {...receipt, result_kind: "user_action_required"}}],
+    ["missing hook dispatch", {...waitStop, turn_start_capability_hook_dispatch: undefined}, proof],
+    ["journal reports state_written=true", waitStop, {...proof, inspection: {...inspection, recorded_effects: {...zero, state_written: true}}}],
+    ["missing journal proof", waitStop, null],
+  ] as const) {
+    assert.equal(
+      progressCheck(badExec as JsonObject, badProof).ok,
+      false,
+      `expected fail-closed rejection for ${label}`,
+    );
+  }
+});
