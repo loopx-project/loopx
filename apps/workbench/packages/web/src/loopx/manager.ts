@@ -17,7 +17,8 @@ export interface ChatImage {
 }
 
 // Mirror Core's chat attachment envelope for local feedback and history validation.
-export const MAX_STEWARD_IMAGES = 4;
+export const MAX_STEWARD_IMAGES = 20;
+export const MAX_STEWARD_IMAGE_TOTAL_BYTES = 40 * 1024 * 1024;
 export const MAX_STEWARD_UPLOADS = 10;
 export const MAX_STEWARD_UPLOAD_BYTES = 25 * 1024 * 1024;
 
