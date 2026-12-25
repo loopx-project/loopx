@@ -125,9 +125,31 @@ def _retry_across_executors(
                for source, target, _ in _executor_handoffs(session))
 
 
+def _selection_rejected_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
+    if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
+        return False
+    native = completed_native_execution(turn) or {}
+    choice = native.get("agent_selection")
+    refusal = native.get("selection_rejection")
+    effects = native.get("effects")
+    return (
+        native.get("ok") is False
+        and native.get("error_code") == "turn_todo_selection_rejected"
+        and isinstance(choice, Mapping) and choice.get("host_invoked") is True
+        and isinstance(choice.get("todo_id"), str) and bool(choice.get("todo_id"))
+        and isinstance(refusal, Mapping)
+        and refusal.get("state") == "rejected"
+        and refusal.get("recovery_action") == "reenter_guard_without_selection"
+        and refusal.get("requested_todo_id") == choice.get("todo_id")
+        and isinstance(effects, Mapping) and effects.get("quota_spent") is False
+    )
+
+
 def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
     if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
         return False
+    if _selection_rejected_unbound_choice(operation, turn):
+        return True
     native = completed_native_execution(turn) or {}
     return (turn.get("status") == "interrupted" or (
         native.get("ok") is False
@@ -225,9 +247,12 @@ def retry_candidate(
             # This attempt cannot be retried again. Its own receipt must qualify
             # separately before a later observation window may open.
             return None, existing
-        if suffix == ADVANCEMENT_ADMISSION_RETRY_SUFFIX and selecting and _quota_exhausted_unbound_choice(retry, existing):
-            # Bounded pre-commit/admission retries are exhausted on quota; hand
-            # the verified unbound attempt to numbered .quota-retry.<N> recovery.
+        if (suffix in (ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)
+                and selecting
+                and (_quota_exhausted_unbound_choice(retry, existing)
+                     or _selection_rejected_unbound_choice(retry, existing))):
+            # Bounded pre-commit/admission retries hit quota or an unbound selection refusal;
+            # hand the verified unbound attempt to numbered .quota-retry.<N> recovery.
             return None, existing
         if existing.get("status") in {"failed", "interrupted"} or (
                 existing.get("status") == "completed"
@@ -410,7 +435,7 @@ def _retry_result(native: Mapping[str, Any], *, quota_worker: bool = False) -> d
     projected = {k: native[k] for k in (
         "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
         "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
-        "selection_required", "turn_instance_id",
+        "selection_required", "selection_rejection", "turn_instance_id",
     ) if k in native}
     if quota_worker and "host_failure" in native:
         projected["host_failure"] = native["host_failure"]
@@ -655,21 +680,54 @@ def recovery_probe(
     return probe
 
 
+def _is_prehost_zero_effect_native(prior: Mapping[str, Any], native: Mapping[str, Any]) -> bool:
+    effects = native.get("effects")
+    return (
+        prior.get("status") == "completed"
+        and prior.get("upstream_turn_id") is None
+        and prior.get("delta_count") == 0
+        and native.get("ok") is False
+        and native.get("schema_version") == "loopx_turn_execution_v0"
+        and native.get("mode") == "run_once"
+        and not _is_quota_exhausted_native(native)
+        and native.get("status") is None
+        and native.get("result_kind") is None
+        and native.get("receipt") is None
+        and isinstance(effects, Mapping)
+        and effects.get("host_invoked") is False
+        and effects.get("state_written") is False
+        and effects.get("quota_spent") is False
+        and effects.get("scheduler_acknowledged") is False
+    )
+
+
 def quota_recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None, choices: dict[str, str] | None = None,
 ) -> QuotaRecover:
     """Collect original attempts for delayed recovery. Core owns eligibility and backoff."""
     def probe(slot: str, operation: str, prior: Mapping[str, Any]) -> str | None:
+        from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
         from .managed_goal_continuation import record_check
 
         sid = actor["session_id"]
         if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
             return None
         pre_dispatch = _is_zero_effect_pre_dispatch_failed_turn(prior)
+        restart_interrupted = (
+            not pre_dispatch
+            and prior.get("status") == "failed"
+            and prior.get("error_code") == "server_restarted"
+            and prior.get("response") is None
+            and prior.get("delta_count") == 0
+        )
         native = completed_native_execution(prior)
+        transient_prehost = bool(native and _is_prehost_zero_effect_native(prior, native))
+        selection_quota = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
+        selection_rejected = bool(choices and _selection_rejected_unbound_choice(operation, prior))
         if operation == slot and pre_dispatch:
             return None  # Initial preparation failures use the existing bounded retry.
-        if not pre_dispatch and (not native or not _is_quota_exhausted_native(native)):
+        if (not pre_dispatch and not restart_interrupted and not transient_prehost
+                and not selection_rejected and (not native or not _is_quota_exhausted_native(native))):
             return None
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if choices is not None:
@@ -694,38 +752,78 @@ def quota_recovery_probe(
                 if not _preparation_failure(failed, events):
                     return None
             source = _retry_observation(first)
-        selection_only = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
+        selection_only = selection_quota or selection_rejected
         native = native or {}
         key = native.get("resume_turn_key")
-        journal = _inspect_turn_native_journals(
-            # Check both the slot and its retry in one journal lookup.
-            root, actor=actor, turn=prior,
-            attempt_turn_instance_id="managed-session." + slot if source else request["turn_instance_id"],
-            primary_resume_keys=[key] if isinstance(key, str) and key else [],
-            replan_resume_keys=[], exact_attempt=True,
-        )
         inspection = None
-        if not pre_dispatch and not selection_only:
-            if not isinstance(key, str) or not key or journal != "zero_write":
-                return None
-            inspection = inspect_loopx_turn_journal(
-                root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
+        if restart_interrupted:
+            found_key = find_loopx_turn_key_by_instance(
+                root,
+                goal_id=actor["goal_id"],
+                agent_id=actor["agent_id"],
+                turn_instance_id=request["turn_instance_id"],
             )
-        elif journal != "absent":
-            return None
-        projected = _retry_result(native, quota_worker=not selection_only)
-        reset = _quota_reset_seconds(native)
-        if reset is not None:
-            projected["quota_reset_seconds"] = reset
-        observed = _retry_observation(prior, None if pre_dispatch else projected)
+            if found_key is None:
+                journal = "absent"
+            else:
+                try:
+                    inspection = inspect_loopx_turn_journal(
+                        root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=found_key,
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    return None
+                if (inspection.get("journal_status") == "in_progress"
+                        and inspection.get("completed_phases") == []):
+                    journal = "in_progress_unspent"
+                else:
+                    return None
+        else:
+            journal = _inspect_turn_native_journals(
+                # Check both the slot and its retry in one journal lookup.
+                root, actor=actor, turn=prior,
+                attempt_turn_instance_id="managed-session." + slot if source else request["turn_instance_id"],
+                primary_resume_keys=[key] if isinstance(key, str) and key else [],
+                replan_resume_keys=[], exact_attempt=True,
+            )
+            if not pre_dispatch and not transient_prehost and not selection_only:
+                if not isinstance(key, str) or not key or journal != "zero_write":
+                    return None
+                inspection = inspect_loopx_turn_journal(
+                    root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
+                )
+            elif journal != "absent":
+                return None
+        projected = _retry_result(native, quota_worker=not (selection_only or transient_prehost))
+        if not (pre_dispatch or restart_interrupted or transient_prehost):
+            reset = _quota_reset_seconds(native)
+            if reset is not None:
+                projected["quota_reset_seconds"] = reset
+        observed = _retry_observation(prior, None if (pre_dispatch or restart_interrupted) else projected)
+        selection_facts = (
+            {"selection_event": projected, "selection_quota_exhausted": True}
+            if selection_quota
+            else {"selection_event": projected, "selection_rejected": True}
+            if selection_rejected
+            else {}
+        )
         candidate, due = _delayed_retry(
             service, request, slot, observed, journal, now_ms=time.time_ns() // 1_000_000,
-            pre_dispatch_recovery=pre_dispatch, inspection=inspection,
+            pre_dispatch_recovery=pre_dispatch,
+            restart_recovery=restart_interrupted,
+            transient_prehost_recovery=transient_prehost,
+            inspection=inspection,
             **({"preparation_source": source} if source else {}),
-            **({"selection_event": projected, "selection_quota_exhausted": True} if selection_only else {}),
+            **selection_facts,
         )
         if due is not None:
-            record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due)
+            wait_reason = (
+                "server_restarted" if restart_interrupted
+                else "transient_prehost" if transient_prehost
+                else "pre_dispatch_recovery" if pre_dispatch
+                else "selection_rejected" if selection_rejected
+                else "quota_exhausted"
+            )
+            record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due, reason=wait_reason)
         return candidate
 
     return probe
@@ -1073,7 +1171,10 @@ def _selection_journal(root: Path, request: Mapping[str, Any], turn: Mapping[str
 def needs_settlement_journal(execution: Mapping[str, Any]) -> bool:
     """Fetch candidate writebacks only. Core validates the closeout and any fresh window."""
     kind = execution.get("result_kind")
-    return kind == "repair_required" or (kind == "replan_required" and execution.get("quota_slot_spend_count") == 0)
+    return kind == "repair_required" or (
+        kind in ("replan_required", "validated_progress")
+        and execution.get("quota_slot_spend_count") == 0
+    )
 
 
 def task_stop_observation(
@@ -1088,7 +1189,7 @@ def task_stop_observation(
         return stopped_turn_observation(controller, actor, turn, execution)
     proof = _journal_observation(controller, actor, turn, execution)
     if proof:
-        from .steward_monitor_pump import _DEFAULT_POLL_INTERVAL_SECONDS
+        from ...managed_runtime.scheduler import DEFAULT_MANAGED_POLL_INTERVAL_SECONDS as _DEFAULT_POLL_INTERVAL_SECONDS
 
         # Historical windows never need another scan of the ingress ledger.
         if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):
@@ -1553,6 +1654,16 @@ def held_choice_ids(
         owner = retained_choice_owner(store, session, actor, turn)
         operation = advancement_operation(turn.get("client_turn_id"), base)
         if not operation or not _owned_execution(owner, turn, operation, choices):
+            continue
+        # A newer committed autonomous replan or completed owner input in this
+        # session supersedes stale non-quota choice stops so canonical Quota
+        # remains the single authority for whether the Todo is still runnable.
+        if (
+            index.latest_stop_superseder is not None
+            and not _is_quota_exhausted_native(execution)
+            and (stopped_at := parse_timestamp(turn.get("completed_at"))) is not None
+            and stopped_at < index.latest_stop_superseder
+        ):
             continue
         if (controller is not None and _choice_needs_progress(execution)
                 and _indexed_progress(store, actor, tid, turn, None, controller, index, revision=choices[tid])):

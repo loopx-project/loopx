@@ -49,7 +49,7 @@ from ..capabilities.native_chat.model_settings import (
 )
 from ..capabilities.native_chat.rollover_history import rollover_history
 from ..capabilities.native_chat.turn_release import guard_control, guard_submission, session_owner
-from ..capabilities.native_chat.steward_managed_mode import (
+from ..managed_runtime import (
     MANAGED_SESSION_EXECUTOR_HOSTS,
     prepare_managed_session_route,
     require_managed_agent_session,
@@ -303,7 +303,7 @@ def read_exact_original_session(
     requested_effort: str | None = None,
 ) -> dict[str, Any] | None:
     """Read one exact opening under the caller's existing Session opening lock."""
-    from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
+    from ..managed_runtime import require_managed_agent_session
     from .store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
     from ..control_plane.collaboration import conversation_scope
 
@@ -1119,7 +1119,7 @@ class ChatSessionLifecycleMixin:
             initial_worktree = None
             adapter_dir = work_dir
             if unrestricted and if_no_managed_session is not None:
-                from ..capabilities.native_chat.managed_worktree import initial_executor_worktree
+                from ..managed_runtime import initial_executor_worktree
 
                 initial_checkout = initial_executor_worktree(self, selected_scope, agent_id)
                 if initial_checkout:
@@ -1168,7 +1168,7 @@ class ChatSessionLifecycleMixin:
                 if (initial_worktree and session_id and isinstance(adapter, OarChatAdapter)
                         and adapter.work_dir == adapter_dir):
                     if adapter.close_session_confirmed():
-                        from ..capabilities.native_chat.managed_worktree import rollback_unpublished_worktree
+                        from ..managed_runtime import rollback_unpublished_worktree
 
                         rollback_unpublished_worktree(self.store, selected_scope, session_id, initial_worktree)
                 else:
@@ -1239,7 +1239,7 @@ class ChatSessionLifecycleMixin:
         from .steward_uploads import local_owner_steward
         local_steward = local_owner_steward(session)
         if session.get("managed_agent_id") and session.get("managed_worktree"):
-            from ..capabilities.native_chat.managed_worktree import missing_checkout, observed_worktree
+            from ..managed_runtime import missing_checkout, observed_worktree
 
             if accepted_turn_id and missing_checkout(self.store, session):
                 accepted = self.store.load_turn(session_id, accepted_turn_id) or {}

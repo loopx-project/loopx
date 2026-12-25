@@ -533,6 +533,7 @@ def _read_candidate_todo_with_revision(
         include_archived=include_archived,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     authority_read = listed.get("authority_read")
     provider_revision = (
@@ -951,6 +952,7 @@ def reconcile_settled_replan_successors(
         agent_id=agent_id,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     candidates_by_id: dict[str, Mapping[str, Any]] = {
         str(t["todo_id"]): t
@@ -1125,6 +1127,7 @@ def projected_settled_unpublished_selected_todo_context_result(
         todo_id=todo_id,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     raw = listed.get("todo")
     if not is_staged_deferred_candidate(raw):

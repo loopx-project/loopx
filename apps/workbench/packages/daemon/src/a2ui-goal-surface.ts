@@ -729,7 +729,10 @@ export function synthesizeGoalSurface(
     ? watch?.verdict : undefined;
   const bannerTone = stage === 'watch'
     ? watchVerdict === 'improved' ? 'success' : watchVerdict === 'regressed' ? 'danger' : 'neutral'
-    : freshness === 'unavailable' ? 'warning' : highEvidence ? 'danger' : 'info';
+    : freshness === 'unavailable' ? 'warning'
+      : stage === 'decide' ? 'warning'
+        : stage === 'review' ? 'info'
+          : highEvidence ? 'danger' : 'info';
   const bannerTitle = stage === 'explore'
     ? 'Grounded observations and open hypotheses'
     : stage === 'decide'
@@ -875,6 +878,29 @@ export function synthesizeGoalSurface(
 
   // watch
   rootChildren.push('kpis');
+  const degradedFollowUp = !watchVerdict && dataModel.loop?.state === 'degraded';
+  if (degradedFollowUp || watchVerdict === 'regressed' || watchVerdict === 'neutral' || watchVerdict === 'inconclusive') {
+    const replanTitle = degradedFollowUp
+      ? 'Replanning required: loop is degraded after prior regression'
+      : watchVerdict === 'regressed'
+        ? 'Replanning required: measured regression'
+        : watchVerdict === 'neutral'
+          ? 'Replanning cue: target metric did not move'
+          : 'Replanning cue: outcome remains inconclusive';
+    const replanDetail = degradedFollowUp
+      ? 'A prior regression opened a fresh observation cycle. Review RewardMemory lessons and run a fresh probe before starting another build.'
+      : watchVerdict === 'regressed'
+        ? 'The post-merge reading regressed against baseline. Inspect RewardMemory lessons and run a fresh probe before starting another build.'
+        : watchVerdict === 'neutral'
+          ? 'The post-merge reading stayed flat against baseline. Re-check the hypothesis and evidence before spending another cycle.'
+          : 'Telemetry is incomplete or missing a valid baseline. Refresh reflection or run a fresh probe before deciding.';
+    add(component('replan', 'Callout', {
+      tone: degradedFollowUp || watchVerdict === 'regressed' ? 'danger' : 'warning',
+      title: replanTitle,
+      subtitle: replanDetail,
+    }));
+    rootChildren.push('replan');
+  }
   add(component('trend', 'TrendChart', {
     title: showAfter ? 'Watch window' : 'Current metric history',
     points: bind(showAfter ? '/metric/watchHistory' : '/metric/history'),
@@ -892,6 +918,29 @@ export function synthesizeGoalSurface(
     add(component('tblSec', 'Section', { title: 'Archived data', open: false, children: ['tbl'] }));
     rootChildren.push('tblSec');
   }
+  const needsReplan = degradedFollowUp || watchVerdict === 'regressed' || watchVerdict === 'neutral' || watchVerdict === 'inconclusive';
+  const watchActions: A2UIAction[] = [
+    action('Refresh reflection', 'refresh_reflect', !degradedFollowUp && (!showAfter || watchFreshness !== 'fresh') ? 'primary' : 'secondary'),
+  ];
+  if (needsReplan || !showAfter) {
+    watchActions.push(action('Run probe', 'run_probe', degradedFollowUp || watchVerdict === 'regressed' ? 'primary' : 'secondary'));
+  }
+  if (dataModel.loop) {
+    watchActions.push(
+      dataModel.loop.state === 'paused'
+        ? action('Resume loop', 'resume_loop')
+        : action('Pause loop', 'pause_loop'),
+    );
+  }
+  add(component('act', 'ActionBar', {
+    hint: degradedFollowUp || watchVerdict === 'regressed'
+      ? 'Regression detected; run a fresh probe to open a new observation cycle before building.'
+      : watchVerdict === 'improved'
+        ? 'Verified improvement is being watched; refresh reflection or pause the loop anytime.'
+        : 'Refresh reflection to check post-change telemetry, or run a fresh probe to inspect new signals.',
+    actions: watchActions,
+  }));
+  rootChildren.push('act');
   return root(rootChildren);
 }
 

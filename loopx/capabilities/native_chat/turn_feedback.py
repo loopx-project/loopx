@@ -26,6 +26,7 @@ _UNSUPPORTED_MODEL_NEXT_STEP = "请为该执行器换一个当前账户可用的
 def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     kind = result.get("result_kind")
     unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
+    quota_exhausted = result.get("error_code") == "quota_exhausted"
     refused = result.get("error_code") == "input_too_large"
     if result.get("error_code") == "agent_workspace_repair":
         return "任务需要匹配的独立工作树，本轮未启动任务执行。请检查任务仓库和工作目录。"
@@ -33,6 +34,10 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         return "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
     if result.get("status") == "stopped" and kind == "wait":
         return _WAIT_COPY
+    selection = result.get("agent_selection")
+    if (quota_exhausted and isinstance(selection, Mapping)
+            and selection.get("todo_id") is None and result.get("receipt") is None):
+        return "执行器上游额度已达限制，本轮未完成。未进入任务执行，冷却后将自动重试。"
     if result.get("status") == "stopped" and kind == "user_action_required":
         summary = "本轮已暂停，执行器请求协助。具体待办和负责人可在目标的任务列表中查看。"
     elif result.get("error_code") == "turn_todo_selection_deferred":
@@ -43,6 +48,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         summary = "本轮执行失败。无法将宿主请求绑定到目标、员工、任务和对应动作。"
     elif refused:
         summary = "请求超过执行器的输入上限，模型尚未启动。"
+    elif quota_exhausted:
+        summary = "执行器上游额度已达限制，本轮未完成。"
     elif unsupported_model:
         summary = "本轮执行失败。" + _UNSUPPORTED_MODEL_CAUSE
     elif result.get("ok") is False:
@@ -68,6 +75,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         summary += "原回合的执行日志不可用。"
     if not facts:
         summary += "无法确认任务写回情况。" if refused else "无法确认执行器调用和任务写回情况。"
+    if quota_exhausted:
+        return summary + "冷却后将自动重试。"
     return summary + (_UNSUPPORTED_MODEL_NEXT_STEP if unsupported_model else "")
 
 

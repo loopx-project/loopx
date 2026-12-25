@@ -1381,6 +1381,87 @@ export function describeSurfaceAction(action: AllowedSurfaceActionId, message: s
   return message === en[key] ? t(key) : message;
 }
 
+const SYNTH_EXACT_KEYS: Readonly<Record<string, MessageKey>> = {
+  'Grounded observations and open hypotheses': 'a2ui.synth.banner.explore',
+  'Choose the direction; a human starts the sandbox build': 'a2ui.synth.banner.decide',
+  'Review the sandbox evidence and pull request': 'a2ui.synth.banner.review',
+  'Watch outcome has not been measured': 'a2ui.synth.banner.watchUnmeasured',
+  'Watch measurement is not attributed to the current cycle': 'a2ui.synth.banner.watchUnattributed',
+  'Watch outcome is not verified by fresh telemetry': 'a2ui.synth.banner.watchStale',
+  'Watching a measured improvement': 'a2ui.synth.banner.watchImproved',
+  'Measured regression needs attention': 'a2ui.synth.banner.watchRegressed',
+  'Watching measured outcomes': 'a2ui.synth.banner.watchNeutral',
+  'Watch outcome remains unverified': 'a2ui.synth.banner.watchUnverified',
+  'Replanning required: loop is degraded after prior regression': 'a2ui.synth.replan.degradedTitle',
+  'A prior regression opened a fresh observation cycle. Review RewardMemory lessons and run a fresh probe before starting another build.': 'a2ui.synth.replan.degradedBody',
+  'Replanning required: measured regression': 'a2ui.synth.replan.regressedTitle',
+  'The post-merge reading regressed against baseline. Inspect RewardMemory lessons and run a fresh probe before starting another build.': 'a2ui.synth.replan.regressedBody',
+  'Replanning cue: target metric did not move': 'a2ui.synth.replan.neutralTitle',
+  'The post-merge reading stayed flat against baseline. Re-check the hypothesis and evidence before spending another cycle.': 'a2ui.synth.replan.neutralBody',
+  'Replanning cue: outcome remains inconclusive': 'a2ui.synth.replan.inconclusiveTitle',
+  'Telemetry is incomplete or missing a valid baseline. Refresh reflection or run a fresh probe before deciding.': 'a2ui.synth.replan.inconclusiveBody',
+  'Metric history': 'a2ui.synth.section.metricHistory',
+  'Watch window': 'a2ui.synth.section.watchWindow',
+  'Current metric history': 'a2ui.synth.section.currentHistory',
+  Evidence: 'a2ui.synth.section.evidence',
+  'Grounded evidence': 'a2ui.synth.section.groundedEvidence',
+  'Evidence details': 'a2ui.synth.section.evidenceDetails',
+  Hypotheses: 'a2ui.synth.section.hypotheses',
+  'Hypothesis tree': 'a2ui.synth.section.hypothesisTree',
+  'Solution options': 'a2ui.synth.section.solutions',
+  'Before / after preview': 'a2ui.synth.section.beforeAfter',
+  'Visual verification': 'a2ui.synth.section.visualVerify',
+  'Comparison data': 'a2ui.synth.section.comparisonData',
+  'Verification data': 'a2ui.synth.section.verificationData',
+  'Archived comparison': 'a2ui.synth.section.archivedComparison',
+  'Archived data': 'a2ui.synth.section.archivedData',
+  'Prior lessons': 'a2ui.synth.section.priorLessons',
+  RewardMemory: 'a2ui.synth.section.memory',
+  'Human merge gate': 'a2ui.synth.section.humanMergeGate',
+  'Telemetry is unavailable; retry the probe before deciding.': 'a2ui.synth.hint.exploreUnavailable',
+  'Evidence is grounded and ready for review.': 'a2ui.synth.hint.exploreReady',
+  'Select an option, then start an isolated sandbox build. Human review and merge remain required.': 'a2ui.synth.hint.decide',
+  'A human must review and merge the pull request. Reflection only measures outcomes.': 'a2ui.synth.hint.review',
+  'Regression detected; run a fresh probe to open a new observation cycle before building.': 'a2ui.synth.hint.watchRegressed',
+  'Verified improvement is being watched; refresh reflection or pause the loop anytime.': 'a2ui.synth.hint.watchImproved',
+  'Refresh reflection to check post-change telemetry, or run a fresh probe to inspect new signals.': 'a2ui.synth.hint.watchDefault',
+  'Run probe': 'a2ui.action.run_probe',
+  'Continue to options': 'a2ui.synth.action.continueOptions',
+  'Dismiss cycle': 'a2ui.action.dismiss_cycle',
+  'Build selected solution': 'a2ui.synth.action.buildSelected',
+  'Refresh reflection': 'a2ui.action.refresh_reflect',
+  'Continue to watch': 'a2ui.synth.action.continueWatch',
+  'Pause loop': 'a2ui.action.pause_loop',
+  'Resume loop': 'a2ui.action.resume_loop',
+  'No observations yet': 'a2ui.synth.since.none',
+  'Review exact test commands and results': 'a2ui.synth.check.tests',
+  'Inspect changed files and unified diff': 'a2ui.synth.check.diff',
+};
+
+/** Localize only exact stock daemon-synthesized labels/banners; custom agent copy stays verbatim. */
+export function localizeSynthesizedText(value: string | null | undefined): string | null {
+  if (!value || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (Object.hasOwn(SYNTH_EXACT_KEYS, trimmed)) {
+    return t(SYNTH_EXACT_KEYS[trimmed] as never);
+  }
+  const cycleMatch = /^Cycle\s+[A-Za-z0-9._-]+\s+updated\s+(.+)$/.exec(trimmed);
+  if (cycleMatch) {
+    const ts = Date.parse(cycleMatch[1]);
+    return t('a2ui.synth.since.cycleUpdated', Number.isFinite(ts) ? formatDateTime(ts) : cycleMatch[1]);
+  }
+  const probeMatch = /^Last probe\s+(.+)$/.exec(trimmed);
+  if (probeMatch) {
+    const ts = Date.parse(probeMatch[1]);
+    return t('a2ui.synth.since.lastProbe', Number.isFinite(ts) ? formatDateTime(ts) : probeMatch[1]);
+  }
+  const openPrMatch = /^Open PR #(\d*)\s+and review CI$/.exec(trimmed);
+  if (openPrMatch) {
+    return t('a2ui.synth.check.openPr', openPrMatch[1] ? `#${openPrMatch[1]}` : '');
+  }
+  return value;
+}
+
 // ---------------------------------------------------------------------------------------
 // Metrics: a missing reading is missing, never zero
 // ---------------------------------------------------------------------------------------
