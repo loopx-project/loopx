@@ -82,7 +82,7 @@ test('one click asks the model first, then creates the Goal with its texts, with
   assert.equal(created.title, 'Title: Synthetic launch task');
   assert.equal(created.generatedBy, 'model');
   assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply']);
-  assert.deepEqual(h.drafts()[0], goalDraftInput(candidate, '/draft'));
+  assert.deepEqual(h.drafts()[0], { ...goalDraftInput(candidate, '/draft'), agent: 'draft-agent', model: 'model-x' });
   assert.deepEqual(h.calls[1].body, {
     agent: 'draft-agent',
     cwd: '/candidate-workspace',

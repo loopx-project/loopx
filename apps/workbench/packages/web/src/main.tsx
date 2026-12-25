@@ -18,6 +18,7 @@ import './components/ConversationSkeleton.css';
 import './components/goal-home.css';
 import './components/goal-loop-turn.css';
 import './components/image-quote.css';
+import './components/goal-optimize.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();
