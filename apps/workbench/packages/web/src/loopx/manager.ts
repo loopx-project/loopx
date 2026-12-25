@@ -205,12 +205,50 @@ export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null
   }));
 }
 
+/** A steer marker recorded when `turn.steered` splits an active turn into segments. */
+export interface ManagerTurnSteerMarker {
+  id: string;
+  clientIngressId?: string;
+  messageId?: string;
+  queuedTurnId?: string;
+  message?: string;
+  createdAt?: string;
+}
+
+/** A sealed pre-steer assistant segment paired with the steer marker that followed it. */
+export interface ManagerTurnSegment {
+  steps: string[];
+  workSteps: ManagerWorkStep[];
+  earlierSteps?: boolean;
+  answer: string;
+  startedAt?: string;
+  endedAt?: string;
+  steer: ManagerTurnSteerMarker;
+}
+
+/** Match a persisted user row to a steer marker within the active turn to prevent duplicate rendering. */
+export function matchesTurnSteerMarker(
+  message: Pick<ManagerMessage, 'id' | 'role' | 'turnId' | 'clientIngressId'>,
+  turnId: string,
+  steer: ManagerTurnSteerMarker,
+): boolean {
+  if (message.role !== 'user' || message.turnId !== turnId) return false;
+  return Boolean(
+    (steer.messageId && message.id === steer.messageId)
+    || (steer.clientIngressId && message.clientIngressId === steer.clientIngressId),
+  );
+}
+
 export interface ManagerTurn {
   turnId: string;
   eventsPath: string;
   state: ManagerTurnState;
   /** ISO timestamp when the turn began (from Core `started_at`/`created_at` or local send time). */
   startedAt?: string;
+  /** ISO timestamp when the latest active segment began (equals `startedAt` before any steer). */
+  segmentStartedAt?: string;
+  /** Sealed pre-steer segments and their steer markers in strict chronological order. */
+  priorSegments?: ManagerTurnSegment[];
   /** Local ISO timestamp when the turn reached a terminal or idle state. */
   endedAt?: string | null;
   /** Activity step labels in arrival order; the last one may still be running. */
@@ -1399,6 +1437,52 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
         ...(workWindow.partial ? { earlierSteps: true } : {}),
       };
     }
+    case 'turn.steered': {
+      const clientIngressId = typeof payload.client_ingress_id === 'string' && payload.client_ingress_id
+        ? payload.client_ingress_id : undefined;
+      const messageId = typeof payload.message_id === 'string' && payload.message_id
+        ? payload.message_id : undefined;
+      const queuedTurnId = typeof payload.queued_turn_id === 'string' && payload.queued_turn_id
+        ? payload.queued_turn_id : undefined;
+      const message = typeof payload.message === 'string' && payload.message.trim()
+        ? payload.message : undefined;
+      const id = clientIngressId || messageId || queuedTurnId || event.id
+        || `steer-${(turn.priorSegments?.length ?? 0) + 1}`;
+      const alreadyClaimed = turn.priorSegments?.some(seg => Boolean(
+        (clientIngressId && seg.steer.clientIngressId === clientIngressId)
+        || (messageId && seg.steer.messageId === messageId)
+        || (!clientIngressId && !messageId && queuedTurnId && seg.steer.queuedTurnId === queuedTurnId)
+        || (!clientIngressId && !messageId && !queuedTurnId && event.id && seg.steer.id === event.id),
+      ));
+      if (alreadyClaimed) return turn;
+      const steer: ManagerTurnSteerMarker = {
+        id,
+        ...(clientIngressId ? { clientIngressId } : {}),
+        ...(messageId ? { messageId } : {}),
+        ...(queuedTurnId ? { queuedTurnId } : {}),
+        ...(message ? { message } : {}),
+        ...(event.createdAt ? { createdAt: event.createdAt } : {}),
+      };
+      const segment: ManagerTurnSegment = {
+        steps: turn.steps,
+        workSteps: turn.workSteps ?? [],
+        ...(turn.earlierSteps ? { earlierSteps: true } : {}),
+        answer: turn.answer,
+        ...(turn.segmentStartedAt ?? turn.startedAt ? { startedAt: turn.segmentStartedAt ?? turn.startedAt } : {}),
+        ...(event.createdAt ? { endedAt: event.createdAt } : {}),
+        steer,
+      };
+      return {
+        ...turn,
+        priorSegments: [...(turn.priorSegments ?? []), segment],
+        steps: [],
+        workSteps: [],
+        workWindow: undefined,
+        earlierSteps: false,
+        answer: '',
+        segmentStartedAt: event.createdAt,
+      };
+    }
     case 'answer.delta': {
       const text = typeof payload.text === 'string' ? payload.text : '';
       return { ...turn, answer: turn.answer + text };
@@ -1413,13 +1497,13 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
       const gitChanges = parseManagerTurnChanges(response?.git_changes) ?? turn.gitChanges;
       return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, answer, ...(gitChanges ? { gitChanges } : {}) }
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, priorSegments: undefined, segmentStartedAt: undefined, answer, ...(gitChanges ? { gitChanges } : {}) }
         : { ...turn, answer, ...(gitChanges ? { gitChanges } : {}) };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, priorSegments: undefined, segmentStartedAt: undefined };
     case 'turn.failed':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, priorSegments: undefined, segmentStartedAt: undefined, error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }

@@ -83,7 +83,8 @@ export function useOriginalQueue({
     }
     setInsertions(previous => {
       const same = (row: SteeringUpdate) => row.turnId === target && Boolean(
-        (queued && row.queuedTurnId === queued) || (update.id && row.id === update.id)
+        (queued && row.queuedTurnId === queued)
+        || (update.id && (row.id === update.id || row.clientIngressId === update.id))
         || (update.messageId && row.messageId === update.messageId));
       const prior = previous.find(same);
       const next = { ...prior, ...update, turnId: target, messageId: update.messageId ?? prior?.messageId,
@@ -201,7 +202,7 @@ export function useOriginalQueue({
     messageForTurn={messageForTurn} onSteer={turn => { void change(turn, 'steer'); }}
     onEdit={(turn, text) => change(turn, 'edit', text)} onCancel={turn => { void change(turn, 'cancel'); }}
     onReorder={reorder} />;
-  return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, promoted };
+  return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, insertions, promoted };
 }
 
 

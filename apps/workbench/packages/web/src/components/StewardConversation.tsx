@@ -40,7 +40,9 @@ import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import { ContextUsageMeter } from './ContextUsageMeter';
 import type { ContextUsageSnapshot } from '../loopx/context-usage';
-import { MAX_STEWARD_IMAGES, applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+import {
+  MAX_STEWARD_IMAGES, applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+  matchesTurnSteerMarker,
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerQueue, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
@@ -924,7 +926,7 @@ export function StewardConversation({
     }
     if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable,
+  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.priorSegments?.length, turn?.answer, composerUnavailable,
     streamCardCount, recordScrollEnd, collapsed, queue?.length, notes.length, images.length, uploads.length, files.error]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
@@ -1267,6 +1269,7 @@ export function StewardConversation({
           onEvent: (event: ManagerEvent) => {
             if (!ownsTurn()) return;
             if (event.id) cursorRef.current = event.id;
+            if (event.kind === 'turn.steered') setSteered(undefined);
             // Folded here, not in a state updater (React may defer those to the next render): when the
             // stream closes, finishTurn reads the ref before any render.
             showTurn(applyManagerEvent(turnRef.current!, event));
@@ -1700,7 +1703,12 @@ export function StewardConversation({
         </div>
       ) : null}
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
-        : groupedMessages.map(entry => entry.kind === 'background_fold'
+        : groupedMessages
+          .filter(entry => {
+            if (!turn?.priorSegments?.length || entry.kind === 'background_fold') return true;
+            return !turn.priorSegments.some(segment => matchesTurnSteerMarker(entry.message, turn.turnId, segment.steer));
+          })
+          .map(entry => entry.kind === 'background_fold'
           ? (
             <details key={entry.id} className="steward-bg-fold">
               <summary className="steward-bg-fold-summary">{t('loopx.stewardFold.background', entry.messages.length)}</summary>
@@ -1779,16 +1787,61 @@ export function StewardConversation({
                 />
               </Fragment>)}
       {turn ? <>
+        {turn.priorSegments?.map((segment, index) => {
+          const matchedMsg = messages?.find(message => matchesTurnSteerMarker(message, turn.turnId, segment.steer));
+          const steerText = matchedMsg?.text?.trim()
+            ? matchedMsg.text
+            : segment.steer.message?.trim()
+              ? segment.steer.message
+              : t('loopx.original.steerSent');
+          return (
+            <Fragment key={`${turn.turnId}:seg:${index}:${segment.steer.id}`}>
+              {segment.workSteps.length > 0 ? (
+                <StewardWorkSteps
+                  statusSteps={segment.steps}
+                  steps={segment.workSteps}
+                  earlierSteps={segment.earlierSteps}
+                  turnState="idle"
+                  live={false}
+                  startedAt={segment.startedAt}
+                  endedAt={segment.endedAt}
+                  roots={roots}
+                  onOpenFile={onOpenFile}
+                />
+              ) : null}
+              {segment.answer ? <div className="row assistant">
+                <EntityMarkdown
+                  text={segment.answer}
+                  done
+                  entityIndex={entityIndex}
+                  onOpenEntity={handleEntityOpen}
+                  onOpenThread={onOpenThread}
+                  className="markdown"
+                />
+              </div> : null}
+              <div
+                className="row user original-steered-message original-steered-live"
+                data-original-steered="true"
+                data-steer-id={segment.steer.clientIngressId || segment.steer.id || undefined}
+              >
+                <span className="original-steered-badge" data-original-steered-badge="true">
+                  {t('loopx.original.steeredBadge')}
+                </span>
+                <div className="bubble">{steerText}</div>
+              </div>
+            </Fragment>
+          );
+        })}
         {turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping' || turn.steps.length > 0 || (turn.workSteps?.length ?? 0) > 0 ? (
           <StewardWorkSteps
-            key={turn.turnId}
+            key={`${turn.turnId}:seg:${turn.priorSegments?.length ?? 0}`}
             statusSteps={turn.steps}
             steps={turn.workSteps ?? []}
             earlierSteps={turn.earlierSteps}
             turnState={turn.state}
             live={turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping'}
             stopping={turn.state === 'stopping'}
-            startedAt={turn.startedAt}
+            startedAt={turn.segmentStartedAt ?? turn.startedAt}
             endedAt={turn.endedAt}
             roots={roots}
             onOpenFile={onOpenFile}
