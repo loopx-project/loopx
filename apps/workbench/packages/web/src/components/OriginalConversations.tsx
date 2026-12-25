@@ -1454,6 +1454,13 @@ function AgentConversations({
     ? visibleMessages.filter(message => !priorSegments.some(segment =>
       matchesTurnSteerMarker(message, liveTurn!.turnId, segment.steer)))
     : visibleMessages;
+  const activeTurnInitialPrompts = directReader && !initial && showLiveTurn && priorSegments.length && liveTurn
+    ? renderedMessages.filter(message =>
+      message.role === 'user' && message.origin !== 'native_loopx' && message.turnId === liveTurn.turnId)
+    : [];
+  const historyMessages = activeTurnInitialPrompts.length
+    ? renderedMessages.filter(message => !activeTurnInitialPrompts.includes(message))
+    : renderedMessages;
 
   const renderSteeredBubble = (
     key: string,
@@ -1502,18 +1509,50 @@ function AgentConversations({
 
   const liveBubble = showLiveTurn && liveTurn ? (
     <>
+      {activeTurnInitialPrompts.map(message => {
+        const noted = splitNotes(message.text);
+        const split = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
+        const sentNoteImages = message.images?.map(img => ({ name: img.name, url: img.data_url }));
+        return (
+          <div
+            key={`live-initial:${message.id}`}
+            data-message-key={message.id}
+            data-live-turn-initial={liveTurn.turnId}
+            className="row user original-live-initial"
+          >
+            {noted.notes.length > 0 && (
+              <SentNotes
+                notes={noted.notes}
+                images={sentNoteImages}
+                onOpenImage={message.images?.length ? (imgIdx) => setNoteGallery({ images: message.images!, index: imgIdx }) : undefined}
+              />
+            )}
+            {split.quote !== null && (
+              <div className="bubble-quote" title={split.quote}>{split.quote}</div>
+            )}
+            <ConversationImages images={message.images} />
+            {split.body.trim()
+              ? <div className="bubble"><ChatMessagePreview text={split.body}>{split.body}</ChatMessagePreview></div>
+              : (!noted.notes.length && split.quote === null && !message.images?.length && message.hasAttachments)
+                ? <div className="bubble"><span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span></div>
+                : null}
+            {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
+              <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
+          </div>
+        );
+      })}
       {priorSegments.map((segment, index) => {
         const { steer } = segment;
         const matchedInsert = insertions.find(item => item.turnId === liveTurn.turnId && matchesSteerUpdate(item, steer));
         const matchedMsg = history.find(message => matchesTurnSteerMarker(message, liveTurn.turnId, steer));
+        const steerImages = matchedMsg?.images?.length ? matchedMsg.images : matchedInsert?.images;
         const steerText = matchedMsg?.text?.trim()
           ? matchedMsg.text
           : matchedInsert?.message?.trim()
             ? matchedInsert.message
             : steer.message?.trim()
               ? steer.message
-              : t('loopx.original.steerSent');
-        const steerImages = matchedMsg?.images?.length ? matchedMsg.images : matchedInsert?.images;
+              : (steerImages?.length || matchedMsg?.hasAttachments) ? '' : t('loopx.original.steerSent');
         const hasAssistantContent = segment.workSteps.length > 0 || Boolean(segment.answer);
         return <Fragment key={`${liveTurn.turnId}:seg:${index}:${steer.id}`}>
           {hasAssistantContent && (
@@ -1977,7 +2016,7 @@ function AgentConversations({
       {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
     </div>}
     {directReader && !initial && <>{liveBubble}{steeredBubbles}</>}
-    {view.kind === 'history' && (renderedMessages.length ? <ol className="original-messages" {...gestures}>{(directReader && !initial ? newestTurnsFirst(renderedMessages) : renderedMessages).map(message => {
+    {view.kind === 'history' && (historyMessages.length ? <ol className="original-messages" {...gestures}>{(directReader && !initial ? newestTurnsFirst(historyMessages) : historyMessages).map(message => {
       const steered = message.role === 'user' && message.origin !== 'native_loopx'
         && Boolean(message.clientIngressId || message.id.startsWith('steer-') || (message.turnId && queue.promoted.has(message.turnId)));
       const isHandoffPrep = Boolean(handoff && message.turnId && preparationIds.has(message.turnId));
@@ -2014,11 +2053,13 @@ function AgentConversations({
             </span>
           </div>
         ) : isHandoffPrep ? (
-          <div className="bubble">
+          <>
             <ConversationImages images={message.images} />
-            {linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
-                <pre>{message.text}</pre></details>}
-          </div>
+            <div className="bubble">
+              {linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
+                  <pre>{message.text}</pre></details>}
+            </div>
+          </>
         ) : (
           <>
             {userNoted && userNoted.notes.length > 0 && (

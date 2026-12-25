@@ -996,6 +996,139 @@ test('mid-turn history containing a persisted steer-* row claimed by live priorS
   const historySteers = ui.root.findAllByProps({ 'data-original-steered-message': 'true' });
   assert.equal(liveSteers.length, 1, 'persisted steer must render once in the live segment slot');
   assert.equal(historySteers.length, 0, 'claimed steer must be filtered from visibleMessages');
-  assert.match(textOf(ui.root.findByType('ol')), /Initial prompt/);
-  assert.doesNotMatch(textOf(ui.root.findByType('ol')), /Persisted mid-turn steer/);
+  // In directReader mode, once steered, the active turn's initial prompt moves above liveBubble.
+  const initialNodes = ui.root.findAllByProps({ 'data-live-turn-initial': activeTurnId });
+  assert.equal(initialNodes.length, 1);
+  assert.match(textOf(initialNodes[0]), /Initial prompt/);
+  assert.equal(ui.root.findAllByType('ol').length, 0, 'no redundant history list when only active turn rows exist');
+});
+
+test('real Core promoted queued_turn_id steer (no payload.message, no client_ingress_id) recovers text/image, places image outside .bubble, and groups initial prompt above', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true, value: new URL('http://127.0.0.1:8796/'),
+  });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const storage = new Map<string, string>();
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const session = { ...makeSession('codex'), steering: true };
+  // Matches real Core persistence: promoted message keeps its original turn_id (q-promoted), no client_ingress_id.
+  const messages = [
+    { message_id: 'msg-older', role: 'user', text: 'Older turn prompt', turn_id: 'turn-old',
+      created_at: '2026-12-26T00:50:00Z' },
+    { message_id: 'msg-active', role: 'user', text: 'Active initial prompt', turn_id: activeTurnId,
+      created_at: '2026-12-26T01:00:00Z' },
+    { message_id: 'msg-q-promoted', role: 'user', text: '', turn_id: 'q-promoted',
+      attachments: [{ data_url: tinyPng, name: 'only-image.png' }],
+      created_at: '2026-12-26T01:00:10Z' },
+  ];
+  const encoder = new TextEncoder();
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes(`/turns/${activeTurnId}/events`)) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          // Real Core payload: NO payload.message and NO message_id for promoted queued turns.
+          const frames = [
+            { id: '1', kind: 'answer.delta', created_at: '2026-12-26T01:00:05Z', payload: { text: 'Before promoted steer.' } },
+            { id: '2', kind: 'turn.steered', created_at: '2026-12-26T01:00:10Z',
+              payload: { client_ingress_id: 'cid-promoted-1', queued_turn_id: 'q-promoted' } },
+            { id: '3', kind: 'answer.delta', created_at: '2026-12-26T01:00:15Z', payload: { text: 'After promoted steer.' } },
+          ];
+          for (const frame of frames) {
+            controller.enqueue(encoder.encode(
+              `id: ${frame.id}\nevent: ${frame.kind}\ndata: ${JSON.stringify(frame)}\n\n`,
+            ));
+          }
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/api/chat/capabilities')) {
+      return Response.json({ ok: true, adapters: [{ agent_id: 'codex', available: true, steering: true }] });
+    }
+    if (url === queuePath) {
+      return Response.json({ ok: true, session_id: 'second', active_turn_id: activeTurnId, turns: [] });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer',
+        available: true, continue_goal: false, reply_routes: [] });
+    }
+    if (url.includes('/api/chat/sessions?')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
+    }
+    if (url.endsWith('/api/chat/sessions/second')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages,
+        message_page: { total: messages.length, offset: 0, order: 'tail', prev_cursor: null, next_cursor: null } });
+    }
+    return Response.json({ ok: true });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true,
+    }));
+  });
+  const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  for (let i = 0; i < 10; i += 1) {
+    await act(async () => { await flush(); });
+    if (ui.root.findAllByProps({ 'data-live-turn-segment': 0 }).length) break;
+  }
+  ctx.after(() => {
+    if (streamController) { try { streamController.close(); } catch { /* already closed */ } }
+    act(() => ui.unmount());
+  });
+
+  const walkTree = (node: unknown, out: Array<{ type: string; props: Record<string, unknown>; text: string }> = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) { for (const child of node) walkTree(child, out); return out; }
+    const el = node as { type?: unknown; props?: Record<string, unknown>; children?: unknown[] };
+    if (el.props) out.push({ type: String(el.type ?? ''), props: el.props, text: textOf(el) });
+    if (Array.isArray(el.children)) for (const child of el.children) walkTree(child, out);
+    return out;
+  };
+  const nodes = walkTree(ui.toJSON());
+  const initIdx = nodes.findIndex(n => n.props['data-live-turn-initial'] === activeTurnId);
+  const seg0Idx = nodes.findIndex(n => n.props['data-live-turn-segment'] === 0);
+  const steerIdx = nodes.findIndex(n => n.props['data-original-steered'] === 'true');
+  const activeIdx = nodes.findIndex(n => n.props['data-live-turn'] === activeTurnId);
+  const olIdx = nodes.findIndex(n => n.type === 'ol');
+  assert.ok(initIdx >= 0 && seg0Idx > initIdx && steerIdx > seg0Idx && activeIdx > steerIdx && olIdx > activeIdx,
+    `expected initial(${initIdx}) < seg0(${seg0Idx}) < steer(${steerIdx}) < active(${activeIdx}) < olderHistory(${olIdx})`);
+
+  // Image-only steered bubble renders image OUTSIDE .bubble and has NO fake steerSent text.
+  const steerInst = ui.root.findByProps({ 'data-original-steered': 'true' });
+  assert.equal(steerInst.findAllByType('img').length, 1);
+  assert.equal(steerInst.findAllByProps({ className: 'bubble' }).length, 0,
+    'image-only steer must not render an empty or fake-text .bubble');
+  assert.doesNotMatch(textOf(steerInst), new RegExp(t('loopx.original.steerSent')));
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered-message': 'true' }).length, 0);
+  assert.match(textOf(ui.root.findByType('ol')), /Older turn prompt/);
+  assert.doesNotMatch(textOf(ui.root.findByType('ol')), /Active initial prompt/);
 });

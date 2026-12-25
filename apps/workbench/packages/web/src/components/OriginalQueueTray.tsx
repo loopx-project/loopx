@@ -98,9 +98,10 @@ export function useOriginalQueue({
     if (typeof id !== 'string' || !id) return;
     const queued = typeof payload.queued_turn_id === 'string' ? payload.queued_turn_id : undefined;
     const stored = queued && messageForTurn(queued);
+    const hasStoredMedia = Boolean(stored && (stored.images?.length || stored.hasAttachments));
     const message = (typeof payload.message === 'string' && payload.message.trim())
       || (stored && stored.text) || latest.current.turns.find(row => row.turnId === queued)?.preview
-      || t('loopx.original.steerSent');
+      || (hasStoredMedia ? '' : t('loopx.original.steerSent'));
     inserted(target, { id, message, queuedTurnId: queued,
       messageId: typeof payload.message_id === 'string' ? payload.message_id : undefined });
   }

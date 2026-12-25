@@ -601,6 +601,7 @@ test('turn.steered seals pre-steer work/answer into priorSegments, is idempotent
   assert.deepEqual(turn.priorSegments![0]!.workSteps.map(s => s.id), ['cmd-a']);
   assert.deepEqual(turn.priorSegments![0]!.steer, {
     id: 'cid-1',
+    eventId: '3',
     clientIngressId: 'cid-1',
     messageId: 'steer-1',
     queuedTurnId: 'q-1',
@@ -671,11 +672,80 @@ test('turn.steered with empty pre-steer segment still records marker cleanly', (
   assert.equal(turn.answer, 'On it.');
 });
 
-test('matchesTurnSteerMarker matches only user rows on the active turn by messageId or clientIngressId', () => {
+test('matchesTurnSteerMarker matches active steer rows and promoted queued_turn_id rows without client_ingress_id', () => {
   const steer = { id: 'cid-1', clientIngressId: 'cid-1', messageId: 'steer-1' };
   assert.equal(matchesTurnSteerMarker({ id: 'steer-1', role: 'user', turnId: 't-1' }, 't-1', steer), true);
   assert.equal(matchesTurnSteerMarker({ id: 'other', role: 'user', turnId: 't-1', clientIngressId: 'cid-1' }, 't-1', steer), true);
   assert.equal(matchesTurnSteerMarker({ id: 'steer-1', role: 'agent', turnId: 't-1' }, 't-1', steer), false);
   assert.equal(matchesTurnSteerMarker({ id: 'steer-1', role: 'user', turnId: 't-2' }, 't-1', steer), false);
   assert.equal(matchesTurnSteerMarker({ id: 'initial', role: 'user', turnId: 't-1' }, 't-1', steer), false);
+
+  const promoted = { id: 'cid-promoted', clientIngressId: 'cid-promoted', queuedTurnId: 'q-99' };
+  assert.equal(matchesTurnSteerMarker({ id: 'msg-q99', role: 'user', turnId: 'q-99' }, 't-1', promoted), true);
+  assert.equal(matchesTurnSteerMarker({ id: 'msg-q99', role: 'agent', turnId: 'q-99' }, 't-1', promoted), false);
+});
+
+test('answer.final with full pre+post concatenated text never duplicates pre-steer segment below steer bubble', () => {
+  let turn: ManagerTurn = {
+    turnId: 't-final',
+    eventsPath: '/api/loopx/api/chat/sessions/x/turns/t-final/events',
+    state: 'streaming',
+    startedAt: '2026-12-26T01:00:00Z',
+    steps: [],
+    workSteps: [],
+    answer: '',
+    error: null,
+  };
+  turn = applyManagerEvent(turn, { id: '1', kind: 'answer.delta', payload: { text: 'Pre-steer answer.' } });
+  turn = applyManagerEvent(turn, {
+    id: '2',
+    kind: 'turn.steered',
+    payload: { client_ingress_id: 'cid-1', queued_turn_id: 'q-1' },
+  });
+  assert.ok(turn.segmentStartedAt && Number.isFinite(Date.parse(turn.segmentStartedAt)),
+    'missing createdAt falls back to a valid ISO timestamp for segmentStartedAt');
+  assert.ok(turn.priorSegments![0]!.endedAt && Number.isFinite(Date.parse(turn.priorSegments![0]!.endedAt)));
+
+  turn = applyManagerEvent(turn, { id: '3', kind: 'answer.delta', payload: { text: 'Post-steer reply.' } });
+  // Full concatenated response from adapter strips prior segment prefix cleanly.
+  const stripped = applyManagerEvent(turn, {
+    id: '4',
+    kind: 'answer.final',
+    payload: { response: { message: 'Pre-steer answer.\n\nPost-steer reply. Final note.' } },
+  });
+  assert.equal(stripped.answer, 'Post-steer reply. Final note.');
+
+  // Non-prefix combined response must not clobber streamed post-steer answer.
+  const kept = applyManagerEvent(turn, {
+    id: '5',
+    kind: 'answer.final',
+    payload: { response: { message: 'Rewritten full summary combining both segments.' } },
+  });
+  assert.equal(kept.answer, 'Post-steer reply.');
+
+  // Empty response.message on turn.completed merges prior + active answers instead of dropping pre-steer text.
+  const completed = applyManagerEvent(turn, { id: '6', kind: 'turn.completed', payload: {} });
+  assert.equal(completed.answer, 'Pre-steer answer.\n\nPost-steer reply.');
+  assert.equal(completed.priorSegments, undefined);
+});
+
+test('turn.steered eventId never collides with client_ingress_id during deduplication', () => {
+  let turn: ManagerTurn = {
+    turnId: 't-collision',
+    eventsPath: '/api/loopx/api/chat/sessions/x/turns/t-collision/events',
+    state: 'streaming',
+    steps: [],
+    workSteps: [],
+    answer: '',
+    error: null,
+  };
+  // First steer has client_ingress_id = '1', event id = '10'.
+  turn = applyManagerEvent(turn, {
+    id: '10',
+    kind: 'turn.steered',
+    payload: { client_ingress_id: '1' },
+  });
+  // Second steer has no client_ingress_id and event id = '1' — must NOT collide with steer 1's clientIngressId.
+  turn = applyManagerEvent(turn, { id: '1', kind: 'turn.steered', payload: {} });
+  assert.equal(turn.priorSegments?.length, 2);
 });

@@ -48,6 +48,7 @@ import {
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, requiresRestrictedProfile,
+  type ChatImage,
   type ChatUpload,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot, type StewardRuntimeProfile,
@@ -439,6 +440,8 @@ export function StewardConversation({
   const activeId = stoppable ? turn?.turnId : undefined;
   const [steerTurn, setSteerTurn] = useState<string>();
   const [steered, setSteered] = useState<string>();
+  const steeredInputsRef = useRef<Array<{ id: string; turnId: string; message: string; images?: ChatImage[]; uploads?: ChatUpload[] }>>([]);
+  const observedSteerIdsRef = useRef<Set<string>>(new Set());
   const pending = unconfirmedPost.current;
   const retryPost = !followUpSending && pending && pending.sessionId === writableSession && !uploads.length
     && pending.message === messageBody(draft, notes, images) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
@@ -680,6 +683,8 @@ export function StewardConversation({
     setQueuePage(undefined);
     setSteerTurn(undefined);
     setSteered(undefined);
+    steeredInputsRef.current = [];
+    observedSteerIdsRef.current.clear();
     attemptRef.current++;
     sendAbort.current?.abort();
     streamAbort.current?.abort();
@@ -1269,7 +1274,11 @@ export function StewardConversation({
           onEvent: (event: ManagerEvent) => {
             if (!ownsTurn()) return;
             if (event.id) cursorRef.current = event.id;
-            if (event.kind === 'turn.steered') setSteered(undefined);
+            if (event.kind === 'turn.steered') {
+              const ingress = event.payload?.client_ingress_id;
+              if (typeof ingress === 'string' && ingress) observedSteerIdsRef.current.add(ingress);
+              setSteered(undefined);
+            }
             // Folded here, not in a state updater (React may defer those to the next render): when the
             // stream closes, finishTurn reads the ref before any render.
             showTurn(applyManagerEvent(turnRef.current!, event));
@@ -1375,10 +1384,21 @@ export function StewardConversation({
       try {
         setSteered(undefined);
         if (steerTarget) {
-          await steerOriginalTurn({ sessionId: id }, token, steerTarget, body, clientTurnId, followUp, imageInput);
+          steeredInputsRef.current = [
+            ...steeredInputsRef.current.filter(item => item.id !== clientTurnId),
+            { id: clientTurnId, turnId: steerTarget, message: body, images: imageInput, uploads: sentUploads },
+          ];
+          try {
+            await steerOriginalTurn({ sessionId: id }, token, steerTarget, body, clientTurnId, followUp, imageInput);
+          } catch (steerErr) {
+            steeredInputsRef.current = steeredInputsRef.current.filter(item => item.id !== clientTurnId);
+            throw steerErr;
+          }
           if (followUp.aborted || sessionRef.current !== id) return;
           confirmed();
-          setSteered(steerTarget);
+          const alreadyObserved = observedSteerIdsRef.current.has(clientTurnId)
+            || Boolean(turnRef.current?.priorSegments?.some(seg => seg.steer.clientIngressId === clientTurnId));
+          if (!alreadyObserved) setSteered(steerTarget);
           return;
         }
         const accepted = await post(followUp);
@@ -1789,11 +1809,21 @@ export function StewardConversation({
       {turn ? <>
         {turn.priorSegments?.map((segment, index) => {
           const matchedMsg = messages?.find(message => matchesTurnSteerMarker(message, turn.turnId, segment.steer));
-          const steerText = matchedMsg?.text?.trim()
+          const cached = segment.steer.clientIngressId
+            ? steeredInputsRef.current.find(item => item.turnId === turn.turnId && item.id === segment.steer.clientIngressId)
+            : undefined;
+          const rawText = matchedMsg?.text?.trim()
             ? matchedMsg.text
-            : segment.steer.message?.trim()
-              ? segment.steer.message
-              : t('loopx.original.steerSent');
+            : cached?.message?.trim()
+              ? cached.message
+              : segment.steer.message?.trim()
+                ? segment.steer.message
+                : '';
+          const steerImages = matchedMsg?.images?.length ? matchedMsg.images : cached?.images;
+          const steerUploads = matchedMsg?.uploads?.length ? matchedMsg.uploads : cached?.uploads;
+          const noted = splitNotes(rawText);
+          const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
+          const hasMedia = Boolean(steerImages?.length || steerUploads?.length);
           return (
             <Fragment key={`${turn.turnId}:seg:${index}:${segment.steer.id}`}>
               {segment.workSteps.length > 0 ? (
@@ -1827,7 +1857,30 @@ export function StewardConversation({
                 <span className="original-steered-badge" data-original-steered-badge="true">
                   {t('loopx.original.steeredBadge')}
                 </span>
-                <div className="bubble">{steerText}</div>
+                {noted.notes.length > 0 ? (
+                  <SentNotes
+                    notes={noted.notes}
+                    images={steerImages?.map(image => ({ name: image.name, url: image.data_url }))}
+                    onOpenImage={steerImages?.length ? (imgIdx) => setSentNoteGallery({
+                      images: steerImages.map(image => ({ name: image.name, url: image.data_url })),
+                      index: imgIdx,
+                    }) : undefined}
+                  />
+                ) : null}
+                {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
+                {steerImages?.length ? <ImageStrip images={steerImages.map(image => ({
+                  name: image.name, url: image.data_url,
+                }))} /> : null}
+                {steerUploads?.length ? <div className="steward-history-files">
+                  {steerUploads.map(upload => <HistoryUploadChip key={upload.id} upload={upload} token={token} />)}
+                </div> : null}
+                {body
+                  ? <div className="bubble">{body}</div>
+                  : !hasMedia
+                    ? <div className="bubble">{matchedMsg?.hasAttachments
+                        ? <span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span>
+                        : t('loopx.original.steerSent')}</div>
+                    : null}
               </div>
             </Fragment>
           );

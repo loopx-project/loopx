@@ -1936,6 +1936,9 @@ button.goal-task-session { padding-inline: 7px; }
   margin-top: 16px;
 }
 
+.original-live-initial {
+  margin: 6px 0 10px;
+}
 .original-live-turn {
   margin: 10px 0 18px;
 }
