@@ -516,10 +516,11 @@ def _next_advancement(
             latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
-        if latest is not None and latest is cache.get(operation):
+        if (latest is not None and primary is not None
+                and (latest is primary or latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)):
             # Read persisted retries even when binding a choice. Only the idle
             # pump can offer a missing attempt, never a read-only recheck.
-            retry, latest = retry_candidate(store, actor, operation, latest, probe)
+            retry, resolved = retry_candidate(store, actor, operation, primary, probe)
             if retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, retry):
                     return None
@@ -527,6 +528,8 @@ def _next_advancement(
                 if not attempts:
                     return retry
                 break
+            if latest is primary:
+                latest = resolved
             client_id = latest.get("client_turn_id")
             if isinstance(client_id, str) and client_id.startswith("managed."):
                 latest_op = client_id.removeprefix("managed.")
