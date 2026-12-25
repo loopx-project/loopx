@@ -13,9 +13,10 @@ import { clockLabel, splitNotes, splitUserQuote, withNotes } from '../timeline';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { LoopCycleIcon } from './LoopCycleIcon';
-import type { DraftNote } from './Composer';
+import { addNoteWithImages, removeDraftImage, removeDraftNote, resolveDraftNotesForSend, type DraftNote } from './draft-notes';
 import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
+import { Lightbox } from './Lightbox';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { editMemberMention, memberMentions, mentionAt } from '../mentions';
 import { IconCheck, IconClose, IconCopy, IconFile, IconImage, IconPlus, IconQuote, IconRead, IconSend, IconStop } from './icons';
@@ -39,8 +40,7 @@ import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import { ContextUsageMeter } from './ContextUsageMeter';
 import type { ContextUsageSnapshot } from '../loopx/context-usage';
-import {
-  applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+import { MAX_STEWARD_IMAGES, applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerQueue, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
@@ -177,8 +177,9 @@ function StewardMessageActions({
   );
 }
 
-function messageBody(text: string, notes: DraftNote[]) {
-  return notes.length ? withNotes(notes, text.trim()) : text.trim();
+function messageBody(text: string, notes: DraftNote[], images: readonly { id: string }[] = []) {
+  const resolved = resolveDraftNotesForSend(notes, images);
+  return resolved.length ? withNotes(resolved, text.trim()) : text.trim();
 }
 
 function attachmentIds(images: ComposerAttachments['images'], uploads: ChatUpload[]) {
@@ -285,6 +286,8 @@ export function StewardConversation({
   const onNotesChangeRef = useRef(onNotesChange);
   onNotesChangeRef.current = onNotesChange;
   const [selectionSheetText, setSelectionSheetText] = useState<string | null>(null);
+  const [notePreviewIndex, setNotePreviewIndex] = useState<number | null>(null);
+  const [sentNoteGallery, setSentNoteGallery] = useState<{ images: { name: string; url: string }[]; index: number } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ text: string; x: number; y: number; nonce: number } | null>(null);
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number; query: string } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -507,8 +510,22 @@ export function StewardConversation({
 
   const removeNote = React.useCallback((id: string) => {
     unconfirmedPost.current = null;
-    updateNotes(notesRef.current.filter(item => item.id !== id));
-  }, [updateNotes]);
+    const next = removeDraftNote(notesRef.current, files.snapshot().images, id);
+    updateNotes(next.notes);
+    if (next.removedImages.length) {
+      files.remove({ images: next.removedImages, uploads: [] });
+      setNotePreviewIndex(null);
+    }
+  }, [files, updateNotes]);
+
+  const removeImageFromDraft = React.useCallback((targetImage: { id: string }) => {
+    unconfirmedPost.current = null;
+    const currentImages = files.snapshot().images;
+    const next = removeDraftImage(notesRef.current, currentImages, targetImage.id);
+    if (next.removed) files.remove({ images: [next.removed], uploads: [] });
+    if (next.notes !== notesRef.current) updateNotes(next.notes);
+    setNotePreviewIndex(null);
+  }, [files, updateNotes]);
 
   useLayoutEffect(() => bind(writableSession), [bind, writableSession]);
 
@@ -525,11 +542,21 @@ export function StewardConversation({
       ...(note.file ? { file: note.file } : {}),
       ...(note.source ? { source: note.source } : {}),
       ...(note.reference ? { reference: note.reference } : {}),
+      ...(note.attachedImageIds?.length ? { attachedImageIds: note.attachedImageIds } : {}),
     };
-    updateNotes([...notesRef.current.filter(item => item.id !== incoming.id), incoming]);
+    const pending = note.pendingImages ?? [];
+    const currentImages = files.snapshot().images;
+    let addedImages: typeof currentImages = [];
+    if (pending.length) {
+      const stored = files.addPreparedImages(pending);
+      stored.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
+      addedImages = stored.accepted;
+    }
+    const merged = addNoteWithImages(notesRef.current, currentImages, incoming, MAX_STEWARD_IMAGES, 0, addedImages);
+    if (merged.addedNote) updateNotes(merged.notes);
     onNoteConsumed?.(note.id);
     textareaRef.current?.focus?.();
-  }, [note, onNoteConsumed, updateNotes]);
+  }, [note, files, onNoteConsumed, updateNotes]);
 
   turnRef.current = turn;
   /** Sets the live turn and its ref together, so code that runs before the next render sees it. */
@@ -1267,7 +1294,7 @@ export function StewardConversation({
     text: string, attachments?: ComposerAttachments, followUp?: AbortSignal, steerTarget?: string,
   ) => {
     const pendingNotes = notesRef.current;
-    const body = messageBody(text, pendingNotes);
+    const body = messageBody(text, pendingNotes, attachments?.images ?? []);
     const imageInput = attachments?.images.map(image => ({
       name: image.name, data_url: `data:${image.mimeType};base64,${image.data}`,
     })) ?? [];
@@ -1682,7 +1709,16 @@ export function StewardConversation({
                 const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
                 return (
                   <div key={entry.message.id} className="row user" data-message-key={entry.message.id}>
-                    {noted.notes.length > 0 ? <SentNotes notes={noted.notes} /> : null}
+                    {noted.notes.length > 0 ? (
+                      <SentNotes
+                        notes={noted.notes}
+                        images={entry.message.images?.map(image => ({ name: image.name, url: image.data_url }))}
+                        onOpenImage={entry.message.images?.length ? (imgIdx) => setSentNoteGallery({
+                          images: entry.message.images!.map(image => ({ name: image.name, url: image.data_url })),
+                          index: imgIdx,
+                        }) : undefined}
+                      />
+                    ) : null}
                     {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
                     {entry.message.images?.length ? <ImageStrip images={entry.message.images.map(image => ({
                       name: image.name, url: image.data_url,
@@ -1957,7 +1993,14 @@ export function StewardConversation({
               </button>}
               {notes.length > 0 ? (
                 <div className="notes" aria-label={t('composer.notes', notes.length)}>
-                  {notes.map((n, i) => (
+                  {notes.map((n, i) => {
+                    const boundImages = (n.attachedImageIds ?? [])
+                      .map((imgId) => {
+                        const idx = files.images.findIndex(img => img.id === imgId);
+                        return idx >= 0 ? { image: files.images[idx]!, index: idx } : null;
+                      })
+                      .filter((entry): entry is { image: (typeof files.images)[number]; index: number } => entry !== null);
+                    return (
                     <div key={n.id} className="note-strip">
                       <span className="note-num">{i + 1}</span>
                       <span className="note-body">
@@ -1965,6 +2008,23 @@ export function StewardConversation({
                         <span className="note-quote" title={n.quote}>{n.quote}</span>
                         {n.comment ? <span className="note-comment">{n.comment}</span> : null}
                       </span>
+                      {boundImages.length > 0 && (
+                        <button
+                          type="button"
+                          className="note-attached-chip with-thumbs"
+                          aria-label={t('composer.noteAttachedLabel', boundImages.length)}
+                          title={t('files.preview')}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setNotePreviewIndex(boundImages[0]!.index)}
+                        >
+                          <span className="note-attached-thumbs">
+                            {boundImages.slice(0, 3).map(entry => (
+                              <img key={entry.image.id} src={entry.image.previewUrl} alt="" draggable={false} />
+                            ))}
+                          </span>
+                          <span>{t('composer.noteAttached', boundImages.length)}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="quote-remove"
@@ -1975,10 +2035,18 @@ export function StewardConversation({
                         <IconClose size={13} />
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : null}
-              <AttachmentDraft files={files} session={writableSession} />
+              <AttachmentDraft files={files} session={writableSession} onRemoveImage={removeImageFromDraft} />
+              {notePreviewIndex !== null && files.images[notePreviewIndex] ? (
+                <Lightbox
+                  images={files.images.map(image => ({ name: image.name, url: image.previewUrl }))}
+                  initialIndex={notePreviewIndex}
+                  onClose={() => setNotePreviewIndex(null)}
+                />
+              ) : null}
               <textarea
                 ref={textareaRef}
                 rows={1}
@@ -2156,6 +2224,13 @@ export function StewardConversation({
         text={selectionSheetText}
         onQuote={(picked) => addLocalNote(picked)}
         onClose={() => setSelectionSheetText(null)}
+      />
+    ) : null}
+    {sentNoteGallery ? (
+      <Lightbox
+        images={sentNoteGallery.images}
+        initialIndex={sentNoteGallery.index}
+        onClose={() => setSentNoteGallery(null)}
       />
     ) : null}
   </div>;

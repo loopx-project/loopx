@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type TouchEvent as ReactTouchEvent } from 'react';
+import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type MouseEvent as ReactMouseEvent, type TouchEvent as ReactTouchEvent } from 'react';
 import { copyText } from '../clipboard';
 import { useIsTouch } from '../hooks';
-import { IconArrowUp, IconCopy, IconQuote, IconSideChat } from './icons';
+import { prepareImage, type PreparedImage } from '../images';
+import { IconArrowUp, IconClose, IconCopy, IconImage, IconQuote, IconSideChat } from './icons';
+import { isImeComposing } from './draft-notes';
 import { t } from '../i18n';
 import type { NoteSource } from '../timeline';
 
@@ -11,9 +13,14 @@ interface Props {
    * range is the passage's place in the conversation, when it has one: a passage picked out of a
    * textarea (the writing page) has none. `file` is the thread-relative path it was picked out of.
    */
-  onNote: (quote: string, comment: string, range: Range | null, file?: string) => void;
+  onNote: (quote: string, comment: string, range: Range | null, file?: string, attachedImages?: PreparedImage[]) => void;
   onSideAsk: (text: string, threadId?: string) => void;
+  /** Explicit image attachment gate; overridden by a closer `[data-note-images="false"]` ancestor. */
+  imagesEnabled?: boolean;
 }
+
+/** Max screenshots/photos attached to a single selection note. */
+export const MAX_NOTE_IMAGES = 4;
 
 /** Rough size of the menu, so it can be centred on the selection without waiting for layout. */
 const MENU_WIDTH = 250;
@@ -21,9 +28,60 @@ const TAGGED_WIDTH = 330;
 const COMMENT_WIDTH = 320;
 const MENU_HEIGHT = 42;
 /** The comment card with the passage above the field, for the same purpose. */
-const COMMENT_HEIGHT = 96;
+const COMMENT_HEIGHT = 128;
+const COMMENT_THUMBS_HEIGHT = 56;
+const COMMENT_ERROR_HEIGHT = 24;
 /** Kept away from the viewport edges by this much. */
 const MARGIN = 8;
+
+export function estimateCommentHeight(imageCount: number, hasError: boolean): number {
+  return COMMENT_HEIGHT + (imageCount > 0 ? COMMENT_THUMBS_HEIGHT : 0) + (hasError ? COMMENT_ERROR_HEIGHT : 0);
+}
+
+/** Extracts pasted/dropped files from DataTransfer, falling back to DataTransferItem entries when needed. */
+export function extractClipboardFiles(data: Pick<DataTransfer, 'files' | 'items'> | null | undefined): File[] {
+  if (!data) return [];
+  const direct = data.files ? [...data.files] : [];
+  if (direct.length) return direct;
+  if (!data.items) return [];
+  return [...data.items]
+    .filter((item) => item.kind === 'file')
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => file !== null);
+}
+
+/** Filters candidate files for a single note, enforcing image-only and MAX_NOTE_IMAGES limits. */
+export function classifyNoteFiles(
+  files: readonly File[],
+  existingCount: number,
+  preparingCount = 0,
+  maxImages = MAX_NOTE_IMAGES,
+): { accepted: File[]; error: string | null } {
+  const pictures = files.filter((file) => file.type.startsWith('image/'));
+  const hasNonImage = pictures.length < files.length;
+  if (pictures.length === 0) {
+    return { accepted: [], error: hasNonImage ? t('selection.imageOnly') : null };
+  }
+  const room = maxImages - existingCount - preparingCount;
+  if (room <= 0) {
+    return { accepted: [], error: t('selection.maxImages', maxImages) };
+  }
+  const accepted = pictures.slice(0, room);
+  const dropped = pictures.length > room;
+  const error = dropped
+    ? t('selection.maxImagesDropped', maxImages)
+    : hasNonImage
+      ? t('selection.imageOnly')
+      : null;
+  return { accepted, error };
+}
+
+/** Checks whether the selection's target conversation allows attaching images to notes. */
+export function noteAllowsImages(el: Element | null | undefined, propEnabled = true): boolean {
+  if (!propEnabled) return false;
+  const marker = el?.closest?.('[data-note-images]')?.getAttribute('data-note-images');
+  return marker !== 'false';
+}
 
 /** The quick labels a passage in the writing body can be given with one tap. */
 const TAG_KEYS = ['delete', 'todo', 'why', 'example', 'keep'] as const;
@@ -86,7 +144,7 @@ function placeNear(rect: DOMRect, width: number, height = MENU_HEIGHT): { top: n
  * A passage in the writing body first offers the quick labels of writing mode. The browser's own
  * menu (where it shows one) stays as it is.
  */
-export function SelectionMenu({ onNote, onSideAsk }: Props) {
+export function SelectionMenu({ onNote, onSideAsk, imagesEnabled = true }: Props) {
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   // Where the selection is: in a file (its path), in the writing body (the quick labels), or neither.
   const [pick, setPick] = useState<{ file?: string; body: boolean } | null>(null);
@@ -94,8 +152,25 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
   // held here until the note is added or dropped.
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
+  const [attachedImages, setAttachedImages] = useState<PreparedImage[]>([]);
+  const [preparingImages, setPreparingImages] = useState(0);
+  const [imageError, setImageError] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const [allowImages, setAllowImages] = useState(imagesEnabled);
+  const composingRef = useRef(false);
   const commentingRef = useRef(false);
   commentingRef.current = commenting;
+  const allowImagesRef = useRef(imagesEnabled);
+  allowImagesRef.current = allowImages;
+  const attachedImagesRef = useRef<PreparedImage[]>([]);
+  attachedImagesRef.current = attachedImages;
+  const preparingRef = useRef(0);
+  const imageErrorRef = useRef('');
+  imageErrorRef.current = imageError;
+  const sessionRef = useRef(0);
+  const pickingFileRef = useRef(false);
+  const pickResetRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const pickRef = useRef<{ file?: string; body: boolean } | null>(null);
   // The selection can vanish between tapping the button and its click; text and range are taken first.
   const textRef = useRef('');
@@ -120,7 +195,9 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
         if (touchRef.current) return;
         // The passage scrolls with the page; the field follows it.
         const range = rangeRef.current;
-        if (range) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, COMMENT_HEIGHT));
+        if (range) {
+          setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, estimateCommentHeight(attachedImagesRef.current.length + preparingRef.current, Boolean(imageErrorRef.current))));
+        }
         return;
       }
       // The writing page keeps its own selection (and so its menu) while it holds one; the sweep
@@ -138,9 +215,13 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
 
       textRef.current = text;
       rangeRef.current = range.cloneRange();
-      const where = picked(sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement ?? null);
+      const anchorEl = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement ?? null;
+      const where = picked(anchorEl);
       pickRef.current = where;
       setPick(where);
+      const canAttach = noteAllowsImages(anchorEl, imagesEnabled);
+      allowImagesRef.current = canAttach;
+      setAllowImages(canAttach);
       // On a touch screen the menu is docked at the bottom and only needs to know it is showing.
       setPos(touchRef.current ? { top: 0, left: 0 } : placeNear(rect, where.body ? TAGGED_WIDTH : MENU_WIDTH));
     };
@@ -159,6 +240,9 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
       fieldRef.current = el;
       pickRef.current = where;
       setPick(where);
+      const canAttach = noteAllowsImages(el, imagesEnabled);
+      allowImagesRef.current = canAttach;
+      setAllowImages(canAttach);
       const anchor = pointerRef.current ?? { x: el.getBoundingClientRect().left + 40, y: el.getBoundingClientRect().top + 24 };
       setPos(touchRef.current
         ? { top: 0, left: 0 }
@@ -180,7 +264,7 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
       window.removeEventListener('scroll', read, true);
       window.removeEventListener('resize', read);
     };
-  }, []);
+  }, [imagesEnabled]);
 
   // The field took the focus and with it the selection; the passage stays marked while it is written about.
   useEffect(() => {
@@ -190,6 +274,43 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
     registry.set('loopx-note-pending', new Highlight(range));
     return () => void registry.delete('loopx-note-pending');
   }, [commenting]);
+
+  // Keep the floating card inside the viewport as thumbnails or an error line appear/disappear.
+  useEffect(() => {
+    if (!commenting || touch || !rangeRef.current) return;
+    setPos(placeNear(rangeRef.current.getBoundingClientRect(), COMMENT_WIDTH, estimateCommentHeight(attachedImages.length + preparingImages, Boolean(imageError))));
+  }, [commenting, touch, attachedImages.length, preparingImages, imageError]);
+
+  // Clear the file-picker guard once the OS dialog closes (via cancel or returning window focus).
+  useEffect(() => {
+    if (!commenting) return;
+    const clearGuard = () => {
+      if (!pickingFileRef.current) return;
+      if (pickResetRef.current !== null) window.clearTimeout(pickResetRef.current);
+      pickResetRef.current = window.setTimeout(() => {
+        pickResetRef.current = null;
+        pickingFileRef.current = false;
+      }, 0);
+    };
+    const input = fileInputRef.current;
+    input?.addEventListener('cancel', clearGuard);
+    window.addEventListener('focus', clearGuard);
+    return () => {
+      input?.removeEventListener('cancel', clearGuard);
+      window.removeEventListener('focus', clearGuard);
+      if (pickResetRef.current !== null) {
+        window.clearTimeout(pickResetRef.current);
+        pickResetRef.current = null;
+      }
+    };
+  }, [commenting]);
+
+  // Revoke any unsubmitted preview URLs if the menu unmounts mid-comment.
+  useEffect(() => () => {
+    sessionRef.current += 1;
+    attachedImagesRef.current.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+    attachedImagesRef.current = [];
+  }, []);
 
   // A tap anywhere else drops a comment being written; a drag (scrolling the thread to reread the
   // passage, or a scrollbar) does not. So it is decided when the press ends: a press the browser
@@ -201,9 +322,11 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
     if (!commenting) return;
     let press: { id: number; x: number; y: number } | null = null;
     const onDown = (e: PointerEvent) => {
+      if (pickingFileRef.current) { press = null; return; }
       press = rootRef.current && !e.composedPath().includes(rootRef.current) ? { id: e.pointerId, x: e.clientX, y: e.clientY } : null;
     };
     const onUp = (e: PointerEvent) => {
+      if (pickingFileRef.current) { press = null; return; }
       if (press?.id === e.pointerId && Math.hypot(e.clientX - press.x, e.clientY - press.y) < TAP_SLOP) close();
       press = null;
     };
@@ -218,13 +341,103 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
     };
   }, [commenting]);
 
-  const close = () => {
+  const close = (keepPreviewUrls = false) => {
+    sessionRef.current += 1;
+    pickingFileRef.current = false;
+    if (pickResetRef.current !== null) {
+      window.clearTimeout(pickResetRef.current);
+      pickResetRef.current = null;
+    }
+    if (!keepPreviewUrls) {
+      attachedImagesRef.current.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+    }
+    attachedImagesRef.current = [];
+    preparingRef.current = 0;
+    composingRef.current = false;
     setCommenting(false);
     setComment('');
+    setAttachedImages([]);
+    setPreparingImages(0);
+    setImageError('');
+    setDragOver(false);
     setPos(null);
     setPick(null);
     pickRef.current = null;
     fieldRef.current = null;
+  };
+
+  const handleFiles = async (files: File[]) => {
+    if (!allowImagesRef.current) return;
+    const { accepted, error } = classifyNoteFiles(files, attachedImagesRef.current.length, preparingRef.current);
+    setImageError(error ?? '');
+    if (!accepted.length) return;
+    const session = sessionRef.current;
+    preparingRef.current += accepted.length;
+    setPreparingImages(preparingRef.current);
+    const results = await Promise.allSettled(accepted.map(prepareImage));
+    if (sessionRef.current !== session) {
+      results.forEach((r) => {
+        if (r.status === 'fulfilled') URL.revokeObjectURL(r.value.previewUrl);
+      });
+      return;
+    }
+    preparingRef.current = Math.max(0, preparingRef.current - accepted.length);
+    setPreparingImages(preparingRef.current);
+    const ready = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed) setImageError(failed.reason instanceof Error ? failed.reason.message : t('composer.imageFailed'));
+    if (ready.length) {
+      const next = [...attachedImagesRef.current, ...ready];
+      attachedImagesRef.current = next;
+      setAttachedImages(next);
+    }
+  };
+
+  const removeAttachedImage = (id: string) => {
+    const target = attachedImagesRef.current.find((img) => img.id === id);
+    if (target) URL.revokeObjectURL(target.previewUrl);
+    const next = attachedImagesRef.current.filter((img) => img.id !== id);
+    attachedImagesRef.current = next;
+    setAttachedImages(next);
+    setImageError('');
+  };
+
+  const openFilePicker = () => {
+    if (!allowImagesRef.current) return;
+    if (attachedImagesRef.current.length + preparingRef.current >= MAX_NOTE_IMAGES) {
+      setImageError(t('selection.maxImages', MAX_NOTE_IMAGES));
+      return;
+    }
+    pickingFileRef.current = true;
+    fileInputRef.current?.click();
+  };
+
+  const onPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    if (!allowImagesRef.current) return;
+    const files = extractClipboardFiles(e.clipboardData);
+    if (!files.length) return;
+    e.preventDefault();
+    void handleFiles(files);
+  };
+
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!allowImagesRef.current) return;
+    if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
+    e.preventDefault();
+    setDragOver(true);
+  };
+
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+  };
+
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!allowImagesRef.current) return;
+    const files = extractClipboardFiles(e.dataTransfer);
+    setDragOver(false);
+    if (!files.length) return;
+    e.preventDefault();
+    void handleFiles(files);
   };
 
   if (!pos) return null;
@@ -242,14 +455,16 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
 
   const startComment = () => {
     const range = rangeRef.current;
-    if (range && !touch) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, COMMENT_HEIGHT));
+    if (range && !touch) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, estimateCommentHeight(attachedImagesRef.current.length + preparingRef.current, Boolean(imageErrorRef.current))));
     setCommenting(true);
   };
 
   const sendNote = (words: string) => {
-    onNote(textRef.current, words.trim(), rangeRef.current, pickRef.current?.file);
+    if (preparingRef.current > 0) return;
+    const images = allowImagesRef.current ? attachedImagesRef.current : [];
+    onNote(textRef.current, words.trim(), rangeRef.current, pickRef.current?.file, images.length ? images : undefined);
     document.getSelection()?.removeAllRanges();
-    close();
+    close(images.length > 0);
   };
 
   // The writing body's quick labels: one tap is the whole note; the last one waits for words.
@@ -267,6 +482,31 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
   );
 
   if (commenting) {
+    const hasMedia = allowImages && (attachedImages.length > 0 || preparingImages > 0 || Boolean(imageError));
+    const thumbRow = allowImages && (attachedImages.length > 0 || preparingImages > 0) && (
+      <div className="selection-thumbs" aria-label={t('composer.attachments')}>
+        {attachedImages.map((img) => (
+          <div key={img.id} className="selection-thumb">
+            <img src={img.previewUrl} alt={img.name} />
+            <button
+              type="button"
+              className="selection-thumb-remove"
+              aria-label={t('composer.remove', img.name)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => removeAttachedImage(img.id)}
+            >
+              <IconClose size={11} />
+            </button>
+          </div>
+        ))}
+        {Array.from({ length: preparingImages }, (_, i) => (
+          <div key={`p-${i}`} className="selection-thumb pending" aria-label={t('composer.processing')} />
+        ))}
+      </div>
+    );
+    const errorLine = allowImages && imageError && (
+      <p className="selection-img-error" role="alert">{imageError}</p>
+    );
     const field = (
       <>
         <input
@@ -276,8 +516,12 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
           placeholder={t('selection.commentPlaceholder')}
           aria-label={t('selection.commentLabel')}
           onChange={(e) => setComment(e.target.value)}
+          onPaste={onPaste}
+          onCompositionStart={() => { composingRef.current = true; }}
+          onCompositionEnd={() => { composingRef.current = false; }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            if (composingRef.current || isImeComposing(e)) return;
+            if (e.key === 'Enter') {
               e.preventDefault();
               sendNote(comment);
             } else if (e.key === 'Escape') {
@@ -286,15 +530,60 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
             }
           }}
         />
-        <button type="button" className="selection-add" aria-label={t('selection.addNote')} title={t('selection.addNoteEnter')} onClick={() => sendNote(comment)}>
+        {allowImages && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                pickingFileRef.current = false;
+                const pickedFiles = [...(e.target.files ?? [])];
+                e.target.value = '';
+                if (pickedFiles.length) void handleFiles(pickedFiles);
+              }}
+            />
+            <button
+              type="button"
+              className="selection-img-btn"
+              aria-label={t('selection.attachImage')}
+              title={t('selection.attachImageHint', MAX_NOTE_IMAGES)}
+              disabled={attachedImages.length + preparingImages >= MAX_NOTE_IMAGES}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={openFilePicker}
+            >
+              <IconImage size={16} />
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="selection-add"
+          disabled={preparingImages > 0}
+          aria-label={t('selection.addNote')}
+          title={t('selection.addNoteEnter')}
+          onClick={() => sendNote(comment)}
+        >
           <IconArrowUp size={15} />
         </button>
       </>
     );
     if (touch) {
       return (
-        <div ref={rootRef} className={`selection-menu commenting docked${pick?.body ? ' tagged' : ''}`} role="dialog" aria-label={t('selection.addNote')}>
+        <div
+          ref={rootRef}
+          className={`selection-menu commenting docked${pick?.body ? ' tagged' : ''}${hasMedia ? ' has-media' : ''}${dragOver ? ' is-drag-over' : ''}`}
+          role="dialog"
+          aria-label={t('selection.addNote')}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
+        >
           {tagRow}
+          {thumbRow}
+          {errorLine}
           <div className="selection-field">{field}</div>
         </div>
       );
@@ -302,10 +591,13 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
     return (
       <div
         ref={rootRef}
-        className={`selection-menu commenting${pick?.body ? ' tagged' : ''}`}
+        className={`selection-menu commenting${pick?.body ? ' tagged' : ''}${hasMedia ? ' has-media' : ''}${dragOver ? ' is-drag-over' : ''}`}
         style={{ top: pos.top, left: pos.left, width: COMMENT_WIDTH }}
         role="dialog"
         aria-label={t('selection.addNote')}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
       >
         {/* The passage above the field: browsers without the Highlight API (Firefox, Safari) show
             no mark on the text once the field takes the focus, and even where they do, the card
@@ -315,6 +607,8 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
           <span>{textRef.current}</span>
         </div>
         {tagRow}
+        {thumbRow}
+        {errorLine}
         <div className="selection-field">{field}</div>
       </div>
     );

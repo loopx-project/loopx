@@ -2,7 +2,7 @@ import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -46,6 +46,7 @@ import {
   type ManagerActiveTurn,
   type ManagerMessage,
   type ManagerTurn,
+  type ChatImage,
 } from '../loopx/manager';
 import { getLoopxHostId } from '../loopx/host-url';
 import { formatWakeLabel } from '../loopx/next-wake';
@@ -57,12 +58,16 @@ import type { DraftNote } from './Composer';
 import { Popover } from './Popover';
 import { permissionLabel } from './HandoffPicker';
 import { ManagedPermissionShield, useManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconAlertTriangle, IconClock, IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
+import { IconAlertTriangle, IconClock, IconChevron, IconCheck, IconCheckCircle, IconClipboard, IconCopy, IconHandover, IconInfo, IconPlay, IconQuote, IconRead, IconRefresh, IconSparkle, IconStop } from './icons';
+import { copyText, quoteMarkdown } from '../clipboard';
+import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { SentNotes } from './NoteMarks';
+import { Lightbox } from './Lightbox';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
 import { cadenceLabel } from './AgentHandoffDialog';
-import { clockLabel } from '../timeline';
+import { clockLabel, splitNotes, splitUserQuote } from '../timeline';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
 import { StewardWorkSteps } from './StewardWorkSteps';
@@ -514,8 +519,75 @@ function HeaderAutoContinue({ checked, running, busy, onToggle }: {
   </button>;
 }
 
+function OriginalCopyButton({ text, label }: { text: string; label: string }) {
+  const [copyState, setCopyState] = useState<'idle' | 'done' | 'failed'>('idle');
+  useEffect(() => {
+    if (copyState === 'idle') return;
+    const timer = setTimeout(() => setCopyState('idle'), 1600);
+    return () => clearTimeout(timer);
+  }, [copyState]);
+  return (
+    <button
+      type="button"
+      className="quiet-btn"
+      aria-label={label}
+      title={copyState === 'failed' ? t('view.copyFailed') : copyState === 'done' ? t('common.copied') : label}
+      onClick={async () => setCopyState((await copyText(text)) ? 'done' : 'failed')}
+    >
+      {copyState === 'done' ? <IconCheck size={15} /> : <IconCopy size={15} />}
+    </button>
+  );
+}
+
+function OriginalMessageActions({
+  text,
+  createdAt,
+  onQuote,
+  onAskGoalSteward,
+  moreActions,
+}: {
+  text: string;
+  createdAt?: string | null;
+  onQuote?: (text: string) => void;
+  onAskGoalSteward?: (text: string) => void;
+  moreActions: MessageAction[];
+}) {
+  const validTime = createdAt && Number.isFinite(Date.parse(createdAt)) ? createdAt : null;
+  return (
+    <div className="row message-actions original-message-actions">
+      <OriginalCopyButton text={text} label={t('view.copyAnswer')} />
+      {onQuote && (
+        <button
+          type="button"
+          className="quiet-btn"
+          aria-label={t('references.quote')}
+          title={t('references.quote')}
+          onClick={() => onQuote(text)}
+        >
+          <IconQuote size={15} />
+        </button>
+      )}
+      {onAskGoalSteward && (
+        <button
+          type="button"
+          className="quiet-btn"
+          aria-label={t('loopx.goalSteward.withMessage')}
+          title={t('loopx.goalSteward.withMessage')}
+          onClick={() => onAskGoalSteward(text)}
+        >
+          <IconSparkle size={15} />
+        </button>
+      )}
+      <MessageMore actions={moreActions} />
+      {validTime && (
+        <time className="message-time" dateTime={validTime} title={formatDateTime(validTime)}>{clockLabel(validTime)}</time>
+      )}
+    </div>
+  );
+}
+
 function AgentConversations({
-  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, roots, onOpenFile,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, roots, onOpenFile, onAskGoalSteward,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -534,6 +606,7 @@ function AgentConversations({
   initialLaunch?: InitialAgentLaunch | null;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  onAskGoalSteward?: (text: string) => void;
 } & ManagedHeaderAccess) {
   const effectiveRoots = useMemo(
     () => (roots?.length ? roots : binding?.workspace?.trim() ? [binding.workspace.trim()] : undefined),
@@ -583,6 +656,17 @@ function AgentConversations({
   const [autoContinueOnStart, setAutoContinueOnStart] = useState(matchedLaunch?.retry?.continueGoal ?? true);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(() => matchedLaunch?.launchError ?? null);
+  const [localNote, setLocalNote] = useState<(DraftNote & { nonce: number }) | null>(null);
+  const localNoteSeqRef = useRef(0);
+  const [selectionSheetText, setSelectionSheetText] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ text: string; x: number; y: number; nonce: number } | null>(null);
+  const [noteGallery, setNoteGallery] = useState<{ images: ChatImage[]; index: number } | null>(null);
+  useEffect(() => {
+    setLocalNote(null);
+    setSelectionSheetText(null);
+    setContextMenu(null);
+    setNoteGallery(null);
+  }, [selected?.sessionId]);
 
   const preservedRoutesRef = useRef<string[]>([]);
   const preservedRoutesSessionRef = useRef<string | null>(null);
@@ -1184,20 +1268,92 @@ function AgentConversations({
     }
   }
 
+  const addLocalNote = useCallback((quote: string, comment = '') => {
+    const trimmed = quote.trim();
+    if (!trimmed) return;
+    const nonce = Date.now() * 1000 + (++localNoteSeqRef.current % 1000);
+    setLocalNote({ id: `loop-note-${nonce}`, quote: trimmed, comment, nonce });
+  }, []);
+
+  const composerNote = localNote ?? access?.note ?? null;
+  const handleNoteConsumed = useCallback((id: string) => {
+    setLocalNote(curr => (curr?.id === id ? null : curr));
+    access?.onNoteConsumed?.(id);
+  }, [access]);
+
+  const messageActionsFor = (text: string): MessageAction[] => [
+    {
+      key: 'copy',
+      label: t('view.copyAnswer'),
+      icon: IconCopy,
+      run: async () => {
+        if (!(await copyText(text))) throw new Error(t('view.copyFailed'));
+      },
+    },
+    {
+      key: 'copyQuote',
+      label: t('view.copyQuote'),
+      icon: IconClipboard,
+      run: async () => {
+        if (!(await copyText(quoteMarkdown(text)))) throw new Error(t('view.copyFailed'));
+      },
+    },
+    ...(canReply ? [{
+      key: 'quote',
+      label: t('references.quote'),
+      icon: IconQuote,
+      run: () => addLocalNote(text),
+    }] : []),
+    ...(onAskGoalSteward ? [{
+      key: 'goal-steward',
+      label: t('loopx.goalSteward.withMessage'),
+      icon: IconSparkle,
+      run: () => onAskGoalSteward(text),
+    }] : []),
+    {
+      key: 'select',
+      label: t('messageActions.select'),
+      icon: IconRead,
+      run: () => setSelectionSheetText(text),
+    },
+  ];
+
   const { visibleMessages, liveSteered } = queue;
+  const gestures = useMessageGestures((element, x, y) => {
+    const key = element.dataset.messageKey;
+    const match = visibleMessages.find(m => m.id === key);
+    if (!match || !match.text.trim()) return;
+    const text = handoff?.phase === 'completed' && match.turnId && preparationIds.has(match.turnId) && match.role === 'agent'
+      ? match.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')
+      : match.text;
+    setContextMenu({ text, x, y, nonce: Date.now() });
+  });
   const steeredBubbles = liveSteered.length ? <div className="original-steered-list" data-steered-list="true">
-    {liveSteered.map((item, index) => <div
-      key={item.messageId || item.clientIngressId || item.id || index}
-      className="row user original-steered-message original-steered-live"
-      data-original-steered="true" data-steer-id={item.clientIngressId || item.id || undefined}>
-      <span className="original-steered-badge" data-original-steered-badge="true">
-        {t('loopx.original.steeredBadge')}
-      </span>
-      <div className="bubble">
+    {liveSteered.map((item, index) => {
+      const noted = splitNotes(item.message);
+      const sentNoteImages = item.images?.map(img => ({ name: img.name, url: img.data_url }));
+      return <div
+        key={item.messageId || item.clientIngressId || item.id || index}
+        className="row user original-steered-message original-steered-live"
+        data-original-steered="true" data-steer-id={item.clientIngressId || item.id || undefined}>
+        <span className="original-steered-badge" data-original-steered-badge="true">
+          {t('loopx.original.steeredBadge')}
+        </span>
+        {noted.notes.length > 0 && (
+          <SentNotes
+            notes={noted.notes}
+            images={sentNoteImages}
+            onOpenImage={item.images?.length ? (imgIdx) => setNoteGallery({ images: item.images!, index: imgIdx }) : undefined}
+          />
+        )}
         <ConversationImages images={item.images} />
-        <ChatMessagePreview text={item.message}>{item.message}</ChatMessagePreview>
-      </div>
-    </div>)}
+        {(noted.body.trim() || (!noted.notes.length && item.message.trim())) && (
+          <div className="bubble">
+            <ChatMessagePreview text={noted.body}>{noted.body}</ChatMessagePreview>
+          </div>
+        )}
+      </div>;
+    })}
   </div> : null;
 
   const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
@@ -1491,8 +1647,8 @@ function AgentConversations({
         toolsMenu={managedTools}
         stopSlot={stopAction}
         active={active}
-        note={access?.note ?? null}
-        onNoteConsumed={access?.onNoteConsumed}
+        note={composerNote}
+        onNoteConsumed={handleNoteConsumed}
         onNotesChange={access?.onNotesChange}
         imagesEnabled={view.imagesEnabled}
         steering={view.steering}
@@ -1546,7 +1702,7 @@ function AgentConversations({
     <HeaderAutoContinue checked={control.continueGoal} running={Boolean(activeTurn)} busy={controlBusy}
       onToggle={() => void handleToggleContinue()} />
   ) : null;
-  return <div className="goal-files-reader">
+  return <div className="goal-files-reader" data-note-images={view.kind === 'history' && canReply && view.imagesEnabled ? 'true' : 'false'}>
     {headerSlot && headerAutoContinue ? createPortal(headerAutoContinue, headerSlot) : headerAutoContinue}
     {executorHandoff.reviewDialog && (typeof document !== 'undefined' && document.body
       ? createPortal(executorHandoff.reviewDialog, document.body)
@@ -1621,80 +1777,151 @@ function AgentConversations({
       {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
     </div>}
     {directReader && !initial && <>{liveBubble}{steeredBubbles}</>}
-    {view.kind === 'history' && (visibleMessages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(visibleMessages) : visibleMessages).map(message => {
+    {view.kind === 'history' && (visibleMessages.length ? <ol className="original-messages" {...gestures}>{(directReader && !initial ? newestTurnsFirst(visibleMessages) : visibleMessages).map(message => {
       const steered = message.role === 'user' && message.origin !== 'native_loopx'
         && Boolean(message.clientIngressId || message.id.startsWith('steer-') || (message.turnId && queue.promoted.has(message.turnId)));
+      const isHandoffPrep = Boolean(handoff && message.turnId && preparationIds.has(message.turnId));
+      const isNativeSystem = message.role === 'user' && message.origin === 'native_loopx';
+      const userNoted = message.role === 'user' && !isNativeSystem && !isHandoffPrep ? splitNotes(message.text) : null;
+      const userSplit = userNoted
+        ? (userNoted.notes.length > 0 ? { quote: null, body: userNoted.body } : splitUserQuote(userNoted.body))
+        : null;
+      const sentNoteImages = message.images?.map(img => ({ name: img.name, url: img.data_url }));
+      const assistantText = message.role === 'agent' && !message.waitReason
+        ? (handoff?.phase === 'completed' && isHandoffPrep
+            ? message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')
+            : message.text)
+        : '';
+      const hasAssistantActions = message.role === 'agent' && !message.waitReason && Boolean(assistantText.trim());
       return <li key={message.id} data-message-key={message.id}
-        data-original-system-turn={message.role === 'user' && message.origin === 'native_loopx' ? 'native_loopx' : undefined}
+        data-original-system-turn={isNativeSystem ? 'native_loopx' : undefined}
         data-original-steered-message={steered ? 'true' : undefined}
-        className={`${message.role === 'user' ? 'row user' : 'row assistant'}${message.role === 'user' && message.origin === 'native_loopx' ? ' original-loopx-system-turn' : ''}${steered ? ' original-steered-message' : ''}`}>
+        className={`${message.role === 'user' ? 'row user' : 'row assistant'}${isNativeSystem ? ' original-loopx-system-turn' : ''}${steered ? ' original-steered-message' : ''}`}>
         {active && message.turnId && !preparationIds.has(message.turnId) && processFor(message)}
         {steered && <span className="original-steered-badge" data-original-steered-badge="true">
           {t('loopx.original.steeredBadge')}
         </span>}
-        {message.role === 'user' ? (message.origin === 'native_loopx' ? (
+        {message.role === 'user' ? (isNativeSystem ? (
           <div className="original-loopx-system">
             <span className="term-chip original-loopx-system-badge">
               <span aria-hidden="true">∞</span>LoopX
             </span>
             <span className="original-loopx-system-text">
-              {handoff && message.turnId && preparationIds.has(message.turnId)
-                ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
+              {isHandoffPrep
+                ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
                     <pre>{message.text}</pre></details>
                 : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
             </span>
           </div>
-        ) : <div className="bubble">
-          <ConversationImages images={message.images} />
-          {handoff && message.turnId && preparationIds.has(message.turnId)
-            ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
-                <pre>{message.text}</pre></details>
-            : message.text.trim()
-              ? <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>
-              : !message.images?.length && message.hasAttachments
-                ? <span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span>
-                : null}
-        </div>) : message.role === 'error'
+        ) : isHandoffPrep ? (
+          <div className="bubble">
+            <ConversationImages images={message.images} />
+            {linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
+                <pre>{message.text}</pre></details>}
+          </div>
+        ) : (
+          <>
+            {userNoted && userNoted.notes.length > 0 && (
+              <SentNotes
+                notes={userNoted.notes}
+                images={sentNoteImages}
+                onOpenImage={message.images?.length ? (imgIdx) => setNoteGallery({ images: message.images!, index: imgIdx }) : undefined}
+              />
+            )}
+            {userSplit && userSplit.quote !== null && (
+              <div className="bubble-quote" title={userSplit.quote}>{userSplit.quote}</div>
+            )}
+            <ConversationImages images={message.images} />
+            {userSplit && userSplit.body.trim() ? (
+              <div className="bubble">
+                <ChatMessagePreview text={userSplit.body}>{userSplit.body}</ChatMessagePreview>
+              </div>
+            ) : (!userNoted?.notes.length && userSplit?.quote === null && !message.images?.length && message.hasAttachments) ? (
+              <div className="bubble">
+                <span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span>
+              </div>
+            ) : null}
+          </>
+        )) : message.role === 'error'
           ? turnError(message, isPriorError(message),
             message === latestError && !isPriorError(message) ? latestErrorRetry : undefined)
-          : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
-            ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
+          : isHandoffPrep && handoff?.phase === 'completed'
+            ? <EntityMarkdown className="markdown original-answer" text={assistantText} />
           : message.waitReason ? <TurnPause reason={message.waitReason} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
-        {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
-          <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
+        {hasAssistantActions ? (
+          <OriginalMessageActions
+            text={assistantText}
+            createdAt={message.createdAt}
+            onQuote={canReply ? addLocalNote : undefined}
+            onAskGoalSteward={onAskGoalSteward}
+            moreActions={messageActionsFor(assistantText)}
+          />
+        ) : message.role === 'user' && !isNativeSystem && !isHandoffPrep && message.text.trim() ? (
+          <div className="user-message-actions">
+            {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
+              <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
+            <OriginalCopyButton text={message.text} label={t('view.copyAnswer')} />
+            <MessageMore actions={messageActionsFor(message.text)} />
+          </div>
+        ) : message.createdAt && Number.isFinite(Date.parse(message.createdAt)) && (
+          <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>
+        )}
       </li>;
     })}</ol>
       : !liveBubble && !steeredBubbles && !queue.tray && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {(!directReader || initial) && <>{liveBubble}{steeredBubbles}</>}
     {access?.replySlot ? createPortal(reply, access.replySlot) : reply}
+    {contextMenu && (
+      <PointMessageMenu
+        key={contextMenu.nonce}
+        point={{ x: contextMenu.x, y: contextMenu.y }}
+        actions={messageActionsFor(contextMenu.text)}
+      />
+    )}
+    {selectionSheetText !== null && (
+      <SelectMessage
+        text={selectionSheetText}
+        onQuote={canReply ? (picked) => addLocalNote(picked) : undefined}
+        onClose={() => setSelectionSheetText(null)}
+      />
+    )}
+    {noteGallery && (
+      <Lightbox
+        images={noteGallery.images.map(img => ({ name: img.name, url: img.data_url }))}
+        initialIndex={noteGallery.index}
+        onClose={() => setNoteGallery(null)}
+      />
+    )}
   </div>;
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, roots, onOpenFile, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  onAskGoalSteward?: (text: string) => void;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
   const sessionId = managedLaunch?.sessionId;
   if (!agentId || isLinked(access) && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
+      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, roots, onOpenFile, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   threadId?: string;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  onAskGoalSteward?: (text: string) => void;
 }) {
   const { goalId, agentId, goalInstanceId } = handoff.source;
   const linked = isLinked(access);
@@ -1717,12 +1944,12 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
+      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, roots, onOpenFile }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void> } & ManagedHeaderAccess) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, roots, onOpenFile, onAskGoalSteward }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void>; onAskGoalSteward?: (text: string) => void } & ManagedHeaderAccess) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
   const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
@@ -2014,7 +2241,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
+      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
 }
