@@ -111,19 +111,6 @@ def hash_retirement_basis(basis: RetirementBasis) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def find_repo_root(start_path: Path | None = None) -> Path:
-    """Resolve repository root by looking for .git folder up the tree.
-
-    Kept for callers that locate a repository; verification itself requires an
-    explicitly bound workspace and no longer infers one from the CWD.
-    """
-    cur = (start_path or Path.cwd()).resolve()
-    for parent in [cur, *cur.parents]:
-        if (parent / ".git").exists():
-            return parent
-    return cur
-
-
 def decode_git_diff_path(path_str: str, is_source: bool = True) -> str:
     """Decode a Git diff path with optional C-style quotes, stripping Git a/ or b/ prefix."""
     path_str = path_str.strip()
@@ -527,12 +514,6 @@ def _tokenize_ts_code(text: str) -> tuple[str, bool]:
                 i += 1
 
     return "".join(out), len(stack) == 0
-
-
-def _strip_ts_line(line: str) -> str:
-    """Strip // comments and string-literal spans from a TS/JS-like line, preserving template interpolations."""
-    stripped, _ = _tokenize_ts_code(line)
-    return stripped
 
 
 def _extract_ts_refs(

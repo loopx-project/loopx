@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
     from .todo_action_contracts import ChatTodoActionHost
     from .todo_action_create import ReviewedCreateAuthority
     from .todo_source import ChatTodoSource
@@ -86,35 +85,6 @@ class ChatTodoCreationMixin:
             "store_identity": authority["store_identity"],
             "provider_revision": authority["provider_revision"],
         })
-
-    def _save_create_plan(
-        self: ChatTodoActionHost,
-        proposal: dict[str, Any],
-        source: ChatTodoSource,
-        authority: ReviewedCreateAuthority,
-        *,
-        fingerprint: str,
-        **metadata: Any,
-    ) -> dict[str, Any]:
-        return _resolve("save_create_plan")(
-            self.store, proposal, source, authority, fingerprint=fingerprint, metadata=metadata,
-        )
-
-    @staticmethod
-    def _prepared_create_arguments(
-        proposal: dict[str, Any], source: ChatTodoSource,
-    ) -> dict[str, str]:
-        return _resolve("prepared_create_arguments")(proposal, source)
-
-    def _create_no_write(
-        self: ChatTodoActionHost, proposal: dict[str, Any], fingerprint: str,
-    ) -> dict[str, Any]:
-        return _resolve("create_no_write")(self, proposal, fingerprint)
-
-    def _create_confirmation_conflict(
-        self: ChatTodoActionHost, proposal: dict[str, Any], error: LocalCoordinationAuthorityUnavailable,
-    ) -> dict[str, Any]:
-        return _resolve("create_confirmation_conflict")(self, proposal, error)
 
     def _creation_lock_path(self: ChatTodoActionHost, proposal_id: str) -> Path:
         from .actions import _opaque
