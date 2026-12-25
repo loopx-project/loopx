@@ -546,6 +546,7 @@ def load_index_snapshot(
     runs_dir: Path | None = None,
     goal_id: str | None = None,
     observe_source_revision: bool = False,
+    include_archives: bool = False,
 ) -> RunIndexSnapshot:
     """Decode the complete index; derived artifact status is optional internally.
 
@@ -562,7 +563,7 @@ def load_index_snapshot(
     """
     snapshot = read_run_index_snapshot(
         path, tolerate_undecodable=tolerate_undecodable, skip_invalid_encoding=skip_invalid_encoding,
-        observe_source_revision=observe_source_revision,
+        observe_source_revision=observe_source_revision, include_archives=include_archives,
     )
     if include_artifact_status and snapshot.digest is not None:
         observed_runs = runs_dir
@@ -624,6 +625,7 @@ def collect_history(
     until: str | None = None,
     registry: Mapping[str, object] | None = None,
     tolerate_undecodable: bool = False,
+    include_archives: bool = False,
     index_observer: RunIndexObserver | None = None,
     _turn_source: TurnHistorySource | None = None,
 ) -> dict[str, object]:
@@ -673,14 +675,14 @@ def collect_history(
         if activation_filter is not None and activation_state is not activation_filter:
             return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
-        source = _turn_source if not tolerate_undecodable and normalized_goal_id == current_goal_id else None
+        source = _turn_source if not tolerate_undecodable and not include_archives and normalized_goal_id == current_goal_id else None
         index_snapshot = source.verified(index_path) if source else None
         if index_snapshot is None:
             if source:
                 source.entry = None
             index_snapshot = load_index_snapshot(
                 index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
-                observe_source_revision=index_observer is not None,
+                observe_source_revision=index_observer is not None, include_archives=include_archives,
             )
             if source and index_snapshot.source_revision is not None:
                 source.entry = index_path, index_snapshot

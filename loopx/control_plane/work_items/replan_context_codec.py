@@ -136,7 +136,11 @@ def replan_history_from_status(status: Mapping[str, Any], goal_id: str) -> list[
     if status.get("registry") and status.get("runtime_root"):
         from ...history import load_index_snapshot
 
-        return load_index_snapshot(_goal_index_path(status, goal_id), include_artifact_status=False).records
+        return load_index_snapshot(
+            _goal_index_path(status, goal_id),
+            include_artifact_status=False,
+            include_archives=bool(status.get("include_archives")),
+        ).records
     return snapshot
 
 
