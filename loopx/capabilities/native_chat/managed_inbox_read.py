@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 import json
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Any
 
 from ...control_plane.collaboration.goal_instance_scope import (
@@ -16,8 +17,36 @@ from ...control_plane.collaboration.goal_instance_scope import (
     observe_collaboration_goal,
 )
 from ...control_plane.collaboration.peers import read_inbox
+from ...control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
 from ..manager_context.inbox_delivery import InboxOpening, read_pages as _read_pages
 from .steward_turn_common import as_mapping
+
+_SAFE_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def _unconfirmed_reason_code(exc: BaseException, *, default: str) -> str:
+    """Map Inbox followthrough errors to closed public-safe static codes."""
+    if isinstance(exc, EffectRuntimeRemoteError):
+        code = str(getattr(exc, "diagnostic_code", "") or "").strip()
+        if _SAFE_REASON_CODE_RE.match(code):
+            return code
+    text = str(exc).lower()
+    if "changed during work" in text or "partial result changed" in text:
+        return "request_changed_during_work"
+    if "private" in text and "route" in text:
+        return "private_return_route_required"
+    if "goal is unavailable" in text or "goal lifetime" in text:
+        return "goal_unavailable"
+    if "peer return" in text:
+        return "peer_return_unavailable"
+    if "todo" in text and ("unknown" in text or "missing" in text or "not owned" in text or "claimed" in text):
+        return "todo_link_unavailable"
+    return default
+
+
+def _append_reason(reasons: list[str], code: str) -> None:
+    if code and code not in reasons and len(reasons) < 4:
+        reasons.append(code)
 
 if TYPE_CHECKING:
     from ...control_plane.turn_driver.session_context import InboxDelivery
@@ -32,6 +61,63 @@ def _requires_attention_read(authority: Mapping[str, object]) -> bool:
         and item.get("ordering") == "before_work"
         for item in reads
     )
+
+
+def _decode_strict_turn_json(raw: str) -> dict[str, Any] | None:
+    """Decode the Turn's final JSON object strictly without delimiter repair."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate fields")
+        return result
+
+    def invalid_number(_: str) -> None:
+        raise ValueError("invalid JSON number")
+
+    body = raw.strip()
+    if not body:
+        return None
+    if body.startswith("```json\n") and body.endswith("\n```"):
+        body = body[8:-4].strip()
+    try:
+        parsed = json.loads(body, object_pairs_hook=unique, parse_constant=invalid_number)
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, RecursionError):
+        pass
+
+    # Multi-step runtimes (e.g. OAR/Antigravity) concatenate earlier assistant
+    # commentary/waiting messages before the final JSON object. Accept a strict
+    # trailing JSON object only when nothing follows it, it is not nested inside
+    # a malformed outer JSON container, and it carries a top-level result_kind.
+    candidate_body = body
+    if candidate_body.endswith("\n```"):
+        fence_start = candidate_body.rfind("```json\n")
+        if fence_start != -1:
+            candidate_body = candidate_body[fence_start + 8 : -4].strip()
+    if not candidate_body.endswith("}"):
+        return None
+    decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=invalid_number)
+    search_start = 0
+    while True:
+        brace = candidate_body.find("{", search_start)
+        if brace == -1:
+            return None
+        prefix = candidate_body[:brace].rstrip()
+        if prefix and prefix[-1] in {":", ",", "[", "{"}:
+            search_start = brace + 1
+            continue
+        try:
+            parsed, end = decoder.raw_decode(candidate_body, brace)
+        except (ValueError, RecursionError):
+            search_start = brace + 1
+            continue
+        if (
+            end == len(candidate_body)
+            and isinstance(parsed, dict)
+            and isinstance(parsed.get("result_kind"), str)
+        ):
+            return parsed
+        search_start = brace + 1
 
 
 class ManagedInbox:
@@ -153,24 +239,9 @@ class ManagedInbox:
     def propose(self, raw: str, key: str) -> None:
         # Task recovery may repair a malformed answer. Corrections or quoted
         # examples must never become receiver instructions.
-        def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            result = dict(pairs)
-            if len(result) != len(pairs):
-                raise ValueError("duplicate fields")
-            return result
-
-        def invalid_number(_: str) -> None:
-            raise ValueError("invalid JSON number")
-
         self.actions = self.turn_key = self.kind = None
         self.confirmed = False
-        body = raw.strip()
-        if body.startswith("```json\n") and body.endswith("\n```"):
-            body = body[8:-4]
-        try:
-            candidate = json.loads(body, object_pairs_hook=unique, parse_constant=invalid_number)
-        except (ValueError, RecursionError):
-            return
+        candidate = _decode_strict_turn_json(raw)
         if isinstance(candidate, dict) and self.has_offers:
             self.confirmed = bool(self.read_confirmation and candidate.get("inbox_read") == self.read_confirmation)
             self.turn_key = key
@@ -184,6 +255,7 @@ class ManagedInbox:
         """Inbox failure cannot invalidate a committed Task or cause host redispatch."""
         from ...control_plane.effect_runtime import effect_runtime_result
 
+        self.last_unconfirmed_reasons: list[str] = []
         # A deliberate non-spending observation may answer a delegation. A
         # substituted wait, validator failure or recovered Turn has no proposal.
         accepted = (result.get("status") == "committed"
@@ -206,7 +278,8 @@ class ManagedInbox:
                     rows = [dict(item) for item in self.items.values()]
                     for start in range(0, len(rows), 20):
                         record_read(runtime_root, rows[start:start + 20], scope=scope)
-            except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+            except (KeyError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                _append_reason(self.last_unconfirmed_reasons, _unconfirmed_reason_code(exc, default="read_receipt_failed"))
                 return {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 1}
         if self.confirmed and self.confirm_read:
             try:
@@ -216,7 +289,7 @@ class ManagedInbox:
                 pass  # Return the full rows on the next read.
         if not self.actions:
             return None
-        summary = {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
+        summary: dict[str, int] = {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 0}
         try:
             plan = effect_runtime_result("collaboration.result.plan_receiver_actions", {
                 "actions": self.actions, "delivered": list(self.items.values()),
@@ -224,16 +297,18 @@ class ManagedInbox:
                 "peer_returns": self.peer_returns if self.work_turn_key == self.turn_key
                 and self.kind in ("validated_progress", "validated_completion") else [],
             })
-        except (RuntimeError, ValueError, TypeError, OSError):
+        except (RuntimeError, ValueError, TypeError, OSError) as exc:
+            _append_reason(self.last_unconfirmed_reasons, _unconfirmed_reason_code(exc, default="invalid_receiver_action"))
             return {**summary, "unconfirmed": 1}
         for action in plan["actions"]:
             try:
                 recheck()
                 self._record(action, actor, registry_path, runtime_root, summary)
-            except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+            except (KeyError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 # An earlier write may already have succeeded. The next read
                 # uses the original receipts, never an automatic blind retry.
                 summary["unconfirmed"] += 1
+                _append_reason(self.last_unconfirmed_reasons, _unconfirmed_reason_code(exc, default="record_failed"))
         return summary
 
     def _record(self, action: dict[str, Any], actor: Mapping[str, object], registry: Path,

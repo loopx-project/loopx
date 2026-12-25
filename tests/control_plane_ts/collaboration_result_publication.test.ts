@@ -322,3 +322,68 @@ test("a checked output belongs to one adopted peer conclusion and the named comp
     assert.throws(() => planCollaborationResult({...replay, results: [observation("conclusion", {...saved, ...patch})]}));
   }
 });
+
+test("planReceiverActions reports static public-safe diagnostic codes without leaking private text", () => {
+  const rid = request.request_id;
+  const pendingRow = {request_id: rid, inbox_state: "pending", recorded_decision: null};
+  const adoptedRow = {request_id: rid, inbox_state: "awaiting_conclusion", recorded_decision: "adopt"};
+  const secretToken = "PRIVATE_DO_NOT_LEAK_TOKEN";
+
+  const cases: Array<{input: JsonObject; expectedCode: string}> = [
+    {
+      input: {
+        delivered: [adoptedRow],
+        actions: [{request_id: rid, phase: "conclusion", reply_text: secretToken + "x".repeat(2000)}],
+      },
+      expectedCode: "reply_text_exceeds_max_chars",
+    },
+    {
+      input: {
+        delivered: [pendingRow],
+        actions: [{request_id: rid, decision: "adopt", reason: secretToken + "y".repeat(2000)}],
+      },
+      expectedCode: "reason_exceeds_max_chars",
+    },
+    {
+      input: {
+        delivered: [adoptedRow],
+        actions: [{request_id: rid, decision: "adopt", reason: secretToken, phase: "conclusion", reply_text: "ok"}],
+      },
+      expectedCode: "unexpected_decision_for_assessed_request",
+    },
+    {
+      input: {
+        delivered: [adoptedRow],
+        actions: [{request_id: rid, phase: "conclusion", reply_text: "ok", unexpected_key: secretToken}],
+      },
+      expectedCode: "unknown_action_field",
+    },
+    {
+      input: {
+        delivered: [adoptedRow],
+        actions: Array.from({length: 5}, () => ({request_id: rid, phase: "conclusion", reply_text: "ok"})),
+      },
+      expectedCode: "too_many_actions",
+    },
+    {
+      input: {
+        delivered: [adoptedRow],
+        actions: [{request_id: rid, phase: "conclusion", reply_text: "ok", remaining_work: {summary: secretToken}}],
+      },
+      expectedCode: "invalid_remaining_work",
+    },
+  ];
+
+  for (const {input, expectedCode} of cases) {
+    assert.throws(
+      () => planReceiverActions(input),
+      (error: unknown) => {
+        const err = error as {message?: string; code?: string};
+        assert.equal(err.code, expectedCode);
+        assert.match(String(err.message), new RegExp(`invalid receiver action: ${expectedCode}`));
+        assert.equal(String(err.message).includes(secretToken), false);
+        return true;
+      },
+    );
+  }
+});

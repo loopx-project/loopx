@@ -434,6 +434,9 @@ def execute_steward_turn(
         )
         if summary:
             outcome["receiver_followthrough"] = summary
+            unconfirmed_reasons = getattr(receiver, "last_unconfirmed_reasons", None)
+            if unconfirmed_reasons:
+                outcome["receiver_followthrough_reasons"] = list(unconfirmed_reasons)
 
     def report_lease_proof() -> dict[str, object]:
         return host._task_lease_proof(request, report_lease)

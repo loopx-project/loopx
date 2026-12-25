@@ -189,33 +189,47 @@ export function latestReceiverResult(results: ReturnType<typeof collaborationRes
  * checks the live request, Goal lifetime and ownership of the entire set.
  */
 export function planReceiverActions(params: JsonObject): JsonObject {
-  const invalid = (): never => { throw new EffectRuntimeRequestError("invalid receiver action"); };
-  if (!Array.isArray(params.delivered) || !Array.isArray(params.actions) || params.actions.length > 4) {
-    return invalid();
+  const invalid = (code = "invalid_receiver_action"): never => {
+    throw new EffectRuntimeRequestError(`invalid receiver action: ${code}`, code);
+  };
+  if (!Array.isArray(params.delivered) || !Array.isArray(params.actions)) {
+    return invalid("invalid_actions_payload");
+  }
+  if (params.actions.length > 4) {
+    return invalid("too_many_actions");
   }
   const items = new Map<string, JsonObject>();
   for (const value of params.delivered) {
     const row = requireJsonObject(value, "delivered request");
     const id = row.request_id;
-    if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id) || items.has(id)) return invalid();
+    if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id) || items.has(id)) {
+      return invalid("invalid_delivered_item");
+    }
     items.set(id, row);
   }
   // Peer results belong to the requester. Their immutable version and read
   // token come from this work invocation, independent of incoming briefs.
   const peers = new Map<string, string>();
-  if (params.peer_returns !== undefined && !Array.isArray(params.peer_returns)) return invalid();
+  if (params.peer_returns !== undefined && !Array.isArray(params.peer_returns)) {
+    return invalid("invalid_peer_returns");
+  }
   for (const value of (params.peer_returns ?? []) as unknown[]) {
     const row = requireJsonObject(value, "supplied peer conclusion");
     const {request_id: id, result_key: key, read_token: token} = row;
     if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id)
         || typeof key !== "string" || (key !== "conclusion" && !UPDATE_KEY.test(key))
         || typeof token !== "string" || !BARE_SHA256_PATTERN.test(token)
-        || peers.has(id + ":" + key)) return invalid();
+        || peers.has(id + ":" + key)) return invalid("invalid_peer_returns");
     peers.set(id + ":" + key, token);
   }
   const keys = ["request_id", "decision", "reason", "link_current_todo", "related_todo_ids", "phase", "reply_text", "remaining_work"];
-  function bounded(value: unknown, max: number) {
-    if (typeof value !== "string" || !value.trim() || [...value].length > max || /[\uD800-\uDFFF]/u.test(value)) return invalid();
+  function bounded(value: unknown, max: number, field: "reason" | "reply_text") {
+    if (typeof value !== "string" || !value.trim() || /[\uD800-\uDFFF]/u.test(value)) {
+      return invalid(`invalid_${field}`);
+    }
+    if ([...value].length > max) {
+      return invalid(`${field}_exceeds_max_chars`);
+    }
     return value.trim();
   }
   const actions = params.actions.map(value => {
@@ -225,50 +239,75 @@ export function planReceiverActions(params: JsonObject): JsonObject {
       if (!params.todo_id || Object.keys(input).length !== 4 || typeof request_id !== "string"
           || typeof result_key !== "string" || typeof read_token !== "string"
           || peers.get(request_id + ":" + result_key) !== read_token
-          || (disposition !== "accepted" && disposition !== "deferred" && disposition !== "rejected")) return invalid();
+          || (disposition !== "accepted" && disposition !== "deferred" && disposition !== "rejected")) {
+        return invalid("invalid_peer_disposition");
+      }
       peers.delete(request_id + ":" + result_key);
       return {request_id, result_key, read_token, disposition};
     }
-    if (Object.keys(input).some(key => !keys.includes(key))) return invalid();
+    if (Object.keys(input).some(key => !keys.includes(key))) return invalid("unknown_action_field");
     const id = input.request_id;
-    if (typeof id !== "string") return invalid();
+    if (typeof id !== "string") return invalid("unknown_request_id");
     const row = items.get(id);
-    if (!row) return invalid();
+    if (!row) return invalid("unknown_request_id");
     items.delete(id);
     const action: JsonObject = {request_id: id};
     let decision = receiverDecision(row.recorded_decision);
     if (row.inbox_state === "pending" && row.recorded_decision === null) {
       decision = receiverDecision(input.decision);
-      if (!decision) return invalid();
+      if (!decision) return invalid("invalid_decision_for_pending_request");
       action.decision = decision;
-      action.reason = bounded(input.reason, 2000);
+      action.reason = bounded(input.reason, 2000, "reason");
     } else if (row.inbox_state !== "awaiting_conclusion" || !decision || input.decision !== undefined
-        || input.reason !== undefined) return invalid();
-    if (input.link_current_todo !== undefined && typeof input.link_current_todo !== "boolean") return invalid();
+        || input.reason !== undefined) {
+      return invalid("unexpected_decision_for_assessed_request");
+    }
+    if (input.link_current_todo !== undefined && typeof input.link_current_todo !== "boolean") {
+      return invalid("invalid_link_current_todo");
+    }
     if (input.link_current_todo || input.related_todo_ids !== undefined) {
-      if (decision !== "adopt" || row.request_revision != null || params.committed !== true) return invalid();
-      if (input.link_current_todo && input.related_todo_ids !== undefined) return invalid();
+      if (decision !== "adopt" || row.request_revision != null || params.committed !== true) {
+        return invalid("invalid_todo_link_scope");
+      }
+      if (input.link_current_todo && input.related_todo_ids !== undefined) {
+        return invalid("invalid_todo_link_scope");
+      }
       const ids = input.link_current_todo ? [params.todo_id] : input.related_todo_ids;
       if (!Array.isArray(ids) || !ids.length || ids.length > 16 || new Set(ids).size !== ids.length
-          || !ids.every(id => typeof id === "string" && isCanonicalTodoId(id))) return invalid();
+          || !ids.every(id => typeof id === "string" && isCanonicalTodoId(id))) {
+        return invalid("invalid_related_todo_ids");
+      }
       action.related_todo_ids = ids;
     }
     if (input.phase !== undefined || input.reply_text !== undefined) {
-      if (input.phase !== "conclusion" && (input.phase !== "decision" || row.source_kind === "peer")) return invalid();
+      if (input.phase !== "conclusion" && (input.phase !== "decision" || row.source_kind === "peer")) {
+        return invalid("invalid_phase");
+      }
       action.phase = input.phase;
-      action.reply_text = bounded(input.reply_text, 2000);
+      action.reply_text = bounded(input.reply_text, 2000, "reply_text");
     }
     if (input.remaining_work !== undefined) {
-      const work = resultRemainingWork(input.remaining_work);
-      if (!work || action.phase !== "conclusion" || decision !== "adopt") return invalid();
+      let work: ReturnType<typeof resultRemainingWork>;
+      try {
+        work = resultRemainingWork(input.remaining_work);
+      } catch {
+        return invalid("invalid_remaining_work");
+      }
+      if (!work || action.phase !== "conclusion" || decision !== "adopt") {
+        return invalid("invalid_remaining_work");
+      }
       action.remaining_work = work;
     }
     if (row.remaining_work && action.phase === "conclusion") {
       const key = row.latest_result_key;
-      if (typeof key !== "string" || !(key === "conclusion" || UPDATE_KEY.test(key))) return invalid();
+      if (typeof key !== "string" || !(key === "conclusion" || UPDATE_KEY.test(key))) {
+        return invalid("missing_previous_result_key");
+      }
       action.expected_previous_result_key = key;
     }
-    if (!action.phase && !action.decision && !action.related_todo_ids) return invalid();
+    if (!action.phase && !action.decision && !action.related_todo_ids) {
+      return invalid("empty_receiver_action");
+    }
     return action;
   });
   return {actions};

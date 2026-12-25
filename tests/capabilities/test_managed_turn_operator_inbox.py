@@ -653,3 +653,76 @@ def test_deferred_inbox_read_exhausted_lock_timeout_reports_goal_lock_wait(
     assert "Goal lock" in response2["message"]
     assert "original receipts" not in response2["message"]
     assert attempts == 3 and waits == [0.01, 0.02]
+
+
+def test_overlong_reply_text_surfaces_static_unconfirmed_reason_without_leaking_private_text(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.manager_context.tracking import query
+
+    service, session, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    rid = _deliver(runtime, actor, allow_workspace=True)["request_id"]
+    private_marker = "PRIVATE_OVERLONG_SECRET_DO_NOT_ECHO"
+    _with_actions(runtime, [{
+        "request_id": rid,
+        "decision": "adopt",
+        "reason": "Adopt first.",
+        "phase": "conclusion",
+        "reply_text": private_marker + ("x" * 2005),
+    }])
+    turn, _ = service.submit(
+        session["session_id"], agent_id=actor["agent_id"], operation_id="overlong-reply", todo_id=todo,
+    )
+    done = finish(runtime, turn)
+    assert done["status"] == "completed", done.get("error")
+    native = done["response"]["native_loopx"]
+    assert native["status"] == "committed"
+    assert native["receiver_followthrough"] == {
+        "decisions": 0,
+        "linked": 0,
+        "queued": 0,
+        "unconfirmed": 1,
+    }
+    assert native["receiver_followthrough_reasons"] == ["reply_text_exceeds_max_chars"]
+    assert private_marker not in json.dumps(done["response"])
+    assert private_marker not in json.dumps(
+        runtime.store.events_after(session["session_id"], turn["turn_id"], None)
+    )
+    row, = query(
+        runtime.coordination_runtime_root, runtime.registry_path,
+        goal_ids=[actor["goal_id"]], owner_scope=True, request_id=rid,
+    )["rows"]
+    assert row["return_replies"] == []
+
+
+def test_managed_inbox_propose_parses_trailing_turn_json_after_wait_commentary_and_rejects_mid_prose_quotes():
+    action = {"request_id": "a" * 64, "phase": "conclusion", "reply_text": "Verified."}
+    payload = json.dumps({
+        "result_kind": "validated_progress",
+        "inbox_read": "confirm-1",
+        "inbox_actions": [action],
+    })
+    receiver = inbox.ManagedInbox()
+    receiver.items = {"a" * 64: {"request_id": "a" * 64}}
+    receiver.read_confirmation = "confirm-1"
+
+    # Concatenated commentary (as produced by OAR/Antigravity reactive wait turns) succeeds.
+    for prefix in ("Waiting for canary premerge.\n", "Waiting for verification.", "Earlier {\"x\": 1} done.\n"):
+        receiver.propose(prefix + payload, "turn-key-1")
+        assert receiver.turn_key == "turn-key-1"
+        assert receiver.kind == "validated_progress"
+        assert receiver.confirmed is True
+        assert receiver.actions == [action]
+
+    # Mid-prose quoted example (trailing prose after JSON) MUST stay rejected.
+    receiver.propose(f"Example: {payload} is only illustrative.", "turn-key-2")
+    assert receiver.turn_key is None
+    assert receiver.actions is None
+    assert receiver.confirmed is False
+
+    # Nested object inside a malformed outer JSON container MUST stay rejected.
+    receiver.propose('{"broken": ' + payload, "turn-key-3")
+    assert receiver.turn_key is None
+    assert receiver.actions is None
+    assert receiver.confirmed is False
