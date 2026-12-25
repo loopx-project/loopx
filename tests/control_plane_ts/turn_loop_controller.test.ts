@@ -648,8 +648,26 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   });
   assert.deepEqual(checkWait(blockedWindow, blocked), [{resume_todo_id: identity.todo_id}]);
   assert.deepEqual(checkWait({...blockedWindow, observed_at_ms: due - 1}, blocked), [{...held, next_eligible_at_ms: due}]);
+  // Bound validated_progress turns can also close as typed_blocked_writeback_no_spend
+  // without quota spend; they close only their own slot and reopen on the next window
+  // without qualifying as paid progress credit.
+  const blockedProgressReceipt = {...noDebit, result_kind: "validated_progress", closeout_kind: "typed_blocked_writeback_no_spend"};
+  const blockedProgress = {...blocked, result_kind: blockedProgressReceipt.result_kind, receipt: blockedProgressReceipt};
+  const blockedProgressWindow = {...window, receipt: blockedProgressReceipt};
+  assert.equal(controllerRequest({operation: "receipt", execution: blockedProgress}).ok, false);
+  assert.equal(history(blockedProgress).ok, false);
+  assert.deepEqual(history(blockedProgress, blockedProgressWindow).value, {requires_window: true});
+  assert.deepEqual(controllerRequest({
+    operation: "progress_history", executions: [blockedProgress, progress],
+    closed_windows: {[receipt.turn_key]: blockedProgressWindow},
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  }).value, {
+    latest: [controllerRequest({operation: "receipt", execution: progress}).value], exhausted: false,
+  });
+  assert.deepEqual(checkWait(blockedProgressWindow, blockedProgress), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...blockedProgressWindow, observed_at_ms: due - 1}, blockedProgress), [{...held, next_eligible_at_ms: due}]);
   for (const patch of [{closeout_kind: "other"}, {commit_eligibility: {...noDebit.commit_eligibility, quota_spend: true}},
-    {lineage: {...identity, todo_id: "other"}}, {result_kind: "validated_progress"}]) {
+    {lineage: {...identity, todo_id: "other"}}, {result_kind: "validated_completion"}]) {
     const altered = {...blockedReceipt, ...patch};
     const run = {...blocked, result_kind: altered.result_kind, receipt: altered};
     const evidence = {...blockedWindow, receipt: altered};

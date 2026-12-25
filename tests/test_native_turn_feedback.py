@@ -56,6 +56,27 @@ def test_model_refusal_names_the_cause_and_the_repair():
         "本轮执行失败。本次调用已调用执行器，未写回任务状态。")
 
 
+def test_quota_exhausted_feedback_distinguishes_unbound_selection_and_bound_task():
+    unbound = {
+        "ok": False,
+        "error_code": "quota_exhausted",
+        "effects": {"host_invoked": True, "state_written": True},
+        "agent_selection": {"host_invoked": True, "todo_id": None},
+    }
+    feedback = incomplete_turn_feedback(unbound)
+    assert feedback == "执行器上游额度已达限制，本轮未完成。未进入任务执行，冷却后将自动重试。"
+    assert "已写回任务状态" not in feedback
+
+    bound = {
+        "ok": False,
+        "error_code": "quota_exhausted",
+        "effects": {"host_invoked": True, "state_written": False},
+        "agent_selection": {"host_invoked": True, "todo_id": "todo_1"},
+    }
+    bound_feedback = incomplete_turn_feedback(bound)
+    assert bound_feedback == "执行器上游额度已达限制，本轮未完成。本次调用已调用执行器，未写回任务状态。冷却后将自动重试。"
+
+
 def test_a_saved_model_refusal_reply_is_shown_as_recorded():
     reply = incomplete_turn_feedback({
         "ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "unsupported_model",

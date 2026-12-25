@@ -19,7 +19,7 @@ import {
   interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
 import {
-  blockedReplanWriteback, completionOutcome, ControllerTypeError, isValidatedWork, materialEffect, qualifyTurnResult, requireThat,
+  blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isValidatedWork, materialEffect, qualifyTurnResult, requireThat,
 } from "./turn_result.ts";
 import { hostFailureRecordRequest, normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
@@ -102,7 +102,9 @@ function progressHistory(params: JsonObject): JsonObject {
   for (const [index, value] of runs.entries()) {
     const run = object(value);
     const interrupted = !has(run, "receipt");
-    if (interrupted || (run.result_kind === "replan_required" && run.quota_slot_spend_count === 0)) {
+    const blockedNoSpend = (run.result_kind === "replan_required" || run.result_kind === "validated_progress")
+      && run.quota_slot_spend_count === 0;
+    if (interrupted || blockedNoSpend) {
       // Keep a non-progress attempt in its slot. Only a later, independent
       // receipt can earn progress after the scheduler opens another window.
       const key = text(interrupted ? run.resume_turn_key : object(run.receipt).turn_key);
@@ -912,10 +914,10 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
     && unspentReceiptBinding(receipt, proof, receipt.status, receipt.result_kind)?.binding_kind === "todo";
 }
 
-// A repair or blocked replan closes only its own slot, without progress credit.
+// A repair or blocked no-spend writeback closes only its own slot, without progress credit.
 // A recovered writeback must still explain the original interrupted invocation.
 function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
-  if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedReplanWriteback(run))) return false;
+  if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedNoSpendWriteback(run))) return false;
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
   const eligibility = object(receipt.commit_eligibility), recorded = object(object(proof.inspection).recorded_effects);
   const original = run.replayed === true ? object(proof.interrupted) : run;
