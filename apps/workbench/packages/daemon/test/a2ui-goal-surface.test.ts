@@ -21,6 +21,7 @@ import {
   type GoalSurfaceDataModel,
   type GoalSurfaceStage,
 } from '../src/a2ui-goal-surface.js';
+import { deliveryChecks } from '../src/adapters/loopx/goal-progress.js';
 import { ProductLoopsService } from '../src/product-loops.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'loopx-a2ui-test-'));
@@ -831,4 +832,82 @@ test('watch surface includes actionable reflection controls and surfaces replann
   assert.equal(synthesizeGoalSurface('goal-1', 'explore', highEv).components.find(c => c.type === 'StatusBanner')?.tone, 'danger');
   assert.equal(synthesizeGoalSurface('goal-1', 'decide', highEv).components.find(c => c.type === 'StatusBanner')?.tone, 'warning');
   assert.equal(synthesizeGoalSurface('goal-1', 'review', highEv).components.find(c => c.type === 'StatusBanner')?.tone, 'info');
+});
+
+test('deliveryChecks emits deferred, dependency edges, and https-only links matching web DataModel validation', async () => {
+  const web = await import('../../web/src/a2ui/goal-surface.js');
+  const checks = deliveryChecks([
+    {
+      todo_id: 'u-1',
+      role: 'user',
+      priority: 'p1',
+      text: '[P1] Review options https://gist.github.com/alice/deadbeef javascript:alert(1) http://insecure.example/x',
+      status: 'open',
+      blocks: ['a-2'],
+      successor_todo_ids: ['a-3'],
+      unblocks_todo_id: 'a-2',
+    },
+    {
+      todo_id: 'a-2',
+      role: 'agent',
+      text: 'Slice 3b rollout (file:///tmp/secret)',
+      status: 'deferred',
+      resume_when: 'todo_done:u-1',
+      blocked_by: ['u-1', 'a-pr'],
+    },
+    {
+      todo_id: 'a-pr',
+      role: 'agent',
+      text: 'Ship PR https://github.com/acme/loopx/pull/12145 and data:text/html,bad',
+      status: 'awaiting_review',
+    },
+    {
+      todo_id: 'a-done',
+      role: 'agent',
+      text: 'Base schema done',
+      status: 'done',
+    },
+  ], []);
+
+  const decision = checks.find(item => item.id === 'u-1')!;
+  const deferred = checks.find(item => item.id === 'a-2')!;
+  const pr = checks.find(item => item.id === 'a-pr')!;
+
+  assert.equal(decision.role, 'user');
+  assert.equal(decision.priority, 'P1');
+  assert.deepEqual(decision.blocks, ['a-2', 'a-3']);
+  assert.ok(!decision.title.includes('https://'));
+  assert.deepEqual(decision.links, [{ kind: 'gist', label: 'Gist', href: 'https://gist.github.com/alice/deadbeef' }]);
+
+  assert.equal(deferred.group, 'deferred');
+  assert.deepEqual(deferred.dependsOn, ['u-1', 'a-pr']);
+
+  assert.equal(pr.group, 'awaitingReview');
+  assert.ok(!pr.title.includes('https://'));
+  assert.deepEqual(pr.links, [{ kind: 'pr', label: '#12145', href: 'https://github.com/acme/loopx/pull/12145' }]);
+
+  assert.equal(checks.filter(item => item.group === 'completed').length, 1);
+
+  const validModel = { goal: { id: 'goal-1', title: 'Demo' }, deliveryChecks: checks };
+  assert.deepEqual(web.validateGoalSurfaceDataModel(validModel, 'goal-1'), []);
+
+  // Backward compatibility: legacy rows without optional fields still validate cleanly.
+  const legacyModel = {
+    goal: { id: 'goal-1', title: 'Demo' },
+    deliveryChecks: [{ id: 'old-1', title: 'Legacy check', source: 'core', group: 'completed' }],
+  };
+  assert.deepEqual(web.validateGoalSurfaceDataModel(legacyModel, 'goal-1'), []);
+
+  // Unsafe URLs fail closed in DataModel validation.
+  const unsafeModel = {
+    goal: { id: 'goal-1', title: 'Demo' },
+    deliveryChecks: [{
+      id: 'bad-1',
+      title: 'Unsafe',
+      source: 'core',
+      group: 'other',
+      links: [{ kind: 'url', label: 'Bad', href: 'javascript:alert(1)' }],
+    }],
+  };
+  assert.ok(web.validateGoalSurfaceDataModel(unsafeModel, 'goal-1').length > 0);
 });

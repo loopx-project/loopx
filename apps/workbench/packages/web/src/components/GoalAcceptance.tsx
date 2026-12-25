@@ -3,7 +3,8 @@ import { t } from '../i18n';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
-import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
+import { DiscussItem, GoalItemActions } from './GoalItemActions';
+import { GoalDeliveryGraph } from './GoalDeliveryGraph';
 import { IconAlertTriangle, IconChevron, IconShield } from './icons';
 import {
   adoptPlan,
@@ -71,19 +72,10 @@ export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.
   hasAcceptanceTree?: boolean;
   onOpenAcceptance?: () => void;
 }) {
-  const actions = useContext(GoalItemActions);
   const tasks = data.executionTasks;
   const guards = data.verifySummary?.guards ?? [];
-  const todos = detail ? [...detail.userTodos.items, ...detail.agentTodos.items] : [];
   const rows = (data.deliveryChecks ?? []).filter(row => row.source !== 'core' || !tasks
     || row.group !== 'other' || !isRedundantGoalSummary(detail?.title ?? data.goal.title, row.title));
-  const core = rows.filter(row => row.source === 'core');
-  const total = core.length + (tasks?.total ?? 0);
-  const done = core.filter(row => row.group === 'completed').length + (tasks?.completed ?? 0);
-  const groups = [
-    ['failed', 'loopx.delivery.blocked'], ['awaitingReview', 'loopx.delivery.awaitingReview'],
-    ['running', 'loopx.delivery.inProgress'], ['other', 'loopx.delivery.remaining'], ['completed', 'loopx.tasks.state.done'],
-  ] as const;
   const hasTasks = (tasks?.total ?? 0) > 0 || (tasks?.items.length ?? 0) > 0;
   if (!rows.length && !hasTasks && !guards.length) {
     const packStatus = data.verifySummary?.packStatus;
@@ -98,10 +90,13 @@ export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.
     />;
   }
   return <section className="gs-card gs-delivery" data-testid="goal-delivery">
-    <div className="gs-between">
-      <h3 className="gs-title">{t(data.mountedVerifyTree ? 'loopx.delivery.results' : 'loopx.delivery.title')}</h3>
-      {!!total && <span className="gs-meta">{t('loopx.delivery.ratio', done, total)}</span>}
-    </div>
+    {rows.length > 0 || hasTasks ? (
+      <GoalDeliveryGraph rows={rows} data={data} detail={detail} />
+    ) : (
+      <div className="gs-between">
+        <h3 className="gs-title">{t(data.mountedVerifyTree ? 'loopx.delivery.results' : 'loopx.delivery.title')}</h3>
+      </div>
+    )}
     {guards.map((guard, i) => <details className="gs-check-text" key={i}>
       <summary><span>{guard.reason || guard.evidenceRequired}</span><IconChevron open size={15} /></summary>
       <div className="gs-check-body">
@@ -109,42 +104,6 @@ export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.
         <DiscussItem inline next={guard.reason || guard.evidenceRequired} />
       </div>
     </details>)}
-    {tasks && tasks.total > tasks.items.length && <p className="gs-meta">{t('loopx.delivery.recent', tasks.items.length)}</p>}
-    {groups.map(([group, key]) => {
-      const items = rows.filter(row => row.group === group);
-      if (!items.length) return null;
-      const allOpen = group === 'other' && items.every(row =>
-        row.source === 'core' && todos.some(todo => todo.id === row.id && todo.status === 'open'));
-      const label = t(allOpen ? 'loopx.tasks.state.open' : key);
-      return <div key={group} data-group={group}>
-        <h4>{label} · {items.length}</h4>
-        <ul className="gs-checks">{items.map(row => {
-          const task = row.source === 'dispatch' && tasks?.items.find(item => item.id === row.id);
-          const todo = row.source === 'core' && todos.find(item => item.id === row.id);
-          const title = goalDisplayTitle(row.title);
-          const state = task && group === 'other' && (task.status === 'idle' ? t('status.idle')
-            : task.status === 'cancelled' || task.status === 'user_intervened' || task.status === 'queued_workspace' || task.status === 'awaiting_approval'
-              ? t(`mainConv.dock.status.${task.status}`) : null);
-          return <li className="gs-check" key={row.source + row.id}>
-            <details className="gs-check-text">
-              <summary><span>{state && state + ' · '}{title}</span><IconChevron open size={15} /></summary>
-              <div className="gs-check-body">
-                {task && <>
-                  <span className="gs-owner">{[task.agent, task.model].filter(Boolean).join(' · ')}</span>
-                  {task.errorMessage && <p>{task.errorMessage}</p>}
-                  {task.resultSummary && <p>{task.resultSummary}</p>}
-                </>}
-                {todo && <>
-                  {(todo.evidence || todo.note) && <p>{goalDisplayTitle(todo.evidence || todo.note || '')}</p>}
-                  {todo.reviewMaterials?.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
-                </>}
-                <DiscussItem inline delivery={title} status={state || label} />
-              </div>
-            </details>
-          </li>;
-        })}</ul>
-      </div>;
-    })}
     {!data.mountedVerifyTree && (data.verifySummary?.packStatus === 'absent'
       || data.verifySummary?.packStatus === 'unavailable') &&
       <PackStatusDetails status={data.verifySummary.packStatus} />}
