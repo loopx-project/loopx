@@ -28,22 +28,23 @@ def _extract_todos(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return collected
 
 
-def plan_goal_todo_supervise(
+def _load_supervise_context(
     *,
     registry_path: Path,
     goal_id: str,
     runtime_root_arg: str | None = None,
     project: Path | None = None,
     state_file: Path | None = None,
-) -> dict[str, Any]:
-    """Read active todos and delegate planning strictly to Core TS ``todo.supervise.plan``."""
-    _goal, _project, _state_file, runtime_root, _source_registry = resolve_todo_read_source(
+) -> tuple[list[dict[str, Any]], list[str]]:
+    goal, _project, _state_file, runtime_root, _source_registry = resolve_todo_read_source(
         registry_path=registry_path,
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         project=project,
         state_file=state_file,
     )
+    raw_agents = goal.get("agents")
+    registered_agents = [str(a).strip() for a in raw_agents if isinstance(a, str) and str(a).strip()] if isinstance(raw_agents, list) else []
     canonical = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
     if isinstance(canonical, dict) and isinstance(canonical.get("todos"), list):
         todos = [dict(item) for item in canonical["todos"] if isinstance(item, dict)]
@@ -61,6 +62,25 @@ def plan_goal_todo_supervise(
             runtime_root_arg=runtime_root_arg,
         )
         todos = _extract_todos(snapshot)
+    return todos, registered_agents
+
+
+def plan_goal_todo_supervise(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    runtime_root_arg: str | None = None,
+    project: Path | None = None,
+    state_file: Path | None = None,
+) -> dict[str, Any]:
+    """Read active todos and delegate planning strictly to Core TS ``todo.supervise.plan``."""
+    todos, _agents = _load_supervise_context(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root_arg=runtime_root_arg,
+        project=project,
+        state_file=state_file,
+    )
     plan = effect_runtime_result(
         "todo.supervise.plan",
         {"goal_id": goal_id, "todos": todos},
@@ -73,21 +93,48 @@ def plan_goal_todo_supervise(
     }
 
 
-def _extract_unblocked_ids(receipt: dict[str, Any]) -> list[str]:
-    found: list[str] = []
-    for key in ("unblocked_todo_ids", "resumed_todo_ids"):
-        raw = receipt.get(key)
-        if isinstance(raw, list):
-            found.extend(str(item) for item in raw if item)
-    for key in ("resumed_todos", "unblocked_todos"):
-        raw = receipt.get(key)
-        if isinstance(raw, list):
-            for entry in raw:
-                if isinstance(entry, dict) and entry.get("todo_id"):
-                    found.append(str(entry["todo_id"]))
-                elif isinstance(entry, str) and entry:
-                    found.append(entry)
-    return found
+def _compute_unblocked_ids(
+    before_todos: list[dict[str, Any]],
+    after_todos: list[dict[str, Any]],
+    completed_ids: list[str],
+    receipt_ids: list[str],
+) -> list[str]:
+    completed_set = set(completed_ids)
+    completed_unblocks = {
+        str(todo.get("unblocks_todo_id") or "").strip()
+        for todo in before_todos
+        if str(todo.get("todo_id") or "") in completed_set and str(todo.get("unblocks_todo_id") or "").strip()
+    }
+    before_status = {
+        str(todo.get("todo_id")): str(todo.get("status") or "").strip().lower()
+        for todo in before_todos
+        if todo.get("todo_id")
+    }
+    resume_tokens = {f"todo_done:{cid}" for cid in completed_ids}
+    out: list[str] = []
+
+    def _add(todo_id: str) -> None:
+        if todo_id and todo_id not in out:
+            out.append(todo_id)
+
+    for todo in after_todos:
+        if str(todo.get("role") or "").strip().lower() != "agent":
+            continue
+        tid = str(todo.get("todo_id") or "").strip()
+        if not tid:
+            continue
+        prev = before_status.get(tid)
+        curr = str(todo.get("status") or "").strip().lower()
+        if prev in {"blocked", "deferred"} and curr == "open":
+            _add(tid)
+            continue
+        if prev in {"blocked", "deferred"} and curr in {"blocked", "deferred"}:
+            resume_when = str(todo.get("resume_when") or "").strip()
+            if resume_when in resume_tokens or tid in completed_unblocks:
+                _add(tid)
+    for tid in receipt_ids:
+        _add(tid)
+    return out
 
 
 def execute_goal_todo_supervise(
@@ -100,14 +147,18 @@ def execute_goal_todo_supervise(
     actor_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute ONLY Core-approved ``direct_resolve_ids`` via canonical ``complete_goal_todo``."""
-    preview = plan_goal_todo_supervise(
+    before_todos, registered_agents = _load_supervise_context(
         registry_path=registry_path,
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         project=project,
         state_file=state_file,
     )
-    plan = preview["plan"]
+    raw_by_id = {str(todo["todo_id"]): todo for todo in before_todos if todo.get("todo_id")}
+    plan = effect_runtime_result(
+        "todo.supervise.plan",
+        {"goal_id": goal_id, "todos": before_todos},
+    )
     items_by_id = {
         str(item["todo_id"]): item
         for item in plan.get("items", [])
@@ -115,13 +166,21 @@ def execute_goal_todo_supervise(
     }
     direct_ids: list[str] = [str(todo_id) for todo_id in plan.get("direct_resolve_ids", [])]
     completed_ids: list[str] = []
-    unblocked_ids: list[str] = []
+    receipt_ids: list[str] = []
     failed_todos: list[dict[str, str]] = []
 
     for todo_id in direct_ids:
+        raw_todo = raw_by_id.get(todo_id, {})
         item = items_by_id.get(todo_id, {})
         rec = item.get("supervise_recommendation") if isinstance(item.get("supervise_recommendation"), dict) else {}
         note = str(rec.get("note") or rec.get("summary") or "Completed via todo supervise").strip()
+        resolved_actor = (
+            actor_agent_id
+            or str(raw_todo.get("bound_agent") or "").strip()
+            or str(raw_todo.get("blocks_agent") or "").strip()
+            or (registered_agents[0] if registered_agents else None)
+            or None
+        )
         try:
             result = complete_goal_todo(
                 registry_path=registry_path,
@@ -130,7 +189,7 @@ def execute_goal_todo_supervise(
                 todo_id=todo_id,
                 role="user",
                 note=note,
-                agent_id=actor_agent_id,
+                agent_id=resolved_actor,
                 project=project,
                 state_file=state_file,
             )
@@ -138,23 +197,35 @@ def execute_goal_todo_supervise(
                 failed_todos.append({"todo_id": todo_id, "error": str(result.get("error") or "complete_failed")})
                 continue
             completed_ids.append(todo_id)
-            for uid in _extract_unblocked_ids(result):
-                if uid not in unblocked_ids:
-                    unblocked_ids.append(uid)
+            for key in ("generated_successor_todo_ids",):
+                raw_ids = result.get(key)
+                if isinstance(raw_ids, list):
+                    receipt_ids.extend(str(x) for x in raw_ids if x)
+            next_todos = result.get("next_todos")
+            if isinstance(next_todos, list):
+                for entry in next_todos:
+                    if isinstance(entry, dict) and entry.get("todo_id"):
+                        receipt_ids.append(str(entry["todo_id"]))
         except Exception as exc:  # noqa: BLE001 - report exact per-item failure without hiding partial progress
             failed_todos.append({"todo_id": todo_id, "error": str(exc)})
 
-    refreshed_plan = (
-        plan_goal_todo_supervise(
+    if completed_ids:
+        after_todos, _ = _load_supervise_context(
             registry_path=registry_path,
             goal_id=goal_id,
             runtime_root_arg=runtime_root_arg,
             project=project,
             state_file=state_file,
-        )["plan"]
-        if completed_ids
-        else plan
-    )
+        )
+        refreshed_plan = effect_runtime_result(
+            "todo.supervise.plan",
+            {"goal_id": goal_id, "todos": after_todos},
+        )
+        unblocked_ids = _compute_unblocked_ids(before_todos, after_todos, completed_ids, receipt_ids)
+    else:
+        refreshed_plan = plan
+        unblocked_ids = []
+
     return {
         "ok": len(failed_todos) == 0,
         "goal_id": goal_id,

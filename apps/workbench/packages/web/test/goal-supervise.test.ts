@@ -13,7 +13,7 @@ import {
   classifyUserTodoLane,
   isBlockingDownstream,
 } from '../src/loopx/goal-supervise';
-import { parseDecisionScope, parseGoalTasks, type GoalTasks, type Task } from '../src/loopx/tasks';
+import { executeGoalSuperviseCore, parseDecisionScope, parseGoalTasks, parseSuperviseRecommendation, TodoApiError, type GoalTasks, type Task } from '../src/loopx/tasks';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -765,4 +765,151 @@ test('GoalTodoDock supports 3 typed lanes: Core direct resolve (0 tokens) then g
   assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' }).props['data-expanded'], 'false');
 
   act(() => renderer.unmount());
+});
+
+test('strict supervise_recommendation validation and reversible=false fail-closed hold', () => {
+  assert.equal(parseSuperviseRecommendation({ schema_version: null, action: 'complete', reversible: true, summary: 'ok' }), null);
+  assert.equal(parseSuperviseRecommendation({ schema_version: 'wrong_v1', action: 'complete', reversible: true, summary: 'ok' }), null);
+  assert.equal(parseSuperviseRecommendation({ action: 'complete', reversible: true, summary: 'ok', note: 123 }), null);
+  assert.deepEqual(
+    parseSuperviseRecommendation({ action: 'complete', reversible: false, summary: 'Needs owner' }),
+    { schemaVersion: 'todo_supervise_recommendation_v0', action: 'complete', reversible: false, summary: 'Needs owner' },
+  );
+  assert.equal(
+    classifyUserTodoLane(makeTask({
+      taskClass: 'user_action',
+      superviseRecommendation: { schemaVersion: 'todo_supervise_recommendation_v0', action: 'complete', reversible: false, summary: 'Needs owner' },
+    })),
+    'hard_gate_hold',
+  );
+});
+
+test('executeGoalSuperviseCore preserves HTTP 409 partial-failure receipt and throws on HTTP 404/unstructured 409', async () => {
+  globalThis.fetch = (async () => responseJson({
+    ok: false,
+    goal_id: 'goal-alpha',
+    executed: true,
+    completed_todo_ids: ['u-ok'],
+    unblocked_todo_ids: ['a-1'],
+    failed_todos: [{ todo_id: 'u-bad', error: 'lease conflict' }],
+    agent_supervise_ids: ['u-agent'],
+    hard_gate_hold_ids: ['u-hold'],
+  }, 409)) as typeof fetch;
+  const partial = await executeGoalSuperviseCore('tok', 'goal-alpha');
+  assert.equal(partial.ok, false);
+  assert.deepEqual(partial.completedTodoIds, ['u-ok']);
+  assert.deepEqual(partial.failedTodos, [{ todoId: 'u-bad', error: 'lease conflict' }]);
+
+  globalThis.fetch = (async () => responseJson({ error: 'conflict without receipt' }, 409)) as typeof fetch;
+  await assert.rejects(() => executeGoalSuperviseCore('tok', 'goal-alpha'), (err: unknown) => err instanceof TodoApiError && err.status === 409);
+
+  globalThis.fetch = (async () => responseJson({ error: 'not found' }, 404)) as typeof fetch;
+  await assert.rejects(() => executeGoalSuperviseCore('tok', 'goal-alpha'), (err: unknown) => err instanceof TodoApiError && err.status === 404);
+});
+
+test('GoalTodoDock handles HTTP 409 partial failure, direct-only 0-token done, and AbortError after Core commit', async () => {
+  // 1) HTTP 409 partial failure refreshes already-completed item and shows honest error alert.
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'POST' && String(input).includes('/todo-supervise')) {
+      return responseJson({
+        ok: false,
+        goal_id: 'goal-alpha',
+        executed: true,
+        completed_todo_ids: ['u-d1'],
+        unblocked_todo_ids: [],
+        failed_todos: [{ todo_id: 'u-d2', error: 'validation failed' }],
+        agent_supervise_ids: [],
+        hard_gate_hold_ids: [],
+      }, 409);
+    }
+    return responseJson(statusPayloadFor([
+      { todo_id: 'u-d1', role: 'user', title: 'Direct 1', status: 'open', task_class: 'user_action', supervise_recommendation: { action: 'complete', reversible: true, summary: 'ok' } },
+      { todo_id: 'u-d2', role: 'user', title: 'Direct 2', status: 'open', task_class: 'user_action', supervise_recommendation: { action: 'complete', reversible: true, summary: 'ok' } },
+    ]));
+  }) as typeof fetch;
+  let partialChanged = 0;
+  const r1 = renderDock({ attentionOpenCount: 2, canReply: true, onChanged: () => { partialChanged += 1; } });
+  await flush();
+  await act(async () => {
+    r1.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+  assert.equal(partialChanged, 1);
+  assert.equal(r1.root.findByProps({ 'data-testid': 'goal-todo-dock-feedback' }).props.role, 'alert');
+  assert.ok(r1.root.findByProps({ 'data-testid': 'goal-todo-dock-feedback' }).findByType('span').children.join('').includes('validation failed'));
+  act(() => r1.unmount());
+
+  // 2) Direct-only (0 agent items) completes with 0 LLM calls.
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'POST' && String(input).includes('/todo-supervise')) {
+      return responseJson({
+        ok: true,
+        goal_id: 'goal-alpha',
+        executed: true,
+        completed_todo_ids: ['u-d1'],
+        unblocked_todo_ids: [],
+        failed_todos: [],
+        agent_supervise_ids: [],
+        hard_gate_hold_ids: [],
+      });
+    }
+    return responseJson(statusPayloadFor([
+      { todo_id: 'u-d1', role: 'user', title: 'Direct only', status: 'open', task_class: 'user_action', supervise_recommendation: { action: 'complete', reversible: true, summary: 'ok' } },
+    ]));
+  }) as typeof fetch;
+  let agentCalls = 0;
+  let directChanged = 0;
+  const r2 = renderDock({
+    attentionOpenCount: 1,
+    canReply: true,
+    onAutoSupervise: async () => { agentCalls += 1; },
+    onChanged: () => { directChanged += 1; },
+  });
+  await flush();
+  await act(async () => {
+    r2.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+  assert.equal(agentCalls, 0);
+  assert.equal(directChanged, 1);
+  assert.equal(r2.root.findByProps({ 'data-testid': 'goal-todo-dock-feedback' }).props.role, 'status');
+  act(() => r2.unmount());
+
+  // 3) Core committed directDoneCount > 0 before onAutoSupervise threw AbortError -> still triggers onChanged refresh!
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'POST' && String(input).includes('/todo-supervise')) {
+      return responseJson({
+        ok: true,
+        goal_id: 'goal-alpha',
+        executed: true,
+        completed_todo_ids: ['u-d1'],
+        unblocked_todo_ids: [],
+        failed_todos: [],
+        agent_supervise_ids: ['u-a1'],
+        hard_gate_hold_ids: [],
+      });
+    }
+    return responseJson(statusPayloadFor([
+      { todo_id: 'u-d1', role: 'user', title: 'Direct', status: 'open', task_class: 'user_action', supervise_recommendation: { action: 'complete', reversible: true, summary: 'ok' } },
+      { todo_id: 'u-a1', role: 'user', title: 'Agent', status: 'open', task_class: 'user_action' },
+    ]));
+  }) as typeof fetch;
+  let abortChanged = 0;
+  const r3 = renderDock({
+    attentionOpenCount: 2,
+    canReply: true,
+    onAutoSupervise: async () => { throw new DOMException('superseded', 'AbortError'); },
+    onChanged: () => { abortChanged += 1; },
+  });
+  await flush();
+  await act(async () => {
+    r3.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+  assert.equal(abortChanged, 1);
+  assert.equal(r3.root.findAllByProps({ 'data-testid': 'goal-todo-dock-feedback' }).length, 0);
+  act(() => r3.unmount());
 });

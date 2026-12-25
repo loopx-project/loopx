@@ -434,7 +434,6 @@ def _normalize_optional_decision_scope_for_write(value: object) -> dict[str, str
 
 
 TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION = "todo_supervise_recommendation_v0"
-TODO_SUPERVISE_RECOMMENDATION_ACTIONS = frozenset({"complete", "delegate"})
 _SUPERVISE_REC_FIELDS = frozenset({"schema_version", "action", "summary", "reversible", "note"})
 
 
@@ -458,10 +457,10 @@ def normalize_todo_supervise_recommendation(value: object) -> dict[str, object] 
         return None
     if set(candidate) - _SUPERVISE_REC_FIELDS:
         return None
-    if candidate.get("schema_version") not in (None, TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION):
+    if "schema_version" in candidate and candidate.get("schema_version") != TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION:
         return None
     action = str(candidate.get("action") or "").strip().lower()
-    if action not in TODO_SUPERVISE_RECOMMENDATION_ACTIONS:
+    if action not in ("complete", "delegate"):
         return None
     reversible = candidate.get("reversible")
     if not isinstance(reversible, bool):

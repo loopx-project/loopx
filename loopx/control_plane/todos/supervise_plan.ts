@@ -335,7 +335,7 @@ export function evaluateTodoSupervisionPlan(params: JsonObject): TodoSupervisePl
     let lane: TodoSuperviseLane;
     if (status === "deferred" || status === "blocked") {
       lane = "deferred_or_blocked";
-    } else if (isHardGateHold(todo)) {
+    } else if (isHardGateHold(todo) || (recommendation && recommendation.reversible === false)) {
       lane = "hard_gate_hold";
     } else if (recommendation && recommendation.reversible === true && recommendation.action === "complete") {
       lane = "direct_typed_resolve";

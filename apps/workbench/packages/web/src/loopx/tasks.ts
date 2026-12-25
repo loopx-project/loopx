@@ -268,21 +268,28 @@ export function parseSuperviseRecommendation(raw: unknown): TodoSuperviseRecomme
     }
   }
   const obj = rec(candidate);
-  const schemaVersion = str(obj.schema_version ?? obj.schemaVersion) ?? 'todo_supervise_recommendation_v0';
-  if (schemaVersion !== 'todo_supervise_recommendation_v0') return null;
+  const hasSchemaVersion = Object.hasOwn(obj, 'schema_version') || Object.hasOwn(obj, 'schemaVersion');
+  const rawSchemaVersion = Object.hasOwn(obj, 'schema_version') ? obj.schema_version : obj.schemaVersion;
+  if (hasSchemaVersion && rawSchemaVersion !== 'todo_supervise_recommendation_v0') return null;
+  const schemaVersion = 'todo_supervise_recommendation_v0';
   const action = str(obj.action)?.trim().toLowerCase();
   if (action !== 'complete' && action !== 'delegate') return null;
   if (typeof obj.reversible !== 'boolean') return null;
   const summary = str(obj.summary)?.trim();
   if (!summary || summary.length > 240) return null;
-  const note = str(obj.note)?.trim();
-  if (note && note.length > 400) return null;
+  let note: string | undefined;
+  if (obj.note !== undefined && obj.note !== null) {
+    if (typeof obj.note !== 'string') return null;
+    const trimmedNote = obj.note.trim();
+    if (trimmedNote.length > 400) return null;
+    if (trimmedNote) note = trimmedNote;
+  }
   return {
     schemaVersion,
     action,
     summary,
     reversible: obj.reversible,
-    ...(note ? { note } : {}),
+    ...(note !== undefined ? { note } : {}),
   };
 }
 
@@ -416,23 +423,11 @@ export async function fetchGoalTasks(token: string | undefined, goalId: string, 
   catch (error) { throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error)); }
 }
 
-/** Execute ONLY Core-approved deterministic `direct_typed_resolve` user todos (0 LLM tokens). */
-export async function executeGoalSuperviseCore(
-  token: string | undefined,
-  goalId: string,
-  signal?: AbortSignal,
-  hostId?: string | null,
-): Promise<GoalSuperviseExecuteReceipt> {
-  const raw = await requestJson<Raw>(
-    token,
-    `/api/loopx/api/chat/goals/${encodeURIComponent(goalId)}/todo-supervise`,
-    { method: 'POST', signal, body: '{}' },
-    hostId,
-  );
+function parseGoalSuperviseReceipt(raw: Raw, fallbackGoalId: string): GoalSuperviseExecuteReceipt {
   const failedRaw = Array.isArray(raw.failed_todos) ? raw.failed_todos : [];
   return {
     ok: raw.ok === true,
-    goalId: str(raw.goal_id) ?? goalId,
+    goalId: str(raw.goal_id) ?? fallbackGoalId,
     executed: raw.executed === true,
     completedTodoIds: strList(raw.completed_todo_ids),
     unblockedTodoIds: strList(raw.unblocked_todo_ids),
@@ -445,6 +440,29 @@ export async function executeGoalSuperviseCore(
     agentSuperviseIds: strList(raw.agent_supervise_ids),
     hardGateHoldIds: strList(raw.hard_gate_hold_ids),
   };
+}
+
+/** Execute ONLY Core-approved deterministic `direct_typed_resolve` user todos (0 LLM tokens). */
+export async function executeGoalSuperviseCore(
+  token: string | undefined,
+  goalId: string,
+  signal?: AbortSignal,
+  hostId?: string | null,
+): Promise<GoalSuperviseExecuteReceipt> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const path = `/api/loopx/api/chat/goals/${encodeURIComponent(goalId)}/todo-supervise`;
+  const res = await fetch(loopxApiPath(path, hostId), { method: 'POST', signal, headers, body: '{}' });
+  const json = await res.json().catch(() => ({})) as Raw;
+  if (res.status === 409 && Array.isArray(json.completed_todo_ids) && Array.isArray(json.failed_todos)) {
+    return parseGoalSuperviseReceipt(json, goalId);
+  }
+  if (!res.ok) {
+    const code = str(json.error_code) ?? `http_${res.status}`;
+    const message = str(json.error) ?? `HTTP ${res.status}`;
+    throw new TodoApiError(res.status, code, message);
+  }
+  return parseGoalSuperviseReceipt(json, goalId);
 }
 
 // ---------------------------------------------------------------- todo APIs

@@ -262,12 +262,12 @@ export function GoalTodoDock({
       }
     } catch (cause) {
       if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
-      if (cause instanceof DOMException && cause.name === 'AbortError') return;
-      if (cause instanceof TodoApiError && cause.code === 'action_cancelled') return;
       if (directDoneCount > 0) {
         setLocalRefresh(n => n + 1);
         onChanged?.();
       }
+      if (cause instanceof DOMException && cause.name === 'AbortError') return;
+      if (cause instanceof TodoApiError && cause.code === 'action_cancelled') return;
       setActionError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.todoDock.superviseError'));
     } finally {
       if (actionAbortRef.current === controller) actionAbortRef.current = null;

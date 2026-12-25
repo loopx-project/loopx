@@ -247,10 +247,10 @@ export function proxyToCore(
     const taskReturns = path === '/api/chat/todo/returns';
     const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
     const report = isGoalResults(path);
-    const superviseWrite = req.method === 'POST' && isGoalTodoSupervise(path);
-    if ((requiresLocalOwner(path) || superviseWrite) && (options?.localOwner !== true || invalidReturnRoute || (report && !localCore(core)))) {
+    const superviseWrite = (req.method ?? '').toUpperCase() === 'POST' && isGoalTodoSupervise(path);
+    if ((requiresLocalOwner(path) || superviseWrite) && (options?.localOwner !== true || invalidReturnRoute || ((report || superviseWrite) && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report ? 'owner_required' : 'handoff_owner' }));
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report || superviseWrite ? 'owner_required' : 'handoff_owner' }));
       resolve();
       return;
     }

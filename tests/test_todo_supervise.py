@@ -131,11 +131,13 @@ def test_cli_and_chat_http_todo_supervise(tmp_path: Path, monkeypatch, capsys) -
             assert status == 403
             assert ro["error_code"] == "read_only"
 
-            # Authorized owner POST executes ONLY direct_resolve_ids and never touches hard_gate_hold_ids.
-            status, exec_body = _http_json(base, method="POST", body={"agent_id": "agent-a"}, headers={"X-LoopX-Local-Owner": "1"})
+            # Authorized owner POST with empty body (exact Workbench payload) executes ONLY direct_resolve_ids,
+            # derives actor from bound_agent, reports unblocked agent todo, and never touches hard_gate_hold_ids.
+            status, exec_body = _http_json(base, method="POST", body={}, headers={"X-LoopX-Local-Owner": "1"})
             assert status == 200, exec_body
             assert exec_body["ok"] is True
             assert exec_body["completed_todo_ids"] == [direct_id]
+            assert exec_body["unblocked_todo_ids"] == [agent_wait["todo_id"]]
             assert gate_id in exec_body["hard_gate_hold_ids"]
             assert direct_id not in exec_body["hard_gate_hold_ids"]
         finally:

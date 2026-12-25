@@ -204,8 +204,8 @@ test("evaluateTodoSupervisionPlan classifies all four lanes strictly fail-closed
   assert.equal(plan.schema_version, TODO_SUPERVISE_PLAN_SCHEMA_VERSION);
   assert.equal(plan.goal_id, "goal-supervise-1");
   assert.deepEqual(plan.direct_resolve_ids, ["todo_direct"]);
-  assert.deepEqual(plan.agent_supervise_ids, ["todo_plain", "todo_delegate", "todo_bad_rec", "todo_nonrev_rec"]);
-  assert.deepEqual(plan.hard_gate_hold_ids, ["todo_gate", "todo_scope_hold", "todo_malformed_scope", "todo_action_kind_hold"]);
+  assert.deepEqual(plan.agent_supervise_ids, ["todo_plain", "todo_delegate", "todo_bad_rec"]);
+  assert.deepEqual(plan.hard_gate_hold_ids, ["todo_gate", "todo_scope_hold", "todo_malformed_scope", "todo_action_kind_hold", "todo_nonrev_rec"]);
   assert.deepEqual(plan.deferred_or_blocked_ids, ["todo_deferred", "todo_blocked"]);
   assert.equal(plan.open_count, 11);
   // Blocking items: todo_gate (user_gate), todo_direct (blocks live agent), todo_plain (agent resume_when).

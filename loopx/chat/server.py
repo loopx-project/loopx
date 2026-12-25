@@ -1101,6 +1101,8 @@ class ChatRequestHandler(
             return self._send_error("goal_id is required", status=400)
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if execute:
+            if not is_loopback_host(str(self.server.server_address[0])):
+                return self._send_error("Todo supervise execution requires a loopback server.", status=403, error_code="loopback_required")
             owner = self.headers.get_all("X-LoopX-Local-Owner", []) == ["1"]
             if not owner:
                 return self._send_error("Owner access required for todo supervise execution.", status=403, error_code="owner_required")
@@ -1300,7 +1302,8 @@ class ChatRequestHandler(
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
             return self._project_collaboration(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "todo-supervise":
-            return self._goal_todo_supervise(parts[3], execute=False)
+            with effect_runtime_request_scope():
+                return self._goal_todo_supervise(parts[3], execute=False)
         if path == DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH:
             return self._handle_extension_presentation_surfaces()
         if path == DEFAULT_EXTENSION_PROJECTION_PATH:

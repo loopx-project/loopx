@@ -115,6 +115,7 @@ export function classifyUserTodoLane(task: Task): UserTodoLane {
   }
 
   const rec = task.superviseRecommendation;
+  if (rec && rec.reversible === false) return 'hard_gate_hold';
   if (task.state === 'open' && rec && rec.reversible === true && rec.action === 'complete') {
     return 'direct_typed_resolve';
   }
