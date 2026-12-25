@@ -555,7 +555,8 @@ function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObje
 
 function closedTaskWindow(run: JsonObject, proof: JsonObject): boolean {
   const receipt = object(run.receipt), selected = object(run.agent_selection);
-  if (run.result_kind !== "wait" || object(receipt.commit_eligibility).scheduler_ack !== false
+  if ((run.result_kind !== "wait" && run.result_kind !== "user_action_required")
+      || object(receipt.commit_eligibility).scheduler_ack !== false
       || !proof.source || proof.source !== proof.journal_host || proof.automatic !== true) return false;
   const binding = unspentBinding(run, proof);
   return binding?.binding_kind === "todo" && binding.todo_id === object(receipt.lineage).todo_id

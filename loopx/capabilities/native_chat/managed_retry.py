@@ -515,6 +515,7 @@ def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
     obligation: str | None = None, evidence: dict[str, str] | None = None,
+    bypass: dict[str, str] | None = None,
 ) -> Recover:
     """The adapter observes the existing records. Managed admission decides whether to proceed."""
     def probe(operation: str, prior: Mapping[str, Any]) -> bool:
@@ -539,6 +540,8 @@ def recovery_probe(
             request["advancement_choices"] = choices
         if evidence is not None:
             request["idle_delegation"] = evidence
+        if bypass is not None:
+            request["held_frontier_bypass"] = bypass
         if actor != request["actor"]:
             return False
         submitted = prior.get("loopx_request")
@@ -1183,7 +1186,7 @@ def task_stop_observation(
     *, latest: bool = False,
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
-    needs_window = (_choice_needs_progress(execution) or execution.get("result_kind") == "wait"
+    needs_window = (_choice_needs_progress(execution) or execution.get("result_kind") in ("wait", "user_action_required")
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
@@ -1394,11 +1397,11 @@ def _review_retry(
 
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
-    evidence: dict[str, str] | None = None,
+    evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
     """Recheck each wait, rejection or interrupted review under one current Quota snapshot."""
     base = replan_operation(obligation)
-    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence)
+    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence, bypass=bypass)
     attempt = 0
     while True:
         # Bound transport size independently of the number of prior waits.
@@ -1433,7 +1436,7 @@ def next_replan_attempt(
             candidate, previous = retry_candidate(
                 service.store, actor, operation, prior, recover, observe_client=observe,
             )
-            if (previous.get("status") == "failed" and not candidate and evidence is None
+            if (previous.get("status") == "failed" and not candidate and evidence is None and bypass is None
                     and (guard.get("replan_action_packet") or {}).get("obligation_id") == obligation):
                 source = prior if previous is not prior else None
                 if source is not None and (previous.get("error_code") != "resume_failed" or not recover(operation, source)):
@@ -1632,13 +1635,15 @@ def _selection_observation(
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, index: ManagedHistory | None = None,
-    renewed: set[str] | None = None,
+    renewed: set[str] | None = None, owner_wake: bool = False,
+    user_action_held: set[str] | None = None,
 ) -> set[str]:
     """Only a selected task revision can retain a stop. Chat ordering is irrelevant."""
     from .managed_history import managed_history
 
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
+    user_action_tids: set[str] = set()
     for turn in index.earlier_choices(store, actor["session_id"], revisions, []):
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:
@@ -1655,14 +1660,25 @@ def held_choice_ids(
         operation = advancement_operation(turn.get("client_turn_id"), base)
         if not operation or not _owned_execution(owner, turn, operation, choices):
             continue
-        # A newer committed autonomous replan or completed owner input in this
-        # session supersedes stale non-quota choice stops so canonical Quota
-        # remains the single authority for whether the Todo is still runnable.
+        # An explicit owner wake or a newer committed autonomous replan / owner
+        # input in this session supersedes stale non-quota choice stops so
+        # canonical Quota remains the single authority for whether the Todo is
+        # still runnable.
+        hook_dispatch = execution.get("turn_start_capability_hook_dispatch")
+        uncertain_hook = isinstance(hook_dispatch, Mapping) and hook_dispatch.get("uncertain_local_effects") is True
         if (
-            index.latest_stop_superseder is not None
+            execution.get("status") == "stopped"
+            and execution.get("result_kind") in ("wait", "user_action_required")
             and not _is_quota_exhausted_native(execution)
-            and (stopped_at := parse_timestamp(turn.get("completed_at"))) is not None
-            and stopped_at < index.latest_stop_superseder
+            and (
+                owner_wake
+                or (
+                    not uncertain_hook
+                    and getattr(index, "latest_stop_superseder", None) is not None
+                    and (stopped_at := parse_timestamp(turn.get("completed_at"))) is not None
+                    and stopped_at < index.latest_stop_superseder
+                )
+            )
         ):
             continue
         if (controller is not None and _choice_needs_progress(execution)
@@ -1676,6 +1692,8 @@ def held_choice_ids(
             proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
             if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
                 execution = {**execution, "quota_reset_seconds": reset}
+            if execution.get("status") == "stopped" and execution.get("result_kind") == "user_action_required":
+                user_action_tids.add(tid)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
         elif controller is not None and "status" not in execution:
             proof = _selection_observation(controller, session, turn, execution)
@@ -1684,4 +1702,7 @@ def held_choice_ids(
     outcomes = scheduled_turn_followups(guard, stopped, actor=actor)
     if renewed is not None:
         renewed.update(item["resume_todo_id"] for item in outcomes if "resume_todo_id" in item)
-    return {item["exclude_todo_id"] for item in outcomes if "exclude_todo_id" in item}
+    excluded = {item["exclude_todo_id"] for item in outcomes if "exclude_todo_id" in item}
+    if user_action_held is not None:
+        user_action_held.update(excluded & user_action_tids)
+    return excluded

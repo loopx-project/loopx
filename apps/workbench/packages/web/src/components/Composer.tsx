@@ -55,6 +55,14 @@ import {
   IconStop,
   IconTarget,
 } from './icons';
+import {
+  GoalOptimizeButton,
+  GoalOptimizeFillUndo,
+  GoalOptimizeNotice,
+  GoalOptimizeStrip,
+  useGoalOptimize,
+  type GoalOptimizeApi,
+} from './GoalOptimizeStrip';
 import { t } from '../i18n';
 
 /** A passage noted for the next message. The id ties it to its highlight in the conversation. */
@@ -373,6 +381,8 @@ interface Props {
   left: ReactNode | ((text: string, hasMedia: boolean, busy: boolean) => ReactNode);
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
+  /** Inline ✨ freeform Goal optimization, enabled only on the fresh main loop draft canvas. */
+  goalOptimize?: { api: GoalOptimizeApi; cwd: string | null; agent?: string | null; model?: string | null };
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
   voiceControls?: ReactNode;
@@ -479,6 +489,7 @@ export function Composer({
   takeover,
   left,
   right,
+  goalOptimize,
   composerActions,
   voiceControls,
   commands,
@@ -578,6 +589,10 @@ export function Composer({
   const addRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const isTouch = useIsTouch();
+  // Scope is the draft identity only. goalOptimize cwd/presence must NOT join it: the optimize
+  // hook watches cwd and api through independent effects, while a scope change here would flip
+  // loadedScope and stop the render-time draftRef sync, silently dropping state-only additions
+  // (images/mentions/slash-command fills) that land after a cold-start cwd load or cwd switch.
   const scope = JSON.stringify([draftKey, draftGeneration]);
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const loadedScope = useRef(scope);
@@ -1246,6 +1261,10 @@ export function Composer({
   const pendingQueueSend = useSyncExternalStore(subscribeDrafts, () => draftKey !== undefined && queueSends.has(draftKey), () => false);
   const showSending = slow || (pendingQueueSend && !busy);
   const canSend = (hasContent || allowEmptySend) && !busy && !pendingQueueSend && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  // The optimize accept path writes the formatted Goal into the box synchronously before submit,
+  // so its launch gate must NOT depend on the current textarea content (the user may have cleared
+  // the box while the preview was open). Mirrors every send gate except the content check.
+  const canLaunchOptimized = !busy && !pendingQueueSend && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference && !sendingRef.current;
   useEffect(() => {
     if (autoFocus && !isTouch) ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1287,7 +1306,13 @@ export function Composer({
 
   const submit = async (requestedMode?: 'send' | 'queue' | 'steer') => {
     if (referencePending()) { onError(t('references.pending')); return; }
-    if (!canSend || sendingRef.current || pendingImeSend.current) return;
+    // Read the live draft ref: optimize accept synchronously writes the formatted Goal via
+    // updateDraft before calling submit, while this render's `canSend` may still reflect a box the
+    // user cleared while the preview was open. Only the content requirement is read live; every
+    // other gate still applies exactly as in `canSend`.
+    const liveHasContent = hasContent || hasDraftContent(draftRef.current);
+    const liveCanSend = (liveHasContent || allowEmptySend) && !busy && !pendingQueueSend && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+    if (!liveCanSend || sendingRef.current || pendingImeSend.current) return;
     if (composing.current) {
       // Keep this tap: blur asks the native IME to commit, and compositionend (or a short fallback
       // if the keyboard commits silently on blur) resumes the send without deadlocking the button.
@@ -1305,6 +1330,9 @@ export function Composer({
     if (uploadsBlocked && videos.length) return onError(uploadsBlocked);
     if (images.length && attachBlocked) return onError(attachBlocked);
     if (taker && (images.length || videos.length)) return onError(t('composer.takeoverAttachments'));
+    // A real send wins over any stale optimize preview / error / fill-undo chip: cancel the model
+    // call and clear every optimize surface so a late reply can never touch the sent draft.
+    optimize.dismiss();
     const sent: Draft = {
       text: draftRef.current.text,
       notes: [...draftRef.current.notes],
@@ -1446,6 +1474,38 @@ export function Composer({
   };
   const submitRef = useRef(submit);
   submitRef.current = submit;
+
+  // Inline ✨ Goal optimization (fresh main loop draft only). The hook keeps its own abort /
+  // generation state; it only reads the box and writes through the same draft + send path.
+  const optimize = useGoalOptimize({
+    api: goalOptimize?.api,
+    cwd: goalOptimize?.cwd ?? null,
+    agent: goalOptimize?.agent ?? null,
+    model: goalOptimize?.model ?? null,
+    text,
+    scope,
+    acceptEnabled: canLaunchOptimized,
+    replaceText: (value) => updateDraft({ text: value }, false),
+    focusTextarea: () => ref.current?.focus(),
+    launch: (value) => { updateDraft({ text: value }, false); void submit(); },
+  });
+  // Clicking the ✨ button moves focus onto it (outside the textarea), so the textarea's own
+  // onKeyDown never sees Escape. Mirror the addOpen document listener: a document-level Escape
+  // closes/cancels an active optimize surface and returns focus to the box. Higher-priority overlays
+  // keep their own Escape handling; IME composition keeps its native Escape semantics.
+  useEffect(() => {
+    if (!goalOptimize || !optimize.active) return;
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (isImeComposing({ nativeEvent: event })) return;
+      if (addOpen || menuOpen || mentionOpen || editingNoteId) return;
+      event.preventDefault();
+      optimize.dismiss();
+      ref.current?.focus();
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [goalOptimize, optimize.active, optimize.dismiss, addOpen, menuOpen, mentionOpen, editingNoteId]);
   const compositionEnd = () => {
     composing.current = false;
     if (imeFallbackTask.current !== null) {
@@ -1540,6 +1600,13 @@ export function Composer({
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseMention(mentionRows[mentionActive] ?? mentionRows[0]); return; }
     }
     if (menuKeyDown(e)) return;
+    // Escape closes an active optimize preview/notice first (and its in-flight request), before
+    // the host's own Escape collapse behavior. IME composition keeps its own Escape semantics.
+    if (e.key === 'Escape' && !isImeComposing(e) && optimize.active) {
+      e.preventDefault();
+      optimize.dismiss();
+      return;
+    }
     if (e.key === 'Escape' && onEscape && !isImeComposing(e)) {
       e.preventDefault();
       onEscape();
@@ -1942,6 +2009,26 @@ export function Composer({
               ))}
             </div>)}
           </div>}
+          {goalOptimize && optimize.phase === 'ready' && optimize.result && (
+            <GoalOptimizeStrip
+              result={optimize.result}
+              acceptDisabled={!canLaunchOptimized}
+              onAccept={optimize.accept}
+              onFill={optimize.fill}
+              onDismiss={optimize.dismiss}
+            />
+          )}
+          {goalOptimize && optimize.phase === 'error' && optimize.error && (
+            <GoalOptimizeNotice
+              error={optimize.error}
+              retryable={optimize.errorRetryable}
+              onRetry={optimize.retry}
+              onClose={optimize.dismiss}
+            />
+          )}
+          {goalOptimize && optimize.phase === 'idle' && optimize.canUndoFill && (
+            <GoalOptimizeFillUndo onUndo={optimize.undoFill} onDismiss={optimize.dismissFillUndo} />
+          )}
           <textarea
             ref={ref}
             rows={1}
@@ -2069,6 +2156,9 @@ export function Composer({
               <button className="send-btn stop" onClick={onStop} aria-label={t('composer.stop')} title={t('composer.stopTurn')}>
                 <IconStop size={16} />
               </button>
+            )}
+            {goalOptimize && (
+              <GoalOptimizeButton controller={optimize} disabled={disabled || busy || menuBusy} />
             )}
             {runningQueueSteerActive && hasContent && !showSending ? (
               <SplitSendButton key={steeringTurn} {...split} disabled={!canSend} primaryEvents={sendEvents}

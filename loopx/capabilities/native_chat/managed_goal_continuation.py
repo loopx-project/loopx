@@ -140,27 +140,38 @@ def _should_run_guard(
 
 def _submit_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], operation: str, observed: object,
-    *, evidence: dict[str, str] | None = None,
+    *, evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     turn, created = service.submit(
         actor["session_id"], agent_id=actor["agent_id"], operation_id=operation, _automatic=True,
         _observed_activity_at=observed if isinstance(observed, str) else None,
         **({"_idle_delegation": evidence} if evidence else {}),
+        **({"_held_frontier_bypass": bypass} if bypass else {}),
     )
     return turn if created else None
 
 
 def _submit_idle_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], *, evidence: dict[str, str] | None = None,
-    observed: str | None = None,
+    bypass_digest: str | None = None, observed: str | None = None,
 ) -> dict[str, Any] | None:
-    from ...control_plane.quota.live_decision_turn_reads import idle_delegation_review
+    from ...control_plane.quota.live_decision_turn_reads import (
+        held_frontier_bypass_review,
+        idle_delegation_review,
+    )
     from .steward_managed_mode import managed_session_host_for_session
 
     path = actor.get("workspace_path")
     goal, agent, session = actor["goal_id"], actor["agent_id"], actor["session_id"]
-    with (idle_delegation_review(native_goal_source(service.controller, goal)[1], goal, agent, evidence)
-          if evidence else nullcontext()):
+    if evidence or bypass_digest:
+        root = native_goal_source(service.controller, goal)[1]
+        review_scope = (
+            idle_delegation_review(root, goal, agent, evidence) if evidence
+            else held_frontier_bypass_review(root, goal, agent, bypass_digest or "")
+        )
+    else:
+        review_scope = nullcontext()
+    with review_scope:
         guard = _should_run_guard(
             service.controller, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
             defer_material_review_preemption=False, workspace=Path(path) if path else None,
@@ -170,14 +181,16 @@ def _submit_idle_replan(
     if (cadence.get("eligibility") or {}).get("eligible_now") is False or guard.get("should_run") is not True:
         return None
     action = guard.get("effective_action")
-    if evidence and action == "autonomous_replan_required":
+    if (evidence or bypass_digest) and action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
         triggers = (guard.get("autonomous_replan_obligation") or {}).get("triggers") or ()
-        if obligation and any(t.get("kind") == "unlinked_incoming_delegation"
-                              and t.get("frontier_revision") == evidence["frontier_revision"] for t in triggers):
-            operation = _pending_replan(service, actor, guard, obligation, evidence=evidence)
-            return _submit_replan(service, actor, operation, observed, evidence=evidence) if operation else None
-    if action != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value:
+        expected_kind = "unlinked_incoming_delegation" if evidence else "held_frontier_bypass"
+        expected_rev = evidence["frontier_revision"] if evidence else bypass_digest
+        if obligation and any(t.get("kind") == expected_kind and t.get("frontier_revision") == expected_rev for t in triggers):
+            bypass = {"held_advancement_digest": bypass_digest} if bypass_digest else None
+            operation = _pending_replan(service, actor, guard, obligation, evidence=evidence, bypass=bypass)
+            return _submit_replan(service, actor, operation, observed, evidence=evidence, bypass=bypass) if operation else None
+    if bypass_digest or action != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value:
         return None
     from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
@@ -229,6 +242,14 @@ def verify_idle_review(
             or advancement_snapshot_digest(native_agent_todos(controller, actor), agent)
             != evidence["held_advancement_digest"]):
         raise ValueError("the incoming delegation or ordinary task set changed before launch")
+
+
+def verify_held_frontier_bypass(
+    controller: Any, actor: Mapping[str, Any], bypass: Mapping[str, str],
+) -> None:
+    """Reobserve the held Todo frontier immediately before dispatching a Bypass Replan."""
+    if advancement_snapshot_digest(native_agent_todos(controller, actor), actor["agent_id"]) != bypass["held_advancement_digest"]:
+        raise ValueError("the held frontier changed before bypass replan launch")
 
 
 def should_wake_managed_continuation(
@@ -333,19 +354,22 @@ def _resolve_managed_advancement_operation_id(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
     on_wait: Callable[[bool, int | None], None] | None = None,
+    on_user_action_stop: Callable[[], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
     max_turns: int | None = None, wake_decision: Mapping[str, Any] | None = None,
     controller: Any = None, index: ManagedHistory | None = None,
+    owner_wake: bool = False,
 ) -> str | None:
     """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
     return _next_advancement(
         store, actor, base=revision or advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit, recover=recover,
-        quota_recover=quota_recover, controller=controller, index=index, wake_decision=wake_decision,
+        ), max_turns=max_turns, on_wait=on_wait, on_user_action_stop=on_user_action_stop, on_limit=on_limit,
+        recover=recover, quota_recover=quota_recover, controller=controller, index=index,
+        wake_decision=wake_decision, owner_wake=owner_wake,
     )
 
 
@@ -417,11 +441,11 @@ def _reopen_ready_deferred_successor(
 @slow_startup("replan_history")
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
-    *, evidence: dict[str, str] | None = None,
+    *, evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
 ) -> str | None:
     """A later wake needs a qualified wait or a rejected replan with a changed basis."""
     candidate, due = next_replan_attempt(
-        service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000, evidence=evidence,
+        service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000, evidence=evidence, bypass=bypass,
     )
     if candidate:
         return candidate
@@ -437,11 +461,12 @@ def _next_advancement(
     controller: Any = None, choices: Mapping[str, str] | None = None, index: ManagedHistory | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
     on_wait: Callable[[bool, int | None], None] | None = None,
+    on_user_action_stop: Callable[[], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
     max_turns: int | None = None, wake_decision: Mapping[str, Any] | None = None,
-    drift_facts: Mapping[str, Any] | None = None,
+    drift_facts: Mapping[str, Any] | None = None, owner_wake: bool = False,
 ) -> str | None:
     """One bounded attempt chain per revision. A suggestion is never an execution receipt."""
     # Keep the first admission and the final attempt paired, even on a retry.
@@ -491,10 +516,11 @@ def _next_advancement(
             latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
-        if latest is not None and latest is cache.get(operation):
+        if (latest is not None and primary is not None
+                and (latest is primary or latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)):
             # Read persisted retries even when binding a choice. Only the idle
             # pump can offer a missing attempt, never a read-only recheck.
-            retry, latest = retry_candidate(store, actor, operation, latest, probe)
+            retry, resolved = retry_candidate(store, actor, operation, primary, probe)
             if retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, retry):
                     return None
@@ -502,6 +528,8 @@ def _next_advancement(
                 if not attempts:
                     return retry
                 break
+            if latest is primary:
+                latest = resolved
             client_id = latest.get("client_turn_id")
             if isinstance(client_id, str) and client_id.startswith("managed."):
                 latest_op = client_id.removeprefix("managed.")
@@ -628,19 +656,23 @@ def _next_advancement(
             if receipt and receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
                 return
             deadline = None
-            if wake_decision and not choices and proof and candidate_operation and max_turns is None:
+            if wake_decision and not choices and candidate_operation and max_turns is None:
                 from ...control_plane.runtime.time import parse_timestamp
                 from .managed_route import reviewed_after_wait
 
                 decision = wake_decision
-                stop_dt = parse_timestamp(proof.get("stop")) or parse_timestamp(final_turn.get("completed_at"))
-                superseded_wait = (
+                stop_dt = parse_timestamp((proof or {}).get("stop")) or parse_timestamp(final_turn.get("completed_at"))
+                superseded_stop = (
                     receipt is not None
-                    and receipt.result_kind == "wait"
-                    and index is not None
-                    and index.latest_stop_superseder is not None
-                    and stop_dt is not None
-                    and index.latest_stop_superseder > stop_dt
+                    and receipt.result_kind in ("wait", "user_action_required")
+                    and (
+                        owner_wake
+                        or (
+                            getattr(index, "latest_stop_superseder", None) is not None
+                            and stop_dt is not None
+                            and index.latest_stop_superseder > stop_dt
+                        )
+                    )
                 )
                 if (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
                     # A malformed host reply is not an external dependency. Allow bounded
@@ -653,7 +685,7 @@ def _next_advancement(
                         else:
                             break
                     incomplete = False
-                    if proof.get("incomplete_result") is True and not proof.get("delivered_live_steer"):
+                    if proof and proof.get("incomplete_result") is True and not proof.get("delivered_live_steer"):
                         if consecutive_waits <= 1:
                             incomplete = True
                         elif consecutive_waits <= 4:
@@ -664,31 +696,35 @@ def _next_advancement(
                                     incomplete = True
                                 else:
                                     deadline = retry_due_ms
-                    if receipt is None or (receipt.result_kind == "wait" and (
-                        incomplete or superseded_wait or reviewed_after_wait(
-                            store, controller, actor, index, final_turn, final_todo,
+                    if (proof and receipt is None) or (receipt is not None and receipt.result_kind in ("wait", "user_action_required") and (
+                        (proof and incomplete) or superseded_stop or (
+                            proof and receipt.result_kind == "wait"
+                            and reviewed_after_wait(store, controller, actor, index, final_turn, final_todo)
                         )
                     )):
                         candidate = recheck(final_todo)
                         if not candidate:
                             return
                         decision = candidate
-                if (superseded_wait and decision.get("should_run") is True
+                if (superseded_stop and decision.get("should_run") is True
                         and (decision.get("selected_todo") or {}).get("todo_id") == final_todo):
                     due = True
                     return
-                followup = scheduled_turn_followups(
-                    continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
-                )
-                if followup and followup[0].get("resume_todo_id") == final_todo:
-                    # A reopened bound task is eligible again. Only an
-                    # earlier explicit choice can restore a selection.
-                    due = True
-                    return
-                if followup:
-                    deadline = followup[0].get("next_eligible_at_ms")
+                if proof:
+                    followup = scheduled_turn_followups(
+                        continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
+                    )
+                    if followup and followup[0].get("resume_todo_id") == final_todo:
+                        # A reopened bound task is eligible again. Only an
+                        # earlier explicit choice can restore a selection.
+                        due = True
+                        return
+                    if followup:
+                        deadline = followup[0].get("next_eligible_at_ms")
             if on_retained:
                 on_retained(previous, final_turn, False, proof)
+            if on_user_action_stop and receipt is not None and receipt.result_kind == "user_action_required":
+                on_user_action_stop()
             if on_wait:
                 on_wait(last.get("task_read_only") is True, deadline)
         elif candidate_operation is None and receipt.result_kind == "validated_progress":
@@ -911,7 +947,9 @@ def advance_idle_session(
     actor: dict[str, Any],
     *,
     cancelled: Callable[[], bool] = lambda: False,
+    owner_wake: bool = False,
 ) -> dict[str, Any] | None:
+    owner_wake = owner_wake or bool(getattr(service, "_wake_id", None))
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
@@ -1064,6 +1102,11 @@ def advance_idle_session(
     # Only observed stops permit an idle intake check. An empty snapshot,
     # failed admission or unavailable lease alone is insufficient.
     has_wait = False
+    has_user_action_stop = False
+
+    def mark_user_action_stop() -> None:
+        nonlocal has_user_action_stop
+        has_user_action_stop = True
 
     def retained_wait(read_only: bool, deadline: int | None = None) -> None:
         nonlocal has_wait
@@ -1122,11 +1165,17 @@ def advance_idle_session(
             )
             return None
     # A previous choice stays stopped even when the remaining portfolio
-    # no longer requires an explicit selection.
+    # no longer requires an explicit selection, unless superseded by an
+    # explicit owner wake or newer owner/replan turn.
+    had_open_rows = bool(rows)
     resumed_choices: set[str] = set()
+    user_action_held: set[str] = set()
     held = held_choice_ids(
-        service.store, session_row, actor, guard, revisions, controller=service.controller, index=index, renewed=resumed_choices,
+        service.store, session_row, actor, guard, revisions, controller=service.controller, index=index,
+        renewed=resumed_choices, owner_wake=owner_wake, user_action_held=user_action_held,
     )
+    if user_action_held:
+        has_user_action_stop = True
     if held:
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
@@ -1146,7 +1195,19 @@ def advance_idle_session(
         digest = advancement_snapshot_digest(all_todos, agent) if revision else None
         evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
         if not evidence:
-            return material_review(guard)
+            review = material_review(guard)
+            if review is not None:
+                return review
+            if (
+                has_user_action_stop and had_open_rows
+                and getattr(service.controller, "registry_path", None) is not None
+                and guard.get("should_run") is True
+                and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+            ):
+                bypass_digest = advancement_snapshot_digest(all_todos, agent)
+                if bypass_digest:
+                    return _submit_idle_replan(service, actor, bypass_digest=bypass_digest, observed=observed)
+            return None
         return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
 
     # Resolve each slot once. A narrower choice reuses these exact offers.
@@ -1158,10 +1219,11 @@ def advance_idle_session(
         tid = str(row["todo_id"])
         candidate = _resolve_managed_advancement_operation_id(
             service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
+            on_user_action_stop=mark_user_action_stop,
             recover=recovery_probe(service, actor, todo_id=tid),
             quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
             decision_builder=partial(decision_for, tid), controller=service.controller, index=index,
-            wake_decision=guard,
+            wake_decision=guard, owner_wake=owner_wake,
         )
         if not candidate:
             continue
@@ -1190,11 +1252,11 @@ def advance_idle_session(
 
         operation = _next_advancement(
             service.store, actor, base=choice_operation(choices), todo_ids=set(choices),
-            decision_for=decision_for, on_wait=retained_wait,
+            decision_for=decision_for, on_wait=retained_wait, on_user_action_stop=mark_user_action_stop,
             recover=recovery_probe(service, actor, choices=choices),
             quota_recover=quota_recovery_probe(service, actor, choices=choices),
             on_retained=retain, controller=service.controller, choices=choices, index=index,
-            drift_facts=drift_facts,
+            drift_facts=drift_facts, owner_wake=owner_wake,
         )
         if operation:
             break
