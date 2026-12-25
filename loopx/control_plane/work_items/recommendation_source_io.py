@@ -27,6 +27,9 @@ from ..todos.projection_document import TodoProjectionDocument
 from ..todos.resume_condition import TodoResumeRolloutEvents
 
 from .refresh_cli_constants import DEFAULT_REFRESH_ACTION as DEFAULT_REFRESH_ACTION
+from .work_item_regular_file_io import read_regular_file_text
+
+_MAX_RECOMMENDATION_STATE_BYTES = 16 * 1024 * 1024
 
 REFRESH_RECOMMENDATION_REQUEST_SCHEMA_VERSION = "refresh_recommendation_request_v0"
 REFRESH_RECOMMENDATION_SCHEMA_VERSION = "refresh_recommendation_v0"
@@ -308,7 +311,14 @@ def recommendation_source_guard(
         if current_source != source_registry.resolve():
             raise ValueError("Next Action source registry changed; read current status and rejudge before retrying")
         stack.enter_context(exclusive_cross_runtime_file_lock(state_path, operation="recommendation-writeback"))
-        yield goal, state_path.read_text(encoding="utf-8") if state_path.exists() else ""
+        state_content = read_regular_file_text(
+            state_path.expanduser().resolve(),
+            max_bytes=_MAX_RECOMMENDATION_STATE_BYTES,
+            label="recommendation state file",
+            allow_hard_links=True,
+            missing_ok=True,
+        )
+        yield goal, "" if state_content is None else state_content
 
 
 def load_refresh_planning_source(
@@ -363,12 +373,19 @@ def load_refresh_planning_source(
     if state_text is not None:
         text = state_text
     else:
-        try:
-            text = state_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
+        loaded = read_regular_file_text(
+            state_path.expanduser().resolve(),
+            max_bytes=_MAX_RECOMMENDATION_STATE_BYTES,
+            label="recommendation state file",
+            allow_hard_links=True,
+            missing_ok=True,
+        )
+        if loaded is None:
             if require_display:
                 raise FileNotFoundError(f"state file does not exist: {state_path}") from None
             text = ""
+        else:
+            text = loaded
     return RefreshPlanningSource(text, events, fields, canonical)
 
 
