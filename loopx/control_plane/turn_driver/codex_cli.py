@@ -284,6 +284,7 @@ def _result_schema(
             "maxLength": HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS,
         },
         "summary": {"type": "string", "maxLength": text_limits["summary"]},
+        "resume_when": {"type": "string", "maxLength": 240},
     }
     for evidence_field, (max_items, max_item_chars, _max_total_chars) in (
         HOST_RESULT_EVIDENCE_LIMITS.items()
@@ -325,6 +326,8 @@ def normalize_codex_result(
     kind = normalized.get("result_kind")
     if not isinstance(kind, str):
         return normalized
+    if normalized.get("resume_when") == "":
+        normalized.pop("resume_when", None)
     if kind in STOP_HOST_RESULT_KINDS:
         for field in HOST_RESULT_EVIDENCE_LIMITS:
             if normalized.get(field) is None:

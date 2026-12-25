@@ -177,6 +177,10 @@ MATERIAL_HOST_RESULT_KINDS = {
     LoopXTurnResultKind.REPAIR_REQUIRED,
     LoopXTurnResultKind.REPLAN_REQUIRED,
 }
+STOP_RESUME_WHEN_RESULT_KINDS = {
+    LoopXTurnResultKind.WAIT,
+    LoopXTurnResultKind.USER_ACTION_REQUIRED,
+}
 HOST_RESULT_FIELDS = {
     "schema_version",
     "turn_key",
@@ -192,6 +196,7 @@ HOST_RESULT_FIELDS = {
     "agent_vision_json",
     "progress_observation_json",
     "replan_successor_json",
+    "resume_when",
     "summary",
     "reward_memory_reflection_json",
     *HOST_RESULT_EVIDENCE_LIMITS,
@@ -199,6 +204,7 @@ HOST_RESULT_FIELDS = {
 
 
 Writeback = Callable[..., dict[str, Any]]
+StopWriteback = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 CompletionWriteback = Callable[..., dict[str, Any]]
 CompletionIntent = Callable[[dict[str, Any]], dict[str, Any]]
 TerminalCloseout = Callable[..., dict[str, Any]]
@@ -448,6 +454,16 @@ def validate_loopx_turn_host_result(
             "non-material host results cannot declare path_delta_mode or "
             "agent_vision_json, progress observation, replan_successor, or work evidence"
         )
+    if "resume_when" in result:
+        from .host_candidate import normalize_stop_host_resume_when
+
+        normalized_resume = normalize_stop_host_resume_when(
+            result.get("resume_when"),
+            allowed=kind in STOP_RESUME_WHEN_RESULT_KINDS,
+            errors=errors,
+        )
+        if normalized_resume is not None:
+            normalized["resume_when"] = normalized_resume
     if subagent.subagent_execution_topology(plan) is not None:
         subagent.observe_subagent_host_result(plan, result, normalized, errors)
     return {
@@ -1097,6 +1113,7 @@ def _task_validation_stage(
     result: Mapping[str, Any],
     *,
     task_validator: TaskValidator | None,
+    stop_writeback: StopWriteback | None = None,
     completed_phases: list[str],
     journal: dict[str, Any],
     persist_journal: JournalPersist,
@@ -1106,6 +1123,21 @@ def _task_validation_stage(
     turn = interpret_turn_result_packet(result)
     kind = LoopXTurnResultKind(turn.observation.decision)
     if kind in STOP_HOST_RESULT_KINDS:
+        if (
+            stop_writeback is not None
+            and kind in STOP_RESUME_WHEN_RESULT_KINDS
+            and isinstance(result.get("resume_when"), str)
+            and result["resume_when"].strip()
+        ):
+            raw_stop_wb = stop_writeback(result)
+            stop_wb = (
+                dict(raw_stop_wb)
+                if isinstance(raw_stop_wb, Mapping)
+                else {"ok": False, "changed": False, "reason": "invalid stop writeback response"}
+            )
+            journal["stop_writeback"] = stop_wb
+            if stop_wb.get("ok") is True and stop_wb.get("changed") is True:
+                effects["state_written"] = True
         completed_phases = list(TRANSACTION_PHASES[:3])
         journal.update(
             status="stopped",
@@ -1595,6 +1627,7 @@ def run_loopx_turn_once(
     decision_capture_payload: Mapping[str, Any] | None = None,
     require_decision_capture: bool = False,
     task_validator: TaskValidator | None = None,
+    stop_writeback: StopWriteback | None = None,
     writeback: Writeback | None = None,
     completion_writeback: CompletionWriteback | None = None,
     completion_intent: CompletionIntent | None = None,
@@ -1895,6 +1928,7 @@ def run_loopx_turn_once(
             plan,
             result,
             task_validator=task_validator,
+            stop_writeback=stop_writeback,
             completed_phases=completed_phases,
             journal=journal,
             persist_journal=persist_journal,

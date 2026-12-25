@@ -369,6 +369,10 @@ def build_structured_result_schema_rules(
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: for material work on the same path without a Vision update, "
         "explain why (<=240 chars) and omit path_delta_mode and agent_vision_json.\n"
+        "- resume_when (wait/user_action_required, optional): Core resume condition "
+        "(resume_at:<ISO>, pr_merged:<owner/repo#N>, todo_done:<todo_id>, "
+        "monitor_changed:<target_key>, capacity_available:<key>) written directly to "
+        "the bound Todo with zero quota spend; omit otherwise.\n"
         + (SELECTED_TODO_RESULT_RULE + "\n" if allow_completion else "")
         + f"{PROGRESS_OBSERVATION_RULE} Otherwise omit progress_observation_json.\n"
         + (AUTONOMOUS_REPLAN_SUCCESSOR_RULE + "\n" if include_replan_rules else "")

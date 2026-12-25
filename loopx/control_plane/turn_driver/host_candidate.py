@@ -979,7 +979,7 @@ def build_result(
             result[field] = text
     if kind in material_kinds:
         _complete_material_fields(result, candidate, kind)
-    for field in ("path_delta_mode", "agent_vision_json", "progress_observation_json", "replan_successor_json"):
+    for field in ("path_delta_mode", "agent_vision_json", "progress_observation_json", "replan_successor_json", "resume_when"):
         if field in candidate:
             # Preserve the structured executor input verbatim. The executor
             # owns type, size, JSON and semantic validation.
@@ -1011,6 +1011,51 @@ def build_result(
             limit=TEXT_LIMITS["vision_unchanged_reason"],
         )
     return result
+
+
+HOST_RESULT_RESUME_WHEN_MAX_CHARS = 240
+
+
+def normalize_stop_host_resume_when(
+    raw: Any,
+    *,
+    allowed: bool,
+    errors: list[str],
+) -> str | None:
+    """Validate and normalize optional Core resume_when on wait/user_action_required stops."""
+    if not isinstance(raw, str):
+        errors.append("resume_when must be a string")
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    if not allowed:
+        errors.append(
+            "resume_when is only allowed for wait or user_action_required stop results"
+        )
+        return None
+    if len(trimmed) > HOST_RESULT_RESUME_WHEN_MAX_CHARS:
+        errors.append(
+            f"resume_when must contain at most {HOST_RESULT_RESUME_WHEN_MAX_CHARS} characters"
+        )
+        return None
+    from ...authority import validate_public_safe_text
+    from ..todos.contract import normalize_supported_todo_resume_when
+
+    try:
+        validate_public_safe_text("host_result.resume_when", trimmed)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return None
+    normalized = normalize_supported_todo_resume_when(trimmed)
+    if normalized is None:
+        errors.append(
+            "resume_when must be a valid Core resume condition "
+            "(resume_at:<ISO>, pr_merged:<owner/repo#N>, todo_done:<todo_id>, "
+            "monitor_changed:<target_key>, or capacity_available:<key>)"
+        )
+        return None
+    return normalized
 
 
 def split_evidence_text_chunks(text: str, max_item_chars: int) -> list[str]:
