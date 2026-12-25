@@ -26,6 +26,7 @@ from .steward_followup_reconcile import (
     classify_native_payload_effects,
     has_steward_delivery_output,
 )
+from . import steward_monitor_turns as _steward_monitor_turns
 from .steward_monitor_turns import (
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
@@ -36,6 +37,8 @@ from .steward_monitor_turns import (
     is_advancement_attempt_suffix,
     numbered_retry_operations,
 )
+
+_DEFAULT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
 
 if TYPE_CHECKING:
     from .managed_history import ManagedHistory
@@ -541,7 +544,12 @@ def recovery_probe(
             if watch is None:
                 record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
             return False
-        if (not timestamp_age_at_least(prior.get("completed_at"), ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, now=None)
+        cooldown_seconds = (
+            ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+            if ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS != _DEFAULT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+            else _steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+        )
+        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown_seconds, now=None)
                 or has_steward_delivery_output(prior) or not prior.get("turn_id")):
             return False
         request = service._request(sid, actor["agent_id"], operation, todo_id)

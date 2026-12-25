@@ -507,6 +507,7 @@ def _next_advancement(
             break
         # Include the same bounded retries on later steps as on the first.
         primary = cache.get(operation)
+        precommit_checked = (operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX) in cache
         if (index is not None and index.unretried_progress(operation)
                 and (_completed_native_execution(primary) or {}).get("result_kind") == "validated_progress"):
             # The primary was just re-read. A speculative retry miss scans the entire session.
@@ -517,7 +518,10 @@ def _next_advancement(
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
         if (latest is not None and primary is not None
-                and (latest is primary or latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)):
+                and (latest is primary or (
+                    latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+                    and not precommit_checked
+                ))):
             # Read persisted retries even when binding a choice. Only the idle
             # pump can offer a missing attempt, never a read-only recheck.
             retry, resolved = retry_candidate(store, actor, operation, primary, probe)
