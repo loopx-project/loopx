@@ -4235,6 +4235,7 @@ export const zh = {
   'loopx.original.imageBudget': '每条消息的图片总大小不能超过 12 MB。',
   'loopx.original.addImage': '添加图片',
   'loopx.original.reselectImages': '请按原顺序重新选择相同图片后重试。',
+  'loopx.original.retryNeedsAttachments': '该轮消息包含附件，请在输入框重新添加附件后发送。',
   'loopx.original.discardAttempt': '丢弃草稿',
   'loopx.original.steerSent': '已送达当前回合',
   'loopx.original.steerPlaceholder': '在当前回合插入指令…',

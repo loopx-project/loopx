@@ -24,6 +24,8 @@ import {
   readOriginalHistory,
   registerGoalAgent,
   runManagedTurn,
+  canSendManagedInstruction,
+  sendManagedInstruction,
   selectPreferredManagedExecutor,
   startManagedSession,
   verifyManagedLaunch,
@@ -175,7 +177,44 @@ function formatExternalThreadTime(row: HostTurnThread): string | null {
   return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
 }
 
-function turnError(message: ManagerMessage, prior: boolean, onRetry?: () => void) {
+export type LatestErrorRetryAction =
+  | { kind: 'advance' }
+  | { kind: 'instruct'; text: string }
+  | { kind: 'blocked'; reason: 'attachments' | 'empty' };
+
+/** Match the failed turn to its originating prompt so Retry never drops attachments or misroutes human input. */
+export function resolveLatestErrorRetryAction(
+  history: readonly ManagerMessage[],
+  errorMessage: ManagerMessage,
+): LatestErrorRetryAction {
+  const errorIndex = history.findIndex(item => item === errorMessage || (Boolean(errorMessage.id) && item.id === errorMessage.id));
+  const searchEnd = errorIndex >= 0 ? errorIndex : history.length;
+  const errorTurnId = typeof errorMessage.turnId === 'string' ? errorMessage.turnId.trim() : '';
+
+  let userMsg: ManagerMessage | undefined;
+  if (errorTurnId) {
+    for (let i = searchEnd - 1; i >= 0; i -= 1) {
+      const item = history[i];
+      if (item && item.role === 'user' && !item.queueInputCancelled && item.turnId?.trim() === errorTurnId) {
+        userMsg = item;
+        break;
+      }
+    }
+  }
+
+  if (!userMsg || userMsg.origin === 'native_loopx') {
+    return { kind: 'advance' };
+  }
+  if (userMsg.images?.length || userMsg.uploads?.length) {
+    return { kind: 'blocked', reason: 'attachments' };
+  }
+  if (!userMsg.text.trim()) {
+    return { kind: 'blocked', reason: 'empty' };
+  }
+  return { kind: 'instruct', text: userMsg.text };
+}
+
+function turnError(message: ManagerMessage, prior: boolean, retry?: { onRetry?: () => void; hint?: string }) {
   if (prior) {
     return <details className="original-prior-error">
       <summary>{t('loopx.handoff.priorError')}</summary>
@@ -185,9 +224,10 @@ function turnError(message: ManagerMessage, prior: boolean, onRetry?: () => void
   return <div className="original-fail-card">
     <div className="original-fail-head">
       <strong>{t('status.error')}</strong>
-      {onRetry && <button type="button" className="ghost" onClick={onRetry}>{t('common.retry')}</button>}
+      {retry?.onRetry && <button type="button" className="ghost" onClick={retry.onRetry}>{t('common.retry')}</button>}
     </div>
     <p className="goal-failure">{message.text}</p>
+    {retry?.hint && <p className="original-fail-hint" role="note">{retry.hint}</p>}
   </div>;
 }
 
@@ -1040,6 +1080,46 @@ function AgentConversations({
     }
   }
 
+  async function handleRetryInstruction(text: string) {
+    const target = observed && observed.sessionId === selected?.sessionId ? observed : selected;
+    if (!canManage || !target || controlBusy || activeTurn || !canSendManagedInstruction(target)) return;
+    const sessionId = target.sessionId;
+    const { signal, gen } = nextActionSignal();
+    const operationId = randomUuid();
+    setControlBusyOp({ sessionId, gen });
+    setControlError(null);
+    try {
+      const ack = await sendManagedInstruction(target, token, text, operationId, signal, []);
+      if (signal.aborted || actionGenRef.current !== gen) return;
+      const createdAt = new Date().toISOString();
+      const input: ManagerMessage = {
+        id: operationId,
+        turnId: ack.turnId,
+        role: 'user',
+        text,
+        createdAt,
+      };
+      setRefreshError(false);
+      setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === ack.turnId || item.id === input.id)
+        ? prev : { ...prev, messages: [...prev.messages, input] });
+      attachTurn({
+        turnId: ack.turnId,
+        status: ack.status,
+        eventsPath: ack.eventsPath,
+        startedAt: createdAt,
+      });
+    } catch (cause) {
+      if (!signal.aborted && actionGenRef.current === gen) {
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'),
+        });
+      }
+    } finally {
+      setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
+    }
+  }
+
   async function handleToggleContinue(recheck = false) {
     if (!canManage || !selected || !control || controlBusy || enableAfterTurn) return;
     const sessionId = selected.sessionId;
@@ -1155,7 +1235,23 @@ function AgentConversations({
       (latest, item) => item.role === 'agent' ? item : latest, undefined) : undefined;
     return Boolean(message.turnId && laterAnswer?.turnId && message.turnId !== laterAnswer.turnId);
   };
-  const canRetryLatestError = Boolean(canManage && control?.available && !activeTurn && !controlBusy);
+  const latestErrorAction = latestError && !isPriorError(latestError)
+    ? resolveLatestErrorRetryAction(history, latestError)
+    : null;
+  const retryTarget = observed && observed.sessionId === selected?.sessionId ? observed : selected;
+  const latestErrorRetry = !canManage || activeTurn || controlBusy || !latestErrorAction
+    ? undefined
+    : latestErrorAction.kind === 'instruct'
+      ? canSendManagedInstruction(retryTarget)
+        ? { onRetry: () => void handleRetryInstruction(latestErrorAction.text) }
+        : undefined
+      : latestErrorAction.kind === 'advance'
+        ? control?.available
+          ? { onRetry: () => void handleAdvanceTurn() }
+          : undefined
+        : latestErrorAction.reason === 'attachments'
+          ? { hint: t('loopx.original.retryNeedsAttachments') }
+          : undefined;
   const interrupt = () => void handleInterrupt();
   // The single quick action beside the composer is a stop while a turn owns the session.
   // It targets the verified live turn even when continuation inspection failed or is loading.
@@ -1550,8 +1646,7 @@ function AgentConversations({
             : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
         </div>) : message.role === 'error'
           ? turnError(message, isPriorError(message),
-            canRetryLatestError && message === latestError && !isPriorError(message)
-              ? () => void handleAdvanceTurn() : undefined)
+            message === latestError && !isPriorError(message) ? latestErrorRetry : undefined)
           : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
             ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
           : message.waitReason ? <TurnPause reason={message.waitReason} />

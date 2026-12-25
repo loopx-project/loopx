@@ -1196,6 +1196,10 @@ export async function inspectManagedTurn(
   };
 }
 
+export function canSendManagedInstruction(target: OriginalConversation | null | undefined): boolean {
+  return Boolean(target?.executorId && knownPermission(target.requiredMode) && target.requiredMode !== 'read_only');
+}
+
 /** Plain input goes to the existing managed worker. Only explicit task actions select a Todo. */
 export async function sendManagedInstruction(
   target: OriginalConversation, token: string | undefined, message: string, operationId: string,

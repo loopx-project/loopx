@@ -4237,6 +4237,7 @@ export const en: Messages = {
   'loopx.original.imageBudget': 'Attach up to 12 MB of images per message.',
   'loopx.original.addImage': 'Attach an image',
   'loopx.original.reselectImages': 'Select the same images in the same order to retry.',
+  'loopx.original.retryNeedsAttachments': 'This turn included attachments. Re-attach them in the message box to resend.',
   'loopx.original.discardAttempt': 'Discard draft',
   'loopx.original.steerSent': 'Delivered to active turn',
   'loopx.original.steerPlaceholder': 'Steer the running turn…',

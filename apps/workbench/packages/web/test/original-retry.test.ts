@@ -1,0 +1,331 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import * as React from 'react';
+import { act, create, type ReactTestInstance } from 'react-test-renderer';
+import { OriginalConversations, resolveLatestErrorRetryAction } from '../src/components/OriginalConversations';
+import { t } from '../src/i18n';
+import type { ManagerMessage } from '../src/loopx/manager';
+
+const textOf = (node: ReactTestInstance | string): string =>
+  typeof node === 'string' ? node : node.children.map(textOf).join('');
+
+const img = {
+  name: 'diagram.png',
+  data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+};
+
+test('resolveLatestErrorRetryAction routes native, human text, attachment, empty, and unmatched errors accurately', () => {
+  const err = (turnId: string | null, id = 'e1'): ManagerMessage => ({
+    id, role: 'error', text: 'boom', createdAt: null, turnId,
+  });
+
+  // Automated managed advancement turn.
+  const nativeError = err('t-native');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u1', role: 'user', origin: 'native_loopx', text: 'Advance one task', createdAt: null, turnId: 't-native' },
+    nativeError,
+  ], nativeError), { kind: 'advance' });
+
+  // Human owner text instruction (origin stripped by parseManagerHistory).
+  const humanError = err('t-human');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u2', role: 'user', text: 'Follow Option C.\nKeep rollback note.', createdAt: null, turnId: 't-human' },
+    humanError,
+  ], humanError), { kind: 'instruct', text: 'Follow Option C.\nKeep rollback note.' });
+
+  // Human instruction with images fails closed without dropping attachments.
+  const imgError = err('t-img');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u3', role: 'user', text: 'Check this chart', images: [img], createdAt: null, turnId: 't-img' },
+    imgError,
+  ], imgError), { kind: 'blocked', reason: 'attachments' });
+
+  // Image-only turn fails closed without sending empty text or advancing.
+  const imgOnlyError = err('t-img-only');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u4', role: 'user', text: '', images: [img], createdAt: null, turnId: 't-img-only' },
+    imgOnlyError,
+  ], imgOnlyError), { kind: 'blocked', reason: 'attachments' });
+
+  // Upload attachments also fail closed.
+  const uploadError = err('t-upload');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    {
+      id: 'u5', role: 'user', text: 'Review file', createdAt: null, turnId: 't-upload',
+      uploads: [{ id: 'a'.repeat(24), name: 'spec.txt', mime_type: 'text/plain', size: 12, download_url: '/api/chat/sessions/s/uploads/' + 'a'.repeat(24) }],
+    },
+    uploadError,
+  ], uploadError), { kind: 'blocked', reason: 'attachments' });
+
+  // Whitespace-only human message fails closed instead of sending blank text or advancing.
+  const emptyError = err('t-empty');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u6', role: 'user', text: '   ', createdAt: null, turnId: 't-empty' },
+    emptyError,
+  ], emptyError), { kind: 'blocked', reason: 'empty' });
+
+  // Unmatched / paged history or null turnId falls back to advance.
+  const orphanError = err('t-older-page');
+  assert.deepEqual(resolveLatestErrorRetryAction([orphanError], orphanError), { kind: 'advance' });
+  const untaggedError = err(null);
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u7', role: 'user', text: 'Untagged', createdAt: null, turnId: null },
+    untaggedError,
+  ], untaggedError), { kind: 'advance' });
+
+  // Cancelled queued user row is ignored so it cannot be retried.
+  const cancelledError = err('t-cancel');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u8', role: 'user', text: 'Cancelled', queueInputCancelled: true, createdAt: null, turnId: 't-cancel' },
+    cancelledError,
+  ], cancelledError), { kind: 'advance' });
+});
+
+async function mountConversation(ctx: TestContext, options: {
+  messages: Array<Record<string, unknown>>;
+  available?: boolean;
+  controlError?: boolean;
+  permissionMode?: 'workspace_write' | 'read_only';
+  activeTurnId?: string | null;
+  holdPost?: boolean;
+}) {
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://localhost/') });
+  Object.assign(globalThis, { React });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const nativePosts: Array<Record<string, unknown>> = [];
+  let releasePost: (() => void) | undefined;
+  let postGate: Promise<void> | undefined;
+  const session = {
+    session_id: 's1', goal_id: 'g1', managed_agent_id: 'reviewer', agent_id: 'codex',
+    executor_endpoint_id: 'codex', goal_instance_id: 'inst-1', channel_id: 'agent.reviewer',
+    session_mode: 'managed_runtime', status: 'ready', updated_at: '2026-12-20T00:00:00Z',
+    transcript_revision: 'r1', input_images: true,
+    active_turn_id: options.activeTurnId ?? null,
+    managed_permission: {
+      required_mode: options.permissionMode ?? 'workspace_write',
+      adapter_mode: options.permissionMode ?? 'workspace_write',
+    },
+  };
+  const prefix = '/api/loopx/api/chat/sessions';
+  const nativePath = `${prefix}/s1/native-turn`;
+  const encoder = new TextEncoder();
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input), location.href);
+    const path = url.pathname;
+    if (init?.method === 'POST' && path === nativePath) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      nativePosts.push(body);
+      if (options.holdPost && postGate) await postGate;
+      if ('message' in body) {
+        return Response.json({
+          ok: true,
+          session_id: 's1',
+          turn_id: `retry-${nativePosts.length}`,
+          client_turn_id: `managed.input.${String(body.operation_id)}`,
+          status: 'running',
+          created: true,
+        }, { status: 202 });
+      }
+      return Response.json({
+        ok: true,
+        session_id: 's1',
+        created: true,
+        turn: {
+          turn_id: `advance-${nativePosts.length}`,
+          session_id: 's1',
+          status: 'running',
+          client_turn_id: `managed.${String(body.operation_id)}`,
+          origin: 'native_loopx',
+          loopx_execution: true,
+        },
+      }, { status: 202 });
+    }
+    if (path === nativePath && init?.method !== 'POST') {
+      if (options.controlError) throw new Error('inspect failed');
+      return Response.json({
+        ok: true, session_id: 's1', managed_agent_id: 'reviewer', registered_agents: ['reviewer'],
+        available: options.available ?? true, continue_goal: false, reply_routes: [], turn: null,
+      });
+    }
+    if (path.includes('/turns/') && path.endsWith('/events')) {
+      if (path.includes('/running-turn/')) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => {
+              try { controller.close(); } catch {}
+            }, { once: true });
+          },
+        }), { headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(`id: 1\nevent: answer.delta\ndata: ${JSON.stringify({ payload: { text: 'Retried ok' } })}\n\n`));
+          controller.enqueue(encoder.encode(`id: 2\nevent: turn.completed\ndata: ${JSON.stringify({ payload: { response: { message: 'Retried ok' } } })}\n\n`));
+          controller.close();
+        },
+      }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (path === prefix) {
+      return Response.json({
+        ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g1',
+        managed_agent_id: 'reviewer', goal_instance_id: 'inst-1', sessions: [session],
+      });
+    }
+    if (path === `${prefix}/s1`) {
+      return Response.json({
+        ok: true, schema_version: 'loopx_chat_store_v1', session,
+        messages: options.messages,
+        active_turn: options.activeTurnId ? { turn_id: options.activeTurnId, status: 'running' } : null,
+      });
+    }
+    return Response.json({ ok: true, turns: [], observation: null });
+  });
+
+  if (options.holdPost) {
+    postGate = new Promise<void>(resolve => { releasePost = resolve; });
+  }
+
+  let ui!: ReturnType<typeof create>;
+  const flush = async () => {
+    await act(async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await new Promise<void>(resolve => setImmediate(resolve));
+    });
+  };
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'g1', agents: ['reviewer'], token: 'tok', directReader: true, active: true,
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  await flush();
+  await flush();
+  return { ui, nativePosts, flush, releasePost: () => releasePost?.() };
+}
+
+test('failed human text instruction retries via instruct even when control.available is false', async ctx => {
+  const h = await mountConversation(ctx, {
+    available: false,
+    messages: [
+      { role: 'error', text: 'Old error', message_id: 'e-old', turn_id: 't-old' },
+      { role: 'user', text: 'Proceed with Option C', origin: 'web', message_id: 'u-1', turn_id: 't-human' },
+      { role: 'error', text: 'Provider timeout', message_id: 'e-1', turn_id: 't-human' },
+    ],
+  });
+  assert.equal(h.ui.root.findAllByProps({ className: 'original-prior-error' }).length, 1);
+  const card = h.ui.root.findByProps({ className: 'original-fail-card' });
+  const retry = card.findAllByType('button').find(b => b.children.includes(t('common.retry')));
+  assert.ok(retry, 'Retry button stays available for instruct even when auto-advance is unavailable');
+  await act(async () => { retry!.props.onClick(); });
+  await h.flush();
+  assert.equal(h.nativePosts.length, 1);
+  assert.equal(h.nativePosts[0]!.message, 'Proceed with Option C');
+  assert.equal(typeof h.nativePosts[0]!.operation_id, 'string');
+  assert.equal(h.nativePosts[0]!.if_executor_id, 'codex');
+  assert.equal(h.nativePosts[0]!.if_permission_mode, 'workspace_write');
+  assert.equal(h.nativePosts[0]!.goal_instance_id, 'inst-1');
+});
+
+test('failed human text instruction stays retryable when control inspection fails', async ctx => {
+  const h = await mountConversation(ctx, {
+    controlError: true,
+    messages: [
+      { role: 'user', text: 'Continue Option C', origin: 'web', message_id: 'u-1', turn_id: 't-human' },
+      { role: 'error', text: 'Timeout', message_id: 'e-1', turn_id: 't-human' },
+    ],
+  });
+  const retry = h.ui.root.findByProps({ className: 'original-fail-card' }).findByType('button');
+  await act(async () => { retry.props.onClick(); });
+  await h.flush();
+  assert.equal(h.nativePosts.length, 1);
+  assert.equal(h.nativePosts[0]!.message, 'Continue Option C');
+});
+
+test('failed native_loopx turn retries via advance without sending a human message', async ctx => {
+  const h = await mountConversation(ctx, {
+    available: true,
+    messages: [
+      { role: 'user', text: 'Advance one LoopX task', origin: 'native_loopx', message_id: 'u-1', turn_id: 't-auto' },
+      { role: 'error', text: 'Auto turn failed', message_id: 'e-1', turn_id: 't-auto' },
+    ],
+  });
+  const retry = h.ui.root.findByProps({ className: 'original-fail-card' }).findByType('button');
+  await act(async () => { retry.props.onClick(); });
+  await h.flush();
+  assert.equal(h.nativePosts.length, 1);
+  assert.equal('message' in h.nativePosts[0]!, false);
+  assert.equal(typeof h.nativePosts[0]!.operation_id, 'string');
+});
+
+test('failed human instruction with images fails closed without dropping attachments or advancing', async ctx => {
+  const h = await mountConversation(ctx, {
+    available: true,
+    messages: [
+      { role: 'user', text: 'Compare diagram', origin: 'web', attachments: [img], message_id: 'u-1', turn_id: 't-img' },
+      { role: 'error', text: 'Upload timeout', message_id: 'e-1', turn_id: 't-img' },
+    ],
+  });
+  const card = h.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(card.findAllByType('button').length, 0, 'does not offer silent resubmit without attachments');
+  assert.equal(textOf(card.findByProps({ className: 'original-fail-hint' })), t('loopx.original.retryNeedsAttachments'));
+  assert.equal(h.nativePosts.length, 0);
+});
+
+test('image-only failed human turn fails closed honestly', async ctx => {
+  const h = await mountConversation(ctx, {
+    available: true,
+    messages: [
+      { role: 'user', text: '', origin: 'web', attachments: [img], message_id: 'u-1', turn_id: 't-img-only' },
+      { role: 'error', text: 'Timeout', message_id: 'e-1', turn_id: 't-img-only' },
+    ],
+  });
+  const card = h.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(card.findAllByType('button').length, 0);
+  assert.equal(textOf(card.findByProps({ className: 'original-fail-hint' })), t('loopx.original.retryNeedsAttachments'));
+  assert.equal(h.nativePosts.length, 0);
+});
+
+test('active turn hides Retry cleanly', async ctx => {
+  const active = await mountConversation(ctx, {
+    activeTurnId: 'running-turn',
+    messages: [
+      { role: 'user', text: 'Proceed', origin: 'web', message_id: 'u-1', turn_id: 't-1' },
+      { role: 'error', text: 'Failed', message_id: 'e-1', turn_id: 't-1' },
+    ],
+  });
+  assert.equal(active.ui.root.findByProps({ className: 'original-fail-card' }).findAllByType('button').length, 0);
+});
+
+test('read_only permission hides Retry on failed human instruction', async ctx => {
+  const readOnly = await mountConversation(ctx, {
+    permissionMode: 'read_only',
+    messages: [
+      { role: 'user', text: 'Proceed', origin: 'web', message_id: 'u-1', turn_id: 't-1' },
+      { role: 'error', text: 'Failed', message_id: 'e-1', turn_id: 't-1' },
+    ],
+  });
+  assert.equal(readOnly.ui.root.findByProps({ className: 'original-fail-card' }).findAllByType('button').length, 0);
+});
+
+test('controlBusy hides Retry immediately while retry request is in flight', async ctx => {
+  const held = await mountConversation(ctx, {
+    holdPost: true,
+    messages: [
+      { role: 'user', text: 'Proceed', origin: 'web', message_id: 'u-1', turn_id: 't-1' },
+      { role: 'error', text: 'Failed', message_id: 'e-1', turn_id: 't-1' },
+    ],
+  });
+  const retryBtn = held.ui.root.findByProps({ className: 'original-fail-card' }).findByType('button');
+  await act(async () => { retryBtn.props.onClick(); });
+  assert.equal(held.ui.root.findByProps({ className: 'original-fail-card' }).findAllByType('button').length, 0,
+    'controlBusy hides Retry immediately while request is in flight');
+  assert.equal(held.nativePosts.length, 1);
+  held.releasePost();
+  await held.flush();
+});
