@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 
 from ...agents.agent_scope import (
     agent_scope_blocking_handoff_gates,
@@ -396,12 +397,6 @@ def _monitor_only_lane_has_future_schedule(agent_todo_summary: PayloadView | Non
     return isinstance(monitor_items, list) and len(monitor_items) > 0
 
 
-def _blocking_handoff_gate_count(agent_todo_summary: Payload | None, *, agent_id: str | None) -> int:
-    if not agent_id or not isinstance(agent_todo_summary, dict):
-        return 0
-    return len(agent_scope_blocking_handoff_gates(agent_todo_summary, agent_id=agent_id))
-
-
 def _ready_deferred_successor_count(agent_todo_summary: Payload | None, *, agent_id: str | None) -> int:
     if not isinstance(agent_todo_summary, dict):
         return 0
@@ -412,6 +407,22 @@ def _ready_deferred_successor_count(agent_todo_summary: Payload | None, *, agent
     return sum(
         1 for item in _dict_items(agent_todo_summary.get("deferred_resume_candidates"))
         if agent_scope_item_claimed_by_agent_or_unclaimed(item, agent_id=agent_id)
+    )
+
+
+def _summary_replan_facts(user: Payload | None, agent: Payload | None, agent_id: str | None) -> GoalFrontierReplanFacts:
+    """Read the gates once for this source. ACK and settlement facts stay candidate-specific."""
+    summary = _as_dict(agent)
+    return GoalFrontierReplanFacts(
+        blocking_handoff_gate_count=(
+            len(agent_scope_blocking_handoff_gates(agent, agent_id=agent_id)) if agent_id and isinstance(agent, dict) else 0
+        ),
+        blocking_user_open_count=_blocking_user_open_count(user),
+        user_open_count=frontier_user_open_count(user),
+        ready_deferred_successor_count=_ready_deferred_successor_count(agent, agent_id=agent_id),
+        current_agent_blocker_count=safe_non_negative_int(summary.get("current_agent_blocker_count")),
+        monitor_due_count=safe_non_negative_int(summary.get("monitor_due_count")),
+        monitor_schedule_gap_count=safe_non_negative_int(summary.get("monitor_schedule_gap_count")),
     )
 
 
@@ -459,6 +470,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     vision_acknowledgement: Payload | None = None,
     _frontier_counts: dict[str, int] | None = None,
     _idle_delegation_revision: str | None = None,
+    _summary_facts: GoalFrontierReplanFacts | None = None,
 ) -> Payload | None:
     """Return a compact replan obligation when the goal frontier has no advancement.
 
@@ -512,16 +524,12 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         latest_replan_ack=latest_replan_ack, prior_rearm_ack=prior_rearm_ack,
         current_transition_replan_ack=current_transition_replan_ack,
     )
-    summary_map = _as_dict(agent_todo_summary)
     future_schedule_present = _monitor_only_lane_has_future_schedule(agent_todo_summary)
     return evaluate_goal_frontier_replan_obligation(
-        GoalFrontierReplanFacts(
+        replace(
+            _summary_facts or _summary_replan_facts(user_todo_summary, agent_todo_summary, agent_id),
             existing_replan_required=autonomous_replan_is_required(existing_replan_obligation),
-            blocking_handoff_gate_count=_blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id),
-            ready_deferred_successor_count=_ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id),
             successor_vision_required=successor_vision_required,
-            blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
-            user_open_count=frontier_user_open_count(user_todo_summary),
             succession_gap_count=len(succession_gap_items),
             succession_gap_acknowledged=_succession_gap_acknowledged(succession_gap_items, latest_replan_ack),
             vision_gap_acknowledged=(
@@ -540,13 +548,10 @@ def derive_goal_frontier_replan_obligation_from_summaries(
                 long_chain_observation is not None and long_chain_ack_decision is not None
                 and not long_chain_ack_decision.acknowledged
             ),
-            current_agent_blocker_count=safe_non_negative_int(summary_map.get("current_agent_blocker_count")),
             capability_gap_pending=bool(capability_obligation and capability_obligation.get("required") is True),
             monitor_no_change_streak_triggered=monitor_no_change_trigger is not None,
             monitor_only_lane=_is_monitor_only_lane(work_lane_contract),
             monitor_count=agent_counts.get("monitor", 0),
-            monitor_due_count=safe_non_negative_int(summary_map.get("monitor_due_count")),
-            monitor_schedule_gap_count=safe_non_negative_int(summary_map.get("monitor_schedule_gap_count")),
             future_monitor_schedule_present=future_schedule_present,
             monitor_lane_semantically_valid=monitor_lane_semantically_valid,
         ),
@@ -658,7 +663,8 @@ def _reconstruct_receipt_bound_candidates(
     *, goal_id: str, agent_id: str | None, status_payload: Payload, user_todo_summary: Payload | None,
     agent_todo_summary: Payload | None, work_lane_contract: PayloadView | None,
     agent_todo_source_items: list[Payload] | None, acceptance_gaps: list[Payload],
-    frontier_counts: dict[str, int], live: Payload | None, receipt_bound_replan_obligation_id: str | None,
+    frontier_counts: dict[str, int], summary_facts: GoalFrontierReplanFacts,
+    live: Payload | None, receipt_bound_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None, unbound_vision_observed_at: str | None,
 ) -> tuple[Payload | None, Payload | None]:
     # Completing the last Todo can put lifecycle work ahead of an admitted Vision review.
@@ -681,7 +687,7 @@ def _reconstruct_receipt_bound_candidates(
                 vision_acknowledgement=_vision_gap_acknowledgement(
                     acceptance_gaps, source_ack_candidate, unbound_vision_observed_at=unbound_vision_observed_at,
                 ),
-                vision_settlement_query=True, _frontier_counts=frontier_counts,
+                vision_settlement_query=True, _frontier_counts=frontier_counts, _summary_facts=summary_facts,
             )
             if _as_dict(source).get("obligation_id") == receipt_bound_replan_obligation_id:
                 source_ack = replan_successor_transition_ack(
@@ -852,14 +858,12 @@ def build_goal_frontier_projection_context_from_status(
             replan_obligation, agent_id=agent_id, registered_agent_ids=registered_agent_ids,
         )
     bounded_research = _as_dict(status_payload.get("bounded_research_frontier"))
-    summary = _as_dict(agent_todo_summary)
+    facts = _summary_replan_facts(user_todo_summary, agent_todo_summary, agent_id)
+    gates_clear = not facts.blocking_user_open_count and not facts.blocking_handoff_gate_count
+    idle = gates_clear and not vision_wait_state and not selectable_advancement_count and not facts.monitor_due_count
     unbound_vision_observed_at = None
     if (
-        not vision_wait_state and not selectable_advancement_count
-        and not _blocking_user_open_count(user_todo_summary)
-        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
-        and not safe_non_negative_int(summary.get("current_agent_blocker_count"))
-        and not safe_non_negative_int(summary.get("monitor_due_count"))
+        idle and not facts.current_agent_blocker_count
         and any(gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER for gap in acceptance_gaps)
     ):
         unbound_vision_observed_at = receipt_bound_guard_recorded_at or now_utc_iso()
@@ -871,7 +875,7 @@ def build_goal_frontier_projection_context_from_status(
         work_lane_contract=work_lane_contract, agent_id=agent_id,
         existing_replan_obligation=replan_obligation, agent_todo_source_items=agent_todo_source_items,
         latest_replan_ack=effective_replan_ack, prior_rearm_ack=prior_rearm_ack,
-        current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts,
+        current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts, _summary_facts=facts,
         _idle_delegation_revision=_opt_str(intake["frontier_revision"]) if intake else None,
         acceptance_gaps=acceptance_gaps, vision_acknowledgement=vision_acknowledgement,
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
@@ -879,19 +883,13 @@ def build_goal_frontier_projection_context_from_status(
     )
     if (
         frontier_replan_obligation is None and replan_obligation is None
-        and goal_status == "active" and agent_id
-        and not _blocking_user_open_count(user_todo_summary)
-        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
+        and goal_status == "active" and agent_id and gates_clear
     ):
         frontier_replan_obligation = executor_handoff_replan_obligation(status_payload, agent_id=agent_id)
     if (
         frontier_replan_obligation is None and replan_obligation is None
         and goal_status == "active" and agent_id and agent_todo_source_items
-        and not vision_wait_state and not selectable_advancement_count
-        and not _ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id)
-        and not _blocking_user_open_count(user_todo_summary)
-        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
-        and not safe_non_negative_int(summary.get("monitor_due_count"))
+        and idle and not facts.ready_deferred_successor_count
         and any(todo.get("status") == "blocked" for todo in agent_todo_source_items)
     ):
         from ...work_items.replan_context_codec import project_blocked_backlog_trigger
@@ -924,7 +922,7 @@ def build_goal_frontier_projection_context_from_status(
         goal_id=goal_id, agent_id=agent_id, status_payload=status_payload,
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary,
         work_lane_contract=work_lane_contract, agent_todo_source_items=agent_todo_source_items,
-        acceptance_gaps=acceptance_gaps, frontier_counts=frontier_counts,
+        acceptance_gaps=acceptance_gaps, frontier_counts=frontier_counts, summary_facts=facts,
         live=frontier_replan_obligation,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,

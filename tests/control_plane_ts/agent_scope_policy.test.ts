@@ -467,15 +467,20 @@ test("candidate and handoff-gate selector actions share single TS owner semantic
     [],
   );
 
-  const routeCandidates = evaluateAgentScopePolicy({
-    action: "route_continuation_replan_candidates",
-    agent_todo_summary: summary,
-    agent_id: "peer-a",
-  }).result as Record<string, unknown>[];
+  const frontier = evaluateAgentScopePolicy({
+    action: "agent_scope_no_candidate_frontier",
+    agent_identity: {agent_id: "peer-a", agent_model: "peer_v1"},
+    agent_todo_summary: {route_continuation_replan_candidates: summary.route_continuation_replan_candidates},
+    lane_context: {lane: "advancement_task", has_advancement_contract: true},
+    candidate_should_run: true,
+  }).result as {action: string; extra_fields: {route_continuation_replan_candidates: Record<string, unknown>[]}};
+  assert.equal(frontier.action, "successor_replan_required");
+  const routeCandidates = frontier.extra_fields.route_continuation_replan_candidates;
   assert.deepEqual(
     routeCandidates.map((row) => row.todo_id),
     ["todo_route_1"],
   );
   assert.equal(routeCandidates[0]!.route_continuation_replan_required, true);
   assert.equal(routeCandidates[0]!.route_id, "route-a");
+  assert.equal(routeCandidates[0]!.route_continuation_reason, "stale_handoff");
 });

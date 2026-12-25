@@ -1663,36 +1663,15 @@ export function evaluateAgentScopeNoCandidateFrontier(
   return null;
 }
 
-function evaluateDeferredResumeCandidates(params: JsonObject): JsonObject[] {
+function evaluateSelector(
+  params: JsonObject,
+  select: (summary: JsonObject, agentId: string | null) => JsonObject[],
+): JsonObject[] {
   if (!isPlainObject(params.agent_todo_summary)) {
     return [];
   }
   const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
-  return agentScopeDeferredResumeCandidates(params.agent_todo_summary, agentId);
-}
-
-function evaluateMonitorBlockedResumeCandidates(params: JsonObject): JsonObject[] {
-  if (!isPlainObject(params.agent_todo_summary)) {
-    return [];
-  }
-  const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
-  return agentScopeMonitorBlockedResumeCandidates(params.agent_todo_summary, agentId);
-}
-
-function evaluateBlockingHandoffGates(params: JsonObject): JsonObject[] {
-  if (!isPlainObject(params.agent_todo_summary)) {
-    return [];
-  }
-  const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
-  return agentScopeBlockingHandoffGates(params.agent_todo_summary, agentId);
-}
-
-function evaluateRouteContinuationReplanCandidates(params: JsonObject): JsonObject[] {
-  if (!isPlainObject(params.agent_todo_summary)) {
-    return [];
-  }
-  const agentId = typeof params.agent_id === "string" ? params.agent_id : null;
-  return agentScopeRouteContinuationReplanCandidates(params.agent_todo_summary, agentId);
+  return select(params.agent_todo_summary, agentId);
 }
 
 export function evaluateAgentScopePolicy(value: unknown): JsonObject {
@@ -1708,13 +1687,11 @@ export function evaluateAgentScopePolicy(value: unknown): JsonObject {
     case "agent_scope_no_candidate_frontier":
       return {result: evaluateAgentScopeNoCandidateFrontier(request)};
     case "deferred_resume_candidates":
-      return {result: evaluateDeferredResumeCandidates(request)};
+      return {result: evaluateSelector(request, agentScopeDeferredResumeCandidates)};
     case "monitor_blocked_resume_candidates":
-      return {result: evaluateMonitorBlockedResumeCandidates(request)};
+      return {result: evaluateSelector(request, agentScopeMonitorBlockedResumeCandidates)};
     case "blocking_handoff_gates":
-      return {result: evaluateBlockingHandoffGates(request)};
-    case "route_continuation_replan_candidates":
-      return {result: evaluateRouteContinuationReplanCandidates(request)};
+      return {result: evaluateSelector(request, agentScopeBlockingHandoffGates)};
     default:
       throw new EffectRuntimeRequestError(`unsupported agent scope policy action: ${action}`);
   }

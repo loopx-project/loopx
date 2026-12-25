@@ -17,7 +17,6 @@ from loopx.control_plane.agents.agent_scope import (  # noqa: E402
     _agent_scope_deferred_resume_candidates,
     _agent_scope_monitor_blocked_resume_candidates,
     _agent_scope_no_candidate_frontier,
-    _agent_scope_route_continuation_replan_candidates,
     _agent_scoped_user_todo_override,
     _scoped_user_gate_fallback,
 )
@@ -395,13 +394,15 @@ def assert_executor_exclusions_survive_precomputed_resume_lanes() -> None:
         route_continuation_replan_required=True,
         excluded_agents=[AGENT_ID],
     )
-    assert (
-        _agent_scope_route_continuation_replan_candidates(
-            {"unclaimed_route_continuation_replan_candidates": [excluded_route]},
-            agent_id=AGENT_ID,
-        )
-        == []
+    frontier = _agent_scope_no_candidate_frontier(
+        agent_identity=agent_identity(),
+        agent_todo_summary={"unclaimed_route_continuation_replan_candidates": [excluded_route]},
+        agent_lane_next_action=None,
+        work_lane_contract={"lane": "advancement_task", "must_attempt_work": True, "obligation": "open_agent_todo"},
+        candidate_should_run=True,
     )
+    assert frontier is not None and frontier["action"] == "agent_scope_exhausted", frontier
+    assert "route_continuation_replan_candidates" not in frontier, frontier
 
 
 def assert_other_agent_frontier_wait_contract() -> None:

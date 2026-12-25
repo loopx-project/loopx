@@ -26,7 +26,6 @@ from .agent_scope_frontier import (
     _agent_identity_has_scoped_lane as _agent_identity_has_scoped_lane,
     _agent_scope_deferred_resume_candidates as _agent_scope_deferred_resume_candidates,
     _agent_scope_monitor_blocked_resume_candidates as _agent_scope_monitor_blocked_resume_candidates,
-    _agent_scope_route_continuation_replan_candidates as _agent_scope_route_continuation_replan_candidates,
     _dict_items as _dict_items,
     _mapping_for_wire as _mapping_for_wire,
     _selectable_unclaimed_advancement_count as _selectable_unclaimed_advancement_count,

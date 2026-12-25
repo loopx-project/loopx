@@ -99,10 +99,17 @@ def _mapping_for_wire(value: object) -> dict[str, object] | None:
     return None
 
 
-def _evaluate_policy_list(action: str, params: dict[str, object]) -> list[dict[str, object]]:
+def _evaluate_policy_list(
+    action: str, summary: Mapping[str, object] | None, agent_id: str | None, keys: tuple[str, ...]
+) -> list[dict[str, object]]:
+    source = _mapping_for_wire(summary)
+    if source is None:
+        return []
+    # Preserve absent, empty and malformed lanes. TypeScript owns selection and fallback.
+    lanes = {key: source[key] for key in keys if key in source}
     response: object = effect_runtime_projection_result(
         "agents.scope.evaluate",
-        {"action": action, **params},
+        {"action": action, "agent_todo_summary": lanes, "agent_id": agent_id},
     )
     if not isinstance(response, Mapping) or "result" not in response:
         raise RuntimeError("TypeScript agents.scope.evaluate returned invalid payload")
@@ -186,48 +193,26 @@ def _selectable_unclaimed_advancement_count(agent_todo_summary: Mapping[str, obj
 def _agent_scope_deferred_resume_candidates(
     agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
 ) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
-    if summary is None:
-        return []
+    action = "deferred_resume_candidates"
     return _evaluate_policy_list(
-        "deferred_resume_candidates",
-        {"agent_todo_summary": summary, "agent_id": agent_id},
+        action, agent_todo_summary, agent_id, (f"current_agent_{action}", f"unclaimed_{action}", action)
     )
 
 
 def _agent_scope_monitor_blocked_resume_candidates(
     agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
 ) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
-    if summary is None:
-        return []
+    action = "monitor_blocked_resume_candidates"
     return _evaluate_policy_list(
-        "monitor_blocked_resume_candidates",
-        {"agent_todo_summary": summary, "agent_id": agent_id},
+        action, agent_todo_summary, agent_id, (f"current_agent_{action}", f"unclaimed_{action}", action)
     )
 
 
 def agent_scope_blocking_handoff_gates(
     agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
 ) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
-    if summary is None:
-        return []
     return _evaluate_policy_list(
-        "blocking_handoff_gates",
-        {"agent_todo_summary": summary, "agent_id": agent_id},
-    )
-
-
-def _agent_scope_route_continuation_replan_candidates(
-    agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
-) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
-    if summary is None:
-        return []
-    return _evaluate_policy_list(
-        "route_continuation_replan_candidates",
-        {"agent_todo_summary": summary, "agent_id": agent_id},
+        "blocking_handoff_gates", agent_todo_summary, agent_id, ("current_agent_handoff_gates", "handoff_gates")
     )
 
 

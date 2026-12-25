@@ -212,18 +212,50 @@ def test_standalone_frontier_helpers_read_each_current_summary(monkeypatch):
 
 @pytest.mark.parametrize("receipt_bound", [None, "prior-obligation"])
 def test_one_context_classifies_its_fresh_counts_once(monkeypatch, receipt_bound):
-    from loopx.control_plane.goals import goal_frontier
+    from loopx.control_plane import effect_runtime
 
-    original = goal_frontier._frontier_advancement_counts
-    reads = []
+    request = effect_runtime.effect_runtime_request
+    classifications, gates = [], []
 
-    def observe(**kwargs):
-        reads.append(kwargs)
-        return original(**kwargs)
+    def observe(method, params, **kwargs):
+        if method == "todo.frontier_revision.project" and params.get("operation") == "classify":
+            classifications.append(params["agent_id"])
+        if method == "agents.scope.evaluate" and params.get("action") == "blocking_handoff_gates":
+            gates.append(params["agent_todo_summary"])
+        return request(method, params, **kwargs)
 
-    monkeypatch.setattr(goal_frontier, "_frontier_advancement_counts", observe)
-    summary = {"executable_backlog_items": [item("todo_free")]}
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", observe)
+    summary = {"executable_backlog_items": [item("todo_free")], "current_agent_handoff_gates": []}
     context = _frontier_context(summary, receipt_bound=receipt_bound)
     assert context["replan_obligation"] is None
     assert context["goal_frontier_projection"]["remaining_advancement_frontier"]["unclaimed_advancement_count"] == 1
-    assert reads == [{"agent_todo_summary": summary, "agent_id": "worker-a"}]
+    assert classifications == ["worker-a"]
+    assert gates == [{"current_agent_handoff_gates": []}]
+
+
+def test_handoff_gate_changes_rearm_only_the_affected_lane():
+    gate = item("todo_gate", excluded_agents=["worker-a"], gate_state="blocking", claimed_by="worker-b")
+    summary = {
+        "handoff_gates": [gate],
+        "completed_without_successor_items": [
+            item("todo_done", status="done", completed_at="2026-10-10T00:00:00Z", text="Finished"),
+        ],
+    }
+
+    def successor_due(agent):
+        obligation = _frontier_context(summary, agent=agent)["replan_obligation"]
+        if obligation is None:
+            return False
+        assert obligation["triggers"][0]["kind"] == "completed_advancement_without_successor"
+        return True
+
+    assert not successor_due("worker-a")
+    assert successor_due("worker-b")
+    # An empty scoped list supersedes the legacy gate. A malformed slot does not.
+    summary["current_agent_handoff_gates"] = []
+    assert successor_due("worker-a")
+    summary["current_agent_handoff_gates"] = None
+    assert not successor_due("worker-a")
+    summary["handoff_gates"] = []
+    summary["current_agent_handoff_gates"] = [gate]
+    assert not successor_due("worker-a")

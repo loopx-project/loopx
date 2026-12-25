@@ -214,7 +214,6 @@ def test_agent_scope_reexports_all_frontier_helpers_by_identity():
         "_agent_identity_has_scoped_lane",
         "_agent_scope_deferred_resume_candidates",
         "_agent_scope_monitor_blocked_resume_candidates",
-        "_agent_scope_route_continuation_replan_candidates",
         "_dict_items",
         "_mapping_for_wire",
         "_selectable_unclaimed_advancement_count",
@@ -391,7 +390,7 @@ def test_frontier_hint_precedence_and_negative_cases():
 
 
 def test_frontier_candidate_selectors_and_handoff_gates_parity():
-    from loopx.control_plane.agents import agent_scope, agent_scope_frontier
+    from loopx.control_plane.agents import agent_scope
 
     summary = {
         "deferred_resume_candidates": [
@@ -452,41 +451,20 @@ def test_frontier_candidate_selectors_and_handoff_gates_parity():
                 "text": "Cleared gate",
             },
         ],
-        "route_continuation_replan_candidates": [
-            {
-                "todo_id": "todo_route_1",
-                "index": 1,
-                "route_id": "route-a",
-                "route_continuation_reason": "stale_handoff",
-                "text": "Continue route A",
-            },
-            {
-                "todo_id": "todo_route_ignored",
-                "index": 2,
-                "route_continuation_replan_required": False,
-                "text": "Not required",
-            },
-        ],
     }
 
-    for module in (agent_scope_frontier, agent_scope):
-        deferred = module._agent_scope_deferred_resume_candidates(summary, agent_id="peer-a")
-        assert [item["todo_id"] for item in deferred] == ["todo_ready_1"]
+    deferred = agent_scope._agent_scope_deferred_resume_candidates(summary, agent_id="peer-a")
+    assert [item["todo_id"] for item in deferred] == ["todo_ready_1"]
 
-        mon_blocked = module._agent_scope_monitor_blocked_resume_candidates(summary, agent_id="peer-a")
-        assert [item["todo_id"] for item in mon_blocked] == ["todo_mon_blocked"]
-        assert mon_blocked[0]["blocking_monitor_todo_id"] == "todo_mon_1"
-        assert module._agent_scope_monitor_blocked_resume_candidates(None, agent_id="peer-a") == []
+    mon_blocked = agent_scope._agent_scope_monitor_blocked_resume_candidates(summary, agent_id="peer-a")
+    assert [item["todo_id"] for item in mon_blocked] == ["todo_mon_blocked"]
+    assert mon_blocked[0]["blocking_monitor_todo_id"] == "todo_mon_1"
+    assert agent_scope._agent_scope_monitor_blocked_resume_candidates(None, agent_id="peer-a") == []
 
-        blocking_gates = module.agent_scope_blocking_handoff_gates(summary, agent_id="peer-a")
-        assert [item["todo_id"] for item in blocking_gates] == ["todo_gate_1"]
-        assert blocking_gates[0]["text"] == "Peer B gate"
-        assert module.agent_scope_blocking_handoff_gates(summary, agent_id=None) == []
-
-        route_candidates = module._agent_scope_route_continuation_replan_candidates(summary, agent_id="peer-a")
-        assert [item["todo_id"] for item in route_candidates] == ["todo_route_1"]
-        assert route_candidates[0]["route_continuation_replan_required"] is True
-        assert route_candidates[0]["route_id"] == "route-a"
+    blocking_gates = agent_scope.agent_scope_blocking_handoff_gates(summary, agent_id="peer-a")
+    assert [item["todo_id"] for item in blocking_gates] == ["todo_gate_1"]
+    assert blocking_gates[0]["text"] == "Peer B gate"
+    assert agent_scope.agent_scope_blocking_handoff_gates(summary, agent_id=None) == []
 
 
 def test_goal_route_hint_accepts_list_tuple_and_set_handoff_exclusions_without_mutation():

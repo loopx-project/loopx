@@ -637,6 +637,23 @@ def test_real_mcp_replan_delivers_objective_and_evidence_guidance(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_peer_handoff_keeps_a_newer_vision_gap_visible_without_replanning(tmp_path, monkeypatch, provider):
+    gate = {
+        "schema_version": "todo_item_v0", "role": "agent", "archive_state": "active", "source_section": "Agent Todo",
+        "status": "open", "done": False, "task_class": "advancement_task", "todo_id": "todo_gate",
+        "text": "Review pending work", "excluded_agents": [AGENT], "claimed_by": "different-agent",
+        "unblocks_todo_id": "todo_full_review",
+    }
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False, initial_todos=[gate])
+    guard = _guard(call)
+    assert guard["should_run"] is False
+    assert guard["effective_action"] == "agent_scope_wait"
+    assert not guard.get("autonomous_replan_obligation")
+    assert any(gap["kind"] == "vision_acceptance_gap" for gap in guard["goal_frontier_projection"]["acceptance_gaps"])
+    assert [row["todo_id"] for row in guard["agent_scope_frontier"]["blocking_handoff_gates"]] == ["todo_gate"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("ack_at,gap_at,replan", [
     ("2026-08-01T00:30:00.000100Z", "2026-08-01T00:30:00.000900Z", True),
     ("2026-08-01T00:30:00.000100Z", "2026-08-01T00:30:00.000100Z", False),
