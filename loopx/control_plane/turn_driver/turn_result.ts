@@ -60,9 +60,15 @@ function settlementEffect(execution: JsonObject, expectedEffect: string | null, 
 /** A blocked writeback closes the attempt without qualifying it as paid work. */
 export function blockedNoSpendWriteback(execution: JsonObject): boolean {
   const receipt = object(execution.receipt), eligibility = object(receipt.commit_eligibility);
+  const effects = object(execution.effects);
+  const replay = execution.replayed === true && execution.dry_run === false
+    && execution.status === "committed"
+    && execution.quota_slot_spend_count === 0
+    && effects.host_invoked === false && effects.state_written === false && effects.quota_spent === false;
   if ((execution.result_kind !== "replan_required" && execution.result_kind !== "validated_progress")
       || receipt.closeout_kind !== "typed_blocked_writeback_no_spend"
-      || eligibility.quota_spend !== false || eligibility.scheduler_ack !== true || execution.replayed !== false
+      || eligibility.quota_spend !== false || eligibility.scheduler_ack !== true
+      || (execution.replayed !== false && !replay)
       || Object.hasOwn(execution, "host_failure")) return false;
   try {
     settlementEffect(execution, wireText(receipt.settlement_effect_id), wireText, false);
@@ -74,6 +80,12 @@ export function blockedNoSpendWriteback(execution: JsonObject): boolean {
 }
 
 export function materialEffect(execution: JsonObject, expectedEffect: string | null, text: Text = wireText): string {
+  if (blockedNoSpendWriteback(execution)) {
+    const effect = settlementEffect(execution, expectedEffect, text, false);
+    requireThat(object(execution.scheduler).completed === true,
+      "material Turn execution is missing completed scheduler handoff");
+    return effect;
+  }
   const effect = settlementEffect(execution, expectedEffect, text, true);
   const effects = object(execution.effects);
   const replay = execution.replayed === true && execution.dry_run === false

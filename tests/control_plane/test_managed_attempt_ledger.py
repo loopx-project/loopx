@@ -428,3 +428,141 @@ def test_managed_history_stop_superseder_and_held_choice_expiry(tmp_path: Path) 
     assert index.latest_stop_superseder is not None
     assert index.latest_stop_superseder.isoformat() == "2026-12-25T10:05:00+00:00"
     assert index.attempt_count == 0
+
+
+def test_turn_result_blocked_no_spend_replay_and_material_effect() -> None:
+    turn_result_url = (REPO_ROOT / "loopx/control_plane/turn_driver/turn_result.ts").resolve().as_uri()
+    controller_url = (REPO_ROOT / "loopx/control_plane/turn_driver/loop_controller.ts").resolve().as_uri()
+    turn_key = "sha256:" + "d" * 64
+    effect_id = "g1:field-researcher:todo_1:managed-session.advancement.aaaa.progress.3"
+    script = f"""
+import {{ blockedNoSpendWriteback, materialEffect }} from {json.dumps(turn_result_url)};
+import {{ qualifyExecution }} from {json.dumps(controller_url)};
+
+const base = {{
+  schema_version: "loopx_turn_execution_v0",
+  ok: true,
+  dry_run: false,
+  replayed: true,
+  status: "committed",
+  result_kind: "validated_progress",
+  resume_turn_key: {json.dumps(turn_key)},
+  quota_slot_spend_count: 0,
+  effects: {{ host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false }},
+  scheduler: {{ completed: true }},
+  receipt: {{
+    schema_version: "loopx_turn_receipt_validation_v0",
+    ok: true,
+    status: "committed",
+    result_kind: "validated_progress",
+    turn_key: {json.dumps(turn_key)},
+    settlement_effect_id: {json.dumps(effect_id)},
+    closeout_kind: "typed_blocked_writeback_no_spend",
+    commit_eligibility: {{ writeback: true, quota_spend: false, scheduler_ack: true }},
+    lineage: {{ goal_id: "g1", agent_id: "field-researcher", todo_id: "todo_1" }},
+  }},
+  settlement_result: {{
+    ok: true,
+    receipts: [
+      {{ step_kind: "validation", status: "committed", effect_id: {json.dumps(effect_id)} }},
+      {{ step_kind: "durable_writeback", status: "committed", effect_id: {json.dumps(effect_id)} }},
+    ],
+  }},
+}};
+
+const okBlocked = blockedNoSpendWriteback(base);
+const okEffect = materialEffect(base, {json.dumps(effect_id)});
+const qualified = qualifyExecution(base);
+
+const expectError = (fn) => {{
+  try {{ fn(); return null; }} catch (e) {{ return String(e?.message || e); }}
+}};
+
+const missingCloseout = expectError(() => materialEffect({{
+  ...base,
+  receipt: {{ ...base.receipt, closeout_kind: "normal_writeback" }},
+}}, {json.dumps(effect_id)}));
+
+const nonZeroSpendCount = expectError(() => materialEffect({{
+  ...base,
+  quota_slot_spend_count: 1,
+}}, {json.dumps(effect_id)}));
+
+const missingScheduler = expectError(() => materialEffect({{
+  ...base,
+  scheduler: {{ completed: false }},
+}}, {json.dumps(effect_id)}));
+
+console.log(JSON.stringify({{
+  okBlocked, okEffect, qualifiedStatus: qualified.status, qualifiedEffect: qualified.settlement_effect_id,
+  missingCloseout, nonZeroSpendCount, missingScheduler,
+}}));
+"""
+    out = _run_node(script)
+    assert out["okBlocked"] is True
+    assert out["okEffect"] == effect_id
+    assert out["qualifiedStatus"] == "committed"
+    assert out["qualifiedEffect"] == effect_id
+    assert "ordered validation/writeback/spend" in out["missingCloseout"]
+    assert "ordered validation/writeback/spend" in out["nonZeroSpendCount"]
+    assert "scheduler handoff" in out["missingScheduler"]
+
+
+def test_latest_advancement_attempt_discovers_precommit_retry_after_midturn_restart(tmp_path: Path) -> None:
+    from loopx.chat.store import ChatSessionStore
+    from loopx.capabilities.native_chat.managed_history import managed_history
+    from loopx.capabilities.native_chat.steward_monitor_turns import (
+        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+        latest_advancement_attempt,
+    )
+
+    store = ChatSessionStore(tmp_path)
+    created = store.create_session(
+        goal_id="g1", agent_id="agy-cli", adapter_kind="oar_runtime",
+        upstream_thread_id="t-eb", executor_endpoint_id="agy-cli",
+    )
+    sid = created["session_id"]
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "g1", "goal_instance_id": None, "agent_id": "edgebench",
+        "session_id": sid, "workspace_path": str(tmp_path),
+    }
+    base = "advancement." + "b" * 40
+    op87 = f"{base}.progress.87"
+    retry87 = op87 + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+
+    t_primary = store.accept_managed_turn(
+        sid, client_turn_id="managed." + op87, message="advance",
+        display_message="advance", origin="native_loopx", loopx_execution=True,
+        automatic_continuation=True,
+        loopx_request={"operation": "native_turn", "work_kind": "native_turn", "actor": actor, "todo_id": "todo_1", "turn_instance_id": "managed-session." + op87},
+    )
+    store.update_turn(
+        sid, t_primary.turn["turn_id"], status="failed", error_code="server_restarted",
+        upstream_turn_id="u-midturn", completed_at="2026-12-25T06:22:43Z",
+    )
+    store.update_session(sid, active_turn_id=None)
+
+    t_retry = store.accept_managed_turn(
+        sid, client_turn_id="managed." + retry87, message="advance",
+        display_message="advance", origin="native_loopx", loopx_execution=True,
+        automatic_continuation=True,
+        loopx_request={"operation": "native_turn", "work_kind": "native_turn", "actor": actor, "todo_id": "todo_1", "turn_instance_id": "managed-session." + retry87},
+    )
+    store.update_turn(
+        sid, t_retry.turn["turn_id"], status="completed", completed_at="2026-12-25T13:52:02Z",
+        response={"native_loopx": {"ok": True, "status": "committed", "result_kind": "validated_progress"}},
+    )
+    store.update_session(sid, active_turn_id=None)
+
+    index = managed_history(store, sid, {"todo_1": base})
+    # Cache initially only contains the primary attempt (as after resolve_advancement_attempt_id).
+    cache = {op87: store.load_turn(sid, t_primary.turn["turn_id"])}
+    found = latest_advancement_attempt(store, actor, op87, cache, index=index)
+    assert found is not None
+    assert found[0] == retry87
+    assert found[1]["turn_id"] == t_retry.turn["turn_id"]
+    # Also works when index is omitted (falls back to cached store lookup).
+    found_no_index = latest_advancement_attempt(store, actor, op87, {op87: store.load_turn(sid, t_primary.turn["turn_id"])})
+    assert found_no_index is not None
+    assert found_no_index[0] == retry87

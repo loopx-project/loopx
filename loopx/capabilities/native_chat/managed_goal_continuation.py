@@ -54,6 +54,7 @@ from .steward_commands import (
     native_goal_source,
 )
 from .steward_monitor_turns import (
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     FOLLOWUP_TARGET_PREFIX,
     advancement_turn_id,
@@ -486,7 +487,7 @@ def _next_advancement(
             # The primary was just re-read. A speculative retry miss scans the entire session.
             latest_op, latest = operation, primary
         else:
-            latest_entry = latest_advancement_attempt(store, actor, operation, cache)
+            latest_entry = latest_advancement_attempt(store, actor, operation, cache, index=index)
             latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
@@ -628,11 +629,20 @@ def _next_advancement(
                 return
             deadline = None
             if wake_decision and not choices and proof and candidate_operation and max_turns is None:
-                decision = wake_decision
-                if (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
-                    from ...control_plane.runtime.time import parse_timestamp
-                    from .managed_route import reviewed_after_wait
+                from ...control_plane.runtime.time import parse_timestamp
+                from .managed_route import reviewed_after_wait
 
+                decision = wake_decision
+                stop_dt = parse_timestamp(proof.get("stop")) or parse_timestamp(final_turn.get("completed_at"))
+                superseded_wait = (
+                    receipt is not None
+                    and receipt.result_kind == "wait"
+                    and index is not None
+                    and index.latest_stop_superseder is not None
+                    and stop_dt is not None
+                    and index.latest_stop_superseder > stop_dt
+                )
+                if (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
                     # A malformed host reply is not an external dependency. Allow bounded
                     # rechecks with exponential cooldown on consecutive empty replies so
                     # transient CLI glitches recover without tight spin loops.
@@ -647,7 +657,6 @@ def _next_advancement(
                         if consecutive_waits <= 1:
                             incomplete = True
                         elif consecutive_waits <= 4:
-                            stop_dt = parse_timestamp(proof.get("stop"))
                             if stop_dt is not None:
                                 cooldown_s = min(1800, 300 * (2 ** (consecutive_waits - 2)))
                                 retry_due_ms = int((stop_dt.timestamp() + cooldown_s) * 1000)
@@ -655,13 +664,19 @@ def _next_advancement(
                                     incomplete = True
                                 else:
                                     deadline = retry_due_ms
-                    if receipt is None or (receipt.result_kind == "wait" and (incomplete or reviewed_after_wait(
-                        store, controller, actor, index, final_turn, final_todo,
-                    ))):
+                    if receipt is None or (receipt.result_kind == "wait" and (
+                        incomplete or superseded_wait or reviewed_after_wait(
+                            store, controller, actor, index, final_turn, final_todo,
+                        )
+                    )):
                         candidate = recheck(final_todo)
                         if not candidate:
                             return
                         decision = candidate
+                if (superseded_wait and decision.get("should_run") is True
+                        and (decision.get("selected_todo") or {}).get("todo_id") == final_todo):
+                    due = True
+                    return
                 followup = scheduled_turn_followups(
                     continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
                 )
@@ -1150,7 +1165,9 @@ def advance_idle_session(
         )
         if not candidate:
             continue
-        if not select or tid in resumed_choices or ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
+        if (not select or tid in resumed_choices
+                or ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate
+                or ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX in candidate):
             offers = {tid: candidate}
             break
         offers[tid] = candidate
