@@ -475,7 +475,7 @@ class StewardTurnHost:
         *,
         allow_settled_self_release: bool = False,
     ) -> dict[str, object]:
-        from .managed_task_lease import task_lease_proof
+        from ...managed_runtime.task_lease import task_lease_proof
 
         return task_lease_proof(
             self.controller,
@@ -497,7 +497,7 @@ class StewardTurnHost:
         retain_for_retry: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, object]]:
         """Both generation and cached validation use the original Todo owner."""
-        from .managed_task_lease import task_execution_lease
+        from ...managed_runtime.task_lease import task_execution_lease
 
         with task_execution_lease(
             self.controller,

@@ -32,7 +32,7 @@ from ..capabilities.native_chat.codex_adapter import (
     start_attachment_turn,
 )
 from ..capabilities.native_chat.session_queue import notify_steward_lane_waiters
-from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
+from ..managed_runtime import require_managed_agent_session
 from ..capabilities.native_chat.turn_release import (
     QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
@@ -338,7 +338,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         return load_effective_steward_executor_defaults(self.store.root.parent)
 
     def capabilities(self) -> list[dict[str, Any]]:
-        from ..capabilities.native_chat.steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+        from ..managed_runtime import MANAGED_SESSION_EXECUTOR_HOSTS
 
         builtins = builtin_chat_endpoints(
             codex_bin=self.codex_bin,
@@ -1227,7 +1227,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 return
             handoff_allowed: Callable[[], bool] | None = None
             if instruction:
-                from ..capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+                from ..managed_runtime import ManagedSessionTurn
                 response = ManagedSessionTurn(self).execute_instruction(
                     current_turn, session, adapter, event_sink, admitted["instruction_policy"])
             elif native_loopx:
@@ -1346,7 +1346,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         if upload_block:
                             message = f"{message}\n\n{upload_block}" if message else upload_block
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
-                        from ..capabilities.native_chat.managed_handoff import delivered_context, previous_context
+                        from ..managed_runtime import delivered_context, previous_context
 
                         message = previous_context(self.store, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
@@ -1444,7 +1444,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             )
             if current_session.get("continue_goal") is True:
                 if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
-                    from ..capabilities.native_chat.managed_session_scheduler import wake_managed_continuation
+                    from ..managed_runtime import wake_managed_continuation
                     from ..capabilities.native_chat.steward_turn_common import monitor_controller_for
                     wake_managed_continuation(monitor_controller_for(self), session_id, finalized)
                 try:

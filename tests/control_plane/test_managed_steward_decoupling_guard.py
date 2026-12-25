@@ -8,9 +8,11 @@ import re
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TS_COLLAB_DIR = REPO_ROOT / "loopx" / "control_plane" / "collaboration"
 PY_CHAT_CAP_DIR = REPO_ROOT / "loopx" / "capabilities" / "native_chat"
+PY_MANAGED_RUNTIME_DIR = REPO_ROOT / "loopx" / "managed_runtime"
+PY_CHAT_DIR = REPO_ROOT / "loopx" / "chat"
 
-# Shrink-only allowlist of remaining managed_*.py -> steward_* reverse imports
-# to be eliminated in Phases 2-4. New reverse dependencies are rejected.
+# Shrink-only allowlist of remaining managed_*.py -> steward_* reverse imports.
+# New reverse dependencies are rejected.
 _ALLOWED_MANAGED_TO_STEWARD_IMPORTS: dict[str, frozenset[str]] = {
     "managed_blocker_digest.py": frozenset({"steward_commands", "steward_managed_mode", "steward_monitor_turns"}),
     "managed_goal_continuation.py": frozenset({"steward_commands", "steward_managed_mode", "steward_monitor_turns"}),
@@ -20,9 +22,6 @@ _ALLOWED_MANAGED_TO_STEWARD_IMPORTS: dict[str, frozenset[str]] = {
     "managed_material_review_recovery.py": frozenset({"steward_commands", "steward_monitor_turns"}),
     "managed_progress.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_turn_common"}),
     "managed_retry.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_monitor_turns", "steward_turn_common"}),
-    "managed_session_poll.py": frozenset({"steward_managed_mode"}),
-    "managed_session_scheduler.py": frozenset({"steward_commands", "steward_managed_mode", "steward_monitor_turns", "steward_reports"}),
-    "managed_task_lease.py": frozenset({"steward_commands", "steward_turn_common"}),
     "managed_watch.py": frozenset({"steward_followup_reconcile", "steward_monitor_turns"}),
     "managed_worktree.py": frozenset({"steward_commands", "steward_managed_mode"}),
 }
@@ -84,4 +83,45 @@ def test_managed_python_modules_do_not_add_new_steward_reverse_imports() -> None
         assert not extra, (
             f"{path.name} introduced new managed -> steward import(s): {extra}. "
             "Extract shared primitives instead of deepening Steward coupling."
+        )
+
+
+def test_managed_runtime_package_contract_and_isolation() -> None:
+    import loopx.managed_runtime as managed_runtime
+
+    for symbol in (
+        "DEFAULT_MANAGED_POLL_INTERVAL_SECONDS",
+        "MANAGED_SESSION_EXECUTOR_HOSTS",
+        "ManagedContinuationPaused",
+        "ManagedSessionTurn",
+        "pump_managed_session_monitors",
+        "require_managed_agent_session",
+        "task_execution_lease",
+        "task_lease_proof",
+        "wake_managed_continuation",
+    ):
+        assert hasattr(managed_runtime, symbol), f"loopx.managed_runtime missing canonical symbol {symbol}"
+
+    for path in sorted(PY_MANAGED_RUNTIME_DIR.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imported_leaves = {
+            node.module.rsplit(".", 1)[-1]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        forbidden = sorted(imported_leaves & {"steward_monitor_pump", "steward_turn"})
+        assert not forbidden, f"loopx/managed_runtime/{path.name} must not import Steward host/pump modules: {forbidden}"
+
+
+def test_chat_transport_uses_managed_runtime_package_instead_of_steward_managed_mode() -> None:
+    for filename in ("runtime.py", "session_open.py"):
+        tree = ast.parse((PY_CHAT_DIR / filename).read_text(encoding="utf-8"), filename=filename)
+        imported_leaves = {
+            node.module.rsplit(".", 1)[-1]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        forbidden = sorted(imported_leaves & {"steward_managed_mode", "steward_monitor_pump"})
+        assert not forbidden, (
+            f"loopx/chat/{filename} must import Managed LoopX symbols from loopx.managed_runtime, not {forbidden}"
         )

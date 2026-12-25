@@ -379,7 +379,7 @@ def _settlement_facts(
 def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry: Path, root: Path) -> dict[str, Any] | None:
     from ...cli_commands.turn import handle_turn_command
     from ...cli_runtime import _build_selected_parser
-    from .managed_task_lease import task_execution_lease, task_lease_proof
+    from ...managed_runtime.task_lease import task_execution_lease, task_lease_proof
 
     req = turn["loopx_request"]
     actor = req["actor"]
@@ -578,6 +578,6 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.
-            from .managed_session_scheduler import wake_managed_continuation
+            from ...managed_runtime.scheduler import wake_managed_continuation
             wake_managed_continuation(controller, sid, turn, recovered=result)
         return True

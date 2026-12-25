@@ -1361,12 +1361,12 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
 ) -> None:
     import logging
     from loopx.capabilities.native_chat import (
-        managed_session_scheduler,
         session_calendar_tasks as cal_mod,
         steward_managed_mode as managed_mod,
         steward_reports as reports_mod,
         steward_turn as turn_mod,
     )
+    from loopx.managed_runtime import scheduler as managed_session_scheduler
 
     clock = {"now": 2000.0}
     monkeypatch.setattr(steward_monitor_pump.time, "monotonic", lambda: clock["now"])
@@ -1511,10 +1511,10 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
 ) -> None:
     import logging
     from loopx.capabilities.native_chat import (
-        managed_session_scheduler,
         steward_managed_mode as managed_mod,
         steward_reports as reports_mod,
     )
+    from loopx.managed_runtime import scheduler as managed_session_scheduler
 
     clock = {"now": 1000.0}
     monkeypatch.setattr(steward_monitor_pump.time, "monotonic", lambda: clock["now"])
