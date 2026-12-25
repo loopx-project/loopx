@@ -180,9 +180,9 @@ function formatExternalThreadTime(row: HostTurnThread): string | null {
 export type LatestErrorRetryAction =
   | { kind: 'advance' }
   | { kind: 'instruct'; text: string }
-  | { kind: 'blocked'; reason: 'attachments' | 'empty' };
+  | { kind: 'blocked'; reason: 'attachments' | 'empty' | 'steered' };
 
-/** Match the failed turn to its originating prompt so Retry never drops attachments or misroutes human input. */
+/** Match the failed turn to all preceding user inputs so Retry never drops attachments, prompts, or steers. */
 export function resolveLatestErrorRetryAction(
   history: readonly ManagerMessage[],
   errorMessage: ManagerMessage,
@@ -191,27 +191,33 @@ export function resolveLatestErrorRetryAction(
   const searchEnd = errorIndex >= 0 ? errorIndex : history.length;
   const errorTurnId = typeof errorMessage.turnId === 'string' ? errorMessage.turnId.trim() : '';
 
-  let userMsg: ManagerMessage | undefined;
+  const userMessages: ManagerMessage[] = [];
   if (errorTurnId) {
-    for (let i = searchEnd - 1; i >= 0; i -= 1) {
+    for (let i = 0; i < searchEnd; i += 1) {
       const item = history[i];
       if (item && item.role === 'user' && !item.queueInputCancelled && item.turnId?.trim() === errorTurnId) {
-        userMsg = item;
-        break;
+        userMessages.push(item);
       }
     }
   }
 
-  if (!userMsg || userMsg.origin === 'native_loopx') {
+  if (userMessages.length === 0) {
     return { kind: 'advance' };
   }
-  if (userMsg.images?.length || userMsg.uploads?.length) {
+  const firstUserMsg = userMessages[0]!;
+  if (firstUserMsg.origin === 'native_loopx') {
+    return { kind: 'advance' };
+  }
+  if (userMessages.some(item => Boolean(item.images?.length || item.uploads?.length || item.hasAttachments))) {
     return { kind: 'blocked', reason: 'attachments' };
   }
-  if (!userMsg.text.trim()) {
+  if (userMessages.length > 1 || firstUserMsg.id.startsWith('steer-') || Boolean(firstUserMsg.clientIngressId)) {
+    return { kind: 'blocked', reason: 'steered' };
+  }
+  if (!firstUserMsg.text.trim()) {
     return { kind: 'blocked', reason: 'empty' };
   }
-  return { kind: 'instruct', text: userMsg.text };
+  return { kind: 'instruct', text: firstUserMsg.text };
 }
 
 function turnError(message: ManagerMessage, prior: boolean, retry?: { onRetry?: () => void; hint?: string }) {
@@ -1643,7 +1649,11 @@ function AgentConversations({
           {handoff && message.turnId && preparationIds.has(message.turnId)
             ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
                 <pre>{message.text}</pre></details>
-            : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
+            : message.text.trim()
+              ? <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>
+              : !message.images?.length && message.hasAttachments
+                ? <span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span>
+                : null}
         </div>) : message.role === 'error'
           ? turnError(message, isPriorError(message),
             message === latestError && !isPriorError(message) ? latestErrorRetry : undefined)

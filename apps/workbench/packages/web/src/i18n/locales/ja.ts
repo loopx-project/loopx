@@ -4234,6 +4234,7 @@ export const ja: Messages = {
   'loopx.original.addImage': '画像を追加',
   'loopx.original.reselectImages': '同じ画像を元の順序で選択して再試行してください。',
   'loopx.original.retryNeedsAttachments': 'このターンには添付が含まれていました。入力欄で添付し直して送信してください。',
+  'loopx.original.attachmentPlaceholder': '添付ファイル',
   'loopx.original.discardAttempt': '下書きを破棄',
   'loopx.original.steerSent': '現在のターンに送信しました',
   'loopx.original.steerPlaceholder': '実行中のターンに指示を追加…',

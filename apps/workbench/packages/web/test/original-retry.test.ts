@@ -79,6 +79,49 @@ test('resolveLatestErrorRetryAction routes native, human text, attachment, empty
     { id: 'u8', role: 'user', text: 'Cancelled', queueInputCancelled: true, createdAt: null, turnId: 't-cancel' },
     cancelledError,
   ], cancelledError), { kind: 'advance' });
+
+  // Hidden attachment marker (e.g. input_images: false) fails closed without dropping attachments.
+  const hiddenAttError = err('t-hidden-att');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u9', role: 'user', text: 'Review attached', hasAttachments: true, createdAt: null, turnId: 't-hidden-att' },
+    hiddenAttError,
+  ], hiddenAttError), { kind: 'blocked', reason: 'attachments' });
+
+  // Steered native_loopx turn still routes to advance, never retrying the mid-turn steer alone.
+  const nativeSteeredError = err('t-native-steer');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u10', role: 'user', origin: 'native_loopx', text: 'Advance one task', createdAt: null, turnId: 't-native-steer' },
+    { id: 'steer-abc', role: 'user', text: 'Also check edge case', createdAt: null, turnId: 't-native-steer' },
+    nativeSteeredError,
+  ], nativeSteeredError), { kind: 'advance' });
+
+  // Human prompt with images + text-only steer stays blocked on attachments.
+  const imgSteeredError = err('t-img-steer');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u11', role: 'user', text: 'Check diagram', images: [img], createdAt: null, turnId: 't-img-steer' },
+    { id: 'steer-def', role: 'user', text: 'Focus on header', createdAt: null, turnId: 't-img-steer' },
+    imgSteeredError,
+  ], imgSteeredError), { kind: 'blocked', reason: 'attachments' });
+
+  // Human text prompt + text steer fails closed instead of dropping the original prompt.
+  const humanSteeredError = err('t-human-steer');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'u12', role: 'user', text: 'Start Option C', createdAt: null, turnId: 't-human-steer' },
+    { id: 'steer-ghi', role: 'user', text: 'And include rollback notes', createdAt: null, turnId: 't-human-steer' },
+    humanSteeredError,
+  ], humanSteeredError), { kind: 'blocked', reason: 'steered' });
+
+  // Sole steer- or clientIngressId message (e.g. paged history) fails closed cleanly.
+  const soleSteerError = err('t-sole-steer');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'steer-only', role: 'user', text: 'Tail steer', createdAt: null, turnId: 't-sole-steer' },
+    soleSteerError,
+  ], soleSteerError), { kind: 'blocked', reason: 'steered' });
+  const soleIngressError = err('t-sole-ingress');
+  assert.deepEqual(resolveLatestErrorRetryAction([
+    { id: 'm-ingress', role: 'user', text: 'Tail steer', clientIngressId: 'ing-1', createdAt: null, turnId: 't-sole-ingress' },
+    soleIngressError,
+  ], soleIngressError), { kind: 'blocked', reason: 'steered' });
 });
 
 async function mountConversation(ctx: TestContext, options: {
@@ -88,6 +131,8 @@ async function mountConversation(ctx: TestContext, options: {
   permissionMode?: 'workspace_write' | 'read_only';
   activeTurnId?: string | null;
   holdPost?: boolean;
+  inputImages?: boolean;
+  postError?: string;
 }) {
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://localhost/') });
@@ -104,7 +149,7 @@ async function mountConversation(ctx: TestContext, options: {
     session_id: 's1', goal_id: 'g1', managed_agent_id: 'reviewer', agent_id: 'codex',
     executor_endpoint_id: 'codex', goal_instance_id: 'inst-1', channel_id: 'agent.reviewer',
     session_mode: 'managed_runtime', status: 'ready', updated_at: '2026-12-20T00:00:00Z',
-    transcript_revision: 'r1', input_images: true,
+    transcript_revision: 'r1', input_images: options.inputImages ?? true,
     active_turn_id: options.activeTurnId ?? null,
     managed_permission: {
       required_mode: options.permissionMode ?? 'workspace_write',
@@ -122,6 +167,9 @@ async function mountConversation(ctx: TestContext, options: {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       nativePosts.push(body);
       if (options.holdPost && postGate) await postGate;
+      if (options.postError) {
+        return Response.json({ ok: false, error: options.postError }, { status: 409 });
+      }
       if ('message' in body) {
         return Response.json({
           ok: true,
@@ -328,4 +376,117 @@ test('controlBusy hides Retry immediately while retry request is in flight', asy
   assert.equal(held.nativePosts.length, 1);
   held.releasePost();
   await held.flush();
+});
+
+test('input_images=false preserves attachment guard for both text+image and image-only turns', async ctx => {
+  const withText = await mountConversation(ctx, {
+    inputImages: false,
+    available: true,
+    messages: [
+      { role: 'user', text: 'Compare diagram', origin: 'web', attachments: [img], message_id: 'u-1', turn_id: 't-img-off' },
+      { role: 'error', text: 'Provider timeout', message_id: 'e-1', turn_id: 't-img-off' },
+    ],
+  });
+  const textCard = withText.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(textCard.findAllByType('button').length, 0);
+  assert.equal(textOf(textCard.findByProps({ className: 'original-fail-hint' })), t('loopx.original.retryNeedsAttachments'));
+  assert.equal(withText.nativePosts.length, 0);
+});
+
+test('input_images=false preserves image-only user turn placeholder and does not misroute to advance', async ctx => {
+  const imageOnly = await mountConversation(ctx, {
+    inputImages: false,
+    available: true,
+    messages: [
+      { role: 'user', text: '', origin: 'web', attachments: [img], message_id: 'u-1', turn_id: 't-img-only-off' },
+      { role: 'error', text: 'Provider timeout', message_id: 'e-1', turn_id: 't-img-only-off' },
+    ],
+  });
+  const placeholder = imageOnly.ui.root.findByProps({ className: 'original-attachment-placeholder' });
+  assert.equal(textOf(placeholder), t('loopx.original.attachmentPlaceholder'));
+  const card = imageOnly.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(card.findAllByType('button').length, 0);
+  assert.equal(textOf(card.findByProps({ className: 'original-fail-hint' })), t('loopx.original.retryNeedsAttachments'));
+  assert.equal(imageOnly.nativePosts.length, 0);
+});
+
+test('uploads through readOriginalHistory trigger fail-closed attachment guard even when input_images=false', async ctx => {
+  const uploadId = 'a'.repeat(24);
+  const h = await mountConversation(ctx, {
+    inputImages: false,
+    available: true,
+    messages: [
+      {
+        role: 'user', text: 'Summarize spec', origin: 'web', message_id: 'u-1', turn_id: 't-upload',
+        uploads: [{ id: uploadId, name: 'spec.txt', mime_type: 'text/plain', size: 12, download_url: `/api/chat/sessions/s1/uploads/${uploadId}` }],
+      },
+      { role: 'error', text: 'Provider timeout', message_id: 'e-1', turn_id: 't-upload' },
+    ],
+  });
+  const card = h.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(card.findAllByType('button').length, 0);
+  assert.equal(textOf(card.findByProps({ className: 'original-fail-hint' })), t('loopx.original.retryNeedsAttachments'));
+  assert.equal(h.nativePosts.length, 0);
+});
+
+test('steered native_loopx turn retries via advance instead of resending the steer', async ctx => {
+  const h = await mountConversation(ctx, {
+    available: true,
+    messages: [
+      { role: 'user', text: 'Advance one task', origin: 'native_loopx', message_id: 'u-auto', turn_id: 't-auto' },
+      { role: 'user', text: 'Also check edge case', origin: 'web', message_id: 'steer-1', turn_id: 't-auto' },
+      { role: 'error', text: 'Failed', message_id: 'e-1', turn_id: 't-auto' },
+    ],
+  });
+  const retry = h.ui.root.findByProps({ className: 'original-fail-card' }).findByType('button');
+  await act(async () => { retry.props.onClick(); });
+  await h.flush();
+  assert.equal(h.nativePosts.length, 1);
+  assert.equal('message' in h.nativePosts[0]!, false);
+});
+
+test('steered human text turn hides Retry instead of dropping the original prompt', async ctx => {
+  const h = await mountConversation(ctx, {
+    available: true,
+    messages: [
+      { role: 'user', text: 'Proceed with Option C', origin: 'web', message_id: 'u-1', turn_id: 't-human' },
+      { role: 'user', text: 'Also include risks', origin: 'web', message_id: 'steer-2', turn_id: 't-human' },
+      { role: 'error', text: 'Failed', message_id: 'e-1', turn_id: 't-human' },
+    ],
+  });
+  assert.equal(h.ui.root.findByProps({ className: 'original-fail-card' }).findAllByType('button').length, 0);
+  assert.equal(h.nativePosts.length, 0);
+});
+
+test('steered human image turn with text-only steer stays blocked on attachments', async ctx => {
+  const h = await mountConversation(ctx, {
+    inputImages: false,
+    available: true,
+    messages: [
+      { role: 'user', text: 'Review image', origin: 'web', attachments: [img], message_id: 'u-1', turn_id: 't-img' },
+      { role: 'user', text: 'Focus on footer', origin: 'web', message_id: 'steer-3', turn_id: 't-img' },
+      { role: 'error', text: 'Failed', message_id: 'e-1', turn_id: 't-img' },
+    ],
+  });
+  const card = h.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(card.findAllByType('button').length, 0);
+  assert.equal(textOf(card.findByProps({ className: 'original-fail-hint' })), t('loopx.original.retryNeedsAttachments'));
+  assert.equal(h.nativePosts.length, 0);
+});
+
+test('failed sendManagedInstruction surfaces controlError alert', async ctx => {
+  const h = await mountConversation(ctx, {
+    available: false,
+    postError: 'Session permission changed',
+    messages: [
+      { role: 'user', text: 'Proceed with Option C', origin: 'web', message_id: 'u-1', turn_id: 't-human' },
+      { role: 'error', text: 'Timeout', message_id: 'e-1', turn_id: 't-human' },
+    ],
+  });
+  const retry = h.ui.root.findByProps({ className: 'original-fail-card' }).findByType('button');
+  await act(async () => { retry.props.onClick(); });
+  await h.flush();
+  assert.equal(h.nativePosts.length, 1);
+  const alerts = h.ui.root.findAllByProps({ role: 'alert' }).map(textOf);
+  assert.ok(alerts.includes('Session permission changed'), `expected controlError alert in ${JSON.stringify(alerts)}`);
 });

@@ -480,7 +480,12 @@ export async function readOriginalHistory(
     queuedInput,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
     imagesEnabled, steering: sessionSteering(snapshot.session),
-    messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: imagesEnabled }),
+    messages: parseManagerHistory(snapshot.messages, {
+      goalId: target.goalId,
+      includeImages: imagesEnabled,
+      uploadSessionId: target.sessionId,
+      preserveAttachmentOnly: true,
+    }),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
     activeTurn,

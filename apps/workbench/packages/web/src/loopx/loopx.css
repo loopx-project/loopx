@@ -1484,7 +1484,8 @@ button.goal-task-session { padding-inline: 7px; }
 .original-fail-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--danger); font-size: 12px; }
 .original-fail-head .ghost { min-height: 28px; padding: 3px 9px; }
 .original-fail-card .goal-failure { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
-.original-fail-hint { margin: 0; color: var(--muted); font-size: 12px; }
+.original-fail-hint { margin: 0; color: var(--text); font-size: 12px; }
+.original-attachment-placeholder { color: var(--text); font-size: 13px; }
 .turn-result-source { color: var(--muted); font-size: 13px; }
 .turn-result-source summary { cursor: pointer; }
 .turn-result-source pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
