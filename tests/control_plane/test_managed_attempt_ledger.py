@@ -1048,3 +1048,178 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
         wake_decision=wake, index=fake_index, owner_wake=True,
     )
     assert resumed == f"{base}.progress.1"
+
+
+def test_phase5b_closed_task_window_accepts_user_action_required_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TS progressHistory + managed_retry.task_stop_observation accept historical user_action_required windows."""
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.control_plane.turn_driver.loop_controller import resolve_validated_progress_continuation_step
+
+    goal_id, agent_id, todo_id = "g1", "a1", "t1"
+    turn_key_1 = "sha256:" + "1" * 64
+    turn_key_2 = "sha256:" + "2" * 64
+    exec_1 = {
+        "schema_version": "loopx_turn_execution_v0",
+        "ok": True,
+        "mode": "run_once",
+        "dry_run": False,
+        "replayed": False,
+        "status": "stopped",
+        "execution_mode": "isolated-headless",
+        "host": {"kind": "codex", "executable": "built-in"},
+        "result_kind": "user_action_required",
+        "quota_slot_spend_count": 0,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+        "receipt": {
+            "ok": True,
+            "schema_version": "loopx_turn_receipt_validation_v0",
+            "turn_key": turn_key_1,
+            "lineage": {"goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id},
+            "settlement_effect_id": f"{goal_id}:{agent_id}:{todo_id}:op1",
+            "result_kind": "user_action_required",
+            "completed_phases": ["host_execute", "typed_result", "validation"],
+            "failed_phase": None,
+            "status": "stopped",
+            "next_phase": None,
+            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+            "errors": [],
+        },
+        "validation": {"ok": True, "schema_version": "loopx_turn_task_validation_v0", "status": "not_required", "validator_kind": "stop_result", "errors": []},
+        "scheduler": {"disposition": "not_applicable"},
+    }
+    exec_2 = {
+        **exec_1,
+        "result_kind": "wait",
+        "receipt": {
+            **exec_1["receipt"],
+            "turn_key": turn_key_2,
+            "settlement_effect_id": f"{goal_id}:{agent_id}:{todo_id}:op2",
+            "result_kind": "wait",
+        },
+    }
+    proof_1 = {
+        "turn_key": turn_key_1,
+        "receipt": exec_1["receipt"],
+        "identity": {
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "todo_id": todo_id,
+            "turn_instance_id": "op1",
+            "effect_id": exec_1["receipt"]["settlement_effect_id"],
+        },
+        "request_instance": "op1",
+        "inspection": {
+            "schema_version": "loopx_turn_journal_inspection_v1",
+            "journal_consistent": True,
+            "replay_legal": True,
+            "journal_status": "stopped",
+            "turn_key_matches": True,
+            "goal_matches": True,
+            "owner_matches": True,
+            "recorded_effects": {
+                "host_invoked": True,
+                "state_written": False,
+                "quota_spent": False,
+                "scheduler_acknowledged": False,
+            },
+        },
+        "source": "codex",
+        "journal_host": "codex",
+        "automatic": True,
+        "bound_todo": todo_id,
+    }
+    proof_2 = {
+        **proof_1,
+        "turn_key": turn_key_2,
+        "receipt": exec_2["receipt"],
+        "identity": {
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "todo_id": todo_id,
+            "turn_instance_id": "op2",
+            "effect_id": exec_2["receipt"]["settlement_effect_id"],
+        },
+        "request_instance": "op2",
+    }
+
+    stopped_receipts: list[object] = []
+    step = resolve_validated_progress_continuation_step(
+        prior_executions=[exec_1, exec_2],
+        lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id},
+        on_stop=lambda r: stopped_receipts.append(r),
+        stop_observation=proof_2,
+        closed_windows={turn_key_1: proof_1},
+    )
+    assert step is None
+    assert len(stopped_receipts) == 1
+    assert getattr(stopped_receipts[0], "turn_key", None) == turn_key_2
+
+    # Also verify task_stop_observation enters _journal_observation for user_action_required!
+    called = []
+    monkeypatch.setattr(managed_retry, "_journal_observation", lambda *_a, **_kw: called.append(True) or None)
+    managed_retry.task_stop_observation(
+        SimpleNamespace(store=None),
+        {"session_id": "s1"},
+        {"goal_id": goal_id, "agent_id": agent_id},
+        {"loopx_request": {"host": "codex", "todo_id": todo_id}},
+        exec_1,
+        latest=True,
+    )
+    assert called == [True]
+
+
+def test_phase5b_agy_oar_idle_timeout_and_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Managed agy-cli OAR enforces default idle timeout and rotates bloated or stream-stalled threads."""
+    from unittest.mock import Mock
+    from loopx.chat.oar_chat_adapter import (
+        DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS,
+        managed_oar_antigravity_idle_timeout_seconds,
+        should_rotate_bloated_agy_oar_thread as _should_rotate_bloated_agy_oar_thread,
+    )
+
+    monkeypatch.delenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", raising=False)
+    assert managed_oar_antigravity_idle_timeout_seconds(None) == DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS
+    assert managed_oar_antigravity_idle_timeout_seconds(90.0) == 90.0
+    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "0")
+    assert managed_oar_antigravity_idle_timeout_seconds(None) is None
+    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "180")
+    assert managed_oar_antigravity_idle_timeout_seconds(None) == 180.0
+
+    brain_root = tmp_path / "brain"
+    tid = "thread-agy-001"
+    log_path = brain_root / tid / ".system_generated" / "logs" / "transcript.jsonl"
+    log_path.parent.mkdir(parents=True)
+    monkeypatch.setenv("LOOPX_AGY_BRAIN_ROOT", str(brain_root))
+    monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
+
+    session = {"session_id": "s1", "managed_agent_id": "review-a", "agent_id": "agy-cli"}
+    healthy_store = Mock()
+    healthy_store.messages.return_value = []
+
+    # Small healthy thread -> do NOT rotate.
+    log_path.write_text('{"type":"PLANNER_RESPONSE"}\n', encoding="utf-8")
+    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
+
+    # Oversized thread (>= max_bytes) -> rotate immediately!
+    log_path.write_text("x" * 1200, encoding="utf-8")
+    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is True
+    # Non-agy-cli or unmanaged session -> never rotate.
+    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="codex", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session={"session_id": "s1"}, selected_agent="agy-cli", native_resume=tid) is False
+
+    # Small thread with stream idle timeout tail + prior no_typed_host_result -> rotate!
+    log_path.write_text('{"error":"API error (attempt 8): request failed: stream idle timeout (5m0s): context deadline exceeded"}\n', encoding="utf-8")
+    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    failed_store = Mock()
+    failed_store.messages.return_value = [{"turn_id": "turn1"}]
+    failed_store.load_turn.return_value = {
+        "origin": "native_loopx",
+        "status": "completed",
+        "response": {"message": "本轮等待后续执行条件。", "native_loopx": {"result_kind": "wait", "host_result": {"classification": "no_typed_host_result"}}},
+    }
+    assert _should_rotate_bloated_agy_oar_thread(failed_store, session=session, selected_agent="agy-cli", native_resume=tid) is True
+
+    # Explicit disable via LOOPX_AGY_MAX_TRANSCRIPT_BYTES=0 -> never rotate.
+    monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "0")
+    assert _should_rotate_bloated_agy_oar_thread(failed_store, session=session, selected_agent="agy-cli", native_resume=tid) is False

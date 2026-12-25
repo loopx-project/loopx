@@ -978,6 +978,15 @@ def execute_steward_turn(
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
+        if (
+            isinstance(adapter, OarChatAdapter)
+            and adapter.runtime_id == "antigravity"
+            and built.get("result_kind") == "wait"
+            and built.get("classification") == "no_typed_host_result"
+        ):
+            # Force next turn through session_open so bloated or stream-stalled
+            # Antigravity OAR threads rotate cleanly instead of wedging in place.
+            adapter._unhealthy = True
         if observation_only and built.get("result_kind") not in {"wait", "user_action_required", "iteration_failed"}:
             return as_dict(build_result(native_request, None,
                 fallback_reason="Read-only observations cannot settle material work without independent validation."))

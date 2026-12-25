@@ -458,13 +458,6 @@ def as_optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def as_str_list(value: object) -> list[str]:
-    """Extract string items from a sequence/list."""
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-        return []
-    return [item for item in value if isinstance(item, str)]
-
-
 def as_int(value: object, default: int = 0) -> int:
     """Return value when it is a non-bool int, otherwise default."""
     return value if isinstance(value, int) and not isinstance(value, bool) else default
