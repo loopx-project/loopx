@@ -435,6 +435,7 @@ export function createEffectRuntimeHandlers(
     ["goal.acceptance.lifecycle.transition", lazyHandler(() => import("./goals/acceptance_authority.ts"), ({commitLocalGoalAcceptanceLifecycleTransition}) => commitLocalGoalAcceptanceLifecycleTransition)],
     ["goal.acceptance.tree", lazyHandler(() => import("./goals/acceptance_authority.ts"), ({mutateLocalGoalAcceptanceTree}) => mutateLocalGoalAcceptanceTree)],
     ["goal.lifecycle_board.project", lazyHandler(() => import("./goals/lifecycle_board_policy.ts"), ({evaluateGoalLifecycleBoardPolicy}) => evaluateGoalLifecycleBoardPolicy)],
+    ["goal.start_contract.project", lazyHandler(() => import("./goals/start_contract_policy.ts"), ({evaluateGoalStartContractPolicy}) => evaluateGoalStartContractPolicy)],
     ["agent.delivery_workspace.evaluate", lazyHandler(() => import("./agents/delivery_workspace.ts"), ({evaluateDeliveryWorkspace}) => evaluateDeliveryWorkspace)],
     [
       "quota.delivery_workspace_causality.evaluate",
