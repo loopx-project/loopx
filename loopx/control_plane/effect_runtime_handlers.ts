@@ -981,6 +981,7 @@ export function createEffectRuntimeHandlers(
     ["explore.trajectory_plateau.evaluate", lazyHandler(() => import("./capabilities/trajectory_plateau.ts"), ({evaluateTrajectoryPlateau}) => evaluateTrajectoryPlateau)],
     ["explore.checkpoint_ratchet.evaluate", lazyHandler(() => import("./capabilities/checkpoint_ratchet.ts"), ({evaluateCheckpointRatchetDecision}) => evaluateCheckpointRatchetDecision)],
     ["turn_driver.execution_config.resolve", lazyHandler(() => import("./turn_driver/turn_execution_config.ts"), ({resolveTurnExecutionConfig}) => resolveTurnExecutionConfig)],
+    ["turn_driver.effective_launch_config.project", lazyHandler(() => import("./turn_driver/turn_execution_config.ts"), ({projectEffectiveLaunchConfiguration}) => projectEffectiveLaunchConfiguration)],
     ["turn_driver.research_mode.project_context", lazyHandler(() => import("./turn_driver/turn_execution_config.ts"), ({projectResearchModeContextSlot}) => projectResearchModeContextSlot)],
     ["methodology.operators.catalog", lazyHandler(() => import("./capabilities/stage_methodology_operator.ts"), ({listStageMethodologyOperators}) => listStageMethodologyOperators)],
     ["methodology.operator.verify_output", lazyHandler(() => import("./capabilities/stage_methodology_operator.ts"), ({verifyMethodologyOperatorOutputHandler}) => verifyMethodologyOperatorOutputHandler)],

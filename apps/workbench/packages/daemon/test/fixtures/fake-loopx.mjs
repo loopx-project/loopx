@@ -83,12 +83,16 @@ else if (args.includes('run-once')) {
       error_code: 'codex_role_context_strategy_incompatible', effects }));
     process.exit(1);
   }
+  const effectiveLaunchConfig = goal?.effectiveLaunchConfig;
+  const roleLaunchFingerprint = goal?.roleLaunchFingerprint;
   console.log(JSON.stringify({
     schema_version: 'loopx_turn_execution_v0', ok: true, dry_run: true, status: 'preview',
     codex_role_configuration: { host: 'codex-cli', execution_mode: 'isolated-headless',
       iteration_context: 'fresh', operator_input: false },
+    ...(roleLaunchFingerprint ? { role_launch_fingerprint: roleLaunchFingerprint } : {}),
+    ...(effectiveLaunchConfig !== undefined ? { effective_launch_config: effectiveLaunchConfig } : {}),
     effects,
-    route: { would_invoke_host: true },
+    route: { would_invoke_host: true, ...(args.includes('--todo-id') ? { selected_todo_id: args[args.indexOf('--todo-id') + 1] } : {}) },
   }));
 }
 else {

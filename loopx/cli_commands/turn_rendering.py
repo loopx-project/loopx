@@ -340,6 +340,35 @@ def _codex_role_preview_lines(payload: dict[str, object]) -> list[str]:
     return lines
 
 
+def _effective_launch_config_lines(payload: dict[str, object]) -> list[str]:
+    cfg = payload.get("effective_launch_config")
+    if not isinstance(cfg, dict):
+        return []
+    lines: list[str] = []
+    short_fp = cfg.get("startup_fingerprint_short")
+    full_fp = cfg.get("startup_fingerprint")
+    if isinstance(short_fp, str) and short_fp:
+        suffix = f" ({full_fp})" if isinstance(full_fp, str) and full_fp else ""
+        lines.append(f"- startup_fingerprint: {short_fp}{suffix}")
+    fold = cfg.get("fold")
+    if isinstance(fold, dict):
+        reason = fold.get("fallback_reason")
+        reason_part = f", reason={reason}" if isinstance(reason, str) and reason else ""
+        tier = fold.get("host_tier") or "unknown"
+        lines.append(
+            f"- effective_fold_mode: {fold.get('effective_mode')} "
+            f"(configured={fold.get('configured_mode')}, source={fold.get('source')}, "
+            f"host_tier={tier}, keep_raw_fallback={fold.get('keep_raw_fallback')}{reason_part})"
+        )
+    ws = cfg.get("workspace_isolation")
+    if isinstance(ws, dict):
+        lines.append(
+            f"- workspace_isolation: {ws.get('mode')} "
+            f"(rollback_safe={ws.get('rollback_safe')}, non_git_degraded={ws.get('non_git_degraded')})"
+        )
+    return lines
+
+
 def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
     effects = payload.get("effects") if isinstance(payload.get("effects"), dict) else {}
     raw_admission = payload.get("admission")
@@ -390,6 +419,7 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
             "# LoopX Turn Run Once",
             f"- status: {payload.get('status')}",
             *_codex_role_preview_lines(payload),
+            *_effective_launch_config_lines(payload),
             f"- result_kind: {payload.get('result_kind')}",
             *(
                 [f"- interval_reason: {admission.get('reason')}",

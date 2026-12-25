@@ -77,9 +77,90 @@ function hasNoTurnEffects(effects?: Record<string, unknown>): boolean {
     && effects.quota_spent === false && effects.scheduler_acknowledged === false;
 }
 
+export interface ControllerEffectiveLaunchConfig {
+  schemaVersion: 'loopx_effective_launch_config_v0';
+  startupFingerprint: string | null;
+  startupFingerprintShort: string | null;
+  fold: {
+    configuredMode: 'off' | 'high_watermark';
+    effectiveMode: 'keep_raw' | 'high_watermark';
+    source: string;
+    hostId: string | null;
+    hostTier: string | null;
+    hostSupportsFold: boolean;
+    keepRawFallback: boolean;
+    fallbackReason: 'fold_disabled' | 'host_unsupported' | null;
+    highWatermarkRatio: number | null;
+    highWatermarkTokens: number | null;
+  };
+  workspaceIsolation: {
+    mode: 'git_worktree' | 'non_git_degraded';
+    rollbackSafe: boolean;
+    nonGitDegraded: boolean;
+  };
+}
+
+function parseEffectiveLaunchConfig(raw: unknown): ControllerEffectiveLaunchConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (obj.schema_version !== 'loopx_effective_launch_config_v0') return undefined;
+  const fold = obj.fold && typeof obj.fold === 'object' && !Array.isArray(obj.fold)
+    ? obj.fold as Record<string, unknown> : null;
+  const ws = obj.workspace_isolation && typeof obj.workspace_isolation === 'object' && !Array.isArray(obj.workspace_isolation)
+    ? obj.workspace_isolation as Record<string, unknown> : null;
+  if (!fold || !ws) return undefined;
+  const configuredMode = fold.configured_mode === 'high_watermark' ? 'high_watermark'
+    : fold.configured_mode === 'off' ? 'off' : null;
+  const effectiveMode = fold.effective_mode === 'high_watermark' ? 'high_watermark'
+    : fold.effective_mode === 'keep_raw' ? 'keep_raw' : null;
+  const wsMode = ws.mode === 'git_worktree' ? 'git_worktree'
+    : ws.mode === 'non_git_degraded' ? 'non_git_degraded' : null;
+  if (!configuredMode || !effectiveMode || !wsMode
+    || typeof fold.host_supports_fold !== 'boolean' || typeof fold.keep_raw_fallback !== 'boolean'
+    || typeof ws.rollback_safe !== 'boolean' || typeof ws.non_git_degraded !== 'boolean') {
+    return undefined;
+  }
+  const startupFingerprint = typeof obj.startup_fingerprint === 'string' && /^[a-f0-9]{64}$/.test(obj.startup_fingerprint)
+    ? obj.startup_fingerprint : null;
+  const startupFingerprintShort = typeof obj.startup_fingerprint_short === 'string' && /^[a-f0-9]{12}$/.test(obj.startup_fingerprint_short)
+    ? obj.startup_fingerprint_short : (startupFingerprint ? startupFingerprint.slice(0, 12) : null);
+  const fallbackReason = fold.fallback_reason === 'fold_disabled' || fold.fallback_reason === 'host_unsupported'
+    ? fold.fallback_reason : null;
+  return {
+    schemaVersion: 'loopx_effective_launch_config_v0',
+    startupFingerprint,
+    startupFingerprintShort,
+    fold: {
+      configuredMode,
+      effectiveMode,
+      source: typeof fold.source === 'string' && fold.source.trim() ? fold.source.trim() : 'default',
+      hostId: typeof fold.host_id === 'string' && fold.host_id.trim() ? fold.host_id.trim() : null,
+      hostTier: typeof fold.host_tier === 'string' && fold.host_tier.trim() ? fold.host_tier.trim() : null,
+      hostSupportsFold: fold.host_supports_fold,
+      keepRawFallback: fold.keep_raw_fallback,
+      fallbackReason,
+      highWatermarkRatio: typeof fold.high_watermark_ratio === 'number' && Number.isFinite(fold.high_watermark_ratio)
+        ? fold.high_watermark_ratio : null,
+      highWatermarkTokens: typeof fold.high_watermark_tokens === 'number' && Number.isSafeInteger(fold.high_watermark_tokens)
+        ? fold.high_watermark_tokens : null,
+    },
+    workspaceIsolation: {
+      mode: wsMode,
+      rollbackSafe: ws.rollback_safe,
+      nonGitDegraded: ws.non_git_degraded,
+    },
+  };
+}
+
 export function previewControllerProfile(
   cli: LoopxCli, input: ControllerProfileInput, codexHome?: string,
-): Promise<{ iterationContext: 'fresh'; operatorInput: boolean; workSelected: boolean; fingerprint?: string }> {
+): Promise<{
+  iterationContext: 'fresh';
+  operatorInput: boolean;
+  workSelected: boolean;
+  fingerprint?: string;
+  effectiveLaunchConfig?: ControllerEffectiveLaunchConfig;
+}> {
   if (!cli.registry) return Promise.reject(new Error('controller_profile_unavailable'));
   const [exe, ...prefix] = cli.command;
   const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'turn', 'run-once', ...roleArguments(input)];
@@ -123,11 +204,13 @@ export function previewControllerProfile(
             throw new Error('controller_profile_unavailable');
           }
         }
+        const effectiveLaunchConfig = parseEffectiveLaunchConfig(preview.effective_launch_config);
         resolve({
           iterationContext: 'fresh',
           operatorInput: oarManaged ? false : Boolean(config.operator_input),
           workSelected: preview.route.would_invoke_host,
           ...(input.todoId && preview.route.would_invoke_host && typeof fingerprint === 'string' ? { fingerprint } : {}),
+          ...(effectiveLaunchConfig ? { effectiveLaunchConfig } : {}),
         });
       } catch {
         reject(new Error('controller_profile_unavailable'));

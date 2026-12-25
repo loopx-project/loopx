@@ -1560,3 +1560,65 @@ test('existing Goal choices follow the registered workspace and the strictest si
   assert.equal(threads.length, 2);
   await rejects(service.joinCapabilities('unknown'), 409, 'goal_root_unknown');
 });
+
+test('previewControllerProfile forwards typed effectiveLaunchConfig and ignores malformed payloads', async () => {
+  const { previewControllerProfile } = await import('../src/adapters/loopx/status.js');
+  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-eff-reg-')), 'registry.json');
+  const fp = 'b'.repeat(64);
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const cli = { command: [process.execPath, fake], registry };
+  const input = {
+    goalId: 'g-a', agentId: 'registered-agent', project: granted,
+    workspace: granted, deadline: 120, todoId: 'todo_1', instance: '11111111-1111-4111-8111-111111111111',
+  };
+
+  writeFileSync(registry, JSON.stringify({
+    goals: [{
+      id: 'g-a',
+      repo: granted,
+      roleLaunchFingerprint: fp,
+      effectiveLaunchConfig: {
+        schema_version: 'loopx_effective_launch_config_v0',
+        startup_fingerprint: fp,
+        startup_fingerprint_short: 'b'.repeat(12),
+        fold: {
+          configured_mode: 'high_watermark',
+          effective_mode: 'keep_raw',
+          source: 'cli',
+          host_id: 'codex-cli',
+          host_tier: 'boundary_cli',
+          host_supports_fold: false,
+          keep_raw_fallback: true,
+          fallback_reason: 'host_unsupported',
+          high_watermark_ratio: 0.85,
+          high_watermark_tokens: null,
+        },
+        workspace_isolation: {
+          mode: 'non_git_degraded',
+          rollback_safe: false,
+          non_git_degraded: true,
+        },
+      },
+    }],
+  }));
+  const valid = await previewControllerProfile(cli, input);
+  assert.equal(valid.fingerprint, fp);
+  assert.equal(valid.effectiveLaunchConfig?.startupFingerprint, fp);
+  assert.equal(valid.effectiveLaunchConfig?.startupFingerprintShort, 'b'.repeat(12));
+  assert.equal(valid.effectiveLaunchConfig?.fold.effectiveMode, 'keep_raw');
+  assert.equal(valid.effectiveLaunchConfig?.fold.fallbackReason, 'host_unsupported');
+  assert.equal(valid.effectiveLaunchConfig?.workspaceIsolation.nonGitDegraded, true);
+
+  // Malformed effective_launch_config is safely dropped without breaking preview admission.
+  writeFileSync(registry, JSON.stringify({
+    goals: [{
+      id: 'g-a',
+      repo: granted,
+      roleLaunchFingerprint: fp,
+      effectiveLaunchConfig: { schema_version: 'wrong_schema', fold: {} },
+    }],
+  }));
+  const malformed = await previewControllerProfile(cli, input);
+  assert.equal(malformed.fingerprint, fp);
+  assert.equal(malformed.effectiveLaunchConfig, undefined);
+});
