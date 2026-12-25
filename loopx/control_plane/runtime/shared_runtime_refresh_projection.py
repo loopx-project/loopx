@@ -1,17 +1,99 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from pathlib import Path
 from typing import Any
 
-from ..goals.goal_vision import compact_goal_vision_packet
+from ..effect_runtime import effect_runtime_projection_result
 from .runtime_projection_writer import write_compact_runtime_projection
 
 
 SHARED_RUNTIME_PROJECTION_SCHEMA_VERSION = "shared_runtime_refresh_projection_v0"
 ISO_LIKE_TIMESTAMP_RE = re.compile(r"[0-9TZ:+.\-]{10,64}")
+
+_SHARED_REFRESH_PROJECTION_METHOD = "runtime.shared_refresh_projection.project"
+_SHARED_REFRESH_PROJECTION_REQUEST_SCHEMA = (
+    "runtime_shared_refresh_projection_request_v0"
+)
+_WIRE_PASSTHROUGH_FIELDS = (
+    "generated_at",
+    "goal_id",
+    "classification",
+    "agent_vision",
+    "delivery_batch_scale",
+    "delivery_outcome",
+    "progress_scope",
+    "agent_id",
+    "agent_lane",
+    "vision_checkpoint",
+)
+_WIRE_ACK_FIELDS = ("schema_version", "recorded", "source", "requested")
+_WIRE_ACK_DELTA_FIELDS = (
+    "schema_version",
+    "required",
+    "delta_present",
+    "delta_kinds",
+    "accepted_without_delta",
+)
+
+
+def _wire_refresh_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Extract only projection-relevant inputs before IPC to avoid shipping excluded blobs."""
+    wire: dict[str, Any] = {}
+    for field in _WIRE_PASSTHROUGH_FIELDS:
+        if field in record:
+            wire[field] = record[field]
+
+    state = record.get("state")
+    if isinstance(state, dict):
+        wire_state: dict[str, Any] = {}
+        if "sha256_16" in state:
+            wire_state["sha256_16"] = state["sha256_16"]
+        frontmatter = state.get("frontmatter")
+        if isinstance(frontmatter, dict) and "updated_at" in frontmatter:
+            wire_state["frontmatter"] = {"updated_at": frontmatter["updated_at"]}
+        wire["state"] = wire_state
+
+    route_marker = record.get("runtime_projection_route")
+    if isinstance(route_marker, dict) and "route_id" in route_marker:
+        wire["runtime_projection_route"] = {"route_id": route_marker["route_id"]}
+
+    ack = record.get("autonomous_replan_ack")
+    if isinstance(ack, dict) and ack:
+        wire_ack: dict[str, Any] = {
+            field: ack[field] for field in _WIRE_ACK_FIELDS if field in ack
+        }
+        delta = ack.get("delta_contract")
+        if isinstance(delta, dict) and delta:
+            wire_delta: dict[str, Any] = {
+                field: delta[field]
+                for field in _WIRE_ACK_DELTA_FIELDS
+                if field in delta
+            }
+            wire_ack["delta_contract"] = wire_delta or {"_non_empty": True}
+        wire["autonomous_replan_ack"] = wire_ack or {"_non_empty": True}
+
+    return wire
+
+
+def _wire_markdown_record(record: dict[str, Any]) -> dict[str, Any]:
+    marker = record.get("shared_runtime_projection")
+    wire_marker: dict[str, Any] = {}
+    if isinstance(marker, dict):
+        for field in (
+            "raw_artifacts_copied",
+            "recommended_action_copied",
+            "runtime_projection_route_id",
+        ):
+            if field in marker:
+                wire_marker[field] = marker[field]
+    return {
+        "goal_id": record.get("goal_id"),
+        "classification": record.get("classification"),
+        "generated_at": record.get("generated_at"),
+        "agent_id": record.get("agent_id"),
+        "shared_runtime_projection": wire_marker,
+    }
 
 
 def build_shared_runtime_projection(
@@ -20,119 +102,40 @@ def build_shared_runtime_projection(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the compact allowlisted record consumed by shared status/quota."""
 
-    state = record.get("state") if isinstance(record.get("state"), dict) else {}
-    frontmatter = (
-        state.get("frontmatter") if isinstance(state.get("frontmatter"), dict) else {}
-    )
-    updated_at = str(frontmatter.get("updated_at") or "").strip()
-    if not ISO_LIKE_TIMESTAMP_RE.fullmatch(updated_at):
-        updated_at = ""
-    marker = {
-        "schema_version": SHARED_RUNTIME_PROJECTION_SCHEMA_VERSION,
-        "source": "refresh_state",
-        "source_generated_at": record.get("generated_at"),
-        "raw_artifacts_copied": False,
-        "recommended_action_copied": False,
-    }
-    route_marker = (
-        record.get("runtime_projection_route")
-        if isinstance(record.get("runtime_projection_route"), dict)
-        else {}
-    )
-    if route_marker.get("route_id"):
-        marker["runtime_projection_route_id"] = route_marker["route_id"]
-    projection: dict[str, Any] = {
-        "generated_at": record.get("generated_at"),
-        "goal_id": record.get("goal_id"),
-        "classification": record.get("classification"),
-        "health_check": "project-local refresh projected to registered shared runtime",
-        "state": {
-            "sha256_16": state.get("sha256_16"),
-            "frontmatter": {"updated_at": updated_at or None},
+    response = effect_runtime_projection_result(
+        _SHARED_REFRESH_PROJECTION_METHOD,
+        {
+            "schema_version": _SHARED_REFRESH_PROJECTION_REQUEST_SCHEMA,
+            "operation": "build_projection",
+            "record": _wire_refresh_record(record),
         },
-        "shared_runtime_projection": marker,
-    }
-    compact_vision = compact_goal_vision_packet(record.get("agent_vision"))
-    if compact_vision:
-        projection["agent_vision"] = compact_vision
-    for field in (
-        "delivery_batch_scale",
-        "delivery_outcome",
-        "progress_scope",
-        "agent_id",
-        "agent_lane",
-        "vision_checkpoint",
-    ):
-        if field in record:
-            projection[field] = record[field]
-
-    ack = (
-        record.get("autonomous_replan_ack")
-        if isinstance(record.get("autonomous_replan_ack"), dict)
-        else {}
     )
-    if ack:
-        compact_ack = {
-            field: ack[field]
-            for field in ("schema_version", "recorded", "source", "requested")
-            if field in ack
-        }
-        delta = ack.get("delta_contract") if isinstance(ack.get("delta_contract"), dict) else {}
-        if delta:
-            compact_ack["delta_contract"] = {
-                field: delta[field]
-                for field in (
-                    "schema_version",
-                    "required",
-                    "delta_present",
-                    "delta_kinds",
-                    "accepted_without_delta",
-                )
-                if field in delta
-            }
-        projection["autonomous_replan_ack"] = compact_ack
-
-    marker["source_projection_sha256_16"] = hashlib.sha256(
-        json.dumps(projection, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:16]
-    projected_index = {
-        key: projection[key]
-        for key in (
-            "generated_at",
-            "goal_id",
-            "classification",
-            "health_check",
-            "state",
-            "delivery_batch_scale",
-            "delivery_outcome",
-            "progress_scope",
-            "agent_id",
-            "agent_lane",
-            "autonomous_replan_ack",
-            "agent_vision",
-            "vision_checkpoint",
-            "shared_runtime_projection",
+    projection = response.get("projection")
+    projected_index = response.get("projected_index")
+    if not isinstance(projection, dict) or not isinstance(projected_index, dict):
+        raise RuntimeError(
+            "runtime.shared_refresh_projection.project(build_projection) "
+            "returned invalid projection payload"
         )
-        if key in projection
-    }
     return projection, projected_index
 
 
 def _render_projection_markdown(record: dict[str, Any]) -> str:
-    marker = record.get("shared_runtime_projection") or {}
-    return "\n".join(
-        [
-            "# LoopX Shared Runtime Refresh Projection",
-            "",
-            f"- goal_id: `{record.get('goal_id')}`",
-            f"- classification: `{record.get('classification')}`",
-            f"- generated_at: `{record.get('generated_at')}`",
-            f"- agent_id: `{record.get('agent_id')}`",
-            f"- raw_artifacts_copied: `{marker.get('raw_artifacts_copied')}`",
-            f"- recommended_action_copied: `{marker.get('recommended_action_copied')}`",
-            f"- runtime_projection_route_id: `{marker.get('runtime_projection_route_id')}`",
-        ]
+    response = effect_runtime_projection_result(
+        _SHARED_REFRESH_PROJECTION_METHOD,
+        {
+            "schema_version": _SHARED_REFRESH_PROJECTION_REQUEST_SCHEMA,
+            "operation": "render_markdown",
+            "record": _wire_markdown_record(record),
+        },
     )
+    markdown = response.get("markdown")
+    if not isinstance(markdown, str):
+        raise RuntimeError(
+            "runtime.shared_refresh_projection.project(render_markdown) "
+            "returned non-string markdown"
+        )
+    return markdown
 
 
 def write_shared_runtime_projection(
