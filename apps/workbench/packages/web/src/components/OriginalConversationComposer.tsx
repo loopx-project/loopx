@@ -9,6 +9,7 @@ import { ManagedModelPicker } from './ManagedModelPicker';
 import { ContextUsageMeter } from './ContextUsageMeter';
 import { usageMeterData } from '../loopx/context-usage';
 import { IconClose, IconImage, IconPlus, IconSend } from './icons';
+import { resolveOriginalQueueNotice } from './OriginalQueueTray';
 import type { DraftNote } from './Composer';
 import {
   originalHistory,
@@ -466,7 +467,11 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
           sessionStorage.removeItem(storageKey);
           setRetry(null);
         }
-        setError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'));
+        const raw = cause instanceof Error ? cause.message.trim() : '';
+        const resolved = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(raw)
+          ? resolveOriginalQueueNotice(cause, 'steer').text
+          : (raw || t('loopx.original.sendError'));
+        setError(resolved);
       }
     } finally {
       controller.current = null;
