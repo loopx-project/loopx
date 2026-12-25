@@ -28,6 +28,7 @@ from ..todos.contract import (
 )
 from ..todos.user_gate import build_gate_prompt as _build_gate_prompt
 from ..work_items.action_portfolio import build_quota_planning_packet
+from .effective_action import EffectiveAction
 from ..work_items.interaction_contract import (
     user_channel_action_required as _user_channel_action_required,
 )
@@ -536,6 +537,7 @@ def _planning_projections(
     *,
     include_detail: bool,
     turn_instance_id: str | None,
+    automatic_todo_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     selection_available = route.normal_delivery_allowed or bool(
         route.workspace_repair_allowed
@@ -552,6 +554,13 @@ def _planning_projections(
     )
     return build_quota_planning_packet(
         projection_enabled=projection_enabled,
+        automatic_todo_ids=automatic_todo_ids,
+        advancement_choice=(
+            (prepared.agent_todo_summary or {}).get("advancement_choice")
+            if projection_enabled and route.effective_action == EffectiveAction.NORMAL_RUN
+            and not route.replan_decision_allowed
+            and (route.agent_lane_next_action or {}).get("source") != "authoritative_agent_todo" else None
+        ),
         include_detail=include_detail,
         goal_id=prepared.safe_goal_id,
         selected=route.agent_lane_next_action,

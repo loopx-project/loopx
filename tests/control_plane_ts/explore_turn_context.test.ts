@@ -392,3 +392,28 @@ for (const counterexample of [false, true]) {
     });
   }
 }
+
+test("receipt replay isolates only a peer's new independent question from a shared review page", () => {
+  const at = "2026-02-02T08:00:00.000002+08:00";
+  const common = {node_id: "question-peer", agent_id: "peer", update_count: 1, first_recorded_at: at, last_updated_at: at};
+  const node = {...common, node_kind: "question", finding_count: 1, status: "open"};
+  const finding = {...common, finding_id: "finding-peer", status: "confirmed", tags: ["writeback-result"],
+    work_binding: {goal_id: "research", agent_id: "peer", todo_id: "todo_peer", turn_instance_id: "peer-turn"}};
+  const request = {goal_id: "research", agent_id: "worker", route: ["loopx"], include_finding_digests: true,
+    graph_enabled: true, harness_gate: {enabled: false}, plan: {}, review_admitted_at: "2026-02-02T00:00:00.000001Z"};
+  function project(change = {}, question = {}, params = {}) {
+    return projectExploreTurnContext({...request, ...params, projection: {
+      nodes: [{...node, ...question}], findings: [{...finding, ...change}]}});
+  }
+  assert.deepEqual(asObj(project().review_graph).writeback_results, []);
+  assert.equal(asObjs(asObj(project().graph).writeback_results)[0]!.finding_id, finding.finding_id);
+  for (const update of [{status: "refuted"}, {supersedes: "earlier"}, {update_count: 2}, {work_binding: undefined}]) {
+    assert.equal(project(update).review_graph, undefined);
+  }
+  for (const update of [{parent_id: "old"}, {first_recorded_at: "2026-02-01T00:00:00Z"}, {finding_count: 2}]) {
+    assert.equal(project({}, update).review_graph, undefined);
+  }
+  for (const update of [{review_admitted_at: at}, {review_admitted_at: undefined}, {agent_id: "peer"}]) {
+    assert.equal(project({}, {}, update).review_graph, undefined);
+  }
+});

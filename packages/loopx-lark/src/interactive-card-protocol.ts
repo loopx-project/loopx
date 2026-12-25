@@ -297,6 +297,11 @@ function approvalButtonStyle(kind: string, index: number): 'primary_filled' | 'd
   return 'default';
 }
 
+/** Keep callback validation aligned with the choices actually offered on the card. */
+export function approvalCardOptions(options: readonly LarkPermissionOption[]): LarkPermissionOption[] {
+  return options.slice(0, 6);
+}
+
 /** Builds the orange interactive approval card with adaptive 1-click buttons and text-reply fallback hints. */
 export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard {
   const title = `等你批准 · ${clipCardTitle(input.threadTitle, '会话')}`;
@@ -315,7 +320,7 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
     mdElement(`**请求操作**：${actionTitle}`),
   ];
 
-  const options = input.options;
+  const options = approvalCardOptions(input.options);
   const actionOptions: AdaptiveActionOption[] = options.length > 0
     ? options.map((opt, idx) => ({
         label: approvalOptionLabel(opt),
@@ -981,7 +986,7 @@ export function decodeInteractiveCardIntent(
 
   if (!kind && action.messageId && lookupByMessageId) {
     const ref = lookupByMessageId(action.messageId);
-    if (ref?.kind === "input") {
+    if (ref?.kind === "input" && (value.id === undefined || value.id === ref.id)) {
       targetId = ref.id;
       kind = action.actionName === "submit_custom" || "custom_text" in action.formValue ? "input_custom" : "input_form";
     }

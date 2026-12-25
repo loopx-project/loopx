@@ -1,9 +1,12 @@
+import { GoalTodoEdit, type TaskEditDraftSlot } from './GoalTodoEdit';
+import { getLoopxHostId } from '../loopx/host-url';
 import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
+import { TodoResumeCondition } from './TodoResumeCondition';
 import { IconChevron } from './icons';
-import { useContext, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   classifyTodoScopeError,
@@ -207,6 +210,7 @@ export function GoalTodoInspector({
   todoId,
   role,
   readOnly = false,
+  editContext = null,
   allowMonitorRunNow = false,
   availableAgents,
   hasExplicitRegisteredAgents = false,
@@ -214,6 +218,7 @@ export function GoalTodoInspector({
   sharedMonitorRun,
   onClose,
   onMutated,
+  navigation,
   onSelectTodo,
 }: {
   token: string | undefined;
@@ -222,6 +227,7 @@ export function GoalTodoInspector({
   todoId: string;
   role?: TaskRole;
   readOnly?: boolean;
+  editContext?: string | null;
   allowMonitorRunNow?: boolean;
   availableAgents: string[];
   hasExplicitRegisteredAgents?: boolean;
@@ -229,6 +235,7 @@ export function GoalTodoInspector({
   sharedMonitorRun?: SharedMonitorRunProps;
   onClose: () => void;
   onMutated: () => void;
+  navigation?: ReactNode;
   onSelectTodo?: (nextTodoId: string, nextRole?: TaskRole) => void;
 }) {
   const scopeKey = `${goalId}:${todoId}:${role ?? ''}`;
@@ -245,6 +252,12 @@ export function GoalTodoInspector({
     sharedOutcomeBaselineRef.current = currentSharedOutcomeSeq;
   }
   const selectionEpoch = selectionEpochRef.current;
+  const draftHost = getLoopxHostId();
+  // The selected inspector owns plain input across transient editor unmounts, never across selections.
+  const draftKey = JSON.stringify([token, draftHost, scopeKey, selectionEpoch, editContext, readOnly]);
+  const draftOwner = useRef({ key: draftKey, slot: { current: null } as TaskEditDraftSlot });
+  if (draftOwner.current.key !== draftKey) draftOwner.current = { key: draftKey, slot: { current: null } };
+  const editDraft = draftOwner.current.slot;
   const actionTokenRef = useRef(0);
   const mountedRef = useRef(true);
   const mountAbortRef = useRef<AbortController | null>(null);
@@ -563,6 +576,7 @@ export function GoalTodoInspector({
         <button type="button" className="goal-task-btn" onClick={handleClose}>{t('loopx.tasks.inspector.close')}</button>
       </header>
 
+      {navigation}
       {showLoading ? <p className="goal-task-empty" role="status">{t('common.loading')}</p> : null}
       {activeRunReceipt && !pending && (
         <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail?.todoId}>
@@ -724,18 +738,17 @@ export function GoalTodoInspector({
               {detail.completionValidationSha256 ? (
                 <div><dt>{t('loopx.tasks.inspector.validationSha')}</dt><dd><code>{detail.completionValidationSha256.slice(0, 12)}</code></dd></div>
               ) : null}
+              {detail.completionValidationHistory.map((entry, idx) => (
+                <div key={idx}>
+                  <dt>{t('loopx.tasks.inspector.ruleChange')} <code>{entry.revision ?? t('common.unknown')}</code></dt>
+                  {entry.actorAgentId ? <dd>{t('loopx.tasks.inspector.ruleEditedBy', entry.actorAgentId)}</dd> : null}
+                  {entry.at ? <dd>{Number.isFinite(Date.parse(entry.at)) ? formatDateTime(entry.at) : entry.at}</dd> : null}
+                  {entry.sha256 && entry.sha256 !== detail.completionValidationSha256 ? (
+                    <dd><code>{entry.sha256.slice(0, 12)}</code></dd>
+                  ) : null}
+                </div>
+              ))}
             </dl>
-            {detail.completionValidationHistory.length > 0 ? (
-              <ul className="goal-todo-inspector-list">
-                {detail.completionValidationHistory.map((entry, idx) => (
-                  <li key={`${idx}:${entry.revision ?? entry.sha256 ?? idx}`}>
-                    {entry.revision ? <code>{entry.revision}</code> : null}{' '}
-                    {entry.status ?? ''}{' '}
-                    {entry.at ?? ''}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
           </details>
 
           {showActions ? (
@@ -743,6 +756,13 @@ export function GoalTodoInspector({
               ref={node => { if (node) node.inert = transfer?.epoch === selectionEpoch && transfer.busy; }}>
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
+                {editContext && !readOnly && !refreshing && detail.role === 'agent' && detail.taskClass === 'advancement_task'
+                  && detail.state !== 'done' && detail.archiveState === 'active' && <GoalTodoEdit
+                    key={`${token}:${scopeKey}:${selectionEpoch}:${editContext}`} contextId={editContext} token={token} goalId={goalId} detail={detail}
+                    draft={editDraft}
+                    agentId={defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents)}
+                    disabled={Boolean(pending || sharedMonitorRun?.busy) || noRegisteredAgents}
+                    onSaved={() => { setReloadNonce(n => n + 1); onMutated(); }} />}
                 {canRunMonitorNow ? (
                   <button
                     type="button"
@@ -821,7 +841,11 @@ export function GoalTodoInspector({
                     </label>
                   ) : null}
 
-                  {pending.kind === 'defer' ? (
+                  {pending.kind === 'defer' && detail.role === 'user' ? (
+                    <TodoResumeCondition key={scopeKey} value={pending.resumeWhen} disabled={pending.busy}
+                      taskIds={knownTaskIds.filter(id => id !== detail.todoId)}
+                      onChange={resumeWhen => setPendingForSession(scopeKey, selectionEpoch, prev => (prev ? { ...prev, resumeWhen, error: null, gate: null } : prev))} />
+                  ) : pending.kind === 'defer' ? (
                     <label className="goal-task-field">
                       <span>{t('loopx.tasks.field.resumeWhen')}</span>
                       <input

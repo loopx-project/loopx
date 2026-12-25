@@ -533,6 +533,7 @@ def _read_candidate_todo_with_revision(
         include_archived=include_archived,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     authority_read = listed.get("authority_read")
     provider_revision = (
@@ -619,7 +620,7 @@ def matches_staged_successor(
         expected = plan_todo_priority({}, {"text": spec["text"], "priority": spec.get("priority") or "P1"})
     except ValueError:
         return False
-    return todo.get("text") == expected["text"] and todo.get("priority") == expected["priority"]
+    return (todo.get("text"), todo.get("priority")) == (expected["text"], expected["priority"])
 
 
 def _is_published_replan_successor_candidate(
@@ -850,6 +851,9 @@ def publish_settled_replan_successor(
     return result
 
 
+_SuccessorOrigin = tuple[dict[str, Any], SettlementIdentity, str]
+
+
 def _lookup_candidate_origin_journal(
     runtime_root: Path,
     *,
@@ -857,7 +861,7 @@ def _lookup_candidate_origin_journal(
     todo_id: str,
     candidate: Mapping[str, Any],
     fallback_agent_id: str | None = None,
-) -> tuple[dict[str, Any], SettlementIdentity, str] | None:
+) -> _SuccessorOrigin | None:
     agent_id = str(fallback_agent_id or candidate.get("claimed_by") or "")
     obligation_id = str(candidate.get("replan_obligation_id") or "")
     if not agent_id or not obligation_id:
@@ -948,6 +952,7 @@ def reconcile_settled_replan_successors(
         agent_id=agent_id,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     candidates_by_id: dict[str, Mapping[str, Any]] = {
         str(t["todo_id"]): t
@@ -1024,14 +1029,14 @@ def reconcile_settled_replan_successors(
     return published
 
 
-def _settled_unpublished_ready_ids(
+def _settled_unpublished_origins(
     *,
     candidates_by_id: Mapping[str, Mapping[str, Any]],
     runtime_root: Path,
     registry_path: Path,
     goal_id: str,
-) -> set[str]:
-    ready_ids: set[str] = set()
+) -> dict[str, _SuccessorOrigin]:
+    ready: dict[str, _SuccessorOrigin] = {}
     for expected_id, candidate in candidates_by_id.items():
         origin = _lookup_candidate_origin_journal(
             runtime_root,
@@ -1055,8 +1060,8 @@ def _settled_unpublished_ready_ids(
             dry_run=True,
         )
         if res and res.get("changed") is True:
-            ready_ids.add(expected_id)
-    return ready_ids
+            ready[expected_id] = origin
+    return ready
 
 
 def is_settled_unpublished_replan_successor_todo(
@@ -1087,7 +1092,7 @@ def is_settled_unpublished_replan_successor_todo(
     if not is_staged_deferred_candidate(todo):
         return False
     assert todo is not None
-    return todo_id in _settled_unpublished_ready_ids(
+    return todo_id in _settled_unpublished_origins(
         candidates_by_id={todo_id: todo},
         runtime_root=effective_runtime,
         registry_path=registry_path,
@@ -1122,12 +1127,13 @@ def projected_settled_unpublished_selected_todo_context_result(
         todo_id=todo_id,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     raw = listed.get("todo")
     if not is_staged_deferred_candidate(raw):
         return None
     assert isinstance(raw, Mapping)
-    if todo_id not in _settled_unpublished_ready_ids(
+    if todo_id not in _settled_unpublished_origins(
         candidates_by_id={todo_id: raw},
         runtime_root=effective_runtime,
         registry_path=registry_path,
@@ -1170,10 +1176,14 @@ def project_settled_unpublished_replan_todo_fields(
     rollout_events: Any,
 ) -> dict[str, Any]:
     """Read-only projection opening settled-but-unpublished staged replan successors in memory."""
-    rows = canonical.get("todo_contract_rows") if "todo_contract_rows" in canonical else canonical.get("todos")
-    if registry_path is None or not any(
-        is_staged_deferred_candidate(row) for row in (rows or [])
-    ):
+    # The compact contract rows already carry the locator identity. Publication
+    # verifies the current candidate body and settlement before any expansion.
+    rows = canonical.get("todo_contract_rows", canonical.get("todos"))
+    candidates = {
+        str(row["todo_id"]): row for row in (rows or [])
+        if is_staged_deferred_candidate(row) and row.get("todo_id")
+    }
+    if registry_path is None or not candidates:
         return dict(canonical["_todo_fields"])
     active, effective_runtime = _active_goal_runtime(
         registry_path=registry_path,
@@ -1183,44 +1193,32 @@ def project_settled_unpublished_replan_todo_fields(
     )
     if not active:
         return dict(canonical["_todo_fields"])
-    full_todos = (
-        list(canonical["todos"])
-        if "todos" in canonical
-        else list(
-            read_canonical_todos_if_promoted(
-                runtime_root=effective_runtime, goal_id=goal_id, include_summary=False,
-            ).get("todos")
-            or []
-        )
-    )
-    candidates_by_id = {
-        str(t["todo_id"]): t
-        for t in full_todos
-        if is_staged_deferred_candidate(t) and t.get("todo_id")
-    }
-    if not candidates_by_id:
-        return dict(canonical["_todo_fields"])
-    ready_ids = _settled_unpublished_ready_ids(
-        candidates_by_id=candidates_by_id,
+    ready = _settled_unpublished_origins(
+        candidates_by_id=candidates,
         runtime_root=effective_runtime,
         registry_path=registry_path,
         goal_id=goal_id,
     )
-    if not ready_ids:
+    if not ready:
         return dict(canonical["_todo_fields"])
+    expanded = canonical
+    if "todos" not in canonical:
+        expanded = read_canonical_todos_if_promoted(runtime_root=effective_runtime, goal_id=goal_id)
+        # Never overlay a proof onto a different population or acceptance revision.
+        if any(expanded.get(k) != canonical.get(k) for k in ("source_authority", "provider_revision", "todo_read_model")):
+            return dict(canonical["_todo_fields"])
     projected = [
         (
             {**dict(t), "status": "open", "done": False, "resume_when": None}
-            if isinstance(t, Mapping) and str(t.get("todo_id") or "") in ready_ids
+            if isinstance(t, Mapping) and str(t.get("todo_id") or "") in ready
             else dict(t)
         )
-        for t in full_todos
+        for t in expanded["todos"]
     ]
     projected_acceptance = _project_ready_successors_into_acceptance_contract(
         canonical.get("goal_acceptance_contract"),
-        ready_candidates={tid: candidates_by_id[tid] for tid in ready_ids if tid in candidates_by_id},
+        ready=ready,
         runtime_root=effective_runtime,
-        goal_id=goal_id,
     )
     return canonical_todo_summary_fields(
         projected,
@@ -1233,11 +1231,10 @@ def project_settled_unpublished_replan_todo_fields(
 def _project_ready_successors_into_acceptance_contract(
     raw_contract: Any,
     *,
-    ready_candidates: Mapping[str, Mapping[str, Any]],
+    ready: Mapping[str, _SuccessorOrigin],
     runtime_root: Path,
-    goal_id: str,
 ) -> Any:
-    if not isinstance(raw_contract, Mapping) or not ready_candidates:
+    if not isinstance(raw_contract, Mapping) or not ready:
         return raw_contract
     reqs = raw_contract.get("outcome_requirements")
     if not isinstance(reqs, Mapping):
@@ -1248,17 +1245,8 @@ def _project_ready_successors_into_acceptance_contract(
     outcomes = [dict(o) for o in raw_outcomes if isinstance(o, Mapping)]
     gaps = [dict(g) for g in (reqs.get("acceptance_gaps") or []) if isinstance(g, Mapping)]
     covered_outcome_ids: set[str] = set()
-    for todo_id, candidate in ready_candidates.items():
-        agent_id = str(candidate.get("claimed_by") or "")
-        obligation_id = str(candidate.get("replan_obligation_id") or "")
-        if not agent_id or not obligation_id:
-            continue
-        origin = _lookup_candidate_origin_journal(
-            runtime_root, goal_id=goal_id, todo_id=todo_id, candidate=candidate,
-        )
-        if origin is None:
-            continue
-        origin_journal, identity, turn_key = origin
+    for todo_id, (origin_journal, identity, turn_key) in ready.items():
+        agent_id = identity.agent_id
         requested_oid = _requested_outcome_id_from_journal_or_locator(
             runtime_root,
             settlement_identity=identity,

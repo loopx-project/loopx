@@ -40,7 +40,7 @@ interface ReviewedControllerLaunch {
 
 /** What the thread manager asks of this adapter. It has no other knowledge of Goals. */
 export interface LoopxHooks {
-  readonly bindings?: { entries(): Array<[string, LoopxBinding]> };
+  readonly bindings?: { readonly revision?: symbol; entries(): Array<[string, LoopxBinding]> };
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null;
   handoffLocked?(id: string): boolean;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
@@ -2094,7 +2094,7 @@ export class LoopxService implements LoopxHooks {
       if (Boolean(handoff[2]) !== (input?.destination !== undefined) || (handoff[2] && !owner)) {
         throw new HttpError(403, 'Local owner handoff required', { code: 'handoff_owner' });
       }
-      send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id)
+      send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id, owner)
         : await this.handoffs.apply(this.manager, id, input));
       return true;
     }

@@ -20,12 +20,10 @@ from ..ts_runtime import invoke_ts_module_export
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _captured_events_for_ids,
-    _inspect_state_path,
-    _load_processed,
+    InboxReceiptRead,
     load_lark_event_inbox_config,
-    read_captured_material_review_event,
 )
-from .private_json import write_private_json_atomic
+from .private_json import read_receipt_ledger, write_private_json_atomic
 from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
 from .joined_chat_speak_policy import (
@@ -51,24 +49,7 @@ BOT_IDENTITY_VERIFY_ATTEMPTS = 3
 REPLY_RECEIPT_LEDGER_SCHEMA_VERSION = "lark_event_inbox_reply_receipt_ledger_v0"
 REPLY_RECEIPT_PURPOSE_FINAL_ANSWER = "final_answer"
 _PROVIDER_RECEIPT_PATTERN = re.compile(r"^sha256:[0-9a-f]{16,64}$")
-
-
-def _reply_receipt_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
-    path = inbox / "replies" / "receipts.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return path, {
-            "schema_version": REPLY_RECEIPT_LEDGER_SCHEMA_VERSION,
-            "receipts": {},
-        }
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != REPLY_RECEIPT_LEDGER_SCHEMA_VERSION
-        or not isinstance(payload.get("receipts"), dict)
-    ):
-        raise ValueError("lark reply receipt ledger is invalid")
-    return path, payload
+_REPLY_LEDGER = ("replies/receipts.json", REPLY_RECEIPT_LEDGER_SCHEMA_VERSION)
 
 
 def material_review_event_receipt_enabled(config: Mapping[str, Any] | None) -> bool:
@@ -111,7 +92,7 @@ def record_verified_reply_receipt(
         **({"receipt_purpose": normalized_purpose} if normalized_purpose else {}),
     }
     with exclusive_file_lock(inbox / ".state" / "settlement", operation="record_verified_reply_receipt"):
-        ledger_path, ledger = _reply_receipt_ledger(inbox)
+        ledger_path, ledger = read_receipt_ledger(inbox, _REPLY_LEDGER)
         receipts = dict(ledger["receipts"])
         existing = receipts.get(message)
         if (
@@ -143,6 +124,7 @@ def read_verified_reply_receipt(
     message: str,
     *,
     reviewed_event: Mapping[str, Any] | None = None,
+    _page: InboxReceiptRead | None = None,
 ) -> dict[str, Any]:
     """Observe a verified event-bound reply receipt; ledger commit and ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
@@ -155,7 +137,8 @@ def read_verified_reply_receipt(
     if not config.get("enabled"):
         return {**result, "ok": False, "status": "inbox_unavailable"}
     inbox = config["inbox_path"]
-    capture_state, event = read_captured_material_review_event(inbox / f"{message}.json", message)
+    reads = _page or InboxReceiptRead()
+    capture_state, event = reads.capture(inbox / f"{message}.json", message)
     if capture_state == "missing":
         return {**result, "status": "not_captured"}
     if capture_state == "unavailable" or event is None:
@@ -163,28 +146,10 @@ def read_verified_reply_receipt(
     if reviewed_event is not None and event != reviewed_event:
         return {**result, "ok": False, "status": "source_changed"}
     try:
-        processed_path = inbox / "processed.json"
-        processed_state = _inspect_state_path(processed_path)
-        if processed_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        processed = (
-            False
-            if processed_state == "missing"
-            else message in _load_processed(processed_path, strict=True)
-        )
-        ledger_path = inbox / "replies" / "receipts.json"
-        ledger_dir_state = _inspect_state_path(ledger_path.parent, directory=True)
-        if ledger_dir_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        ledger_state = "missing" if ledger_dir_state == "missing" else _inspect_state_path(ledger_path)
-        if ledger_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        if ledger_state == "missing":
+        processed, receipts = reads.evidence(inbox, message, _REPLY_LEDGER)
+        if message not in receipts:
             return {**result, "status": "pending", "acknowledged": processed}
-        _, ledger = _reply_receipt_ledger(inbox)
-        receipt = ledger["receipts"].get(message)
-        if receipt is None:
-            return {**result, "status": "pending", "acknowledged": processed}
+        receipt = receipts[message]
         if not isinstance(receipt, dict):
             raise ValueError("invalid reply receipt")
         event_ref = external_event_ref(event["event_id"])
@@ -592,7 +557,7 @@ class _ReplyIntent(NamedTuple):
 
 
 def _prepare_inbox_reply(
-    *, config: Mapping[str, Any], message_id: str | None, text: str, content_format: str,
+    *, config: Mapping[str, Any], message_id: str | None, text: str, content_format: str | None,
     reply_placement: str | None, delivery_id: str | None, attachment_keys: tuple[str, ...],
     image_keys: tuple[str, ...], short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
 ) -> _ReplyIntent:
@@ -610,12 +575,17 @@ def _prepare_inbox_reply(
         reply_placement not in {"chat_root", "source_thread"} or source_event is None
     ):
         raise ValueError("a new result requires its captured authorization source")
-    if content_format not in {"text", "markdown"}:
-        raise ValueError("unsupported Lark reply content format")
     reply_config = config["reply"]
+    resolved_content_format = (
+        str(reply_config.get("default_content_format") or "text")
+        if content_format is None
+        else content_format
+    )
+    if resolved_content_format not in {"text", "markdown"}:
+        raise ValueError("unsupported Lark reply content format")
     reply = prepare_lark_reply(
         text, source=source_event, policy=reply_config["placement_policy"],
-        topic_root=config.get("topic_root_message_id"), limit=short_message_limit, markdown=content_format == "markdown",
+        topic_root=config.get("topic_root_message_id"), limit=short_message_limit, markdown=resolved_content_format == "markdown",
     )
     markdown = reply["contentFormat"] == "markdown"
     if attachment_keys and (not markdown or len(attachment_keys) > 4
@@ -663,7 +633,7 @@ def _deliver_lark_inbox_outbound(
     config_path: str | Path,
     message_id: str | None,
     text: str,
-    content_format: str = "text",
+    content_format: str | None = None,
     reply_placement: str | None = None,
     delivery_id: str | None = None,
     execute: bool = False,
@@ -898,6 +868,15 @@ def _deliver_lark_inbox_outbound(
             provider_preview_verified=True,
         )
 
+    # The provider preview or the review hook may have outlived a one-shot
+    # grant. Recheck it for every physical write, including resumed parts.
+    def still_allowed() -> bool:
+        return is_dynamic_joined_inbox_outbound_allowed(
+            config, source_event=source_event, source_message_id=source_message_id,
+        )
+
+    if not still_allowed():
+        return reply_result(status="gate_required", ok=False, blocker="lark_inbox_reply_speak_grant_required")
     if before_provider_send is not None:
         before_provider_send()
     started = (time(), monotonic()) if recover_ambiguous_send else None
@@ -910,7 +889,7 @@ def _deliver_lark_inbox_outbound(
         try:
             authorized = (all(verify_source()) and publisher == original_publisher
                           and verify_mentions() == bot_aliases
-                          and scoped_hook(intent_digest).get("continue_delivery") is True)
+                          and scoped_hook(intent_digest).get("continue_delivery") is True and still_allowed())
             if authorized and before_provider_send is not None:
                 before_provider_send()
         except (OSError, ValueError, KeyError, RuntimeError):
@@ -1132,7 +1111,7 @@ def reply_lark_event_inbox(
     config_path: str | Path,
     message_id: str,
     text: str,
-    content_format: str = "text",
+    content_format: str | None = None,
     reply_placement: str | None = None,
     delivery_id: str | None = None,
     execute: bool = False,
@@ -1584,7 +1563,7 @@ def send_lark_inbox_message(
     project: str | Path,
     config_path: str | Path,
     text: str,
-    content_format: str = "text",
+    content_format: str | None = None,
     delivery_id: str | None = None,
     execute: bool = False,
     provider_preflight: bool = False,

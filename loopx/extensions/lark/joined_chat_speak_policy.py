@@ -31,7 +31,6 @@ from typing import Any
 from ...file_lock import exclusive_file_lock
 from ..managed_delivery import JOINED_CHAT_WILDCARD_ROUTE as JOINED_CHAT_WILDCARD_ROUTE
 from .event_inbox import (
-    inspect_lark_event_inbox,
     lark_event_mentions_bot,
     load_lark_event_inbox_config,
 )
@@ -227,6 +226,13 @@ def parse_joined_chats_policy(
             reply_tpl["sender_profile"] = tpl_profile
         reply_tpl.setdefault("sender_identity", "bot")
         reply_tpl.setdefault("placement_policy", "source_thread")
+        if "default_content_format" in reply_tpl and reply_tpl["default_content_format"] is not None:
+            default_fmt = str(reply_tpl["default_content_format"]).strip()
+            if default_fmt not in {"text", "markdown"}:
+                raise ValueError(
+                    "collector joined_chats_policy.reply_template.default_content_format must be text or markdown"
+                )
+            reply_tpl["default_content_format"] = default_fmt
         if not str(reply_tpl.get("bot_display_name") or "").strip():
             raise ValueError("enabled joined_chats_policy requires reply_template.bot_display_name")
     return {
@@ -943,6 +949,7 @@ def is_joined_chat_reply_authorized(
     chat_id: str,
     message_id: str | None = None,
     is_mention: bool = False,
+    require_message_grant: bool = False,
 ) -> bool:
     """Fail-closed authorization check before replying or steering on a joined chat."""
     cid = _validate_chat_id(chat_id)
@@ -954,10 +961,12 @@ def is_joined_chat_reply_authorized(
     policy = str(row.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
     if policy == SPEAK_POLICY_READ_ONLY_ALERT:
         return False
-    if policy == SPEAK_POLICY_FULL_PARTICIPANT:
+    approved = row.get("approved_message_ids")
+    if mid and isinstance(approved, list) and mid in approved:
         return True
-    approved_ids = set(str(x) for x in (row.get("approved_message_ids") or []) if isinstance(x, str))
-    if mid and mid in approved_ids:
+    if require_message_grant:
+        return False
+    if policy == SPEAK_POLICY_FULL_PARTICIPANT:
         return True
     if policy == SPEAK_POLICY_REPLY_ON_MENTION:
         return bool(is_mention)
@@ -1026,6 +1035,11 @@ def list_joined_chat_routes(
     from .event_collector import load_lark_event_collector_config
 
     config = load_lark_event_collector_config(project=project, config_path=config_path)
+    return joined_routes_for_collector(config)
+
+
+def joined_routes_for_collector(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Read live grants and directories against the caller's validated collector."""
     joined = config.get("joined_chats_policy") or {}
     if joined.get("enabled") is not True or joined.get("mode") != JOINED_CHAT_MODE_OBSERVE_ALL:
         return []
@@ -1144,21 +1158,19 @@ def list_authorized_joined_chat_routes(
     include_ack_pending: bool = False,
 ) -> list[dict[str, Any]]:
     """Discover dynamically materialized joined chats with active speak authorization."""
-    authorized_routes: list[dict[str, Any]] = []
-    for route in list_joined_chat_routes(project=project, config_path=config_path):
-        policy = str(route.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
-        approved_ids = list(route.get("approved_message_ids") or [])
-        ack_pending_ids = list(route.get("ack_pending_message_ids") or [])
-        if policy == SPEAK_POLICY_READ_ONLY_ALERT:
-            continue
-        if (
-            policy not in {SPEAK_POLICY_REPLY_ON_MENTION, SPEAK_POLICY_FULL_PARTICIPANT}
-            and not approved_ids
-            and not (include_ack_pending and ack_pending_ids)
-        ):
-            continue
-        authorized_routes.append(route)
-    return authorized_routes
+    return [
+        route for route in list_joined_chat_routes(project=project, config_path=config_path)
+        if joined_route_has_grant(route, include_ack_pending=include_ack_pending)
+    ]
+
+
+def joined_route_has_grant(route: Mapping[str, Any], *, include_ack_pending: bool = False) -> bool:
+    policy = route.get("speak_policy")
+    return policy != SPEAK_POLICY_READ_ONLY_ALERT and (
+        policy in {SPEAK_POLICY_REPLY_ON_MENTION, SPEAK_POLICY_FULL_PARTICIPANT}
+        or bool(route.get("approved_message_ids"))
+        or (include_ack_pending and bool(route.get("ack_pending_message_ids")))
+    )
 
 
 def is_joined_inbox_message_idle_eligible(
@@ -1193,36 +1205,14 @@ def is_joined_inbox_message_idle_eligible(
     policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
     if not policy_store.is_file():
         return False
-    state = _load_store(policy_store)
-    row = state["chats"].get(chat_id)
-    if not isinstance(row, Mapping):
-        return False
-    approved_ids = {
-        str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str) and m
-    }
-    is_addressed = bool(
-        item.get("addressed_to_bot") is True
-        or (item.get("reply_context_verified") is True and item.get("reply_to_bot") is True)
+    # One fresh policy read. Full participation alone cannot wake ambient
+    # chatter, even if an earlier snapshot contained a now-revoked approval.
+    addressed = item.get("addressed_to_bot") is True or (
+        item.get("reply_context_verified") is True and item.get("reply_to_bot") is True
     )
-    if not is_addressed and mid not in approved_ids:
-        return False
-    return is_dynamic_joined_inbox_outbound_allowed(
-        inbox_cfg, source_event=item, source_message_id=mid
-    )
-
-
-def has_authorized_pending_joined_message(
-    *, project: str | Path, inbox_config_path: str | Path
-) -> bool:
-    """Return True iff a dynamic joined inbox has an authorized pending mention or one-shot replay."""
-    inbox_cfg = load_lark_event_inbox_config(project=project, config_path=inbox_config_path)
-    if not inbox_cfg.get("enabled"):
-        return False
-    items = inspect_lark_event_inbox(project=project, config_path=inbox_config_path, limit=0).get("items") or []
-    return any(
-        is_joined_inbox_message_idle_eligible(inbox_cfg, item)
-        for item in items
-        if isinstance(item, Mapping)
+    return is_joined_chat_reply_authorized(
+        policy_store, chat_id=chat_id, message_id=mid,
+        is_mention=addressed, require_message_grant=not addressed,
     )
 
 

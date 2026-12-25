@@ -8,41 +8,38 @@ from importlib import import_module as _import_module
 from pathlib import Path
 import re
 
-from .control_plane.actor_identity import normalize_owner_controller_actor
-from .control_plane.runtime.reward_rendering import (
-    LESSON_KINDS as LESSON_KINDS,
-    REWARD_VALUES as REWARD_VALUES,
-    _compact_reward_lesson_scope_value as _compact_reward_lesson_scope_value,
-    build_active_state_entry as build_active_state_entry,
-    build_reward_coordination as build_reward_coordination,
-    compact_reward as compact_reward,
-    compact_reward_lesson as compact_reward_lesson,
-    describe_active_state_effect as describe_active_state_effect,
-    describe_run_overlay_effect as describe_run_overlay_effect,
-    insert_progress_ledger_entry as insert_progress_ledger_entry,
-    now_local as now_local,
-    now_utc as now_utc,
-    public_safe_text_guidance as public_safe_text_guidance,
-    render_reward_markdown as render_reward_markdown,
-    update_frontmatter_timestamp as update_frontmatter_timestamp,
-    validate_public_safe_text as validate_public_safe_text,
-)
-from .control_plane.runtime.time import chronology_key
-from .file_lock import exclusive_cross_runtime_file_lock
-from .paths import resolve_runtime_root
-from .public_safe_text import PRIVATE_TEXT_PATTERNS as SHARED_PRIVATE_TEXT_PATTERNS
-from .registry import registry_goals, resolve_state_file
-
-
 _MUTATION_ADAPTERS = {
     "require_prose_state_write_allowed": "loopx.control_plane.coordination.legacy_writer_fence",
     "atomic_write_state_text": "loopx.control_plane.runtime.document_io",
 }
 _LAZY_IMPORTS = {
     **_MUTATION_ADAPTERS,
+    "PRIVATE_TEXT_PATTERNS": "loopx.public_safe_text",
     "append_run_index_record": "loopx.history",
     "load_index": "loopx.history",
     "load_registry": "loopx.history",
+    "normalize_owner_controller_actor": "loopx.control_plane.actor_identity",
+    "LESSON_KINDS": "loopx.control_plane.runtime.reward_rendering",
+    "REWARD_VALUES": "loopx.control_plane.runtime.reward_rendering",
+    "_compact_reward_lesson_scope_value": "loopx.control_plane.runtime.reward_rendering",
+    "build_active_state_entry": "loopx.control_plane.runtime.reward_rendering",
+    "build_reward_coordination": "loopx.control_plane.runtime.reward_rendering",
+    "compact_reward": "loopx.control_plane.runtime.reward_rendering",
+    "compact_reward_lesson": "loopx.control_plane.runtime.reward_rendering",
+    "describe_active_state_effect": "loopx.control_plane.runtime.reward_rendering",
+    "describe_run_overlay_effect": "loopx.control_plane.runtime.reward_rendering",
+    "insert_progress_ledger_entry": "loopx.control_plane.runtime.reward_rendering",
+    "now_local": "loopx.control_plane.runtime.reward_rendering",
+    "now_utc": "loopx.control_plane.runtime.reward_rendering",
+    "public_safe_text_guidance": "loopx.control_plane.runtime.reward_rendering",
+    "render_reward_markdown": "loopx.control_plane.runtime.reward_rendering",
+    "update_frontmatter_timestamp": "loopx.control_plane.runtime.reward_rendering",
+    "validate_public_safe_text": "loopx.control_plane.runtime.reward_rendering",
+    "chronology_key": "loopx.control_plane.runtime.time",
+    "exclusive_cross_runtime_file_lock": "loopx.file_lock",
+    "resolve_runtime_root": "loopx.paths",
+    "registry_goals": "loopx.registry",
+    "resolve_state_file": "loopx.registry",
 }
 
 
@@ -88,9 +85,6 @@ def validate_goal_id(goal_id: str) -> str:
     return goal_id
 
 
-# Owned by loopx.public_safe_text so every real validator owner shares one
-# contract; re-exported here because callers already import this name.
-PRIVATE_TEXT_PATTERNS = SHARED_PRIVATE_TEXT_PATTERNS
 LOCAL_CONTROL_TEXT_PATTERNS = (
     re.compile(r"\b" + "Bear" + r"er\s+[A-Za-z0-9._~+/=-]+\b", re.I),
     re.compile(r"\b" + "Author" + r"ization\s*:", re.I),
@@ -164,7 +158,7 @@ def select_run(
     selected = max(
         enumerate(runs),
         key=lambda item: (
-            *chronology_key(item[1].get("generated_at")),
+            *_callable_adapter("chronology_key")(item[1].get("generated_at")),
             item[0],
         ),
     )[1]
@@ -177,7 +171,7 @@ def find_registry_goal(
 ) -> dict[str, object] | None:
     """Return the matching goal entry from a registry mapping when registered."""
     normalized = registry if isinstance(registry, dict) else dict(registry)
-    for goal in registry_goals(normalized):
+    for goal in _callable_adapter("registry_goals")(normalized):
         if str(goal.get("id") or "") == goal_id:
             return dict(goal)
     return None
@@ -201,7 +195,7 @@ def resolve_reward_state_file(
     if not goal or not repo:
         return None
     raw_state_file = goal.get("state_file")
-    return resolve_state_file(
+    return _callable_adapter("resolve_state_file")(
         repo,
         raw_state_file if isinstance(raw_state_file, str) else None,
     )
@@ -239,16 +233,16 @@ def plan_active_state_update(
     if not state_file.exists():
         raise FileNotFoundError(f"active state file does not exist: {state_file}")
 
-    entry = build_active_state_entry(
+    entry = _callable_adapter("build_active_state_entry")(
         reward=reward,
         active_state_summary=active_state_summary,
         project_agent_visibility=project_agent_visibility,
     )
     current_text = state_file.read_text(encoding="utf-8")
-    updated_text, changed = insert_progress_ledger_entry(
+    updated_text, changed = _callable_adapter("insert_progress_ledger_entry")(
         current_text,
         entry,
-        updated_at=str(reward.get("recorded_at") or now_local()),
+        updated_at=str(reward.get("recorded_at") or _callable_adapter("now_local")()),
     )
     update.update(
         {
@@ -345,13 +339,13 @@ def append_human_reward(
     # fail before the reward index can commit; TS still owns the write check.
     _callable_adapter("require_prose_state_write_allowed")
     _callable_adapter("atomic_write_state_text")
-    actor = normalize_owner_controller_actor(actor_kind, required=not dry_run)
+    actor = _callable_adapter("normalize_owner_controller_actor")(actor_kind, required=not dry_run)
     validate_goal_id(goal_id)
     raw_registry = _callable_adapter("load_registry")(registry_path)
     if not isinstance(raw_registry, Mapping):
         raise ValueError("registry payload must be an object")
     registry = raw_registry if isinstance(raw_registry, dict) else dict(raw_registry)
-    runtime_root = resolve_runtime_root(
+    runtime_root = _callable_adapter("resolve_runtime_root")(
         registry, runtime_root_override, registry_path=registry_path
     )
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
@@ -375,7 +369,7 @@ def append_human_reward(
         "json_exists": selected.get("json_exists"),
         "markdown_exists": selected.get("markdown_exists"),
     }
-    coordination = build_reward_coordination(
+    coordination = _callable_adapter("build_reward_coordination")(
         goal_id=goal_id,
         selected_run=selected_run,
         reward=human_reward,
@@ -400,7 +394,7 @@ def append_human_reward(
 
     if not dry_run:
         state_lock = (
-            exclusive_cross_runtime_file_lock(
+            _callable_adapter("exclusive_cross_runtime_file_lock")(
                 state_file_to_write, operation="reward_summary"
             )
             if state_file_to_write is not None
@@ -412,10 +406,10 @@ def append_human_reward(
         with exclusive_run_index_lock(index_path, operation="reward_append"), state_lock:
             if state_file_to_write is not None:
                 original = state_file_to_write.read_text(encoding="utf-8")
-                planned, changed = insert_progress_ledger_entry(
+                planned, changed = _callable_adapter("insert_progress_ledger_entry")(
                     original,
                     str(active_state_update["entry"]),
-                    updated_at=str(human_reward.get("recorded_at") or now_local()),
+                    updated_at=str(human_reward.get("recorded_at") or _callable_adapter("now_local")()),
                 )
                 _callable_adapter("require_prose_state_write_allowed")(
                     registry_path=registry_path,

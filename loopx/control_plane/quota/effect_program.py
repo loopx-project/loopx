@@ -5,7 +5,7 @@ import shlex
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import deepcopy
+from ..runtime.json_clone import clone_json_value
 from typing import Any
 
 from ..effect_runtime import effect_runtime_result
@@ -62,7 +62,7 @@ def _render_cli_settlement_plan(request: dict[str, Any]) -> Any:
     key = encode_rpc_json(request)
     if key not in projections:
         projections[key] = effect_runtime_result("settlement.turn_scoped_cli_plan", request)
-    return deepcopy(projections[key])
+    return clone_json_value(projections[key])
 
 
 __all__ = [

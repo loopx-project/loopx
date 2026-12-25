@@ -42,7 +42,7 @@ const parsed = ts.parseJsonConfigFileContent(
   readResult.config,
   ts.sys,
   daemonRoot,
-  { noEmit: true, allowImportingTsExtensions: true },
+  { noEmit: true, allowImportingTsExtensions: true, rootDir: repoRoot },
   configPath,
 );
 

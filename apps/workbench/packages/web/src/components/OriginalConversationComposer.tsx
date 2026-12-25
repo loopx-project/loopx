@@ -142,12 +142,13 @@ export interface OriginalConversationComposerProps {
   onNoteConsumed?: (id: string) => void;
   /** Told which notes wait in the box, so the passage highlights stay in sync with the conversation. */
   onNotesChange?: (notes: DraftNote[]) => void;
-  /** Inline Calli model/executor dial wiring; omitted by isolated composer tests. */
+  /** Inline Calli/Chat same-executor model/effort selector wiring; omitted by isolated composer tests. */
   modelHandoff?: {
     running: boolean;
     blocked: boolean;
     onPending: (active: boolean) => void;
     onRead: (row: OriginalConversation) => void;
+    onConflict?: () => void;
   };
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
@@ -484,7 +485,8 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   // controls existed exactly when an active turn was present without a retry.
   const ringData = usageMeterData(target.contextUsage);
   const hasUsageRing = Boolean(ringData.usage || ringData.sample);
-  const hasCrowdedActions = Boolean(activeTurn || retry);
+  const showModelDial = Boolean(modelHandoff && token && target.executorId);
+  const hasCrowdedActions = Boolean(activeTurn || retry || showModelDial);
 
   const primaryLabel = busy
     ? t('composer.sendingEllipsis')
@@ -515,10 +517,6 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   // never the running-turn Stop button, and the pill must not collapse on blur.
   const showStop = Boolean(activeTurn && !draft && images.length === 0 && notes.length === 0 && !retry && stopSlot);
   const showSplit = Boolean(!retry && activeTurn && hasDraftContent);
-  // The Calli green gauge follows the pinned route; a bare draft without any
-  // executor/model route keeps the historical quiet composer.
-  const showModelDial = Boolean(target.executorId || target.modelId);
-
   return <form className="original-composer" data-original-composer-mode={composerModeAttr}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
     <ConversationImages images={images} remove={index => {
@@ -677,12 +675,14 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
             running={Boolean(activeTurn)}
           />
           {showModelDial && <ManagedModelPicker
+            key={target.sessionId}
             target={target}
             token={token}
             running={Boolean(activeTurn)}
             blocked={Boolean(modelHandoff?.blocked)}
             onPending={modelHandoff?.onPending}
             onRead={modelHandoff?.onRead}
+            onConflict={modelHandoff?.onConflict}
           />}
           {showStop ? stopSlot : showSplit ? <SplitSendButton
             key={activeTurn?.turnId}
