@@ -15,6 +15,7 @@ material available without putting all of it on one page.
 | Keep an existing host session (Attached) | [LoopX Quota and host plugins](guides/newcomer-command-path.md#choose-the-loop-driver) | [Bind a session to Chat](integrations/attached-agent-session-broker.md) |
 | Let LoopX supervise a run (Managed) | [LoopX Turn quickstart](product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md) | [Session ownership](architecture/rfcs/agent-session-execution-modes-v0.md) |
 | Try LoopX in a repository | [Getting started](guides/getting-started.md) | [Newcomer command path](guides/newcomer-command-path.md) |
+| Run 5-minute standard Loop Packs (neutral, no Lark) | [Standard Loop Packs](guides/standard-loop-packs.md) | [Standard packs starter](../examples/loop-packs/README.md) |
 | Run or recover a long-lived goal | [Operations](operations/README.md) | [Integration guide](integration.md) |
 | Understand the control plane | [Architecture](architecture.md) | [Concepts](concepts/README.md) |
 | Connect an agent runtime or provider | [Integrations](integrations/README.md) | [Extensions and capabilities](reference/extensions.md) |

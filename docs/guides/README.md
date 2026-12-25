@@ -3,6 +3,7 @@
 Guides are task-oriented paths for people starting or operating LoopX.
 
 - [Getting started](getting-started.md)
+- [Standard Loop Packs: 5-minute neutral quickstart](standard-loop-packs.md)
 - [Installing LoopX](installing-loopx.md)
 - [Newcomer command path](newcomer-command-path.md)
 - [Codex App 自动续跑体验指南](codex-app-autonomous-goal-experience.md)
