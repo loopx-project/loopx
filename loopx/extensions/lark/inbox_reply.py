@@ -17,8 +17,6 @@ from typing import Any, NamedTuple
 from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
 from ..ts_runtime import invoke_ts_module_export
-
-INBOX_REPLY_IMAGE_MAX_COUNT = 20
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _captured_events_for_ids,
@@ -42,6 +40,7 @@ from .outbound import (
 )
 
 CommandRunner = Callable[[Sequence[str]], Mapping[str, Any]]
+INBOX_REPLY_IMAGE_MAX_COUNT = 20
 PublisherAttemptRecorder = Callable[[Mapping[str, str | None], Mapping[str, str]], None]
 # Internal transport callback: return the freshly Core-verified App name and
 # exact source verdict separately. A changed source is not an identity mismatch.
