@@ -349,6 +349,8 @@ def wake_managed_continuation(
         cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
         cache.pop("session." + session_id, None)
         cache.pop("stagger." + session_id, None)
+        if callable(notify := getattr(controller, "_steward_monitor_pump_notify", None)):
+            notify()
 
 
 def clear_steward_monitor_check_hints(controller: StewardControllerProtocol, owner_key: str) -> None:
