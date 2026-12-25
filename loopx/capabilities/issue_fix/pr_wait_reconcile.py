@@ -45,7 +45,9 @@ def reconcile_pr_wait_dependencies(
                 shared_agent_todos_loader=shared_agent_todos_loader)
     except LockAcquireTimeoutError:
         return {"ok": True, "degraded": False, "failure_count": 0, "external_read_count": 0,
-                "observation_in_progress": True, "merged_count": 0, "results": [],
+                "observation_in_progress": True, "merged_count": 0,
+                "fingerprint_changed_count": 0, "wake_recommended_count": 0,
+                "changed_pr_refs": [], "results": [],
                 "todo_write_performed": False}
 
 
@@ -86,8 +88,15 @@ def _reconcile_locked(
         from . import pr_lifecycle
 
         reference = {"repo": target["repo"], "number": target["number"]}
-        result = {"pr_ref": target["pr_ref"], "todo_ids": target["todo_ids"],
-                  "state": "FAILED", "merge_event_recorded": False}
+        result: dict[str, Any] = {
+            "pr_ref": target["pr_ref"], "todo_ids": target["todo_ids"],
+            "state": "FAILED", "merge_event_recorded": False,
+            "external_state_fingerprint": None,
+            "previous_fingerprint": target.get("last_observed_fingerprint"),
+            "fingerprint_changed": False, "wake_recommended": False,
+            "wake_reason": "unchanged",
+        }
+        event_details: dict[str, Any] | None = None
         try:
             metadata = pr_lifecycle.fetch_github_pr_lifecycle_payload(reference,
                 timeout_seconds=fetch_timeout_seconds, compact=True)
@@ -99,6 +108,36 @@ def _reconcile_locked(
                 raise ValueError("PR dependency provider state unavailable")
             if state == "MERGED" and not metadata.get("mergedAt"):
                 raise ValueError("Merged PR observation lacks its terminal timestamp")
+            fp_eval = effect_runtime_result("todo.pr_wait_observation.fingerprint", {
+                "schema_version": "todo_pr_external_state_fingerprint_request_v0",
+                "state": state,
+                "is_draft": bool(metadata.get("isDraft") is True),
+                "review_decision": metadata.get("reviewDecision"),
+                "merge_state_status": metadata.get("mergeStateStatus"),
+                "head_ref_oid": metadata.get("headRefOid"),
+                "merged_at": metadata.get("mergedAt"),
+                "closed_at": metadata.get("closedAt"),
+                "previous_fingerprint": target.get("last_observed_fingerprint"),
+            })
+            result.update({
+                "external_state_fingerprint": fp_eval["external_state_fingerprint"],
+                "previous_fingerprint": fp_eval["previous_fingerprint"],
+                "fingerprint_changed": bool(fp_eval["fingerprint_changed"]),
+                "wake_recommended": bool(fp_eval["wake_recommended"]),
+                "wake_reason": str(fp_eval["wake_reason"]),
+                "review_decision": fp_eval.get("review_decision"),
+                "merge_state_status": fp_eval.get("merge_state_status"),
+            })
+            event_details = {
+                "external_state_fingerprint": fp_eval["external_state_fingerprint"],
+                "fingerprint_changed": bool(fp_eval["fingerprint_changed"]),
+                "wake_recommended": bool(fp_eval["wake_recommended"]),
+                "wake_reason": str(fp_eval["wake_reason"]),
+            }
+            if fp_eval.get("review_decision"):
+                event_details["review_decision"] = fp_eval["review_decision"]
+            if fp_eval.get("merge_state_status"):
+                event_details["merge_state_status"] = fp_eval["merge_state_status"]
             if state == "MERGED":
                 lifecycle = pr_lifecycle.build_issue_fix_pr_lifecycle_monitor_packet(
                     repo=target["repo"], pr_ref=target["pr_ref"], url=target["url"],
@@ -113,15 +152,21 @@ def _reconcile_locked(
         append_rollout_event(log, build_rollout_event(goal_id=goal_id,
             event_kind="validation", agent_id=agent_id, pr_ref=target["pr_ref"],
             classification=plan["observation_classification"], status=result["state"],
+            details=event_details,
             recorded_at=now_utc_iso(), summary="Observed exact PR wait dependency; no Todo transition."))
         results.append(result)
     failures = sum(row["state"] == "FAILED" for row in results)
     observed = {row["pr_ref"]: row["state"] for row in results}
     retained_failures = sum(observed.get(row["pr_ref"], row["last_observed_state"]) == "FAILED"
                             for row in plan["waiting_targets"])
+    changed_refs = [row["pr_ref"] for row in results if row.get("fingerprint_changed")]
+    wake_count = sum(1 for row in results if row.get("wake_recommended"))
     return {"ok": True, "degraded": retained_failures > 0 or bool(plan["unresolved"]),
         "failure_count": failures, "external_read_count": len(results),
         "unavailable_dependency_count": retained_failures,
         "merged_count": sum(row["merge_event_recorded"] for row in results),
         "closed_without_merge_count": sum(row["state"] == "CLOSED" for row in results),
+        "fingerprint_changed_count": len(changed_refs),
+        "wake_recommended_count": wake_count,
+        "changed_pr_refs": changed_refs,
         "results": results, "plan": plan, "todo_write_performed": False}

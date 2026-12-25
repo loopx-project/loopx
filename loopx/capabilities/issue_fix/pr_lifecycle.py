@@ -584,7 +584,10 @@ def fetch_github_pr_lifecycle_payload(
             repo_slug,
             "--json",
             ",".join(
-                ["state", "url", "mergedAt", "closedAt"] if compact else [
+                [
+                    "state", "url", "mergedAt", "closedAt",
+                    "reviewDecision", "mergeStateStatus", "headRefOid", "isDraft",
+                ] if compact else [
                     "baseRefName",
                     "closingIssuesReferences",
                     "closedAt",

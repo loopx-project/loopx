@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {planPrWaitObservations, PR_WAIT_OBSERVATION_REQUEST} from "../../loopx/control_plane/todos/pr_wait_observation.ts";
+import {
+  evaluatePrExternalStateFingerprint,
+  planPrWaitObservations,
+  PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+  PR_WAIT_OBSERVATION_REQUEST,
+} from "../../loopx/control_plane/todos/pr_wait_observation.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 const waiting = {todo_id: "todo_waiting", role: "agent", status: "deferred", task_class: "advancement_task",
@@ -89,4 +94,131 @@ test("blocked PR waits and transitive todo_done prerequisites are observed while
   ]});
   const refs = (plan.targets as JsonObject[]).map(target => target.pr_ref);
   assert.deepEqual(refs, ["owner/repo#77", "owner/repo#88"]);
+});
+
+test("0-token external PR state fingerprint tracks edge-triggered changes and deduplicates repeats", () => {
+  const baseline = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "OPEN",
+    is_draft: false,
+    review_decision: "REVIEW_REQUIRED",
+    merge_state_status: "CLEAN",
+    head_ref_oid: "abc123",
+  });
+  assert.equal(baseline.fingerprint_changed, false);
+  assert.equal(baseline.wake_recommended, false);
+  assert.equal(baseline.wake_reason, "baseline_recorded");
+  assert.match(String(baseline.external_state_fingerprint), /^sha256:[0-9a-f]{64}$/);
+
+  // Identical subsequent observation stays 0-token quiet.
+  const unchanged = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "open",
+    is_draft: false,
+    review_decision: "review_required",
+    merge_state_status: "clean",
+    head_ref_oid: "abc123",
+    previous_fingerprint: baseline.external_state_fingerprint,
+  });
+  assert.equal(unchanged.external_state_fingerprint, baseline.external_state_fingerprint);
+  assert.equal(unchanged.fingerprint_changed, false);
+  assert.equal(unchanged.wake_recommended, false);
+  assert.equal(unchanged.wake_reason, "unchanged");
+
+  // External review requesting changes flips fingerprint_changed + wake_recommended.
+  const changesReq = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "OPEN",
+    is_draft: false,
+    review_decision: "CHANGES_REQUESTED",
+    merge_state_status: "CLEAN",
+    head_ref_oid: "abc123",
+    previous_fingerprint: baseline.external_state_fingerprint,
+  });
+  assert.notEqual(changesReq.external_state_fingerprint, baseline.external_state_fingerprint);
+  assert.equal(changesReq.fingerprint_changed, true);
+  assert.equal(changesReq.wake_recommended, true);
+  assert.equal(changesReq.wake_reason, "pr_changes_requested");
+
+  // Repeating the same CHANGES_REQUESTED observation does NOT re-wake.
+  const repeatChangesReq = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "OPEN",
+    is_draft: false,
+    review_decision: "CHANGES_REQUESTED",
+    merge_state_status: "CLEAN",
+    head_ref_oid: "abc123",
+    previous_fingerprint: changesReq.external_state_fingerprint,
+  });
+  assert.equal(repeatChangesReq.fingerprint_changed, false);
+  assert.equal(repeatChangesReq.wake_recommended, false);
+  assert.equal(repeatChangesReq.wake_reason, "unchanged");
+
+  // Merge conflict, approval, closed-without-merge, and merged each classify cleanly.
+  const conflict = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "OPEN",
+    merge_state_status: "DIRTY",
+    previous_fingerprint: baseline.external_state_fingerprint,
+  });
+  assert.equal(conflict.wake_recommended, true);
+  assert.equal(conflict.wake_reason, "pr_merge_conflict");
+
+  const approved = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "OPEN",
+    review_decision: "APPROVED",
+    merge_state_status: "CLEAN",
+    previous_fingerprint: baseline.external_state_fingerprint,
+  });
+  assert.equal(approved.wake_recommended, true);
+  assert.equal(approved.wake_reason, "pr_approved");
+
+  const closed = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "CLOSED",
+    closed_at: "2026-10-01T02:00:00Z",
+    previous_fingerprint: baseline.external_state_fingerprint,
+  });
+  assert.equal(closed.wake_recommended, true);
+  assert.equal(closed.wake_reason, "pr_closed_without_merge");
+
+  const merged = evaluatePrExternalStateFingerprint({
+    schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+    state: "MERGED",
+    merged_at: "2026-10-01T03:00:00Z",
+    previous_fingerprint: baseline.external_state_fingerprint,
+  });
+  assert.equal(merged.wake_recommended, true);
+  assert.equal(merged.wake_reason, "pr_merged");
+
+  // planPrWaitObservations surfaces last_observed_fingerprint from rollout event details.
+  const plan = planPrWaitObservations({
+    ...request,
+    generated_at: "2026-10-01T02:00:00Z",
+    rollout_events: [{
+      event_kind: "validation",
+      classification: "pr_wait_observation",
+      status: "OPEN",
+      recorded_at: "2026-10-01T01:00:00Z",
+      code_refs: {pr_ref: "owner/repo#42"},
+      details: {
+        external_state_fingerprint: baseline.external_state_fingerprint,
+        review_decision: "REVIEW_REQUIRED",
+        merge_state_status: "CLEAN",
+      },
+    }],
+  });
+  const target = (plan.targets as JsonObject[])[0];
+  assert.equal(target.last_observed_fingerprint, baseline.external_state_fingerprint);
+  assert.equal(target.last_observed_review_decision, "REVIEW_REQUIRED");
+  assert.equal(target.last_observed_merge_state_status, "CLEAN");
+
+  assert.throws(
+    () => evaluatePrExternalStateFingerprint({
+      schema_version: PR_EXTERNAL_STATE_FINGERPRINT_REQUEST,
+      state: "UNKNOWN",
+    }),
+    /PR external state must be OPEN, CLOSED, or MERGED/,
+  );
 });
