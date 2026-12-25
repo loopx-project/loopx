@@ -206,11 +206,49 @@ def _merge_lease(row: dict[str, Any], fact: Mapping[str, Any]) -> None:
         row["lease"] = dict(fact)
 
 
+_MAX_MANAGED_SESSION_BYTES = 1024 * 1024
+
+
 def _read_managed_session_json(path: Path) -> dict[str, Any] | None:
+    import os
+    import stat
+
     try:
-        if path.is_symlink() or not path.is_file():
+        before = path.lstat()
+        if (
+            stat.S_ISLNK(before.st_mode)
+            or not stat.S_ISREG(before.st_mode)
+            or (os.name != "nt" and before.st_nlink > 1)
+            or before.st_size > _MAX_MANAGED_SESSION_BYTES
+        ):
             return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+        try:
+            handle = os.fdopen(descriptor, "rb")
+        except Exception:
+            os.close(descriptor)
+            raise
+        with handle:
+            opened = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+                or (os.name != "nt" and opened.st_nlink > 1)
+                or opened.st_size > _MAX_MANAGED_SESSION_BYTES
+            ):
+                return None
+            data = handle.read(_MAX_MANAGED_SESSION_BYTES + 1)
+            if len(data) > _MAX_MANAGED_SESSION_BYTES:
+                return None
+            after = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or (os.name != "nt" and after.st_nlink > 1)
+                or after.st_size != len(data)
+            ):
+                return None
+        raw = json.loads(data.decode("utf-8"))
     except (OSError, ValueError):
         return None
     return raw if isinstance(raw, dict) else None

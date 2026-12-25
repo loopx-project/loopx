@@ -37,7 +37,7 @@ async function privateFile(path: string, flags: number): Promise<FileHandle> {
         error => error ? reject(error) : resolve());
     });
   }
-  const file = await open(path, flags | (constants.O_NOFOLLOW ?? 0));
+  const file = await open(path, flags | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== entry.dev || stat.ino !== entry.ino ||
@@ -64,11 +64,23 @@ export async function readPrivateJsonSnapshot(value: unknown): Promise<unknown> 
     const file = await privateFile(path, constants.O_RDONLY);
     try {
       if ((await file.stat()).size !== size) throw new Error("snapshot size mismatch");
-      const bytes = await file.readFile();
-      if (bytes.length !== size || createHash("sha256").update(bytes).digest("hex") !== digest) {
+      const buffer = Buffer.allocUnsafe(size + 1);
+      let total = 0;
+      while (total < buffer.length) {
+        const {bytesRead} = await file.read(buffer, total, buffer.length - total, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+      }
+      if (total !== size) throw new Error("snapshot size mismatch");
+      const after = await file.stat();
+      if (!after.isFile() || after.nlink !== 1 || after.size !== size) {
+        throw new Error("snapshot changed during read");
+      }
+      const bytes = buffer.subarray(0, size);
+      if (createHash("sha256").update(bytes).digest("hex") !== digest) {
         throw new Error("snapshot digest mismatch");
       }
-      return JSON.parse(bytes.toString("utf8"));
+      return JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bytes));
     } finally {
       await file.close();
     }
