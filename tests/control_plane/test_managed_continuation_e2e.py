@@ -17,7 +17,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
-    "delayed", "delayed-choice", "observed-quota", "selected-quota", "selected-contract", "rejected-retry", "retry-contract",
+    "delayed", "delayed-choice", "observed-quota", "repeated-quota", "selected-quota", "selected-contract", "rejected-retry", "retry-contract",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
@@ -44,7 +44,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     delayed = mode in ("delayed", "delayed-choice")
     if delayed:
         mode = "single" if mode == "delayed" else "alternate"
-    single = mode in ("observed-quota", "single", "resume-one", "repaired")
+    single = mode in ("observed-quota", "repeated-quota", "single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
     selection_gap = mode in ("selection-gap", "selection-gap-intervening")
     resume = waited or mode == "repaired" or selection_gap
@@ -167,7 +167,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
         )
 
-    if mode in ("observed-quota", "rejected-retry"):
+    if mode in ("observed-quota", "repeated-quota", "rejected-retry"):
         from loopx.capabilities import turn_start
 
         attach = turn_start.attach_turn_start_effects
@@ -194,7 +194,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 invalid.pop("agent_vision_json")
                 invalid["vision_unchanged_reason"] = "x" * 241
                 return {"message": json.dumps(invalid)}
-            if (mode in ("selected-quota", "rejected-retry", "retry-contract") and len(dispatches) == 2) or (mode == "observed-quota" and len(dispatches) == 1):
+            if ((mode in ("selected-quota", "rejected-retry", "retry-contract") and len(dispatches) == 2)
+                    or (mode == "observed-quota" and len(dispatches) == 1)
+                    or (mode == "repeated-quota" and len(dispatches) <= 2)):
                 from loopx.hosts.errors import CodexChatAgentError
 
                 raise CodexChatAgentError("Individual quota reached. Resets in 2h0m0s.", gate=None, error_code="quota_exhausted")
@@ -384,7 +386,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         choices.append(choices[0])
         _check_choice_retry(controller, first_done, dispatches, monkeypatch, mode)
         return
-    if mode in ("observed-quota", "selected-quota", "selected-contract"):
+    if mode in ("observed-quota", "repeated-quota", "selected-quota", "selected-contract"):
         from datetime import datetime
 
         from loopx.capabilities.native_chat import managed_goal_continuation, managed_retry
@@ -422,11 +424,27 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                     "managed." + first["loopx_request"]["advancement_choices"][selected])
         assert fresh["client_turn_id"] == expected
         done = controller.wait_for_turn(session_id=sid, turn_id=fresh["turn_id"], timeout_sec=20)
+        if mode == "repeated-quota":
+            # The hook saved an observation, but no work was committed. The
+            # second refusal belongs to the same task and its own reset window.
+            refusal = done["response"]["native_loopx"]
+            assert refusal["error_code"] == "quota_exhausted"
+            assert refusal["quota_slot_spend_count"] == 0 and refusal["effects"]["state_written"]
+            due = managed_retry.quota_cooldown_due_ms(done)
+            now = due - 1
+            controller._steward_monitor_next_check.clear()
+            assert not pump_managed_session_monitors(controller)
+            now = due
+            controller._steward_monitor_next_check.clear()
+            fresh, = pump_managed_session_monitors(controller)
+            assert fresh["loopx_request"]["todo_id"] == selected
+            assert fresh["client_turn_id"] == first["client_turn_id"] + ".quota-retry.1"
+            done = controller.wait_for_turn(session_id=sid, turn_id=fresh["turn_id"], timeout_sec=20)
         result = done["response"]["native_loopx"]
         assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
         assert result["receipt"]["turn_key"] != failed["receipt"]["turn_key"]
         if single:
-            assert len(dispatches) == 2
+            assert len(dispatches) == (3 if mode == "repeated-quota" else 2)
             # A selector must see the same committed retry as the idle pump,
             # even though a read-only recheck cannot initiate a retry.
             actor = first["loopx_request"]["actor"]
@@ -440,7 +458,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert managed_goal_continuation.current_advancement_choice(
                 controller.store, controller, actor, {selected: revision}, selected, decision,
             )
-            assert len(dispatches) == 2
+            assert len(dispatches) == (3 if mode == "repeated-quota" else 2)
             return
         # Later progress consumes this recovery opportunity, not a permanent preference.
         request_row = first["loopx_request"]
@@ -995,7 +1013,6 @@ def _check_choice_retry(controller, first, dispatches, monkeypatch, mode):
     operation = retry.choice_operation(revisions)
     monkeypatch.setattr(retry, "time", SimpleNamespace(time_ns=lambda: retry.quota_cooldown_due_ms(first) * 1_000_000))
     monkeypatch.setattr(steward_monitor_turns, "time", SimpleNamespace(time=lambda: retry.quota_cooldown_due_ms(first) / 1000))
-    monkeypatch.setattr(retry, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
 
     def submit(op, todo=None):

@@ -246,6 +246,12 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const rejectedChoice = completed && event?.error_code === "turn_todo_selection_rejected"
     && choice?.host_invoked === true && typeof choice.todo_id === "string" && !!choice.todo_id
     && isManagedUnboundSelectionRejection(event, choice.todo_id);
+  const unselected = event?.selection_required === undefined && event?.turn_instance_id === undefined;
+  const cadenceReservedSelection = completed && choice?.host_invoked === true
+    && basis.selection_quota_exhausted !== true && basis.selection_quota_recovery !== true
+    && (event?.error_code === "action_selection_required"
+      || (unselected && event?.error_code === undefined)
+      || rejectedChoice);
   if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
       || typeof prior.started_at !== "string" || typeof prior.first_event_at !== "string"
       || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
@@ -257,9 +263,8 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
       || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
         "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "selection_rejection",
         "turn_instance_id", "replayed", "turn_start_capability_hook_dispatch"].includes(k))
-      || !repeatableTurnStart(event, completed, completed && choice?.host_invoked === true && event.error_code === "action_selection_required"))
+      || !repeatableTurnStart(event, completed, cadenceReservedSelection))
     return false;
-  const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
   if (choice.host_invoked === false) {
     return completed && unselected && Object.keys(choice).length === 2 && event.quota_reset_seconds === undefined
       && event.selection_rejection === undefined
@@ -312,7 +317,7 @@ function selectionRetry(session: JsonObject, request: JsonObject, prior: JsonObj
       || source.origin !== "native_loopx" || source.client_turn_id !== "managed." + instance.slice("managed-session.".length)
       || end === null || start === null || end >= start) return false;
   const original = {...request, turn_instance_id: instance};
-  if (source.response !== undefined) {
+  if (source.response != null) {
     const result = jsonObject(jsonObject(source.response)?.native_loopx);
     const choice = jsonObject(result?.agent_selection), effects = jsonObject(result?.effects);
     const actor = jsonObject(request.actor), choices = jsonObject(request.advancement_choices);
