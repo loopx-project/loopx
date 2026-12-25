@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
@@ -29,6 +30,7 @@ import {
   supportedJournalStatuses,
   type TurnJournalGoalBinding,
 } from "./turn_journal.ts";
+import { MAX_TURN_JOURNAL_BYTES } from "./turn_journal_query.ts";
 
 const SOURCE_ADMISSION_SCHEMA_VERSION =
   "loopx_turn_journal_source_admission_v0";
@@ -439,13 +441,65 @@ function replayReceipt(effectId: string, operationId: string): JsonObject {
   return {ok: true, appended: false, replayed: true, effect_id: effectId, operation_id: operationId};
 }
 
+const JOURNAL_UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+async function readRegularTurnJournal(path: string): Promise<string | null> {
+  let entry;
+  try {
+    entry = await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  if (entry.isSymbolicLink() || !entry.isFile()) {
+    conflict("Turn journal snapshot must be a regular file", "journal_snapshot_invalid");
+  }
+  if (entry.size > MAX_TURN_JOURNAL_BYTES) {
+    conflict("Turn journal snapshot exceeds maximum supported size", "journal_snapshot_invalid");
+  }
+  let handle;
+  try {
+    handle = await open(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP") {
+      conflict("Turn journal snapshot must not be a symlink", "journal_snapshot_invalid");
+    }
+    throw error;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      conflict("Turn journal snapshot must be a regular file", "journal_snapshot_invalid");
+    }
+    if (info.size > MAX_TURN_JOURNAL_BYTES) {
+      conflict("Turn journal snapshot exceeds maximum supported size", "journal_snapshot_invalid");
+    }
+    const raw = await handle.readFile();
+    if (raw.length > MAX_TURN_JOURNAL_BYTES) {
+      conflict("Turn journal snapshot exceeds maximum supported size", "journal_snapshot_invalid");
+    }
+    return JOURNAL_UTF8.decode(raw);
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function confirmTurnJournal(params: JsonObject): Promise<JsonObject> {
   const {path, goalBinding, incomingOperationId, incomingEffectId} = prepareCheckpoint(params);
   if (goalBinding.kind !== "legacy" || params.source_admission !== undefined) {
     throw new EffectRuntimeRequestError("An admitted GoalRef requires its original recovery path");
   }
   return await withFileMutationLock(path, async () => {
-    const prior = parseJsonSource(await readFile(path, "utf8"));
+    const encoded = await readRegularTurnJournal(path);
+    if (encoded === null) {
+      conflict("The requested Turn checkpoint does not exist");
+    }
+    const prior = parseJsonSource(encoded);
     if (operationId(asObject(prior.value), prior.numbers) !== incomingOperationId) {
       conflict("The requested Turn checkpoint is not the current snapshot");
     }
@@ -459,8 +513,8 @@ export async function commitTurnJournal(params: JsonObject): Promise<JsonObject>
   const commit = async (): Promise<JsonObject> =>
     await withFileMutationLock(path, async () => {
       let existing: JsonObject | null = null;
-      try {
-        const encoded = await readFile(path, "utf8");
+      const encoded = await readRegularTurnJournal(path);
+      if (encoded !== null) {
         const previous = parseJsonSource(encoded);
         existing = asObject(previous.value);
         const existingState = requireJournalState(existing, previous.numbers);
@@ -478,8 +532,6 @@ export async function commitTurnJournal(params: JsonObject): Promise<JsonObject>
           return replayReceipt(incomingEffectId, incomingOperationId);
         }
         requireJournalTransition(existing, journal, existingState, incomingState, previous.numbers, numbers);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
       if (existing === null && (
         incomingState.status !== "in_progress" ||

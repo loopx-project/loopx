@@ -28,6 +28,8 @@ import {
   parseTurnJournalGoalBinding,
 } from "./turn_journal.ts";
 
+export const MAX_TURN_JOURNAL_BYTES = 32 * 1024 * 1024;
+
 interface JournalEvidence {
   turn_key: string;
   observed_capabilities: string[] | null;
@@ -208,8 +210,11 @@ function readBoundJournal(
     const path = join(runtimeRoot, "goals", identity.goal_id, "turns", `${digest}.json`);
     const handle = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (!fstatSync(handle).isFile()) return null;
-      const parsed = parseJsonSource(new TextDecoder("utf-8", {fatal: true}).decode(readFileSync(handle)));
+      const info = fstatSync(handle);
+      if (!info.isFile() || info.size > MAX_TURN_JOURNAL_BYTES) return null;
+      const raw = readFileSync(handle);
+      if (raw.length > MAX_TURN_JOURNAL_BYTES) return null;
+      const parsed = parseJsonSource(new TextDecoder("utf-8", {fatal: true}).decode(raw));
       const evidence = evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true);
       return evidence ? {evidence, journal: jsonObject(parsed.value)} : null;
     } finally {
@@ -258,6 +263,9 @@ async function queryTurnJournals(
     try {
       const info = await handle.stat();
       if (!info.isFile()) journalConflict("Turn journal snapshot is not a regular file");
+      if (info.size > MAX_TURN_JOURNAL_BYTES) {
+        journalConflict("Turn journal snapshot exceeds maximum supported size");
+      }
       // Reuse one bounded buffer per scan. The extra byte detects growth.
       // A short positional read leaves readFile's cursor at the start.
       let bytes: Buffer | undefined;
@@ -269,7 +277,11 @@ async function queryTurnJournals(
         if (bytesRead === info.size) bytes = scratch.subarray(0, bytesRead);
       }
       try {
-        const source = candidateSource(bytes ?? await handle.readFile(), identities);
+        const content = bytes ?? await handle.readFile();
+        if (content.length > MAX_TURN_JOURNAL_BYTES) {
+          journalConflict("Turn journal snapshot exceeds maximum supported size");
+        }
+        const source = candidateSource(content, identities);
         if (source === null) continue;
         parsed = parseJsonSource(source);
       } catch (error) {
