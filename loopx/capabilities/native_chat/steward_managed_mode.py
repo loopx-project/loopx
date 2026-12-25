@@ -809,6 +809,8 @@ class ManagedSessionTurn:
             from .managed_goal_continuation import record_check
             clear_steward_monitor_check_hints(self.controller, session_id)
             record_check(self.controller, session_id, "checking" if continue_goal else "paused")
+        if continue_goal and callable(notify := getattr(self.controller, "_steward_monitor_pump_notify", None)):
+            notify()
         return {
             "ok": True,
             "session_id": session_id,
