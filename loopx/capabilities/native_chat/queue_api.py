@@ -5,7 +5,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ...chat.store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
-from ...control_plane.chat_turn_acceptance import queued_chat_input_mutation_allowed_ids
 from ...status_server import is_loopback_host
 from .queued_admission import unbound_input_source_denial
 
@@ -123,16 +122,11 @@ class ChatQueueRequestMixin:
             else:
                 self._session_context(session)
             mutable_source = unbound_input_source_denial(session) is None
-            queued = store.queued_turns(session_id, strict=True, include_reserved=True)
-            mutation_allowed_ids = (
-                queued_chat_input_mutation_allowed_ids(
-                    queued,
-                    str(session.get("active_turn_id") or "") or None,
-                    include_reserved=True,
-                )
-                if mutable_source and queued
-                else set()
+            queued, mutation_allowed_ids = store.queued_turns_with_mutation_allowed(
+                session_id, strict=True, include_reserved=True
             )
+            if not mutable_source:
+                mutation_allowed_ids = set()
             rows: list[dict[str, Any]] = []
             for turn in queued:
                 # Reuse history's exact admission/source checks before truncating;

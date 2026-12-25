@@ -987,7 +987,6 @@ function AgentConversations({
         activeTurnRef.current = null;
         setActiveTurn(null);
         setLiveTurn(null);
-        queue.reload();
         manualRefreshRef.current?.(false);
       } catch {
         if (streamController.signal.aborted) return;

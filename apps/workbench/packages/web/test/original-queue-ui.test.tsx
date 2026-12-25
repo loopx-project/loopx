@@ -718,6 +718,9 @@ test('queue mutation errors show localized copy without exposing snake_case code
     assert.doesNotMatch(formatted, /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/);
     assert.ok(!formatted.includes(code), `must not expose raw code ${code}`);
   }
+  // Prototype keys must never resolve through `in` or throw inside `t(...)`.
+  assert.equal(formatQueueMutationError(new OriginalQueueMutationError('constructor', 409, 'toString')), 'constructor');
+  assert.equal(formatQueueMutationError(new OriginalQueueMutationError('', 409, '__proto__')), t('loopx.original.queueActionFailed'));
 
   let failOnce = true;
   const env = await mountConversation(ctx, {

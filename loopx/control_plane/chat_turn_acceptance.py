@@ -254,13 +254,17 @@ def _required_bool(payload: object, field: str) -> bool:
     return value
 
 
-def _select_queued_chat_turns(
+def select_queued_chat_turns(
     turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
     include_reserved: bool = False, capacity_at: str | None = None,
+    session_status: str | None = None,
 ) -> tuple[list[str], set[str]]:
     """Project storage observations to the typed queue/Turn owner."""
     raw_result: object = effect_runtime_result("chat.queue.select", {
-        "active_turn_id": active_turn_id, "include_reserved": include_reserved, "capacity_at": capacity_at,
+        "active_turn_id": active_turn_id,
+        "include_reserved": include_reserved,
+        "capacity_at": capacity_at,
+        "session_status": session_status,
         "turns": [{**_queued_turn_base(t), "expires_at": t.get("expires_at")} for t in turns],
     })
     if not isinstance(raw_result, Mapping) or not isinstance(raw_ids := raw_result.get("turn_ids"), list):
@@ -284,10 +288,12 @@ def _select_queued_chat_turns(
 def queued_chat_turn_ids(
     turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
     include_reserved: bool = False, capacity_at: str | None = None,
+    session_status: str | None = None,
 ) -> list[str]:
     """Return ordered selectable queued turn IDs from the typed queue/Turn owner."""
-    turn_ids, _ = _select_queued_chat_turns(
-        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at
+    turn_ids, _ = select_queued_chat_turns(
+        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at,
+        session_status=session_status,
     )
     return turn_ids
 
@@ -295,10 +301,12 @@ def queued_chat_turn_ids(
 def queued_chat_input_mutation_allowed_ids(
     turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
     include_reserved: bool = False, capacity_at: str | None = None,
+    session_status: str | None = None,
 ) -> set[str]:
     """Return queued turn IDs whose source satisfies the TS mutation owner."""
-    _, allowed_ids = _select_queued_chat_turns(
-        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at
+    _, allowed_ids = select_queued_chat_turns(
+        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at,
+        session_status=session_status,
     )
     return allowed_ids
 

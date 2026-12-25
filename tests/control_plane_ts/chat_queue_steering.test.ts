@@ -159,6 +159,48 @@ test("managed owner_instruction web turns allow edit, cancel, and steer while ot
       {action: "reject", error_code: "queue_steering_source_unavailable"},
     );
   }
+
+  // Closed sessions report no mutable queue items.
+  assert.deepEqual(
+    selectQueuedChatTurns({turns: [ownerTurn], include_reserved: true, session_status: "closed"}),
+    {turn_ids: ["queued"], input_mutation_allowed_ids: []},
+  );
+
+  // Strict boolean fail-closed: malformed non-boolean flags are never treated as false/allowed.
+  for (const bad of ["true", 1, null, {}]) {
+    for (const patch of [
+      {loopx_execution: bad},
+      {has_collaboration_request: bad},
+      {has_external_agent_target: bad},
+      {has_acceptance: bad},
+      {loopx_execution: true, is_owner_instruction: bad},
+    ]) {
+      const malformed = {...f.turn, origin: "web", ...patch};
+      assert.deepEqual(
+        selectQueuedChatTurns({turns: [malformed], include_reserved: true}).input_mutation_allowed_ids,
+        [],
+      );
+      assert.deepEqual(
+        planQueuedChatMutation({
+          ...f, turn: malformed,
+          request: {action: "edit", expected_revision: 0, operation_id: "bad-bool", message: "No"},
+        }),
+        {action: "reject", error_code: "queue_mutation_source_unavailable"},
+      );
+    }
+    for (const patch of [
+      {loopx_execution: bad},
+      {has_collaboration_request: bad},
+      {has_external_agent_target: bad},
+      {loopx_execution: true, is_owner_instruction: bad},
+    ]) {
+      const malformed = {...f.turn, origin: "web", ...patch};
+      assert.deepEqual(
+        planQueuedChatSteering({...f, turn: malformed}),
+        {action: "reject", error_code: "queue_steering_source_unavailable"},
+      );
+    }
+  }
 });
 
 test("partial input writes exclude both FIFO and steering; exact retries finish or replay", () => {

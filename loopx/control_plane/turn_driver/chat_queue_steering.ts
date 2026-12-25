@@ -40,20 +40,27 @@ function mutation(value: unknown): JsonObject | null {
   return row;
 }
 
+function isStrictFalseOrUndefined(value: unknown): boolean {
+  return value === undefined || value === false;
+}
+
 function isBlockedLoopxExecution(turn: JsonObject): boolean {
-  return turn.loopx_execution === true && !(turn.origin === "web" && turn.is_owner_instruction === true);
+  if (isStrictFalseOrUndefined(turn.loopx_execution)) return false;
+  if (turn.loopx_execution !== true) return true;
+  return !(turn.origin === "web" && turn.is_owner_instruction === true);
 }
 
 export function isQueuedInputMutationSourceAllowed(turn: JsonObject): boolean {
   return turn.origin === "web" &&
-    turn.has_collaboration_request !== true &&
-    turn.has_external_agent_target !== true &&
+    isStrictFalseOrUndefined(turn.has_collaboration_request) &&
+    isStrictFalseOrUndefined(turn.has_external_agent_target) &&
     !isBlockedLoopxExecution(turn) &&
-    turn.has_acceptance !== true;
+    isStrictFalseOrUndefined(turn.has_acceptance);
 }
 
 export function selectQueuedChatTurns(input: JsonObject): JsonObject {
   if (!Array.isArray(input.turns)) throw new Error("Queue turns must be an array");
+  const sessionClosed = input.session_status === "closed";
   const ids: string[] = [];
   const inputMutationAllowedIds: string[] = [];
   for (const value of input.turns) {
@@ -66,7 +73,7 @@ export function selectQueuedChatTurns(input: JsonObject): JsonObject {
         (input.include_reserved === true || (held?.status !== "pending" && !editing))) {
       const turnId = requireNonEmptyString(turn.turn_id, "turn.turn_id");
       ids.push(turnId);
-      if (isQueuedInputMutationSourceAllowed(turn)) inputMutationAllowedIds.push(turnId);
+      if (!sessionClosed && isQueuedInputMutationSourceAllowed(turn)) inputMutationAllowedIds.push(turnId);
     }
   }
   return {turn_ids: ids, input_mutation_allowed_ids: inputMutationAllowedIds};
@@ -147,8 +154,8 @@ export function planQueuedChatSteering(input: JsonObject): QueueSteeringPlan {
   if (turn.status !== "queued" || session.active_turn_id === turn.turn_id) {
     return reject("queue_turn_already_started");
   }
-  if (!["web", "external"].includes(String(turn.origin)) || turn.has_collaboration_request === true ||
-      turn.has_external_agent_target === true || isBlockedLoopxExecution(turn)) {
+  if (!["web", "external"].includes(String(turn.origin)) || !isStrictFalseOrUndefined(turn.has_collaboration_request) ||
+      !isStrictFalseOrUndefined(turn.has_external_agent_target) || isBlockedLoopxExecution(turn)) {
     return reject("queue_steering_source_unavailable");
   }
   if (session.active_turn_id !== target || !["starting", "running"].includes(String(input.active_status))) {

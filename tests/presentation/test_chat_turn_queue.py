@@ -604,13 +604,57 @@ def test_queue_steering_revoked_scope_and_wrong_turn_leave_original_unchanged(or
     assert store.load_turn(sid, queued) == original and capture.read_bytes() == before
 
 
-def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_owner_stays_blocked(ordinary, monkeypatch):  # noqa: F811
+def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_owner_stays_blocked(ordinary, tmp_path, monkeypatch):  # noqa: F811
+    from pathlib import Path
+    from loopx.chat.store import _atomic_write_json
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture, isolate_sqlite_runtime
+
+    (tmp_path / "provider").mkdir()
+    isolate_sqlite_runtime(tmp_path / "provider", monkeypatch)
+    registry, root, _ = promoted_create_fixture(tmp_path / "goal-source", provider="file")
+    reg_payload = json.loads(Path(registry).read_text(encoding="utf-8"))
+    goal_entry = next(g for g in reg_payload["goals"] if g["id"] == "goal-a")
+    goal_entry.setdefault("coordination", {})["registered_agents"] = ["writer"]
+    goal_entry["goal_instance_id"] = "inst-1"
+    goal_entry["creation_operation_id"] = "create-1"
+    goal_entry["status"] = "active"
+    Path(registry).write_text(json.dumps(reg_payload), encoding="utf-8")
+    workspace = str(Path(goal_entry["repo"]).resolve())
     store, runtime, contexts, request, capture, *_ = ordinary
+    server = next(c.cell_contents for c in request.__closure__ if hasattr(c.cell_contents, "serve_forever"))
+    server.registry_path, runtime.registry_path = registry, registry
+    server.runtime_root_override = str(root)
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
     sid, active, initial_queued, _ = held_queue(ordinary)
+    # Upgrade fixture session JSON to match a real managed_runtime Session binding so
+    # GET /queue, POST /input, and POST /steer exercise full actor/executor/permission verification.
+    from loopx.capabilities.native_chat.steward_managed_mode import managed_session_identity
+    identity = managed_session_identity(runtime, goal_id="goal-a", agent_id="writer", workspace=Path(workspace))
+    managed_session = {
+        **store.load_session(sid),
+        **identity,
+        "session_mode": "managed_runtime",
+        "goal_id": "goal-a",
+        "managed_workspace_path": workspace,
+        "agent_id": "codex",
+        "executor_endpoint_id": "codex",
+        "adapter_kind": "codex_app_server",
+        "managed_permission_mode": "workspace_write",
+    }
+    managed_session.pop("project_context", None)
+    _atomic_write_json(store._session_path(sid), managed_session, preserve_mode=True)
 
-    def owner_req(op: str) -> dict:
-        return {
+    def owner_req(op: str, **overrides) -> dict:
+        actor = {
+            "schema_version": "loopx_managed_session_actor_v0",
+            "goal_id": "goal-a",
+            "goal_instance_id": "inst-1",
+            "session_id": sid,
+            "agent_id": "writer",
+            "workspace_path": "/tmp/ws",
+        }
+        actor.update(overrides.pop("actor_overrides", {}))
+        req = {
             "operation": "native_turn",
             "host": "codex-app-server",
             "work_kind": "owner_instruction",
@@ -619,15 +663,10 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
             "validation_command": None,
             "executor_id": "codex",
             "permission_mode": "workspace_write",
-            "actor": {
-                "schema_version": "loopx_managed_session_actor_v0",
-                "goal_id": "goal-a",
-                "goal_instance_id": "inst-1",
-                "session_id": sid,
-                "agent_id": "writer",
-                "workspace_path": "/tmp/ws",
-            },
+            "actor": actor,
         }
+        req.update(overrides)
+        return req
 
     req_edit = owner_req("edit-1")
     turn_edit, created = store.create_queued_turn(
@@ -657,6 +696,23 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         managed_instruction=req_steer,
     )
 
+    # Drifted owner_instruction bindings must be rejected on steer.
+    drift_cases = [
+        ("drift-inst", "managed.input.drift-inst", owner_req("drift-inst", actor_overrides={"goal_instance_id": "inst-old"})),
+        ("drift-goal", "managed.input.drift-goal", owner_req("drift-goal", actor_overrides={"goal_id": "goal-other"})),
+        ("drift-agent", "managed.input.drift-agent", owner_req("drift-agent", actor_overrides={"agent_id": "other-agent"})),
+        ("drift-sess", "managed.input.drift-sess", owner_req("drift-sess", actor_overrides={"session_id": "other-session"})),
+        ("drift-exec", "managed.input.drift-exec", owner_req("drift-exec", executor_id="claude-code")),
+        ("drift-perm", "managed.input.drift-perm", owner_req("drift-perm", permission_mode="unrestricted_explicit")),
+        ("bad-cid", "plain.input.bad-cid", owner_req("bad-cid")),
+    ]
+    drifted_turns = []
+    for label, client_id, drifted_req in drift_cases:
+        drifted, _ = store.create_queued_turn(
+            sid, client_turn_id=client_id, origin="web", message=f"Drifted {label}", managed_instruction=drifted_req,
+        )
+        drifted_turns.append((label, drifted))
+
     # Non-owner loopx_execution items must remain non-mutable and non-steerable.
     turn_advance, _ = store.create_queued_turn(sid, client_turn_id="auto-advance", origin="web", message="Auto advance.")
     store.update_turn(
@@ -684,6 +740,7 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         turn_edit["turn_id"]: True,
         turn_cancel["turn_id"]: True,
         turn_steer["turn_id"]: True,
+        **{d["turn_id"]: True for _, d in drifted_turns},
         turn_advance["turn_id"]: False,
         turn_scheduled["turn_id"]: False,
         turn_plain_loopx["turn_id"]: False,
@@ -724,12 +781,27 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         })
         assert code == 409 and err["error_code"] == "queue_steering_source_unavailable"
 
-    # Steer owner_instruction succeeds into the active turn.
+    # Drifted owner_instruction bindings are strictly rejected with 409 on steer.
+    for label, drifted in drifted_turns:
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{drifted['turn_id']}/steer", {
+            "target_turn_id": active, "client_ingress_id": f"drift-s-{label}",
+        })
+        assert code == 409 and err["error_code"] == "queue_steering_source_unavailable", (label, code, err)
+
+    # Matching managed_runtime owner_instruction steers cleanly into the active turn.
     code, steered = request(f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer", {
         "target_turn_id": active, "client_ingress_id": "owner-steer-op",
     })
     assert code == 200 and steered["status"] == "delivered"
     assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
+
+    # Closed session reports input_mutation_allowed: False from the TS queue selector.
+    orig_status = store.load_session(sid)["status"]
+    store.update_session(sid, status="closed")
+    code, closed_queue = request(f"/api/chat/sessions/{sid}/queue")
+    assert code == 200
+    assert closed_queue["turns"] and all(row["input_mutation_allowed"] is False for row in closed_queue["turns"])
+    store.update_session(sid, status=orig_status)
 
     # Release the active turn and verify the edited owner_instruction is claimed with new text,
     # while the cancelled and steered owner_instructions are never claimed.

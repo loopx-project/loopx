@@ -22,11 +22,11 @@ def _flush_session_events(host: IngressStoreHostProtocol, session_id: str) -> No
         host.flush_events(session_id, tid)
 
 
-def queued_turns(
+def queued_turns_with_mutation_allowed(
     host: IngressStoreHostProtocol, session_id: str, *, strict: bool = False,
     include_reserved: bool = False, capacity_at: str | None = None,
-) -> list[dict[str, object]]:
-    """List ordered queued Turns persisted and selected by the TypeScript store."""
+) -> tuple[list[dict[str, object]], set[str]]:
+    """List ordered queued Turns and TS-authorized mutable Turn IDs in one call."""
     failed = getattr(host, "_last_read_error_paths", None)
     if isinstance(failed, dict):
         failed.pop(session_id, None)
@@ -38,12 +38,28 @@ def queued_turns(
             setattr(host, "_last_read_error_paths", err_map)
         err_map[session_id] = error_path
 
-    raw = chat_store_transact(
+    payload = chat_store_transact(
         host.root.parent, "queue.list",
         {"session_id": session_id, "strict": strict, "include_reserved": include_reserved, "capacity_at": capacity_at},
         on_error_path=record_error,
-    ).get("turns")
-    return cast(list[dict[str, object]], raw) if isinstance(raw, list) else []
+    )
+    raw = payload.get("turns")
+    turns = cast(list[dict[str, object]], raw) if isinstance(raw, list) else []
+    raw_allowed = payload.get("input_mutation_allowed_ids")
+    if not isinstance(raw_allowed, list) or not all(isinstance(item, str) for item in raw_allowed):
+        raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
+    return turns, set(raw_allowed)
+
+
+def queued_turns(
+    host: IngressStoreHostProtocol, session_id: str, *, strict: bool = False,
+    include_reserved: bool = False, capacity_at: str | None = None,
+) -> list[dict[str, object]]:
+    """List ordered queued Turns persisted and selected by the TypeScript store."""
+    turns, _ = queued_turns_with_mutation_allowed(
+        host, session_id, strict=strict, include_reserved=include_reserved, capacity_at=capacity_at,
+    )
+    return turns
 
 
 def queue_steering_lock(

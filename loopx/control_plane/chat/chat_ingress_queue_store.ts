@@ -57,12 +57,23 @@ import {
 } from "./chat_store_io.ts";
 import { requireNonEmptyString, type SourceNumbers } from "../runtime_decode.ts";
 
+function isOwnerInstruction(turn: JsonObject): boolean {
+  const request = turn.loopx_request;
+  return (
+    isRecord(request) &&
+    request.operation === "native_turn" &&
+    request.work_kind === "owner_instruction"
+  );
+}
+
 function queuedTurnBase(turn: JsonObject): JsonObject {
   return {
     turn_id: turn.turn_id,
     status: turn.status,
     origin: turn.origin ?? null,
-    loopx_execution: turn.loopx_execution ?? false,
+    loopx_execution: Object.hasOwn(turn, "loopx_execution") ? turn.loopx_execution : false,
+    is_owner_instruction: isOwnerInstruction(turn),
+    has_acceptance: Object.hasOwn(turn, "_acceptance"),
     has_collaboration_request: turn.collaboration_request !== null && turn.collaboration_request !== undefined,
     has_external_agent_target: turn.external_agent_target !== null && turn.external_agent_target !== undefined,
     reservation: turn._queue_steering ?? null,
@@ -78,25 +89,30 @@ function sessionProjection(session: JsonObject | null): JsonObject | null {
   };
 }
 
-function selectTurnIdsInProcess(
+function selectQueuedTurnsInProcess(
   turns: readonly JsonObject[],
   activeTurnId: string | null,
-  options: { includeReserved?: boolean; capacityAt?: string | null } = {},
-): Set<string> {
+  options: { includeReserved?: boolean; capacityAt?: string | null; sessionStatus?: string | null } = {},
+): { turnIds: Set<string>; inputMutationAllowedIds: Set<string> } {
   const result = selectQueuedChatTurns({
     active_turn_id: activeTurnId,
     include_reserved: options.includeReserved === true,
     capacity_at: options.capacityAt ?? null,
-    turns: turns.map((t) => ({
-      turn_id: t.turn_id,
-      status: t.status,
-      expires_at: t.expires_at ?? null,
-      reservation: t._queue_steering ?? null,
-      mutation: t._queue_mutation ?? null,
-    })),
+    session_status: options.sessionStatus ?? null,
+    turns: turns.map((t) => ({ ...queuedTurnBase(t), expires_at: t.expires_at ?? null })),
   });
-  const ids = Array.isArray(result.turn_ids) ? result.turn_ids : [];
-  return new Set(ids.filter((id): id is string => typeof id === "string"));
+  const rawIds = result.turn_ids;
+  if (!Array.isArray(rawIds) || !rawIds.every((id): id is string => typeof id === "string")) {
+    throwChatValueError("chat queue selection result has invalid turn_ids");
+  }
+  const rawAllowed = result.input_mutation_allowed_ids;
+  if (!Array.isArray(rawAllowed) || !rawAllowed.every((id): id is string => typeof id === "string")) {
+    throwChatValueError("chat queue selection result has invalid input_mutation_allowed_ids");
+  }
+  return {
+    turnIds: new Set(rawIds),
+    inputMutationAllowedIds: new Set(rawAllowed),
+  };
 }
 
 async function listQueuedTurnRows(
@@ -182,12 +198,13 @@ async function queuedTurnsUnlocked(
   paths: ChatStorePaths,
   sessionId: string,
   options: { strict?: boolean; includeReserved?: boolean; capacityAt?: string | null } = {},
-): Promise<{ rows: JsonObject[]; numbers: SourceNumbers }> {
+): Promise<{ rows: JsonObject[]; inputMutationAllowedIds: string[]; numbers: SourceNumbers }> {
   const session = await loadSessionFromPath(sessionPath(paths, sessionId), paths);
   if (session === null) {
     throwChatKeyError("chat session was not found");
   }
   const activeTurnId = String(session.active_turn_id ?? "");
+  const sessionStatus = typeof session.status === "string" ? session.status : null;
   const { rows, numbers } = await listQueuedTurnRows(paths, sessionId, activeTurnId, options.strict === true);
   if (
     rows.length === 0 &&
@@ -195,29 +212,34 @@ async function queuedTurnsUnlocked(
     !options.includeReserved &&
     (options.capacityAt === null || options.capacityAt === undefined)
   ) {
-    return { rows: [], numbers };
+    return { rows: [], inputMutationAllowedIds: [], numbers };
   }
-  const selected = selectTurnIdsInProcess(rows, activeTurnId, {
+  const { turnIds, inputMutationAllowedIds } = selectQueuedTurnsInProcess(rows, activeTurnId, {
     includeReserved: options.includeReserved,
     capacityAt: options.capacityAt,
+    sessionStatus,
   });
   const orderRank = queueOrderRank(session);
+  const ordered = rows
+    .filter((row) => typeof row.turn_id === "string" && turnIds.has(row.turn_id))
+    .sort((a, b) => {
+      const ta = String(a.turn_id ?? "");
+      const tb = String(b.turn_id ?? "");
+      const ra = orderRank.get(ta);
+      const rb = orderRank.get(tb);
+      const ga = ra !== undefined ? 0 : 1;
+      const gb = rb !== undefined ? 0 : 1;
+      if (ga !== gb) return ga - gb;
+      if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
+      const cmp = compareChronology(a.created_at, b.created_at);
+      if (cmp !== 0) return cmp;
+      return ta < tb ? -1 : ta > tb ? 1 : 0;
+    });
   return {
-    rows: rows
-      .filter((row) => typeof row.turn_id === "string" && selected.has(row.turn_id))
-      .sort((a, b) => {
-        const ta = String(a.turn_id ?? "");
-        const tb = String(b.turn_id ?? "");
-        const ra = orderRank.get(ta);
-        const rb = orderRank.get(tb);
-        const ga = ra !== undefined ? 0 : 1;
-        const gb = rb !== undefined ? 0 : 1;
-        if (ga !== gb) return ga - gb;
-        if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
-        const cmp = compareChronology(a.created_at, b.created_at);
-        if (cmp !== 0) return cmp;
-        return ta < tb ? -1 : ta > tb ? 1 : 0;
-      }),
+    rows: ordered,
+    inputMutationAllowedIds: ordered
+      .map((row) => row.turn_id)
+      .filter((id): id is string => typeof id === "string" && inputMutationAllowedIds.has(id)),
     numbers,
   };
 }
@@ -225,12 +247,15 @@ async function queuedTurnsUnlocked(
 export async function queuedTurns(params: JsonObject): Promise<JsonObject> {
   const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
-  const { rows, numbers } = await queuedTurnsUnlocked(paths, sessionId, {
+  const { rows, inputMutationAllowedIds, numbers } = await queuedTurnsUnlocked(paths, sessionId, {
     strict: params.strict === true,
     includeReserved: params.include_reserved === true,
     capacityAt: typeof params.capacity_at === "string" ? params.capacity_at : null,
   });
-  const out: JsonObject = { turns: rows };
+  const out: JsonObject = {
+    turns: rows,
+    input_mutation_allowed_ids: inputMutationAllowedIds,
+  };
   return {
     ...out,
     source_number_tokens: collectOutputNumberTokens(out, numbers),
@@ -465,7 +490,6 @@ export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject>
       let turn = turnParsed.value;
       const turnInput: JsonObject = {
         ...queuedTurnBase(turn),
-        has_acceptance: Object.hasOwn(turn, "_acceptance"),
         input_revision: turn.input_revision ?? 0,
         operations: turn._queue_operations ?? [],
       };
@@ -979,12 +1003,13 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
       );
       let queuedCount = 0;
       if (filteredCandidates.length > 0) {
-        const selected = selectTurnIdsInProcess(filteredCandidates, activeTurnId, {
+        const { turnIds } = selectQueuedTurnsInProcess(filteredCandidates, activeTurnId, {
           includeReserved: true,
           capacityAt: nowIso,
+          sessionStatus: typeof session.status === "string" ? session.status : null,
         });
         queuedCount = filteredCandidates.filter(
-          (row) => typeof row.turn_id === "string" && selected.has(row.turn_id),
+          (row) => typeof row.turn_id === "string" && turnIds.has(row.turn_id),
         ).length;
       }
       if (queuedCount >= maxPending) {

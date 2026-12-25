@@ -28,14 +28,17 @@ const QUEUE_ERROR_KEYS = {
 
 const SNAKE_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
 
+const SUPPORTS_FIELD_SIZING =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+
 export function formatQueueMutationError(cause: unknown): string {
   if (cause instanceof OriginalQueueMutationError) {
     const rawCode = cause.errorCode?.trim();
     const rawMessage = cause.message.trim();
-    if (rawCode && rawCode in QUEUE_ERROR_KEYS) {
+    if (rawCode && Object.hasOwn(QUEUE_ERROR_KEYS, rawCode)) {
       return t(QUEUE_ERROR_KEYS[rawCode as keyof typeof QUEUE_ERROR_KEYS]);
     }
-    if (rawMessage && rawMessage in QUEUE_ERROR_KEYS) {
+    if (rawMessage && Object.hasOwn(QUEUE_ERROR_KEYS, rawMessage)) {
       return t(QUEUE_ERROR_KEYS[rawMessage as keyof typeof QUEUE_ERROR_KEYS]);
     }
     if (rawMessage && !SNAKE_CODE_RE.test(rawMessage)) return rawMessage;
@@ -43,7 +46,7 @@ export function formatQueueMutationError(cause: unknown): string {
   }
   if (cause instanceof Error) {
     const rawMessage = cause.message.trim();
-    if (rawMessage && rawMessage in QUEUE_ERROR_KEYS) {
+    if (rawMessage && Object.hasOwn(QUEUE_ERROR_KEYS, rawMessage)) {
       return t(QUEUE_ERROR_KEYS[rawMessage as keyof typeof QUEUE_ERROR_KEYS]);
     }
     if (rawMessage && !SNAKE_CODE_RE.test(rawMessage)) return rawMessage;
@@ -296,6 +299,7 @@ export function OriginalQueueTray({
   const [editingTurn, setEditingTurn] = useState<OriginalQueuedTurn | null>(null);
   const [loadError, setLoadError] = useState(false);
   const inputRead = useRef<AbortController>();
+  const editInputRef = useRef<HTMLTextAreaElement>(null);
   const latestTurns = useRef(turns);
   latestTurns.current = turns;
   const cancelEdit = () => { inputRead.current?.abort(); setEditingId(null); setEditingTurn(null); setLoadError(false); };
@@ -315,8 +319,18 @@ export function OriginalQueueTray({
 
   useEffect(() => {
     if (turns.length <= 1) setOpen(false);
-    if (editingId && !turns.some(turn => turn.turnId === editingId)) cancelEdit();
+    if (editingId) {
+      const current = turns.find(turn => turn.turnId === editingId);
+      if (!current || !current.inputMutationAllowed) cancelEdit();
+    }
   }, [turns, editingId]);
+
+  useLayoutEffect(() => {
+    const el = editInputRef.current;
+    if (!el || SUPPORTS_FIELD_SIZING) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }, [editingId, draft, expanded]);
 
   if (!turns.length) return error ? <p role="alert" className="goal-failure original-queue-error">{error}</p> : null;
 
@@ -392,7 +406,7 @@ export function OriginalQueueTray({
           )}
           <span className="queue-badge">{t('composer.queue')}</span>
           {editing
-            ? <textarea className="queue-edit-input" data-queue-edit-input="true"
+            ? <textarea ref={editInputRef} className="queue-edit-input" data-queue-edit-input="true"
                 rows={2}
                 aria-label={t('composer.edit')} value={draft} autoFocus
                 readOnly={!editingTurn || saving} aria-busy={!editingTurn && !loadError}
