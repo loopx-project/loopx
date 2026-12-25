@@ -162,6 +162,70 @@ def _allows_contract_correction(
     return allow_completion or not (isinstance(kind, str) and kind.strip() == "validated_completion")
 
 
+def _maybe_repair_periodic_report_editorial_response(
+    *,
+    response: Mapping[str, object],
+    expected_turn_key: str,
+    prevalidate_candidate: Callable[[Mapping[str, object]], None],
+    repair_call: Callable[[str], Mapping[str, object]],
+    recheck_current: Callable[[], None],
+) -> Mapping[str, object]:
+    """Pre-validate report editorial_response in memory and allow at most one read-only repair.
+
+    Non-editorial authority/window ValueErrors propagate immediately without invoking the model.
+    If the single repair attempt still fails validation or breaks turn identity, return the
+    original response so freeze_private_report persists it as counterevidence and fails closed.
+    """
+    from ...control_plane.turn_driver.host_candidate import parse_model_json
+    from ..periodic_report.pending_intent import EditorialResponseValidationError
+
+    initial_candidate = parse_model_json(str(response.get("message") or ""))
+    if (
+        not isinstance(initial_candidate, Mapping)
+        or initial_candidate.get("result_kind") not in {"validated_progress", "validated_completion"}
+        or not _allows_contract_correction(
+            initial_candidate,
+            expected_turn_key=expected_turn_key,
+            allow_completion=True,
+        )
+    ):
+        return response
+    try:
+        prevalidate_candidate(initial_candidate)
+        return response
+    except EditorialResponseValidationError as exc:
+        editorial_error = str(exc)
+    repair_prompt = (
+        "Your previous periodic-report editorial_response failed schema/content validation: "
+        f"{editorial_error}. "
+        "Do NOT call any tools, do NOT perform new work or edits, and do NOT invent facts. "
+        "Return the COMPLETE Turn result JSON object (preserving result_kind, turn_key, "
+        "request_digest, and all other valid fields) with ONLY the rejected editorial_response "
+        "violation corrected using facts already verified in this turn."
+    )
+    repaired = repair_call(repair_prompt)
+    recheck_current()
+    try:
+        repaired_kind = _remediation_raw_reply_matches_turn(
+            str(repaired.get("message") or ""),
+            expected_turn_key=expected_turn_key,
+            allow_completion=True,
+        )
+    except InvalidCorrectionFormat:
+        return response
+    repaired_candidate = parse_model_json(str(repaired.get("message") or ""))
+    if (
+        repaired_kind not in {"validated_progress", "validated_completion"}
+        or not isinstance(repaired_candidate, Mapping)
+    ):
+        return response
+    try:
+        prevalidate_candidate(repaired_candidate)
+    except EditorialResponseValidationError:
+        return response
+    return repaired
+
+
 def _finalize_candidate_and_build_result(
     host: StewardTurnHostProtocol,
     *,
@@ -925,6 +989,42 @@ def execute_steward_turn(
         current(None, allow_settled_self_release=not report_work)
         if task_validation and task_validation.observing_undeclared_task:
             task_validation.recheck_observation()
+        if (
+            report_work
+            and not dispatch_governance
+            and reports is not None
+            and isinstance(adapter, CodexAppServerAdapter)
+            and not adapter.uses_oar_backend
+        ):
+            prevalidate_fn = getattr(reports, "prevalidate", None)
+            if callable(prevalidate_fn):
+                def _prevalidate_report_candidate(candidate_payload: Mapping[str, object]) -> None:
+                    observed = host._observe(actor)
+                    with host.controller.lock, host._report_fence(request):
+                        current(observed)
+                        prevalidate_fn(request, candidate_payload)
+
+                def _run_editorial_repair(repair_prompt: str) -> Mapping[str, object]:
+                    guard_owner._launch_guard = launch
+                    try:
+                        return as_mapping(
+                            adapter.start_native_task_turn(
+                                repair_prompt,
+                                cast(Callable[[str, dict[str, object]], None] | None, invocation_sink),
+                                observation_policy(),
+                                **usage_callback,
+                            )
+                        )
+                    finally:
+                        guard_owner._launch_guard = previous_guard
+
+                response = _maybe_repair_periodic_report_editorial_response(
+                    response=response,
+                    expected_turn_key=str(native_request.get("turn_key") or ""),
+                    prevalidate_candidate=_prevalidate_report_candidate,
+                    repair_call=_run_editorial_repair,
+                    recheck_current=lambda: current(None, allow_settled_self_release=False),
+                )
         built, may_correct = _finalize_candidate_and_build_result(
             host,
             native_request=native_request,

@@ -17,8 +17,10 @@ from ...file_lock import exclusive_file_lock
 from ...registry import atomic_write_json
 from .cadence_journal import cadence_intent, missed_cadence_bounds, read_cadence_journal, validate_cadence_window
 from .pending_intent import (
+    EditorialResponseValidationError,
     _attempt_dir, _build_authored_source, _build_editorial_request,
     _canonical_digest, _load_editorial_response,
+    validate_editorial_response_payload,
 )
 
 
@@ -293,6 +295,51 @@ def _report_sources(authored: dict[str, Any], request: dict[str, Any],
             "content_kind": "coverage", "visibility": "supporting",
         }]}]))
     return sources
+
+
+def prevalidate_private_report(
+    *,
+    root: Path,
+    window: dict[str, Any],
+    response: Mapping[str, Any],
+    require_current_window: bool = False,
+) -> None:
+    """Validate an editorial response in memory without writing attempt artifacts to disk."""
+    from .adapters import build_periodic_report_document
+    from .post_writeback_hook import evaluate_periodic_report_trigger_evaluation_intent
+    from ...presentation.renderers.periodic_report_markdown import render_periodic_report_markdown
+    from ...presentation.renderers.periodic_report_html import render_periodic_report_html
+
+    folder = attempt_directory(root, window)
+    with exclusive_file_lock(folder / "generation.lock", operation="prevalidate_private_report"):
+        if require_current_window:
+            journal = read_cadence_journal(runtime_root=root, goal_id=window["goal_id"])
+            if not journal or journal["window"] != window or journal.get("retirement"):
+                raise ValueError("the original report is no longer the active window")
+        request = _read(folder / "editorial-request.json")
+        _verify_source_facts(request, _read(folder / "source.json"))
+        response_path = folder / "editorial-response.json"
+        if response_path.exists() and _read(response_path) != response:
+            raise ValueError("a report window already has a different authored response")
+        authored = validate_editorial_response_payload(request=request, response=response)
+        generated_at = datetime.now(timezone.utc).isoformat()
+        try:
+            sources = _report_sources(authored, request, generated_at)
+            document = build_periodic_report_document(
+                title=authored["title"],
+                generated_at=generated_at,
+                period_window={"start_at": window["start_at"], "end_at": window["due_at"]},
+                profile=window["profile_ref"],
+                sources=sources,
+                editorial=authored["editorial"],
+                trigger_receipt=evaluate_periodic_report_trigger_evaluation_intent(cadence_intent(window)),
+            )
+            render_periodic_report_markdown(document)
+            render_periodic_report_html(document)
+        except EditorialResponseValidationError:
+            raise
+        except ValueError as exc:
+            raise EditorialResponseValidationError(str(exc)) from exc
 
 
 def freeze_private_report(*, root: Path, window: dict[str, Any], response: dict[str, Any],

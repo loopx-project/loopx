@@ -23,10 +23,12 @@ from ..periodic_report.cadence import report_cadence_next_due_at
 from ..periodic_report.cadence_journal import admit_cadence_window, cadence_intent, read_cadence_journal
 from ..periodic_report.goal_configuration import configuration_summary, normalize_configuration
 from ..periodic_report.machine_defaults import resolve_active_goal_periodic_report_subscription
+from ..periodic_report.pending_intent import EditorialResponseValidationError
 from ..periodic_report.private_generation import (
     attempt_directory,
     freeze_private_report,
     prepare_private_report,
+    prevalidate_private_report,
     report_prompt,
 )
 from .steward_commands import native_command, native_goal_source
@@ -483,6 +485,17 @@ class _StewardReportsBase:
         if len(rows) != 1 or rows[0]["status"] != "open":
             return None, False
         return self._submit(owner_key, actor, window, rows[0])
+
+    def prevalidate(self, request: Mapping[str, object], candidate: Mapping[str, object]) -> None:
+        _, owner_key = report_service(self.controller, as_mapping(request["actor"]))
+        _, window = self.current_window(owner_key)
+        if not window or window["window_id"] != request["report_window_id"]:
+            raise ValueError("the original report was paused, cancelled or changed")
+        response = candidate.get("editorial_response")
+        if not isinstance(response, dict):
+            raise EditorialResponseValidationError("the original reporting Agent returned no editorial response")
+        root = self.goal_runtime_root(str(window["goal_id"]))
+        prevalidate_private_report(root=root, window=window, response=response, require_current_window=True)
 
     def freeze(self, request: Mapping[str, object], candidate: dict[str, object]) -> dict[str, object]:
         _, owner_key = report_service(self.controller, as_mapping(request["actor"]))

@@ -67,6 +67,12 @@ def _lazy(name: str) -> Any:
 CONSUMPTION_RECEIPT_SCHEMA = "periodic_report_intent_consumption_receipt_v0"
 EDITORIAL_REQUEST_SCHEMA = "periodic_report_editorial_request_v0"
 EDITORIAL_RESPONSE_SCHEMA = "periodic_report_editorial_response_v0"
+
+
+class EditorialResponseValidationError(ValueError):
+    """Raised when a model-authored periodic-report editorial payload violates contract rules."""
+
+
 _DISPATCH_RE = re.compile(r"^pwh_[0-9a-f]{64}\.json$")
 _CHINESE_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _ANALYSIS_SECTION_CONTRACT = (
@@ -820,30 +826,47 @@ def _load_editorial_response(
         response = json.loads(response_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError("periodic-report editorial response is unreadable") from exc
+    return validate_editorial_response_payload(request=request, response=response)
+
+
+def validate_editorial_response_payload(
+    *, request: Mapping[str, Any], response: Any
+) -> dict[str, Any]:
     if not isinstance(response, Mapping):
-        raise ValueError("periodic-report editorial response must be an object")
-    _lazy("_reject_raw_keys")(response, "periodic-report editorial response")
+        raise EditorialResponseValidationError(
+            "periodic-report editorial response must be an object"
+        )
+    try:
+        _lazy("_reject_raw_keys")(response, "periodic-report editorial response")
+    except ValueError as exc:
+        raise EditorialResponseValidationError(str(exc)) from exc
     if (
         response.get("schema_version") != EDITORIAL_RESPONSE_SCHEMA
         or response.get("request_digest") != request.get("request_digest")
         or response.get("language") != "zh-CN"
     ):
-        raise ValueError("periodic-report editorial response identity is invalid")
+        raise EditorialResponseValidationError(
+            "periodic-report editorial response identity is invalid"
+        )
     title = " ".join(str(response.get("title") or "").split())
     if not title or _chinese_density(title) < 0.45:
-        raise ValueError("periodic-report editorial title must be Chinese-first")
+        raise EditorialResponseValidationError(
+            "periodic-report editorial title must be Chinese-first"
+        )
     work_window = request.get("actual_work_window")
     if not isinstance(work_window, Mapping):
         raise ValueError("periodic-report actual work window is missing")
     expected_period_label = str(work_window.get("period_label") or "")
     supplied_period_label = str(response.get("period_label") or "")
     if supplied_period_label and supplied_period_label != expected_period_label:
-        raise ValueError(
+        raise EditorialResponseValidationError(
             "periodic-report editorial period_label must match the actual work window"
         )
     raw_sections = response.get("sections")
     if not isinstance(raw_sections, list):
-        raise ValueError("periodic-report editorial sections must be a list")
+        raise EditorialResponseValidationError(
+            "periodic-report editorial sections must be a list"
+        )
     expected_ids = [item[0] for item in _ANALYSIS_SECTION_CONTRACT]
     section_ids = [
         str(section.get("section_id") or "")
@@ -851,7 +874,7 @@ def _load_editorial_response(
         if isinstance(section, Mapping)
     ]
     if section_ids != expected_ids or len(raw_sections) != len(expected_ids):
-        raise ValueError(
+        raise EditorialResponseValidationError(
             "periodic-report editorial sections must follow the overview-to-depth contract"
         )
     allowed_refs = {
@@ -866,36 +889,40 @@ def _load_editorial_response(
         zip(_ANALYSIS_SECTION_CONTRACT, raw_sections, strict=True), start=1
     ):
         if not isinstance(raw_section, Mapping):
-            raise ValueError("periodic-report editorial section is invalid")
+            raise EditorialResponseValidationError(
+                "periodic-report editorial section is invalid"
+            )
         section_title = " ".join(str(raw_section.get("title") or "").split())
         if section_title != expected_title:
-            raise ValueError(
+            raise EditorialResponseValidationError(
                 f"periodic-report editorial section {section_id} title is invalid"
             )
         raw_items = raw_section.get("items")
         if not isinstance(raw_items, list) or not raw_items:
-            raise ValueError(
+            raise EditorialResponseValidationError(
                 f"periodic-report editorial section {section_id} must not be empty"
             )
         normalized_items: list[dict[str, Any]] = []
         for index, raw_item in enumerate(raw_items):
             if not isinstance(raw_item, Mapping):
-                raise ValueError("periodic-report editorial item is invalid")
+                raise EditorialResponseValidationError(
+                    "periodic-report editorial item is invalid"
+                )
             item = dict(raw_item)
             if item.get("item_id") is not None:
-                raise ValueError(
+                raise EditorialResponseValidationError(
                     "periodic-report editorial item_id is assigned by the consumer"
                 )
             if (
                 item.get("value_rank") is not None
                 or item.get("content_kind") is not None
             ):
-                raise ValueError(
+                raise EditorialResponseValidationError(
                     "periodic-report editorial ordering and semantics are assigned by the consumer"
                 )
             source_ref = str(item.get("source_ref") or "")
             if source_ref not in allowed_refs:
-                raise ValueError(
+                raise EditorialResponseValidationError(
                     "periodic-report editorial item must reference a supplied fact"
                 )
             item["item_id"] = f"{section_id}_{index + 1}"
@@ -907,7 +934,7 @@ def _load_editorial_response(
             if section_id == "causal_analysis":
                 details = item.get("details")
                 if not isinstance(details, list) or len(details) < 2:
-                    raise ValueError(
+                    raise EditorialResponseValidationError(
                         "causal analysis items require at least two evidence/boundary details"
                     )
             normalized_items.append(item)
@@ -921,12 +948,14 @@ def _load_editorial_response(
             }
         )
     if item_total < 6 or _chinese_density(" ".join(narrative_text)) < 0.45:
-        raise ValueError(
+        raise EditorialResponseValidationError(
             "periodic-report editorial response must contain a substantive Chinese narrative"
         )
     highlights = response.get("highlights")
     if not isinstance(highlights, list) or not 2 <= len(highlights) <= 4:
-        raise ValueError("periodic-report editorial response requires 2-4 highlights")
+        raise EditorialResponseValidationError(
+            "periodic-report editorial response requires 2-4 highlights"
+        )
     highlight_text = " ".join(
         f"{highlight.get('value', '')} {highlight.get('label', '')} "
         f"{highlight.get('detail', '')}"
@@ -934,7 +963,9 @@ def _load_editorial_response(
         if isinstance(highlight, Mapping)
     )
     if _chinese_density(highlight_text) < 0.45:
-        raise ValueError("periodic-report editorial highlights must be Chinese-first")
+        raise EditorialResponseValidationError(
+            "periodic-report editorial highlights must be Chinese-first"
+        )
     return {
         "title": title,
         "editorial": {
