@@ -46,6 +46,7 @@ export function LoopxGoalGroup({
   onOpenSection,
   prefetchedTree,
   onLiveTreeResolved,
+  writable = true,
   ownerView = false,
   goalCaps,
   onActivateUncertain,
@@ -65,6 +66,8 @@ export function LoopxGoalGroup({
   prefetchedTree?: AcceptanceTreeView | null;
   /** Reports live `AcceptanceTreeView` readback so parent desktop dock open-state stays synchronized. */
   onLiveTreeResolved?: (goalId: string, tree: AcceptanceTreeView | null) => void;
+  /** False for read-only link sessions; hides AcceptanceTree owner-gate and run-tree write buttons. */
+  writable?: boolean;
   /** True only for a permanent local-owner session. */
   ownerView?: boolean;
   /** Daemon-reported Goal agent capabilities. */
@@ -83,8 +86,9 @@ export function LoopxGoalGroup({
   const [treeRunning, setTreeRunning] = useState(false);
   const [gateError, setGateError] = useState('');
   const gateFlight = useRef(false);
-  const goalIdRef = useRef(goalId);
-  goalIdRef.current = goalId;
+  const scope = `${token ?? ''}\0${thread.id}\0${goalId}`;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   const onLiveTreeResolvedRef = useRef(onLiveTreeResolved);
   onLiveTreeResolvedRef.current = onLiveTreeResolved;
   const [activating, setActivating] = useState(false);
@@ -103,9 +107,12 @@ export function LoopxGoalGroup({
   const hasParentNativeTree = Boolean(parentContract?.acceptanceTree);
 
   useEffect(() => {
+    gateFlight.current = false;
+    setGateBusy(false);
+    setTreeRunning(false);
     setGateError('');
     setLiveTree(null);
-  }, [goalId]);
+  }, [scope]);
 
   useEffect(() => {
     if (!goalId || !prefetchedTree) return;
@@ -155,9 +162,10 @@ export function LoopxGoalGroup({
     let active = true;
     const controller = new AbortController();
     const targetGoalId = goalId;
+    const targetScope = scopeRef.current;
     void readAcceptance(token, targetGoalId, controller.signal)
       .then(readback => {
-        if (!active || controller.signal.aborted || goalIdRef.current !== targetGoalId) return;
+        if (!active || controller.signal.aborted || scopeRef.current !== targetScope) return;
         const fallbackView = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
         setLiveTree(prev =>
           mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fallbackView, {
@@ -172,7 +180,7 @@ export function LoopxGoalGroup({
       active = false;
       controller.abort();
     };
-  }, [token, goalId, info?.missing, bound, needsRead, revision]);
+  }, [token, goalId, info?.missing, bound, needsRead, revision, scope]);
 
   const wasRunning = useRef({ id: thread.id, running: thread.status === 'running' });
   useEffect(() => {
@@ -195,7 +203,7 @@ export function LoopxGoalGroup({
   const hint = selectGoalSummary(title, [goal?.latestOutcome, state?.summary, attention?.topTodo?.text, attention?.nextAction]);
   const progress = goalTodoProgress(state, attention);
   const cardTree = reconcileOverviewAcceptanceTree(info.goalId, parentTree, parentNativeRevision, liveTree);
-  const writable = Boolean(token) && goal?.activationState !== 'stopped';
+  const canWriteAcceptance = Boolean(writable && token && goal?.activationState !== 'stopped' && goal?.activationState !== 'archived');
   const changed = () => { setRevision((value) => value + 1); onChanged(); };
   const upgrade = info.missing
     ? null
@@ -203,20 +211,30 @@ export function LoopxGoalGroup({
   const activateBusy = thread.status === 'running' || activating;
 
   const handleOwnerGate = async (decision: 'approve' | 'reject') => {
-    if (gateFlight.current || !writable || !cardTree?.pendingOwnerGate) return;
+    if (gateFlight.current || !canWriteAcceptance || !cardTree?.pendingOwnerGate || !token) return;
     const targetGoalId = info.goalId;
+    const targetScope = scopeRef.current;
     const expectedGateId = cardTree.pendingOwnerGate.gateId;
     gateFlight.current = true;
     setGateBusy(true);
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
+      if (scopeRef.current !== targetScope) return;
       const liveGateId = readback.contract?.acceptanceTree?.pendingOwnerGate?.gateId ?? null;
       if (liveGateId !== expectedGateId) {
+        if (readback.contract?.acceptanceTree) {
+          setLiveTree(prev =>
+            mergeOverviewLiveTreeSnapshot(prev, targetGoalId, readback.contract!.acceptanceTree!, {
+              floorRevision: parentNativeRevisionRef.current,
+            }),
+          );
+          onLiveTreeResolvedRef.current?.(targetGoalId, readback.contract.acceptanceTree);
+        }
         throw new Error('stale_owner_gate');
       }
       const resolved = await resolveTreeOwnerGate(token, targetGoalId, decision, readback.providerRevision);
-      if (goalIdRef.current !== targetGoalId) return;
+      if (scopeRef.current !== targetScope) return;
       const nextTree = resolved.contract?.acceptanceTree ?? null;
       if (nextTree) {
         setLiveTree(prev =>
@@ -228,23 +246,27 @@ export function LoopxGoalGroup({
       }
       changed();
     } catch {
-      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+      if (scopeRef.current === targetScope) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
-      gateFlight.current = false;
-      setGateBusy(false);
+      if (scopeRef.current === targetScope) {
+        gateFlight.current = false;
+        setGateBusy(false);
+      }
     }
   };
 
   const handleRunTree = async () => {
-    if (gateFlight.current || !writable || !cardTree) return;
+    if (gateFlight.current || !canWriteAcceptance || !cardTree || !token) return;
     const targetGoalId = info.goalId;
+    const targetScope = scopeRef.current;
     gateFlight.current = true;
     setTreeRunning(true);
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
+      if (scopeRef.current !== targetScope) return;
       const ran = await runGoalAcceptanceTree(token, targetGoalId, readback.providerRevision, { run_mounted_packs: true });
-      if (goalIdRef.current !== targetGoalId) return;
+      if (scopeRef.current !== targetScope) return;
       const nextTree = ran.contract?.acceptanceTree ?? null;
       if (nextTree) {
         setLiveTree(prev =>
@@ -256,10 +278,12 @@ export function LoopxGoalGroup({
       }
       changed();
     } catch {
-      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+      if (scopeRef.current === targetScope) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
-      gateFlight.current = false;
-      setTreeRunning(false);
+      if (scopeRef.current === targetScope) {
+        gateFlight.current = false;
+        setTreeRunning(false);
+      }
     }
   };
 
@@ -341,7 +365,7 @@ export function LoopxGoalGroup({
               <AcceptanceTreeAdaptiveCard
                 tree={cardTree}
                 compact
-                writable={writable}
+                writable={canWriteAcceptance}
                 busy={gateBusy || treeRunning}
                 onResolveOwnerGate={handleOwnerGate}
                 onRunTree={handleRunTree}

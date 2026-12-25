@@ -2387,7 +2387,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   }, []);
   useEffect(() => {
     setLiveGoalTreeByGoalId(new Map());
-  }, [api, hostId]);
+  }, [api, hostId, token]);
   const selectedBoundGoalId =
     !onSteward && !onPage && api && !api.demo && selected?.loopxInfo && !selected.loopxInfo.missing
       ? selected.loopxInfo.goalId
@@ -4531,7 +4531,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       onViewAll={(section, returnToPreview = true) => setOverviewDetail({ api, threadId: selected.id, section, returnToPreview })}
       api={api} threadId={selected.id} updatedAt={selected.updatedAt} active={selected.status === 'running'}
       team={overviewTeam} agents={agents} plan={topPlan} roots={threadRoots}
-      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} ownerView={ownerView} goalCaps={goalCaps} onActivateUncertain={text => setErrorState({ text, thread: selected.id })} detailOpen={activeGoalPanel?.threadId === selected.id && activeGoalPanel.goalId === selected.loopxInfo.goalId} prefetchedTree={liveGoalTreeByGoalId.has(selected.loopxInfo.goalId) ? (liveGoalTreeByGoalId.get(selected.loopxInfo.goalId) ?? null) : undefined} onLiveTreeResolved={recordLiveGoalTree} onOpenSection={(section) => {
+      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} ownerView={ownerView} writable={!readOnlySession} goalCaps={goalCaps} onActivateUncertain={text => setErrorState({ text, thread: selected.id })} detailOpen={activeGoalPanel?.threadId === selected.id && activeGoalPanel.goalId === selected.loopxInfo.goalId} prefetchedTree={liveGoalTreeByGoalId.has(selected.loopxInfo.goalId) ? (liveGoalTreeByGoalId.get(selected.loopxInfo.goalId) ?? null) : undefined} onLiveTreeResolved={recordLiveGoalTree} onOpenSection={(section) => {
         if (!persistent) close();
         toggleGoalPanel({ threadId: selected.id, goalId: selected.loopxInfo!.goalId, section });
       }} onOpenDetail={() => {

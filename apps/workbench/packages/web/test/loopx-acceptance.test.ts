@@ -2551,14 +2551,16 @@ test('External Goal Overview ignores a delayed empty initial GET after manual re
   }
 });
 
-test('first-screen AcceptanceTree covers partial-contract GoalDetails Overview, bound LoopxGoalGroup card, and zero-noise desktop overview auto-open', async () => {
+test('first-screen AcceptanceTree covers partial-contract GoalDetails Overview, bound LoopxGoalGroup card, read-only guard, and zero-noise desktop overview auto-open', async () => {
   const saved = globalThis.fetch;
   let acceptanceGetCount = 0;
+  let postCount = 0;
   let currentContract: Record<string, unknown> = {};
   const openedSections: string[] = [];
 
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
+    if (init?.method === 'POST') postCount += 1;
     if (url.includes('status.json')) {
       return Response.json({
         goal_filter: 'g-partial',
@@ -2729,6 +2731,26 @@ test('first-screen AcceptanceTree covers partial-contract GoalDetails Overview, 
     renderer!.root.findByProps({ 'data-testid': 'goal-overview-open-acceptance' }).props.onClick();
     renderer!.root.findByProps({ 'data-testid': 'goal-overview-open-research' }).props.onClick();
     assert.deepEqual(openedSections, ['acceptance', 'research']);
+
+    // Path 2B-ro: Read-only link session (`writable=false`) renders the AcceptanceTree card cleanly with 0 owner-gate write buttons and 0 writes.
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = create(React.createElement(LoopxGoalGroup, {
+        token: 'tok-readonly',
+        thread: mkBoundThread('g-bound'),
+        goal: boundTreeGoal,
+        writable: false,
+        onChanged() {},
+        onOpenSection: (sec) => openedSections.push(sec),
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+    const roGate = renderer!.root.findAllByProps({ 'data-testid': 'acceptance-owner-gate' });
+    assert.equal(roGate.length, 1);
+    assert.equal(roGate[0]!.findAllByType('button').length, 0, 'read-only session must expose zero owner-gate write buttons');
+    assert.equal(postCount, 0);
 
     // Path 2C: Desktop overview dock auto-open & manual dismiss rules
     assert.equal(goalHasFirstScreenAcceptanceTree(null, null), false);
