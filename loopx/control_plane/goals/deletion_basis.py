@@ -20,6 +20,7 @@ from ...file_lock import (
 from ...public_safe_text import OPAQUE_ID_PATTERN
 from ...registry_writability import probe_registry_write_path
 from ..coordination.shadow_management import shadow_maintenance_lock_target
+from ..regular_file_io import read_regular_file_bytes
 from ..runtime.time import now_local_iso
 from .activation_service import (
     GoalActivationAuthorityRouteMode,
@@ -35,6 +36,7 @@ GOAL_DELETION_STATE_FINGERPRINT_SCHEMA_VERSION = (
 )
 GOAL_DELETION_RECOVERY_SCHEMA_VERSION = "loopx_goal_deletion_recovery_v1"
 _MAX_RECOVERY_RECEIPT_BYTES = 64 * 1024
+_MAX_REGISTRY_BYTES = 16 * 1024 * 1024
 _OPAQUE_ID: re.Pattern[str] = OPAQUE_ID_PATTERN
 
 Payload = dict[str, object]
@@ -172,7 +174,13 @@ def _require_opaque_id(value: str, *, field: str) -> str:
 
 
 def _registry_fingerprint(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    content = read_regular_file_bytes(
+        path.expanduser().resolve(),
+        max_bytes=_MAX_REGISTRY_BYTES,
+        label="Goal deletion registry",
+        allow_hard_links=True,
+    )
+    return hashlib.sha256(content).hexdigest()
 
 
 def _registry_identity(path: Path) -> str:
@@ -184,7 +192,12 @@ def _registry_identity(path: Path) -> str:
 def _source_basis(route: PayloadView) -> dict[str, str]:
     source_registry = Path(str(route["declared_source_registry"]))
     try:
-        source_content = source_registry.read_bytes()
+        source_content = read_regular_file_bytes(
+            source_registry.expanduser().resolve(),
+            max_bytes=_MAX_REGISTRY_BYTES,
+            label="Goal deletion source registry",
+            allow_hard_links=True,
+        )
     except OSError:
         source_content = (
             f"unavailable:{route['source_status']}:{_registry_identity(source_registry)}"

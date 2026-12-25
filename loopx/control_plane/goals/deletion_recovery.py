@@ -19,6 +19,7 @@ from ...file_lock import exclusive_cross_runtime_file_lock
 from ...history import load_registry
 from ...registry import atomic_write_json, read_json
 from ..effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+from ..regular_file_io import read_regular_file_bytes
 from .activation_service import (
     _goal_activation_source_identity,
     _same_path,
@@ -28,6 +29,7 @@ from .deletion_basis import (
     GOAL_DELETION_RECOVERY_SCHEMA_VERSION,
     GOAL_DELETION_SCHEMA_VERSION,
     _MAX_RECOVERY_RECEIPT_BYTES,
+    _MAX_REGISTRY_BYTES,
     DeletionReadback,
     DeletionResult,
     NowIsoFn,
@@ -156,7 +158,14 @@ def _build_recovery_record(
             {
                 "registry_path": str(path.expanduser().resolve()),
                 "backup_path": str(backup.expanduser().resolve()),
-                "preimage_sha256": hashlib.sha256(backup.read_bytes()).hexdigest(),
+                "preimage_sha256": hashlib.sha256(
+                    read_regular_file_bytes(
+                        backup,
+                        max_bytes=_MAX_REGISTRY_BYTES,
+                        label="Goal deletion backup",
+                        allow_hard_links=False,
+                    )
+                ).hexdigest(),
             }
         )
     return {
@@ -388,7 +397,12 @@ def _recovery_images(
     for snapshot in record["snapshots"]:
         registry_path = Path(snapshot["registry_path"])
         backup_path = Path(snapshot["backup_path"])
-        raw_preimage = backup_path.read_bytes()
+        raw_preimage = read_regular_file_bytes(
+            backup_path,
+            max_bytes=_MAX_REGISTRY_BYTES,
+            label="Goal deletion recovery backup",
+            allow_hard_links=False,
+        )
         preimage_sha256 = hashlib.sha256(raw_preimage).hexdigest()
         if preimage_sha256 != snapshot["preimage_sha256"]:
             raise ValueError("Goal deletion recovery backup digest does not match")
@@ -408,7 +422,12 @@ def _recovery_states(
     states: dict[Path, str] = {}
     for path, (preimage, preimage_sha256) in images.items():
         try:
-            current_bytes = path.read_bytes()
+            current_bytes = read_regular_file_bytes(
+                path,
+                max_bytes=_MAX_REGISTRY_BYTES,
+                label="Goal deletion recovery registry",
+                allow_hard_links=True,
+            )
             current = load_registry_fn(path)
         except (OSError, UnicodeError, ValueError) as exc:
             raise ValueError(
