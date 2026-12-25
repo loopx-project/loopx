@@ -624,7 +624,7 @@ export class GoalAcceptanceRead {
 
   contract(registeredAgents?: unknown): JsonObject {
     const checks = structuredClone(this.checks());
-    const outcomes = projectGoalOutcomes(this.head, this.goalId, checks, registeredAgents);
+    const outcomes = projectGoalOutcomes(this.head, this.goalId, checks, registeredAgents, this.read);
     const objective = projectGoalObjective(this.head, registeredAgents);
     const acceptanceTree = projectGoalAcceptanceTree(this.head, this.goalId);
     return {

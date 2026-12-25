@@ -29,10 +29,23 @@ export function hasExactAuthorityKeys(
   value: JsonObject,
   keys: readonly string[],
 ): boolean {
-  const actual = Object.keys(value).sort(authorityUnicodeCompare);
-  const expected = [...keys].sort(authorityUnicodeCompare);
-  return actual.length === expected.length &&
-    actual.every((key, index) => key === expected[index]);
+  const actualCount = Object.keys(value).length;
+  if (actualCount !== keys.length) return false;
+  if (actualCount === 0) return true;
+  for (let index = 0; index < keys.length; index++) {
+    if (!Object.prototype.propertyIsEnumerable.call(value, keys[index]!)) {
+      return false;
+    }
+  }
+  if (keys.length <= 12) {
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) {
+        if (keys[i] === keys[j]) return false;
+      }
+    }
+    return true;
+  }
+  return new Set(keys).size === actualCount;
 }
 
 export function requireAuthorityStoreId(value: unknown, name: string): string {

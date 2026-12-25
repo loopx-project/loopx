@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import test from "node:test";
-import {authorityUnicodeCompare, canonicalAuthorityBytes, canonicalAuthorityJson, canonicalAuthoritySha256, copyAuthorityJson}
+import {authorityUnicodeCompare, canonicalAuthorityBytes, canonicalAuthorityJson, canonicalAuthoritySha256, copyAuthorityJson, hasExactAuthorityKeys}
   from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 
 // Frozen pre-optimization comparator: persisted revisions depend on code points,
@@ -74,4 +74,21 @@ test("canonicalAuthorityJson preserves __proto__, integer keys, and supplementar
     createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex"),
     canonicalAuthoritySha256(input),
   );
+});
+
+test("hasExactAuthorityKeys matches enumerable own keys, rejects duplicates and non-enumerables", () => {
+  assert.equal(hasExactAuthorityKeys({}, []), true);
+  assert.equal(hasExactAuthorityKeys({a: 1, b: 2}, ["b", "a"]), true);
+  assert.equal(hasExactAuthorityKeys({a: 1, b: 2}, ["a", "a"]), false);
+  assert.equal(hasExactAuthorityKeys({a: 1}, ["a", "b"]), false);
+  const nullProto = Object.assign(Object.create(null), {x: 1, y: 2});
+  assert.equal(hasExactAuthorityKeys(nullProto, ["y", "x"]), true);
+  const withHidden: Record<string, unknown> = {visible: 1};
+  Object.defineProperty(withHidden, "hidden", {value: 2, enumerable: false});
+  assert.equal(hasExactAuthorityKeys(withHidden, ["hidden"]), false);
+  assert.equal(hasExactAuthorityKeys(withHidden, ["visible"]), true);
+  const wideKeys = Array.from({length: 16}, (_, i) => `k${i}`);
+  const wideObj = Object.fromEntries(wideKeys.map(k => [k, 1]));
+  assert.equal(hasExactAuthorityKeys(wideObj, [...wideKeys].reverse()), true);
+  assert.equal(hasExactAuthorityKeys(wideObj, [...wideKeys.slice(0, 15), "k0"]), false);
 });

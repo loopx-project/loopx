@@ -350,3 +350,75 @@ test("record pages preserve UTF-8 boundaries and growth beyond legacy collection
   (missingHeader.goal_outcomes as JsonObject).headers = [];
   assert.throws(() => projectGoalOutcomes(missingHeader, goal, {}), /header inventory digest mismatch/);
 });
+
+test("projectGoalOutcomes with shared CoordinationProjectionRead matches direct read and fails closed", async () => {
+  const {CoordinationProjectionRead} = await import("../../loopx/control_plane/coordination/coordination_projection.ts");
+  const {canonicalTodoCollection} = await import("../../loopx/control_plane/coordination/local_authority_read.ts");
+  const {decodeOutcomeRecords} = await import("../../loopx/control_plane/goals/outcome_records.ts");
+
+  let head = authorityProjectionFixture(goal, [
+    {
+      schema_version: "loopx_todo_domain_item_v0",
+      todo_id: "todo_shared_1",
+      role: "agent",
+      status: "open",
+      done: false,
+      text: "Shared outcome work item",
+      archive_state: "active",
+    },
+  ], [], "native");
+  head = {
+    ...head,
+    goal_outcomes: serializeGoalOutcomes(refineGoalOutcome(head, goal, null, "author", {
+      outcome_id: "shared-1",
+      owner_agent_id: "author",
+      objective: "Verify shared projection read parity",
+      storage_format: "records",
+      requirements: [{id: "req-1", description: "Preserve exact outcome digest and fields"}],
+      todo_ids: ["todo_shared_1"],
+      source: {ref: "owner:shared", summary: "Synthetic parity fixture"},
+    })),
+  };
+  head = {
+    ...head,
+    goal_outcomes: serializeGoalOutcomes(refineGoalOutcome(head, goal, null, "author", {
+      outcome_id: "shared-2",
+      owner_agent_id: "author",
+      objective: "Second outcome referencing the same work item",
+      storage_format: "records",
+      requirements: [{id: "req-2", description: "Reuse cached work digest cleanly"}],
+      todo_ids: ["todo_shared_1"],
+      source: {ref: "owner:shared-2", summary: "Synthetic shared-work fixture"},
+    })),
+  };
+
+  const direct = projectGoalOutcomes(head, goal, {}, ["author"]);
+  const read = new CoordinationProjectionRead(head, goal);
+  const shared = projectGoalOutcomes(head, goal, {}, ["author"], read);
+  assert.deepEqual(shared, direct);
+  assert.deepEqual(read.validateTodoReadModel(), head.todo_read_model);
+
+  const collection = canonicalTodoCollection(head, goal, false);
+  assert.deepEqual(collection.acceptance.outcome_requirements, direct);
+  assert.deepEqual(collection.todoReadModel, head.todo_read_model);
+
+  const {canonicalAuthorityObject, canonicalAuthoritySha256} = await import("../../loopx/control_plane/coordination/authority_store_codec.ts");
+  const rawOutcomes = head.goal_outcomes as JsonObject;
+  const canonicalOutcomes = canonicalAuthorityObject(rawOutcomes, "Goal outcomes");
+  assert.deepEqual(decodeOutcomeRecords(canonicalOutcomes, true), decodeOutcomeRecords(rawOutcomes, false));
+
+  // Negative: invalid goal_outcomes must still fail before touching invalid todos when read is supplied.
+  const badOutcomes = {...head, goal_outcomes: {...rawOutcomes, header_digest: "0".repeat(64)}, todos: "not-an-array"};
+  assert.throws(
+    () => projectGoalOutcomes(badOutcomes, goal, {}, ["author"], new CoordinationProjectionRead(badOutcomes, goal)),
+    /header inventory digest mismatch/,
+  );
+
+  // Negative: non-object header/collection in canonicalized mode still throws the exact protocol error.
+  const badHeader: JsonObject = {
+    ...canonicalOutcomes,
+    headers: [["not-an-object"]],
+    header_digest: canonicalAuthoritySha256(["not-an-object"]),
+  };
+  assert.throws(() => decodeOutcomeRecords(badHeader, true), /outcome header must be an object/);
+});

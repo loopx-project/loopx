@@ -239,9 +239,19 @@ function validateIndexedTodoReadModel(
   if (readModel.todo_count !== records.length) {
     throw new AuthorityStoreProtocolError("coordination Todo read-model count mismatch");
   }
-  const recordsDigest = freshlyCanonicalized
-    ? createHash("sha256").update(JSON.stringify(records), "utf8").digest("hex")
-    : canonicalAuthoritySha256(records);
+  let recordsDigest: string;
+  if (freshlyCanonicalized) {
+    const hash = createHash("sha256");
+    hash.update("[");
+    for (let recordIndex = 0; recordIndex < records.length; recordIndex++) {
+      if (recordIndex > 0) hash.update(",");
+      hash.update(JSON.stringify(records[recordIndex]!), "utf8");
+    }
+    hash.update("]");
+    recordsDigest = hash.digest("hex");
+  } else {
+    recordsDigest = canonicalAuthoritySha256(records);
+  }
   if (readModel.records_sha256 !== recordsDigest) {
     throw new AuthorityStoreProtocolError("coordination Todo read-model digest mismatch");
   }
@@ -389,6 +399,13 @@ export class CoordinationProjectionRead {
     const index = this.todos ??= indexCoordinationProjectionTodos(this.head, this.goalId);
     this.todosExposed = true;
     return index;
+  }
+
+  /** Internal read-only accessor for trusted projection owners that never mutate
+   * indexed Todo records, preserving the freshlyCanonicalized digest fast path
+   * until external callers access `todoIndex`. */
+  readOnlyTodoIndex(): CoordinationTodoProjectionIndex {
+    return this.todos ??= indexCoordinationProjectionTodos(this.head, this.goalId);
   }
 
   get coordinationIndex(): CoordinationProjectionIndex {

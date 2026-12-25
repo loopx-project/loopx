@@ -3,8 +3,9 @@
  * The provider still loads/commits the whole snapshot; this is not an indexed
  * database or a claim of constant-cost reads. No external files can go missing
  * between a declaration, its origins and the existing operation receipt. */
+import {createHash} from "node:crypto";
 import type {JsonObject} from "../effect_program.ts";
-import {AuthorityStoreProtocolError, canonicalAuthorityObject, hasExactAuthorityKeys, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
+import {AuthorityStoreProtocolError, canonicalAuthorityObject, hasExactAuthorityKeys, isAuthorityJsonObject, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 
 export const OUTCOME_RECORDS_SCHEMA = "loopx_goal_outcome_records_v1";
 const PAGE_BYTES = 131072;
@@ -56,13 +57,18 @@ export function encodeOutcomeRecords(state: JsonObject): JsonObject {
   return {...metadata, schema_version: OUTCOME_RECORDS_SCHEMA, headers: pages(headers), header_digest: canonicalAuthoritySha256(headers), collections: bodies};
 }
 
-export function decodeOutcomeRecords(state: JsonObject): JsonObject {
+export function decodeOutcomeRecords(state: JsonObject, canonicalized = false): JsonObject {
   check(hasExactAuthorityKeys(state, ["schema_version", "goal_id", "goal_ref", "revision", "headers", "header_digest", "collections"]),
     "outcome record state has unsupported fields");
   const headers = records(state.headers);
-  check(canonicalAuthoritySha256(headers) === state.header_digest, "outcome header inventory digest mismatch");
+  const headerDigest = canonicalized
+    ? createHash("sha256").update(JSON.stringify(headers), "utf8").digest("hex")
+    : canonicalAuthoritySha256(headers);
+  check(headerDigest === state.header_digest, "outcome header inventory digest mismatch");
   const outcomes = headers.map(value => {
-    const row = canonicalAuthorityObject(value, "outcome header");
+    const row = canonicalized
+      ? (isAuthorityJsonObject(value) ? value : (() => { throw new AuthorityStoreProtocolError("outcome header must be an object"); })())
+      : canonicalAuthorityObject(value, "outcome header");
     check(hasExactAuthorityKeys(row, ["id", "owner_agent_id", "objective", "revision", "collection_digest",
       ...(Object.hasOwn(row, "declaration_owner_agent_id") ? ["declaration_owner_agent_id"] : []),
       ...(Object.hasOwn(row, "review_basis_digest") ? ["review_basis_digest"] : [])]), "outcome header has unsupported fields");
@@ -75,7 +81,9 @@ export function decodeOutcomeRecords(state: JsonObject): JsonObject {
   check(byId.size === outcomes.length, "outcome record headers contain duplicate ids");
   check(Array.isArray(state.collections), "outcome collections must be an array");
   for (const value of state.collections) {
-    const row = canonicalAuthorityObject(value, "outcome collection");
+    const row = canonicalized
+      ? (isAuthorityJsonObject(value) ? value : (() => { throw new AuthorityStoreProtocolError("outcome collection must be an object"); })())
+      : canonicalAuthorityObject(value, "outcome collection");
     check(hasExactAuthorityKeys(row, ["outcome_id", "kind", "items"]) && bytes(row) <= PAGE_BYTES, "outcome collection has unsupported fields");
     const outcome = byId.get(row.outcome_id);
     const kind = row.kind;
@@ -87,8 +95,14 @@ export function decodeOutcomeRecords(state: JsonObject): JsonObject {
   }
   for (const [index, outcome] of outcomes.entries()) {
     const {requirements, sources, todo_ids, review} = outcome;
-    check(canonicalAuthoritySha256({requirements, sources, todo_ids, ...(review ? {review} : {})}) ===
-      (headers[index] as JsonObject).collection_digest, "outcome record inventory digest mismatch");
+    const collectionDigest = canonicalized
+      ? createHash("sha256").update(
+        JSON.stringify({requirements, ...(review ? {review} : {}), sources, todo_ids}),
+        "utf8",
+      ).digest("hex")
+      : canonicalAuthoritySha256({requirements, sources, todo_ids, ...(review ? {review} : {})});
+    check(collectionDigest === (headers[index] as JsonObject).collection_digest,
+      "outcome record inventory digest mismatch");
   }
   return {schema_version: OUTCOME_RECORDS_SCHEMA, goal_id: state.goal_id, goal_ref: state.goal_ref,
     revision: state.revision, outcomes};

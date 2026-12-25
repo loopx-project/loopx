@@ -646,6 +646,7 @@ test("CoordinationProjectionRead uses full canonical hashing after either public
   };
   const cleanHead = makeHead();
   const cleanRead = new CoordinationProjectionRead(cleanHead, "exposed-goal");
+  assert.deepEqual(cleanRead.readOnlyTodoIndex().todo_ids, ["todo_exposed_read"]);
   assert.deepEqual(cleanRead.validateTodoReadModel(), cleanHead.todo_read_model);
 
   for (const entry of ["todoIndex", "coordinationIndex"] as const) {

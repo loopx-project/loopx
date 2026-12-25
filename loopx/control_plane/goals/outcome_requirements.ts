@@ -1,8 +1,8 @@
 /** Supporting outcomes retain planning requirements; existing acceptance owns
  * verification. Refinement cannot rewrite root intent, grant work or attest success. */
 import type {JsonObject} from "../effect_program.ts";
-import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
-import {indexCoordinationProjectionTodos} from "../coordination/coordination_projection.ts";
+import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthoritySha256, isAuthorityJsonObject} from "../coordination/authority_store_codec.ts";
+import {type CoordinationProjectionRead, indexCoordinationProjectionTodos} from "../coordination/coordination_projection.ts";
 import {readGoalAcceptanceLifecycle, sameExactGoalRef, parseWireExactGoalRef, type WireExactGoalRef} from "./acceptance_lifecycle.ts";
 
 import {decodeOutcomeRecords, encodeOutcomeRecords, OUTCOME_RECORDS_SCHEMA} from "./outcome_records.ts";
@@ -72,10 +72,22 @@ function id(value: unknown, label: string): string {
   return value;
 }
 function keys(row: JsonObject, required: string[], optional: string[] = []): void {
-  const allowed = [...required, ...optional];
-  const missing = required.filter(key => !Object.hasOwn(row, key));
-  const unsupportedCount = Object.keys(row).filter(key => !allowed.includes(key)).length;
-  if (missing.length > 0 || unsupportedCount > 0) {
+  let hasMissing = false;
+  for (let i = 0; i < required.length; i++) {
+    if (!Object.hasOwn(row, required[i]!)) {
+      hasMissing = true;
+      break;
+    }
+  }
+  let unsupportedCount = 0;
+  for (const key of Object.keys(row)) {
+    if (!required.includes(key) && !optional.includes(key)) {
+      unsupportedCount++;
+    }
+  }
+  if (hasMissing || unsupportedCount > 0) {
+    const allowed = [...required, ...optional];
+    const missing = required.filter(key => !Object.hasOwn(row, key));
     const details = [
       ...(missing.length > 0 ? [`missing: ${missing.join(", ")}`] : []),
       ...(unsupportedCount > 0 ? [`unsupported field count: ${unsupportedCount}`] : []),
@@ -92,9 +104,14 @@ function list(value: unknown, label: string, max: number): unknown[] {
   return value;
 }
 function unique(values: string[], label: string): void {requireValue(new Set(values).size === values.length, `${label} contains duplicate ids`);}
-function requirements(value: unknown, max = 32): Requirement[] {
+function requireObject(value: unknown, label: string, canonicalized: boolean): JsonObject {
+  if (!canonicalized) return canonicalAuthorityObject(value, label);
+  if (!isAuthorityJsonObject(value)) throw new AuthorityStoreProtocolError(`${label} must be an object`);
+  return value;
+}
+function requirements(value: unknown, max = 32, canonicalized = false): Requirement[] {
   const result = list(value, "requirements", max).map(value => {
-    const row = canonicalAuthorityObject(value, "requirement"); keys(row, ["id", "description"]);
+    const row = requireObject(value, "requirement", canonicalized); keys(row, ["id", "description"]);
     // Goal creation accepts 1,000 Unicode code points (up to 2,000 UTF-16
     // units). Keep that reviewed text intact; operation/page byte limits still hold.
     return {id: id(row.id, "requirement id"), description: text(row.description, "requirement description", 2000)};
@@ -104,13 +121,13 @@ function requirements(value: unknown, max = 32): Requirement[] {
 function revision(value: unknown): number {
   requireValue(Number.isSafeInteger(value) && Number(value) > 0, "outcome revision is invalid"); return Number(value);
 }
-function source(value: unknown): {ref: string; summary: string} {
-  const row = canonicalAuthorityObject(value, "outcome source"); keys(row, ["ref", "summary"]);
+function source(value: unknown, canonicalized = false): {ref: string; summary: string} {
+  const row = requireObject(value, "outcome source", canonicalized); keys(row, ["ref", "summary"]);
   return {ref: id(row.ref, "source ref"), summary: text(row.summary, "source summary")};
 }
-function reviewItems(value: unknown, max = 32, storage?: "legacy" | "records"): ReviewItem[] {
+function reviewItems(value: unknown, max = 32, storage?: "legacy" | "records", canonicalized = false): ReviewItem[] {
   const items = list(value, "review items", max).map(value => {
-    const row = canonicalAuthorityObject(value, "Agent review");
+    const row = requireObject(value, "Agent review", canonicalized);
     const storedFields = storage === "records" ? ["recorded_for_agent_id", "basis_digest"] : ["recorded_for_agent_id"];
     keys(row, ["id", "conclusion", "evidence_refs", "note"], storage ? storedFields : []);
     requireValue(row.basis_digest === undefined || typeof row.basis_digest === "string" && BARE_SHA256_PATTERN.test(row.basis_digest), "review basis digest is invalid");
@@ -124,32 +141,44 @@ function reviewItems(value: unknown, max = 32, storage?: "legacy" | "records"): 
 function isAdvancementClass(taskClass: unknown): boolean {
   return taskClass == null || taskClass === "advancement_task";
 }
-function reviewBasis(outcome: Outcome, work: ReadonlyMap<string, JsonObject>): string {
+function reviewBasis(
+  outcome: Outcome,
+  work: ReadonlyMap<string, JsonObject>,
+  todoDigestCache?: Map<string, string>,
+): string {
   return canonicalAuthoritySha256({objective: outcome.objective, requirements: outcome.requirements,
-    work: outcome.todo_ids.map(key => ({todo_id: key, digest: work.has(key) ? goalAcceptanceTodoDigest(work.get(key)!) : null}))});
+    work: outcome.todo_ids.map(key => {
+      if (!work.has(key)) return {todo_id: key, digest: null};
+      let digest = todoDigestCache?.get(key);
+      if (digest === undefined) {
+        digest = goalAcceptanceTodoDigest(work.get(key)!);
+        todoDigestCache?.set(key, digest);
+      }
+      return {todo_id: key, digest};
+    })});
 }
 function readState(head: JsonObject, goalId: string): OutcomeState | null {
   if (head.goal_outcomes === undefined) return null;
   const raw = canonicalAuthorityObject(head.goal_outcomes, "Goal outcomes");
   const records = raw.schema_version === OUTCOME_RECORDS_SCHEMA;
-  const row = records ? decodeOutcomeRecords(raw) : raw;
+  const row = records ? decodeOutcomeRecords(raw, true) : raw;
   const capacity = (legacy: number) => records ? Number.MAX_SAFE_INTEGER : legacy;
   keys(row, ["schema_version", "goal_id", "goal_ref", "revision", "outcomes"]);
   requireValue((row.schema_version === GOAL_OUTCOMES_SCHEMA || records) && row.goal_id === goalId, "outcome source Goal mismatch");
   const goalRef = row.goal_ref === null ? null : parseWireExactGoalRef(row.goal_ref, "outcome Goal ref");
   requireValue(goalRef === null || goalRef.goal_id === goalId, "outcome lifetime Goal mismatch");
   const outcomes = list(row.outcomes, "outcomes", capacity(24)).map(value => {
-    const o = canonicalAuthorityObject(value, "outcome");
+    const o = requireObject(value, "outcome", true);
     keys(o, ["id", "owner_agent_id", "objective", "revision", "requirements", "todo_ids", "sources"], ["review", "declaration_owner_agent_id"]);
     let review: OutcomeReview | undefined;
     if (o.review !== undefined) {
-      const row = canonicalAuthorityObject(o.review, "outcome review"); keys(row, ["basis_digest", "items"]);
-      requireValue(typeof row.basis_digest === "string" && BARE_SHA256_PATTERN.test(row.basis_digest), "review basis digest is invalid");
-      review = {basis_digest: row.basis_digest, items: reviewItems(row.items, capacity(32), records ? "records" : "legacy")};
+      const reviewRow = requireObject(o.review, "outcome review", true); keys(reviewRow, ["basis_digest", "items"]);
+      requireValue(typeof reviewRow.basis_digest === "string" && BARE_SHA256_PATTERN.test(reviewRow.basis_digest), "review basis digest is invalid");
+      review = {basis_digest: reviewRow.basis_digest, items: reviewItems(reviewRow.items, capacity(32), records ? "records" : "legacy", true)};
     }
     const todoIds = list(o.todo_ids, "outcome work", capacity(64)).map(v => id(v, "Todo id")); unique(todoIds, "outcome work");
-    const sources = list(o.sources, "outcome sources", capacity(64)).map(source); unique(sources.map(s => s.ref), "sources");
-    const reqs = requirements(o.requirements, capacity(32)); requireValue(reqs.length && sources.length, "outcome requirements and source are required");
+    const sources = list(o.sources, "outcome sources", capacity(64)).map(item => source(item, true)); unique(sources.map(s => s.ref), "sources");
+    const reqs = requirements(o.requirements, capacity(32), true); requireValue(reqs.length && sources.length, "outcome requirements and source are required");
     return {...(o.declaration_owner_agent_id === undefined ? {} : {declaration_owner_agent_id: id(o.declaration_owner_agent_id, "declaration Agent")}),
       id: id(o.id, "outcome id"), owner_agent_id: id(o.owner_agent_id, "outcome Agent"), objective: text(o.objective, "outcome objective", 1024),
       revision: revision(o.revision), requirements: reqs, todo_ids: todoIds, sources, ...(review ? {review} : {})};
@@ -425,7 +454,13 @@ export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[
 
 /** Only the existing acceptance projection supplies check results. A matched
  * description alone is not evidence; work coverage and freshness also matter. */
-export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject, registeredAgents?: unknown): JsonObject | null {
+export function projectGoalOutcomes(
+  head: JsonObject,
+  goalId: string,
+  acceptance: JsonObject,
+  registeredAgents?: unknown,
+  read?: CoordinationProjectionRead,
+): JsonObject | null {
   const state = readState(head, goalId); if (!state) return null;
   const lifecycle = readGoalAcceptanceLifecycle(head, goalId);
   const current = lifecycle === null ? state.goal_ref === null
@@ -434,12 +469,13 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
   // roster. Neither observation can establish that an outcome owner is missing.
   const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
     ? new Set(registeredAgents) : null;
-  const work = indexCoordinationProjectionTodos(head, goalId).todos;
+  const work = (read ? read.readOnlyTodoIndex() : indexCoordinationProjectionTodos(head, goalId)).todos;
   const waiting = (row: JsonObject) => waitingForTodoDependency(row, work);
+  const todoDigestCache = new Map<string, string>();
   return observeOutcomeRequirements({schema_version: GOAL_OUTCOMES_SCHEMA, revision: state.revision, current_lifetime: current,
     ...(roster && state.outcomes.some(outcome => !roster.has(outcome.owner_agent_id)) ? {handoff_receivers: [...roster]} : {}),
     outcomes: state.outcomes.map(o => {
-      const basis = reviewBasis(o, work);
+      const basis = reviewBasis(o, work, todoDigestCache);
       return {...o,
       ...(roster && !roster.has(o.owner_agent_id) ? {owner_registration_missing: true} : {}),
       ...(o.review ? {review: {...o.review, items: o.review.items.map(item => ({...item,
