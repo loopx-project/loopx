@@ -11,6 +11,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from typing import Any, cast
 
 from ..content_digest import BARE_SHA256_PATTERN
@@ -744,47 +745,101 @@ def _repair_minor_json_delimiters(raw: str) -> str | None:
     return "".join(out)
 
 
-def parse_model_json(text: str) -> dict[str, Any] | None:
-    """Parse the host final assistant message as one JSON object.
+def _looks_like_turn_result(candidate: Mapping[str, Any]) -> bool:
+    """Distinguish a wrapped LoopX Turn result from incidental prose JSON."""
+    return "result_kind" in candidate or candidate.get("schema_version") == LOOPX_TURN_RESULT_SCHEMA
 
-    Prefer exact JSON; fall back to the outermost object so a model that wraps
-    the result in prose or a code fence still produces a typed candidate.
-    """
 
-    value = text.strip()
-    if not value:
-        return None
+def _try_parse_json_object(raw: str, *, allow_repair: bool = False) -> dict[str, Any] | None:
     try:
-        parsed = json.loads(value)
+        parsed = json.loads(raw)
         if isinstance(parsed, dict):
             return parsed
     except json.JSONDecodeError:
         pass
+    if not allow_repair:
+        return None
+    repaired = _repair_minor_json_delimiters(raw)
+    if repaired is None:
+        return None
+    try:
+        parsed = json.loads(repaired)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
-    # Strip a Markdown code fence if present.
+
+def _unwrap_single_fence(value: str) -> str | None:
     lines = value.splitlines()
-    if lines and lines[0].strip().startswith("```"):
-        lines = lines[1:]
-    if lines and lines[-1].strip().startswith("```"):
-        lines = lines[:-1]
-    value = "\n".join(lines).strip()
+    if len(lines) < 2 or not lines[0].strip().startswith("```") or lines[-1].strip() != "```":
+        return None
+    inner_lines = lines[1:-1]
+    if any(line.strip().startswith("```") for line in inner_lines):
+        return None
+    return "\n".join(inner_lines).strip()
 
+
+def parse_model_json(text: str) -> dict[str, Any] | None:
+    """Parse the host final assistant message as one JSON object.
+
+    Exact JSON and single-fence replies are parsed verbatim so explicit
+    contract errors remain diagnosable. When JSON is embedded in prose,
+    ignore incidental inline snippets and select the last Turn result object.
+    """
+    value = text.strip()
+    if not value:
+        return None
+
+    # Tier 1: whole-message JSON or a single fenced JSON block.
+    if value.startswith("{"):
+        return _try_parse_json_object(value, allow_repair=True)
+    fenced = _unwrap_single_fence(value)
+    if fenced is not None:
+        return _try_parse_json_object(fenced, allow_repair=True) if fenced.startswith("{") else None
+
+    # Tier 2: prose wrapping a Turn result JSON object (raw or fenced).
+    decoder = json.JSONDecoder()
+    matches: list[dict[str, Any]] = []
+    idx = 0
+    n = len(value)
+    while idx < n:
+        pos = value.find("{", idx)
+        if pos == -1:
+            break
+        # Skip inline backtick-quoted examples inside technical prose.
+        if pos > 0 and value[pos - 1] == "`":
+            idx = pos + 1
+            continue
+        try:
+            parsed, end_pos = decoder.raw_decode(value, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        # Reject trailing stray closers (e.g. "}}}") so malformed JSON fails closed.
+        if end_pos < n and value[end_pos] in "}]":
+            idx = end_pos + 1
+            continue
+        if isinstance(parsed, dict) and _looks_like_turn_result(parsed):
+            matches.append(parsed)
+        idx = end_pos
+    if matches:
+        return matches[-1]
+
+    # Fallback: minor delimiter repair on the last fenced block or outermost
+    # object, still requiring Turn-result shape so prose snippets stay prose.
+    for block in reversed(re.findall(r"```[^\n]*\n(.*?)```", value, flags=re.DOTALL)):
+        body = block.strip()
+        if body.startswith("{"):
+            parsed = _try_parse_json_object(body, allow_repair=True)
+            if parsed is not None and _looks_like_turn_result(parsed):
+                return parsed
     start = value.find("{")
     end = value.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    candidate = value[start : end + 1]
-    try:
-        parsed = json.loads(candidate)
-    except json.JSONDecodeError:
-        repaired = _repair_minor_json_delimiters(candidate)
-        if repaired is None:
-            return None
-        try:
-            parsed = json.loads(repaired)
-        except json.JSONDecodeError:
-            return None
-    return parsed if isinstance(parsed, dict) else None
+    if start != -1 and end > start and not (start > 0 and value[start - 1] == "`"):
+        parsed = _try_parse_json_object(value[start : end + 1], allow_repair=True)
+        if parsed is not None and _looks_like_turn_result(parsed):
+            return parsed
+    return None
 
 
 def _complete_material_fields(
