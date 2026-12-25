@@ -11,7 +11,10 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+from ...control_plane.collaboration.goal_instance_scope import (
+    collaboration_goal_scope,
+    observe_collaboration_goal,
+)
 from ...control_plane.collaboration.peers import read_inbox
 from ..manager_context.inbox_delivery import InboxOpening, read_pages as _read_pages
 from .steward_turn_common import as_mapping
@@ -297,7 +300,7 @@ def managed_inbox_read(
     if (not isinstance(goal, str) or not isinstance(agent, str)
             or (identity.get("goal_id"), identity.get("agent_id")) != (goal, agent)):
         raise ValueError("managed Inbox read requires the admitted Goal and Agent")
-    with collaboration_goal_scope(registry_path, goal_id=goal, agents=(agent,)) as scope:
+    with observe_collaboration_goal(registry_path, goal_id=goal, agents=(agent,)) as scope:
         if actor.get("goal_instance_id") != scope.goal.get("goal_instance_id"):
             raise ValueError("managed Inbox read requires the same Goal lifetime")
         reference = scope.current_goal_ref

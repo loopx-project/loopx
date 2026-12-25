@@ -9,12 +9,15 @@ import { Api, ApiError } from '../src/api';
 import type { ReactTestInstance } from 'react-test-renderer';
 import {
   A2UI_CATALOG_ID, A2UI_VERSION, CATALOG_SPEC, GOAL_SURFACE_MODE_KEY, GOAL_SURFACE_STAGES, MAX_SURFACE_COMPONENTS,
-  bind, catalogDescription, catalogRoleLabel, describeSurfaceAction, describeSurfaceIssue, historyTailState, measuredSamples, metricReadingState,
+  bind, catalogDescription, catalogRoleLabel, describeSurfaceAction, describeSurfaceIssue, historyTailState, localizeSynthesizedText, measuredSamples, metricReadingState,
   nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceChangedEvent, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
   resolveJsonPointer, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel, writeGoalSurfaceMode,
   type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDocument,
   type GoalSurfaceChangedEvent, type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
 } from '../src/a2ui/goal-surface';
+import {
+  GOAL_VIEW_CHECKPOINT_KEY, acknowledgeGoalViewChanges, buildGoalViewCheckpoint, diffSinceLastView, readGoalViewCheckpoint, writeGoalViewCheckpoint,
+} from '../src/a2ui/since-last-view';
 import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSurfaceRenderer';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
@@ -25,6 +28,7 @@ import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
 import { setLocale, t } from '../src/i18n';
+import type { AcceptanceTreeView } from '../src/loopx/acceptance';
 import type { LoopxGoalDetail } from '../src/loopx/goal-detail';
 import type { LoopxGoal } from '../src/loopx/status';
 
@@ -2152,4 +2156,255 @@ test('EvidenceList renders Suggestions opportunity cards with source, category, 
     { id: 'ev', type: 'EvidenceList', items: [{ source: 'x', severity: 'low', evidenceLevel: 'rumor' as any, title: 'T', detail: 'D' }] },
   ]);
   assert.ok(validateA2UISurface(badSurface).length > 0);
+});
+
+test('since-last-view stays quiet on first visit or unchanged state, surfaces concrete diffs, and recedes on mark-read', async context => {
+  context.after(unmountAll);
+  const store = new Map<string, string>();
+  const storage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); } };
+  const baseData: GoalSurfaceDocument['dataModel'] = {
+    goal: { id: 'g', title: 'T', stage: 'explore', status: 'active' },
+    metric: metric({ current: 3.4, freshness: 'fresh' }),
+    evidence: [{ id: 'ev-1', source: 'probe', severity: 'medium', title: 'Old finding', detail: 'd' }],
+    solutions: [],
+    selectedSolutionId: null,
+    pr: null,
+    loop: { id: 'l1', template: 'custom', autonomyMode: 'propose', state: 'watching', cycleId: 'c1', cycleStage: 'suggested' },
+  };
+  const prev = buildGoalViewCheckpoint(baseData, detail({ goalId: 'g' }), null, () => '2026-12-22T01:00:00Z');
+  assert.deepEqual(diffSinceLastView(null, prev), [], 'first visit never invents changes');
+  assert.deepEqual(diffSinceLastView(prev, prev), [], 'unchanged state stays quiet');
+
+  writeGoalViewCheckpoint(storage, 'host-1', 'g', prev);
+  assert.equal(readGoalViewCheckpoint(storage, 'host-1', 'g')?.seenAt, '2026-12-22T01:00:00Z');
+  assert.equal(readGoalViewCheckpoint(storage, 'host-2', 'g'), null, 'host isolation');
+  storage.setItem(GOAL_VIEW_CHECKPOINT_KEY, '{"goals":{"__proto__":{"seenAt":"2026-12-22T00:00:00Z"}}}');
+  assert.equal(readGoalViewCheckpoint(storage, null, '__proto__'), null, 'prototype pollution ignored');
+  storage.setItem(GOAL_VIEW_CHECKPOINT_KEY, '{corrupt');
+  assert.equal(readGoalViewCheckpoint(storage, 'host-1', 'g'), null, 'corrupt JSON fails closed');
+
+  const nextData: GoalSurfaceDocument['dataModel'] = {
+    ...baseData,
+    goal: { ...baseData.goal, stage: 'decide' },
+    loop: { ...baseData.loop!, cycleStage: 'awaiting_direction' },
+    metric: metric({ current: 4.1, freshness: 'fresh' }),
+    evidence: [
+      ...baseData.evidence!,
+      { id: 'ev-2', source: 'telemetry', severity: 'high', title: 'New finding', detail: 'd2' },
+    ],
+    solutions: [{ id: 'sol-1', title: 'Fix', summary: 's', risk: 'low', scope: '1 file', tradeoffs: [] }],
+    pr: { number: 42, branch: 'fix/x', stats: '1 file', testReport: 'ok', testStatus: 'passed', lines: [] },
+  };
+  const next = buildGoalViewCheckpoint(nextData, detail({ goalId: 'g' }), null, () => '2026-12-22T02:00:00Z');
+  const changes = diffSinceLastView(prev, next);
+  assert.ok(changes.some(item => item.kind === 'stage_changed'));
+  assert.ok(changes.some(item => item.kind === 'metric_changed'));
+  assert.ok(changes.some(item => item.kind === 'evidence_added'));
+  assert.ok(changes.some(item => item.kind === 'solutions_added'));
+  assert.ok(changes.length <= 5, 'changes list stays bounded');
+
+  // Switching the UI stage tab while the loop cycle remains in awaiting_direction must not invent a stage change.
+  const tabPeek = buildGoalViewCheckpoint({
+    ...nextData,
+    goal: { ...nextData.goal, stage: 'watch' },
+  }, detail({ goalId: 'g' }), null, () => '2026-12-22T02:05:00Z');
+  assert.deepEqual(diffSinceLastView(next, tabPeek), [], 'tab inspection never fakes a stage transition');
+
+  const outage = buildGoalViewCheckpoint({
+    ...baseData,
+    metric: metric({ current: null, freshness: 'unavailable' }),
+  }, detail({ goalId: 'g' }), null, () => '2026-12-22T02:00:00Z');
+  assert.ok(diffSinceLastView(prev, outage).some(item => item.kind === 'metric_unavailable'));
+});
+
+test('since-last-view preserves a pending owner gate through a tree outage and acknowledgement until a present tree resolves it', () => {
+  const store = new Map<string, string>();
+  const storage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); } };
+  const data: GoalSurfaceDocument['dataModel'] = {
+    goal: { id: 'g', title: 'T', stage: 'explore', status: 'active' },
+    evidence: [], solutions: [], selectedSolutionId: null, pr: null, loop: null,
+  };
+  const tree = (pendingOwnerGate: AcceptanceTreeView['pendingOwnerGate']): AcceptanceTreeView => ({
+    revision: 1,
+    objective: 'Release safely',
+    firstScreenMode: 'compact_gates',
+    activeTier: 'default_on',
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: 'active',
+    gates: [{ id: 'g', title: 'Owner approval', tier: 'owner_gated', verdict: 'unverified', thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'owner' }],
+    metrics: [],
+    pendingOwnerGate,
+  });
+  const pendingGate: NonNullable<AcceptanceTreeView['pendingOwnerGate']> = {
+    gateId: 'g', requestedBy: 'agent', requestedAt: '2026-12-22T01:00:00Z', reason: 'Approve release', violations: [],
+  };
+  const baseline = buildGoalViewCheckpoint(data, undefined, tree(pendingGate), () => '2026-12-22T01:00:00Z');
+  assert.equal(baseline.acceptanceTreeAvailable, true);
+  assert.equal(baseline.pendingOwnerGateId, 'g');
+
+  const changedData: GoalSurfaceDocument['dataModel'] = {
+    ...data,
+    evidence: [{ id: 'ev-new', source: 'probe', severity: 'medium', title: 'New finding', detail: 'd' }],
+  };
+  // Neither the data model nor the reader has a tree during this revisit.
+  const missingTree = buildGoalViewCheckpoint(changedData, undefined, undefined, () => '2026-12-22T02:00:00Z');
+  assert.equal(missingTree.acceptanceTreeAvailable, false);
+  assert.equal(missingTree.pendingOwnerGateId, undefined);
+  const outageChanges = diffSinceLastView(baseline, missingTree);
+  assert.ok(outageChanges.some(item => item.kind === 'evidence_added'), 'the unrelated evidence change is still reported');
+  assert.deepEqual(outageChanges.filter(item => item.kind.startsWith('gate_')), [], 'a missing tree cannot resolve or open a gate');
+
+  const acknowledged = acknowledgeGoalViewChanges(baseline, missingTree);
+  assert.equal(acknowledged.acceptanceTreeAvailable, false, 'the acknowledgement still records an unavailable current tree');
+  assert.equal(acknowledged.pendingOwnerGateId, 'g', 'mark-read carries forward the last known gate');
+  writeGoalViewCheckpoint(storage, null, 'g', acknowledged);
+  const storedBaseline = readGoalViewCheckpoint(storage, null, 'g');
+  assert.ok(storedBaseline);
+  assert.equal(storedBaseline.acceptanceTreeAvailable, false);
+  assert.equal(storedBaseline.pendingOwnerGateId, 'g', 'the carried gate survives localStorage serialization');
+  assert.deepEqual(diffSinceLastView(storedBaseline, missingTree), [], 'acknowledgement clears the unrelated change without inventing a gate transition');
+
+  const returnedTree = buildGoalViewCheckpoint(changedData, undefined, tree(pendingGate), () => '2026-12-22T03:00:00Z');
+  assert.deepEqual(diffSinceLastView(storedBaseline, returnedTree), [], 'the same returning gate is neither new nor resolved');
+
+  const resolvedTree = buildGoalViewCheckpoint(changedData, undefined, tree(null), () => '2026-12-22T04:00:00Z');
+  assert.equal(resolvedTree.acceptanceTreeAvailable, true);
+  assert.equal(resolvedTree.pendingOwnerGateId, null);
+  assert.deepEqual(diffSinceLastView(storedBaseline, resolvedTree).map(item => item.kind), ['gate_resolved'], 'an explicit null on a present tree resolves the carried gate');
+  assert.deepEqual(diffSinceLastView(returnedTree, resolvedTree).map(item => item.kind), ['gate_resolved'], 'the direct pending-to-null transition also resolves it');
+
+  // Existing localStorage records predate acceptanceTreeAvailable and remain readable.
+  const legacyRaw: Record<string, unknown> = { ...baseline };
+  delete legacyRaw.acceptanceTreeAvailable;
+  storage.setItem(GOAL_VIEW_CHECKPOINT_KEY, JSON.stringify({ goals: { legacy: legacyRaw } }));
+  const legacy = readGoalViewCheckpoint(storage, null, 'legacy');
+  assert.ok(legacy);
+  assert.equal(legacy.acceptanceTreeAvailable, true, 'legacy checkpoints retain their prior observed-tree semantics');
+  assert.equal(legacy.pendingOwnerGateId, 'g');
+  assert.deepEqual(
+    diffSinceLastView(legacy, resolvedTree).map(item => item.kind).filter(kind => kind.startsWith('gate_')),
+    ['gate_resolved'],
+  );
+});
+
+test('localizeSynthesizedText translates stock daemon copy across zh/en/ja and preserves custom text verbatim', () => {
+  try {
+    setLocale('zh');
+    assert.equal(localizeSynthesizedText('Choose the direction; a human starts the sandbox build'), t('a2ui.synth.banner.decide'));
+    assert.equal(localizeSynthesizedText('Solution options'), t('a2ui.synth.section.solutions'));
+    assert.equal(localizeSynthesizedText('Dismiss cycle'), t('a2ui.action.dismiss_cycle'));
+    assert.match(localizeSynthesizedText('Cycle cyc-123 updated 2026-12-22T06:40:00Z') ?? '', /本轮周期更新于/);
+    assert.equal(localizeSynthesizedText('Review exact test commands and results'), t('a2ui.synth.check.tests'));
+    assert.equal(localizeSynthesizedText('Inspect changed files and unified diff'), t('a2ui.synth.check.diff'));
+    assert.equal(localizeSynthesizedText('Open PR #419 and review CI'), t('a2ui.synth.check.openPr', '#419'));
+    assert.equal(localizeSynthesizedText('Custom agent briefing headline'), 'Custom agent briefing headline');
+    assert.equal(localizeSynthesizedText('No telemetry connected'), 'No telemetry connected');
+    setLocale('ja');
+    assert.equal(localizeSynthesizedText('Replanning required: measured regression'), t('a2ui.synth.replan.regressedTitle'));
+    setLocale('en');
+    assert.equal(localizeSynthesizedText('Grounded observations and open hypotheses'), 'Grounded observations and open hypotheses');
+  } finally { setLocale('zh'); }
+});
+
+test('EvidenceList folds long populated lists beyond 4 findings and expands in place', async testCtx => {
+  testCtx.after(unmountAll);
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    id: `ev-${i}`, source: 'probe', severity: (i === 0 ? 'high' : 'low') as 'high' | 'low',
+    title: `Finding ${i + 1}`, detail: `Detail ${i + 1}`,
+  }));
+  const surface = spec([{ id: 'ev', type: 'EvidenceList', title: 'Evidence', items: bind('/evidence') }], 'ev');
+  const view = await render(canvas({ surface, ctx: context({ goal: { id: 'g', title: 'T' }, evidence: items }) }));
+  assert.equal(view.root.findAllByType('li').length, 4);
+  const toggle = view.root.findByProps({ className: 'ghost gs-evidence-more' });
+  assert.equal(says(toggle), t('a2ui.evidence.showMore', 2));
+  await act(async () => toggle.props.onClick());
+  assert.equal(view.root.findAllByType('li').length, 6);
+  assert.equal(says(view.root.findByProps({ className: 'ghost gs-evidence-more' })), t('a2ui.evidence.showLess'));
+});
+
+test('attached Stitch Loop surfaces the 4-stage bar automatically, keeps decide/review/watch focused, and supports mark-read', async context => {
+  const globals = globalThis as Record<string, unknown>;
+  const savedWindow = globals.window;
+  const store = new Map<string, string>();
+  globals.window = { localStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); } } };
+  context.after(async () => { await unmountAll(); globals.window = savedWindow; });
+
+  const prev = buildGoalViewCheckpoint({
+    goal: { id: 'g', title: 'T', stage: 'explore', status: 'active' },
+    metric: metric({ current: 2, freshness: 'fresh' }),
+    evidence: [], solutions: [], selectedSolutionId: null, pr: null, loop: null,
+  }, undefined, null, () => '2026-12-22T01:00:00Z');
+  writeGoalViewCheckpoint(store.size >= 0 ? (globals.window as { localStorage: Storage }).localStorage : null, null, 'g', prev);
+
+  const api = new Api('');
+  const attachedLoop: StitchLoop = {
+    id: 'loop-1', goalId: 'g', name: 'Guard', template: 'security', repoPath: '/srv/repo',
+    targetUrl: null, autonomyMode: 'propose', paused: false, state: 'optimizing',
+    cycleId: 'cyc-1', cycleStage: 'awaiting_direction', updatedAt: null, lastProbedAt: null,
+  };
+  const decideEnv = {
+    ok: true, goalId: 'g', stage: 'decide' as const, source: 'synthesized' as const,
+    updatedAt: '2026-12-22T06:40:00Z',
+    surface: spec([
+      { id: 'root', type: 'Stack', children: ['banner', 'sols'] },
+      { id: 'banner', type: 'StatusBanner', tone: 'warning', title: 'Choose the direction; a human starts the sandbox build', subtitle: bind('/goal/sinceDelta') },
+      { id: 'sols', type: 'SolutionCompare', title: 'Solution options', items: bind('/solutions'), selectedId: bind('/selectedSolutionId') },
+    ]),
+    dataModel: {
+      goal: { id: 'g', title: 'T', stage: 'decide' as const, sinceDelta: 'Cycle cyc-1 updated 2026-12-22T06:40:00Z' },
+      metric: metric({ current: 1, freshness: 'fresh' }),
+      evidence: [],
+      solutions: [{ id: 's1', title: 'Minimal patch', summary: 'Fix TLS', risk: 'low' as const, scope: '1 file', tradeoffs: ['Small'], visualPreviewPath: 'https://example.com/preview' }],
+      selectedSolutionId: null,
+      loop: { id: 'loop-1', template: 'security' as const, autonomyMode: 'propose' as const, state: 'optimizing' as const, cycleId: 'cyc-1', cycleStage: 'awaiting_direction' as const },
+    },
+    loop: attachedLoop,
+    activeCycle: { id: 'cyc-1' },
+  };
+  context.mock.method(api, 'listStitchLoops', async () => [attachedLoop]);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'getGoalSurface', async () => decideEnv);
+
+  const page = await render(React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g', reader: { goal, tree: null, onOpen() {} }, onClassic() {},
+  }));
+  await settle();
+
+  const bar = page.root.findByProps({ className: 'gs-bar' });
+  assert.equal(bar.props.hidden, false, 'stage bar surfaces automatically when a Stitch Loop is attached');
+  assert.equal(page.root.findAllByProps({ className: 'gs-overview' }).length, 0, 'decide stage stays focused without burying proposals under overview');
+  assert.ok(says(page.root).includes(t('a2ui.synth.banner.decide')), 'stock banner is localized');
+  assert.ok(says(page.root).includes(t('a2ui.solution.preview')), 'safe visualPreviewPath is exposed');
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'goal-since-changes' }).length, 1, 'changes since last view surfaced');
+
+  await act(async () => page.root.findByProps({ 'data-testid': 'goal-since-mark-read' }).props.onClick());
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'goal-since-changes' }).length, 0, 'mark-read returns strip to quiet immediately');
+});
+
+test('DiffPreview distinguishes attached PR without diff from missing PR and localizes stats cleanly', async testCtx => {
+  testCtx.after(unmountAll);
+  const surface = spec([{ id: 'diff', type: 'DiffPreview', pr: bind('/pr') }], 'diff');
+  const attachedNoDiff = await render(canvas({
+    surface,
+    ctx: context({
+      goal: { id: 'g', title: 'T' },
+      pr: { number: 419, branch: 'fix/x', stats: '0 files · +0 / -0', testReport: '', testStatus: 'untested', lines: [] },
+    }),
+  }));
+  const noDiffText = says(attachedNoDiff.root);
+  assert.ok(noDiffText.includes(t('a2ui.pr.noDiff')), 'shows no-diff notice instead of missing-PR');
+  assert.ok(!noDiffText.includes(t('a2ui.pr.empty')), 'never claims no PR attached when PR #419 is present');
+  assert.ok(!noDiffText.includes('0 files'), 'omits ambiguous 0 files when no diff lines were recorded');
+  await unmountAll();
+
+  const withLines = await render(canvas({
+    surface,
+    ctx: context({
+      goal: { id: 'g', title: 'T' },
+      pr: { number: 420, branch: 'fix/y', stats: '2 files · +18 / -4', testReport: 'ok', testStatus: 'passed', lines: [{ t: 'add', s: '+ok' }] },
+    }),
+  }));
+  assert.ok(says(withLines.root).includes(t('a2ui.pr.stats', 2, 18, 4)), 'localizes file/line stats');
 });

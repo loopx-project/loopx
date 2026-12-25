@@ -182,9 +182,13 @@ export function recoverableProgress(
   if (displaced && !independentReplies(facts.later, prior, actor, request)) return null;
 
   // A crash between settlement and Chat publication needs no new execution lease.
+  // A committed typed_blocked_writeback_no_spend journal legitimately has quota_spent === false.
   if (journal.status === "committed") {
+    const completedPhases = Array.isArray(inspection.completed_phases) ? inspection.completed_phases : [];
+    const committedNoSpend = recorded.quota_spent === false
+      && completedPhases.includes("typed_blocked_writeback_no_spend");
     return recovery.action === "return_existing" && inspection.replay_legal === true
-      && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
+      && recorded.state_written === true && (recorded.quota_spent === true || committedNoSpend) ? {} : null;
   }
 
   const run = jsonObject(facts.spend_run);

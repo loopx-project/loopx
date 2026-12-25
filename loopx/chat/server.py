@@ -1735,6 +1735,7 @@ def serve_chat(
         return _goal_public_context(*_load_registry_and_goal(server.registry_path, str(session["goal_id"])))
 
     def start_services() -> None:
+        server.runtime_controller.recover_dead_execution_turns()
         server.delegation_wake_service = DelegationWakeService(
             server.runtime_controller, goal_context=_wake_goal_context
         ).start()
