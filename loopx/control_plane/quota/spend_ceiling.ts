@@ -603,13 +603,6 @@ function consumesHeadroom(r: Reservation): boolean {
     || ((r.state === "settled" || r.state === "breached") && !r.usage_visible);
 }
 
-export function outstandingReservation(s: Store, unitValue: SpendUnit, agentId: string | null): number {
-  return s.reservations
-    .filter(r => consumesHeadroom(r) && r.unit === unitValue
-      && (r.agent_id === null || r.agent_id === agentId))
-    .reduce((sum, r) => sum + heldByReservation(r), 0);
-}
-
 function outstandingForRule(reservations: Reservation[], rule: Rule): number {
   return reservations
     .filter(r => consumesHeadroom(r) && r.unit === rule.unit

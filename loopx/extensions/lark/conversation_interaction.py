@@ -29,7 +29,6 @@ from .inbox_reply import (
     CommandRunner,
     SourceAuthorityVerifier,
     reply_lark_event_inbox,
-    update_lark_inbox_reply,
 )
 from .manager_reply_format import repair_manager_reply_text
 from .outbound import present_lark_conversation_text
@@ -268,56 +267,4 @@ def deliver_lark_markdown_reply(
             "error": str(exc),
             "reply_verified": False,
             "source_acknowledged": False,
-        }
-
-
-def update_lark_progress_reply(
-    *,
-    project: str | Path,
-    config_path: str | Path,
-    message_id: str,
-    text: str,
-    previous_text: str,
-    attempt: Mapping[str, Any],
-    before_send: Callable[[str], Any],
-    delivery_attempt_recorder: Callable[[Any], None],
-    reply_placement: str | None = None,
-    finalize_reactions: bool = False,
-    require_previous_text_match: bool = False,
-    source_membership_verifier: Callable[[], bool] | None = None,
-    source_authority_verifier: SourceAuthorityVerifier | None = None,
-    runner: CommandRunner | None = None,
-    fail_open: bool = False,
-) -> dict[str, Any]:
-    """Update an existing Markdown `post` progress reply in place."""
-    effective_runner = runner if runner is not None else _inbox_reply._default_runner
-    try:
-        formatted_text, repairs = format_lark_markdown_reply(text)
-        result = update_lark_inbox_reply(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
-            text=formatted_text,
-            previous_text=previous_text,
-            attempt=attempt,
-            reply_placement=reply_placement,
-            runner=effective_runner,
-            source_membership_verifier=source_membership_verifier,
-            source_authority_verifier=source_authority_verifier,
-            before_send=before_send,
-            delivery_attempt_recorder=delivery_attempt_recorder,
-            finalize_reactions=finalize_reactions,
-            require_previous_text_match=require_previous_text_match,
-        )
-        if repairs:
-            result["rich_text_repairs"] = repairs
-        return result
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        if not fail_open:
-            raise
-        return {
-            "ok": False,
-            "status": "update_error",
-            "error": str(exc),
-            "reply_verified": False,
         }

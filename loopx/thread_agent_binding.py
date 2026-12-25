@@ -277,12 +277,6 @@ def _bindings_for_goal(goal: dict[str, Any]) -> list[dict[str, str]]:
     return result
 
 
-def goal_thread_bindings(goal: dict[str, Any]) -> list[dict[str, str]]:
-    """Every thread binding the owner accepts on one Goal, in registry order."""
-
-    return _bindings_for_goal(goal)
-
-
 def list_attached_session_bindings(goals: Iterable[Any]) -> list[dict[str, Any]]:
     """Read-only listing of every external-session binding, one row per binding.
 
