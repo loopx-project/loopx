@@ -43,6 +43,7 @@ from .codex_execution_preparation import (
 )
 
 CONTEXT_LIFECYCLE_HOOKS = CODEX_CLI_HOOKS_HOST_CAPABILITIES.hook_events
+_CODEX_INBOX_TURN_FILENAME = "codex-inbox-turn.json"
 
 
 class NativeContextSessionUnavailable(ValueError):
@@ -233,6 +234,86 @@ class NativeInboxReadScope:
     summarize_assessed_requests: bool = False
 
 
+def record_codex_inbox_turn_capture(
+    payload: Mapping[str, Any],
+    *,
+    capture_path: str | Path,
+    capture_sha256: str,
+    directory: str | None,
+) -> None:
+    """Persist a bound Codex App session's capture pointer for turn-bound Inbox reads.
+
+    Never writes ``state.json`` or forges a ``SessionStart`` ``context_epoch`` so
+    delta-delivery continuity remains strictly hook-owned.
+    """
+    session = os.environ.get("CODEX_THREAD_ID")
+    if (
+        not session
+        or not directory
+        or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"
+        or not private_capture_supported()
+        or payload.get("ok") is not True
+    ):
+        return
+    goal_id = payload.get("goal_id")
+    raw_registry = payload.get("registry")
+    receipt = payload.get("heartbeat_receipt")
+    ic = payload.get("interaction_contract")
+    ac = ic.get("agent_channel") if isinstance(ic, Mapping) else None
+    prep = ac.get("execution_preparation") if isinstance(ac, Mapping) else None
+    if not isinstance(prep, Mapping):
+        prep = payload.get("execution_preparation")
+    agent_id = prep.get("agent_id") if isinstance(prep, Mapping) else None
+    if not isinstance(agent_id, str) or not agent_id:
+        identity = payload.get("agent_identity")
+        agent_id = identity.get("agent_id") if isinstance(identity, Mapping) else None
+    if (
+        not isinstance(goal_id, str)
+        or not goal_id
+        or not isinstance(agent_id, str)
+        or not agent_id
+        or not isinstance(raw_registry, str)
+        or not raw_registry
+        or not isinstance(receipt, Mapping)
+        or not isinstance(receipt.get("turn_instance_id"), str)
+        or not receipt.get("turn_instance_id")
+        or not isinstance(capture_sha256, str)
+        or not BARE_SHA256_PATTERN.fullmatch(capture_sha256)
+    ):
+        return
+    from ...thread_agent_binding import resolve_registry_thread_agent_binding
+
+    try:
+        binding = resolve_registry_thread_agent_binding(
+            registry_path=Path(raw_registry), host_surface="codex-app", thread_id=session,
+        )
+        if (binding.get("status"), binding.get("goal_id"), binding.get("agent_id")) != (
+            "bound", goal_id, agent_id,
+        ):
+            return
+        with _locked(directory) as root:
+            write_decision_capture(
+                root / _CODEX_INBOX_TURN_FILENAME,
+                {
+                    "session_id": session,
+                    "goal_id": goal_id,
+                    "agent_id": agent_id,
+                    "recovery": {
+                        "path": str(Path(capture_path).resolve()),
+                        "sha256": capture_sha256,
+                        "goal_id": goal_id,
+                        "agent_id": agent_id,
+                        **({} if receipt.get("native_inbox_directory_bound") is True else {
+                            "inbox_workspace": native_preparation_workspace(Path.cwd()),
+                        }),
+                    },
+                },
+                publish=os.replace,
+            )
+    except (OSError, ValueError):
+        return
+
+
 def native_inbox_read_scope(
     *,
     registry_path: Path,
@@ -260,7 +341,8 @@ def native_inbox_read_scope(
         directory = codex_context_directory(directory=context_directory, root=context_root, session=session)
         if directory is None:
             return None
-        state = _state(_private_root(directory))
+        private_dir = _private_root(directory)
+        state = _state(private_dir)
         recovery = state.get("recovery")
         if (
             state.get("session_id") != session
@@ -268,7 +350,16 @@ def native_inbox_read_scope(
             or recovery.get("goal_id") != goal_id
             or recovery.get("agent_id") != agent_id
         ):
-            return None
+            saved = _read(private_dir / _CODEX_INBOX_TURN_FILENAME, private=True)
+            saved_recovery = saved.get("recovery")
+            if (
+                saved.get("session_id") != session
+                or not isinstance(saved_recovery, dict)
+                or saved_recovery.get("goal_id") != goal_id
+                or saved_recovery.get("agent_id") != agent_id
+            ):
+                return None
+            recovery = saved_recovery
         _, _, guard = read_context_capture_file(recovery["path"], recovery["sha256"], private=True)
         receipt = guard.get("heartbeat_receipt")
         if (

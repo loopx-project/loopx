@@ -483,6 +483,32 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
         include_vision_detail=progressive_enabled and "vision" in detail_sections,
         max_page_output_bytes=max_output_bytes, reader_argv=reader_argv)
+    if (
+        captured_file_host is None
+        and directory is not None
+        and getattr(args, "quota_command", None) == "should-run"
+        and (
+            getattr(args, "turn_instance_id", None)
+            or bool(getattr(args, "begin_turn", False))
+        )
+    ):
+        from ..control_plane.turn_driver.codex_context import record_codex_inbox_turn_capture
+
+        wire_path = capture_directory / "delivery.json"
+        if isinstance(recovery, dict) and isinstance(recovery.get("path"), str) and isinstance(recovery.get("sha256"), str):
+            inbox_path, inbox_sha = recovery["path"], recovery["sha256"]
+        elif wire_path.is_file():
+            inbox_path = str(wire_path)
+            inbox_sha = hashlib.sha256(wire_path.read_bytes()).hexdigest()
+        else:
+            inbox_path, inbox_sha = "", ""
+        if inbox_path and inbox_sha:
+            record_codex_inbox_turn_capture(
+                payload,
+                capture_path=inbox_path,
+                capture_sha256=inbox_sha,
+                directory=directory,
+            )
     readable = _present_work_opening(view, reader_argv=reader_argv, output_limit=max_output_bytes)
     if progressive_enabled and captured_file_host is None and directory is not None and view.get("first_read_reference"):
         from ..control_plane.turn_driver.native_selection_layout import SELECTION_DECODING_GUIDANCE
