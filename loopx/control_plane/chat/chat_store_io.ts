@@ -1324,6 +1324,7 @@ export async function appendMessageUnderLock(
     origin?: string | null;
     messageId?: string | null;
     goalDraft?: JsonObject | null;
+    gitChanges?: JsonObject | null;
     returnDispatchProvider?: string | null;
   },
   numbers?: SourceNumbers,
@@ -1339,6 +1340,9 @@ export async function appendMessageUnderLock(
     ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     ...(input.uploads && input.uploads.length > 0 ? { uploads: input.uploads } : {}),
     ...(input.goalDraft && input.role === "agent" ? { goal_draft: input.goalDraft } : {}),
+    ...(input.gitChanges && Object.keys(input.gitChanges).length > 0 && input.role === "agent"
+      ? { git_changes: input.gitChanges }
+      : {}),
     ...(input.returnDispatchProvider && input.origin === "manager_followup" && input.role === "agent"
       ? { return_dispatch_provider: opaqueId(input.returnDispatchProvider, "return_dispatch_provider") }
       : {}),

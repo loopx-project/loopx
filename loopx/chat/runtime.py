@@ -1402,6 +1402,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # Manager/native/external conversations have different execution
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
+                git_baseline = None
+                try:
+                    from .git_turn_snapshot import capture_git_turn_baseline
+
+                    git_baseline = capture_git_turn_baseline(getattr(adapter, "work_dir", None))
+                except Exception:  # noqa: BLE001 - git snapshot must fail open.
+                    git_baseline = None
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
                     from .attachments import local_goal_reply_route
                     if current_turn.get("uploads"):
@@ -1455,6 +1462,21 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             event_buffer.close()
             if execution_ended():
                 return
+            if git_baseline is not None:
+                try:
+                    from .git_turn_snapshot import compute_git_turn_changes
+
+                    git_changes = compute_git_turn_changes(git_baseline)
+                    if git_changes is not None:
+                        response = {**response, "git_changes": git_changes}
+                        self.store.append_event(
+                            session_id,
+                            turn_id,
+                            kind="git.changes",
+                            payload=git_changes,
+                        )
+                except Exception:  # noqa: BLE001 - git snapshot must fail open without breaking Turn completion.
+                    pass
             completed = utc_now()
             completed_turn = self.store.update_turn(
                 session_id,

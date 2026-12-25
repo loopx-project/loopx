@@ -146,6 +146,8 @@ test('link tokens default to read-only, reject invalid scopes, and report scope 
     }) })).status, 403);
   }
   assert.equal((await req('/api/loopx/goals/demo/permission', issued.token, { method: 'POST', body: JSON.stringify({ permission: 'full_access' }) })).status, 403);
+  assert.equal((await req('/api/loopx/goals/demo/git/fetch', issued.token, { method: 'POST', body: '{}' })).status, 403);
+  assert.equal((await req('/api/loopx/goals/demo/git/pull', issued.token, { method: 'POST', body: '{}' })).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token)).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token, { method: 'POST', body: '{}' })).status, 403);
 });
