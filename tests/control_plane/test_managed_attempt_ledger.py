@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+from typing import Any
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LEDGER_TS = REPO_ROOT / "loopx" / "control_plane" / "collaboration" / "managed_attempt_ledger.ts"
@@ -629,3 +632,346 @@ def test_resolve_advancement_attempt_id_delegates_primary_action_selection_requi
         recheck=lambda token, _turn: (early_calls.append(token), True)[1],
     ) is None
     assert early_calls == []
+
+
+def test_phase5_ts_held_frontier_bypass_admission_and_replan_semantics() -> None:
+    """TS admission and replan_semantics admit held_frontier_bypass fail-closed."""
+    repo_root = Path(__file__).resolve().parents[2]
+    admission_ts = repo_root / "loopx/control_plane/collaboration/managed_session_admission.ts"
+    replan_ts = repo_root / "loopx/control_plane/work_items/replan_semantics.ts"
+    digest = "a" * 64
+    session_id = "1" * 32
+    replan_id = "managed-session.replan." + "b" * 40
+
+    script = f"""
+import {{ admitManagedSessionIdentity, admitManagedSessionTurn }} from {json.dumps(admission_ts.as_uri())};
+import {{
+  HELD_FRONTIER_BYPASS_KIND,
+  parseReceiptReviewCheckpoints,
+  readHeldFrontierBypassRevision,
+  requiredSemanticOutcomes,
+}} from {json.dumps(replan_ts.as_uri())};
+
+const goal = {{
+  goal_id: "g1", goal_instance_id: null,
+  registered_agents: ["worker-a"], workspace_path: "/tmp/repo",
+}};
+const identity = admitManagedSessionIdentity({{
+  goal, goal_active: true, workspace_path: goal.workspace_path, managed_agent_id: "worker-a",
+}});
+const actor = {{
+  schema_version: "loopx_managed_session_actor_v0",
+  goal_id: "g1", goal_instance_id: null, agent_id: "worker-a",
+  session_id: "{session_id}", workspace_path: "/tmp/wt",
+}};
+const session = {{
+  ...identity,
+  session_id: "{session_id}", goal_id: "g1", managed_agent_id: "worker-a",
+  session_mode: "managed_runtime", agent_id: "agy-cli", executor_endpoint_id: "agy-cli",
+  adapter_kind: "oar_runtime", managed_workspace_path: "/tmp/repo",
+  managed_worktree: "/tmp/wt", managed_worktree_registration: "d".repeat(64),
+  status: "ready", active_turn_id: null, continue_goal: true,
+  upstream_mode: "default", upstream_thread_id: "t-1", updated_at: "rev-1",
+}};
+const baseReq = {{
+  operation: "native_turn", host: "oar", actor,
+  turn_instance_id: "{replan_id}", todo_id: null, work_kind: "native_turn",
+  validation_command: null,
+  held_frontier_bypass: {{ held_advancement_digest: "{digest}" }},
+}};
+
+const admitted = admitManagedSessionTurn({{
+  session, goal, goal_active: true, request: baseReq, queued_turn_count: 0, observed_worktree: "/tmp/wt",
+}});
+
+function rejects(req) {{
+  try {{
+    admitManagedSessionTurn({{ session, goal, goal_active: true, request: req, queued_turn_count: 0, observed_worktree: "/tmp/wt" }});
+    return false;
+  }} catch (err) {{
+    return String(err);
+  }}
+}}
+
+const badDigest = rejects({{ ...baseReq, held_frontier_bypass: {{ held_advancement_digest: "not-hex" }} }});
+const withTodo = rejects({{ ...baseReq, todo_id: "todo_1" }});
+const badTurnId = rejects({{ ...baseReq, turn_instance_id: "managed-session.advancement." + "b".repeat(40) }});
+const mixedSources = rejects({{
+  ...baseReq,
+  idle_delegation: {{ frontier_revision: "c".repeat(64), held_advancement_digest: "{digest}" }},
+}});
+
+const trigger = {{
+  kind: HELD_FRONTIER_BYPASS_KIND,
+  frontier_revision: "{digest}",
+  agent_id: "worker-a",
+  reason: "All open Agent Todos are held by scoped user_action_required stops with no global user_gate.",
+}};
+const checkpoints = parseReceiptReviewCheckpoints(HELD_FRONTIER_BYPASS_KIND, "{digest}");
+const parsedRev = readHeldFrontierBypassRevision(HELD_FRONTIER_BYPASS_KIND, "{digest}");
+const outcomes = requiredSemanticOutcomes({{ required: true, triggers: [trigger] }});
+
+console.log(JSON.stringify({{
+  kind: HELD_FRONTIER_BYPASS_KIND,
+  admittedOk: Boolean(admitted && admitted.actor && admitted.actor.agent_id === "worker-a"),
+  badDigest: Boolean(badDigest),
+  withTodo: Boolean(withTodo),
+  badTurnId: Boolean(badTurnId),
+  mixedSources: Boolean(mixedSources),
+  checkpoints,
+  parsedRev,
+  outcomes,
+}}));
+"""
+    data = _run_node(script)
+    assert data["kind"] == "held_frontier_bypass"
+    assert data["admittedOk"] is True
+    assert data["badDigest"] is True
+    assert data["withTodo"] is True
+    assert data["badTurnId"] is True
+    assert data["mixedSources"] is True
+    assert data["checkpoints"] == [{"kind": "held_frontier_bypass", "frontier_revision": digest}]
+    assert data["parsedRev"] == digest
+    assert "fresh_vision_path_outcome" in data["outcomes"]
+
+
+def test_phase5_goal_frontier_held_bypass_obligation_and_anti_spin_ack() -> None:
+    """Core emits one held_frontier_bypass obligation per digest, blocked by global user_gate or ack."""
+    from loopx.control_plane.goals.goal_frontier import build_goal_frontier_projection_context_from_status
+    from loopx.control_plane.todos.todo_semantics import advancement_snapshot_digest
+
+    open_todo = {
+        "todo_id": "todo_coarse",
+        "role": "agent",
+        "claimed_by": "worker-a",
+        "task_class": "advancement_task",
+        "status": "open",
+        "priority": "P1",
+        "text": "Review PRs and deploy",
+        "content_revision": "rev-coarse-1",
+        "updated_at": "2026-12-25T10:00:00Z",
+    }
+    items = [open_todo]
+    digest = advancement_snapshot_digest(items, "worker-a")
+    assert digest and len(digest) == 64
+
+    bypass_req = {"agent_id": "worker-a", "frontier_revision": digest}
+    agent_summary = {"open_count": 1, "advancement_open_count": 1}
+
+    def _eval(
+        *,
+        user_summary: dict[str, Any],
+        latest_ack: dict[str, Any] | None = None,
+        bypass: dict[str, Any] | None = bypass_req,
+    ) -> dict[str, Any] | None:
+        item: dict[str, Any] = {"goal_id": "g1", "status": "active"}
+        if latest_ack is not None:
+            item["autonomous_replan_ack"] = latest_ack
+        status_payload: dict[str, Any] = {"run_history": {"goals": []}}
+        if bypass is not None:
+            status_payload["held_frontier_bypass_request"] = bypass
+        ctx = build_goal_frontier_projection_context_from_status(
+            goal_id="g1",
+            agent_id="worker-a",
+            status_payload=status_payload,
+            item=item,
+            project_asset=None,
+            user_todo_summary=user_summary,
+            agent_todo_summary=agent_summary,
+            work_lane_contract=None,
+            neutral_replan_ack_classifications=set(),
+            agent_todo_source_items=items,
+            goal_status="active",
+        )
+        return ctx.get("frontier_replan_obligation") or ctx.get("replan_obligation")
+
+    # 1) Active goal, 0 global user_gates (even with 6 ordinary user_action items), matching digest -> emits bypass!
+    ob = _eval(user_summary={"open_count": 6, "gate_open_items": []})
+    assert ob is not None and ob["required"] is True
+    assert any(t["kind"] == "held_frontier_bypass" and t["frontier_revision"] == digest for t in ob["triggers"])
+
+    # 2) Anti-spin: once effective_replan_ack discharges this digest, Core suppresses re-emission (0-Token quiet).
+    ob_acked = _eval(
+        user_summary={"open_count": 6, "gate_open_items": []},
+        latest_ack={
+            "schema_version": "replan_ack_v0",
+            "recorded": True,
+            "agent_id": "worker-a",
+            "replan_obligation_id": ob["obligation_id"],
+            "replan_trigger_checkpoints": [{"kind": "held_frontier_bypass", "frontier_revision": digest}],
+            "semantic_delta": {
+                "accepted": True,
+                "obligation_id": ob["obligation_id"],
+                "outcomes": ["fresh_vision_path_outcome"],
+            },
+            "recorded_at": "2026-12-25T10:05:00Z",
+        },
+    )
+    assert ob_acked is None or not any(t["kind"] == "held_frontier_bypass" for t in ob_acked.get("triggers") or ())
+
+    # 3) Global user_gate open -> MUST NOT emit held_frontier_bypass.
+    ob_gated = _eval(user_summary={"open_count": 1, "gate_open_items": [{"todo_id": "todo_global_gate", "status": "open"}]})
+    assert ob_gated is None or not any(t["kind"] == "held_frontier_bypass" for t in ob_gated.get("triggers") or ())
+
+    # 4) Stale digest mismatch -> MUST NOT emit held_frontier_bypass.
+    ob_stale = _eval(
+        user_summary={"open_count": 6, "gate_open_items": []},
+        bypass={"agent_id": "worker-a", "frontier_revision": "0" * 64},
+    )
+    assert ob_stale is None or not any(t["kind"] == "held_frontier_bypass" for t in ob_stale.get("triggers") or ())
+
+    # 5) Zero open User Todos (direct agent question, no non-blocking user_action split-brain) -> stays quiet.
+    ob_no_user = _eval(user_summary={"open_count": 0, "gate_open_items": []})
+    assert ob_no_user is None or not any(t["kind"] == "held_frontier_bypass" for t in ob_no_user.get("triggers") or ())
+
+
+def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersedes_stops(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Split-brain user_action_required triggers bypass replan; ordinary wait stays quiet; owner_wake wakes both."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.capabilities.native_chat import managed_retry as mr
+    from loopx.control_plane.todos.todo_semantics import advancement_snapshot_digest
+
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "g1", "goal_instance_id": None, "agent_id": "worker-a", "session_id": "s1",
+    }
+    todo = {
+        "todo_id": "todo_coarse", "role": "agent", "claimed_by": "worker-a", "task_class": "advancement_task",
+        "status": "open", "priority": "P1", "content_revision": "rev-coarse-1", "updated_at": "2026-12-25T10:00:00Z",
+    }
+    digest = advancement_snapshot_digest([todo], "worker-a")
+    assert digest
+
+    # verify_held_frontier_bypass freshness fence
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_a, **_kw: [todo])
+    continuation.verify_held_frontier_bypass(SimpleNamespace(), actor, {"held_advancement_digest": digest})
+    with pytest.raises(ValueError, match="held frontier changed"):
+        continuation.verify_held_frontier_bypass(SimpleNamespace(), actor, {"held_advancement_digest": "0" * 64})
+
+    # Advance_idle_session: user_action_required hold -> invokes _submit_idle_replan(bypass_digest=digest)
+    # whereas ordinary wait hold -> returns None (zero spin).
+    def _run_idle(stop_kind: str) -> tuple[Any, list[str]]:
+        bypass_calls: list[str] = []
+        service = Mock()
+        service._wake_id = None
+        service.controller.registry_path = tmp_path / "registry.json"
+        service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+        service.submit.return_value = ({"turn_id": "t_bypass"}, True)
+
+        monkeypatch.setattr(continuation, "native_command", lambda *_a, **_kw: {
+            "should_run": True, "effective_action": "normal_run", "selected_todo": todo,
+        })
+        monkeypatch.setattr(continuation, "native_agent_todos", lambda *_a, **_kw: [todo])
+        monkeypatch.setattr(continuation, "recent_automatic_turns", lambda *_a, **_kw: [])
+        monkeypatch.setattr(continuation, "held_choice_ids", lambda *_a, **_kw: set())
+        monkeypatch.setattr(
+            "loopx.capabilities.native_chat.managed_history.managed_history",
+            lambda *_a, **_kw: SimpleNamespace(latest_stop_superseder=None),
+        )
+        monkeypatch.setattr(
+            "loopx.capabilities.native_chat.managed_route.persisted_revisions",
+            lambda _s, _c, _a, revs, **_kw: revs,
+        )
+        monkeypatch.setattr(
+            "loopx.capabilities.native_chat.managed_progress.settle_displaced_progress",
+            lambda *_a, **_kw: False,
+        )
+
+        def fake_resolve(_store, _actor, _row, *, on_wait=None, on_user_action_stop=None, **_kw):
+            if stop_kind == "user_action_required" and on_user_action_stop:
+                on_user_action_stop()
+            if on_wait:
+                on_wait(False, None)
+            return None
+
+        monkeypatch.setattr(continuation, "_resolve_managed_advancement_operation_id", fake_resolve)
+        monkeypatch.setattr(
+            continuation,
+            "_submit_idle_replan",
+            lambda _svc, _act, *, evidence=None, bypass_digest=None, observed=None: (
+                (bypass_calls.append(bypass_digest), {"turn_id": "t_bypass"})[1] if bypass_digest else None
+            ),
+        )
+        return continuation.advance_idle_session(service, actor), bypass_calls
+
+    res_ua, calls_ua = _run_idle("user_action_required")
+    assert res_ua == {"turn_id": "t_bypass"}
+    assert calls_ua == [digest]
+
+    res_wait, calls_wait = _run_idle("wait")
+    assert res_wait is None
+    assert calls_wait == []
+
+    # held_choice_ids: owner_wake supersedes stopped wait & user_action_required,
+    # populates user_action_held when not owner_wake, and NEVER supersedes failed/quota_exhausted.
+    rev = "advancement." + "d" * 40
+    choices = {"todo_coarse": rev}
+    base_op = mr.choice_operation(choices)
+
+    def _make_choice_turn(status: str, result_kind: str, error_code: str | None = None) -> dict[str, Any]:
+        native: dict[str, Any] = {
+            "ok": status == "stopped",
+            "status": status,
+            "result_kind": result_kind,
+            "agent_selection": {"todo_id": "todo_coarse", "host_invoked": True},
+        }
+        if error_code:
+            native["error_code"] = error_code
+        return {
+            "turn_id": "t-choice",
+            "session_id": "s1",
+            "client_turn_id": "managed." + base_op,
+            "origin": "native_loopx",
+            "status": "completed",
+            "completed_at": "2026-12-25T10:00:00Z",
+            "loopx_execution": True,
+            "_automatic_continuation": True,
+            "loopx_request": {
+                "operation": "native_turn", "work_kind": "native_turn", "host": "oar",
+                "actor": actor, "todo_id": None, "advancement_choices": choices,
+                "turn_instance_id": "managed-session." + base_op,
+            },
+            "response": {"native_loopx": native},
+        }
+
+    def _check_held(turn: dict[str, Any], *, owner_wake: bool) -> tuple[set[str], set[str]]:
+        fake_index = SimpleNamespace(
+            earlier_choices=lambda *_a: [turn],
+            latest_stop_superseder=None,
+        )
+        monkeypatch.setattr(mr, "retained_choice_owner", lambda *_a: actor)
+        monkeypatch.setattr(mr, "_owned_execution", lambda *_a, **_kw: True)
+        monkeypatch.setattr(mr, "_choice_needs_progress", lambda *_a: False)
+        monkeypatch.setattr(mr, "_progress_after_wait", lambda *_a, **_kw: None)
+        monkeypatch.setattr(mr, "task_stop_observation", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            mr,
+            "scheduled_turn_followups",
+            lambda _g, stopped, **_kw: [{"exclude_todo_id": "todo_coarse"}] if stopped else [],
+        )
+        ua_held: set[str] = set()
+        excluded = mr.held_choice_ids(
+            Mock(), {"session_id": "s1"}, actor, {}, {"todo_coarse": rev},
+            index=fake_index, owner_wake=owner_wake, user_action_held=ua_held,
+        )
+        return excluded, ua_held
+
+    ua_turn = _make_choice_turn("stopped", "user_action_required")
+    excl_idle, ua_idle = _check_held(ua_turn, owner_wake=False)
+    assert excl_idle == {"todo_coarse"} and ua_idle == {"todo_coarse"}
+    excl_wake, ua_wake = _check_held(ua_turn, owner_wake=True)
+    assert excl_wake == set() and ua_wake == set()
+
+    wait_turn = _make_choice_turn("stopped", "wait")
+    excl_w_idle, ua_w_idle = _check_held(wait_turn, owner_wake=False)
+    assert excl_w_idle == {"todo_coarse"} and ua_w_idle == set()
+    excl_w_wake, _ = _check_held(wait_turn, owner_wake=True)
+    assert excl_w_wake == set()
+
+    quota_turn = _make_choice_turn("failed", "host_failure", error_code="quota_exhausted")
+    excl_q_wake, _ = _check_held(quota_turn, owner_wake=True)
+    assert excl_q_wake == {"todo_coarse"}

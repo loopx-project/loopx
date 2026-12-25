@@ -393,6 +393,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
   const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
     && request.registered_watch === undefined && request.idle_delegation === undefined
+    && request.held_frontier_bypass === undefined
     && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
     && session.status === "ready" && session.active_turn_id == null;
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
@@ -555,6 +556,7 @@ function quotaRecoveryAttempt(
   if (session.continue_goal !== true || session.status !== "ready" || session.active_turn_id != null
       || request.work_kind !== "native_turn" || request.creation_request !== undefined
       || request.registered_watch !== undefined || request.idle_delegation !== undefined
+      || request.held_frontier_bypass !== undefined
       || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
@@ -763,6 +765,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
     ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
+    ...(request.held_frontier_bypass === undefined ? [] : ["held_frontier_bypass"]),
     ...(request.material_review_page_ref === undefined ? [] : ["material_review_page_ref"]),
     ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
@@ -782,10 +785,13 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
   const page = request.material_review_page_ref;
-  if (page !== undefined || request.idle_delegation !== undefined) {
+  const idleReviewCount = Number(page !== undefined)
+    + Number(request.idle_delegation !== undefined)
+    + Number(request.held_frontier_bypass !== undefined);
+  if (idleReviewCount > 0) {
     if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
       request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
-      (turn && turn._automatic_continuation !== true) || (page !== undefined && request.idle_delegation !== undefined)) {
+      (turn && turn._automatic_continuation !== true) || idleReviewCount > 1) {
       throw new EffectRuntimeRequestError("idle review requires one automatic review source and no task");
     }
   }
@@ -799,6 +805,14 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
       !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
       throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
+    }
+  }
+  if (request.held_frontier_bypass !== undefined) {
+    const proof = requireJsonObject(request.held_frontier_bypass, "held frontier bypass review");
+    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+      Object.keys(proof).length !== 1 || typeof proof.held_advancement_digest !== "string" ||
+      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest)) {
+      throw new EffectRuntimeRequestError("held frontier bypass requires the original held advancement digest");
     }
   }
   if (request.registered_watch !== undefined) {

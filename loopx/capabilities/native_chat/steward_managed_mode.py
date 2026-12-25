@@ -988,6 +988,7 @@ class ManagedSessionTurn:
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
                _idle_delegation: dict[str, str] | None = None,
+               _held_frontier_bypass: dict[str, str] | None = None,
                _material_review_page_ref: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
@@ -1011,6 +1012,10 @@ class ManagedSessionTurn:
                     if todo_id or not operation_id.startswith("replan."):
                         raise ValueError("intake requires an unbound review")
                     request["idle_delegation"] = _idle_delegation
+                if _held_frontier_bypass is not None:
+                    if todo_id or not operation_id.startswith("replan."):
+                        raise ValueError("held frontier bypass requires an unbound review")
+                    request["held_frontier_bypass"] = _held_frontier_bypass
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:

@@ -12,7 +12,7 @@ import pytest
 
 from loopx import codex_app_thread_activity
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
-from loopx.capabilities.native_chat.managed_session_poll import launching_resources
+from loopx.managed_runtime.session_poll import launching_resources
 from loopx.managed_runtime import scheduler as pump
 from loopx.hosts.codex_rollout_file import codex_thread_idle_during
 
@@ -902,7 +902,7 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
             "identity": {"effect_id": "eff-1"},
         }
         monkeypatch.setattr(continuation, "resolve_advancement_attempt_id", lambda _s, _a, op, **_kw: None if f"managed.{op}" in turns else op)
-        monkeypatch.setattr(continuation, "latest_advancement_attempt", lambda _s, _a, op, _c: (op, turns[f"managed.{op}"]))
+        monkeypatch.setattr(continuation, "latest_advancement_attempt", lambda _s, _a, op, _c, **_kw: (op, turns[f"managed.{op}"]))
         monkeypatch.setattr(continuation, "retry_candidate", lambda _s, _a, _op, latest, _p: (None, latest))
         monkeypatch.setattr(continuation, "task_stop_observation", lambda *_a, **_kw: proof)
         monkeypatch.setattr(continuation, "_owned_execution", lambda *_a, **_kw: True)

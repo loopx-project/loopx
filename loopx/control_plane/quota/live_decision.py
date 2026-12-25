@@ -67,6 +67,7 @@ from .live_decision_turn_reads import (
     _fresh_operator_inbox_read_required as _fresh_operator_inbox_read_required,
     _fresh_read_covers_all_pending_material as _fresh_read_covers_all_pending_material,
     _fresh_read_covers_pending_count,
+    held_frontier_bypass_request,
     manager_planning_request,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
@@ -419,6 +420,11 @@ def build_live_quota_should_run_decision(
     )
     if handoff_request:
         decision_status_payload["executor_handoff_replan_request"] = handoff_request
+    bypass_request = held_frontier_bypass_request(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, unbound=unbound_turn,
+    )
+    if bypass_request:
+        decision_status_payload["held_frontier_bypass_request"] = bypass_request
     app_scheduler_state: dict[str, object] | None = None
 
     def observe_app_scheduler_state(readback: Mapping[str, object]) -> None:
