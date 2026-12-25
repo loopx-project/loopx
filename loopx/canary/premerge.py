@@ -1764,6 +1764,8 @@ def build_premerge_validation_gate(
         repo_root=target_repo_root,
         runtime_root=runtime_root,
     )
+    from ..capabilities.pr_review_queue.approval_closeout import evaluate_anti_entropy_shadow_for_git_diff
+    anti_entropy_shadow = evaluate_anti_entropy_shadow_for_git_diff(files, base_ref=base_ref, repo_root=target_repo_root)
     payload = {
         "ok": ok,
         "schema_version": PREMERGE_GATE_SCHEMA_VERSION,
@@ -1787,6 +1789,7 @@ def build_premerge_validation_gate(
         "validation_summary": validation_summary,
         "gate": gate,
         **({"verify_tree_pack_advisory": advisory} if advisory is not None else {}),
+        **({"anti_entropy_shadow": anti_entropy_shadow} if anti_entropy_shadow is not None else {}),
         "recommended_pr_comment_fields": [
             "changed_surfaces",
             "direct_checks",
