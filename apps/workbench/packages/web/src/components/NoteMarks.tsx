@@ -102,7 +102,9 @@ export function SentNotes({ notes, images, loadFile, loadImage, onOpen, onOpenIm
 }) {
   const [open, setOpen] = useState(false);
   const singleImage = notes.length === 1 ? notes[0].image : undefined;
-  const attachedCount = new Set(notes.flatMap((n) => n.attachedImages ?? [])).size;
+  const attachedCount = new Set(
+    notes.flatMap((n) => (n.attachedImages ?? []).filter((num) => !images || (num >= 1 && num <= images.length))),
+  ).size;
   const baseLabel = singleImage
     ? t('view.quotedImageChip', noteImageLabel(singleImage, t('composer.quotedImage')))
     : t('composer.notes', notes.length);

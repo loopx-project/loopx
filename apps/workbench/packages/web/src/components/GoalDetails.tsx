@@ -654,7 +654,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
       <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot}
-        onAskGoalSteward={!readOnlySession && onAskSteward ? text => {
+        onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
           const chars = Array.from(text.trim().slice(0, 2002));
           const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
           const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', goal?.title || goalId) + '\n' + excerpt);
@@ -849,7 +849,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
             goalStopped={goalStopped}
             onAgentsChanged={handleMutated}
             headerSlot={headerSlot}
-            onAskGoalSteward={!readOnlySession && onAskSteward ? text => {
+            onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
               const chars = Array.from(text.trim().slice(0, 2002));
               const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
               const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', goal?.title || goalId) + '\n' + excerpt);

@@ -2115,6 +2115,7 @@ export function Composer({
                       className="quote-remove"
                       aria-label={t('composer.removeNote', i + 1)}
                       title={t('composer.removeNoteTitle')}
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         if (noteEditRef.current.id === n.id) resetNoteEdit();
                         if (notePreview?.noteId === n.id) setNotePreview(null);

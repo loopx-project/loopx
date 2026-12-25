@@ -548,7 +548,8 @@ const NOTE_HEAD = /^\[注释 (\d+)\]$/;
 const NOTE_FILE = '文件：';
 const NOTE_IMAGE = '图片：';
 const NOTE_ATTACHED = '附图：';
-const NOTE_ATTACHED_ITEM = /^图片\s*(\d+)$/;
+const NOTE_ATTACHED_ITEM = /^图片\s*([1-9]\d*)$/;
+const MAX_ATTACHED_IMAGE_INDEX = 9999;
 const NOTE_COMMENT = '评论：';
 const NOTE_ELSEWHERE = '另一个会话';
 const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history (\S+) --turn (\S+) 读$/;
@@ -556,7 +557,7 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
 
 function normalizeAttachedImages(indices?: readonly number[]): number[] | undefined {
   if (!indices?.length) return undefined;
-  const unique = [...new Set(indices.filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+  const unique = [...new Set(indices.filter((n) => Number.isSafeInteger(n) && n >= 1 && n <= MAX_ATTACHED_IMAGE_INDEX))].sort((a, b) => a - b);
   return unique.length ? unique : undefined;
 }
 
@@ -565,12 +566,21 @@ export function formatNoteAttachedImages(indices: readonly number[]): string {
 }
 
 export function parseNoteAttachedImages(raw: string): number[] | undefined {
-  const indices = raw
-    .split(/[、,，]/)
-    .map((part) => NOTE_ATTACHED_ITEM.exec(part.trim()))
-    .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => Number(m[1]));
-  return normalizeAttachedImages(indices);
+  const parts = raw.split(/[、,，]/).map((part) => part.trim());
+  if (!parts.length || parts.some((part) => !part)) return undefined;
+  const indices: number[] = [];
+  const seen = new Set<number>();
+  for (const part of parts) {
+    const match = NOTE_ATTACHED_ITEM.exec(part);
+    if (!match) return undefined;
+    const value = Number(match[1]);
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_ATTACHED_IMAGE_INDEX || seen.has(value)) {
+      return undefined;
+    }
+    seen.add(value);
+    indices.push(value);
+  }
+  return indices.sort((a, b) => a - b);
 }
 
 /**

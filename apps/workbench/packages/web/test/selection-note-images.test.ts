@@ -77,22 +77,32 @@ test('withNotes and splitNotes round-trip attachedImages losslessly with all oth
   assert.deepEqual(refParsed.notes[1]!.attachedImages, [3]);
 });
 
-test('formatNoteAttachedImages and parseNoteAttachedImages normalize duplicates, ordering, and invalid values', () => {
+test('formatNoteAttachedImages and parseNoteAttachedImages fail closed on malformed, duplicate, or out-of-range lines', () => {
   assert.equal(formatNoteAttachedImages([1]), '图片 1');
   assert.equal(formatNoteAttachedImages([1, 2, 3]), '图片 1、图片 2、图片 3');
 
-  assert.deepEqual(parseNoteAttachedImages('图片 3、图片 1、图片 1、无效、图片 0'), [1, 3]);
-  assert.deepEqual(parseNoteAttachedImages('图片2, 图片 4'), [2, 4]);
+  // Strict whole-line fail-closed: any invalid token, duplicate, 0, leading zero, empty part, or > 9999 returns undefined.
+  assert.equal(parseNoteAttachedImages('图片 3、图片 1、图片 1、无效、图片 0'), undefined);
+  assert.equal(parseNoteAttachedImages('图片 1、图片 1'), undefined);
+  assert.equal(parseNoteAttachedImages('图片 0'), undefined);
+  assert.equal(parseNoteAttachedImages('图片 01'), undefined);
+  assert.equal(parseNoteAttachedImages('图片 10000'), undefined);
+  assert.equal(parseNoteAttachedImages('图片 1、'), undefined);
   assert.equal(parseNoteAttachedImages('   '), undefined);
   assert.equal(parseNoteAttachedImages('abc'), undefined);
+
+  // Valid unsorted lines normalize cleanly to sorted ascending order.
+  assert.deepEqual(parseNoteAttachedImages('图片 3、图片 1'), [1, 3]);
+  assert.deepEqual(parseNoteAttachedImages('图片2, 图片 4'), [2, 4]);
+  assert.deepEqual(parseNoteAttachedImages('图片 9999'), [9999]);
 
   // Malformed protocol line must fail closed and not leak into message body.
   const parsed = splitNotes('[注释 1]\n附图：invalid\n> 引用\n\n正文');
   assert.deepEqual(parsed.notes, [{ quote: '引用', comment: '' }]);
   assert.equal(parsed.body, '正文');
 
-  // Unsorted / duplicate attachedImages are normalized on serialization.
-  const wire = withNotes([{ quote: 'q', comment: '', attachedImages: [3, 1, 1, 0, -2] }], '');
+  // Unsorted / duplicate / out-of-range attachedImages are normalized on serialization.
+  const wire = withNotes([{ quote: 'q', comment: '', attachedImages: [3, 1, 1, 0, -2, 10000] }], '');
   assert.equal(wire, '[注释 1]\n附图：图片 1、图片 3\n> q');
 });
 

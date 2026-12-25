@@ -5187,7 +5187,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                     agents={sidebarAgents} onNewConversation={newConversation(readerGoal)}
                     onSelectConversation={thread => openGoalBoundThread(readerGoalId, thread)}
                     directReader readOnlySession={readOnlySession} headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
-                    onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
+                    onAskSteward={readOnlySession || linkView || !goalReaderAvailable ? undefined : draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
                     surfaceApi={api} hostId={hostId} surfaceEvent={surfaceEvents?.get(readerGoalId)}
@@ -5241,7 +5241,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           <FileLinkJump.Provider value={loopFileLinks}>
           {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver}
             headerSlot={threadManagedTools} roots={launchedRoots}
-            onAskGoalSteward={!readOnlySession ? text => {
+            onAskGoalSteward={!readOnlySession && !linkView && goalReaderAvailable ? text => {
               const chars = Array.from(text.trim().slice(0, 2002));
               const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
               const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', selected?.title || launched.goalId) + '\n' + excerpt);
@@ -5254,7 +5254,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               headerSlot={threadManagedTools} roots={threadRoots}
               {...receiverAccess} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined}
-              onAskGoalSteward={!readOnlySession ? text => {
+              onAskGoalSteward={!readOnlySession && !linkView && goalReaderAvailable ? text => {
                 const chars = Array.from(text.trim().slice(0, 2002));
                 const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
                 const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', selected?.title || managed.source.goalId) + '\n' + excerpt);

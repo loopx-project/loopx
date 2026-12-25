@@ -1323,7 +1323,11 @@ function AgentConversations({
     const key = element.dataset.messageKey;
     const match = visibleMessages.find(m => m.id === key);
     if (!match || !match.text.trim()) return;
-    const text = handoff?.phase === 'completed' && match.turnId && preparationIds.has(match.turnId) && match.role === 'agent'
+    const isNativeSystem = match.role === 'user' && match.origin === 'native_loopx';
+    const isHandoffPrep = Boolean(handoff && match.turnId && preparationIds.has(match.turnId));
+    if (isNativeSystem || match.role === 'error' || Boolean(match.waitReason)) return;
+    if (isHandoffPrep && (linked || !(handoff?.phase === 'completed' && match.role === 'agent'))) return;
+    const text = isHandoffPrep && handoff?.phase === 'completed' && match.role === 'agent'
       ? match.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')
       : match.text;
     setContextMenu({ text, x, y, nonce: Date.now() });

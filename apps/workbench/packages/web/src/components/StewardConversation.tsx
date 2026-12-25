@@ -439,7 +439,7 @@ export function StewardConversation({
   const [steered, setSteered] = useState<string>();
   const pending = unconfirmedPost.current;
   const retryPost = !followUpSending && pending && pending.sessionId === writableSession && !uploads.length
-    && pending.message === messageBody(draft, notes) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
+    && pending.message === messageBody(draft, notes, images) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
   const retryTarget = retryPost?.steerTarget;
   const canSteer = Boolean(activeId && canQueue && !retryPost && !uploads.length && modelSettings?.steering
     && (!images.length || modelSettings.steering.images));
@@ -546,14 +546,37 @@ export function StewardConversation({
     };
     const pending = note.pendingImages ?? [];
     const currentImages = files.snapshot().images;
-    let addedImages: typeof currentImages = [];
-    if (pending.length) {
-      const stored = files.addPreparedImages(pending);
-      stored.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
-      addedImages = stored.accepted;
+    const merged = addNoteWithImages(notesRef.current, currentImages, incoming, MAX_STEWARD_IMAGES, 0, pending);
+    if (!merged.addedNote) {
+      merged.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
+      onNoteConsumed?.(note.id);
+      textareaRef.current?.focus?.();
+      return;
     }
-    const merged = addNoteWithImages(notesRef.current, currentImages, incoming, MAX_STEWARD_IMAGES, 0, addedImages);
-    if (merged.addedNote) updateNotes(merged.notes);
+    const existingIds = new Set(currentImages.map(img => img.id));
+    const acceptedNewIds = new Set(merged.images.filter(img => !existingIds.has(img.id)).map(img => img.id));
+    const toAdd = pending.filter(img => acceptedNewIds.has(img.id));
+    let finalNotes = merged.notes;
+    if (toAdd.length) {
+      const stored = files.addPreparedImages(toAdd);
+      stored.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
+      if (stored.rejectedUrls.length > 0 || stored.accepted.length !== toAdd.length) {
+        const storedIds = new Set(stored.accepted.map(img => img.id));
+        const rejectedIds = new Set(toAdd.filter(img => !storedIds.has(img.id)).map(img => img.id));
+        if (rejectedIds.size > 0) {
+          finalNotes = merged.notes.map(n => {
+            if (n.id !== incoming.id || !n.attachedImageIds?.length) return n;
+            const kept = n.attachedImageIds.filter(id => !rejectedIds.has(id));
+            if (kept.length === n.attachedImageIds.length) return n;
+            if (kept.length) return { ...n, attachedImageIds: kept };
+            const { attachedImageIds: _dropped, ...rest } = n;
+            return rest;
+          });
+        }
+      }
+    }
+    merged.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
+    updateNotes(finalNotes);
     onNoteConsumed?.(note.id);
     textareaRef.current?.focus?.();
   }, [note, files, onNoteConsumed, updateNotes]);

@@ -227,7 +227,9 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   const [notePreviewIndex, setNotePreviewIndex] = useState<number | null>(null);
   const [pasteBlocked, setPasteBlocked] = useState(false);
   useEffect(() => setPasteBlocked(false), [imagesEnabled]);
-  const [preparing, setPreparing] = useState(false);
+  const [preparingCount, setPreparingCount] = useState(0);
+  const preparingCountRef = useRef(0);
+  const preparing = preparingCount > 0;
   const picker = useRef<HTMLInputElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
@@ -378,31 +380,44 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       ...(note.reference ? { reference: note.reference } : {}),
       ...(note.attachedImageIds?.length ? { attachedImageIds: note.attachedImageIds } : {}),
     };
-    const baseNotes = notesRef.current.some(item => item.id === incoming.id)
-      ? notesRef.current.filter(item => item.id !== incoming.id)
-      : notesRef.current;
+    const existingSameId = notesRef.current.some(item => item.id === incoming.id);
+    let baseNotes = notesRef.current;
+    let baseImages = imagesRef.current;
+    if (existingSameId) {
+      const cleaned = removeDraftNote(notesRef.current, imagesRef.current, incoming.id);
+      baseNotes = cleaned.notes;
+      baseImages = cleaned.images;
+    }
     const merged = addNoteWithImages(
       baseNotes,
-      imagesRef.current,
+      baseImages,
       incoming,
       MAX_ORIGINAL_IMAGES,
-      preparing ? 1 : 0,
+      preparingCountRef.current,
       convertedPending,
     );
     if (merged.addedNote) {
-      if (merged.images.length !== imagesRef.current.length && chatImageBytes(merged.images) > MAX_ORIGINAL_IMAGE_BYTES) {
+      if (merged.images.length !== baseImages.length && chatImageBytes(merged.images) > MAX_ORIGINAL_IMAGE_BYTES) {
         setError(t('loopx.original.imageBudget'));
-        const withoutNew = addNoteWithImages(baseNotes, imagesRef.current, incoming, MAX_ORIGINAL_IMAGES, preparing ? 1 : 0, []);
+        const withoutNew = addNoteWithImages(baseNotes, baseImages, incoming, MAX_ORIGINAL_IMAGES, preparingCountRef.current, []);
         updateNotes(withoutNew.notes);
+        if (existingSameId && baseImages.length !== imagesRef.current.length) {
+          updateImages(baseImages);
+          setNotePreviewIndex(null);
+        }
       } else {
         if (merged.droppedCount > 0) setError(t('composer.maxImagesDropped', MAX_ORIGINAL_IMAGES));
         updateNotes(merged.notes);
-        if (merged.images.length !== imagesRef.current.length) updateImages(merged.images);
+        if (merged.images.length !== imagesRef.current.length
+          || (existingSameId && baseImages.length !== imagesRef.current.length)) {
+          updateImages(merged.images);
+          setNotePreviewIndex(null);
+        }
       }
     }
     onNoteConsumed?.(note.id);
     textarea.current?.focus?.();
-  }, [active, note, imagesEnabled, preparing, onNoteConsumed, updateImages, updateNotes, retry]);
+  }, [active, note, imagesEnabled, onNoteConsumed, updateImages, updateNotes, retry]);
 
   useEffect(() => {
     // A fresh storage key starts clean: a previous corrupt record must not keep the
@@ -488,19 +503,37 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   async function pick(files: File[]) {
     if (!canPick || !files.length) return;
     setPasteBlocked(false);
-    if (imagesRef.current.length + files.length > MAX_ORIGINAL_IMAGES) return setError(t('composer.maxImages', MAX_ORIGINAL_IMAGES));
-    setError(null);
-    setPreparing(true);
+    const room = MAX_ORIGINAL_IMAGES - imagesRef.current.length - preparingCountRef.current;
+    if (room <= 0) return setError(t('composer.maxImages', MAX_ORIGINAL_IMAGES));
+    const batch = files.slice(0, room);
+    const preDropped = batch.length < files.length;
+    setError(preDropped ? t('composer.maxImagesDropped', MAX_ORIGINAL_IMAGES) : null);
+    preparingCountRef.current += batch.length;
+    setPreparingCount(preparingCountRef.current);
     setSteeredNotice(null);
     setQueuedNotice(false);
     try {
-      const next = await Promise.all(files.map(prepareChatImage));
-      const combined = [...imagesRef.current, ...next];
-      if (chatImageBytes(combined) > MAX_ORIGINAL_IMAGE_BYTES) return setError(t('loopx.original.imageBudget'));
+      const decoded = await Promise.all(batch.map(prepareChatImage));
+      const freshRoom = Math.max(0, MAX_ORIGINAL_IMAGES - imagesRef.current.length);
+      if (freshRoom <= 0) {
+        setError(t('composer.maxImages', MAX_ORIGINAL_IMAGES));
+        return;
+      }
+      const accepted = decoded.slice(0, freshRoom);
+      const postDropped = accepted.length < decoded.length;
+      const combined = [...imagesRef.current, ...accepted];
+      if (chatImageBytes(combined) > MAX_ORIGINAL_IMAGE_BYTES) {
+        setError(t('loopx.original.imageBudget'));
+        return;
+      }
+      if (preDropped || postDropped) setError(t('composer.maxImagesDropped', MAX_ORIGINAL_IMAGES));
       updateImages(combined);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t('composer.imageFailed'));
-    } finally { setPreparing(false); }
+    } finally {
+      preparingCountRef.current = Math.max(0, preparingCountRef.current - batch.length);
+      setPreparingCount(preparingCountRef.current);
+    }
   }
 
   function forgetAttempt() {
@@ -800,6 +833,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
                   title={t('composer.removeNoteTitle')}
                   disabled={Boolean(retry)}
                   aria-disabled={Boolean(retry)}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => { if (!retry) removeNote(n.id); }}
                 >
                   <IconClose size={13} />

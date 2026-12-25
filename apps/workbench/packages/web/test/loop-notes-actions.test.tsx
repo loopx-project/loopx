@@ -328,3 +328,191 @@ test('OriginalConversations sets data-note-images="false" when session does not 
     await act(async () => ui.unmount());
   }
 });
+
+test('P2-1: SentNotes chip count ignores out-of-range attachedImages indices', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(createElement(SentNotes, {
+      notes: [{ quote: 'q', comment: 'c', attachedImages: [1, 5] }],
+      images: [{ name: 'only.png', url: DATA_URL }],
+      onOpenImage: () => {},
+    }));
+  });
+  try {
+    const chip = ui.root.findByProps({ className: 'notes-chip' });
+    assert.ok(textOf(chip).includes(t('composer.noteAttached', 1)), 'chip must count only valid index 1');
+    assert.ok(!textOf(chip).includes(t('composer.noteAttached', 2)), 'chip must not count out-of-range index 5');
+  } finally {
+    await act(async () => ui.unmount());
+  }
+});
+
+test('P2-3 & P2-5: replacing same note id cleans old exclusive image, and quote-remove prevents blur on mouseDown', async (ctx) => {
+  stubBrowserStorage(ctx);
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let ui!: ReactTestRenderer;
+  const render = async (note: Parameters<typeof OriginalConversationComposer>[0]['note']) => act(async () => {
+    const el = createElement(OriginalConversationComposer, {
+      target, token: 'tok', imagesEnabled: true, onHistory: () => {}, note,
+    });
+    if (ui) ui.update(el);
+    else ui = create(el);
+  });
+  try {
+    await render({ id: 'same-id', quote: '旧引用', comment: '旧评论', nonce: 1, pendingImages: [makePrepared('old-only')] });
+    assert.equal(ui.root.findAllByProps({ className: 'attachment' }).length, 1);
+
+    // Replace same note id with a new nonce carrying a new image: old-only must be evicted!
+    await render({ id: 'same-id', quote: '新引用', comment: '新评论', nonce: 2, pendingImages: [makePrepared('new-only')] });
+    const attachments = ui.root.findAllByProps({ className: 'attachment' });
+    assert.equal(attachments.length, 1, 'old exclusively bound image must be removed when same note id is replaced');
+    assert.equal(attachments[0]!.findByType('img').props.alt, 'new-only.png');
+
+    // quote-remove must prevent default on mouseDown so inline edit does not fire spurious onBlur first.
+    let prevented = false;
+    ui.root.findByProps({ className: 'quote-remove' }).props.onMouseDown({ preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+  } finally {
+    await act(async () => ui.unmount());
+  }
+});
+
+test('P1-3: concurrent image decodes in OriginalConversationComposer never exceed MAX_ORIGINAL_IMAGES (4)', async (ctx) => {
+  stubBrowserStorage(ctx);
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const pngBytes = Buffer.from(IMG_PNG_BASE64, 'base64');
+  const makeFile = (name: string) => new File([pngBytes], name, { type: 'image/png' });
+
+  // Stub Image / FileReader / URL.createObjectURL so prepareImage runs asynchronously in Node.
+  const prevImage = (globalThis as Record<string, unknown>).Image;
+  const prevFileReader = (globalThis as Record<string, unknown>).FileReader;
+  const prevCreateUrl = URL.createObjectURL;
+  URL.createObjectURL = () => 'blob:mock/generated';
+  (globalThis as Record<string, unknown>).Image = class {
+    naturalWidth = 10;
+    naturalHeight = 10;
+    width = 10;
+    height = 10;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    set src(_v: string) { setTimeout(() => this.onload?.(), 10); }
+  };
+  (globalThis as Record<string, unknown>).FileReader = class {
+    result: string | null = DATA_URL;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    readAsDataURL() { setTimeout(() => this.onload?.(), 5); }
+  };
+  ctx.after(() => {
+    URL.createObjectURL = prevCreateUrl;
+    if (prevImage !== undefined) (globalThis as Record<string, unknown>).Image = prevImage;
+    else delete (globalThis as Record<string, unknown>).Image;
+    if (prevFileReader !== undefined) (globalThis as Record<string, unknown>).FileReader = prevFileReader;
+    else delete (globalThis as Record<string, unknown>).FileReader;
+  });
+
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(createElement(OriginalConversationComposer, {
+      target, token: 'tok', imagesEnabled: true, onHistory: () => {},
+    }));
+  });
+  try {
+    const fileInput = ui.root.findByProps({ type: 'file' });
+    // Fire two overlapping picks of 3 files each (6 total): cap must strictly hold at 4!
+    await act(async () => {
+      fileInput.props.onChange({ target: { files: [makeFile('a.png'), makeFile('b.png'), makeFile('c.png')], value: 'x' } });
+      fileInput.props.onChange({ target: { files: [makeFile('d.png'), makeFile('e.png'), makeFile('f.png')], value: 'y' } });
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    assert.equal(ui.root.findAllByProps({ className: 'attachment' }).length, 4, 'concurrent picks must never exceed 4 images');
+  } finally {
+    await act(async () => ui.unmount());
+  }
+});
+
+test('P1-4: context menu ignores native_loopx system turns, error rows, waitReason rows, and linked handoff prep messages', async (ctx) => {
+  stubBrowserStorage(ctx);
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevElement = (globalThis as Record<string, unknown>).Element;
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  class FakeElement {
+    dataset: Record<string, string>;
+    constructor(id: string) { this.dataset = { messageKey: id }; }
+    closest(sel: string) { return sel === '[data-message-key]' ? this : null; }
+  }
+  (globalThis as Record<string, unknown>).Element = FakeElement;
+  (globalThis as Record<string, unknown>).window = { getSelection: () => null };
+  Object.defineProperty(globalThis, 'matchMedia', {
+    configurable: true,
+    value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  });
+  ctx.after(() => {
+    if (prevMatchMedia) globalThis.matchMedia = prevMatchMedia;
+    if (prevElement !== undefined) (globalThis as Record<string, unknown>).Element = prevElement;
+    else delete (globalThis as Record<string, unknown>).Element;
+    if (prevWindow !== undefined) (globalThis as Record<string, unknown>).window = prevWindow;
+    else delete (globalThis as Record<string, unknown>).window;
+  });
+
+  ctx.mock.method(globalThis, 'fetch', async (input: unknown) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/chat/sessions')) return directoryResp('loop-s-ctx', false);
+    return Response.json({
+      ok: true,
+      schema_version: 'loopx_chat_store_v1',
+      session: sessionMeta('loop-s-ctx', false),
+      messages: [
+        { message_id: 'sys-1', role: 'user', origin: 'native_loopx', text: 'System wake text', turn_id: 'ts', created_at: '2026-12-25T08:00:00Z' },
+        { message_id: 'err-1', role: 'error', text: 'Private error trace', turn_id: 'te', created_at: '2026-12-25T08:01:00Z' },
+        { message_id: 'managed.tw.completed', role: 'agent', text: 'Paused internal', wait_reason: 'wait', turn_id: 'tw', created_at: '2026-12-25T08:02:00Z' },
+      ],
+    });
+  });
+
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(createElement(OriginalConversations, {
+      original: { goalId: 'goal-1', agentId: 'builder', instance: 'inst-1', sessionId: 'loop-s-ctx', updatedAt: null },
+      goalId: 'goal-1',
+      agents: ['builder'],
+      token: 'tok',
+      directReader: true,
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+  });
+  try {
+    const list = ui.root.findByProps({ className: 'original-messages' });
+    for (const id of ['sys-1', 'err-1', 'managed.tw.completed']) {
+      let prevented = false;
+      const fakeTarget = new FakeElement(id);
+      await act(async () => {
+        list.props.onContextMenu({
+          nativeEvent: { pointerType: 'mouse' },
+          target: fakeTarget,
+          clientX: 100,
+          clientY: 100,
+          preventDefault: () => { prevented = true; },
+        });
+      });
+      assert.equal(prevented, true);
+      // PointMessageMenu must NOT be mounted for excluded message types.
+      assert.equal(ui.root.findAllByProps({ className: 'message-menu-anchor' }).length, 0, `context menu must not open for ${id}`);
+    }
+  } finally {
+    await act(async () => ui.unmount());
+  }
+});
+
+test('P1-5: App.tsx and GoalDetails.tsx guard onAskGoalSteward strictly against linkView, readOnlySession, and stopped Goals', async () => {
+  const { readFileSync } = await import('node:fs');
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  const detailsSrc = readFileSync(new URL('../src/components/GoalDetails.tsx', import.meta.url), 'utf8');
+  const matches = appSrc.match(/onAskGoalSteward=\{!readOnlySession && !linkView && goalReaderAvailable \?/g) ?? [];
+  assert.equal(matches.length, 2, 'both LaunchedConversation and ManagedConversation must guard onAskGoalSteward against linkView and unavailable goalReader');
+  assert.ok(appSrc.includes('onAskSteward={readOnlySession || linkView || !goalReaderAvailable ? undefined'));
+  const detailMatches = detailsSrc.match(/onAskGoalSteward=\{!readOnlySession && !goalStopped && onAskSteward \?/g) ?? [];
+  assert.equal(detailMatches.length, 2, 'both OriginalConversations mounts in GoalDetails must guard onAskGoalSteward with !goalStopped');
+});

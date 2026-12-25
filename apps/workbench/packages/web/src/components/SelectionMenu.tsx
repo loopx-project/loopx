@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type MouseEvent as ReactMouseEvent, type TouchEvent as ReactTouchEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type MouseEvent as ReactMouseEvent, type TouchEvent as ReactTouchEvent } from 'react';
 import { copyText } from '../clipboard';
 import { useIsTouch } from '../hooks';
 import { prepareImage, type PreparedImage } from '../images';
@@ -128,12 +128,32 @@ const TAP_SLOP = 10;
 /**
  * Centred on the passage, above it when there is room, below it otherwise.
  * The rect is on the screen; the menu is placed within the app's box, which a phone keyboard can
- * have moved down the page.
+ * have moved down the page. When commenting, keeps the card inside the viewport AND above the
+ * composer bar when there is room so the bottom border and submit button never clip.
  */
-function placeNear(rect: DOMRect, width: number, height = MENU_HEIGHT): { top: number; left: number } {
+function placeNear(
+  rect: DOMRect,
+  width: number,
+  height = MENU_HEIGHT,
+  avoidComposer = false,
+): { top: number; left: number } {
   const left = Math.min(Math.max(rect.left + rect.width / 2 - width / 2, MARGIN), window.innerWidth - width - MARGIN);
+  const composerTop = avoidComposer
+    ? document.querySelector('.composer-slot')?.getBoundingClientRect().top
+    : undefined;
+  const maxBottom = composerTop !== undefined && composerTop > MARGIN + height
+    ? Math.min(window.innerHeight - MARGIN, composerTop - MARGIN)
+    : window.innerHeight - MARGIN;
   const above = rect.top - height - 12;
-  const top = above >= MARGIN ? above : Math.min(rect.bottom + 12, window.innerHeight - height - MARGIN);
+  const below = rect.bottom + 12;
+  let top: number;
+  if (above >= MARGIN && (!avoidComposer || below + height > maxBottom)) {
+    top = Math.min(above, Math.max(MARGIN, maxBottom - height));
+  } else if (above >= MARGIN) {
+    top = above;
+  } else {
+    top = Math.max(MARGIN, Math.min(below, maxBottom - height));
+  }
   const box = document.querySelector('.app')?.getBoundingClientRect();
   return { top: top - (box?.top ?? 0), left: left - (box?.left ?? 0) };
 }
@@ -178,8 +198,18 @@ export function SelectionMenu({ onNote, onSideAsk, imagesEnabled = true }: Props
   // A selection inside the writing page's textarea, where the browser gives no range to follow:
   // the passage is held from the element's own `select` event, placed by the pointer that made it.
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
+  const fieldAnchorRef = useRef<DOMRect | null>(null);
   const pointerRef = useRef<{ x: number; y: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+
+  const getCommentAnchor = (): DOMRect | null =>
+    rangeRef.current?.getBoundingClientRect() ?? fieldAnchorRef.current;
+
+  const currentCommentHeight = (): number => {
+    const measured = rootRef.current?.getBoundingClientRect().height ?? 0;
+    if (measured > 0) return measured;
+    return estimateCommentHeight(attachedImagesRef.current.length + preparingRef.current, Boolean(imageErrorRef.current));
+  };
   // On a touch screen nothing goes beside the passage: the system's own menu (copy, look up,
   // translate) sits there, above or below depending on the handles, and would cover ours. And when
   // commenting, the keyboard comes up over the lower half and the browser pans to the field. So the
@@ -193,10 +223,10 @@ export function SelectionMenu({ onNote, onSideAsk, imagesEnabled = true }: Props
     const read = () => {
       if (commentingRef.current) {
         if (touchRef.current) return;
-        // The passage scrolls with the page; the field follows it.
-        const range = rangeRef.current;
-        if (range) {
-          setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, estimateCommentHeight(attachedImagesRef.current.length + preparingRef.current, Boolean(imageErrorRef.current))));
+        // The passage scrolls with the page; the field follows it (for both Range and textarea anchors).
+        const anchor = getCommentAnchor();
+        if (anchor) {
+          setPos(placeNear(anchor, COMMENT_WIDTH, currentCommentHeight(), true));
         }
         return;
       }
@@ -244,9 +274,10 @@ export function SelectionMenu({ onNote, onSideAsk, imagesEnabled = true }: Props
       allowImagesRef.current = canAttach;
       setAllowImages(canAttach);
       const anchor = pointerRef.current ?? { x: el.getBoundingClientRect().left + 40, y: el.getBoundingClientRect().top + 24 };
+      fieldAnchorRef.current = new DOMRect(anchor.x, anchor.y, 0, 20);
       setPos(touchRef.current
         ? { top: 0, left: 0 }
-        : placeNear(new DOMRect(anchor.x, anchor.y, 0, 20), where.body ? TAGGED_WIDTH : MENU_WIDTH));
+        : placeNear(fieldAnchorRef.current, where.body ? TAGGED_WIDTH : MENU_WIDTH));
     };
 
     const onPointerUp = (e: PointerEvent) => void (pointerRef.current = { x: e.clientX, y: e.clientY });
@@ -275,11 +306,31 @@ export function SelectionMenu({ onNote, onSideAsk, imagesEnabled = true }: Props
     return () => void registry.delete('loopx-note-pending');
   }, [commenting]);
 
-  // Keep the floating card inside the viewport as thumbnails or an error line appear/disappear.
+  // Revoke any unsubmitted preview URLs if imagesEnabled flips to false mid-comment (P2-2).
   useEffect(() => {
-    if (!commenting || touch || !rangeRef.current) return;
-    setPos(placeNear(rangeRef.current.getBoundingClientRect(), COMMENT_WIDTH, estimateCommentHeight(attachedImages.length + preparingImages, Boolean(imageError))));
-  }, [commenting, touch, attachedImages.length, preparingImages, imageError]);
+    if (imagesEnabled) return;
+    allowImagesRef.current = false;
+    setAllowImages(false);
+    if (attachedImagesRef.current.length || preparingRef.current > 0) {
+      sessionRef.current += 1;
+      attachedImagesRef.current.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      attachedImagesRef.current = [];
+      preparingRef.current = 0;
+      setAttachedImages([]);
+      setPreparingImages(0);
+    }
+    setImageError('');
+    setDragOver(false);
+  }, [imagesEnabled]);
+
+  // Keep the floating card inside the viewport (and above the composer) using actual rendered height.
+  useLayoutEffect(() => {
+    if (!commenting || touch) return;
+    const anchor = getCommentAnchor();
+    if (!anchor) return;
+    const next = placeNear(anchor, COMMENT_WIDTH, currentCommentHeight(), true);
+    setPos((prev) => (prev && Math.abs(prev.top - next.top) <= 1 && Math.abs(prev.left - next.left) <= 1 ? prev : next));
+  }, [commenting, touch, attachedImages.length, preparingImages, imageError, pick?.body]);
 
   // Clear the file-picker guard once the OS dialog closes (via cancel or returning window focus).
   useEffect(() => {
@@ -364,6 +415,7 @@ export function SelectionMenu({ onNote, onSideAsk, imagesEnabled = true }: Props
     setPick(null);
     pickRef.current = null;
     fieldRef.current = null;
+    fieldAnchorRef.current = null;
   };
 
   const handleFiles = async (files: File[]) => {
@@ -454,8 +506,8 @@ export function SelectionMenu({ onNote, onSideAsk, imagesEnabled = true }: Props
   });
 
   const startComment = () => {
-    const range = rangeRef.current;
-    if (range && !touch) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, estimateCommentHeight(attachedImagesRef.current.length + preparingRef.current, Boolean(imageErrorRef.current))));
+    const anchor = getCommentAnchor();
+    if (anchor && !touch) setPos(placeNear(anchor, COMMENT_WIDTH, estimateCommentHeight(attachedImagesRef.current.length + preparingRef.current, Boolean(imageErrorRef.current)), true));
     setCommenting(true);
   };
 
