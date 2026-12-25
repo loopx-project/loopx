@@ -295,8 +295,10 @@ STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
     "type": "function",
     "name": STEWARD_TASK_LIST_TOOL_NAME,
     "description": (
-        "Read local dispatch results, approvals and queue state. Compare each task with its own done_when. "
-        "Current workerReport, reviewStatus and nextRetryAt are optional. An idle reply or agent report does not establish acceptance."
+        "Read local dispatch results, approvals, queue state, and turn-bound followthrough projections "
+        "(workerReport, delivery trustLevel/merged/deployed boundary, remainingWork, userIntervention, "
+        "originReturn linkage/validity, and naturalSummary). Filter by exact delegation_request_id and "
+        "delegation_revision instead of guessing by title. Unlinked tasks remain unknown and never route across conversations."
     ),
     "inputSchema": {
         "type": "object",
@@ -316,6 +318,8 @@ STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
                 ],
             },
             "plan_id": {"type": "string", "minLength": 1},
+            "delegation_request_id": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+            "delegation_revision": {"type": "integer", "minimum": 1, "maximum": 1000000},
             "limit": {"type": "integer", "minimum": 1, "maximum": 200},
         },
     },
@@ -733,6 +737,8 @@ def rejected_steward_ledger_arguments(tool: str, arguments: dict[str, Any]) -> l
                     rejected.append(f"{name}:must_be_a_nonempty_string")
                 if "maxLength" in spec and len(val) > spec["maxLength"]:
                     rejected.append(f"{name}:must_be_at_most_{spec['maxLength']}_characters")
+                if "pattern" in spec and not re.fullmatch(spec["pattern"], val):
+                    rejected.append(f"{name}:invalid_format")
         elif spec["type"] == "integer":
             if type(val) is not int or not (spec["minimum"] <= val <= spec["maximum"]):
                 rejected.append(
@@ -1185,6 +1191,10 @@ class ManagerInspection:
                 params["status"] = arguments["status"]
             if "plan_id" in arguments:
                 params["planId"] = arguments["plan_id"]
+            if "delegation_request_id" in arguments:
+                params["delegationRequestId"] = arguments["delegation_request_id"]
+            if "delegation_revision" in arguments:
+                params["delegationRevision"] = arguments["delegation_revision"]
             if "limit" in arguments:
                 params["limit"] = arguments["limit"]
             view_name = "task_list"

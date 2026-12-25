@@ -7,7 +7,13 @@ import { promisify } from 'node:util';
 import { errorHttpStatus, HttpError } from './errors.js';
 import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
-import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
+import type {
+  StewardDelegationBinding,
+  StewardDispatchService,
+  StewardReturnAudience,
+  StewardReturnTarget,
+  StewardTaskRecord,
+} from './steward-dispatch.js';
 import type { GeneralSettings, ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 
@@ -96,6 +102,80 @@ interface TaskReviewOptions {
   recordMemory?: boolean;
   ownerBatch?: boolean;
   ownerRework?: boolean;
+  requireReworkGrant?: boolean;
+}
+
+export type StewardDeliveryTrustLevel =
+  | 'steward_accepted'
+  | 'agent_reported_verified'
+  | 'agent_reported_unverified'
+  | 'pending_evidence'
+  | 'unknown';
+
+export type StewardInterventionReason =
+  | 'owner_step_approval'
+  | 'review_escalated'
+  | 'worker_blocked_on_user'
+  | 'supervision_revoked'
+  | 'parent_binding_mismatch'
+  | 'local_activation_or_merge_required'
+  | 'auth_or_quota_paused'
+  | 'user_intervened';
+
+export interface StewardTaskFollowthrough {
+  assignee: {
+    agent: string;
+    model: string | null;
+    taskId: string;
+    threadId: string | null;
+    turnId: string | null;
+  };
+  followthrough: {
+    taskStatus: StewardTaskRecord['status'];
+    reviewStatus: string | null;
+    reviewSummary: string | null;
+    reworkCount: number;
+    maxReworkRounds: number;
+    nextRetryAt: string | null;
+    grantActive: boolean;
+    grantRevoked: boolean;
+    supervisionEnabled: boolean;
+    supervisionFenced: boolean;
+  };
+  delivery: {
+    trustLevel: StewardDeliveryTrustLevel;
+    accepted: boolean;
+    merged: 'yes' | 'no' | 'unknown';
+    deployed: 'yes' | 'no' | 'unknown';
+    codeOnlyNotLive: boolean;
+    verified: string | null;
+    artifacts: WorkerCloseoutArtifact[];
+    did: string[];
+    missing: string | null;
+    waiting: string | null;
+    unblock: WorkerCloseout['unblock'];
+    next: string | null;
+  };
+  remainingWork: {
+    hasRemainingWork: boolean;
+    items: string[];
+  };
+  userIntervention: {
+    required: boolean;
+    reasons: StewardInterventionReason[];
+  };
+  originReturn: {
+    linkage: 'delegation_bound' | 'main_conversation' | 'route_only' | 'unlinked';
+    delegation: StewardDelegationBinding | null;
+    returnTarget: StewardReturnTarget | null;
+    parentBindingValid: boolean;
+    canRouteToOrigin: boolean;
+    blockedReason: 'unlinked_origin' | 'parent_goal_mismatch' | 'parent_closed' | null;
+    audience: StewardReturnAudience;
+    redactedForAudience: boolean;
+    summary: string;
+  };
+  naturalSummary: string;
 }
 
 export interface StewardTaskReviewRecord {
@@ -993,6 +1073,8 @@ export class StewardSupervisionService {
   private quiescentTickStamp: ReturnType<StewardSupervisionService['idleSnapshot']> = null;
   // Coalesce only concurrent evidence requests. An explicit owner verdict must remain independent.
   private readonly runningReviews = new Map<string, Promise<StewardTaskReviewRecord | null>>();
+  // Prevent concurrent explicit accept/rework decisions from racing across async evidence reads.
+  private readonly activeDecisions = new Set<string>();
   // An explicit rework can race a review that has finished collecting evidence.
   private readonly sendingRework = new Set<string>();
   private disposed = false;
@@ -2325,41 +2407,50 @@ export class StewardSupervisionService {
       return report;
     }
 
-    const round = opts.ownerRework ? Math.min(count + 1, MAX_REVIEW_REWORK_ROUNDS) : count + 1;
-    // Owner decisions need no standing grant. A live grant withdrawn during a send still fences it.
-    const admission = opts.verdict === 'rework' && task.threadId
-      ? this.checkAutomaticEffectAdmission(this.opts.manager.threadView(task.threadId), 'rework') : null;
-    const record = await this.readReport(task, turnId, round, opts.ownerBatch);
-    this.assertCurrentReport(record, count);
-    record.verdict = opts.verdict;
-    record.summary = opts.summary?.trim() || (opts.verdict === 'accepted' ? '验收通过' : '评审发现未满足项，需返工');
-    record.findings = [...(opts.findings ?? [])];
-    if (opts.verdict === 'rework' && !record.findings.some(f => f.severity === 'blocking')) {
-      record.findings.push({ severity: 'blocking', criterion: 'acceptance', detail: record.summary });
-    }
-    record.blockingCount = record.findings.filter(f => f.severity === 'blocking').length;
-
-    if (opts.verdict === 'rework') {
-      if (task.readonly) throw new HttpError(409, 'readonly_task');
-      if (!opts.forceEscalate && round <= MAX_REVIEW_REWORK_ROUNDS && task.threadId) {
-        return this.sendRework(task, task.threadId, record, count, admission?.task.id === taskId ? admission.grant : null);
+    if (this.activeDecisions.has(taskId)) throw new HttpError(409, 'task_review_inactive');
+    this.activeDecisions.add(taskId);
+    try {
+      const round = opts.ownerRework ? Math.min(count + 1, MAX_REVIEW_REWORK_ROUNDS) : count + 1;
+      // Owner decisions need no standing grant; Steward socket rework requires an active unrevoked grant.
+      const admission = opts.verdict === 'rework' && task.threadId
+        ? this.checkAutomaticEffectAdmission(this.opts.manager.threadView(task.threadId), 'rework') : null;
+      if (opts.verdict === 'rework' && opts.requireReworkGrant && !opts.forceEscalate && admission?.task.id !== taskId) {
+        throw new HttpError(403, 'supervision_not_authorized');
       }
-      record.verdict = 'escalated';
-      this.commitReport(record, count, 'review_escalated');
+      const record = await this.readReport(task, turnId, round, opts.ownerBatch);
+      this.assertCurrentReport(record, count);
+      record.verdict = opts.verdict;
+      record.summary = opts.summary?.trim() || (opts.verdict === 'accepted' ? '验收通过' : '评审发现未满足项，需返工');
+      record.findings = [...(opts.findings ?? [])];
+      if (opts.verdict === 'rework' && !record.findings.some(f => f.severity === 'blocking')) {
+        record.findings.push({ severity: 'blocking', criterion: 'acceptance', detail: record.summary });
+      }
+      record.blockingCount = record.findings.filter(f => f.severity === 'blocking').length;
+
+      if (opts.verdict === 'rework') {
+        if (task.readonly) throw new HttpError(409, 'readonly_task');
+        if (!opts.forceEscalate && round <= MAX_REVIEW_REWORK_ROUNDS && task.threadId) {
+          return await this.sendRework(task, task.threadId, record, count, admission?.task.id === taskId ? admission.grant : null);
+        }
+        record.verdict = 'escalated';
+        this.commitReport(record, count, 'review_escalated');
+        return record;
+      }
+
+      this.commitReport(record, count, 'review_accepted');
+      if (opts.recordMemory !== false) {
+        try {
+          this.recordAcceptedTaskMemory(task, turnId, record.closeout, record.summary);
+        } catch {
+          // A failed file projection cannot undo a durable acceptance.
+          try { this.logEvent('accepted_memory_projection_failed', 'Accepted task could not be projected to project memory', { taskId }); }
+          catch { console.warn('Steward accepted task memory projection failed', taskId); }
+        }
+      }
       return record;
+    } finally {
+      this.activeDecisions.delete(taskId);
     }
-
-    this.commitReport(record, count, 'review_accepted');
-    if (opts.recordMemory !== false) {
-      try {
-        this.recordAcceptedTaskMemory(task, turnId, record.closeout, record.summary);
-      } catch {
-        // A failed file projection cannot undo a durable acceptance.
-        try { this.logEvent('accepted_memory_projection_failed', 'Accepted task could not be projected to project memory', { taskId }); }
-        catch { console.warn('Steward accepted task memory projection failed', taskId); }
-      }
-    }
-    return record;
   }
 
   private async readReport(
@@ -2941,10 +3032,216 @@ export class StewardSupervisionService {
         closeout = JSON.parse(state.closeout_json) as WorkerCloseout;
       } catch { /* Missing historical evidence stays unknown. */ }
     }
+    if (!closeout && (task.status === 'idle' || task.status === 'completed')) {
+      const reply = this.inspectTurn(threadId, lastTurnId).replyText;
+      if (reply) closeout = parseWorkerCloseout(reply);
+    }
     return {
       closeout,
       review: review?.lastReviewedTurnId === lastTurnId ? review : null,
       nextRetryAt: state?.last_turn_id === lastTurnId && !task.supervisionFenced ? state.next_retry_at : null,
+    };
+  }
+
+  /**
+   * Read-only, turn-bound follow-through projection for originating conversations and Core delegations.
+   * Never mutates SQLite state, starts a Turn, guesses unlinked delegations, or leaks local paths to non-owner audiences.
+   */
+  describeTaskFollowthrough(task: StewardTaskRecord): StewardTaskFollowthrough {
+    const evidence = this.currentTaskEvidence(task);
+    const closeout = evidence?.closeout ?? null;
+    const review = evidence?.review ?? null;
+    const supRow = this.getTaskSup(task.id);
+    const grant = this.getTaskGrant(task.id);
+    const state = task.threadId ? this.getState(task.threadId) : null;
+    const supervisionEnabled = this.isEnabled();
+    const supervisionFenced = Boolean(
+      task.supervisionFenced ||
+      task.promotedGoalId !== null ||
+      (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId)),
+    );
+
+    const route = task.returnRoute;
+    const delegation = route?.delegation ?? null;
+    const returnTarget = route?.returnTarget ?? null;
+    const audience: StewardReturnAudience = returnTarget?.audience ?? 'owner';
+    const parentClosed = this.opts.dispatch.isTaskParentClosed(task);
+    let parentBindingValid = true;
+    try {
+      this.opts.dispatch.assertMainRouteBinding(route);
+    } catch {
+      parentBindingValid = false;
+    }
+
+    const linkage: StewardTaskFollowthrough['originReturn']['linkage'] = delegation
+      ? 'delegation_bound'
+      : route?.channel === 'main_conversation' && route.parentThreadId
+        ? 'main_conversation'
+        : returnTarget
+          ? 'route_only'
+          : 'unlinked';
+
+    let blockedReason: StewardTaskFollowthrough['originReturn']['blockedReason'] = null;
+    if (!parentBindingValid) blockedReason = 'parent_goal_mismatch';
+    else if (parentClosed) blockedReason = 'parent_closed';
+    else if (linkage === 'unlinked') blockedReason = 'unlinked_origin';
+
+    const canRouteToOrigin =
+      blockedReason === null &&
+      ((linkage === 'delegation_bound' && Boolean(returnTarget || route?.parentThreadId)) ||
+        linkage === 'main_conversation' ||
+        linkage === 'route_only');
+
+    const accepted = review?.reviewStatus === 'accepted';
+    const merged: 'yes' | 'no' | 'unknown' = closeout?.merged ?? 'unknown';
+    const deployed: 'yes' | 'no' | 'unknown' = closeout?.deployed ?? 'unknown';
+    const codeOnlyNotLive = merged === 'no' || deployed === 'no';
+    const hasVerifiedClaim = Boolean(
+      closeout?.verified && closeout.verified.trim().toLowerCase() !== 'untested',
+    );
+
+    let trustLevel: StewardDeliveryTrustLevel;
+    if (!parentBindingValid) {
+      trustLevel = 'unknown';
+    } else if (accepted) {
+      trustLevel = 'steward_accepted';
+    } else if (closeout) {
+      trustLevel =
+        closeout.status === 'done' && hasVerifiedClaim
+          ? 'agent_reported_verified'
+          : 'agent_reported_unverified';
+    } else if (task.status === 'running' || task.status === 'idle' || task.status === 'queued_workspace' || task.status === 'awaiting_approval') {
+      trustLevel = 'pending_evidence';
+    } else {
+      trustLevel = 'unknown';
+    }
+
+    const remainingItems: string[] = [];
+    if (task.status === 'awaiting_approval') {
+      remainingItems.push(task.ownerStep ? `等待老板确认受保护操作（${task.ownerStep}）` : '等待老板审批启动任务');
+    } else if (task.status === 'queued_workspace') {
+      remainingItems.push('工作区目录排队中，尚未开始执行');
+    } else if (task.status === 'running') {
+      remainingItems.push('执行方仍在运行中，尚未产出最终结果');
+    } else if (task.status === 'failed' || task.status === 'cancelled') {
+      remainingItems.push(task.errorMessage ? `任务未完成：${clip(task.errorMessage, 140)}` : `任务状态为 ${task.status}`);
+    } else if (task.status === 'user_intervened') {
+      remainingItems.push('用户已直接介入原会话，需以最新会话内容为准');
+    }
+    if (closeout?.missing) remainingItems.push(`缺失项：${clip(closeout.missing, 160)}`);
+    if (closeout?.waiting) remainingItems.push(`等待外部条件：${clip(closeout.waiting, 160)}`);
+    if (closeout?.status === 'not_done' && !closeout.missing) remainingItems.push('执行方标记尚未完成（status=not_done）');
+    if (closeout?.status === 'blocked' && !closeout.waiting) remainingItems.push('执行方标记已阻塞（status=blocked）');
+    if (merged === 'no') remainingItems.push('仅提交代码/分支，尚未合入主干（merged=no）');
+    if (deployed === 'no') remainingItems.push('尚未部署或升级到本机运行环境生效（deployed=no）');
+    if (review?.reviewStatus === 'escalated') {
+      remainingItems.push(`已达返工上限（${supRow?.rework_count ?? 0}/${MAX_REVIEW_REWORK_ROUNDS}），需老板明确裁决验收或继续返工`);
+    } else if (review?.reviewStatus === 'rework_requested') {
+      remainingItems.push(`已发出第 ${supRow?.rework_count ?? 1}/${MAX_REVIEW_REWORK_ROUNDS} 轮返工，等待执行方复验`);
+    } else if (!accepted && task.status === 'idle' && !task.readonly && task.doneWhen.length > 0) {
+      remainingItems.push(`待明确验收 ${task.doneWhen.length} 项标准（执行方自述不等于通过）`);
+    }
+
+    const reasons: StewardInterventionReason[] = [];
+    if (task.status === 'awaiting_approval') reasons.push('owner_step_approval');
+    if (review?.reviewStatus === 'escalated') reasons.push('review_escalated');
+    if (closeout?.unblock === 'user') reasons.push('worker_blocked_on_user');
+    if (grant?.revokedAt) reasons.push('supervision_revoked');
+    if (!parentBindingValid) reasons.push('parent_binding_mismatch');
+    if (codeOnlyNotLive) reasons.push('local_activation_or_merge_required');
+    if (state?.alert_kind === 'auth_expired' || state?.alert_kind === 'usage_limit') reasons.push('auth_or_quota_paused');
+    if (task.status === 'user_intervened') reasons.push('user_intervened');
+
+    const trustText =
+      trustLevel === 'steward_accepted'
+        ? '已明确验收通过'
+        : trustLevel === 'agent_reported_verified'
+          ? '执行方已附验证自述（agent_reported），尚未明确验收'
+          : trustLevel === 'agent_reported_unverified'
+            ? '仅执行方自述且缺少验证或未完成，不可信为已通过'
+            : trustLevel === 'pending_evidence'
+              ? '尚无当前回合可核验交付证据'
+              : '关联或证据状态未知';
+
+    const followupText =
+      review?.reviewStatus === 'accepted'
+        ? `已验收（返工 ${supRow?.rework_count ?? 0} 轮）`
+        : review?.reviewStatus === 'escalated'
+          ? `返工 ${supRow?.rework_count ?? 0}/${MAX_REVIEW_REWORK_ROUNDS} 轮后升级等待裁决`
+          : review?.reviewStatus === 'rework_requested'
+            ? `已要求第 ${supRow?.rework_count ?? 1}/${MAX_REVIEW_REWORK_ROUNDS} 轮返工`
+            : evidence?.nextRetryAt
+              ? `瞬态错误已排期重试（${evidence.nextRetryAt}）`
+              : review?.reviewStatus === 'pending_verification'
+                ? '已留存待核验记录，等待明确验收或返工决定'
+                : `任务状态 ${task.status}`;
+
+    const remainingText = remainingItems.length > 0 ? remainingItems.join('；') : '无剩余未结项';
+    const interventionText =
+      reasons.length > 0 ? `需要用户介入（${reasons.join(', ')}）` : '暂无需用户介入';
+
+    const naturalSummary =
+      `交给 ${task.agent} 处理「${task.title}」；跟进状态：${followupText}；可信度：${trustText}；还欠：${remainingText}；介入：${interventionText}。`;
+
+    const redactedForAudience = audience !== 'owner';
+    const originSummary = redactedForAudience
+      ? naturalSummary.replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '[redacted-path]')
+      : naturalSummary;
+
+    return {
+      assignee: {
+        agent: task.agent,
+        model: task.model,
+        taskId: task.id,
+        threadId: task.threadId,
+        turnId: task.lastTurnId,
+      },
+      followthrough: {
+        taskStatus: task.status,
+        reviewStatus: review?.reviewStatus ?? null,
+        reviewSummary: review?.lastSummary ?? null,
+        reworkCount: supRow?.rework_count ?? 0,
+        maxReworkRounds: MAX_REVIEW_REWORK_ROUNDS,
+        nextRetryAt: evidence?.nextRetryAt ?? null,
+        grantActive: Boolean(grant && !grant.revokedAt),
+        grantRevoked: Boolean(grant?.revokedAt),
+        supervisionEnabled,
+        supervisionFenced,
+      },
+      delivery: {
+        trustLevel,
+        accepted,
+        merged,
+        deployed,
+        codeOnlyNotLive,
+        verified: closeout?.verified ?? null,
+        artifacts: closeout?.artifacts ?? [],
+        did: closeout?.did ?? [],
+        missing: closeout?.missing ?? null,
+        waiting: closeout?.waiting ?? null,
+        unblock: closeout?.unblock ?? null,
+        next: closeout?.next ?? null,
+      },
+      remainingWork: {
+        hasRemainingWork: remainingItems.length > 0,
+        items: remainingItems,
+      },
+      userIntervention: {
+        required: reasons.length > 0,
+        reasons,
+      },
+      originReturn: {
+        linkage,
+        delegation,
+        returnTarget,
+        parentBindingValid,
+        canRouteToOrigin,
+        blockedReason,
+        audience,
+        redactedForAudience,
+        summary: originSummary,
+      },
+      naturalSummary,
     };
   }
 

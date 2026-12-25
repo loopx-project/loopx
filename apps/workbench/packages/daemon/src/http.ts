@@ -1494,14 +1494,22 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward tasks unavailable');
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
       const status = url.searchParams.get('status') as NonNullable<Parameters<typeof deps.stewardLedger.dispatch.listTasks>[0]>['status'];
+      const rawRev = url.searchParams.get('delegationRevision');
+      const delegationRevision = rawRev !== null && rawRev !== '' ? Number(rawRev) : null;
+      const tasks = deps.stewardLedger.dispatch.listTasks({
+        status: status || null,
+        planId: url.searchParams.get('planId'),
+        goalId: url.searchParams.get('goalId'),
+        parentThreadId: url.searchParams.get('parentThreadId'),
+        delegationRequestId: url.searchParams.get('delegationRequestId'),
+        delegationRevision,
+        limit,
+      });
       return sendJson(res, 200, {
-        tasks: deps.stewardLedger.dispatch.listTasks({
-          status: status || null,
-          planId: url.searchParams.get('planId'),
-          goalId: url.searchParams.get('goalId'),
-          parentThreadId: url.searchParams.get('parentThreadId'),
-          limit,
-        }),
+        tasks: tasks.map(task => ({
+          ...task,
+          followthrough: deps.stewardLedger!.supervision.describeTaskFollowthrough(task),
+        })),
       });
     }
 
