@@ -721,12 +721,7 @@ def is_terminal_rearmable_followup_todo(
 
 
 _GOVERNANCE_TASK_CONTEXT_KEYS = frozenset({
-    "goal_id",
-    "agent_identity",
-    "execution_profile",
-    "task_scope",
-    "mode",
-    "state",
+    "goal_id", "agent_identity", "execution_profile", "task_scope", "mode", "state",
 })
 
 
