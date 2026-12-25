@@ -569,3 +569,45 @@ test('Goal cards compact paths before comparing titles and next steps, preservin
   assert.equal(next('Compare /workspace/demo/a.md and /workspace/demo/b.md').summary, 'Compare a.md and b.md');
   assert.equal(next('See https://example.org/docs/review').summary, 'See https://example.org/docs/review');
 });
+
+test('parseLoopxStatus aligns with daemon authority by excluding registry_member=false rows and foreign acceptance observations', () => {
+  const { goals } = parseLoopxStatus({
+    run_history: {
+      goals: [
+        { id: 'ghost-parent', title: 'Deleted Parent', status: 'active', registry_member: false },
+        { id: 'legacy-ghost', title: 'Legacy Ghost', status: 'legacy-runtime' },
+        {
+          id: 'live-child',
+          title: 'Active Child',
+          parent_goal_id: 'ghost-parent',
+          status: 'active',
+          registry_member: true,
+          acceptance_observation: {
+            schema_version: 'goal_acceptance_observation_projection_v0',
+            goal_id: 'other-goal',
+            coverage: 'partial',
+            goal_acceptance_contract: { goal_objective: 'Foreign objective' },
+          },
+        },
+        {
+          id: 'live-matching',
+          title: 'Matching Acceptance',
+          parent_goal_id: 'live-child',
+          status: 'active',
+          acceptance_observation: {
+            schema_version: 'goal_acceptance_observation_projection_v0',
+            goal_id: 'live-matching',
+            coverage: 'partial',
+            goal_acceptance_contract: { goal_objective: 'Own objective' },
+          },
+        },
+      ],
+    },
+  });
+
+  assert.deepEqual(goals.map(g => g.goalId), ['live-child', 'live-matching']);
+  assert.equal(goals[0]!.parentId, null, 'parentId pointing to an excluded registry_member=false parent must be cleared');
+  assert.equal(goals[0]!.acceptance, null, 'foreign acceptance_observation.goal_id must not attach to another Goal');
+  assert.equal(goals[1]!.parentId, 'live-child');
+  assert.equal(goals[1]!.acceptance?.goalId, 'live-matching');
+});

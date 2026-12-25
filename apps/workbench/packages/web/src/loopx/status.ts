@@ -268,6 +268,7 @@ interface RawGoal {
   latest_status_run?: RawRun;
   latest_runs?: RawRun[];
   id?: string;
+  registry_member?: boolean;
   parent_goal_id?: string | null;
   display_name?: string;
   title?: string;
@@ -461,26 +462,36 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
   const runHistory = (record.run_history ?? {}) as Record<string, unknown>;
   const rawGoals = Array.isArray(runHistory.goals) ? (runHistory.goals as RawGoal[]) : [];
   if (!Array.isArray(runHistory.goals)) throw new Error('run_history.goals is missing');
-  // A deleted Goal leaves run-history rows the core still shows ("legacy-runtime": runs without a
-  // registry entry). Those are ghosts of the deletion, not Goals the person can work — leave them out.
-  const goals: LoopxGoal[] = rawGoals.map(goal => ({
-    goalId: String(goal.id ?? ''),
-    parentId: goal.parent_goal_id != null && rawGoals.some(g => g.id === goal.parent_goal_id) ? String(goal.parent_goal_id) : null,
-    title: String(goal.display_name ?? goal.title ?? goal.id ?? '').trim(),
-    objective: text(goal.goal_objective),
-    status: String(goal.status ?? goal.activation_state ?? 'unknown'),
-    activationState: String(goal.activation_state ?? 'unknown'),
-    lifecyclePhase: text(goal.lifecycle_phase),
-    ...latestOutcome(goal),
-    ...(goal.active_run?.result_status === 'running' && (!goal.active_run.goal_id || goal.active_run.goal_id === goal.id)
-      ? { activeRun: true } : {}),
-    ...registration(goal.coordination),
-    agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
-      ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
-      : [],
-    acceptance: parseObservation(goal.acceptance_observation),
-    ...parseGoalActivity(goal),
-  })).filter(goal => goal.goalId && goal.status !== 'legacy-runtime');
+  // A deleted or unregistered Goal can still appear in run-history rows (`registry_member: false`
+  // or `status: "legacy-runtime"`). Filter them out before linking parents to match daemon status/managed-goals.
+  const activeRawGoals = rawGoals.filter(
+    goal => Boolean(goal.id) && goal.registry_member !== false && goal.status !== 'legacy-runtime',
+  );
+  const activeGoalIds = new Set(activeRawGoals.map(goal => String(goal.id)));
+  const goals: LoopxGoal[] = activeRawGoals.map(goal => {
+    const goalId = String(goal.id ?? '');
+    const parsedAcceptance = parseObservation(goal.acceptance_observation);
+    return {
+      goalId,
+      parentId: goal.parent_goal_id != null && activeGoalIds.has(String(goal.parent_goal_id))
+        ? String(goal.parent_goal_id)
+        : null,
+      title: String(goal.display_name ?? goal.title ?? goal.id ?? '').trim(),
+      objective: text(goal.goal_objective),
+      status: String(goal.status ?? goal.activation_state ?? 'unknown'),
+      activationState: String(goal.activation_state ?? 'unknown'),
+      lifecyclePhase: text(goal.lifecycle_phase),
+      ...latestOutcome(goal),
+      ...(goal.active_run?.result_status === 'running' && (!goal.active_run.goal_id || goal.active_run.goal_id === goal.id)
+        ? { activeRun: true } : {}),
+      ...registration(goal.coordination),
+      agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
+        ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+        : [],
+      acceptance: parsedAcceptance?.goalId === goalId ? parsedAcceptance : null,
+      ...parseGoalActivity(goal),
+    };
+  });
   const attentionQueue = (record.attention_queue ?? {}) as Record<string, unknown>;
   const rawAttention = Array.isArray(attentionQueue.items) ? (attentionQueue.items as RawAttention[]) : [];
   const attention: LoopxAttention[] = rawAttention.map(item => ({
