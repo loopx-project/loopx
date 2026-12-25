@@ -1643,13 +1643,14 @@ test("only a current verified private steward binding proves the machine owner a
 test("images use the managed conversation and never disappear into commands or an attached host", () => {
   const request = {request_ref: "e".repeat(24), command: null};
   assert.equal(planBoundConversationRequest({request, current_session: null, attachment_count: 1}).operation, "admit_turn");
+  assert.equal(planBoundConversationRequest({request, current_session: null, attachment_count: 20}).operation, "admit_turn");
   for (const command of ["stop", "new", "select_agent", "commission"]) {
     assert.equal(planBoundConversationRequest({request: {...request, command}, current_session: null,
       attachment_count: 1}).response_code, "unsupported_attachment");
   }
   assert.equal(planBoundConversationRequest({request, current_session: null, attachment_count: 1,
     agent_target: {session_id: "existing-host"}}).response_code, "unsupported_attachment");
-  for (const count of [-1, 5, 0.5, "1"]) {
+  for (const count of [-1, 21, 0.5, "1"]) {
     assert.throws(() => planBoundConversationRequest({request, current_session: null, attachment_count: count}), /attachment count/);
   }
 });
