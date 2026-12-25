@@ -17,7 +17,7 @@ import time
 
 import pytest
 
-from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+from loopx.extensions.codex_stdio import StdioNativeGoalTransport
 from tests.control_plane.codex_checkpoint_fixture import local_inference_provider
 
 pytestmark = pytest.mark.skipif(
