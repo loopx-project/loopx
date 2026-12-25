@@ -858,6 +858,10 @@ def execute_steward_turn(
                 from .managed_goal_continuation import verify_idle_review
 
                 verify_idle_review(host.controller, actor, intake, registry_path, runtime_root)
+            if isinstance(bypass, dict):
+                from .managed_goal_continuation import verify_held_frontier_bypass
+
+                verify_held_frontier_bypass(host.controller, actor, bypass)
             observed = host._observe(actor)
             with ExitStack() as stack:
                 try:
@@ -1158,13 +1162,19 @@ def execute_steward_turn(
         failure = as_mapping(result.get("host_failure"))
         return report_launch_rejected and failure.get("kind") == "contract_rejected" and failure.get("attempt") == 1
 
-    from ...control_plane.quota.live_decision_turn_reads import idle_delegation_review
+    from ...control_plane.quota.live_decision_turn_reads import (
+        held_frontier_bypass_review,
+        idle_delegation_review,
+    )
 
     intake = request.get("idle_delegation")
+    bypass = request.get("held_frontier_bypass")
     with (
         managed_leases,
         (idle_delegation_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], intake)
          if isinstance(intake, dict) else nullcontext()),
+        (held_frontier_bypass_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], bypass["held_advancement_digest"])
+         if isinstance(bypass, dict) else nullcontext()),
         (
             host._task_execution_lease(
                 request,

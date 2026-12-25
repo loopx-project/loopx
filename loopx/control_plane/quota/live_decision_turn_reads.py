@@ -18,6 +18,7 @@ from .live_decision_contracts import (
 # A host may retain every otherwise runnable attempt. This observation is
 # local to the current check, never authority to acknowledge or resume work.
 _idle_request: ContextVar[tuple[Path, str, str, str, str] | None] = ContextVar("idle_request", default=None)
+_held_bypass_request: ContextVar[tuple[Path, str, str, str] | None] = ContextVar("held_bypass_request", default=None)
 
 
 @contextmanager
@@ -28,6 +29,25 @@ def idle_delegation_review(root: Path, goal: str, agent: str, evidence: Mapping[
         yield
     finally:
         _idle_request.reset(token)
+
+
+@contextmanager
+def held_frontier_bypass_review(root: Path, goal: str, agent: str, held_advancement_digest: str) -> Iterator[None]:
+    token = _held_bypass_request.set((root.resolve(), goal, agent, held_advancement_digest))
+    try:
+        yield
+    finally:
+        _held_bypass_request.reset(token)
+
+
+def held_frontier_bypass_request(
+    root: Path, *, goal_id: str, agent_id: str | None, unbound: bool,
+) -> dict[str, str] | None:
+    """Transport a scoped held-frontier bypass witness only on unbound checks."""
+    bypass = _held_bypass_request.get()
+    if unbound and agent_id and bypass and bypass[:3] == (root.resolve(), goal_id, agent_id):
+        return {"agent_id": agent_id, "frontier_revision": bypass[3]}
+    return None
 
 
 def _new_revision(request: Mapping[str, object]) -> str | None:
