@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
@@ -68,7 +68,6 @@ export interface StewardSidebarConfig {
   attention?: readonly LoopxAttention[];
   ledger?: StewardLedgerSnapshot | null;
   bridgeSnap?: LarkBridgeSnapshot | null;
-  monitorCount?: number | null;
   surfaceLoading?: boolean;
   surfaceLoaded?: boolean;
   surfaceError?: string | null;
@@ -401,9 +400,10 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftNav?.seq, draftNav?.kind]);
   useEffect(() => {
+    if (stewardActive) return;
     if (coreDirectory?.active || coreDirectory?.selectedGoalId || coreDirectory?.selectedSubagentId) chooseKindFilter('main');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [coreDirectory?.active, coreDirectory?.selectedGoalId, coreDirectory?.selectedSubagentId]);
+  }, [stewardActive, coreDirectory?.active, coreDirectory?.selectedGoalId, coreDirectory?.selectedSubagentId]);
   useEffect(() => {
     if (mainDraftActive && !prevMainDraftRef.current && storedKind === null) {
       chooseKindFilter('main');
@@ -1530,28 +1530,31 @@ export function Sidebar({
     </button>
   );
 
-  const stewardModel = stewardActive && steward
-    ? buildStewardSidebarModel({
-        goals: steward.goals,
-        boardModel: steward.boardModel,
-        attention: steward.attention,
-        needsYouGoals,
-        ledger: steward.ledger,
-        bridgeSnap: steward.bridgeSnap,
-        monitorCount: steward.monitorCount,
-        surfaceLoading: steward.surfaceLoading,
-        surfaceLoaded: steward.surfaceLoaded,
-        surfaceError: steward.surfaceError,
-        coreFailure: steward.coreFailure,
-        corePending: steward.corePending,
-        query,
-        dispatchFilter: stewardDispatchFilter,
-        activeGoalId: steward.activeGoalId ?? null,
-        activeNeedId: steward.activeNeedId ?? null,
-        activeDispatchId: steward.activeDispatchId ?? null,
-        goalsExpanded: stewardGoalsExpanded,
-      })
-    : null;
+  const stewardModel = useMemo(
+    () =>
+      stewardActive && steward
+        ? buildStewardSidebarModel({
+            goals: steward.goals,
+            boardModel: steward.boardModel,
+            attention: steward.attention,
+            ledger: steward.ledger,
+            bridgeSnap: steward.bridgeSnap,
+            surfaceLoading: steward.surfaceLoading,
+            surfaceLoaded: steward.surfaceLoaded,
+            surfaceError: steward.surfaceError,
+            coreFailure: steward.coreFailure,
+            corePending: steward.corePending,
+            query,
+            dispatchFilter: stewardDispatchFilter,
+            activeGoalId: steward.activeGoalId ?? null,
+            activeNeedId: steward.activeNeedId ?? null,
+            activeDispatchId: steward.activeDispatchId ?? null,
+            goalsExpanded: stewardGoalsExpanded,
+          })
+        : null,
+    [stewardActive, steward, query, stewardDispatchFilter, stewardGoalsExpanded],
+  );
+  const showStewardFooter = Boolean(stewardActive && !down && stewardModel && steward);
   const stewardTabWaiting = steward
     ? steward.boardModel.counts.needsYouCount > 0
       || (Boolean(steward.surfaceLoading && !steward.surfaceLoaded) && needsYouGoals.size > 0)
@@ -1978,8 +1981,8 @@ export function Sidebar({
         )}
       </div>
 
-      <div className="sidebar-float">
-        {stewardActive && !down && stewardModel && steward && (
+      <div className={`sidebar-float${showStewardFooter ? ' has-steward-footer' : ''}`}>
+        {showStewardFooter && stewardModel && steward && (
           <StewardSidebarFooter
             model={stewardModel}
             onOpenMonitors={steward.onOpenMonitors}

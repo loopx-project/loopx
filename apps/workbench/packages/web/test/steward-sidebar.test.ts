@@ -16,6 +16,7 @@ import { buildStewardBoardModel } from '../src/loopx/steward-board.js';
 import {
   buildStewardSidebarModel,
   DEFAULT_VISIBLE_GOAL_STEWARDS,
+  formatCompactRelativeTime,
   hasObservedGoalLiveness,
   resolveStewardBridgeState,
   type StewardSidebarDispatchEntry,
@@ -297,13 +298,27 @@ test('buildStewardSidebarModel enforces pending conservation, observed liveness,
   const model = buildStewardSidebarModel({
     goals,
     boardModel,
-    needsYouGoals: new Set(['g-wait-1', 'g-wait-2', 'g-stopped']),
+    attention: [
+      {
+        goalId: 'g-wait-1',
+        status: 'waiting',
+        waitingOn: 'user',
+        severity: 'warning',
+        recommendedAction: null,
+        nextAction: null,
+        topTodo: null,
+        lastActivityAt: null,
+        userTodos: { open: 1, done: 0, total: 1 },
+        agentTodos: { open: 1, done: 0, total: 1 },
+        monitorSummary: { count: 2, dueCount: 0, nextDueAt: null, cadence: '2h' },
+      },
+    ],
     ledger: makeLedger([
       makeLedgerItem({ id: 'done-1', phase: 'done_recent', title: 'Finished smoke' }),
       makeLedgerItem({ id: 'need-user-1', phase: 'needs_user', title: 'Waiting review', jumpTarget: { kind: 'thread', threadId: 't-wait-1' } }),
+      makeLedgerItem({ id: 'blocked-1', phase: 'blocked', title: 'Waiting dependency', jumpTarget: { kind: 'thread', threadId: 't-blocked-1' } }),
     ]),
     bridgeSnap: makeBridge('listening'),
-    monitorCount: 2,
     surfaceLoaded: true,
     nowMs: NOW_MS,
   });
@@ -341,13 +356,32 @@ test('buildStewardSidebarModel enforces pending conservation, observed liveness,
   assert.equal(selectedBeyond.shownGoals.some((g) => g.goalId === 'g-idle-old'), true);
   assert.equal(selectedBeyond.globalActive, false);
 
-  // Running / Review / Stale backlog / Footer counts.
-  assert.equal(model.runningCount, 1);
+  // Running / Review / Blocked / Stale backlog / Footer counts.
+  assert.equal(model.runningCount, 1, 'blocked and needs_user ledger items never inflate runningCount');
   assert.equal(model.reviewCount, 1);
   assert.equal(model.staleBacklogCount, 1);
-  assert.equal(model.monitorCount, 2);
+  assert.equal(model.filteredDispatched.some((item) => item.bucket === 'blocked' && item.title === 'Waiting dependency'), true);
+  assert.equal(model.monitorCount, model.monitorItems.length, 'footer monitorCount strictly equals monitorItems length');
+  assert.equal(model.monitorCount, 1);
+  assert.equal(model.monitorItems[0]?.meta, '2h · 2');
   assert.equal(model.doneCount, 1);
   assert.equal(model.bridge.status, 'connected');
+});
+
+test('formatCompactRelativeTime renders both past and future timestamps honestly across locales', () => {
+  setLocale('zh');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS - 10_000).toISOString(), NOW_MS), '刚刚');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS - 14 * 60_000).toISOString(), NOW_MS), '14m');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS - 2 * 3600_000).toISOString(), NOW_MS), '2h 前');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS + 20_000).toISOString(), NOW_MS), '即将');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS + 15 * 60_000).toISOString(), NOW_MS), '15m 后');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS + 3 * 3600_000).toISOString(), NOW_MS), '3h 后');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS + 2 * 86_400_000).toISOString(), NOW_MS), '2d 后');
+  setLocale('en');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS + 15 * 60_000).toISOString(), NOW_MS), 'in 15m');
+  setLocale('ja');
+  assert.equal(formatCompactRelativeTime(new Date(NOW_MS + 15 * 60_000).toISOString(), NOW_MS), '15分後');
+  setLocale('zh');
 });
 
 test('resolveStewardBridgeState never fakes connected when absent, stopped, retrying, or unknown', () => {
@@ -422,7 +456,28 @@ test('buildStewardSidebarModel reports loading, error, stale, and unknown counts
   assert.equal(stale.dispatchedState, 'stale');
   assert.equal(stale.ledgerStale, true);
   assert.equal(stale.runningCount, 1);
-  assert.equal(stale.reviewCount, 0);
+  assert.equal(stale.reviewCount, null, 'reviewCount must be null when surface failed with no review rows');
+  assert.equal(stale.doneCount, null, 'doneCount must be null when workbenchThreads is stale');
+
+  // When localSessions is unavailable, doneCount is null and runningCount is null if no confirmed running items exist.
+  const partialLedgerDown = buildStewardSidebarModel({
+    goals: [],
+    boardModel: emptyBoard,
+    surfaceLoaded: true,
+    ledger: makeLedger([], {
+      sourceHealth: {
+        coreGoals: { status: 'ok' },
+        workbenchThreads: { status: 'ok' },
+        localSessions: { status: 'unavailable', error: 'scan failed' },
+      },
+    }),
+    nowMs: NOW_MS,
+  });
+  assert.equal(partialLedgerDown.ledgerUnavailable, true);
+  assert.equal(partialLedgerDown.dispatchedState, 'stale');
+  assert.equal(partialLedgerDown.runningCount, null);
+  assert.equal(partialLedgerDown.doneCount, null);
+  assert.equal(partialLedgerDown.reviewCount, 0);
 });
 
 test('Sidebar renders Scheme C in Steward mode, hides ordinary threads/chips, supports folding/filters/footer, and restores tabs cleanly', async () => {
@@ -502,7 +557,6 @@ test('Sidebar renders Scheme C in Steward mode, hides ordinary threads/chips, su
       boardModel,
       ledger: makeLedger([makeLedgerItem({ id: 'done-1', phase: 'done_recent', title: 'Done smoke' })]),
       bridgeSnap: makeBridge('listening'),
-      monitorCount: 2,
       surfaceLoaded: true,
       onOpenGlobalSteward: () => calls.push('global'),
       onOpenGoalSteward: (id) => calls.push(`goal:${id}`),
@@ -623,7 +677,7 @@ test('Sidebar renders Scheme C in Steward mode, hides ordinary threads/chips, su
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'steward-bridge-indicator' }).length, 0);
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'steward-dispatched-empty' }).length, 1);
 
-    // Error state shows retry and unknown counts (—).
+    // Error state shows retry and unknown counts (—), plus read-only goal button disabled.
     await act(async () => {
       renderer.update(
         createElement(Sidebar, {
@@ -635,6 +689,7 @@ test('Sidebar renders Scheme C in Steward mode, hides ordinary threads/chips, su
             surfaceLoaded: false,
             surfaceError: 'boom',
             ledger: null,
+            onOpenGoalSteward: undefined,
           },
         }),
       );
@@ -643,6 +698,12 @@ test('Sidebar renders Scheme C in Steward mode, hides ordinary threads/chips, su
     assert.ok(errorEl);
     await act(async () => { errorEl.findByType('button').props.onClick(); });
     assert.equal(calls.includes('retry-surface'), true);
+    assert.equal(
+      renderer.root.findAllByProps({ 'data-testid': 'steward-nav-goal' })[0]!.props.disabled,
+      true,
+      'goal steward buttons are disabled when read-only',
+    );
+    assert.match(renderer.root.findByProps({ className: 'sidebar-float has-steward-footer' }).props.className, /has-steward-footer/);
 
     // Switching back to Chat restores ordinary threads and workspace filter chips cleanly.
     await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
@@ -667,6 +728,60 @@ test('Sidebar renders Scheme C in Steward mode, hides ordinary threads/chips, su
       ['loop-a'],
     );
 
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    restore();
+  }
+});
+
+test('opening a Goal Steward while stewardActive is true preserves stored Chat kindFilter', async () => {
+  setLocale('zh');
+  const restore = setupMemoryStorage();
+  try {
+    globalThis.localStorage.setItem('calli.sidebar.kindFilter', 'ordinary');
+    const goal = makeGoal('g1', 'Checkout P95');
+    const boardModel = buildStewardBoardModel({ surface: makeSurface(), goals: [goal], nowMs: NOW_MS });
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        createElement(Sidebar, {
+          threads: [makeThread('chat-a', '/code/alpha', false)],
+          agents: [],
+          sections: [],
+          selectedId: null,
+          stewardActive: true,
+          coreDirectory: {
+            active: true,
+            selectedGoalId: 'g1',
+            goals: [goal],
+            pending: false,
+            failure: null,
+            retry() {},
+            open() {},
+          },
+          steward: {
+            goals: [goal],
+            boardModel,
+            surfaceLoaded: true,
+            activeGoalId: 'g1',
+            onOpenGlobalSteward() {},
+            onOpenGoalSteward() {},
+            onSelectNeed() {},
+            onSelectDispatch() {},
+          },
+          onOpenSteward() {},
+          onLeaveSteward() {},
+          onSelect() {},
+          onNew() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+    });
+    assert.equal(globalThis.localStorage.getItem('calli.sidebar.kindFilter'), 'ordinary');
     await act(async () => { renderer.unmount(); });
   } finally {
     restore();

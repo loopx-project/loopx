@@ -55,8 +55,8 @@ export interface StewardSidebarNeedEntry {
 
 export interface StewardSidebarDispatchEntry {
   id: string;
-  bucket: 'running' | 'review';
-  tone: 'running' | 'review' | 'waiting' | 'muted';
+  bucket: 'running' | 'review' | 'blocked';
+  tone: 'running' | 'review' | 'muted';
   title: string;
   subtitle: string | null;
   timeLabel: string;
@@ -92,14 +92,11 @@ export interface StewardSidebarModel {
   hiddenGoalCount: number;
   totalMatchingGoals: number;
   needsYou: StewardSidebarNeedEntry[];
-  runningItems: StewardSidebarDispatchEntry[];
-  reviewItems: StewardSidebarDispatchEntry[];
   filteredDispatched: StewardSidebarDispatchEntry[];
   runningCount: number | null;
   reviewCount: number | null;
   staleBacklogCount: number;
   dispatchedState: 'loading' | 'error' | 'stale' | 'unknown' | 'ready';
-  surfaceError: string | null;
   coreFailure: string | null;
   corePending: boolean;
   ledgerStale: boolean;
@@ -117,10 +114,8 @@ export interface BuildStewardSidebarInput {
   goals: readonly StewardSidebarGoalInput[];
   boardModel: StewardBoardModel;
   attention?: readonly LoopxAttention[];
-  needsYouGoals?: ReadonlySet<string>;
   ledger?: StewardLedgerSnapshot | null;
   bridgeSnap?: LarkBridgeSnapshot | null;
-  monitorCount?: number | null;
   surfaceLoading?: boolean;
   surfaceLoaded?: boolean;
   surfaceError?: string | null;
@@ -145,8 +140,14 @@ function parseMs(iso: string | null | undefined): number {
   return Date.parse(iso);
 }
 
+function jumpTargetThreadId(target: StewardLedgerItem['jumpTarget']): string | null {
+  if (target?.kind === 'thread') return target.threadId;
+  if (target?.kind === 'goal') return target.threadId ?? null;
+  return null;
+}
+
 /**
- * Formats a compact relative timestamp matching the Workbench sidebar style.
+ * Formats a compact relative timestamp for both past and future timestamps.
  * Returns an empty string when the timestamp is missing or unparseable.
  */
 export function formatCompactRelativeTime(
@@ -155,14 +156,22 @@ export function formatCompactRelativeTime(
 ): string {
   const ms = parseMs(iso);
   if (!Number.isFinite(ms) || !Number.isFinite(nowMs)) return '';
-  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
-  if (diffSec < 60) return t('sidebar.stewardNav.timeJustNow');
-  const diffMin = Math.floor(diffSec / 60);
+  const deltaSec = Math.floor((nowMs - ms) / 1000);
+  if (deltaSec < 0) {
+    const futureSec = Math.abs(deltaSec);
+    if (futureSec < 60) return t('sidebar.stewardNav.timeSoon');
+    const futureMin = Math.floor(futureSec / 60);
+    if (futureMin < 60) return t('sidebar.stewardNav.timeInMinutes', futureMin);
+    const futureHour = Math.floor(futureMin / 60);
+    if (futureHour < 24) return t('sidebar.stewardNav.timeInHours', futureHour);
+    return t('sidebar.stewardNav.timeInDays', Math.floor(futureHour / 24));
+  }
+  if (deltaSec < 60) return t('sidebar.stewardNav.timeJustNow');
+  const diffMin = Math.floor(deltaSec / 60);
   if (diffMin < 60) return t('sidebar.stewardNav.timeMinutes', diffMin);
   const diffHour = Math.floor(diffMin / 60);
   if (diffHour < 24) return t('sidebar.stewardNav.timeHoursAgo', diffHour);
-  const diffDay = Math.floor(diffHour / 24);
-  return t('sidebar.stewardNav.timeDaysAgo', diffDay);
+  return t('sidebar.stewardNav.timeDaysAgo', Math.floor(diffHour / 24));
 }
 
 function matchesQuery(queryLower: string, ...values: Array<string | null | undefined>): boolean {
@@ -171,22 +180,19 @@ function matchesQuery(queryLower: string, ...values: Array<string | null | undef
 }
 
 function inlineCardGoalId(card: StewardInlineCard): string | null {
-  if (card.kind === 'escalation_approval') return card.goalId;
-  if (card.kind === 'core_action_proposal') return card.goalId;
-  return null;
+  return card.kind === 'escalation_approval' || card.kind === 'core_action_proposal' ? card.goalId : null;
 }
 
 function inlineCardThreadId(card: StewardInlineCard): string | null {
   switch (card.kind) {
     case 'escalation_approval':
       return card.parentThreadId;
+    case 'concern_report':
+      return card.targetThreadId;
     case 'thread_approval':
     case 'thread_input':
     case 'free_text_question':
     case 'supervision_alert':
-      return card.threadId;
-    case 'concern_report':
-      return card.targetThreadId;
     case 'followup_due':
     case 'review_escalated':
       return card.threadId;
@@ -232,8 +238,6 @@ function formatNeedEntry(
   }
 
   const { card } = entry;
-  const goalId = inlineCardGoalId(card);
-  const threadId = inlineCardThreadId(card);
   let title = '';
   let subtitle: string | null = null;
   switch (card.kind) {
@@ -282,8 +286,8 @@ function formatNeedEntry(
     id: entry.id,
     title,
     subtitle,
-    goalId,
-    threadId,
+    goalId: inlineCardGoalId(card),
+    threadId: inlineCardThreadId(card),
     active: activeNeedId === entry.id,
   };
 }
@@ -298,8 +302,7 @@ export function hasObservedGoalLiveness(
 ): boolean {
   if (goal.hostTurns?.threads.some((row) => row.state === 'turn_open')) return true;
   if ((goal.subagentActivity?.activeCount ?? 0) > 0) return true;
-  if (liveGoalIds?.has(goal.goalId)) return true;
-  return false;
+  return Boolean(liveGoalIds?.has(goal.goalId));
 }
 
 function sourceIsStale(entry: StewardSourceHealthEntry | undefined): boolean {
@@ -307,7 +310,11 @@ function sourceIsStale(entry: StewardSourceHealthEntry | undefined): boolean {
 }
 
 function sourceIsUnavailable(entry: StewardSourceHealthEntry | undefined): boolean {
-  return entry?.status === 'unavailable' && entry.reason !== 'local_scan_disabled' && entry.reason !== 'core_not_configured';
+  return (
+    entry?.status === 'unavailable' &&
+    entry.reason !== 'local_scan_disabled' &&
+    entry.reason !== 'core_not_configured'
+  );
 }
 
 /**
@@ -327,36 +334,17 @@ export function resolveStewardBridgeState(
   if (allStatuses.length === 0) {
     return { visible: false, status: 'hidden', label: '', title: '' };
   }
+  const label = t('sidebar.stewardNav.bridgeLabel');
   if (allStatuses.some((st) => isBridgeListenerLive(st))) {
-    return {
-      visible: true,
-      status: 'connected',
-      label: t('sidebar.stewardNav.bridgeLabel'),
-      title: t('sidebar.stewardNav.bridgeConnected'),
-    };
+    return { visible: true, status: 'connected', label, title: t('sidebar.stewardNav.bridgeConnected') };
   }
   if (allStatuses.some((st) => st === 'starting' || st === 'retrying')) {
-    return {
-      visible: true,
-      status: 'connecting',
-      label: t('sidebar.stewardNav.bridgeLabel'),
-      title: t('sidebar.stewardNav.bridgeConnecting'),
-    };
+    return { visible: true, status: 'connecting', label, title: t('sidebar.stewardNav.bridgeConnecting') };
   }
   if (allStatuses.every((st) => st === 'unknown')) {
-    return {
-      visible: true,
-      status: 'unknown',
-      label: t('sidebar.stewardNav.bridgeLabel'),
-      title: t('sidebar.stewardNav.bridgeUnknown'),
-    };
+    return { visible: true, status: 'unknown', label, title: t('sidebar.stewardNav.bridgeUnknown') };
   }
-  return {
-    visible: true,
-    status: 'disconnected',
-    label: t('sidebar.stewardNav.bridgeLabel'),
-    title: t('sidebar.stewardNav.bridgeDisconnected'),
-  };
+  return { visible: true, status: 'disconnected', label, title: t('sidebar.stewardNav.bridgeDisconnected') };
 }
 
 function isActiveDispatchSelected(
@@ -382,9 +370,6 @@ function buildDispatchFromSurface(
   activeDispatchId: string | null,
 ): StewardSidebarDispatchEntry | null {
   if (entry.kind === 'surface_item') {
-    const target: StewardLedgerItem['jumpTarget'] = entry.threadId
-      ? { kind: 'thread', threadId: entry.threadId }
-      : null;
     return {
       id: entry.id,
       bucket: 'running',
@@ -396,7 +381,7 @@ function buildDispatchFromSurface(
       taskId: entry.taskId,
       threadId: entry.threadId,
       goalId: entry.goalId,
-      sessionTarget: target,
+      sessionTarget: entry.threadId ? { kind: 'thread', threadId: entry.threadId } : null,
       active: isActiveDispatchSelected(activeDispatchId, {
         id: entry.id,
         taskId: entry.taskId,
@@ -417,10 +402,7 @@ function buildDispatchFromSurface(
       threadId: entry.threadId,
       goalId: null,
       sessionTarget: { kind: 'thread', threadId: entry.threadId },
-      active: isActiveDispatchSelected(activeDispatchId, {
-        id: entry.id,
-        threadId: entry.threadId,
-      }),
+      active: isActiveDispatchSelected(activeDispatchId, { id: entry.id, threadId: entry.threadId }),
     };
   }
   return null;
@@ -457,34 +439,23 @@ function buildDispatchFromLedger(
   activeDispatchId: string | null,
 ): StewardSidebarDispatchEntry {
   const sessionId = item.jumpTarget?.kind === 'local_session' ? item.jumpTarget.sessionId : null;
-  const threadId = item.jumpTarget?.kind === 'thread'
-    ? item.jumpTarget.threadId
-    : item.jumpTarget?.kind === 'goal'
-      ? item.jumpTarget.threadId ?? null
-      : null;
-  const tone = item.phase === 'needs_user'
-    ? 'waiting'
-    : item.phase === 'running'
-      ? 'running'
-      : 'muted';
+  const threadId = jumpTargetThreadId(item.jumpTarget);
+  const taskId = item.taskId ?? item.task?.taskId ?? null;
+  const isBlocked = item.phase === 'blocked';
+  const relTime = formatCompactRelativeTime(item.updatedAt, nowMs);
   return {
     id: `ledger:${item.id}`,
-    bucket: 'running',
-    tone,
+    bucket: isBlocked ? 'blocked' : 'running',
+    tone: isBlocked ? 'muted' : 'running',
     title: cleanText(item.title) || item.id,
     subtitle: cleanText(item.summary) || null,
-    timeLabel: formatCompactRelativeTime(item.updatedAt, nowMs),
+    timeLabel: isBlocked ? (relTime ? `${t('sidebar.stewardNav.blockedTag')} · ${relTime}` : t('sidebar.stewardNav.blockedTag')) : relTime,
     updatedAt: item.updatedAt,
-    taskId: item.taskId ?? item.task?.taskId ?? null,
+    taskId,
     threadId,
     goalId: item.goalId ?? item.linkedGoalId ?? null,
     sessionTarget: item.jumpTarget,
-    active: isActiveDispatchSelected(activeDispatchId, {
-      id: `ledger:${item.id}`,
-      taskId: item.taskId ?? item.task?.taskId ?? null,
-      threadId,
-      sessionId,
-    }),
+    active: isActiveDispatchSelected(activeDispatchId, { id: `ledger:${item.id}`, taskId, threadId, sessionId }),
   };
 }
 
@@ -492,7 +463,7 @@ function buildDispatchFromLedger(
  * Pure TypeScript view-model for Scheme C (dual-zone compact Steward sidebar):
  * - Upper zone: pinned Global Steward + active Goal Stewards (top 3 + expandable remainder)
  * - Middle zone: Needs Your Decision (hidden completely when 0 items)
- * - Lower zone: Running & Pending Review dispatched work with All / Running / Review micro-filter
+ * - Lower zone: Running / Review (plus blocked ledger items without inflating Running)
  * - Footer: compact collapsible Monitors & Completed count + truthful Lark bridge indicator
  */
 export function buildStewardSidebarModel(input: BuildStewardSidebarInput): StewardSidebarModel {
@@ -500,7 +471,6 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
     goals,
     boardModel,
     attention = [],
-    needsYouGoals,
     ledger = null,
     bridgeSnap = null,
     surfaceLoading = false,
@@ -515,14 +485,12 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
     goalsExpanded = false,
   } = input;
 
-  const nowMs =
-    typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
-  const rawQuery = (input.query ?? '').trim();
-  const queryLower = rawQuery.toLowerCase();
+  const nowMs = typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
+  const queryLower = (input.query ?? '').trim().toLowerCase();
   const isSearching = queryLower.length > 0;
 
-  // Partition needs-you ownership without double-counting: every entry belongs either to
-  // one known Goal Steward or to Global Steward.
+  // Partition needs-you ownership strictly from boardModel.needsYou so counts always conserve
+  // with rendered rows: globalPendingCount + sum(goal.pendingCount) === boardModel.counts.needsYouCount.
   const knownActiveGoals = goals.filter((goal) => !isStoppedGoal(goal) || goal.goalId === activeGoalId);
   const knownGoalIds = new Set(knownActiveGoals.map((goal) => goal.goalId));
 
@@ -539,27 +507,12 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
     return { ...formatted, entry };
   });
 
-  // Fallback for goals flagged waiting by Core status when not already represented in waitingGoals.
-  if (needsYouGoals) {
-    for (const goalId of needsYouGoals) {
-      if (knownGoalIds.has(goalId) && !pendingByGoal.has(goalId)) {
-        pendingByGoal.set(goalId, 1);
-      }
-    }
-  }
-
-  // Track which goals have observed live dispatched work.
+  // Track which goals have observed live dispatched work via ledger rows.
   const liveGoalIds = new Set<string>();
-  for (const entry of boardModel.inProgress) {
-    if (entry.kind === 'surface_item' && entry.goalId) {
-      liveGoalIds.add(entry.goalId);
-    }
-  }
   if (ledger?.ledgerCapture !== false) {
     for (const item of ledger?.items ?? []) {
-      if (item.phase === 'running' && (item.goalId || item.linkedGoalId)) {
-        liveGoalIds.add((item.goalId ?? item.linkedGoalId)!);
-      }
+      const targetGoalId = item.goalId ?? item.linkedGoalId;
+      if (item.phase === 'running' && targetGoalId) liveGoalIds.add(targetGoalId);
     }
   }
 
@@ -567,12 +520,10 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
     .map((goal) => {
       const pendingCount = pendingByGoal.get(goal.goalId) ?? 0;
       const live = hasObservedGoalLiveness(goal, liveGoalIds);
-      const tone: StewardSidebarGoalEntry['tone'] =
-        pendingCount > 0 ? 'waiting' : live ? 'running' : 'idle';
       return {
         goalId: goal.goalId,
         title: cleanText(goal.title) || goal.goalId,
-        tone,
+        tone: (pendingCount > 0 ? 'waiting' : live ? 'running' : 'idle') as StewardSidebarGoalEntry['tone'],
         pendingCount,
         updatedAt: goal.updatedAt ?? null,
         active: activeGoalId === goal.goalId,
@@ -589,13 +540,9 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
       return a.title.localeCompare(b.title);
     });
 
-  const matchingGoals = goalStewards.filter((goal) =>
-    matchesQuery(queryLower, goal.title, goal.goalId),
-  );
+  const matchingGoals = goalStewards.filter((goal) => matchesQuery(queryLower, goal.title, goal.goalId));
   let shownGoals =
-    goalsExpanded || isSearching
-      ? matchingGoals
-      : matchingGoals.slice(0, DEFAULT_VISIBLE_GOAL_STEWARDS);
+    goalsExpanded || isSearching ? matchingGoals : matchingGoals.slice(0, DEFAULT_VISIBLE_GOAL_STEWARDS);
   if (!goalsExpanded && !isSearching && activeGoalId) {
     const selectedGoal = matchingGoals.find((goal) => goal.goalId === activeGoalId);
     if (selectedGoal && !shownGoals.some((goal) => goal.goalId === activeGoalId)) {
@@ -614,6 +561,7 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
   const seenSessionIds = new Set<string>();
 
   const allRunning: StewardSidebarDispatchEntry[] = [];
+  const allBlocked: StewardSidebarDispatchEntry[] = [];
   const monitorItems: StewardSidebarFooterItem[] = [];
 
   for (const entry of boardModel.inProgress) {
@@ -631,7 +579,9 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
       monitorItems.push({
         id: entry.id,
         title: cleanText(entry.title) || entry.id,
-        meta: entry.summary ? formatCompactRelativeTime(entry.summary, nowMs) || t('loopx.stewardBoard.scheduledFollowupHint') : t('loopx.stewardBoard.scheduledFollowupHint'),
+        meta: entry.summary
+          ? formatCompactRelativeTime(entry.summary, nowMs) || t('loopx.stewardBoard.scheduledFollowupHint')
+          : t('loopx.stewardBoard.scheduledFollowupHint'),
         kind: 'monitor',
         jumpTarget: null,
       });
@@ -653,13 +603,9 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
 
   if (ledger?.ledgerCapture !== false) {
     for (const item of ledger?.items ?? []) {
-      if (item.kind === 'core_goal' || item.phase === 'done_recent' || item.phase === 'idle_open' || item.phase === 'needs_user') continue;
+      if (item.kind === 'core_goal' || (item.phase !== 'running' && item.phase !== 'blocked')) continue;
       const taskId = item.taskId ?? item.task?.taskId ?? null;
-      const threadId = item.jumpTarget?.kind === 'thread'
-        ? item.jumpTarget.threadId
-        : item.jumpTarget?.kind === 'goal'
-          ? item.jumpTarget.threadId ?? null
-          : null;
+      const threadId = jumpTargetThreadId(item.jumpTarget);
       const sessionId = item.jumpTarget?.kind === 'local_session' ? item.jumpTarget.sessionId : null;
       if (taskId && seenTaskIds.has(taskId)) continue;
       if (threadId && seenThreadIds.has(threadId)) continue;
@@ -667,37 +613,38 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
       if (taskId) seenTaskIds.add(taskId);
       if (threadId) seenThreadIds.add(threadId);
       if (sessionId) seenSessionIds.add(sessionId);
-      allRunning.push(buildDispatchFromLedger(item, nowMs, activeDispatchId));
+      const built = buildDispatchFromLedger(item, nowMs, activeDispatchId);
+      if (built.bucket === 'blocked') allBlocked.push(built);
+      else allRunning.push(built);
     }
   }
 
-  const runningItems = allRunning.filter((item) =>
-    matchesQuery(queryLower, item.title, item.subtitle, item.goalId, item.taskId),
-  );
-  const reviewItems = allReviews.filter((item) =>
-    matchesQuery(queryLower, item.title, item.subtitle, item.goalId, item.taskId),
-  );
+  const matchDispatch = (item: StewardSidebarDispatchEntry) =>
+    matchesQuery(queryLower, item.title, item.subtitle, item.goalId, item.taskId);
+  const runningItems = allRunning.filter(matchDispatch);
+  const reviewItems = allReviews.filter(matchDispatch);
+  const blockedItems = allBlocked.filter(matchDispatch);
 
   const filteredDispatched =
     dispatchFilter === 'running'
       ? runningItems
       : dispatchFilter === 'review'
         ? reviewItems
-        : [...runningItems, ...reviewItems];
+        : [...runningItems, ...reviewItems, ...blockedItems];
 
-  // Add Core attention monitor summaries to footer monitor list when present.
-  let attentionMonitorSum = 0;
-  let hasAttentionMonitorCount = false;
+  // Add Core attention monitor summaries to footer monitor list so monitorCount strictly equals rendered rows.
+  let hasAttentionMonitor = false;
   for (const att of attention) {
     const count = att.monitorSummary?.count;
     if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
-      attentionMonitorSum += count;
-      hasAttentionMonitorCount = true;
+      hasAttentionMonitor = true;
       const goalTitle = cleanText(goals.find((g) => g.goalId === att.goalId)?.title) || att.goalId;
+      const cadence = att.monitorSummary?.cadence ? cleanText(att.monitorSummary.cadence) : '';
+      const meta = cadence ? (count > 1 ? `${cadence} · ${count}` : cadence) : `${count}`;
       monitorItems.push({
         id: `att-monitor:${att.goalId}`,
         title: goalTitle,
-        meta: att.monitorSummary?.cadence ? cleanText(att.monitorSummary.cadence) : `${count}`,
+        meta,
         kind: 'monitor',
         jumpTarget: { kind: 'goal', goalId: att.goalId, threadId: null },
       });
@@ -718,31 +665,14 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
           }))
       : [];
 
-  const doneCount: number | null =
-    ledger &&
-    ledger.ledgerCapture !== false &&
-    !sourceIsUnavailable(ledger.sourceHealth.workbenchThreads)
-      ? Math.max(ledger.counts.done_recent ?? 0, doneItems.length)
-      : null;
-
-  const explicitMonitorCount =
-    typeof input.monitorCount === 'number' && Number.isFinite(input.monitorCount)
-      ? Math.max(0, input.monitorCount)
-      : null;
-  const monitorCount: number | null =
-    explicitMonitorCount !== null
-      ? explicitMonitorCount
-      : hasAttentionMonitorCount
-        ? attentionMonitorSum
-        : surfaceLoaded
-          ? monitorItems.length
-          : null;
-
+  const workbenchBad = Boolean(
+    ledger && (sourceIsUnavailable(ledger.sourceHealth.workbenchThreads) || sourceIsStale(ledger.sourceHealth.workbenchThreads)),
+  );
+  const localSessionsBad = Boolean(
+    ledger && (sourceIsUnavailable(ledger.sourceHealth.localSessions) || sourceIsStale(ledger.sourceHealth.localSessions)),
+  );
   const ledgerStale = Boolean(
-    ledger &&
-      (sourceIsStale(ledger.sourceHealth.workbenchThreads) ||
-        sourceIsStale(ledger.sourceHealth.localSessions) ||
-        sourceIsStale(ledger.sourceHealth.coreGoals)),
+    ledger && (workbenchBad || localSessionsBad || sourceIsStale(ledger.sourceHealth.coreGoals)),
   );
   const ledgerUnavailable = Boolean(
     ledger &&
@@ -752,30 +682,34 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
         sourceIsUnavailable(ledger.sourceHealth.coreGoals)),
   );
 
-  const hasDispatchedRows = allRunning.length > 0 || allReviews.length > 0;
+  // Completed count is trustworthy only when both workbench and local session sources are complete and fresh.
+  const doneCount: number | null =
+    ledger && ledger.ledgerCapture !== false && !workbenchBad && !localSessionsBad
+      ? Math.max(ledger.counts.done_recent ?? 0, doneItems.length)
+      : null;
+
+  // Strictly conserve footer monitorCount with the exact rows rendered in monitorItems.
+  const monitorCount: number | null = surfaceLoaded || hasAttentionMonitor ? monitorItems.length : null;
+
+  const hasDispatchedRows = allRunning.length > 0 || allReviews.length > 0 || allBlocked.length > 0;
   const dispatchedState: StewardSidebarModel['dispatchedState'] =
     surfaceError && !hasDispatchedRows
       ? 'error'
       : surfaceLoading && !surfaceLoaded && !hasDispatchedRows
         ? 'loading'
-        : surfaceError || ledgerStale
+        : surfaceError || ledgerStale || ledgerUnavailable
           ? 'stale'
           : !surfaceLoaded && !ledger && !hasDispatchedRows
             ? 'unknown'
             : 'ready';
 
+  const surfaceMissing = Boolean(surfaceError || !surfaceLoaded);
   const runningCount: number | null =
-    dispatchedState === 'error' || dispatchedState === 'unknown' || dispatchedState === 'loading'
-      ? hasDispatchedRows
-        ? runningItems.length
-        : null
+    (surfaceMissing && allRunning.length === 0) || (ledgerUnavailable && allRunning.length === 0)
+      ? null
       : runningItems.length;
   const reviewCount: number | null =
-    dispatchedState === 'error' || dispatchedState === 'unknown' || dispatchedState === 'loading'
-      ? hasDispatchedRows
-        ? reviewItems.length
-        : null
-      : reviewItems.length;
+    surfaceMissing && allReviews.length === 0 ? null : reviewItems.length;
 
   const globalMatches = matchesQuery(queryLower, t('sidebar.stewardNav.global'));
   const showGlobalRow = !isSearching || globalMatches;
@@ -785,7 +719,8 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
     matchingGoals.length > 0 ||
     needsYou.length > 0 ||
     runningItems.length > 0 ||
-    reviewItems.length > 0;
+    reviewItems.length > 0 ||
+    blockedItems.length > 0;
 
   return {
     globalPendingCount,
@@ -796,14 +731,11 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
     hiddenGoalCount,
     totalMatchingGoals: matchingGoals.length,
     needsYou,
-    runningItems,
-    reviewItems,
     filteredDispatched,
     runningCount,
     reviewCount,
     staleBacklogCount: boardModel.counts.pendingReviewBacklogCount,
     dispatchedState,
-    surfaceError: surfaceError || null,
     coreFailure: coreFailure || null,
     corePending,
     ledgerStale,

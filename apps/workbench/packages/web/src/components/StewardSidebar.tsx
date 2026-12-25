@@ -92,6 +92,7 @@ export function StewardSidebar({
               data-goal-id={goal.goalId}
               aria-current={goal.active ? 'page' : undefined}
               title={goal.title}
+              disabled={!onOpenGoalSteward}
               onClick={() => onOpenGoalSteward?.(goal.goalId)}
             >
               <span className={`ssb-dot is-${goal.tone}`} aria-hidden="true" />
@@ -267,6 +268,11 @@ export function StewardSidebar({
         {model.ledgerUnavailable && model.dispatchedState === 'ready' && (
           <p className="ssb-note-stale" role="status" data-testid="steward-ledger-unavailable">
             <span>{t('sidebar.stewardNav.unavailableHint')}</span>
+            {onRetrySurface && (
+              <button type="button" className="ssb-inline-retry" onClick={onRetrySurface}>
+                {t('common.retry')}
+              </button>
+            )}
           </p>
         )}
 

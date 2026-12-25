@@ -1228,6 +1228,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   );
   const onSteward = view === 'steward' && !selectedId && !readerGoalId;
   const onAnySteward = onSteward || inGoalSteward;
+  const goalStewardDraftKey = inGoalSteward && readerGoalId
+    ? (hostId ? `host:${hostId}:goal-steward:${readerGoalId}` : `goal-steward:${readerGoalId}`)
+    : null;
+  const activeStewardDraftKey = goalStewardDraftKey ?? stewardDraftKey;
+  const onGoalStewardNotesChange = useCallback(
+    (notes: DraftNote[]) => {
+      if (goalStewardDraftKey) onNotesChangeFor(goalStewardDraftKey, notes);
+    },
+    [goalStewardDraftKey, onNotesChangeFor],
+  );
+  useEffect(() => () => {
+    if (goalStewardDraftKey) onNotesChangeFor(goalStewardDraftKey, []);
+  }, [goalStewardDraftKey, onNotesChangeFor]);
   const [stewardActiveNeedId, setStewardActiveNeedId] = useState<string | null>(null);
   useEffect(() => { if (!onAnySteward) setStewardActiveNeedId(null); }, [onAnySteward]);
   useEffect(() => {
@@ -2351,7 +2364,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     } else if (target.kind === 'thread') {
       openReference(target.threadId);
     } else {
-      setFiles(null); setTraceOpen(false); setGitPanel(null); setAgentsOpen(false); setOverviewDetail(null); setGoalPanel(null); setReferenceId(null); setSubagentPeek(null);
+      setFiles(null); setTraceOpen(false); setGitPanel(null); setAgentsOpen(false); setOverviewDetail(null); setGoalPanel(null); setReferenceId(null); setSubagentPeek(null); setEntityDetail(null); setEntityFromStewardBoard(false);
       setExternalPeek({ agent: target.agent, sessionId: target.sessionId, cwd: target.cwd, title });
     }
   };
@@ -2526,6 +2539,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const closeStewardBoard = useCallback(() => {
     setStewardOverviewOpen(false);
     setEntityFromStewardBoard(false);
+    setStewardActiveNeedId(null);
     const trigger = stewardBoardTriggerRef.current;
     stewardBoardTriggerRef.current = null;
     if (trigger?.isConnected) {
@@ -4151,7 +4165,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const stewardWaitingGoals = useMemo(
     () =>
       (loopxStatus?.goals ?? [])
-        .filter((goal) => goal.activationState !== 'stopped' && loopxNeedsYou.has(goal.goalId))
+        .filter((goal) => goal.activationState !== 'stopped' && goal.status !== 'stopped' && loopxNeedsYou.has(goal.goalId))
         .map((goal) => {
           const att = loopxStatus?.attention.find((item) => item.goalId === goal.goalId);
           return {
@@ -4704,7 +4718,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             attention: loopxStatus?.attention ?? [],
             ledger: stewardLedger,
             bridgeSnap: stewardBridge,
-            monitorCount: stewardMonitorCount ?? null,
             surfaceLoading: stewardSurfaceState.loading,
             surfaceLoaded: stewardSurfaceState.surface !== null,
             surfaceError: stewardSurfaceState.error,
@@ -4712,13 +4725,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             corePending: loopxRead.loading && !loopxStatus,
             activeGoalId: inGoalSteward ? readerGoalId : null,
             activeNeedId: stewardBoardShown ? stewardActiveNeedId : null,
-            activeDispatchId: entityDetail?.id ?? externalPeek?.sessionId ?? referenceId ?? null,
+            activeDispatchId: (entityDetail?.kind === 'task' ? entityDetail.id : null) ?? externalPeek?.sessionId ?? referenceId ?? null,
             onOpenGlobalSteward: () => {
               setStewardActiveNeedId(null);
               if (inGoalSteward) {
                 openSteward();
               } else {
                 setDrawer(false);
+                closeStewardBoard();
                 setEntityDetail(null);
                 setReferenceId(null);
                 setExternalPeek(null);
@@ -4729,10 +4743,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               openGoalDetailReader(goalId, 'steward');
             },
             onSelectNeed: (entry) => {
-              setStewardActiveNeedId(entry.id);
-              setDrawer(false);
-              if (inGoalSteward) openSteward();
-              openStewardBoard('needs_you');
+              navigate(() => {
+                setStewardActiveNeedId(entry.id);
+                setDrawer(false);
+                if (inGoalSteward) {
+                  setGoalOrigin(null);
+                  setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
+                  setSelectedId(null); setView('steward');
+                }
+                if (desktop === 'open' || sideOpen) clearOverviewPanels();
+                setGoalPanel(null); setEntityDetail(null); setEntityFromStewardBoard(false);
+                setStewardBoardLane('needs_you');
+                setStewardBoardLaneSeq((n) => n + 1);
+                setStewardOverviewOpen(true);
+              });
             },
             onSelectDispatch: (entry) => {
               setStewardActiveNeedId(null);
@@ -4747,18 +4771,34 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 openGoalDetailReader(entry.goalId, 'steward');
               }
             },
-            onOpenReviewLane: () => {
+            onOpenReviewLane: () => navigate(() => {
               setStewardActiveNeedId(null);
               setDrawer(false);
-              if (inGoalSteward) openSteward();
-              openStewardBoard('pending_review');
-            },
-            onOpenMonitors: () => {
+              if (inGoalSteward) {
+                setGoalOrigin(null);
+                setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
+                setSelectedId(null); setView('steward');
+              }
+              if (desktop === 'open' || sideOpen) clearOverviewPanels();
+              setGoalPanel(null); setEntityDetail(null); setEntityFromStewardBoard(false);
+              setStewardBoardLane('pending_review');
+              setStewardBoardLaneSeq((n) => n + 1);
+              setStewardOverviewOpen(true);
+            }),
+            onOpenMonitors: () => navigate(() => {
               setStewardActiveNeedId(null);
               setDrawer(false);
-              if (inGoalSteward) openSteward();
-              openStewardBoard('ledger_monitors');
-            },
+              if (inGoalSteward) {
+                setGoalOrigin(null);
+                setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
+                setSelectedId(null); setView('steward');
+              }
+              if (desktop === 'open' || sideOpen) clearOverviewPanels();
+              setGoalPanel(null); setEntityDetail(null); setEntityFromStewardBoard(false);
+              setStewardBoardLane('ledger_monitors');
+              setStewardBoardLaneSeq((n) => n + 1);
+              setStewardOverviewOpen(true);
+            }),
             onOpenLarkBridge: () => {
               setDrawer(false);
               openSettings('feishu-integrations/bridge');
@@ -5327,6 +5367,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal && <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>}
               initialDraft={goalDraft?.text}
+              noteTargetKey={goalStewardDraftKey ?? undefined}
+              note={goalStewardDraftKey && noteSignal?.draftKey === goalStewardDraftKey ? noteSignal.note : null}
+              onNoteConsumed={consumeNote}
+              onNotesChange={onGoalStewardNotesChange}
               onOpenGoal={id => { if (id === readerGoalId) openGoalDetailReader(id); }}
             />
             </FileLinkJump.Provider>
@@ -5815,6 +5859,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onOpenLarkBridge={() => openSettings('feishu-integrations/bridge')}
           onOpenStewardNotify={() => openSettings('notifications/steward')}
           onClose={closeStewardBoard}
+          onLaneChange={(lane) => { if (lane !== 'needs_you') setStewardActiveNeedId(null); }}
           onRefresh={() => {
             reloadGoals();
             stewardSurfaceState.reload();
@@ -5955,12 +6000,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         initial={threads.find((item) => item.id === referenceId) ?? referenceId} agents={agents}
         draftKey={hostId ? `host:${hostId}:${referenceId}` : referenceId} returnFocus={null}
         noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor}
-        onDiscuss={onSteward ? ({ threadId, title }) => {
+        onDiscuss={onAnySteward ? ({ threadId, title }) => {
           const matched = threads.find((item) => item.id === threadId);
           const snippet = matched?.preview?.trim() || '';
           const nonce = Date.now();
           setNoteSignal({
-            draftKey: stewardDraftKey,
+            draftKey: activeStewardDraftKey,
             note: { id: `steward-discuss-${threadId}-${nonce}`, quote: snippet ? `${title}\n${snippet}` : title, comment: '', nonce },
           });
           setReferenceId(null);
@@ -6001,10 +6046,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         api={api}
         target={externalPeek}
         importing={importingExternal === `${externalPeek.agent}:${externalPeek.sessionId}`}
-        onDiscuss={onSteward ? ({ title, summary }) => {
+        onDiscuss={onAnySteward ? ({ title, summary }) => {
           const nonce = Date.now();
           setNoteSignal({
-            draftKey: stewardDraftKey,
+            draftKey: activeStewardDraftKey,
             note: { id: `steward-discuss-${externalPeek.sessionId}-${nonce}`, quote: summary ? `${title}\n${summary}` : title, comment: '', nonce },
           });
           setExternalPeek(null);
