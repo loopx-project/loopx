@@ -5,6 +5,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ...chat.store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
+from ...control_plane.chat_turn_acceptance import queued_chat_input_mutation_allowed_ids
 from ...status_server import is_loopback_host
 from .queued_admission import unbound_input_source_denial
 
@@ -122,8 +123,18 @@ class ChatQueueRequestMixin:
             else:
                 self._session_context(session)
             mutable_source = unbound_input_source_denial(session) is None
+            queued = store.queued_turns(session_id, strict=True, include_reserved=True)
+            mutation_allowed_ids = (
+                queued_chat_input_mutation_allowed_ids(
+                    queued,
+                    str(session.get("active_turn_id") or "") or None,
+                    include_reserved=True,
+                )
+                if mutable_source and queued
+                else set()
+            )
             rows: list[dict[str, Any]] = []
-            for turn in store.queued_turns(session_id, strict=True, include_reserved=True):
+            for turn in queued:
                 # Reuse history's exact admission/source checks before truncating;
                 # a preview cannot decode a partial context envelope.
                 original = {"role": "user", "origin": turn.get("origin"),
@@ -139,7 +150,7 @@ class ChatQueueRequestMixin:
                     "attachment_count": len(turn.get("attachments") or []),
                     "steering": turn.get("_queue_steering"),
                     "input_revision": turn.get("input_revision", 0),
-                    "input_mutation_allowed": mutable_source and turn.get("origin") == "web",
+                    "input_mutation_allowed": turn["turn_id"] in mutation_allowed_ids,
                     "mutation": turn.get("_queue_mutation"),
                 })
             self._send_json({"ok": True, "schema_version": CHAT_STORE_SCHEMA_VERSION,

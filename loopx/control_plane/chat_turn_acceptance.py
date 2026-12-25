@@ -86,12 +86,23 @@ def _turn_status_projection(turn: Mapping[str, object] | None) -> dict[str, obje
     return {"turn_id": turn.get("turn_id"), "status": turn.get("status")}
 
 
+def _is_owner_instruction(turn: Mapping[str, object]) -> bool:
+    request = turn.get("loopx_request")
+    return (
+        isinstance(request, Mapping)
+        and request.get("operation") == "native_turn"
+        and request.get("work_kind") == "owner_instruction"
+    )
+
+
 def _queued_turn_base(turn: Mapping[str, object]) -> dict[str, object]:
     return {
         "turn_id": turn["turn_id"],
         "status": turn["status"],
         "origin": turn.get("origin"),
         "loopx_execution": turn.get("loopx_execution", False),
+        "is_owner_instruction": _is_owner_instruction(turn),
+        "has_acceptance": "_acceptance" in turn,
         "has_collaboration_request": turn.get("collaboration_request") is not None,
         "has_external_agent_target": turn.get("external_agent_target") is not None,
         "reservation": turn.get("_queue_steering"),
@@ -243,24 +254,53 @@ def _required_bool(payload: object, field: str) -> bool:
     return value
 
 
-def queued_chat_turn_ids(
+def _select_queued_chat_turns(
     turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
     include_reserved: bool = False, capacity_at: str | None = None,
-) -> list[str]:
+) -> tuple[list[str], set[str]]:
     """Project storage observations to the typed queue/Turn owner."""
     raw_result: object = effect_runtime_result("chat.queue.select", {
         "active_turn_id": active_turn_id, "include_reserved": include_reserved, "capacity_at": capacity_at,
-        "turns": [{"turn_id": t["turn_id"], "status": t["status"], "expires_at": t.get("expires_at"),
-                   "reservation": t.get("_queue_steering"), "mutation": t.get("_queue_mutation")} for t in turns],
+        "turns": [{**_queued_turn_base(t), "expires_at": t.get("expires_at")} for t in turns],
     })
     if not isinstance(raw_result, Mapping) or not isinstance(raw_ids := raw_result.get("turn_ids"), list):
         raise ValueError("chat queue selection result has invalid turn_ids")
+    raw_allowed = raw_result.get("input_mutation_allowed_ids")
+    if not isinstance(raw_allowed, list):
+        raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
     turn_ids: list[str] = []
     for item in raw_ids:
         if not isinstance(item, str):
             raise ValueError("chat queue selection result has invalid turn_ids")
         turn_ids.append(item)
+    allowed_ids: set[str] = set()
+    for item in raw_allowed:
+        if not isinstance(item, str):
+            raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
+        allowed_ids.add(item)
+    return turn_ids, allowed_ids
+
+
+def queued_chat_turn_ids(
+    turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
+    include_reserved: bool = False, capacity_at: str | None = None,
+) -> list[str]:
+    """Return ordered selectable queued turn IDs from the typed queue/Turn owner."""
+    turn_ids, _ = _select_queued_chat_turns(
+        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at
+    )
     return turn_ids
+
+
+def queued_chat_input_mutation_allowed_ids(
+    turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
+    include_reserved: bool = False, capacity_at: str | None = None,
+) -> set[str]:
+    """Return queued turn IDs whose source satisfies the TS mutation owner."""
+    _, allowed_ids = _select_queued_chat_turns(
+        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at
+    )
+    return allowed_ids
 
 
 def plan_native_mention_ingress(**facts: object) -> dict[str, object]:
@@ -316,7 +356,7 @@ def plan_queued_chat_mutation(
     session: Mapping[str, object], turn: Mapping[str, object], request: Mapping[str, object]
 ) -> QueuedChatMutationPlan:
     turn_payload = _queued_turn_base(turn)
-    turn_payload.update({"has_acceptance": "_acceptance" in turn, "input_revision": turn.get("input_revision", 0), "operations": turn.get("_queue_operations", [])})
+    turn_payload.update({"input_revision": turn.get("input_revision", 0), "operations": turn.get("_queue_operations", [])})
     decoded = _as_object_dict(
         effect_runtime_result("chat.queue.mutate", {
             "session": _session_projection(session),

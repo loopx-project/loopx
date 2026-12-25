@@ -40,6 +40,7 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   queue?: QueueRow[];
   steering?: boolean;
   queueInputGate?: Promise<Response>;
+  queueInputHandler?: (url: string, body: Record<string, unknown>) => Response;
   directMessageId?: string;
   queuedText?: string;
   readInputGate?: Promise<Response>;
@@ -111,6 +112,7 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
           status: 'delivered' });
       }
       if (url.includes('/queue/') && url.endsWith('/input')) {
+        if (options.queueInputHandler) return options.queueInputHandler(url, body);
         if (options.queueInputGate) return options.queueInputGate;
         return Response.json({ ok: true, session_id: 'second',
           queued_turn_id: url.includes('/q-1/') ? 'q-1' : 'q-2',
@@ -695,4 +697,76 @@ test('queued tray renders drag handles for multiple items and reorders via keybo
 test('single queued item hides the drag handle to stay quiet', async ctx => {
   const env = await mountConversation(ctx, { queue: [queueRow('q-1', 'Sole queued task', 0)] });
   assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+});
+
+test('queue mutation errors show localized copy without exposing snake_case codes, and cancel/Esc clears them', async ctx => {
+  const { formatQueueMutationError } = await import('../src/components/OriginalQueueTray');
+  const { OriginalQueueMutationError } = await import('../src/loopx/original-conversations');
+  for (const code of [
+    'queue_mutation_source_unavailable',
+    'queue_steering_source_unavailable',
+    'queue_turn_already_started',
+    'queue_input_revision_conflict',
+    'queue_mutation_in_progress',
+    'queue_steering_in_progress',
+    'queue_mutation_identity_conflict',
+    'session_closed',
+    'unknown_internal_snake_code',
+  ]) {
+    const formatted = formatQueueMutationError(new OriginalQueueMutationError(code, 409, code));
+    assert.ok(formatted.length > 0);
+    assert.doesNotMatch(formatted, /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/);
+    assert.ok(!formatted.includes(code), `must not expose raw code ${code}`);
+  }
+
+  let failOnce = true;
+  const env = await mountConversation(ctx, {
+    queueInputHandler: (_url, body) => {
+      if (failOnce) {
+        failOnce = false;
+        return Response.json(
+          { ok: false, error: 'queue_mutation_source_unavailable', error_code: 'queue_mutation_source_unavailable' },
+          { status: 409 },
+        );
+      }
+      return Response.json({
+        ok: true, session_id: 'second', queued_turn_id: 'q-1',
+        operation_id: body.operation_id, action: body.action,
+        input_revision: Number(body.expected_revision) + 1, status: 'applied',
+      });
+    },
+  });
+  await env.expandQueue();
+  await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
+  const editor = env.ui.root.findByProps({ 'data-queue-edit-input': 'true' });
+  assert.doesNotMatch(String(editor.props.className), /\bqueue-text\b/);
+  assert.equal(editor.props.rows, 2);
+  await env.act(async () => { editor.props.onChange({ target: { value: 'Updated message\nSecond line' } }); });
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick();
+    await env.flush(); await env.flush();
+  });
+  const alert = env.ui.root.findByProps({ role: 'alert' });
+  assert.doesNotMatch(textOf(alert), /queue_mutation_source_unavailable/);
+  assert.match(textOf(alert), /无法|不支持|cannot|編集|削除|更新/);
+
+  // Cancelling via Escape clears the stale error alert.
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-edit-input': 'true' }).props.onKeyDown({
+      key: 'Escape', preventDefault() {},
+    });
+  });
+  assert.equal(env.ui.root.findAllByProps({ role: 'alert' }).length, 0);
+
+  // User can reopen edit and save cleanly after a prior failure.
+  await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-edit-input': 'true' }).props.onChange({ target: { value: 'Saved after retry' } });
+  });
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick();
+    await env.flush(); await env.flush();
+  });
+  assert.equal(env.ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.match(env.queueText(), /Saved after retry/);
 });

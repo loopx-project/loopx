@@ -1974,9 +1974,18 @@ button.goal-task-session { padding-inline: 7px; }
 .original-queue-tray .queue-remove:disabled,
 .original-queue-tray .queue-now:disabled { opacity: .42; cursor: default; }
 .original-queue-tray .queue-now:disabled:hover { background: transparent; color: var(--muted); }
-.original-queue-tray .queue-entry.editing .queue-item { flex-wrap: wrap; padding-block: 6px; }
+.original-queue-tray .queue-entry.editing .queue-item {
+  flex-wrap: wrap; align-items: flex-start; padding: 8px;
+}
+.original-queue-tray.queue-expanded:has(.queue-entry.editing) {
+  max-height: min(45dvh, 320px);
+}
+.original-queue-tray .queue-entry.editing .queue-badge { margin-top: 4px; }
+.original-queue-tray .queue-entry.editing .queue-actions { margin-left: auto; }
 .original-queue-tray .queue-edit-input {
-  flex: 1 1 180px; min-width: 0; height: 30px; padding: 5px 8px;
+  flex: 1 1 200px; min-width: 0; min-height: 44px; height: auto; padding: 7px 10px;
+  box-sizing: border-box; line-height: 1.45;
+  white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; text-overflow: clip;
   border: 1px solid var(--border-strong); border-radius: 8px;
   background: var(--surface); color: var(--text); font: inherit; font-size: 13px;
   resize: vertical;
@@ -1986,7 +1995,7 @@ button.goal-task-session { padding-inline: 7px; }
 .original-queue-tray .queue-strict-note {
   padding: 1px 6px 0; color: var(--faint); font-size: 10.5px; line-height: 1.45;
 }
-.original-queue-tray .original-queue-error { margin: 2px 4px 0; }
+.original-queue-tray .original-queue-error { margin: 4px 6px 0; color: var(--danger); font-size: 12.5px; line-height: 1.45; }
 
 /* Steered input is its own right-aligned user turn, never nested in thinking steps. */
 .original-steered-list { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 14px; }
@@ -1999,6 +2008,12 @@ button.goal-task-session { padding-inline: 7px; }
 @media (max-width: 640px) {
   .original-queue-tray { padding-inline: 0; }
   .original-queue-tray .queue-item { gap: 4px; padding-left: 7px; }
+  .original-queue-tray .queue-entry.editing .queue-item {
+    flex-direction: column; align-items: stretch; gap: 6px; padding: 8px;
+  }
+  .original-queue-tray .queue-entry.editing .queue-badge { align-self: flex-start; margin-top: 0; }
+  .original-queue-tray .queue-entry.editing .queue-edit-input { flex: none; width: 100%; min-height: 72px; }
+  .original-queue-tray .queue-entry.editing .queue-actions { align-self: flex-end; margin-left: 0; }
   .original-queue-tray .queue-badge { padding-inline: 6px; font-size: 10.5px; }
   .original-queue-tray .queue-text { font-size: 12px; }
   .original-queue-tray .queue-attachments { padding-inline: 4px; font-size: 9.5px; }

@@ -604,6 +604,147 @@ def test_queue_steering_revoked_scope_and_wrong_turn_leave_original_unchanged(or
     assert store.load_turn(sid, queued) == original and capture.read_bytes() == before
 
 
+def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_owner_stays_blocked(ordinary, monkeypatch):  # noqa: F811
+    store, runtime, contexts, request, capture, *_ = ordinary
+    monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
+    sid, active, initial_queued, _ = held_queue(ordinary)
+
+    def owner_req(op: str) -> dict:
+        return {
+            "operation": "native_turn",
+            "host": "codex-app-server",
+            "work_kind": "owner_instruction",
+            "turn_instance_id": f"managed-session.{op}",
+            "todo_id": None,
+            "validation_command": None,
+            "executor_id": "codex",
+            "permission_mode": "workspace_write",
+            "actor": {
+                "schema_version": "loopx_managed_session_actor_v0",
+                "goal_id": "goal-a",
+                "goal_instance_id": "inst-1",
+                "session_id": sid,
+                "agent_id": "writer",
+                "workspace_path": "/tmp/ws",
+            },
+        }
+
+    req_edit = owner_req("edit-1")
+    turn_edit, created = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.edit-1",
+        origin="web",
+        message="Original owner instruction.",
+        managed_instruction=req_edit,
+    )
+    assert created
+
+    req_cancel = owner_req("cancel-1")
+    turn_cancel, _ = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.cancel-1",
+        origin="web",
+        message="Cancel this owner instruction.",
+        managed_instruction=req_cancel,
+    )
+
+    req_steer = owner_req("steer-1")
+    turn_steer, _ = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.steer-1",
+        origin="web",
+        message="Steer this owner instruction.",
+        managed_instruction=req_steer,
+    )
+
+    # Non-owner loopx_execution items must remain non-mutable and non-steerable.
+    turn_advance, _ = store.create_queued_turn(sid, client_turn_id="auto-advance", origin="web", message="Auto advance.")
+    store.update_turn(
+        sid,
+        turn_advance["turn_id"],
+        loopx_execution=True,
+        loopx_request={"operation": "native_turn", "work_kind": "native_turn"},
+    )
+    turn_scheduled, _ = store.create_queued_turn(sid, client_turn_id="sched-1", origin="web", message="Scheduled task.")
+    store.update_turn(
+        sid,
+        turn_scheduled["turn_id"],
+        loopx_execution=True,
+        loopx_request={"operation": "native_turn", "work_kind": "scheduled_task"},
+    )
+    turn_plain_loopx, _ = store.create_queued_turn(sid, client_turn_id="plain-loopx", origin="web", message="Loopx exec.")
+    store.update_turn(sid, turn_plain_loopx["turn_id"], loopx_execution=True)
+
+    # Verify GET /queue projection matches TS authority exactly.
+    code, queue = request(f"/api/chat/sessions/{sid}/queue")
+    assert code == 200
+    allowed_by_id = {row["turn_id"]: row["input_mutation_allowed"] for row in queue["turns"]}
+    assert allowed_by_id == {
+        initial_queued: True,
+        turn_edit["turn_id"]: True,
+        turn_cancel["turn_id"]: True,
+        turn_steer["turn_id"]: True,
+        turn_advance["turn_id"]: False,
+        turn_scheduled["turn_id"]: False,
+        turn_plain_loopx["turn_id"]: False,
+    }
+
+    # Edit owner_instruction succeeds, updates transcript & turn message, preserves replay check.
+    edit_path = f"/api/chat/sessions/{sid}/queue/{turn_edit['turn_id']}/input"
+    edit_body = queue_input_body("edit", 0, "owner-edit-op", "Edited owner instruction.")
+    code, edited = request(edit_path, edit_body)
+    assert code == 200 and edited["input_revision"] == 1
+    assert store.load_turn(sid, turn_edit["turn_id"])["message"] == "Edited owner instruction."
+    transcript = next(m for m in store.messages(sid) if m.get("turn_id") == turn_edit["turn_id"])
+    assert transcript["text"] == "Edited owner instruction."
+    replayed, replay_created = store.create_queued_turn(
+        sid,
+        client_turn_id="managed.input.edit-1",
+        origin="web",
+        message="Original owner instruction.",
+        managed_instruction=req_edit,
+    )
+    assert not replay_created and replayed["turn_id"] == turn_edit["turn_id"]
+
+    # Cancel owner_instruction succeeds, marks interrupted, and removes from queue.
+    cancel_path = f"/api/chat/sessions/{sid}/queue/{turn_cancel['turn_id']}/input"
+    code, cancelled = request(cancel_path, queue_input_body("cancel", 0, "owner-cancel-op"))
+    assert code == 200 and cancelled["input_revision"] == 1
+    assert store.load_turn(sid, turn_cancel["turn_id"])["status"] == "interrupted"
+
+    # Non-owner loopx_execution turns are strictly rejected with 409 for edit, cancel, and steer.
+    for blocked_turn in (turn_advance, turn_scheduled, turn_plain_loopx):
+        blocked_id = blocked_turn["turn_id"]
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{blocked_id}/input", queue_input_body("edit", 0, f"blk-e-{blocked_id}"))
+        assert code == 409 and err["error_code"] == "queue_mutation_source_unavailable"
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{blocked_id}/input", queue_input_body("cancel", 0, f"blk-c-{blocked_id}"))
+        assert code == 409 and err["error_code"] == "queue_mutation_source_unavailable"
+        code, err = request(f"/api/chat/sessions/{sid}/queue/{blocked_id}/steer", {
+            "target_turn_id": active, "client_ingress_id": f"blk-s-{blocked_id}",
+        })
+        assert code == 409 and err["error_code"] == "queue_steering_source_unavailable"
+
+    # Steer owner_instruction succeeds into the active turn.
+    code, steered = request(f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer", {
+        "target_turn_id": active, "client_ingress_id": "owner-steer-op",
+    })
+    assert code == 200 and steered["status"] == "delivered"
+    assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
+
+    # Release the active turn and verify the edited owner_instruction is claimed with new text,
+    # while the cancelled and steered owner_instructions are never claimed.
+    runtime.interrupt_turn(session_id=sid, turn_id=active)
+    runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
+    claimed_turns = []
+    while (next_turn := store.claim_next_queued_turn(sid, host_claim_id="test-owner-claim")) is not None:
+        claimed_turns.append((next_turn["turn_id"], next_turn["message"]))
+        store.release_active_turn(sid, next_turn["turn_id"])
+    claimed_by_id = dict(claimed_turns)
+    assert claimed_by_id.get(turn_edit["turn_id"]) == "Edited owner instruction."
+    assert turn_cancel["turn_id"] not in claimed_by_id
+    assert turn_steer["turn_id"] not in claimed_by_id
+
+
 def test_local_queued_image_is_steered_once_without_losing_its_original_message(ordinary):  # noqa: F811
     store, _, _, request, capture, *_ = ordinary
     image = {"id": "one", "name": "one.png", "mime_type": "image/png",

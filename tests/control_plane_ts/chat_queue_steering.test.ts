@@ -104,12 +104,61 @@ test("input changes require the exact unclaimed web input revision, without nati
     assert.equal(planQueuedChatMutation({...input, turn: {...input.turn, status}}).error_code, "queue_turn_already_started");
   }
   assert.equal(planQueuedChatMutation({...input, turn: {...input.turn, input_revision: 1}}).error_code, "queue_input_revision_conflict");
-  for (const extra of [{origin: "external"}, {origin: "peer"}, {has_collaboration_request: true}, {loopx_execution: true}, {has_acceptance: true}]) {
+  for (const extra of [{origin: "external"}, {origin: "peer"}, {has_collaboration_request: true}, {has_external_agent_target: true}, {loopx_execution: true}, {loopx_execution: true, is_owner_instruction: false}, {has_acceptance: true}]) {
     assert.equal(planQueuedChatMutation({...input, turn: {...input.turn, ...extra}}).error_code, "queue_mutation_source_unavailable");
   }
   assert.equal(planQueuedChatMutation({...input, turn: {...input.turn, reservation: held}}).error_code, "queue_steering_in_progress");
   assert.throws(() => planQueuedChatMutation({...input, request: {...request, message: " "}}));
   assert.throws(() => planQueuedChatMutation({...input, request: {...request, action: "cancel"}}));
+});
+
+test("managed owner_instruction web turns allow edit, cancel, and steer while other loopx_execution turns stay blocked", () => {
+  const f = facts();
+  const ownerTurn = {...f.turn, origin: "web", loopx_execution: true, is_owner_instruction: true};
+  const advanceTurn = {...f.turn, turn_id: "advance", origin: "web", loopx_execution: true, is_owner_instruction: false};
+  const scheduledTurn = {...f.turn, turn_id: "scheduled", origin: "web", loopx_execution: true};
+  const externalOwnerTurn = {...f.turn, turn_id: "ext-owner", origin: "external", loopx_execution: true, is_owner_instruction: true};
+  const collabOwnerTurn = {...ownerTurn, turn_id: "collab-owner", has_collaboration_request: true};
+  const targetOwnerTurn = {...ownerTurn, turn_id: "target-owner", has_external_agent_target: true};
+  const acceptedOwnerTurn = {...ownerTurn, turn_id: "accepted-owner", has_acceptance: true};
+
+  const selected = selectQueuedChatTurns({
+    turns: [ownerTurn, advanceTurn, scheduledTurn, externalOwnerTurn, collabOwnerTurn, targetOwnerTurn, acceptedOwnerTurn],
+    include_reserved: true,
+  });
+  assert.deepEqual(selected.turn_ids, ["queued", "advance", "scheduled", "ext-owner", "collab-owner", "target-owner", "accepted-owner"]);
+  assert.deepEqual(selected.input_mutation_allowed_ids, ["queued"]);
+
+  assert.equal(planQueuedChatMutation({
+    ...f, turn: ownerTurn,
+    request: {action: "edit", expected_revision: 0, operation_id: "owner-edit", message: "Updated instruction"},
+  }).action, "apply");
+  assert.equal(planQueuedChatMutation({
+    ...f, turn: ownerTurn,
+    request: {action: "cancel", expected_revision: 0, operation_id: "owner-cancel"},
+  }).action, "apply");
+  assert.equal(planQueuedChatSteering({...f, turn: ownerTurn}).action, "dispatch");
+
+  for (const blocked of [advanceTurn, scheduledTurn, externalOwnerTurn]) {
+    assert.deepEqual(
+      planQueuedChatMutation({
+        ...f, turn: blocked,
+        request: {action: "edit", expected_revision: 0, operation_id: "blocked-edit", message: "No"},
+      }),
+      {action: "reject", error_code: "queue_mutation_source_unavailable"},
+    );
+    assert.deepEqual(
+      planQueuedChatMutation({
+        ...f, turn: blocked,
+        request: {action: "cancel", expected_revision: 0, operation_id: "blocked-cancel"},
+      }),
+      {action: "reject", error_code: "queue_mutation_source_unavailable"},
+    );
+    assert.deepEqual(
+      planQueuedChatSteering({...f, turn: blocked}),
+      {action: "reject", error_code: "queue_steering_source_unavailable"},
+    );
+  }
 });
 
 test("partial input writes exclude both FIFO and steering; exact retries finish or replay", () => {
