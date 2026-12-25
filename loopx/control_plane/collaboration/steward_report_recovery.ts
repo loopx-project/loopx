@@ -52,14 +52,34 @@ function sameReportRequest(priorValue: unknown, request: JsonObject): boolean {
     && keys.every(key => Object.hasOwn(prior, key) && sameReportRequestField(key, prior[key], request[key]));
 }
 
-function hasSingleManagerContextEvidence(basis: JsonObject, prior: JsonObject, events: unknown): boolean {
+function hasCompactedEventRevision(original: JsonObject): boolean {
+  const rev = original.event_compaction_revision;
+  return Array.isArray(rev)
+    && rev.length === 3
+    && rev.every(value => typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+}
+
+function hasSingleManagerContextEvidence(
+  basis: JsonObject,
+  prior: JsonObject,
+  events: unknown,
+  original: JsonObject,
+): boolean {
   if (requireJsonObject(prior.actor, "original watch actor").schema_version !== "loopx_steward_managed_actor_v0"
       || !Array.isArray(basis.contexts) || basis.contexts.length !== 1
-      || !Array.isArray(basis.phases) || basis.phases.length !== 1
-      || requireJsonObject(basis.phases[0], "original watch phase").phase !== "manager_context"
+      || !Array.isArray(basis.phases)
       || !Array.isArray(events)
-      || events.filter(kind => kind === "agent.phase").length !== 1
       || events.filter(kind => kind === "manager.context").length !== 1) {
+    return false;
+  }
+  const uncompactedPhase = basis.phases.length === 1
+    && requireJsonObject(basis.phases[0], "original watch phase").phase === "manager_context"
+    && events.filter(kind => kind === "agent.phase").length === 1;
+  const compactedPhase = hasCompactedEventRevision(original)
+    && basis.phases.length === 0
+    && events.filter(kind => kind === "agent.phase").length === 0
+    && isDeepStrictEqual(events, ["turn.queued", "manager.context", "turn.failed"]);
+  if (!uncompactedPhase && !compactedPhase) {
     return false;
   }
   return requireJsonObject(basis.contexts[0], "watch context").schema_version === "manager_turn_context_v1";
@@ -117,11 +137,12 @@ export function admitMonitorRestartRecovery(
   // receipt or upstream model turn may recover once immediately and retry only
   // after a bounded cooldown when strict single-context and zero-effect journal
   // proofs hold; pre-context unknown worker launches remain closed.
-  const postContextWatchRecoverable = hasSingleManagerContextEvidence(basis, prior, events) && (
+  const postContextWatchRecoverable = hasSingleManagerContextEvidence(basis, prior, events, original) && (
     original.error_code === "runtime_unavailable"
     || original.error_code === "lock_acquire_timeout"
     || original.error_code === "runtime_error" && (
       original.error === "steward monitor external signal source temporarily unavailable"
+      || original.error === "the selected App identity could not be verified"
       || (original.error === MISSING_MONITOR_LANE
         && isDeepStrictEqual(events, ["turn.queued", "agent.phase", "manager.context", "turn.failed"]))
       || original.error === "the portfolio scope changed after observation"

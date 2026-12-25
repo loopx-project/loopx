@@ -954,6 +954,36 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                                        "runtime_error": WORKER_EXITED_MESSAGE},  # Legacy exact record.
                 )
 
+    def recover_dead_execution_turns(self) -> int:
+        """Sweep orphan active turns whose local `.execution.lock` belongs to a dead PID.
+
+        Live workers, missing locks, and foreign-machine holders are left untouched.
+        """
+        recovered = 0
+        try:
+            sessions = list(self.store.list_sessions())
+        except (OSError, ValueError):
+            return 0
+        for session in sessions:
+            if not isinstance(session, Mapping) or session.get("status") == "closed":
+                continue
+            session_id = session.get("session_id")
+            active_turn_id = session.get("active_turn_id")
+            if not isinstance(session_id, str) or not session_id or not isinstance(active_turn_id, str) or not active_turn_id:
+                continue
+            try:
+                lock_path = self.store.turn_execution_lock_path(session_id, active_turn_id)
+                state, observed = lock_holder_liveness(lock_path)
+                if state != LOCK_HOLDER_DEAD or not lock_holder_matches_local_machine(observed):
+                    continue
+                self.recover_exited_turn(session_id, active_turn_id)
+                refreshed = self.store.load_session(session_id)
+                if refreshed is not None and not refreshed.get("active_turn_id"):
+                    recovered += 1
+            except (OSError, ValueError, KeyError, RuntimeError):
+                continue
+        return recovered
+
     def _run_turn(
         self,
         *,
