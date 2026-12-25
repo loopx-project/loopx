@@ -363,6 +363,7 @@ export function createEffectRuntimeHandlers(
     ["todo.frontier_revision.project", lazyHandler(() => import("./todos/frontier_revision.ts"), ({projectAdvancementFrontier}) => projectAdvancementFrontier)],
     ["goal.long_todo_chain.evaluate", lazyHandler(() => import("./todos/frontier_revision.ts"), ({evaluateLongTodoChain}) => evaluateLongTodoChain)],
     ["scheduler.state_transition.evaluate", lazyHandler(() => import("./scheduler/state_transition_rules.ts"), ({evaluateSchedulerStateTransition}) => evaluateSchedulerStateTransition)],
+    ["scheduler.automation_liveness.evaluate", lazyHandler(() => import("./scheduler/automation_liveness_policy.ts"), ({evaluateAutomationLivenessPolicy}) => evaluateAutomationLivenessPolicy)],
     ["scheduler.hint.project", lazyHandler(() => import("./scheduler/hint.ts"), ({projectSchedulerHint}) => projectSchedulerHint)],
     ["quota.spend_ceiling.manage", lazyHandler(() => import("./quota/spend_ceiling.ts"), ({manageSpendCeiling}) => manageSpendCeiling)],
     ["quota.automation_cadence.manage", lazyHandler(() => import("./quota/automation_cadence.ts"), ({manageAutomationCadence}) => manageAutomationCadence)],
