@@ -3146,6 +3146,7 @@ export const en: Messages = {
   'loopx.goalSteward.fromLoop': (title: string) => `Quoted from loop “${title}”`,
   'loopx.goalSteward.moveMentions': 'Remove the collaborators from this draft. To delegate, open the steward on the Goal page.',
   'loopx.goalSteward.unavailable': 'Could not open this goal’s steward. Check the goal and model availability.',
+  'loopx.goalSteward.readOnly': 'Read-only link: opening or messaging the steward requires operator access.',
   'loopx.dispatch.title': 'Active work',
   'loopx.dispatch.host': 'Subagent',
   'loopx.dispatch.core': 'Core',

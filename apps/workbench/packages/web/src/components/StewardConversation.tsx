@@ -575,12 +575,14 @@ export function StewardConversation({
   ): Promise<Awaited<ReturnType<typeof openManagerSession>> | null> => {
     // A Goal open failure never changes the portfolio steward's profile or endpoint.
     if (goalScope) {
-      setError(t('loopx.goalSteward.unavailable'));
+      setError(cause instanceof ManagerError && cause.status === 403
+        ? managerErrorText(cause, null)
+        : t('loopx.goalSteward.unavailable'));
       return null;
     }
     setCapabilities(null);
     setError(managerErrorText(cause, null));
-    if (cause instanceof ManagerError && cause.code === 'wrong_manager_session') return null;
+    if (cause instanceof ManagerError && (cause.code === 'wrong_manager_session' || cause.status === 403)) return null;
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
       : null;
@@ -2177,6 +2179,11 @@ function defaultAgentLabel(agentId: string): string {
 function managerErrorText(cause: unknown, capabilities: ManagerCapabilities | null = null): string {
   if (cause instanceof ManagerError) {
     if (cause.code === 'bad_turn_answer') return t('loopx.stewardUnconfirmed');
+    if (cause.status === 403) {
+      return cause.message === 'read-only link token cannot perform write actions'
+        ? t('loopx.goalSteward.readOnly')
+        : cause.message;
+    }
     if (cause.status === 502 || cause.body.error === 'loopx_core_unavailable') return t('loopx.coreDown');
     if (cause.code === 'wrong_manager_session') return t('loopx.stewardSessionUnavailable');
     if (cause.code === 'session_queue_full') return t('loopx.queueFull');

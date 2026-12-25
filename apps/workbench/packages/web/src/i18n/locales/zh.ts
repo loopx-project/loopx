@@ -3144,6 +3144,7 @@ export const zh = {
   'loopx.goalSteward.fromLoop': (title: string) => `来自 loop「${title}」的引用`,
   'loopx.goalSteward.moveMentions': '请移除草稿中的协作成员。需要委派时，打开目标页的目标管家。',
   'loopx.goalSteward.unavailable': '暂时无法打开这个目标的管家会话。请检查目标和模型是否可用。',
+  'loopx.goalSteward.readOnly': '只读链接：打开或联系管家需要操作权限。',
   'loopx.dispatch.title': '协同执行',
   'loopx.dispatch.host': '子 Agent',
   'loopx.dispatch.core': 'Core',

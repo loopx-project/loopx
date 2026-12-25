@@ -4791,7 +4791,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   {t('loopx.home.chat')}
                 </button>
               )}
-              {readerGoal && !(compact && goalRequest?.section === 'conversations') && (
+              {readerGoal && !(compact && goalRequest?.section === 'conversations') && (!readOnlySession || inGoalSteward) && (
                 <button
                   type="button"
                   className="ghost goals-action-btn"
@@ -5143,7 +5143,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               onNewGoal={demo || hostId ? undefined : () => newMain()}
               onOpenGoal={item => item.boundThread ? openGoalBoundThread(item.goal.goalId, item.boundThread) : openGoalDetailReader(item.goal.goalId)}
               onOpenGoalDetail={item => openGoalDetailReader(item.goal.goalId)}
-              onOpenGoalSteward={item => openGoalDetailReader(item.goal.goalId, 'steward')}
+              onOpenGoalSteward={readOnlySession ? undefined : item => openGoalDetailReader(item.goal.goalId, 'steward')}
             />
           </div>
         ) : inGoalSteward && readerGoalId ? (
@@ -5187,7 +5187,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                     agents={sidebarAgents} onNewConversation={newConversation(readerGoal)}
                     onSelectConversation={thread => openGoalBoundThread(readerGoalId, thread)}
                     directReader readOnlySession={readOnlySession} headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
-                    onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
+                    onAskSteward={readOnlySession ? undefined : draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
                     surfaceApi={api} hostId={hostId} surfaceEvent={surfaceEvents?.get(readerGoalId)}
@@ -5277,7 +5277,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 const value = await api.createReference({ kind: 'message', ...source });
                 if (composerScopeRef.current === scope) setMessageReference({ scope, value, nonce: Date.now() });
               } : undefined}
-              onAskGoalSteward={messageGoal ? text => {
+              onAskGoalSteward={messageGoal && !readOnlySession ? text => {
                 // A quote in an unsent, in-memory draft. No history fetch, upload or cross-session reference.
                 const chars = Array.from(text.trim().slice(0, 2002));
                 const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
