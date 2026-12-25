@@ -22,7 +22,6 @@ from .turn_release import guard_submission, session_owner
 from .report_failure_proof import (
     build_report_quota_request,
     build_report_timeout_request,
-    is_report_failure_contradicted,
     observe_report_failure,
     verify_report_window_failure,
 )
@@ -371,13 +370,6 @@ class StewardTurnHost:
                 generation_locked=generation_locked, runtime_root=root,
             )
         )
-
-    def report_failure_contradicted(self, original: Mapping[str, object], window: dict[str, object]) -> bool:
-        """Return True when a prior live observation contradicted this Turn's failure proof."""
-        from .steward_commands import native_goal_source
-
-        _, root = native_goal_source(self.controller, str(window["goal_id"]))
-        return bool(is_report_failure_contradicted(root, original, window))
 
     def report_quota_request(
         self, original: Mapping[str, object], *, report_window: dict[str, object] | None = None

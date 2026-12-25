@@ -254,6 +254,17 @@ def retry_candidate(
             # Bounded pre-commit/admission retries hit quota or an unbound selection refusal;
             # hand the verified unbound attempt to numbered .quota-retry.<N> recovery.
             return None, existing
+        if (suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+                and operation.startswith("advancement.")
+                and existing.get("_automatic_continuation") is True
+                and (
+                    (existing.get("status") == "failed"
+                     and existing.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES)
+                    or (not operation.startswith("advancement.choice.")
+                        and existing_native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE)
+                )):
+            # Let numbered .quota-retry.<N> recovery decide backoff/eligibility with Core journal proof.
+            return None, existing
         if existing.get("status") in {"failed", "interrupted"} or (
                 existing.get("status") == "completed"
                 and ((existing.get("response") or {}).get("native_loopx") or {}).get("ok") is not True):
@@ -685,9 +696,8 @@ def recovery_probe(
 
 def _is_prehost_zero_effect_native(prior: Mapping[str, Any], native: Mapping[str, Any]) -> bool:
     effects = native.get("effects")
-    return (
+    if not (
         prior.get("status") == "completed"
-        and prior.get("upstream_turn_id") is None
         and prior.get("delta_count") == 0
         and native.get("ok") is False
         and native.get("schema_version") == "loopx_turn_execution_v0"
@@ -697,10 +707,21 @@ def _is_prehost_zero_effect_native(prior: Mapping[str, Any], native: Mapping[str
         and native.get("result_kind") is None
         and native.get("receipt") is None
         and isinstance(effects, Mapping)
+    ):
+        return False
+    if (
+        prior.get("upstream_turn_id") is None
         and effects.get("host_invoked") is False
         and effects.get("state_written") is False
         and effects.get("quota_spent") is False
         and effects.get("scheduler_acknowledged") is False
+    ):
+        return True
+    return (
+        native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+        and effects.get("state_written") is not True
+        and effects.get("quota_spent") is not True
+        and effects.get("scheduler_acknowledged") is not True
     )
 
 
@@ -715,14 +736,15 @@ def quota_recovery_probe(
         sid = actor["session_id"]
         if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
             return None
-        pre_dispatch = _is_zero_effect_pre_dispatch_failed_turn(prior)
         restart_interrupted = (
-            not pre_dispatch
-            and prior.get("status") == "failed"
-            and prior.get("error_code") == "server_restarted"
-            and prior.get("response") is None
+            prior.get("response") is None
             and prior.get("delta_count") == 0
+            and (
+                (prior.get("status") == "failed" and prior.get("error_code") == "server_restarted")
+                or (prior.get("status") == "interrupted" and prior.get("error_code") is None)
+            )
         )
+        pre_dispatch = not restart_interrupted and _is_zero_effect_pre_dispatch_failed_turn(prior)
         native = completed_native_execution(prior)
         transient_prehost = bool(native and _is_prehost_zero_effect_native(prior, native))
         selection_quota = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
@@ -742,7 +764,8 @@ def quota_recovery_probe(
         if root is None:
             return None
         source = None
-        if pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+        if (pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+                and prior.get("error_code") == "resume_failed"):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
             tail = service.store.previous_reply_turns(sid, errors_only=True)
@@ -1197,7 +1220,7 @@ def task_stop_observation(
         # Historical windows never need another scan of the ingress ledger.
         if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):
             proof["delivered_live_steer"] = True
-        if execution.get("result_kind") == "repair_required" and execution.get("replayed") is True:
+        if needs_settlement_journal(execution) and execution.get("replayed") is True:
             proof.update(_interrupted_facts(completed_native_execution(turn)))
         proof.update(_executor_window(session, turn), observed_at_ms=time.time_ns() // 1_000_000,
                      poll_interval_ms=int(_DEFAULT_POLL_INTERVAL_SECONDS * 1000),

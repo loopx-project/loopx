@@ -979,14 +979,3 @@ def antigravity_config_home(value: str | None = None) -> Path:
         or str(Path.home() / DEFAULT_ANTIGRAVITY_CONFIG_HOME)
     )
     return Path(raw).expanduser()
-
-
-def antigravity_skill_roots(value: str | None = None) -> tuple[Path, ...]:
-    """Return Antigravity skill roots in discovery order (2.0 config first, then legacy CLI)."""
-    if value:
-        base = Path(value).expanduser()
-        return (base / "skills",)
-    return (
-        antigravity_config_home() / "skills",
-        agy_home() / "skills",
-    )

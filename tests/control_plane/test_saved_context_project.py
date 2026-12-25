@@ -1380,7 +1380,7 @@ def test_native_saved_preflight_uses_lifecycle_without_guard_replay(tmp_path, mo
 def test_native_discovery_keeps_plugins_out_of_probe_without_changing_solver(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from benchmark.runtime.context_delivery import prepare_context_delivery
-    from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+    from loopx.extensions.codex_stdio import StdioNativeGoalTransport
     from tests.control_plane.codex_checkpoint_fixture import local_inference_provider
     from tests.control_plane.test_codex_context_boundary import _configure_provider, _native_fixture
 
