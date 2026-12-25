@@ -15,7 +15,9 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from typing import Any
+import uuid
 
 from ...file_lock import exclusive_file_lock
 from ..quota.turn_envelope import compute_quiet_turn_state_digest, evaluate_quiet_turn
@@ -23,6 +25,8 @@ from .journal_store import TURN_KEY_RE
 
 QUIET_TURN_STATE_SCHEMA_VERSION = "loopx_quiet_turn_state_v0"
 QUIET_TURN_SKIP_SCHEMA_VERSION = "loopx_quiet_turn_skip_receipt_v0"
+MAX_TURN_STATE_JSON_BYTES = 10 * 1024 * 1024
+_SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
 def now_iso() -> str:
@@ -33,21 +37,93 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def read_regular_json_file(
+    path: Path,
+    *,
+    label: str,
+    max_bytes: int | None = None,
+) -> object | None:
+    """Read one bounded regular JSON file without following symlinks; None if missing."""
+    limit = MAX_TURN_STATE_JSON_BYTES if max_bytes is None else max_bytes
+    if path.is_symlink():
+        raise ValueError(f"{label} cannot be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"{label} cannot be opened safely") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        if info.st_size > limit:
+            raise ValueError(f"{label} exceeds maximum size ({limit} bytes)")
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = -1
+            raw = stream.read(limit + 1)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if len(raw) > limit:
+        raise ValueError(f"{label} exceeds maximum size ({limit} bytes)")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Corrupt {label}") from exc
+
+
+def validate_regular_sqlite_path(
+    sqlite_path: Path,
+    *,
+    label: str,
+    allow_missing: bool,
+) -> bool:
+    """Reject symlinked/non-regular SQLite files or symlinked WAL/SHM/journal sidecars."""
+    if sqlite_path.is_symlink():
+        raise ValueError(f"{label} cannot be a symlink")
+    for suffix in _SQLITE_SIDECAR_SUFFIXES:
+        sidecar = sqlite_path.with_name(f"{sqlite_path.name}{suffix}")
+        if sidecar.is_symlink():
+            raise ValueError(f"{label} sidecar cannot be a symlink")
+    try:
+        info = sqlite_path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    return True if allow_missing else True
+
+
+def validate_regular_json_write_path(path: Path, *, label: str) -> None:
+    """Reject symlinked or non-regular JSON target paths before any mutation."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked {label}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"Refusing to overwrite non-regular {label}")
+
+
 def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    validate_regular_json_write_path(path, label="JSON state file")
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (
         json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, indent=2)
         + "\n"
     ).encode("utf-8")
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(temporary, flags, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
+        if descriptor >= 0:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
 
 
@@ -302,6 +378,12 @@ def _persist_quiet_turn_state(
         "updated_at": now_iso(),
     }
     if file_path is not None:
+        validate_regular_json_write_path(file_path, label="Quiet-Turn file state")
+    if sqlite_path is not None:
+        validate_regular_sqlite_path(
+            sqlite_path, label="Quiet-Turn SQLite store", allow_missing=True,
+        )
+    if file_path is not None:
         atomic_write_json(file_path, state_payload)
     if sqlite_path is not None:
         sqlite_path.parent.mkdir(parents=True, exist_ok=True)
@@ -378,41 +460,46 @@ def resolve_quiet_turn_metadata(
     sqlite_digest: str | None = None
     corrupt_stores: list[str] = []
     if current_state_digest is not None:
-        if file_path is not None and file_path.exists():
-            if not file_path.is_file():
-                corrupt_stores.append("file")
-            else:
-                try:
-                    saved = json.loads(file_path.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(saved, dict)
-                        and saved.get("scope_key") == scope_key
-                        and isinstance(saved.get("state_digest"), str)
-                        and saved.get("state_digest")
-                    ):
-                        file_digest = str(saved["state_digest"])
-                    else:
-                        corrupt_stores.append("file")
-                except (OSError, ValueError):
-                    corrupt_stores.append("file")
-        if sqlite_path is not None and sqlite_path.exists():
+        if file_path is not None and (file_path.exists() or file_path.is_symlink()):
             try:
-                with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
-                    has_table = connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quiet_turn_state'"
-                    ).fetchone()
-                    if has_table is not None:
-                        row = connection.execute(
-                            "SELECT state_digest FROM quiet_turn_state WHERE scope_key = ?",
-                            (scope_key,),
-                        ).fetchone()
-                        if row is not None:
-                            if isinstance(row[0], str) and row[0]:
-                                sqlite_digest = row[0]
-                            else:
-                                corrupt_stores.append("sqlite")
-            except sqlite3.Error:
+                saved = read_regular_json_file(file_path, label="Quiet-Turn file state")
+                if (
+                    isinstance(saved, dict)
+                    and saved.get("scope_key") == scope_key
+                    and isinstance(saved.get("state_digest"), str)
+                    and saved.get("state_digest")
+                ):
+                    file_digest = str(saved["state_digest"])
+                else:
+                    corrupt_stores.append("file")
+            except (OSError, ValueError):
+                corrupt_stores.append("file")
+        if sqlite_path is not None:
+            try:
+                sqlite_present = validate_regular_sqlite_path(
+                    sqlite_path, label="Quiet-Turn SQLite store", allow_missing=True,
+                )
+            except ValueError:
                 corrupt_stores.append("sqlite")
+                sqlite_present = False
+            if sqlite_present:
+                try:
+                    with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
+                        has_table = connection.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quiet_turn_state'"
+                        ).fetchone()
+                        if has_table is not None:
+                            row = connection.execute(
+                                "SELECT state_digest FROM quiet_turn_state WHERE scope_key = ?",
+                                (scope_key,),
+                            ).fetchone()
+                            if row is not None:
+                                if isinstance(row[0], str) and row[0]:
+                                    sqlite_digest = row[0]
+                                else:
+                                    corrupt_stores.append("sqlite")
+                except sqlite3.Error:
+                    corrupt_stores.append("sqlite")
 
     if corrupt_stores:
         corrupt_meta = evaluate_quiet_turn(
@@ -495,7 +582,12 @@ def quiet_turn_skip_requested(
 def has_quiet_turn_skip_store(journal_path: Path, turn_key: str) -> bool:
     """Cheap non-creating probe for File or SQLite Quiet-Turn skip persistence."""
     _goal_state_root, skip_file, sqlite_path = _quiet_turn_skip_paths(journal_path, turn_key)
-    return skip_file.exists() or sqlite_path.exists()
+    return (
+        skip_file.exists()
+        or skip_file.is_symlink()
+        or sqlite_path.exists()
+        or sqlite_path.is_symlink()
+    )
 
 
 def resolve_turn_request_or_quiet_wait(
@@ -565,14 +657,9 @@ def _read_file_skip_receipt(
     turn_key: str,
     scope_key: str,
 ) -> dict[str, Any] | None:
-    if not skip_file.exists():
+    raw = read_regular_json_file(skip_file, label="File Quiet-Turn skip receipt")
+    if raw is None:
         return None
-    if not skip_file.is_file():
-        raise ValueError(f"Quiet-Turn skip receipt path is not a file: {skip_file}")
-    try:
-        raw = json.loads(skip_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("Corrupt File Quiet-Turn skip receipt") from exc
     return _validate_skip_receipt_mapping(
         raw,
         goal_id=goal_id,
@@ -590,7 +677,9 @@ def _read_sqlite_skip_receipt(
     turn_key: str,
     scope_key: str,
 ) -> dict[str, Any] | None:
-    if not sqlite_path.exists():
+    if not validate_regular_sqlite_path(
+        sqlite_path, label="SQLite Quiet-Turn skip store", allow_missing=False,
+    ):
         return None
     try:
         with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
@@ -636,6 +725,9 @@ def _write_sqlite_skip_receipt_once(
     sqlite_path: Path,
     receipt: Mapping[str, Any],
 ) -> None:
+    validate_regular_sqlite_path(
+        sqlite_path, label="SQLite Quiet-Turn skip store", allow_missing=True,
+    )
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(dict(receipt), ensure_ascii=False, sort_keys=True)
     with closing(sqlite3.connect(sqlite_path, timeout=5.0, isolation_level=None)) as connection:
@@ -677,7 +769,7 @@ def _load_or_heal_quiet_turn_skip_receipt(
     turn_key: str,
     scope_key: str,
 ) -> dict[str, Any] | None:
-    if not skip_file.exists():
+    if not skip_file.exists() and not skip_file.is_symlink():
         peek_sqlite = _read_sqlite_skip_receipt(
             sqlite_path,
             goal_id=goal_id,
@@ -1165,22 +1257,24 @@ def resolve_codex_context_quiet_turn_hook(
         state=state,
         qt_cfg=qt_cfg,
     )
-    quiet_meta = resolve_quiet_turn_metadata(
-        scope_key=f"codex_context:{goal_label}:{agent_label}",
-        file_path=root_dir / "quiet_turn_state.json",
-        sqlite_path=root_dir / "epoch_prefetch.sqlite",
-        enabled=True,
-        quiet_noop_allowed=quiet_cap,
-        must_attempt=must_attempt,
-        state_changed=qt_cfg.get("state_changed"),
-        current_state_digest=(
-            str(qt_cfg["current_state_digest"])
-            if isinstance(qt_cfg.get("current_state_digest"), str)
-            else str((recovery or {}).get("sha256") or "") or None
-        ),
-        work_contract=work_contract,
-        turn_envelope=turn_envelope,
-    )
+    quiet_file = root_dir / "quiet_turn_state.json"
+    with exclusive_file_lock(quiet_file):
+        quiet_meta = resolve_quiet_turn_metadata(
+            scope_key=f"codex_context:{goal_label}:{agent_label}",
+            file_path=quiet_file,
+            sqlite_path=root_dir / "epoch_prefetch.sqlite",
+            enabled=True,
+            quiet_noop_allowed=quiet_cap,
+            must_attempt=must_attempt,
+            state_changed=qt_cfg.get("state_changed"),
+            current_state_digest=(
+                str(qt_cfg["current_state_digest"])
+                if isinstance(qt_cfg.get("current_state_digest"), str)
+                else str((recovery or {}).get("sha256") or "") or None
+            ),
+            work_contract=work_contract,
+            turn_envelope=turn_envelope,
+        )
     if quiet_meta.get("skipped"):
         return {"hookSpecificOutput": {"hookEventName": hook_name, "quietTurn": quiet_meta}}
     return None
