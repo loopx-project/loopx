@@ -1403,12 +1403,15 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
                 git_baseline = None
-                try:
-                    from .git_turn_snapshot import capture_git_turn_baseline
+                work_dir = getattr(adapter, "work_dir", None)
+                if work_dir and os.environ.get("LOOPX_DISABLE_GIT_TURN_SNAPSHOT") != "1":
+                    try:
+                        from ..control_plane.effect_runtime import effect_runtime_result
 
-                    git_baseline = capture_git_turn_baseline(getattr(adapter, "work_dir", None))
-                except Exception:  # noqa: BLE001 - git snapshot must fail open.
-                    git_baseline = None
+                        snap = effect_runtime_result("chat.turn.git_baseline", {"work_dir": str(work_dir)})
+                        git_baseline = snap.get("baseline") if isinstance(snap, dict) else None
+                    except Exception:  # noqa: BLE001 - git snapshot must fail open.
+                        git_baseline = None
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
                     from .attachments import local_goal_reply_route
                     if current_turn.get("uploads"):
@@ -1464,10 +1467,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 return
             if git_baseline is not None:
                 try:
-                    from .git_turn_snapshot import compute_git_turn_changes
+                    from ..control_plane.effect_runtime import effect_runtime_result
 
-                    git_changes = compute_git_turn_changes(git_baseline)
-                    if git_changes is not None:
+                    snap = effect_runtime_result("chat.turn.git_changes", {"baseline": git_baseline})
+                    git_changes = snap.get("git_changes") if isinstance(snap, dict) else None
+                    if isinstance(git_changes, dict):
                         response = {**response, "git_changes": git_changes}
                         self.store.append_event(
                             session_id,
