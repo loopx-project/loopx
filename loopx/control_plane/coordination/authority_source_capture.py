@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -16,7 +17,66 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from .local_authority_shadow_projection import source_effect_runtime_result as effect_runtime_result
+from .local_authority_shadow_projection import (
+    MAX_TRANSFER_BYTES,
+    source_effect_runtime_result as effect_runtime_result,
+)
+
+
+class _UnsafeRegularFileError(ValueError):
+    """Raised when a captured source file is a symlink, hard link, non-regular file, or exceeds the size cap."""
+
+
+def _validate_regular_stat(
+    info: os.stat_result,
+    *,
+    path: Path,
+    max_bytes: int,
+    allow_hard_links: bool,
+) -> None:
+    if stat.S_ISLNK(info.st_mode):
+        raise _UnsafeRegularFileError(f"refusing symbolic link at {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise _UnsafeRegularFileError(f"refusing non-regular file at {path}")
+    if not allow_hard_links and os.name != "nt" and info.st_nlink > 1:
+        raise _UnsafeRegularFileError(f"refusing hard-linked file at {path}")
+    if info.st_size > max_bytes:
+        raise _UnsafeRegularFileError(f"file exceeds {max_bytes}-byte limit at {path}")
+
+
+def _read_regular_bytes(
+    path: Path,
+    *,
+    max_bytes: int = MAX_TRANSFER_BYTES,
+    allow_hard_links: bool = False,
+) -> bytes:
+    before = path.lstat()
+    _validate_regular_stat(before, path=path, max_bytes=max_bytes, allow_hard_links=allow_hard_links)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise _UnsafeRegularFileError(f"refusing unsafe source file at {path}") from exc
+        raise
+    try:
+        handle = os.fdopen(descriptor, "rb")
+    except Exception:
+        os.close(descriptor)
+        raise
+    with handle:
+        opened = os.fstat(handle.fileno())
+        _validate_regular_stat(opened, path=path, max_bytes=max_bytes, allow_hard_links=allow_hard_links)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise _UnsafeRegularFileError(f"file changed before open at {path}")
+        data = handle.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise _UnsafeRegularFileError(f"file exceeds {max_bytes}-byte limit at {path}")
+        after = os.fstat(handle.fileno())
+        _validate_regular_stat(after, path=path, max_bytes=max_bytes, allow_hard_links=allow_hard_links)
+        if after.st_size != len(data):
+            raise _UnsafeRegularFileError(f"file changed during read at {path}")
+        return data
 
 
 @contextmanager
@@ -24,12 +84,12 @@ def authority_registry_source(
     registry_path: Path, *, routing_registry_witness: dict[str, str] | None = None,
 ) -> Iterator[dict[str, object]]:
     path = registry_path.resolve()
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256(_read_regular_bytes(path, allow_hard_links=True)).hexdigest()
     yield {
         "path": str(path), "sha256": digest,
         **({"routing_registry": routing_registry_witness} if routing_registry_witness is not None else {}),
     }
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+    if hashlib.sha256(_read_regular_bytes(path, allow_hard_links=True)).hexdigest() != digest:
         raise ValueError("Todo authority registration changed while reading; retry")
 
 
@@ -191,14 +251,31 @@ def _source_lease_bytes(path: Path) -> bytes:
     from .shadow_management import ShadowManagementError
 
     before = path.lstat()
-    if not stat.S_ISREG(before.st_mode):
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or (os.name != "nt" and before.st_nlink > 1)
+        or before.st_size > MAX_TRANSFER_BYTES
+    ):
         raise ShadowManagementError("source_lease_inventory_invalid")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ShadowManagementError("source_lease_inventory_invalid") from exc
+        raise
     with os.fdopen(descriptor, "rb") as stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (os.name != "nt" and opened.st_nlink > 1)
+            or opened.st_size > MAX_TRANSFER_BYTES
+        ):
+            raise ShadowManagementError("source_lease_inventory_invalid")
+        if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise ShadowManagementError("source_changed_retry")
-        data = stream.read()
+        data = stream.read(MAX_TRANSFER_BYTES + 1)
+        if len(data) > MAX_TRANSFER_BYTES:
+            raise ShadowManagementError("source_lease_inventory_invalid")
         after = os.fstat(stream.fileno())
         current = path.lstat()
         # Tolerate Windows ctime-only skew only with a volume and file index
@@ -209,7 +286,9 @@ def _source_lease_bytes(path: Path) -> bytes:
         ):
             stability_fields += ("st_ctime_ns",)
         if ((current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
-                or not stat.S_ISREG(current.st_mode) or before.st_size != len(data)
+                or not stat.S_ISREG(current.st_mode)
+                or (os.name != "nt" and (after.st_nlink > 1 or current.st_nlink > 1))
+                or before.st_size != len(data)
                 or after.st_size != len(data) or current.st_size != len(data)
                 or any(getattr(before, field) != getattr(after, field) for field in stability_fields)
                 or any(getattr(after, field) != getattr(current, field) for field in stability_fields)):
@@ -238,18 +317,25 @@ def _build_runtime_shadow_source_snapshot(
     from .shadow_management import ShadowManagementError
 
     goal_id = str(goal["id"])
-    state_path = state_path.expanduser().resolve()
-    state_bytes = state_path.read_bytes()
+    raw_state_path = state_path.expanduser()
+    try:
+        state_bytes = _read_regular_bytes(raw_state_path, allow_hard_links=True)
+    except _UnsafeRegularFileError as exc:
+        raise ShadowManagementError("source_changed_retry") from exc
+    state_path = raw_state_path.resolve()
     state_text = state_bytes.decode("utf-8")
     evidence: list[dict[str, object]] = []
 
     def read_evidence(path: Path) -> bytes | None:
-        path = path.expanduser().resolve()
+        raw_path = path.expanduser()
         try:
-            data = path.read_bytes()
+            data: bytes | None = _read_regular_bytes(raw_path, allow_hard_links=True)
         except FileNotFoundError:
             data = None
-        evidence.append({"path": str(path), "bytes_sha256": None if data is None else "sha256:" + hashlib.sha256(data).hexdigest()})
+        except _UnsafeRegularFileError as exc:
+            raise ShadowManagementError("source_changed_retry") from exc
+        resolved_path = raw_path.resolve()
+        evidence.append({"path": str(resolved_path), "bytes_sha256": None if data is None else "sha256:" + hashlib.sha256(data).hexdigest()})
         return data
 
     rollout_bytes = read_evidence(rollout_event_log_path(runtime_root, goal_id))

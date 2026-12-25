@@ -3,12 +3,16 @@
 import {manageLocalAuthorityMigration} from "./local_authority_migration.ts";
 import {inspectAuthorityFormat} from "./authority_format_inspection.ts";
 import {upgradeAuthorityFormats} from "./authority_format_upgrade.ts";
-import {constants} from "node:fs";
-import {mkdir, open, readFile} from "node:fs/promises";
+import {mkdir} from "node:fs/promises";
 import {isAbsolute, join} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {durableWriteJson, withFileMutationLock} from "../effect_runtime_io.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
+import {
+  ARCHIVE_MAX_METADATA_BYTES,
+  ArchiveRegularFileError,
+  readExclusiveRegularText,
+} from "./archive_regular_file_io.ts";
 import {canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {exportAuthorityArchive, restoreAuthorityArchive, verifyAuthorityArchive} from "./authority_archive.ts";
 import {auditAuthorityArchive} from "./authority_archive_audit.ts";
@@ -30,35 +34,35 @@ function restoreBinding(goalId: string, digest: unknown, provider: unknown): Jso
     archive_sha256: archiveHash(digest), provider};
 }
 
+async function readRestoreMetadata(destination: string, name: string, optional: boolean): Promise<JsonObject | null> {
+  let raw: string | null;
+  try {
+    raw = await readExclusiveRegularText(join(destination, name), {
+      maxBytes: ARCHIVE_MAX_METADATA_BYTES,
+      optional,
+    });
+  } catch (error) {
+    if (error instanceof ArchiveRegularFileError) {
+      if (error.kind === "too_large") throw new Error("restore metadata exceeds 64 KiB");
+      throw new Error("restore metadata must be an exclusive regular file");
+    }
+    throw error;
+  }
+  if (raw === null) return null;
+  return requireJsonObject(JSON.parse(raw), name);
+}
+
 /** Read only the existing compact completion facts. Never scan history, take the
  * writer lock, create a store, or infer worker liveness from a missing receipt. */
 async function restoreReceipt(request: JsonObject): Promise<JsonObject> {
   const goalId = requireAuthorityStoreId(request.goal_id, "goal id");
   const binding = restoreBinding(goalId, request.archive_sha256, request.provider);
   const destination = path(request.destination, "restore destination");
-  const read = async (name: string): Promise<JsonObject | null> => {
-    let file;
-    try { file = await open(join(destination, name), constants.O_RDONLY | constants.O_NONBLOCK); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-    try {
-      // Bounded reads also catch growth after stat without buffering history.
-      if (!(await file.stat()).isFile()) throw new Error("restore metadata must be a regular file");
-      const buffer = Buffer.alloc(64 * 1024 + 1);
-      let size = 0;
-      while (size < buffer.length) {
-        const {bytesRead} = await file.read(buffer, size, buffer.length - size, size);
-        if (bytesRead === 0) break;
-        size += bytesRead;
-      }
-      if (size > 64 * 1024) throw new Error("restore metadata exceeds 64 KiB");
-      return requireJsonObject(JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(buffer.subarray(0, size))), name);
-    } finally { await file.close(); }
-  };
-  const actual = await read("restore-binding.json");
+  const actual = await readRestoreMetadata(destination, "restore-binding.json", true);
   if (actual !== null && canonicalAuthoritySha256(actual) !== canonicalAuthoritySha256(binding)) {
     throw new Error("restore destination belongs to a different archive or provider");
   }
-  const receipt = await read("verified-restore.json");
+  const receipt = await readRestoreMetadata(destination, "verified-restore.json", true);
   const observation = {verification: "historical_receipt_only", current_integrity_verified: false,
     worker_liveness: "unknown", requires_separate_authority_cutover: true};
   if (receipt === null) return {...observation, status: "receipt_missing", binding_found: actual !== null,
@@ -116,8 +120,8 @@ export async function manageLocalAuthorityArchive(value: unknown,
       if (request.destination !== undefined) {
         if (request.runtime_root !== undefined) throw new Error("audit selects a runtime or an isolated destination, not both");
         const destination = path(request.destination, "audit destination");
-        const binding = requireJsonObject(JSON.parse(await readFile(join(destination, "restore-binding.json"), "utf8")), "restore binding");
-        if (binding.schema_version !== "loopx_authority_restore_destination_v0" ||
+        const binding = await readRestoreMetadata(destination, "restore-binding.json", false);
+        if (binding === null || binding.schema_version !== "loopx_authority_restore_destination_v0" ||
             binding.goal_id !== goalId || binding.archive_sha256 !== request.archive_sha256 ||
             (binding.provider !== "file" && binding.provider !== "sqlite")) {
           throw new Error("audit destination belongs to a different archive or provider");
@@ -146,8 +150,8 @@ export async function manageLocalAuthorityArchive(value: unknown,
     try { await mkdir(destination, {mode: 0o700}); created = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     if (created) await durableWriteJson(join(destination, "restore-binding.json"), binding);
-    const actual = JSON.parse(await readFile(join(destination, "restore-binding.json"), "utf8")) as unknown;
-    if (canonicalAuthoritySha256(actual) !== canonicalAuthoritySha256(binding)) throw new Error("restore destination belongs to a different archive or provider");
+    const actual = await readRestoreMetadata(destination, "restore-binding.json", false);
+    if (actual === null || canonicalAuthoritySha256(actual) !== canonicalAuthoritySha256(binding)) throw new Error("restore destination belongs to a different archive or provider");
     return await withFileMutationLock(join(destination, "restore"), async () => {
       closeSqliteAuthorityHandles(join(destination, "store"));
       const store = request.provider === "file" ? new FileAuthorityStore(join(destination, "store"), goalId)
