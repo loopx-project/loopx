@@ -58,6 +58,7 @@ import { ManagedPermissionShield, useManagedExecutorHandoff } from './ManagedExe
 import { IconAlertTriangle, IconClock, IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
+import { OriginalCorrectionEpisodes } from './OriginalCorrectionEpisodes';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
 import { cadenceLabel } from './AgentHandoffDialog';
 import { clockLabel } from '../timeline';
@@ -1300,6 +1301,8 @@ function AgentConversations({
             <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
           {techOpen && view.kind === 'history' && selected && canManage &&
             <OriginalConversationTask target={selected} token={token} />}
+          {techOpen && view.kind === 'history' && selected && token &&
+            <OriginalCorrectionEpisodes target={selected} token={token} readOnly={!canManage} />}
         </div>
       </details>
     </div>

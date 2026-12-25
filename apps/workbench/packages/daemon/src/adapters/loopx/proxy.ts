@@ -77,7 +77,7 @@ function isGoalResults(path: string | null): boolean {
 
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
 export function requiresLocalOwner(path: string | null): boolean {
-  return isGoalResults(path) || path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns))\/*(?:;[^/]*)?$/.test(path);
+  return isGoalResults(path) || path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns)|request-(?:inventory|control))\/*(?:;[^/]*)?$/.test(path);
 }
 
 /** Match the same session upload routes and final parameters as Core. */
@@ -242,8 +242,11 @@ export function proxyToCore(
     const canUseStewardUploads = (options?.stewardOperator ?? options?.localOwner) === true;
     const taskReturns = path === '/api/chat/todo/returns';
     const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
+    const requestRoute = path === '/api/chat/request-inventory' || path === '/api/chat/request-control';
+    const invalidRequestRoute = (path.startsWith('/api/chat/request-inventory') || path.startsWith('/api/chat/request-control'))
+      && (!requestRoute || !localCore(core));
     const report = isGoalResults(path);
-    if (requiresLocalOwner(path) && (options?.localOwner !== true || invalidReturnRoute || (report && !localCore(core)))) {
+    if (requiresLocalOwner(path) && (options?.localOwner !== true || invalidReturnRoute || invalidRequestRoute || (report && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report ? 'owner_required' : 'handoff_owner' }));
       resolve();

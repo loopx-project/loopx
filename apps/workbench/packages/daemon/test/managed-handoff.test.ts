@@ -75,6 +75,22 @@ test('managed handoff requires a local owner and does not change ordinary sessio
   assert.equal(await get(hub + '/api/hosts/other/proxy' + history.slice(4), token), 403);
   const external = await run(createHttpServer({ ...options, coreUrl: new URL('https://localhost') }));
   assert.equal(await get(external + history, token), 403);
+  const requestInventory = '/api/loopx/api/chat/request-inventory';
+  const requestControl = '/api/loopx/api/chat/request-control';
+  for (const route of [requestInventory, requestControl]) {
+    for (const link of [reader, operator]) {
+      assert.equal(await get(hub + route + '?session_id=s1', link), 403);
+      assert.equal(await get(hub + route + ';view', link), 403);
+    }
+    assert.equal(await get(node + route, token), 403);
+    assert.equal(await get(hub + '/api/hosts/other/proxy' + route.slice(4), token), 403);
+    assert.equal(await get(external + route, token), 403);
+  }
+  for (const link of [reader, operator]) {
+    assert.equal(await post(hub + requestControl, link), 403);
+  }
+  assert.equal(await post(node + requestControl, token), 403);
+  assert.equal(await post(external + requestControl, token), 403);
   const reports = '/api/loopx/api/chat/goal-results';
   for (const suffix of ['', '/todo_book', '/todo_book/', ';view', '/todo_book;view']) {
     const route = reports + suffix + '?goal_id=book';
@@ -92,9 +108,14 @@ test('managed handoff requires a local owner and does not change ordinary sessio
   assert.equal(await read(hub + preview, token), 409);
   assert.equal(await post(hub + preview, token), 409);
   assert.equal(await read(hub + history + '?offset=0', token), 409);
+  assert.equal(await read(hub + requestInventory + '?session_id=s1', token), 409);
+  assert.equal(await read(hub + requestControl + '?request_id=r1', token), 409);
+  assert.equal(await post(hub + requestControl, token), 409);
   assert.equal(await read(hub + reports + '?goal_id=book', token), 409);
   assert.equal(await read(hub + reports + '/todo_book?goal_id=book', token), 409);
   assert.deepEqual(historyHeaders, ['1']);
   assert.deepEqual(received, [handoff, session + '/turns', '/api/chat/todo/handoff', '/api/chat/todo/handoff',
-    '/api/chat/todo/returns?offset=0', '/api/chat/goal-results?goal_id=book', '/api/chat/goal-results/todo_book?goal_id=book']);
+    '/api/chat/todo/returns?offset=0', '/api/chat/request-inventory?session_id=s1',
+    '/api/chat/request-control?request_id=r1', '/api/chat/request-control',
+    '/api/chat/goal-results?goal_id=book', '/api/chat/goal-results/todo_book?goal_id=book']);
 });

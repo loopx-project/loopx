@@ -1,8 +1,11 @@
 import { useContext, useEffect, useMemo, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
+import { projectTaskReturnEpisode } from '../loopx/correction-episodes';
 import { getLoopxHostId } from '../loopx/host-url';
 import { taskHandoffBasis } from '../loopx/launch';
 import { fetchTaskReturns, TodoApiError, type TodoDetail } from '../loopx/tasks';
+import { GoalItemActions } from './GoalItemActions';
+import { L1CorrectionEpisodeBar } from './L1CorrectionEpisodeBar';
 import { ManagedHandoffOwner } from './ManagedExecutorHandoff';
 import { IconChevron } from './icons';
 
@@ -67,12 +70,41 @@ function ReturnRow({ reply }: { reply: Request['results'][number] }) {
   </div>;
 }
 
-function RequestHistory({ row }: { row: Request }) {
+function RequestHistory({ row, readOnly }: { row: Request; readOnly: boolean }) {
+  const actions = useContext(GoalItemActions);
+  const episode = useMemo(() => projectTaskReturnEpisode(
+    {
+      id: row.id,
+      requester: row.requester,
+      receiver: row.receiver,
+      revision: row.revision,
+      delivery: row.delivery,
+      read: row.read,
+      decision: row.decision,
+      evidenceCount: row.evidence,
+      warning: row.warning,
+      totalReplies: row.total,
+      results: row.results.map(reply => ({
+        key: reply.key,
+        isDecision: reply.decision,
+        revision: reply.revision,
+        status: reply.status,
+        disposition: reply.disposition,
+        createdAt: reply.created,
+        check: reply.check ? {
+          ...reply.check,
+          state: reply.check.state === 'current' || reply.check.state === 'stale' ? reply.check.state : 'unavailable',
+        } : null,
+      })),
+    },
+    { localOwner: true, readOnly, canDiscuss: Boolean(actions?.discuss) },
+  ), [row, readOnly, actions?.discuss]);
   return <article className="task-request">
     <header>
       <strong>{row.requester ?? t('loopx.returns.requester')} → {row.receiver}</strong>
       <code title={row.id}>{row.id.slice(0, 8)}</code>
     </header>
+    <L1CorrectionEpisodeBar episode={episode} onDiscuss={actions?.discuss} />
     <p>{[row.revision && t('loopx.returns.revision', row.revision), delivery(row.delivery), decision(row),
       row.evidence && t('loopx.returns.references', row.evidence)].filter(Boolean).join(' · ')}</p>
     {row.warning && <p className="goal-failure">{t('loopx.returns.warning')}</p>}
@@ -82,7 +114,9 @@ function RequestHistory({ row }: { row: Request }) {
   </article>;
 }
 
-export function TaskReturns({ task, token, onRefresh }: { task: TodoDetail; token: string; onRefresh: () => void }) {
+export function TaskReturns({ task, token, readOnly = false, onRefresh }: {
+  task: TodoDetail; token: string; readOnly?: boolean; onRefresh: () => void;
+}) {
   const owner = useContext(ManagedHandoffOwner) && !getLoopxHostId();
   const scope = useMemo(() => owner && token && task.role === 'agent' && taskHandoffBasis(task.reviewBasis)
     ? { task, token } : null, [owner, token, task]);
@@ -118,7 +152,7 @@ export function TaskReturns({ task, token, onRefresh }: { task: TodoDetail; toke
       </div> : <>
         {page.partial && <p className="goal-failure" role="status">{t('loopx.returns.partial')}</p>}
         {!!page.requests.length && <p>{t('loopx.returns.scope')}</p>}
-        {page.requests.map(row => <RequestHistory key={row.id} row={row} />)}
+        {page.requests.map(row => <RequestHistory key={row.id} row={row} readOnly={readOnly} />)}
         {!page.requests.length && !page.partial &&
           <p role="status">{page.offset ? t('loopx.returns.changed') : t('loopx.returns.empty')}</p>}
         <div className="goal-todo-inspector-links">
