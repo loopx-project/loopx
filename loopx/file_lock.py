@@ -58,8 +58,13 @@ def write_bytes_atomic(
     """
     destination = windows_extended_path(Path(path).expanduser())
     destination.parent.mkdir(parents=True, exist_ok=True, mode=directory_mode or 0o777)
-    if preserve_mode and destination.exists():
-        mode = destination.stat().st_mode & 0o777
+    if preserve_mode:
+        try:
+            destination_stat = os.lstat(destination)
+        except OSError:
+            destination_stat = None
+        if destination_stat is not None and stat.S_ISREG(destination_stat.st_mode):
+            mode = destination_stat.st_mode & 0o777
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{destination.name}.",
         suffix=".tmp",
@@ -446,6 +451,86 @@ def _filter_holder_record(payload: object) -> dict[str, object]:
     return {key: payload[key] for key in _HOLDER_RECORD_FIELDS if key in payload}
 
 
+_LOCK_HOLDER_MAX_BYTES = 16 * 1024
+
+
+def _inspect_exclusive_regular_file(
+    path: Path,
+    *,
+    fail_on_unsafe: bool,
+    label: str = "mutation lock path",
+) -> os.stat_result | None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if fail_on_unsafe:
+            raise
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        if fail_on_unsafe:
+            raise OSError(errno.ELOOP, f"{label} must not be a symlink", str(path))
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        if fail_on_unsafe:
+            raise OSError(errno.EINVAL, f"{label} must be a regular file", str(path))
+        return None
+    if getattr(info, "st_nlink", 1) != 1:
+        if fail_on_unsafe:
+            raise OSError(errno.EINVAL, f"{label} must not be a hard link", str(path))
+        return None
+    return info
+
+
+def _read_bounded_exclusive_utf8(
+    path: Path,
+    *,
+    max_bytes: int,
+    expected_stat: os.stat_result | None = None,
+) -> str | None:
+    expected = (
+        expected_stat
+        if expected_stat is not None
+        else _inspect_exclusive_regular_file(path, fail_on_unsafe=False)
+    )
+    if (
+        expected is None
+        or stat.S_ISLNK(expected.st_mode)
+        or not stat.S_ISREG(expected.st_mode)
+        or getattr(expected, "st_nlink", 1) != 1
+        or expected.st_size > max_bytes
+    ):
+        return None
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | no_follow)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or getattr(opened, "st_nlink", 1) != 1
+                or opened.st_size > max_bytes
+                or not _same_effect_file_identity(
+                    _effect_file_identity_from_stat(expected),
+                    _effect_file_identity_from_stat(opened),
+                )
+            ):
+                return None
+            raw = handle.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _read_latest_holder_record(path: Path) -> tuple[dict[str, object], bool]:
     """Return the most recently acquired holder record and whether any present
     record was unreadable. ``({}, False)`` means no record exists."""
@@ -454,10 +539,18 @@ def _read_latest_holder_record(path: Path) -> tuple[dict[str, object], bool]:
     unreadable = False
     for holder_path in lock_holder_paths(path):
         try:
-            text = holder_path.read_text(encoding="utf-8")
+            expected = os.lstat(holder_path)
         except FileNotFoundError:
             continue
-        except (OSError, UnicodeDecodeError):
+        except OSError:
+            unreadable = True
+            continue
+        text = _read_bounded_exclusive_utf8(
+            holder_path,
+            max_bytes=_LOCK_HOLDER_MAX_BYTES,
+            expected_stat=expected,
+        )
+        if text is None:
             unreadable = True
             continue
         try:
@@ -890,6 +983,7 @@ def _try_exclusive_lock(
 EFFECT_MUTATION_LOCK_SUFFIX = ".ts-effect.lock"
 EFFECT_MUTATION_INVALID_STALE_SECONDS = 10.0
 EFFECT_MUTATION_TOKEN_MAX_LENGTH = 256
+EFFECT_MUTATION_OWNER_MAX_BYTES = 4096
 _EFFECT_MUTATION_INVALID_CLAIM_TOKEN = "__invalid_lock_reclaim__"
 
 
@@ -916,11 +1010,20 @@ def _publish_effect_mutation_abandonment(
         return
     abandonment = _effect_mutation_abandonment_path(path, token)
     try:
-        abandonment.touch(mode=0o600, exist_ok=False)
-        if not _same_effect_file_identity(identity, _effect_file_identity(path)):
-            abandonment.unlink(missing_ok=True)
+        descriptor = os.open(
+            abandonment,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
     except OSError:
-        pass
+        return
+    abandonment_identity: tuple[int, int, int, int] | None = None
+    try:
+        abandonment_identity = _effect_file_identity_from_fd(descriptor)
+    finally:
+        os.close(descriptor)
+    if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+        _remove_created_effect_file(abandonment, abandonment_identity)
 
 
 def process_is_alive(pid: object) -> bool:
@@ -977,9 +1080,12 @@ def _effect_mutation_process_is_alive(pid: object) -> bool:
 
 
 def _read_effect_mutation_owner(path: Path) -> dict[str, object] | None:
+    text = _read_bounded_exclusive_utf8(path, max_bytes=EFFECT_MUTATION_OWNER_MAX_BYTES)
+    if text is None:
+        return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        payload = json.loads(text)
+    except json.JSONDecodeError:
         return None
     if not isinstance(payload, dict):
         return None
@@ -1020,10 +1126,8 @@ def _effect_file_identity_from_fd(descriptor: int) -> tuple[int, int, int, int]:
 
 
 def _effect_file_identity(path: Path) -> tuple[int, int, int, int] | None:
-    try:
-        return _effect_file_identity_from_stat(path.stat())
-    except OSError:
-        return None
+    info = _inspect_exclusive_regular_file(path, fail_on_unsafe=False)
+    return None if info is None else _effect_file_identity_from_stat(info)
 
 
 def _same_effect_file_identity(
@@ -1071,17 +1175,15 @@ def _remove_created_effect_file(
 
 
 def _remove_dead_effect_mutation_claim(path: Path) -> bool:
-    identity = _effect_file_identity(path)
-    if identity is None:
-        return False
+    info = _inspect_exclusive_regular_file(path, fail_on_unsafe=True)
+    if info is None:
+        return True
+    identity = _effect_file_identity_from_stat(info)
     owner = _read_effect_mutation_owner(path)
     if owner is not None and _effect_mutation_process_is_alive(owner.get("pid")):
         return False
     if owner is None:
-        try:
-            age_seconds = time.time() - path.stat().st_mtime
-        except OSError:
-            return False
+        age_seconds = time.time() - info.st_mtime
         if age_seconds < EFFECT_MUTATION_INVALID_STALE_SECONDS:
             return False
     if not _same_effect_file_identity(identity, _effect_file_identity(path)):
@@ -1153,25 +1255,30 @@ def _release_effect_mutation_claim(
 
 
 def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
-    identity = _effect_file_identity(path)
-    if identity is None:
+    info = _inspect_exclusive_regular_file(path, fail_on_unsafe=True)
+    if info is None:
         return False
+    identity = _effect_file_identity_from_stat(info)
     owner = _read_effect_mutation_owner(path)
     abandonment = (
         _effect_mutation_abandonment_path(path, str(owner["token"]))
         if owner is not None else None
     )
-    try:
-        abandoned = abandonment is not None and abandonment.is_file()
-    except OSError:
-        abandoned = False
+    abandonment_info = (
+        _inspect_exclusive_regular_file(abandonment, fail_on_unsafe=False)
+        if abandonment is not None
+        else None
+    )
+    abandonment_identity = (
+        _effect_file_identity_from_stat(abandonment_info)
+        if abandonment_info is not None
+        else None
+    )
+    abandoned = abandonment_identity is not None
     if owner is not None and not abandoned and _effect_mutation_process_is_alive(owner.get("pid")):
         return False
     if owner is None:
-        try:
-            age_seconds = time.time() - path.stat().st_mtime
-        except OSError:
-            return False
+        age_seconds = time.time() - info.st_mtime
         if age_seconds < EFFECT_MUTATION_INVALID_STALE_SECONDS:
             return False
     claim_token = (
@@ -1184,6 +1291,9 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
         return False
     stale_path = path.with_name(f"{path.name}.stale.{uuid4()}")
     try:
+        current_info = _inspect_exclusive_regular_file(path, fail_on_unsafe=True)
+        if current_info is None:
+            return False
         current = _read_effect_mutation_owner(path)
         if owner is not None and (
             current is None or current.get("token") != owner.get("token")
@@ -1194,15 +1304,14 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
         ):
             return False
         if current is None:
-            try:
-                if (
-                    time.time() - path.stat().st_mtime
-                    < EFFECT_MUTATION_INVALID_STALE_SECONDS
-                ):
-                    return False
-            except OSError:
+            if (
+                time.time() - current_info.st_mtime
+                < EFFECT_MUTATION_INVALID_STALE_SECONDS
+            ):
                 return False
-        if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+        if not _same_effect_file_identity(
+            identity, _effect_file_identity_from_stat(current_info)
+        ):
             return False
         path.replace(stale_path)
     except FileNotFoundError:
@@ -1211,11 +1320,8 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
         if claim is not None:
             _release_effect_mutation_claim(claim)
     stale_path.unlink(missing_ok=True)
-    if abandoned and abandonment is not None:
-        try:
-            abandonment.unlink(missing_ok=True)
-        except OSError:
-            pass
+    if abandoned and abandonment is not None and abandonment_identity is not None:
+        _remove_created_effect_file(abandonment, abandonment_identity)
 
     return True
 
@@ -1346,6 +1452,7 @@ def exclusive_mutation_file_lock(
                 0o600,
             )
         except FileExistsError:
+            _inspect_exclusive_regular_file(effect_lock_path, fail_on_unsafe=True)
             now = time.monotonic()
             # Keep attempting acquisition at the regular cadence. Checking
             # whether a marker needs recovery can use a slower cadence, with a

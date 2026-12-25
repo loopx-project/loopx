@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type Stats,
   closeSync,
   constants,
   fstatSync,
@@ -10,7 +11,7 @@ import {
   readSync,
   writeFileSync,
 } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readFile, rename, rm, rmdir, stat } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, rename, rm, rmdir } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import type { JsonObject } from "./effect_program.ts";
@@ -20,8 +21,45 @@ const MUTATION_LOCK_TIMEOUT_MS = 5_000;
 const MUTATION_LOCK_POLL_MS = 25;
 const INVALID_LOCK_STALE_MS = 10_000;
 export const MUTATION_LOCK_TOKEN_MAX_LENGTH = 256;
+export const MAX_MUTATION_LOCK_OWNER_BYTES = 4096;
 const INVALID_LOCK_CLAIM_TOKEN = "__invalid_lock_reclaim__";
+const MUTATION_LOCK_PATH_UNSAFE = "mutation_lock_path_unsafe";
 const MUTATION_OWNER_UTF8 = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
+
+function mutationLockPathUnsafe(message: string): EffectRuntimeRequestError {
+  return new EffectRuntimeRequestError(message, MUTATION_LOCK_PATH_UNSAFE);
+}
+
+async function inspectExclusiveMutationFile(
+  path: string,
+  failOnUnsafe: boolean,
+): Promise<Stats | null> {
+  let entry: Stats;
+  try {
+    entry = await lstat(path);
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") return null;
+    if (failOnUnsafe) throw error;
+    return null;
+  }
+  if (entry.isSymbolicLink()) {
+    if (failOnUnsafe) {
+      throw mutationLockPathUnsafe("Mutation lock path must not be a symbolic link");
+    }
+    return null;
+  }
+  if (!exclusiveRegularFile(entry)) {
+    if (failOnUnsafe) {
+      throw mutationLockPathUnsafe(
+        entry.isFile()
+          ? "Mutation lock path must not be a hard link"
+          : "Mutation lock path must be an exclusive regular file",
+      );
+    }
+    return null;
+  }
+  return entry;
+}
 
 export interface MutationLockOwner {
   pid: number;
@@ -61,11 +99,8 @@ function sameFileIdentity(
 }
 
 async function readFileIdentity(path: string): Promise<CreatedFileIdentity | null> {
-  try {
-    return createdFileIdentity(await stat(path));
-  } catch {
-    return null;
-  }
+  const entry = await inspectExclusiveMutationFile(path, false);
+  return entry === null ? null : createdFileIdentity(entry);
 }
 
 async function publishedMutationLockMatches(
@@ -91,14 +126,38 @@ function processIsAlive(pid: number): boolean {
 }
 
 async function readMutationLockOwner(path: string): Promise<MutationLockOwner | null> {
+  const expected = await inspectExclusiveMutationFile(path, false);
+  if (expected === null || expected.size > MAX_MUTATION_LOCK_OWNER_BYTES) return null;
+  let handle: FileHandle;
   try {
-    const payload: unknown = JSON.parse(MUTATION_OWNER_UTF8.decode(await readFile(path)));
+    handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const opened = await handle.stat();
+    if (!exclusiveRegularFile(opened) || opened.size > MAX_MUTATION_LOCK_OWNER_BYTES) {
+      return null;
+    }
+    if (!sameFileIdentity(createdFileIdentity(expected), createdFileIdentity(opened))) {
+      return null;
+    }
+    const buffer = Buffer.allocUnsafe(MAX_MUTATION_LOCK_OWNER_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_MUTATION_LOCK_OWNER_BYTES) return null;
+    const payload: unknown = JSON.parse(MUTATION_OWNER_UTF8.decode(buffer.subarray(0, total)));
     if (
       typeof payload === "object" &&
       payload !== null &&
       !Array.isArray(payload) &&
       typeof (payload as Record<string, unknown>).pid === "number" &&
       Number.isSafeInteger((payload as Record<string, unknown>).pid) &&
+      ((payload as Record<string, unknown>).pid as number) > 0 &&
       typeof (payload as Record<string, unknown>).token === "string" &&
       validMutationLockToken((payload as Record<string, unknown>).token)
     ) {
@@ -109,6 +168,8 @@ async function readMutationLockOwner(path: string): Promise<MutationLockOwner | 
     }
   } catch {
     // A partially written or concurrently released lock is retried below.
+  } finally {
+    await handle.close().catch(() => {});
   }
   return null;
 }
@@ -140,8 +201,8 @@ async function removeCreatedFile(
 ): Promise<void> {
   if (!identity) return;
   try {
-    const current = await stat(path);
-    if (sameFileIdentity(identity, createdFileIdentity(current))) {
+    const current = await inspectExclusiveMutationFile(path, false);
+    if (current !== null && sameFileIdentity(identity, createdFileIdentity(current))) {
       await rm(path, { force: true });
     }
   } catch {
@@ -173,16 +234,13 @@ export interface FileMutationLockClaim {
 }
 
 async function removeDeadMutationLockClaim(path: string): Promise<boolean> {
-  const identity = await readFileIdentity(path);
-  if (!identity) return false;
+  const entry = await inspectExclusiveMutationFile(path, true);
+  if (!entry) return true;
+  const identity = createdFileIdentity(entry);
   const owner = await readMutationLockOwner(path);
   if (owner && processIsAlive(owner.pid)) return false;
   if (!owner) {
-    try {
-      if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) {
-        return false;
-      }
-    } catch {
+    if (Date.now() - entry.mtimeMs < INVALID_LOCK_STALE_MS) {
       return false;
     }
   }
@@ -254,20 +312,21 @@ export async function releaseFileMutationLockClaim(
 }
 
 async function reclaimStaleMutationLock(path: string): Promise<boolean> {
-  const identity = await readFileIdentity(path);
-  if (!identity) return false;
+  const entry = await inspectExclusiveMutationFile(path, true);
+  if (!entry) return false;
+  const identity = createdFileIdentity(entry);
   const owner = await readMutationLockOwner(path);
   const abandonment = owner ? mutationLockAbandonmentPath(path, owner.token) : null;
-  const abandoned = abandonment !== null && await stat(abandonment).then(
-    (entry) => entry.isFile(), () => false,
-  );
+  const abandonmentEntry = abandonment !== null
+    ? await inspectExclusiveMutationFile(abandonment, false)
+    : null;
+  const abandonmentIdentity = abandonmentEntry !== null
+    ? createdFileIdentity(abandonmentEntry)
+    : null;
+  const abandoned = abandonmentIdentity !== null;
   if (owner && !abandoned && processIsAlive(owner.pid)) return false;
   if (!owner) {
-    try {
-      if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) return false;
-    } catch {
-      return false;
-    }
+    if (Date.now() - entry.mtimeMs < INVALID_LOCK_STALE_MS) return false;
   }
   const targetPath = path.slice(0, -".ts-effect.lock".length);
   const claim = await claimFileMutationLock(
@@ -277,22 +336,20 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
   if (!claim) return false;
   const stalePath = `${path}.stale.${randomUUID()}`;
   try {
+    const currentEntry = await inspectExclusiveMutationFile(path, true);
+    if (!currentEntry) return false;
     const current = await readMutationLockOwner(path);
     if (owner && (!current || current.token !== owner.token)) return false;
     if (current && !abandoned && processIsAlive(current.pid)) return false;
     if (!current) {
-      try {
-        if (Date.now() - (await stat(path)).mtimeMs < INVALID_LOCK_STALE_MS) {
-          return false;
-        }
-      } catch {
+      if (Date.now() - currentEntry.mtimeMs < INVALID_LOCK_STALE_MS) {
         return false;
       }
     }
     // The lock pathname is not a compare-and-swap primitive.  Holding the
     // token claim serializes compliant writers; the identity check additionally
     // prevents a replacement inode from being retired after a stale read.
-    if (!sameFileIdentity(identity, await readFileIdentity(path))) return false;
+    if (!sameFileIdentity(identity, createdFileIdentity(currentEntry))) return false;
     await rename(path, stalePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -307,7 +364,9 @@ async function reclaimStaleMutationLock(path: string): Promise<boolean> {
     }
   }
   await rm(stalePath, { force: true });
-  if (abandoned && abandonment) await rm(abandonment, { force: true }).catch(() => {});
+  if (abandoned && abandonment && abandonmentIdentity) {
+    await removeCreatedFile(abandonment, abandonmentIdentity);
+  }
   return true;
 }
 
@@ -490,14 +549,7 @@ async function atomicWriteTextFile(
       await handle.close();
     }
     await rename(temporary, path);
-    if (process.platform !== "win32") {
-      const directoryHandle = await open(directory, "r");
-      try {
-        await directoryHandle.sync();
-      } finally {
-        await directoryHandle.close();
-      }
-    }
+    await syncDirectoryForDurableWrite(directory);
   } finally {
     await rm(temporary, { force: true });
   }
