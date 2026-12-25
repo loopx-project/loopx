@@ -408,7 +408,7 @@ class StewardObservationAdapter:
 
 
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
-    "resume_failed", "runtime_unavailable", "model_auth_unavailable",
+    "resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted",
 })
 _PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES = (
     "the native steward operation was not committed: coordination_operation_identity_mismatch:",
@@ -562,6 +562,16 @@ def resolve_advancement_attempt_id(
             pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
         ) == "zero_write"
 
+    def is_selection_required(turn: Mapping[str, object]) -> bool:
+        resp = turn.get("response")
+        nl = resp.get("native_loopx") if isinstance(resp, Mapping) else None
+        return (
+            turn.get("status") == "completed"
+            and not _has_steward_delivery_output(turn)
+            and isinstance(nl, Mapping)
+            and nl.get("error_code") == "action_selection_required"
+        )
+
     existing = _cached_turn_lookup(store, actor, base, cache, native_steward_client_id)
     if existing is None:
         return base
@@ -573,16 +583,19 @@ def resolve_advancement_attempt_id(
         existing = _cached_turn_lookup(store, actor, primary_token, cache, native_steward_client_id)
         if existing is None:
             return primary_token
-    if not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
+    if recheck is not None and is_selection_required(existing):
+        # The selector may have saved an observation (state_written=True); let
+        # managed admission decide whether primary -> .precommit-retry is legal.
+        if not _past_precommit_cooldown(existing, now) or not recheck(primary_token, existing):
+            return None
+    elif not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
         return None
     retry_token = primary_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
     retry_existing = _cached_turn_lookup(store, actor, retry_token, cache, native_steward_client_id)
     if retry_existing is None:
         return retry_token
     deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)
-    response = retry_existing.get("response")
-    result = response.get("native_loopx") if isinstance(response, Mapping) else None
-    if deferred or (isinstance(result, Mapping) and result.get("error_code") == "action_selection_required"):
+    if deferred or is_selection_required(retry_existing):
         retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
         found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
         if found is None:
@@ -642,8 +655,10 @@ def latest_advancement_attempt(
     actor: Mapping[str, object],
     operation: str,
     cache: dict[str, Mapping[str, object] | None],
+    *,
+    index: object | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
-    """Return the latest persisted attempt (including numbered .quota-retry.N) for one slot."""
+    """Return the latest persisted attempt (including .precommit-retry and .quota-retry.N) for one slot."""
     from .steward_turn import native_steward_client_id
 
     latest_quota: tuple[str, Mapping[str, object]] | None = None
@@ -655,9 +670,15 @@ def latest_advancement_attempt(
         latest_quota = (token, turn)
     if latest_quota is not None:
         return latest_quota
+    indexed_progress = getattr(index, "progress", None)
     for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):
         token = operation + suffix
-        turn = cache.get(token)
+        if not suffix or (isinstance(indexed_progress, Mapping) and ("managed." + token) not in indexed_progress):
+            turn = cache.get(token)
+        else:
+            expected_client = native_steward_client_id(actor, token)
+            found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+            turn = found if (found is not None and found.get("client_turn_id") == expected_client) else None
         if turn is not None:
             return token, turn
     return None

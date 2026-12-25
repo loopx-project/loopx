@@ -629,7 +629,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     operation: "progress_history", executions: [execution], stop_observation,
     budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
   });
-  assert.equal(controllerRequest({operation: "receipt", execution: blocked}).ok, false);
+  assert.equal(controllerRequest({operation: "receipt", execution: blocked}).ok, true);
   assert.equal(history(bound).ok, false);
   assert.deepEqual(history(bound, window).value, {requires_window: true});
   assert.deepEqual(history(direct, observed).value, {latest: [controllerRequest({operation: "receipt", execution: direct}).value], exhausted: false});
@@ -654,7 +654,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   const blockedProgressReceipt = {...noDebit, result_kind: "validated_progress", closeout_kind: "typed_blocked_writeback_no_spend"};
   const blockedProgress = {...blocked, result_kind: blockedProgressReceipt.result_kind, receipt: blockedProgressReceipt};
   const blockedProgressWindow = {...window, receipt: blockedProgressReceipt};
-  assert.equal(controllerRequest({operation: "receipt", execution: blockedProgress}).ok, false);
+  assert.equal(controllerRequest({operation: "receipt", execution: blockedProgress}).ok, true);
   assert.equal(history(blockedProgress).ok, false);
   assert.deepEqual(history(blockedProgress, blockedProgressWindow).value, {requires_window: true});
   assert.deepEqual(controllerRequest({

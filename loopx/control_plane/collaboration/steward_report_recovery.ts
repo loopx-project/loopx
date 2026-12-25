@@ -54,9 +54,12 @@ function sameReportRequest(priorValue: unknown, request: JsonObject): boolean {
 
 function hasCompactedEventRevision(original: JsonObject): boolean {
   const rev = original.event_compaction_revision;
+  // rev is [st_ino, st_size, st_mtime_ns]; 64-bit nanosecond timestamps exceed
+  // Number.MAX_SAFE_INTEGER (~9e15) when parsed into JS numbers, so check
+  // finite non-negative integer rather than Number.isSafeInteger.
   return Array.isArray(rev)
     && rev.length === 3
-    && rev.every(value => typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+    && rev.every(value => typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0);
 }
 
 function hasSingleManagerContextEvidence(

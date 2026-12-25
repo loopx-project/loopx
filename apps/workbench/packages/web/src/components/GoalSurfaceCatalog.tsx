@@ -16,7 +16,7 @@ import { GoalHorizon } from './GoalHomeArt';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
   asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
-  bind, historyTailState, isA2UIBinding, isMetricUnavailable, measuredSamples, resolveBinding, safeSurfaceUrl,
+  bind, historyTailState, isA2UIBinding, isMetricUnavailable, localizeSynthesizedText, measuredSamples, resolveBinding, safeSurfaceUrl,
   type A2UIActionBar, type A2UIChecklist, type A2UIComponent, type A2UIDataTable, type A2UIDiffPreview,
   type A2UIEvidenceList, type A2UIGrid, type A2UIHypothesisTree, type A2UIMemoryList, type A2UIMetricCard,
   type A2UISection, type A2UISolutionCompare, type A2UIStack, type A2UIStatusBanner,
@@ -37,6 +37,8 @@ export interface SurfaceContext {
   hero?: { id: string; original?: ReactNode };
   core?: ReactNode;
   coreHost?: string;
+  /** Opens the Goal's acceptance view from unavailable/empty delivery check recovery controls. */
+  onOpenAcceptance?: () => void;
   /** Local preview only. The selected solution still comes from the document. */
   trialId?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
@@ -60,6 +62,8 @@ const CHART_HEIGHT = 172;
 const CHART_BOX = { left: 50, right: 16, top: 16, bottom: 24 };
 /** How many diff lines show before the rest wait behind "show all". */
 const DIFF_ROWS = 14;
+/** How many evidence items show before the rest fold behind an in-place disclosure. */
+const EVIDENCE_PREVIEW = 4;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const text = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value : null);
@@ -140,7 +144,7 @@ function Section({ component, resolve, children }: NodeProps<A2UISection> & { ch
   const declaredOpen = resolve(component.open) === true;
   const [open, setOpen] = useState(declaredOpen);
   useEffect(() => setOpen(declaredOpen), [declaredOpen]);
-  const title = text(resolve(component.title));
+  const title = localizeSynthesizedText(text(resolve(component.title)));
   // A section with no words for its heading has nothing to toggle: it only groups.
   if (!title) return <section className="gs-section gs-section-group">{children}</section>;
   return <section className="gs-section">
@@ -157,8 +161,8 @@ function StatusBanner({ component, resolve, ctx }: NodeProps<A2UIStatusBanner>) 
   const [source, setSource] = useState(false);
   const shade = toneOf(resolve(component.tone));
   const Mark = BANNER_ICONS[shade];
-  const title = text(resolve(component.title));
-  const subtitle = text(resolve(component.subtitle));
+  const title = localizeSynthesizedText(text(resolve(component.title)));
+  const subtitle = localizeSynthesizedText(text(resolve(component.subtitle)));
   const owned = isA2UIBinding(component.title) && ['/goal/status', '/goal/title'].includes(component.title.$bind);
   const next = isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction';
   if (ctx.hero?.id === component.id) {
@@ -351,7 +355,7 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
 }
 
 function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
-  const title = text(resolve(component.title)) ?? '';
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? '';
   const points = series(resolve(component.points));
   const unit = text(resolve(component.unit));
   const target = numeric(resolve(component.target));
@@ -471,32 +475,40 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
 const SEVERITY_TONE: Record<'high' | 'medium' | 'low', Tone> = { high: 'danger', medium: 'warn', low: 'neutral' };
 
 function EvidenceList({ component, resolve }: NodeProps<A2UIEvidenceList>) {
-  const title = text(resolve(component.title)) ?? t('a2ui.evidence.title');
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.evidence.title');
   const items = records<GoalSurfaceEvidence>(resolve(component.items));
+  const [expanded, setExpanded] = useState(false);
+  const overflow = items.length > EVIDENCE_PREVIEW;
+  const shown = overflow && !expanded ? items.slice(0, EVIDENCE_PREVIEW) : items;
   return <section className="gs-card">
     <div className="gs-card-head"><h3 className="gs-title">{title}</h3><span className="gs-count">{t('a2ui.evidence.count', items.length)}</span></div>
-    {items.length ? <ul className="gs-evidence">{items.map((item, index) => {
-      const severity = oneOf(item.severity, ['high', 'medium', 'low'] as const) ?? 'low';
-      const url = safeSurfaceUrl(item.url);
-      const source = joined([text(item.source), moment(item.observedAt) ? t('a2ui.metric.observedAt', moment(item.observedAt) as string) : null]);
-      return <li key={text(item.id) ?? index}>
-        <div className="gs-row-head">
-          <Chip tone={SEVERITY_TONE[severity]}>{t(`a2ui.severity.${severity}`)}</Chip>
-          <p className="gs-row-title">{item.title}</p>
-          <DiscussItem next={item.title} />
-        </div>
-        {item.detail && <p className="gs-row-detail">{item.detail}</p>}
-        {source && <p className="gs-meta">{source}</p>}
-        {url && <a className="gs-link" href={url} target="_blank" rel="noopener noreferrer">{t('a2ui.evidence.open')}<IconExternal size={12} /></a>}
-      </li>;
-    })}</ul> : <Empty>{t('a2ui.evidence.empty')}</Empty>}
+    {items.length ? <>
+      <ul className="gs-evidence">{shown.map((item, index) => {
+        const severity = oneOf(item.severity, ['high', 'medium', 'low'] as const) ?? 'low';
+        const url = safeSurfaceUrl(item.url);
+        const source = joined([text(item.source), moment(item.observedAt) ? t('a2ui.metric.observedAt', moment(item.observedAt) as string) : null]);
+        return <li key={text(item.id) ?? index}>
+          <div className="gs-row-head">
+            <Chip tone={SEVERITY_TONE[severity]}>{t(`a2ui.severity.${severity}`)}</Chip>
+            <p className="gs-row-title">{item.title}</p>
+            <DiscussItem next={item.title} />
+          </div>
+          {item.detail && <p className="gs-row-detail">{item.detail}</p>}
+          {source && <p className="gs-meta">{source}</p>}
+          {url && <a className="gs-link" href={url} target="_blank" rel="noopener noreferrer">{t('a2ui.evidence.open')}<IconExternal size={12} /></a>}
+        </li>;
+      })}</ul>
+      {overflow && <button type="button" className="ghost gs-evidence-more" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+        {expanded ? t('a2ui.evidence.showLess') : t('a2ui.evidence.showMore', items.length - EVIDENCE_PREVIEW)}
+      </button>}
+    </> : <Empty>{t('a2ui.evidence.empty')}</Empty>}
   </section>;
 }
 
 const RISK_TONE: Record<'low' | 'medium' | 'high', Tone> = { low: 'positive', medium: 'warn', high: 'danger' };
 
 function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionCompare>) {
-  const title = text(resolve(component.title)) ?? t('a2ui.solution.title');
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.solution.title');
   const items = records<GoalSurfaceSolution>(resolve(component.items));
   const selectedId = text(resolve(component.selectedId));
   return <section className="gs-card">
@@ -506,6 +518,7 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
       const risk = oneOf(item.risk, ['low', 'medium', 'high'] as const);
       const selected = id !== null && id === selectedId;
       const tradeoffs = strings(item.tradeoffs);
+      const previewUrl = safeSurfaceUrl(item.visualPreviewPath);
       return <article className="gs-solution" key={id ?? index} data-selected={selected || undefined} data-trial={id === ctx.trialId || undefined}>
         <div className="gs-row-head">
           <p className="gs-row-title">{item.title}</p>
@@ -515,21 +528,26 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
         </div>
         {item.summary && <p className="gs-row-detail">{item.summary}</p>}
         {item.scope && <p className="gs-meta">{item.scope}</p>}
+        {previewUrl && !previewUrl.startsWith('/') && (
+          <a className="gs-link" href={previewUrl} target="_blank" rel="noopener noreferrer">{t('a2ui.solution.preview')}<IconExternal size={12} /></a>
+        )}
         {tradeoffs.length > 0 && <>
           <p className="gs-label">{t('a2ui.solution.tradeoffs')}</p>
           <ul className="gs-tradeoffs">{tradeoffs.map((tradeoff, at) => <li key={at}>{tradeoff}</li>)}</ul>
         </>}
-        <DiscussItem next={item.title} />
-        {ctx.writable && id !== null && <div className="gs-actions-row">
-          {/* One step at a time: a proposal is chosen first, and the build then starts from the chosen one. */}
-          {selected
-            ? <button type="button" className="primary" disabled={ctx.busy} data-action="start_build" onClick={() => ctx.run('start_build', { solutionId: id })}>
-              {t('a2ui.solution.startBuild')}
-            </button>
-            : <button type="button" className="ghost" disabled={ctx.busy} data-action="select_solution" onClick={() => ctx.run('select_solution', { solutionId: id })}>
-              {t('a2ui.solution.choose')}
-            </button>}
-        </div>}
+        <div className="gs-solution-foot">
+          <DiscussItem next={item.title} />
+          {ctx.writable && id !== null && <div className="gs-actions-row">
+            {/* One step at a time: a proposal is chosen first, and the build then starts from the chosen one. */}
+            {selected
+              ? <button type="button" className="primary" disabled={ctx.busy} data-action="start_build" onClick={() => ctx.run('start_build', { solutionId: id })}>
+                {t('a2ui.solution.startBuild')}
+              </button>
+              : <button type="button" className="ghost" disabled={ctx.busy} data-action="select_solution" onClick={() => ctx.run('select_solution', { solutionId: id })}>
+                {t('a2ui.solution.choose')}
+              </button>}
+          </div>}
+        </div>
       </article>;
     })}</div> : <Empty>{t('a2ui.solution.empty')}</Empty>}
   </section>;
@@ -551,7 +569,7 @@ function VisualPane({ side, title, tag, shade, rows, cta, image }: {
 }
 
 function VisualBeforeAfter({ component, resolve }: NodeProps<A2UIVisualBeforeAfter>) {
-  const title = text(resolve(component.title)) ?? t('a2ui.visual.title');
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.visual.title');
   const data = resolve(component.data);
   if (!isRecord(data)) return <section className="gs-card"><h3 className="gs-title">{title}</h3><Empty>{t('a2ui.visual.empty')}</Empty></section>;
   const rows = (value: unknown): string[][] => (Array.isArray(value) ? value.map(strings) : []);
@@ -581,12 +599,19 @@ function DiffPreview({ component, resolve }: NodeProps<A2UIDiffPreview>) {
   const test = oneOf(pr.testStatus, ['passed', 'failed', 'untested'] as const);
   const TestIcon = test === 'passed' ? IconCheckCircle : test === 'failed' ? IconXCircle : null;
   const number = numeric(pr.number);
+  const rawStats = text(pr.stats);
+  const statsMatch = rawStats ? /^(\d+)\s+files\s*·\s*\+(\d+)\s*\/\s*-(\d+)(\s*·\s*local branch)?$/.exec(rawStats) : null;
+  const stats = statsMatch
+    ? (lines.length === 0 && statsMatch[1] === '0' && statsMatch[2] === '0' && statsMatch[3] === '0'
+      ? (statsMatch[4] ? t('a2ui.pr.localBranch') : null)
+      : t('a2ui.pr.stats', Number(statsMatch[1]), Number(statsMatch[2]), Number(statsMatch[3])) + (statsMatch[4] ? ` · ${t('a2ui.pr.localBranch')}` : ''))
+    : rawStats;
   const shown = expanded ? lines : lines.slice(0, DIFF_ROWS);
   return <section className="gs-card gs-diff">
     <div className="gs-card-head">
       <h3 className="gs-title"><IconPullRequest size={15} /><span>{number !== null ? `#${number}` : ''}</span></h3>
       {branch && <code className="gs-pr-branch">{branch}</code>}
-      {text(pr.stats) && <span className="gs-meta">{pr.stats}</span>}
+      {stats && <span className="gs-meta">{stats}</span>}
       {test && <Chip tone={test === 'passed' ? 'positive' : test === 'failed' ? 'danger' : 'neutral'} icon={TestIcon ? <TestIcon size={12} /> : undefined}>
         {t(`a2ui.pr.testStatus.${test}`)}
       </Chip>}
@@ -603,12 +628,12 @@ function DiffPreview({ component, resolve }: NodeProps<A2UIDiffPreview>) {
       {lines.length > DIFF_ROWS && !expanded && <button type="button" className="ghost gs-show-all" onClick={() => setExpanded(true)}>
         {t('a2ui.pr.showAll', lines.length)}
       </button>}
-    </> : <Empty>{t('a2ui.pr.empty')}</Empty>}
+    </> : <Empty>{t('a2ui.pr.noDiff')}</Empty>}
   </section>;
 }
 
 function Checklist({ component, resolve, ctx, footer }: NodeProps<A2UIChecklist> & { footer?: ReactNode }) {
-  const title = text(resolve(component.title)) ?? t('a2ui.checklist.title');
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.checklist.title');
   const actions = useContext(GoalItemActions);
   const items = records<GoalSurfaceChecklistItem>(resolve(component.items));
   const tasks = ctx.detail ? [...ctx.detail.userTodos.items, ...ctx.detail.agentTodos.items] : [];
@@ -626,7 +651,8 @@ function Checklist({ component, resolve, ctx, footer }: NodeProps<A2UIChecklist>
       const raw = item.text ?? '';
       const todo = tasks.find(row => (id === row.id || id === 'todo-' + row.id) && row.text === raw);
       const result = todo?.evidence || todo?.note;
-      const label = goalDisplayTitle(raw);
+      const localized = !todo ? (localizeSynthesizedText(raw) ?? raw) : raw;
+      const label = goalDisplayTitle(localized);
       const compact = !done && items.length === 1 && (isRedundantGoalSummary(goal, label)
         || isRedundantGoalSummary(goalDisplayTitle(ctx.data.goal.title), label));
       const headline = done && result ? goalDisplayTitle(result) : compact ? t('loopx.home.current') : label;
@@ -657,7 +683,7 @@ function Checklist({ component, resolve, ctx, footer }: NodeProps<A2UIChecklist>
 }
 
 function DataTable({ component, resolve }: NodeProps<A2UIDataTable>) {
-  const title = text(resolve(component.title)) ?? t('a2ui.table.title');
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.table.title');
   const table = resolve(component.table);
   const headers = isRecord(table) ? strings(table.headers) : [];
   const rows = isRecord(table) ? records<GoalSurfaceTableRow>(table.rows) : [];
@@ -681,7 +707,7 @@ const HYPOTHESIS: Record<'supported' | 'testing' | 'refuted', { tone: Tone; icon
 };
 
 function HypothesisTree({ component, resolve }: NodeProps<A2UIHypothesisTree>) {
-  const title = text(resolve(component.title)) ?? t('a2ui.hypothesis.title');
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.hypothesis.title');
   const items = records<GoalSurfaceHypothesis>(resolve(component.items));
   return <section className="gs-card">
     <div className="gs-card-head"><h3 className="gs-title">{title}</h3></div>
@@ -707,7 +733,7 @@ const MEMORY: Record<'improved' | 'neutral' | 'regressed' | 'inconclusive', { to
 };
 
 function MemoryList({ component, resolve }: NodeProps<A2UIMemoryList>) {
-  const title = text(resolve(component.title)) ?? t('a2ui.memory.title');
+  const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.memory.title');
   const items = records<GoalSurfaceMemoryEntry>(resolve(component.items));
   return <section className="gs-card">
     <div className="gs-card-head"><h3 className="gs-title">{title}</h3></div>
@@ -727,21 +753,21 @@ function MemoryList({ component, resolve }: NodeProps<A2UIMemoryList>) {
 }
 
 function ActionBar({ component, resolve, ctx }: NodeProps<A2UIActionBar>) {
-  const hint = text(resolve(component.hint));
+  const hint = localizeSynthesizedText(text(resolve(component.hint)));
   // Where the hub takes no action there is nothing to press: the bar is left out altogether.
   const actions = component.actions?.filter(action => action.actionId !== 'regenerate_surface');
   if (!ctx.writable || !actions?.length) return null;
   return <div className="gs-actionbar">
     {hint && <p className="gs-actions-hint">{hint}</p>}
     <div className="gs-actions-row">{actions.map((action, index) => {
-      const label = text(resolve(action.label)) ?? t(ACTION_LABELS[action.actionId]);
+      const label = localizeSynthesizedText(text(resolve(action.label))) ?? t(ACTION_LABELS[action.actionId]);
       const working = ctx.busyAction === action.actionId;
       // `positive` is the daemon's word for the filled button.
       return <button type="button" key={index} className={action.style === 'primary' || action.style === 'positive' ? 'primary' : 'ghost'} disabled={ctx.busy}
         data-action={action.actionId} aria-busy={working || undefined} onClick={() => ctx.run(action.actionId, action.payload)}>
         {working ? t('a2ui.action.working') : label}
       </button>;
-    })}<DiscussItem next={hint ?? text(resolve(actions[0].label)) ?? t(ACTION_LABELS[actions[0].actionId])} /></div>
+    })}<DiscussItem next={hint ?? localizeSynthesizedText(text(resolve(actions[0].label))) ?? t(ACTION_LABELS[actions[0].actionId])} /></div>
   </div>;
 }
 
@@ -775,7 +801,7 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     // The default overview already includes the native checks.
     case 'DeliveryChecks':
       return ctx.editorial ? null : <DeliveryChecks data={ctx.data} detail={ctx.detail}
-        hasAcceptanceTree={Boolean(ctx.data.acceptanceTree)} />;
+        hasAcceptanceTree={Boolean(ctx.data.acceptanceTree)} onOpenAcceptance={ctx.onOpenAcceptance} />;
     case 'AcceptanceTreeCard': {
       if (ctx.editorial) return null;
       const tree = resolve<GoalSurfaceDataModel['acceptanceTree']>(component.tree);
