@@ -14,7 +14,6 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID, TURN_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
@@ -22,11 +21,7 @@ from test_quota_settlement_cli import (
     _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="refresh-settle-turn-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path) -> tuple[int, str]:

@@ -9,13 +9,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import test_quota_authority_settlement_journey as journey
 import test_quota_settlement_cli as cli
-from canonical_authority_fixture import managed_module_sqlite_runtime
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="local-peer-delivery-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

@@ -28,16 +28,10 @@ from loopx.hosts.oar_client import OarHostError
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, configure_native_goal_check
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "managed-turn-oar-agy-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 class _FakeOarClient:

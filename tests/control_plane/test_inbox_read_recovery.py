@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from tests.control_plane.canonical_authority_fixture import (
-    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
@@ -18,11 +17,7 @@ from loopx.control_plane.projects.registry_codec import source_session_registry_
 from loopx.control_plane.effect_runtime import _node_executable
 from loopx.file_lock import exclusive_cross_runtime_file_lock
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="inbox-read-recovery-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize(

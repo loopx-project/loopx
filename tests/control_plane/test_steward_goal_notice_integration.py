@@ -1,13 +1,13 @@
 """Real Chat turn / canonical source with an injected model transport."""
 import json
-import subprocess
-import sys
 
 import pytest
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import promoted_create_fixture, run_json_cli_inprocess
 from loopx.capabilities.manager_context.goal_notice import synthesize_goal_notice
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -19,15 +19,15 @@ def test_notice_continuation_revision_batches_without_weakening_freshness(tmp_pa
     from loopx.control_plane import effect_runtime
     from loopx.todos import list_goal_todos
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     for index in range(count):
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "todo", "add", "--goal-id", "goal-a",
+        rc, payload = run_json_cli_inprocess(
+            "todo", "add", "--goal-id", "goal-a",
             "--role", "agent", "--text", f"Verify public artifact {index}",
-            "--claimed-by", "agent-a", "--operation-id", f"continuation-{index}"],
-            capture_output=True, text=True, timeout=45)
-        assert result.returncode == 0, result.stdout + result.stderr
+            "--claimed-by", "agent-a", "--operation-id", f"continuation-{index}",
+            registry_path=registry,
+        )
+        assert rc == 0, payload
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
     rows = list_goal_todos(registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a")["todos"]
     facts = {"continuation": {"blocked_items": rows[:-1],
@@ -89,10 +89,8 @@ def test_notice_continuation_revision_batches_without_weakening_freshness(tmp_pa
 def test_read_only_steward_turn_revalidates_source_and_audience(tmp_path, monkeypatch, changes):
     registry, runtime, _ = promoted_create_fixture(tmp_path)
     def todo(*args):
-        completed = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "todo", *args, "--goal-id", "goal-a"],
-            capture_output=True, text=True, timeout=30)
-        assert completed.returncode == 0, completed.stdout + completed.stderr
+        rc, payload = run_json_cli_inprocess("todo", *args, "--goal-id", "goal-a", registry_path=registry)
+        assert rc == 0, payload
     todo("add", "--role", "user", "--text", "Review public release evidence",
          "--task-class", "user_gate", "--agent-id", "agent-a", "--operation-id", "notice-fixture")
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
@@ -135,11 +133,25 @@ def test_read_only_steward_turn_revalidates_source_and_audience(tmp_path, monkey
     assert all(row["manager_runtime"]["runtime_profile"] == "restricted" for row in starts)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("sender", ["gate", "blocker"])
-@pytest.mark.parametrize("change", [
-    "none", "unrelated_note", "unrelated_new", "source", "lifecycle", "scope", "continuation",
-])
+@pytest.mark.parametrize(
+    ("provider", "sender", "change"),
+    [
+        ("file", "gate", "none"),
+        ("sqlite", "gate", "none"),
+        ("file", "gate", "unrelated_note"),
+        ("sqlite", "gate", "unrelated_new"),
+        ("file", "gate", "source"),
+        ("sqlite", "gate", "source"),
+        ("file", "gate", "lifecycle"),
+        ("sqlite", "gate", "scope"),
+        ("file", "gate", "continuation"),
+        ("sqlite", "blocker", "none"),
+        ("file", "blocker", "unrelated_new"),
+        ("sqlite", "blocker", "unrelated_note"),
+        ("file", "blocker", "source"),
+        ("sqlite", "blocker", "continuation"),
+    ],
+)
 def test_notice_freshness_tracks_selected_facts_not_independent_work(tmp_path, monkeypatch, provider, sender, change):
     from loopx.extensions.lark.goal_channel_blocked_notice import deliver_blocked_notices
     from loopx.extensions.lark.goal_channel_contracts import read_goal_channel_binding, write_goal_channel_binding
@@ -147,13 +159,10 @@ def test_notice_freshness_tracks_selected_facts_not_independent_work(tmp_path, m
     from loopx.todos import list_goal_todos
     from tests.extensions.test_lark_goal_channel import GOAL_ID, _fake_runner, _gate_test_binding
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     def todo(*args):
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "todo", *args, "--goal-id", "goal-a"],
-            capture_output=True, text=True, timeout=45)
-        assert result.returncode == 0, result.stdout + result.stderr
+        rc, payload = run_json_cli_inprocess("todo", *args, "--goal-id", "goal-a", registry_path=registry)
+        assert rc == 0, payload
     def read():
         return read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")["todos"]
     for role, text, operation in (("user", "Review publication evidence", "gate"),

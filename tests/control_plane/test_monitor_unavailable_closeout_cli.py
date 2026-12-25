@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
+from canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -32,8 +34,6 @@ def test_unavailable_monitor_closes_original_turn_without_observation_or_debit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     provider: str, scenario: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(
         tmp_path, required_capability="network" if scenario == "capability_restore" else None,
         claimed=False,  # The replacement below authors the Monitor's claim.

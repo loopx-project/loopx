@@ -3,17 +3,12 @@ from dataclasses import replace
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from test_native_monitor_poll import _canonical, GOAL_ID, AGENT_ID
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos.update_intent import MonitorPollObservation
 from loopx.todos import update_goal_todo, complete_goal_todo
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="native-monitor-observation-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider,native", [("file", False), ("sqlite", True)])

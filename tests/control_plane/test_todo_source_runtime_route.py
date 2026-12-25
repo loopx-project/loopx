@@ -8,7 +8,6 @@ import pytest
 from canonical_authority_fixture import (
     assert_todo_read_unchanged,
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.chat.manager_details import read_manager_goal_details
 from loopx.contract import check_contract
@@ -35,11 +34,7 @@ def seed(runtime, state, provider, *, prefix="source"):
         build_todo_runtime_shadow_projection(goal_id=GOAL, todos=records, handoff_mode="soft_claim"),
         state_path=state, provider=provider)
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "todo-src-route-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

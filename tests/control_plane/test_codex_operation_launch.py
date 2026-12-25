@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 from loopx.chat.agent import CodexChatAgentSession
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
@@ -21,14 +23,12 @@ from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostG
 from loopx.control_plane.projects.registry_codec import project_registry_transaction
 from loopx.control_plane.turn_driver import codex_operation_host
 from loopx.global_registry import sync_project_registry_to_global
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_codex_operation_host import FAKE_SERVER
 from tests.test_loopx_turn_codex_cli import _fake_codex, _request, _session_files
 from tests.test_loopx_turn_driver import _write_live_fixture
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     native, turns = tmp_path / "native-starts", tmp_path / "native-turns"
     executable = tmp_path / "fake-codex-operation"

@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -29,11 +28,7 @@ from loopx.control_plane.work_items.replan_context_codec import (
 
 BODY = "[P1] " + "Retain the original requirements and verify the result. " * 24 + "TAIL: preserve cancellation."
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="settlement-input-discovery-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _initialize_authority(

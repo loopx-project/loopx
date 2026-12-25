@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 from loopx.control_plane.coordination.local_authority import (
     CanonicalAuthorityRequired,
     LocalCoordinationAuthorityUnavailable,
@@ -29,11 +29,7 @@ from loopx.control_plane.scheduler.monitor_poll_writeback import (
 from loopx.control_plane.testing.canary_harness import read_run_index, write_fixture_registry
 from monitor_poll_canonical_fixture import _cli, _poll_events
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-poll-recovery-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 GOAL = "synthetic-monitor-recovery"

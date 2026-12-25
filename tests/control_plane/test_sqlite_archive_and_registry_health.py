@@ -9,7 +9,6 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx import status as status_module
 from loopx.control_plane.coordination.local_authority import (
@@ -39,11 +38,7 @@ from loopx.global_registry import (
 )
 from loopx.paths import global_registry_path
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "sqlite-archive-registry-health-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def test_sqlite_bounded_active_view_projection_omits_archive_and_large_inline_fields() -> None:

@@ -11,7 +11,6 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -29,11 +28,7 @@ from loopx.control_plane.coordination.local_authority import (
 )
 from loopx.todos import add_goal_todo, complete_goal_todo, update_goal_todo
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-update-dispatch-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize(

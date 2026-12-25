@@ -13,17 +13,13 @@ import pytest
 from loopx.control_plane.effect_runtime import effect_runtime_result
 
 from tests.control_plane.canonical_authority_fixture import (
-    assert_todo_read_unchanged, initialize_canonical_authority, managed_module_sqlite_runtime,
+    assert_todo_read_unchanged, initialize_canonical_authority,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.coordination_state_contract import TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION, TODO_DOMAIN_RECORD_FIELDS
 from loopx.control_plane.coordination.local_authority_shadow_projection import canonical_bytes
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="sqlite-authority-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def test_sqlite_cli_reopens_updates_and_recovers_missing_markdown(tmp_path):

@@ -14,7 +14,6 @@ from datetime import datetime
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.coordination_state_contract import (
@@ -28,12 +27,7 @@ from loopx.control_plane.turn_driver.host_process_transport import (
 from loopx.control_plane.work_items.task_lease import acquire_task_lease
 from tests.control_plane.host_process_fixture import COUNTER_PROCESS_SOURCE
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "leased-host-process-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 # Give setup and process ownership checks a full minute. Deadline tests

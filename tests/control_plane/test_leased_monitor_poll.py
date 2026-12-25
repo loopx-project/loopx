@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime, run_json_cli_inprocess
+from canonical_authority_fixture import run_json_cli_inprocess
 from test_native_monitor_poll import _canonical
 from test_monitor_followthrough_contract import GOAL_ID, AGENT_ID, _write_fixture
 from loopx.control_plane.coordination.local_authority import (
@@ -20,12 +20,7 @@ from loopx.control_plane.quota.error_codes import QuotaCommandValidationError
 from loopx.control_plane.quota.monitor_poll_lease_transport import current_monitor_lease_proof
 from loopx.control_plane.scheduler.monitor_poll_writeback import write_monitor_poll_todo_state
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "leased-monitor-poll-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def run_json_cli_result(
