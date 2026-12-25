@@ -35,15 +35,22 @@ const surfaceReader: TreeReader = {
   },
 };
 
+function parseGoalScopedTree(goalId: string, candidate: unknown): AcceptanceTreeView | null {
+  if (!record(candidate)) return null;
+  if (candidate.goal_id != null && candidate.goal_id !== goalId) return null;
+  return parseAcceptanceTree(candidate, surfaceReader);
+}
+
 export function projectSurfaceTrees(goalId: string, detail: Record<string, unknown>) {
   const observation = record(detail.acceptance) && (!detail.acceptance.goal_id || detail.acceptance.goal_id === goalId)
     ? detail.acceptance : undefined;
   const contract = detail.goal_acceptance_contract;
   const fallback = observation?.goal_acceptance_contract;
-  const tree = (record(contract) ? contract.acceptance_tree : undefined)
-    ?? (record(fallback) ? fallback.acceptance_tree : undefined);
-  const acceptanceTree = record(tree) && (tree.goal_id == null || tree.goal_id === goalId)
-    ? parseAcceptanceTree(tree, surfaceReader) : null;
+  const primaryTree = parseGoalScopedTree(goalId, record(contract) ? contract.acceptance_tree : undefined);
+  const fallbackTree = parseGoalScopedTree(goalId, record(fallback) ? fallback.acceptance_tree : undefined);
+  const acceptanceTree = primaryTree && fallbackTree
+    ? (fallbackTree.revision > primaryTree.revision ? fallbackTree : primaryTree)
+    : (primaryTree ?? fallbackTree);
   const mountedVerifyTree = parseMountedVerifyTree(detail.mounted_verify_tree, surfaceReader);
   const guards = surfaceReader.list(observation?.guards ?? detail.guards).filter(record).map(row => ({
     reason: progressText(row.reason, 240), evidenceRequired: progressText(row.evidence_required, 240),
