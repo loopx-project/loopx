@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  qualifyDomainPackExecution,
+  validateDomainPackManifest,
+} from "../../loopx/control_plane/domain_pack/manifest.ts";
+import {
+  STANDARD_LOOP_PACK_CATALOG_SCHEMA_VERSION,
+  STANDARD_LOOP_PACK_SCAFFOLD_SCHEMA_VERSION,
+  listStandardLoopPacks,
+  planStandardLoopPackScaffold,
+  showStandardLoopPack,
+} from "../../loopx/control_plane/domain_pack/standard_packs.ts";
+
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+);
+
+test("listStandardLoopPacks returns three validated, neutral, non-escalating packs", () => {
+  const catalog = listStandardLoopPacks();
+  assert.equal(catalog.ok, true);
+  assert.equal(catalog.schema_version, STANDARD_LOOP_PACK_CATALOG_SCHEMA_VERSION);
+  assert.equal(catalog.pack_count, 3);
+  assert.equal(catalog.neutral, true);
+  assert.equal(catalog.grants_goal_authority, false);
+  assert.equal(catalog.grants_merge_authority, false);
+
+  const slugs = catalog.packs.map((entry) => entry.slug);
+  assert.deepEqual(slugs, [
+    "issue-fix",
+    "exact-head-pr-review",
+    "long-horizon-ablation",
+  ]);
+
+  const seenPackIds = new Set<string>();
+  const seenCapabilities = new Set<string>();
+
+  for (const entry of catalog.packs) {
+    assert.equal(seenPackIds.has(entry.pack_id), false);
+    seenPackIds.add(entry.pack_id);
+    assert.match(entry.manifest_digest, /^[0-9a-f]{64}$/);
+    assert.equal(entry.manifest.authority_policy.grants_goal_authority, false);
+    assert.equal(entry.manifest.authority_policy.grants_merge_authority, false);
+    assert.equal(
+      JSON.stringify(entry).toLowerCase().includes("lark"),
+      false,
+      `standard pack ${entry.slug} must not depend on or reference Lark`,
+    );
+
+    const smokePath = path.join(REPO_ROOT, entry.smoke_relpath);
+    assert.equal(
+      fs.existsSync(smokePath),
+      true,
+      `missing bundled smoke for ${entry.slug}: ${entry.smoke_relpath}`,
+    );
+
+    const capabilityIds: string[] = [];
+    for (const cap of entry.manifest.capabilities) {
+      assert.equal(seenCapabilities.has(cap.capability_id), false);
+      seenCapabilities.add(cap.capability_id);
+      capabilityIds.push(cap.capability_id);
+      assert.equal(
+        fs.existsSync(path.join(REPO_ROOT, cap.entrypoint)),
+        true,
+        `missing declared entrypoint ${cap.entrypoint}`,
+      );
+    }
+
+    const receipt = qualifyDomainPackExecution({
+      manifest: entry.manifest,
+      env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+      byoc_guard: {
+        ready: true,
+        reason: "loopback_only",
+        telemetry_suppressed: true,
+      },
+      mounted_verify_tree_packs: [],
+      available_capabilities: capabilityIds,
+    });
+    assert.equal(receipt.qualified, true, JSON.stringify(receipt.violations));
+  }
+});
+
+test("showStandardLoopPack resolves known slugs and fails closed on unknown slugs", () => {
+  const found = showStandardLoopPack("exact-head-pr-review");
+  assert.equal(found.ok, true);
+  assert.equal(found.pack?.pack_id, "standard.exact_head_pr_review");
+
+  const missing = showStandardLoopPack("nonexistent-pack");
+  assert.equal(missing.ok, false);
+  assert.deepEqual(missing.available_slugs, [
+    "issue-fix",
+    "exact-head-pr-review",
+    "long-horizon-ablation",
+  ]);
+});
+
+test("planStandardLoopPackScaffold produces validated neutral files and rejects invalid overrides", () => {
+  const planned = planStandardLoopPackScaffold({
+    template: "long-horizon-ablation",
+    pack_id: "community.ablation.demo",
+    title: "Community Ablation Demo Pack",
+    pack_version: "1.2.3",
+  });
+  assert.equal(planned.ok, true);
+  assert.equal(planned.schema_version, STANDARD_LOOP_PACK_SCAFFOLD_SCHEMA_VERSION);
+  assert.equal(planned.pack_id, "community.ablation.demo");
+  assert.equal(planned.pack_version, "1.2.3");
+  assert.equal(planned.neutral, true);
+  assert.equal(planned.grants_goal_authority, false);
+  assert.equal(planned.grants_merge_authority, false);
+  assert.ok(planned.files);
+  assert.equal(typeof planned.files["manifest.json"], "string");
+  assert.equal(typeof planned.files["README.md"], "string");
+  assert.equal(planned.files["README.md"].toLowerCase().includes("lark"), false);
+  assert.equal(planned.files["README.md"].includes("24.21.0"), true);
+
+  const reparsed = JSON.parse(planned.files["manifest.json"]);
+  const validated = validateDomainPackManifest(reparsed);
+  assert.equal(validated.ok, true);
+  assert.equal(validated.manifest_digest, planned.manifest_digest);
+
+  const badVersion = planStandardLoopPackScaffold({
+    template: "issue-fix",
+    pack_version: "not-semver",
+  });
+  assert.equal(badVersion.ok, false);
+  assert.ok((badVersion.violations?.length ?? 0) > 0);
+
+  const badTemplate = planStandardLoopPackScaffold({
+    template: "unknown",
+  });
+  assert.equal(badTemplate.ok, false);
+});

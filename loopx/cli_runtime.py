@@ -67,7 +67,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
     "todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
     "bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack", "agent-onboard",
     "register-agent", "bind-agent-thread",
-    "authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
+    "authority-archive", "remote-authority", "coordination-shadow", "domain-pack", "extension", "slash-commands", "workflow-skills",
     "manager-inbox", "lark-inbox",
     "agent-context", "agent-directory", "agent-capabilities",
     "handoff", "handoff-mode", "automation-cadence",
@@ -709,6 +709,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .cli_commands.coordination_shadow import register_coordination_shadow_command
 
         register_coordination_shadow_command(subparsers, add_subcommand_format)
+    elif command == "domain-pack":
+        from .cli_commands.domain_pack import register_domain_pack_commands
+
+        register_domain_pack_commands(subparsers, add_subcommand_format)
     elif command == "extension":
         from .cli_commands.extension import register_extension_commands
 
@@ -1015,6 +1019,12 @@ def _dispatch_common_command(
         return handle_coordination_shadow_command(
             args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
             output_format=output_format, print_payload=print_payload,
+        )
+    if args.command == "domain-pack":
+        from .cli_commands.domain_pack import handle_domain_pack_command
+
+        return handle_domain_pack_command(
+            args, output_format=output_format, print_payload=print_payload,
         )
     if args.command == "extension":
         from .cli_commands.extension import handle_extension_command

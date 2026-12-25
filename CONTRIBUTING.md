@@ -56,6 +56,38 @@ large or behavior-changing work whose outcome is not yet agreed.
 
 Small docs typo fixes and obviously safe cleanups can go straight to a PR.
 
+### 5-Minute Neutral Quickstart (Standard Loop Packs)
+
+You can inspect, scaffold, validate, and run LoopX's three neutral Standard Loop
+Packs directly on the microkernel with zero Lark, chat-bot, or cloud-credential
+setup (requires Python 3.11+, `uv`, and Node.js 24 LTS `>=24.21.0`):
+
+```bash
+uv sync --extra test
+
+# 1. List and inspect the three neutral Standard Loop Packs
+uv run --extra test loopx domain-pack list
+uv run --extra test loopx domain-pack show issue-fix
+
+# 2. Preview and scaffold a starter pack (dry-run by default; add --execute to write)
+uv run --extra test loopx domain-pack init issue-fix --destination /tmp/my-issue-pack --execute
+
+# 3. Validate and preview-qualify the manifest via TypeScript manifest.ts
+uv run --extra test loopx domain-pack validate --manifest /tmp/my-issue-pack/manifest.json --format json
+uv run --extra test loopx domain-pack qualify --manifest /tmp/my-issue-pack/manifest.json --offline-preview --format json
+
+# 4. Run each pack's bundled offline verification smoke locally
+uv run --extra test python examples/issue-fix-acceptance-loop-smoke.py
+uv run --extra test python examples/pr-review-command-smoke.py
+uv run --extra test python examples/ml-experiment-domain-pack-smoke.py
+```
+
+All three standard packs (`issue-fix`, `exact-head-pr-review`, and
+`long-horizon-ablation`) enforce `grants_goal_authority: false` and
+`grants_merge_authority: false`, keep optional private VerifyTree packs
+degradable for external contributors, and never require Lark or external chat
+extensions.
+
 ### Check New Semantic Vocabulary While Developing
 
 If a change adds or extends an Enum, `Literal`, named closed set, TypeScript
