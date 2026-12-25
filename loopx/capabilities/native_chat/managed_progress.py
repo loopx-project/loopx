@@ -578,6 +578,6 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.
-            from .steward_monitor_pump import wake_managed_continuation
+            from .managed_session_scheduler import wake_managed_continuation
             wake_managed_continuation(controller, sid, turn, recovered=result)
         return True

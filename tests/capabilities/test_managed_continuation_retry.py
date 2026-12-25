@@ -13,7 +13,7 @@ import pytest
 from loopx import codex_app_thread_activity
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
 from loopx.capabilities.native_chat.managed_session_poll import launching_resources
-from loopx.capabilities.native_chat import steward_monitor_pump as pump
+from loopx.capabilities.native_chat import managed_session_scheduler as pump
 from loopx.hosts.codex_rollout_file import codex_thread_idle_during
 
 

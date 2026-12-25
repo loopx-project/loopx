@@ -1361,6 +1361,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
 ) -> None:
     import logging
     from loopx.capabilities.native_chat import (
+        managed_session_scheduler,
         session_calendar_tasks as cal_mod,
         steward_managed_mode as managed_mod,
         steward_reports as reports_mod,
@@ -1438,19 +1439,18 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
             return {"turn_id": f"turn-{todo_id}", "status": "queued"}, True
 
     monkeypatch.setattr(StewardMonitor, "todos", fake_todos)
-    monkeypatch.setattr(steward_monitor_pump, "native_agent_todos", fake_todos)
+    monkeypatch.setattr(managed_session_scheduler, "native_agent_todos", fake_todos)
     monkeypatch.setattr(StewardMonitor, "due_monitors", lambda _self, _actor, *, todos=None: [due_fail, due_ok])
     monkeypatch.setattr(StewardMonitor, "runnable_advancement_todos", lambda _self, _actor, *, todos=None: [])
     monkeypatch.setattr(turn_mod, "StewardTurnHost", FakeHost)
 
-    monkeypatch.setattr(
-        steward_monitor_pump,
-        "native_goal_periodic_report_config",
-        lambda _ctrl, gid: (
-            {"enabled": True, "profile_preset": "weekly-progress", "route_ref": f"managed-session:{s_managed['session_id']}"}
-            if gid == "goal-managed-1" else {}
-        ),
-    )
+    def report_cfg_stub(_ctrl: object, gid: str) -> dict[str, object]:
+        if gid == "goal-managed-1":
+            return {"enabled": True, "profile_preset": "weekly-progress", "route_ref": f"managed-session:{s_managed['session_id']}"}
+        return {}
+
+    monkeypatch.setattr(steward_monitor_pump, "native_goal_periodic_report_config", report_cfg_stub)
+    monkeypatch.setattr(managed_session_scheduler, "native_goal_periodic_report_config", report_cfg_stub)
 
     class FakeManagedTurn:
         def __init__(self, _ctrl: object) -> None:
@@ -1475,7 +1475,7 @@ def test_steward_pump_monitor_outer_and_managed_session_backoff(
     monkeypatch.setattr(managed_mod, "ManagedSessionTurn", FakeManagedTurn)
     monkeypatch.setattr(reports_mod, "ManagedSessionReports", FakeManagedReports)
     monkeypatch.setattr(cal_mod, "SessionCalendarTasks", FakeManagedReports)
-    monkeypatch.setattr(steward_monitor_pump, "monitor_todo_is_due", lambda _todo: False)
+    monkeypatch.setattr(managed_session_scheduler, "monitor_todo_is_due", lambda _todo: False)
 
     caplog.set_level(logging.WARNING, logger=steward_monitor_pump.__name__)
     out = steward_monitor_pump.pump_steward_monitors(_as_controller(controller))
@@ -1511,6 +1511,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
 ) -> None:
     import logging
     from loopx.capabilities.native_chat import (
+        managed_session_scheduler,
         steward_managed_mode as managed_mod,
         steward_reports as reports_mod,
     )
@@ -1533,7 +1534,7 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
     controller.store = store
 
     monkeypatch.setattr(
-        steward_monitor_pump,
+        managed_session_scheduler,
         "native_goal_periodic_report_config",
         lambda _ctrl, _gid: {
             "enabled": True,
@@ -1547,8 +1548,8 @@ def test_managed_session_watch_failure_does_not_starve_report_and_witness_recove
         "target_key": f"managed-session-watch.{s_managed['session_id']}",
         "next_due_at": "2020-01-01T00:00:00Z",
     }
-    monkeypatch.setattr(steward_monitor_pump, "native_agent_todos", lambda _self, _actor: [watch_todo])
-    monkeypatch.setattr(steward_monitor_pump, "monitor_todo_is_due", lambda _todo: True)
+    monkeypatch.setattr(managed_session_scheduler, "native_agent_todos", lambda _self, _actor: [watch_todo])
+    monkeypatch.setattr(managed_session_scheduler, "monitor_todo_is_due", lambda _todo: True)
 
     watch_calls: list[float] = []
     report_calls: list[float] = []

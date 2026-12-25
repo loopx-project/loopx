@@ -1125,7 +1125,7 @@ def task_stop_observation(
         return stopped_turn_observation(controller, actor, turn, execution)
     proof = _journal_observation(controller, actor, turn, execution)
     if proof:
-        from .steward_monitor_pump import _DEFAULT_POLL_INTERVAL_SECONDS
+        from .managed_session_scheduler import DEFAULT_MANAGED_POLL_INTERVAL_SECONDS as _DEFAULT_POLL_INTERVAL_SECONDS
 
         # Historical windows never need another scan of the ingress ledger.
         if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):

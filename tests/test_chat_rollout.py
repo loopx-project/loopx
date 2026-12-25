@@ -241,7 +241,7 @@ else:
 
 
 def test_managed_poll_defers_only_the_session_still_owned_by_a_peer(ordinary, monkeypatch):
-    from loopx.capabilities.native_chat import steward_monitor_pump as pump
+    from loopx.capabilities.native_chat import managed_session_scheduler as pump
     from loopx.capabilities.native_chat.turn_release import QueueClaimGate
     store, controller, *_ = ordinary
     controller.queue_claims = QueueClaimGate()
