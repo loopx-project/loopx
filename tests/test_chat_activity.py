@@ -519,49 +519,6 @@ def test_oar_activity_steps_decodes_json_string_inputs_summaries_and_progress_ti
     })[0][1]
     assert grep_step["verb"] == "search" and grep_step["title"] == "OarActivitySteps"
     assert grep_step["detail"] == "grep_search OarActivitySteps loopx"
-
-
-def test_oar_invoke_subagent_extracts_safe_conversation_id_without_output_leak() -> None:
-    from loopx.presentation.codex_activity import OarActivitySteps
-
-    now = 100.0
-    activity = OarActivitySteps(protected_paths=["/work/project"], clock=lambda: now)
-    child_id = "22222222-2222-4222-8222-222222222202"
-
-    activity.consume({
-        "kind": "tool_call_started",
-        "callId": "call_sub_1",
-        "toolName": "invoke_subagent",
-        "input": json.dumps({"Role": "Codebase Researcher", "TypeName": "research", "Prompt": "SECRET_PROMPT_BODY"}),
-    })
-    ended = activity.consume({
-        "kind": "tool_call_ended",
-        "callId": "call_sub_1",
-        "toolName": "invoke_subagent",
-        "result": "ok",
-        "output": (
-            f"Created At: 2026-12-25T15:00:00Z\nCompleted At: 2026-12-25T15:00:01Z\n"
-            f"Created the following subagent:\n{{\n  \"conversationId\": \"{child_id}\",\n  \"secret\": \"SECRET_OUTPUT_BODY\"\n}}\n"
-            "The subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response."
-        ),
-    })
-    step = ended[-1][1]
-    assert f"ConversationId: {child_id}" in step.get("detail", "")
-    assert "SECRET_PROMPT_BODY" not in json.dumps(step)
-    assert "SECRET_OUTPUT_BODY" not in json.dumps(step)
-
-    # Ordinary tools must never extract conversationId from tool output.
-    activity.consume({"kind": "tool_call_started", "callId": "call_other_1", "toolName": "custom_tool", "input": {"Role": "X"}})
-    other_end = activity.consume({
-        "kind": "tool_call_ended",
-        "callId": "call_other_1",
-        "toolName": "custom_tool",
-        "result": "ok",
-        "output": f"conversationId: {child_id}\n",
-    })
-    other_step = other_end[-1][1]
-    assert "ConversationId:" not in other_step.get("detail", "")
-    assert child_id not in json.dumps(other_step)
     activity.consume({"kind": "tool_call_ended", "callId": "acp-grep-1", "result": "ok"})
 
     activity.consume({
@@ -627,6 +584,65 @@ def test_oar_invoke_subagent_extracts_safe_conversation_id_without_output_leak()
     serialized_tool = json.dumps(tool_step)
     for forbidden in ("PRIVATE_SUBAGENT_PROMPT", "raw-api-key-value", "raw-access-token", "raw-password"):
         assert forbidden not in serialized_tool
+
+
+def test_oar_invoke_subagent_extracts_safe_conversation_id_without_output_leak() -> None:
+    from loopx.presentation.codex_activity import OarActivitySteps
+
+    now = 100.0
+    activity = OarActivitySteps(protected_paths=["/work/project"], clock=lambda: now)
+    child_id = "22222222-2222-4222-8222-222222222202"
+    ns_child_id = "33333333-3333-4333-8333-333333333303"
+
+    activity.consume({
+        "kind": "tool_call_started",
+        "callId": "call_sub_1",
+        "toolName": "invoke_subagent",
+        "input": json.dumps({"Role": "Codebase Researcher", "TypeName": "research", "Prompt": "SECRET_PROMPT_BODY"}),
+    })
+    ended = activity.consume({
+        "kind": "tool_call_ended",
+        "callId": "call_sub_1",
+        "toolName": "invoke_subagent",
+        "result": "ok",
+        "output": (
+            f"Created At: 2026-12-25T15:00:00Z\nCompleted At: 2026-12-25T15:00:01Z\n"
+            f"Created the following subagent:\n{{\n  \"conversationId\": \"{child_id}\",\n  \"secret\": \"SECRET_OUTPUT_BODY\"\n}}\n"
+            "The subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response."
+        ),
+    })
+    step = ended[-1][1]
+    assert f"ConversationId: {child_id}" in step.get("detail", "")
+    assert "SECRET_PROMPT_BODY" not in json.dumps(step)
+    assert "SECRET_OUTPUT_BODY" not in json.dumps(step)
+
+    # Namespaced subagent tool names (e.g. default_api:invoke_subagent, ns/invoke_subagent) match too.
+    for idx, namespaced in enumerate(("default_api:invoke_subagent", "ns/invoke_subagent")):
+        cid = f"call_ns_{idx}"
+        activity.consume({"kind": "tool_call_started", "callId": cid, "toolName": namespaced, "input": {"Role": "Helper"}})
+        ns_end = activity.consume({
+            "kind": "tool_call_ended",
+            "callId": cid,
+            "toolName": namespaced,
+            "result": "ok",
+            "output": json.dumps({"conversationId": ns_child_id, "Prompt": "SECRET_NS_PROMPT"}),
+        })
+        ns_step = ns_end[-1][1]
+        assert f"ConversationId: {ns_child_id}" in ns_step.get("detail", "")
+        assert "SECRET_NS_PROMPT" not in json.dumps(ns_step)
+
+    # Ordinary tools must never extract conversationId from tool output.
+    activity.consume({"kind": "tool_call_started", "callId": "call_other_1", "toolName": "custom_tool", "input": {"Role": "X"}})
+    other_end = activity.consume({
+        "kind": "tool_call_ended",
+        "callId": "call_other_1",
+        "toolName": "custom_tool",
+        "result": "ok",
+        "output": f"conversationId: {child_id}\n",
+    })
+    other_step = other_end[-1][1]
+    assert "ConversationId:" not in other_step.get("detail", "")
+    assert child_id not in json.dumps(other_step)
 
 
 def test_oar_activity_steps_streams_redacted_reasoning_summaries_and_handles_message_boundaries():

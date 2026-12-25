@@ -528,7 +528,9 @@ def _extract_conv_id_value(value: Any, *, depth: int = 0) -> str | None:
 
 
 def _oar_subagent_conversation_id(tool_name: str, event: dict[str, Any]) -> str | None:
-    if tool_name.strip().lower() not in _OAR_SUBAGENT_SPAWN_TOOLS:
+    # Align with TS subagent-tool.ts: strip namespace prefixes (ns/tool or default_api:tool).
+    base_name = tool_name.strip().rsplit("/", 1)[-1].rsplit(":", 1)[-1].lower()
+    if base_name not in _OAR_SUBAGENT_SPAWN_TOOLS:
         return None
     for key in ("output", "result", "response", "content"):
         if key not in event:
