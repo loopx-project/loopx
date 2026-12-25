@@ -566,3 +566,66 @@ def test_latest_advancement_attempt_discovers_precommit_retry_after_midturn_rest
     found_no_index = latest_advancement_attempt(store, actor, op87, {op87: store.load_turn(sid, t_primary.turn["turn_id"])})
     assert found_no_index is not None
     assert found_no_index[0] == retry87
+
+
+def test_resolve_advancement_attempt_id_delegates_primary_action_selection_required_to_recheck(
+    tmp_path: Path,
+) -> None:
+    from loopx.chat.store import ChatSessionStore
+    from loopx.capabilities.native_chat.steward_monitor_turns import (
+        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+        resolve_advancement_attempt_id,
+    )
+
+    store = ChatSessionStore(tmp_path)
+    created = store.create_session(
+        goal_id="g1", agent_id="agy-cli", adapter_kind="oar_runtime",
+        upstream_thread_id="t-pbb", executor_endpoint_id="agy-cli",
+    )
+    sid = created["session_id"]
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "g1", "goal_instance_id": None, "agent_id": "personal-bots-builder",
+        "session_id": sid, "workspace_path": str(tmp_path),
+    }
+    base = "advancement.choice." + "c" * 40
+    t_primary = store.accept_managed_turn(
+        sid, client_turn_id="managed." + base, message="advance",
+        display_message="advance", origin="native_loopx", loopx_execution=True,
+        automatic_continuation=True,
+        loopx_request={"operation": "native_turn", "work_kind": "native_turn", "actor": actor, "turn_instance_id": "managed-session." + base},
+    )
+    store.update_turn(
+        sid, t_primary.turn["turn_id"], status="completed", completed_at="2026-12-25T13:55:43Z",
+        response={"native_loopx": {
+            "ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+            "error_code": "action_selection_required", "selection_required": True,
+            "effects": {"host_invoked": True, "state_written": True, "quota_spent": False, "scheduler_acknowledged": False},
+            "agent_selection": {"host_invoked": True, "todo_id": None},
+        }},
+    )
+    store.update_session(sid, active_turn_id=None)
+
+    seen: list[str] = []
+    # Past precommit cooldown and recheck approves -> advances to .precommit-retry even with state_written=True.
+    now_past = 1798207500.0
+    retry_id = resolve_advancement_attempt_id(
+        store, actor, base, now=now_past, cache={},
+        recheck=lambda token, _turn: (seen.append(token), True)[1],
+    )
+    assert retry_id == base + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    assert seen == [base]
+
+    # When recheck denies -> fails closed (None).
+    assert resolve_advancement_attempt_id(
+        store, actor, base, now=now_past, cache={}, recheck=lambda _token, _turn: False,
+    ) is None
+
+    # Before cooldown elapses -> fails closed without calling recheck.
+    early_calls: list[str] = []
+    now_early = 1798206945.0
+    assert resolve_advancement_attempt_id(
+        store, actor, base, now=now_early, cache={},
+        recheck=lambda token, _turn: (early_calls.append(token), True)[1],
+    ) is None
+    assert early_calls == []

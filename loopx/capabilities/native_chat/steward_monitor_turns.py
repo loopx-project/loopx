@@ -562,6 +562,16 @@ def resolve_advancement_attempt_id(
             pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
         ) == "zero_write"
 
+    def is_selection_required(turn: Mapping[str, object]) -> bool:
+        resp = turn.get("response")
+        nl = resp.get("native_loopx") if isinstance(resp, Mapping) else None
+        return (
+            turn.get("status") == "completed"
+            and not _has_steward_delivery_output(turn)
+            and isinstance(nl, Mapping)
+            and nl.get("error_code") == "action_selection_required"
+        )
+
     existing = _cached_turn_lookup(
         store, actor, base, cache, native_steward_client_id
     )
@@ -577,7 +587,12 @@ def resolve_advancement_attempt_id(
         )
         if existing is None:
             return primary_token
-    if not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
+    if recheck is not None and is_selection_required(existing):
+        # The selector may have saved an observation (state_written=True); let
+        # managed admission decide whether primary -> .precommit-retry is legal.
+        if not _past_precommit_cooldown(existing, now) or not recheck(primary_token, existing):
+            return None
+    elif not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
         return None
     retry_token = primary_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
     retry_existing = _cached_turn_lookup(
@@ -586,9 +601,7 @@ def resolve_advancement_attempt_id(
     if retry_existing is None:
         return retry_token
     deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)
-    response = retry_existing.get("response")
-    result = response.get("native_loopx") if isinstance(response, Mapping) else None
-    if deferred or (isinstance(result, Mapping) and result.get("error_code") == "action_selection_required"):
+    if deferred or is_selection_required(retry_existing):
         retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
         found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
         if found is None:

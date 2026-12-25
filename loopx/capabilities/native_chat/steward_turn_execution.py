@@ -38,28 +38,26 @@ from .steward_turn_context import (
 _INTERNAL_CONTROL_PAYLOAD_MARKERS = (
     "<loopx-review-json>",
     "</loopx-review-json>",
-    "loopx_turn_result_v0",
-    "loopx_chat_agent_response_v0",
-    '"schema_version"',
     '"inbox_actions"',
     '"inbox_read"',
     '"read_token"',
     '"peer_read_tokens"',
     '"acknowledge_command"',
-    '"completed_phases"',
     '"steward_actions"',
-    '"result_kind"',
-    '"turn_key"',
-    '"delivery_batch_scale"',
-    '"vision_unchanged_reason"',
 )
+
+_STEERED_RAW_WAIT_CLASSIFICATIONS = frozenset({
+    "no_typed_host_result",
+    "unsupported_host_result_kind",
+    "missing_host_execution_evidence",
+})
 
 
 _INBOX_LOCK_RETRY_DELAYS = (1.0, 2.0)
 
 
 def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
-    """Reject raw or truncated LoopX/ManagedInbox control JSON from user-visible reply promotion."""
+    """Reject raw/truncated JSON or private control envelopes from steered reply promotion."""
     text = raw_visible.strip()
     if not text:
         return False
@@ -86,12 +84,12 @@ def _resolve_live_steered_wait_answer(
     """Return a safe user-visible answer for a wait Turn only after a confirmed mid-turn steer."""
     if not delivered_live_steer(store, session_id, turn_id):
         return ""
-    if built.get("classification") == "no_typed_host_result":
-        raw_visible = str(response.get("message") or "").strip()
+    raw_visible = str(response.get("message") or "").strip()
+    if built.get("classification") in _STEERED_RAW_WAIT_CLASSIFICATIONS:
         return raw_visible if _is_safe_visible_steered_answer(raw_visible) else ""
     if managed_answer and _is_safe_visible_steered_answer(managed_answer):
         return managed_answer
-    return ""
+    return raw_visible if _is_safe_visible_steered_answer(raw_visible) else ""
 
 
 class _GuardOwnerProtocol(Protocol):
