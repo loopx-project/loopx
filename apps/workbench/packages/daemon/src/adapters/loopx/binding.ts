@@ -104,8 +104,10 @@ export class LoopxBindings {
     }
     const permission = matches.reduce((level, b) =>
       exceedsGoalPermission(level, b.permission) ? b.permission : level, first.permission);
-    const sameAgent = matches.every(b => b.goalAgentId === first.goalAgentId && b.managedAgentId === first.managedAgentId);
-    return { workspace: first.workspace, goalInstanceId: first.goalInstanceId, permission, goalAgentId: first.goalAgentId,
+    const sameGoalAgent = matches.every(b => b.goalAgentId === first.goalAgentId);
+    const sameAgent = sameGoalAgent && matches.every(b => b.managedAgentId === first.managedAgentId);
+    return { workspace: first.workspace, goalInstanceId: first.goalInstanceId, permission,
+      goalAgentId: sameGoalAgent ? first.goalAgentId : null,
       managedAgentId: sameAgent ? first.managedAgentId : null };
   }
 
