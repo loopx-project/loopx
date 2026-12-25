@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -772,6 +772,29 @@ def net_quota_slot_spend(
         bucket: max(0, slots - resolved_voided.get(bucket, 0))
         for bucket, slots in spent.items()
     }
+
+
+def note_unparseable_quota_stamp(
+    run: Mapping[str, Any],
+    generated_at: object,
+    unreadable_reasons: set[str] | None = None,
+) -> int:
+    """Count a quota receipt whose window stamp cannot be parsed.
+
+    The rolling ledger cannot place that debit inside or outside the window.
+    Skipping it would hide a spend and hand the Goal back quota it already used.
+    """
+
+    if generated_at is not None:
+        return 0
+    if str(run.get("classification") or "") not in {
+        QUOTA_SLOT_SPENT_CLASSIFICATION,
+        QUOTA_SLOT_VOIDED_CLASSIFICATION,
+    }:
+        return 0
+    if unreadable_reasons is not None:
+        unreadable_reasons.add(QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
+    return 1
 
 
 def _spend_instant(value: Any) -> datetime | None:
