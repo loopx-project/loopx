@@ -328,3 +328,47 @@ test('schedules: refreshing binding details keeps the last title and offers a re
   assert.equal(await failure.count(), 0);
   assert.equal(await form.getByText(thread.title, { exact: true }).count(), 0);
 });
+
+test('schedules: filter recent runs beyond the first eight and open the matching session', async t => {
+  const view = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  t.after(() => view.close());
+  const thread = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({
+    title: 'Earlier review', agent: 'pi', cwd: daemon.workdir,
+  }) })).json();
+  const runs = Array.from({ length: 12 }, (_, i) => ({
+    id: 'run-' + i, scheduleId: 'review', status: i === 11 ? 'error' : i >= 9 ? 'skipped' : 'done',
+    startedAt: new Date(Date.UTC(2026, 10, 20 - i, 9)).toISOString(), finishedAt: null,
+    threadId: i === 11 ? thread.id : null, turnId: i === 10 ? 'cancelled-turn' : null,
+    message: i === 11 ? 'Missing design brief' : null,
+  }));
+  const schedule = { id: 'review', name: 'Daily review', agent: 'pi', cwd: daemon.workdir, prompt: 'Review',
+    cron: '0 9 * * *', mode: 'new', enabled: false, lastRun: runs[0], activeRun: null, description: 'Daily' };
+  let reads = 0;
+  await view.route('**/api/schedules', route => route.fulfill({ json: [schedule] }));
+  await view.route('**/api/schedules/review/runs', route => {
+    reads++;
+    return route.fulfill({ json: runs });
+  });
+  await openUi(view, daemon);
+  await view.goto(daemon.base + '/#/schedules');
+  await view.getByRole('button', { name: '已停用', exact: true }).click();
+  await view.locator('.sched-open').click();
+  await view.getByRole('button', { name: '运行记录', exact: true }).click();
+  const rows = view.locator('.sched-runs li');
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 12);
+  const filter = view.locator('.sched-run-filter select');
+  for (const [value, label] of [['skipped', '跳过'], ['cancelled', '已取消']]) {
+    await filter.selectOption(value);
+    assert.deepEqual(await rows.locator('.sched-run-status').allTextContents(), [label]);
+  }
+  await filter.selectOption('all');
+  assert.equal(await rows.count(), 12);
+  await filter.selectOption('error');
+  assert.equal(await rows.count(), 1);
+  assert.match(await rows.innerText(), /Missing design brief/);
+  assert.equal(reads, 1);
+  await rows.getByRole('button', { name: '查看会话' }).click();
+  await view.locator('.composer').waitFor();
+  await view.locator(`.thread-row.active[data-thread-id="${thread.id}"]`).waitFor({ state: 'attached' });
+});

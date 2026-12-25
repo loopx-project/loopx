@@ -2803,6 +2803,7 @@ export const zh = {
   'sched.promptPlaceholder': '要它做什么。写「{{date}}」会替换成当天的日期。',
   'sched.fullAccessHint': '任务在无人值守时运行，选了完全访问就不再有人把关。',
   'sched.runs': '运行记录',
+  'sched.recentRuns': (n: number) => `筛选最近 ${n} 条记录`,
   'sched.noRuns': '还没有运行过。',
   'sched.viewSession': '查看会话',
   'sched.saveChanges': '保存修改',

@@ -2801,6 +2801,7 @@ export const ja: Messages = {
   'sched.promptPlaceholder': '何をさせるか。「{{date}}」はその日の日付に置き換わります。',
   'sched.fullAccessHint': 'タスクは無人で実行されます。フルアクセスを選ぶと、誰も確認しなくなります。',
   'sched.runs': '実行履歴',
+  'sched.recentRuns': (n: number) => `直近 ${n} 件を絞り込む`,
   'sched.noRuns': 'まだ実行されていません。',
   'sched.viewSession': 'セッションを見る',
   'sched.saveChanges': '変更を保存',
