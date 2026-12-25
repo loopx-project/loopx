@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Protocol
 
-from .managed_session_scheduler import (
+from ...managed_runtime.scheduler import (
     DEFAULT_MANAGED_POLL_INTERVAL_SECONDS,
     _process_managed_session as _process_managed_session,
     pump_managed_session_monitors as pump_managed_session_monitors,
