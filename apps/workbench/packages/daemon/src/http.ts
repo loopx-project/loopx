@@ -2460,6 +2460,14 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.removeQueued(threadId, parts[4]));
       }
 
+      // POST /api/threads/:id/queue/reorder: reorder messages waiting behind the running turn
+      if (method === 'POST' && sub === 'queue' && parts[4] === 'reorder' && !parts[5]) {
+        const body = await readJson(req);
+        manager.reorderQueued(threadId, body.ids);
+        res.writeHead(204).end();
+        return;
+      }
+
       // POST /api/threads/:id/queue/:queuedId/now: interrupt the running turn and send this one next
       if (method === 'POST' && sub === 'queue' && parts[4] && parts[5] === 'now') {
         await manager.sendQueuedNow(threadId, parts[4]);

@@ -101,6 +101,8 @@ class ChatQueueRequestMixin:
             return False
         if len(parts) == 5 and not apply:
             self._session_queue(parts[3])
+        elif len(parts) == 6 and parts[5] == "reorder" and apply:
+            self._reorder_queued_turns(parts[3])
         elif len(parts) == 7 and parts[6] == "input" and apply:
             self._mutate_queued_turn(parts[3], parts[5])
         elif len(parts) == 7 and parts[6] == "steer" and apply:
@@ -167,6 +169,21 @@ class ChatQueueRequestMixin:
             self._send_error(str(exc), status=409, error_code=str(exc))
         except OSError:
             self._send_error("Queue change is unconfirmed; retry the original operation", status=503)
+
+    def _reorder_queued_turns(self, session_id: str) -> None:
+        try:
+            controller = self.server.runtime_controller
+            controller._require_steering_session(session_id)
+            result = controller.store.reorder_queued_turns(session_id, self._read_json())
+            self._send_json({"ok": True, **result})
+        except KeyError:
+            self._send_error("chat session was not found", status=404)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400)
+        except RuntimeError as exc:
+            self._send_error(str(exc), status=409, error_code=str(exc))
+        except OSError:
+            self._send_error("Queue order change is unconfirmed; retry the operation", status=503)
 
     def _steer_queued_turn(self, session_id: str, queued_turn_id: str) -> None:
         try:

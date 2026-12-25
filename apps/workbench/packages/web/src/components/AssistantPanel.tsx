@@ -470,7 +470,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         const taken = await api.removeQueued(threadId!, id);
         return { ...taken, videos: await restoreVideos(api, threadId!, taken.videos) };
       }}
-      onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)} />
+      onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)}
+      onReorderQueued={ids => threadId ? api.reorderQueued(threadId, ids).then(refresh).catch(e => { report(e); throw e; }) : undefined} />
   </div>;
 
   return <div className={`chat-home${drawer ? ' drawer-open' : ''}${drawer && wide ? ' side-by-side' : ''}`} ref={root}>

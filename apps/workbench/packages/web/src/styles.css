@@ -7503,6 +7503,11 @@ div.file-card:hover { background: var(--surface); }
     height: 36px;
   }
 
+  .queue-grip {
+    width: 24px;
+    min-height: 36px;
+  }
+
   /* Two buttons do not fit beside a title on a phone, so they go on their own line. One button does. */
   .panel-row:not(.single) {
     flex-wrap: wrap;
@@ -7720,6 +7725,73 @@ div.file-card:hover { background: var(--surface); }
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   font-size: 13.5px;
+}
+
+.queue-entry {
+  position: relative;
+}
+
+.queue-entry.dragging {
+  opacity: 0.45;
+}
+
+.queue-entry.dragging .queue-grip {
+  cursor: grabbing;
+  color: var(--text);
+}
+
+.queue-entry.drop-before::before,
+.queue-entry.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.queue-entry.drop-before::before {
+  top: -2px;
+}
+
+.queue-entry.drop-after::after {
+  bottom: -2px;
+}
+
+.queue-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 24px;
+  margin-left: -4px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  cursor: grab;
+  touch-action: none;
+}
+
+.queue-grip:hover:not(:disabled),
+.queue-grip:focus-visible {
+  background: var(--hover);
+  color: var(--muted);
+}
+
+.queue-grip:active:not(:disabled) {
+  cursor: grabbing;
+  color: var(--text);
+}
+
+.queue-grip:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .queue-badge {

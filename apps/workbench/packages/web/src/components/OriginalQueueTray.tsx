@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import type { ManagerActiveTurn, ManagerMessage } from '../loopx/manager';
-import { IconChevron, IconClose, IconEdit } from './icons';
+import { IconChevron, IconClose, IconEdit, IconGrip } from './icons';
 import { randomUuid } from '../random-id';
-import { mutateOriginalQueuedTurn, readOriginalQueue, readOriginalQueuedInput, steerOriginalQueuedTurn, OriginalConversationReadError,
+import { mutateOriginalQueuedTurn, readOriginalQueue, readOriginalQueuedInput, reorderOriginalQueuedTurns, steerOriginalQueuedTurn, OriginalConversationReadError,
   type OriginalConversation, type OriginalQueuedTurn } from '../loopx/original-conversations';
 import { loopxApiPath } from '../loopx/host-url';
 import type { SteeringUpdate } from './OriginalConversationComposer';
+import { applyQueueOrder, useQueueDragReorder } from './queue-reorder';
 
 /** The queue belongs to a session. Stopping the active turn must not abort edits on queued turns. */
 export function useOriginalQueue({
@@ -151,6 +152,33 @@ export function useOriginalQueue({
     }
   }
 
+  async function reorder(nextTurnIds: string[]) {
+    if (!selected || !active || !canReply || mutation.current || nextTurnIds.length < 2) return false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    mutation.current = controller;
+    setBusy(nextTurnIds[0]);
+    setError(null);
+    try {
+      const confirmed = await reorderOriginalQueuedTurns(selected, token, nextTurnIds, signal);
+      if (signal.aborted) return false;
+      setRows((previous) => applyQueueOrder(previous, (row) => row.turnId, confirmed));
+      refresh();
+      return true;
+    } catch (cause) {
+      if (!signal.aborted) {
+        setError(cause instanceof Error && cause.message.trim() ? cause.message : t('loopx.original.queueActionFailed'));
+        refresh();
+      }
+      return false;
+    } finally {
+      if (mutation.current === controller) {
+        mutation.current = undefined;
+        setBusy(null);
+      }
+    }
+  }
+
   const queuedIds = new Set(turns.map(row => row.turnId));
   const visibleMessages = messages.filter(message => {
     const id = message.turnId;
@@ -171,7 +199,8 @@ export function useOriginalQueue({
     turns={turns} activeTurnId={turnId ?? null} steeringSupported={!!steering} canSteer={canSteer}
     steeringImages={!!steering?.images} busyTurnId={busy} error={error} readOnly={!canReply}
     messageForTurn={messageForTurn} onSteer={turn => { void change(turn, 'steer'); }}
-    onEdit={(turn, text) => change(turn, 'edit', text)} onCancel={turn => { void change(turn, 'cancel'); }} />;
+    onEdit={(turn, text) => change(turn, 'edit', text)} onCancel={turn => { void change(turn, 'cancel'); }}
+    onReorder={reorder} />;
   return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, promoted };
 }
 
@@ -195,6 +224,7 @@ export function OriginalQueueTray({
   onSteer,
   onEdit,
   onCancel,
+  onReorder,
 }: {
   turns: OriginalQueuedTurn[];
   activeTurnId: string | null;
@@ -209,6 +239,7 @@ export function OriginalQueueTray({
   onSteer: (turn: OriginalQueuedTurn) => void;
   onEdit: (turn: OriginalQueuedTurn, text: string) => Promise<boolean>;
   onCancel: (turn: OriginalQueuedTurn) => void;
+  onReorder?: (turnIds: string[]) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -221,9 +252,16 @@ export function OriginalQueueTray({
   const cancelEdit = () => { inputRead.current?.abort(); setEditingId(null); setEditingTurn(null); };
   useEffect(() => () => inputRead.current?.abort(), []);
   const [saving, setSaving] = useState(false);
-  const collapsible = turns.length > 1;
+  const reorderable = Boolean(!readOnly && onReorder && turns.length > 1 && !editingId);
+  const drag = useQueueDragReorder({
+    ids: turns.map((turn) => turn.turnId),
+    enabled: reorderable && !busyTurnId && !saving,
+    onReorder,
+  });
+  const orderedTurns = applyQueueOrder(turns, (turn) => turn.turnId, drag.pendingOrder);
+  const collapsible = orderedTurns.length > 1;
   const expanded = !collapsible || open;
-  const nextPreview = turns[0] ? (messageForTurn(turns[0].turnId)?.text || turns[0].preview) : '';
+  const nextPreview = orderedTurns[0] ? (messageForTurn(orderedTurns[0].turnId)?.text || orderedTurns[0].preview) : '';
 
   useEffect(() => {
     if (turns.length <= 1) setOpen(false);
@@ -273,7 +311,7 @@ export function OriginalQueueTray({
       {!open && nextPreview && <span className="queue-text queue-summary-preview" title={nextPreview}>{nextPreview}</span>}
       <IconChevron size={14} open={open} />
     </button>}
-    {expanded && turns.map(turn => {
+    {expanded && orderedTurns.map((turn, index) => {
       const busy = Boolean(busyTurnId) || saving;
       const editing = editingId === turn.turnId;
       const imagesBlocked = turn.attachmentCount > 0 && !steeringImages;
@@ -281,9 +319,27 @@ export function OriginalQueueTray({
       const insertTitle = imagesBlocked
         ? t('loopx.original.queueSteerImagesBlocked')
         : !canSteer ? t('loopx.original.queueSteerUnavailable') : t('loopx.original.steerQueuedNow');
-      return <div className={`queue-entry${editing ? ' editing' : ''}`} key={turn.turnId}
-        data-queue-turn={turn.turnId}>
+      const isDragging = drag.draggingId === turn.turnId;
+      const dropBefore = drag.dropTarget?.beforeId === turn.turnId;
+      const dropAfter = drag.dropTarget !== null && drag.dropTarget.beforeId === null && index === orderedTurns.length - 1;
+      return <div
+        className={`queue-entry${editing ? ' editing' : ''}${isDragging ? ' dragging' : ''}${dropBefore ? ' drop-before' : ''}${dropAfter ? ' drop-after' : ''}`}
+        key={turn.turnId} data-queue-turn={turn.turnId} data-queue-drag-id={turn.turnId}>
         <div className="queue-item" data-queue-item={turn.turnId}>
+          {!readOnly && onReorder && orderedTurns.length > 1 && !editing && (
+            <button
+              type="button"
+              className="queue-grip"
+              data-queue-grip={turn.turnId}
+              aria-label={t('composer.dragQueued')}
+              title={t('composer.dragQueued')}
+              disabled={busy || Boolean(editingId)}
+              onPointerDown={(event) => drag.startDrag(event, turn.turnId)}
+              onKeyDown={(event) => drag.onKeyDown(event, turn.turnId)}
+            >
+              <IconGrip size={14} />
+            </button>
+          )}
           <span className="queue-badge">{t('composer.queue')}</span>
           {editing
             ? <textarea className="queue-text queue-edit-input" data-queue-edit-input="true"

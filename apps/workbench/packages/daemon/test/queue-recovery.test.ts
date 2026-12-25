@@ -291,3 +291,28 @@ test('Stop and thread deletion clear only accepted plain human text, excluding s
   await h.manager.deleteThread(h.id);
   assert.deepEqual(h.store.listQueuedUserText(), []);
 });
+
+test('reordering queued messages updates live queue, survives restart, and rejects stale ids', async t => {
+  const h = await setup(t);
+  const first = await h.enqueue('first queued');
+  const second = await h.enqueue('second queued');
+  const third = await h.enqueue('third queued');
+  assert.deepEqual(h.view().queued.map(q => q.id), [first, second, third]);
+
+  h.manager.reorderQueued(h.id, [third, first, second]);
+  assert.deepEqual(h.view().queued.map(q => q.id), [third, first, second]);
+  assert.deepEqual(h.store.listQueuedUserText().map(row => row.id), [third, first, second]);
+
+  // Partial reorder keeps newly appended queued items at the tail.
+  const fourth = await h.enqueue('fourth queued');
+  h.manager.reorderQueued(h.id, [second, third, first]);
+  assert.deepEqual(h.view().queued.map(q => q.id), [second, third, first, fourth]);
+
+  // Invalid / duplicate / missing ids fail closed.
+  assert.throws(() => h.manager.reorderQueued(h.id, [second, second]), /unique/);
+  assert.throws(() => h.manager.reorderQueued(h.id, ['missing-id', second]), /no longer queued/);
+
+  // Restart recovery preserves the reordered sequence.
+  await h.restart();
+  assert.deepEqual(h.view().queued.map(q => q.id), [second, third, first, fourth]);
+});

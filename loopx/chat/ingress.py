@@ -34,6 +34,7 @@ from .ingress_queue import (
     recover_queued_turn_input as _recover_queued_turn_input,
     write_queue_steering as _write_queue_steering,
 )
+from .ingress_queue_reorder import reorder_queued_turns as _reorder_queued_turns
 from .ingress_receipts import (
     create_ingress_receipt as _create_ingress_receipt,
     has_delivered_live_steer as _has_delivered_live_steer,
@@ -245,6 +246,14 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     ) -> dict[str, object]:
         """Execute the TS owner's recoverable input plan under the consumer fences."""
         return _mutate_queued_input(self, session_id, turn_id, request, lock_fn=exclusive_file_lock)
+
+    def reorder_queued_turns(
+        self,
+        session_id: str,
+        request: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Persist an explicit queue order under the Session fence."""
+        return _reorder_queued_turns(self, session_id, request, lock_fn=exclusive_file_lock)
 
     def steering_receipt(self, session_id: str, ingress_id: str) -> dict[str, object] | None:
         """A corrupt receipt cannot be treated as absence and resent."""

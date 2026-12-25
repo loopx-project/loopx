@@ -287,3 +287,41 @@ export function planQueuedChatMutation(input: JsonObject): JsonObject {
       : {kind: "turn.interrupted", payload: {reason: "queued_input_cancelled", operation_id: operationId}},
   };
 }
+
+/** Reorder persisted queued turns under the Session fence without touching Turn payloads. */
+export function planQueuedChatReorder(input: JsonObject): JsonObject {
+  const session = requireJsonObject(input.session, "session");
+  if (!Array.isArray(input.turns)) throw new Error("Queue turns must be an array");
+  const request = requireJsonObject(input.request, "queue reorder request");
+  if (Object.keys(request).some(key => key !== "turn_ids") || !Array.isArray(request.turn_ids) ||
+      request.turn_ids.length === 0) {
+    throw new Error("Invalid queue reorder request");
+  }
+  const requestedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of request.turn_ids) {
+    const id = requireNonEmptyString(raw, "turn_ids[]");
+    if (id.length > 160 || seen.has(id)) throw new Error("Invalid queue reorder request");
+    seen.add(id);
+    requestedIds.push(id);
+  }
+  const reject = (error_code: string): JsonObject => ({action: "reject", error_code});
+  if (session.status === "closed") return reject("session_closed");
+  const currentTurns = input.turns.map(value => requireJsonObject(value, "queued turn"));
+  const byId = new Map<string, JsonObject>();
+  for (const turn of currentTurns) {
+    byId.set(requireNonEmptyString(turn.turn_id, "turn.turn_id"), turn);
+  }
+  for (const id of requestedIds) {
+    const turn = byId.get(id);
+    if (!turn || turn.status !== "queued" || session.active_turn_id === id) {
+      return reject("queue_turn_already_started");
+    }
+    if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
+    if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
+  }
+  const trailing = currentTurns
+    .map(turn => String(turn.turn_id))
+    .filter(id => !seen.has(id));
+  return {action: "apply", turn_ids: [...requestedIds, ...trailing]};
+}

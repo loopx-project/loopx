@@ -96,6 +96,15 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
     if (method === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       posts.push({ url, body });
+      if (url.endsWith('/queue/reorder')) {
+        const order = Array.isArray(body.turn_ids) ? body.turn_ids.map(String) : [];
+        const byId = new Map(queue.map(row => [String(row.turn_id), row]));
+        queue = [
+          ...order.map(id => byId.get(id)).filter((row): row is QueueRow => Boolean(row)),
+          ...queue.filter(row => !order.includes(String(row.turn_id))),
+        ];
+        return Response.json({ ok: true, session_id: 'second', turn_ids: queue.map(row => row.turn_id) });
+      }
       if (url.endsWith('/steer') && url.includes('/queue/')) {
         return Response.json({ ok: true, session_id: 'second', queued_turn_id: 'q-1',
           turn_id: body.target_turn_id, client_ingress_id: body.client_ingress_id,
@@ -617,4 +626,40 @@ test('cancelled input reads cannot reopen an editor or write', async ctx => {
   });
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-edit-input': 'true' }).length, 0);
   assert.equal(env.posts.length, 0);
+});
+
+test('queued tray renders drag handles for multiple items and reorders via keyboard', async ctx => {
+  const env = await mountConversation(ctx, {
+    queue: [
+      queueRow('q-1', 'First waiting task', 0),
+      queueRow('q-2', 'Second waiting task', 0),
+      queueRow('q-3', 'Third waiting task', 0),
+    ],
+  });
+  await env.expandQueue();
+  const grips = env.ui.root.findAllByProps({ className: 'queue-grip' });
+  assert.equal(grips.length, 3);
+  assert.deepEqual(
+    env.ui.root.findAll(n => typeof n.props?.['data-queue-turn'] === 'string').map(n => n.props['data-queue-turn']),
+    ['q-1', 'q-2', 'q-3'],
+  );
+
+  // Move q-2 up with ArrowUp on its grip button.
+  await env.act(async () => {
+    grips[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+    await env.flush();
+    await env.flush();
+  });
+  assert.equal(env.posts.length, 1);
+  assert.equal(env.posts[0]!.url, `${queuePath}/reorder`);
+  assert.deepEqual(env.posts[0]!.body, { turn_ids: ['q-2', 'q-1', 'q-3'] });
+  assert.deepEqual(
+    env.ui.root.findAll(n => typeof n.props?.['data-queue-turn'] === 'string').map(n => n.props['data-queue-turn']),
+    ['q-2', 'q-1', 'q-3'],
+  );
+});
+
+test('single queued item hides the drag handle to stay quiet', async ctx => {
+  const env = await mountConversation(ctx, { queue: [queueRow('q-1', 'Sole queued task', 0)] });
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
 });

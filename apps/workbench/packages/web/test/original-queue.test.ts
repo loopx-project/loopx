@@ -5,11 +5,13 @@ import {
   mutateOriginalQueuedTurn,
   readOriginalQueue,
   readOriginalQueuedInput,
+  reorderOriginalQueuedTurns,
   type OriginalQueuedTurn,
   steerOriginalQueuedTurn,
   steerOriginalTurn,
   type OriginalConversation,
 } from '../src/loopx/original-conversations.js';
+import { applyQueueOrder, reorderQueueIds, stepQueueIds } from '../src/components/queue-reorder.js';
 
 const target: OriginalConversation = {
   sessionId: 'session-synthetic', goalId: 'goal', agentId: 'writer',
@@ -170,4 +172,27 @@ test('complete queued input uses bounded selected-turn readback and rejects stal
   selected = 'queued'; status = 400; reads.length = 0;
   await assert.rejects(readOriginalQueuedInput(target, turn, 'tok', signal));
   assert.equal(reads.length, 2, 'unsupported selector never falls back to an unfiltered transcript');
+});
+
+test('reorderOriginalQueuedTurns posts turn_ids and queue-reorder helpers move slots cleanly', async ctx => {
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    posts.push({ url: String(input), body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+    return Response.json({ ok: true, session_id: target.sessionId, turn_ids: ['q-2', 'q-1'] });
+  });
+  const ordered = await reorderOriginalQueuedTurns(target, 'tok', ['q-2', 'q-1'], signal);
+  assert.deepEqual(ordered, ['q-2', 'q-1']);
+  assert.deepEqual(posts[0], { url: `${queuePath}/reorder`, body: { turn_ids: ['q-2', 'q-1'] } });
+
+  assert.deepEqual(reorderQueueIds(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b']);
+  assert.deepEqual(reorderQueueIds(['a', 'b', 'c'], 'a', null), ['b', 'c', 'a']);
+  assert.equal(reorderQueueIds(['a', 'b', 'c'], 'a', 'b'), null);
+  assert.equal(reorderQueueIds(['a', 'b', 'c'], 'a', 'a'), null);
+  assert.deepEqual(stepQueueIds(['a', 'b', 'c'], 'b', -1), ['b', 'a', 'c']);
+  assert.deepEqual(stepQueueIds(['a', 'b', 'c'], 'b', 1), ['a', 'c', 'b']);
+  assert.equal(stepQueueIds(['a', 'b', 'c'], 'a', -1), null);
+  assert.deepEqual(
+    applyQueueOrder([{ id: 'a' }, { id: 'b' }, { id: 'c' }], (row) => row.id, ['b', 'a']).map((r) => r.id),
+    ['b', 'a', 'c'],
+  );
 });

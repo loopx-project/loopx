@@ -447,6 +447,7 @@ export function SideChat({
             return { ...taken, videos: await restoreVideos(api, threadId, taken.videos) };
           }}
           onSendQueuedNow={(id) => threadId && api.sendQueuedNow(threadId, id).catch(onError)}
+          onReorderQueued={(ids) => threadId ? api.reorderQueued(threadId, ids).catch((e) => { onError(e); throw e; }) : undefined}
           restore={restore}
           referenceSource={{ api, cwd: thread?.cwd ?? cwd, threadId: threadId ?? undefined }}
           note={sideImageQuotes.note}

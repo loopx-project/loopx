@@ -130,3 +130,37 @@ test('Composer keeps a single queued item expanded and auto-expands failed queue
     }
   });
 });
+
+test('Composer renders queue drag handles for multiple items and commits keyboard reorder', async () => {
+  await withDesktopEnv(async () => {
+    const reordered: string[][] = [];
+    const queued = [
+      makeQueued('q1', 'First queued follow-up message'),
+      makeQueued('q2', 'Second queued follow-up message'),
+    ];
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = create(createElement(Composer, {
+          ...baseProps(queued),
+          onReorderQueued: (ids: string[]) => { reordered.push(ids); },
+        }), {
+          createNodeMock: () => ({ style: {}, focus() {}, contains: () => false, getBoundingClientRect: () => ({ height: 0 }) }),
+        });
+      });
+      await act(async () => { renderer!.root.findByProps({ className: 'queue-summary' }).props.onClick(); });
+      const grips = renderer!.root.findAllByProps({ className: 'queue-grip' });
+      assert.equal(grips.length, 2);
+      await act(async () => {
+        grips[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+      });
+      assert.deepEqual(reordered, [['q2', 'q1']]);
+      assert.deepEqual(
+        renderer!.root.findAll(n => typeof n.props?.['data-queue-drag-id'] === 'string').map(n => n.props['data-queue-drag-id']),
+        ['q2', 'q1'],
+      );
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
+  });
+});

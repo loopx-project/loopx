@@ -1571,6 +1571,24 @@ export async function steerOriginalQueuedTurn(
   };
 }
 
+/** Reorder persisted queued turns for an original conversation via `POST .../queue/reorder`. */
+export async function reorderOriginalQueuedTurns(
+  target: OriginalConversation,
+  token: string | undefined,
+  turnIds: readonly string[],
+  signal: AbortSignal,
+): Promise<string[]> {
+  if (!turnIds.length || turnIds.some((id) => !id.trim())) {
+    throw new Error('Invalid queued turn order');
+  }
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/reorder`;
+  const payload = await postQueueAction(target, token, path, { turn_ids: [...turnIds] }, signal);
+  if (!Array.isArray(payload.turn_ids) || payload.turn_ids.some((id) => typeof id !== 'string' || !id.trim())) {
+    throw new Error('Unconfirmed queue reorder receipt');
+  }
+  return payload.turn_ids as string[];
+}
+
 export class OriginalSteerRefused extends Error {}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */

@@ -341,6 +341,33 @@ def plan_queued_chat_mutation(
     return plan
 
 
+def plan_queued_chat_reorder(
+    session: Mapping[str, object],
+    turns: Sequence[Mapping[str, object]],
+    request: Mapping[str, object],
+) -> dict[str, object]:
+    decoded = _as_object_dict(
+        effect_runtime_result("chat.queue.reorder", {
+            "session": _session_projection(session),
+            "turns": [_queued_turn_base(turn) for turn in turns],
+            "request": request if isinstance(request, dict) else _as_object_dict(request, label="request"),
+        }),
+        label="chat queued reorder",
+    )
+    action = decoded.get("action")
+    if action == "reject":
+        error_code = decoded.get("error_code")
+        if not isinstance(error_code, str) or not error_code:
+            raise ValueError("chat queued reorder rejection has invalid error_code")
+        return {"action": "reject", "error_code": error_code}
+    if action == "apply":
+        raw_ids = decoded.get("turn_ids")
+        if not isinstance(raw_ids, list) or not all(isinstance(item, str) and item for item in raw_ids):
+            raise ValueError("chat queued reorder result has invalid turn_ids")
+        return {"action": "apply", "turn_ids": list(raw_ids)}
+    raise ValueError("chat queued reorder result has invalid action")
+
+
 def managed_turn_execution_allowed(session: Mapping[str, object] | None, turn: Mapping[str, object] | None) -> bool:
     """Ask the existing typed Turn owner about the current durable claim."""
     return _required_bool(effect_runtime_result("chat.turn.execution_allowed", {"session": _session_projection(session), "turn": _turn_status_projection(turn)}), "allowed")

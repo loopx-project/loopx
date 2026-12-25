@@ -2417,6 +2417,7 @@ export const ja: Messages = {
   'composer.sendNow': '今すぐ送信',
   'composer.editQueued': '入力欄に戻して編集',
   'composer.edit': '編集',
+  'composer.dragQueued': 'ドラッグして順番を変更',
   'composer.cancelQueued': 'このキュー内のメッセージを取り消す',
   'composer.attachments': '送信する添付ファイル',
   'composer.remove': (name: string) => `${name} を削除`,

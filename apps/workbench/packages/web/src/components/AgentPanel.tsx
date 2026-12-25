@@ -279,7 +279,8 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
         queued={thread.queued ?? []}
         onRemoveQueued={id => { void threadApi.removeQueued(thread.id, id).then(onRefresh).catch(onError); }}
         onEditQueued={async id => { const value = await threadApi.removeQueued(thread.id, id); onRefresh(); return { ...value, videos: restoreVideos(threadApi, thread.id, value.videos) }; }}
-        onSendQueuedNow={id => { void threadApi.sendQueuedNow(thread.id, id).then(onRefresh).catch(onError); }} />
+        onSendQueuedNow={id => { void threadApi.sendQueuedNow(thread.id, id).then(onRefresh).catch(onError); }}
+        onReorderQueued={ids => threadApi.reorderQueued(thread.id, ids).then(onRefresh).catch(e => { onError(e); throw e; })} />
     </div> : <footer className="agent-panel-footer">
       <button title={team.paused ? t('team.resumeHint') : t('team.stopHint')} onClick={() => { api.configureCoordination(team.rootId, { action: team.paused ? 'resume' : 'stop' }).then(onRefresh).catch(onError); }}>{team.paused ? t('team.resume') : t('team.stopAll')}</button>
     </footer>}

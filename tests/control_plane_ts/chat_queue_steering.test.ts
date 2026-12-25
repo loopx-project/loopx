@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {planChatSteeringReadback, planNativeMentionIngress, planQueuedChatMutation, planQueuedChatSteering, selectQueuedChatTurns, QUEUE_STEERING_SCHEMA} from "../../loopx/control_plane/turn_driver/chat_queue_steering.ts";
+import {planChatSteeringReadback, planNativeMentionIngress, planQueuedChatMutation, planQueuedChatReorder, planQueuedChatSteering, selectQueuedChatTurns, QUEUE_STEERING_SCHEMA} from "../../loopx/control_plane/turn_driver/chat_queue_steering.ts";
 
 function facts() {
   return {phase: "prepare", session: {status: "busy", active_turn_id: "active"}, active_status: "running",
@@ -268,4 +268,48 @@ test("non-steerable native mentions fall back to FIFO session_queue while keepin
     }),
     {action: "reject", error_code: "live_steering_session_not_attached"},
   );
+});
+
+test("queued chat reorder validates membership, preserves concurrent arrivals, and blocks active steering/mutations", () => {
+  const session = {status: "busy", active_turn_id: "active"};
+  const turns = [
+    {turn_id: "q-1", status: "queued", origin: "web", reservation: null, mutation: null},
+    {turn_id: "q-2", status: "queued", origin: "web", reservation: null, mutation: null},
+    {turn_id: "q-3", status: "queued", origin: "web", reservation: null, mutation: null},
+  ];
+  assert.deepEqual(
+    planQueuedChatReorder({session, turns, request: {turn_ids: ["q-3", "q-1", "q-2"]}}),
+    {action: "apply", turn_ids: ["q-3", "q-1", "q-2"]},
+  );
+  // Concurrent arrival q-3 not in request is preserved at the tail.
+  assert.deepEqual(
+    planQueuedChatReorder({session, turns, request: {turn_ids: ["q-2", "q-1"]}}),
+    {action: "apply", turn_ids: ["q-2", "q-1", "q-3"]},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({session: {status: "closed", active_turn_id: null}, turns, request: {turn_ids: ["q-2", "q-1"]}}),
+    {action: "reject", error_code: "session_closed"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({session, turns, request: {turn_ids: ["missing", "q-1"]}}),
+    {action: "reject", error_code: "queue_turn_already_started"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], reservation: held}, turns[1]],
+      request: {turn_ids: ["q-2", "q-1"]},
+    }),
+    {action: "reject", error_code: "queue_steering_in_progress"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], mutation: {operation_id: "op", action: "cancel", expected_revision: 0, input_revision: 1}}, turns[1]],
+      request: {turn_ids: ["q-2", "q-1"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_in_progress"},
+  );
+  assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: []}}));
+  assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: ["q-1", "q-1"]}}));
 });

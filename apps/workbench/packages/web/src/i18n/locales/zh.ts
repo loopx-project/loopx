@@ -2419,6 +2419,7 @@ export const zh = {
   'composer.sendNow': '立即发送',
   'composer.editQueued': '撤回到输入框里编辑',
   'composer.edit': '编辑',
+  'composer.dragQueued': '拖拽调整顺序',
   'composer.cancelQueued': '取消这条排队的消息',
   'composer.attachments': '要发送的附件',
   'composer.remove': (name: string) => `移除 ${name}`,

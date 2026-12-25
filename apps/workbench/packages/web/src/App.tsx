@@ -3105,6 +3105,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     if (selectedId) api.sendQueuedNow(selectedId, queuedId).then(refreshThreads).catch(handleError);
   };
 
+  const reorderQueued = (ids: string[]): Promise<void> | void => {
+    if (!selectedId) return;
+    return api.reorderQueued(selectedId, ids).then(() => { void refreshThreads(); }).catch((e) => {
+      handleError(e);
+      throw e;
+    });
+  };
+
   const decide = async (approvalId: string, optionId: string | null) => {
     const id = selectedId;
     const body = optionId === null ? { cancel: true as const } : { optionId };
@@ -5631,6 +5639,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onRemoveQueued={removeQueued}
           onEditQueued={editQueued}
           onSendQueuedNow={sendQueuedNow}
+          onReorderQueued={reorderQueued}
           restore={restore}
           note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
           onNoteConsumed={consumeNote}

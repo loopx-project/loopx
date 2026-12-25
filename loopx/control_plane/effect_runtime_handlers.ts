@@ -756,6 +756,7 @@ export function createEffectRuntimeHandlers(
     ["chat.queue.steering_readback", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planChatSteeringReadback}) => planChatSteeringReadback)],
     ["chat.queue.steer", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planQueuedChatSteering}) => planQueuedChatSteering)],
     ["chat.queue.mutate", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planQueuedChatMutation}) => planQueuedChatMutation)],
+    ["chat.queue.reorder", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planQueuedChatReorder}) => planQueuedChatReorder)],
     ["chat.turn.execution_allowed", lazyHandler(() => import("./turn_driver/chat_turn_acceptance.ts"), ({mayContinueChatTurn}) => mayContinueChatTurn)],
     ["chat.turn.recovery_allowed", lazyHandler(() => import("./turn_driver/chat_turn_acceptance.ts"), ({mayRecoverChatTurn}) => mayRecoverChatTurn)],
     ["chat.proposal.project_freshness", lazyHandler(() => import("./collaboration/chat_proposal_freshness.ts"), ({projectProposalFreshness}) => projectProposalFreshness)],
