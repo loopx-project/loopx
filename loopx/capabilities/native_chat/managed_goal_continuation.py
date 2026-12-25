@@ -538,7 +538,10 @@ def _next_advancement(
                 if controller is not None and due_ms is not None and due_ms > time.time_ns() // 1_000_000:
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
         if (latest is not None and quota_recover is not None
-                and (latest_op != operation or not choices or latest.get("error_code") == "server_restarted")):
+                and (latest_op != operation or not choices
+                     or latest.get("error_code") == "server_restarted"
+                     or latest.get("status") == "interrupted"
+                     or (_completed_native_execution(latest) or {}).get("error_code") == "lock_acquire_timeout")):
             quota_retry = None if past else quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
@@ -1217,14 +1220,18 @@ def advance_idle_session(
         if cancelled():
             return None
         tid = str(row["todo_id"])
-        candidate = _resolve_managed_advancement_operation_id(
-            service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
-            on_user_action_stop=mark_user_action_stop,
-            recover=recovery_probe(service, actor, todo_id=tid),
-            quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
-            decision_builder=partial(decision_for, tid), controller=service.controller, index=index,
-            wake_decision=guard, owner_wake=owner_wake,
-        )
+        try:
+            candidate = _resolve_managed_advancement_operation_id(
+                service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
+                on_user_action_stop=mark_user_action_stop,
+                recover=recovery_probe(service, actor, todo_id=tid),
+                quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
+                decision_builder=partial(decision_for, tid), controller=service.controller, index=index,
+                wake_decision=guard, owner_wake=owner_wake,
+            )
+        except ValueError:
+            record_check(service.controller, session, "admission_failed", **drift_facts)
+            continue
         if not candidate:
             continue
         if (not select or tid in resumed_choices

@@ -1802,8 +1802,6 @@ class ChatSessionLifecycleMixin:
                         rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
                         if rotated:
                             goal_changes.update(rotated, last_error_code=None)
-                            if oar_bloat_rotated:
-                                goal_changes["latest_context_usage"] = None
                     goal_changes.update(recovery_changes)
                     if recovered_empty_oar_resume:
                         goal_changes["expected_statuses"] = {session["status"], "resuming"}
