@@ -450,6 +450,7 @@ DEFAULT_SKIP_DIRS = {
     ".venv",
     "__pycache__",
     ".pytest_cache",
+    ".mypy_cache",
     ".ruff_cache",
     "build",
     "dist",
@@ -1554,8 +1555,9 @@ def scan_public_boundary(
 ) -> dict[str, Any]:
     """Check selected outgoing content, preserving findings and unread inputs.
 
-    ``hits`` retains rule locations; ``blocking_hits`` excludes ambiguous IP
-    advisories. ``ok`` requires no blocker or unread input. It
+    ``hits`` retains non-credential rule locations; downgraded credential
+    references remain in ``credential_reference_hits`` and ``blocking_hits``
+    excludes ambiguous IP advisories. ``ok`` requires no blocker or unread input. It
     never certifies an unrequested file, generated text or future publication.
     """
     hits: list[str] = []
@@ -1729,7 +1731,7 @@ def scan_public_boundary(
         "policy": policy,
         "hits": hits,
         "blocking_hits": blocking_hits,
-        "warnings": advisory_hits + credential_reference_hits,
+        "warnings": advisory_hits,
     }
 
 

@@ -24,9 +24,12 @@ def test_selected_examples_keep_locations_without_claiming_a_clean_scan(tmp_path
     assert checked["public_boundary_scan"]["state"] == "completed"
     assert checked["public_boundary_scan"]["ok"] is True
     assert set(checked["public_boundary_scan"]["warnings"]) == {
-        "request.txt:1: private_ip", "request.txt:2: credential",
+        "request.txt:1: private_ip",
     }
     assert all(hit in checked["warnings"] for hit in checked["public_boundary_scan"]["warnings"])
+    assert "request.txt:2: credential" not in checked["warnings"]
+    assert "credential references downgraded: 1 non-literal hits" in checked["checks"]
+    assert any("completed with warnings" in text for text in checked["checks"])
     assert not any("scan clean" in text for text in checked["checks"])
 
 
