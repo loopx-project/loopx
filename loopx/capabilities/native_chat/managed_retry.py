@@ -20,16 +20,15 @@ from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
 from ...hosts.codex_rollout_file import codex_thread_idle_during
 from ...turn_identity import MANAGED_OPERATION_ID_RE
+from . import steward_monitor_turns
 from .steward_commands import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
     classify_native_payload_effects,
     has_steward_delivery_output,
 )
-from . import steward_monitor_turns as _steward_monitor_turns
 from .steward_monitor_turns import (
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
-    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES,
@@ -37,8 +36,6 @@ from .steward_monitor_turns import (
     is_advancement_attempt_suffix,
     numbered_retry_operations,
 )
-
-_DEFAULT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
 
 if TYPE_CHECKING:
     from .managed_history import ManagedHistory
@@ -264,7 +261,8 @@ def retry_candidate(
                     (existing.get("status") == "failed"
                      and existing.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES)
                     or (not operation.startswith("advancement.choice.")
-                        and existing_native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE)
+                        and (existing_native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+                             or _is_quota_exhausted_native(existing_native)))
                 )):
             # Let numbered .quota-retry.<N> recovery decide backoff/eligibility with Core journal proof.
             return None, existing
@@ -544,12 +542,8 @@ def recovery_probe(
             if watch is None:
                 record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
             return False
-        cooldown_seconds = (
-            ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-            if ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS != _DEFAULT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-            else _steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-        )
-        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown_seconds, now=None)
+        cooldown = steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
                 or has_steward_delivery_output(prior) or not prior.get("turn_id")):
             return False
         request = service._request(sid, actor["agent_id"], operation, todo_id)
