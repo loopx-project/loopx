@@ -1236,7 +1236,11 @@ by TypeScript `loopx/control_plane/domain_pack/manifest.ts`
   missing `requires_execute_flag: true`.
 - **Non-escalating Authority & Clean-Room Reference:**
   Every manifest requires `grants_goal_authority: false` and
-  `grants_merge_authority: false`. See the clean-room reference package
-  `packages/loopx-domain-pack-reference/` and black-box smokes
-  `examples/control_plane/domain-pack-byoc-zero-egress-smoke.py` and
-  `examples/control_plane/domain-pack-local-worktree-smoke.py`.
+  `grants_merge_authority: false`. Both `domain_state_projection` and
+  `cli_tools` fail closed on undeclared or sensitive fields (`dsn`,
+  `connection_string`, `password`, `secret`, `token`, `local_path`, `env`).
+  See the clean-room CRD manifest
+  `examples/byoc-domain-operator-template/domain-pack.manifest.json`, the
+  installable reference package `packages/loopx-domain-pack-reference/`, and
+  black-box smokes `examples/control_plane/domain-pack-byoc-zero-egress-smoke.py`
+  and `examples/control_plane/domain-pack-local-worktree-smoke.py`.

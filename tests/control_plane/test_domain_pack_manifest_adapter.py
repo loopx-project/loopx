@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -191,3 +193,62 @@ def test_validate_and_qualify_crd_state_projection_and_cli_tools_parity() -> Non
     assert "cli_tool_reserved_command" in codes
     assert "cli_tool_side_effect_escalation" in codes
     assert "cli_tool_mutating_requires_execute_flag" in codes
+
+
+def test_clean_room_byoc_operator_template_manifest_and_fail_closed_hardening() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    template_manifest_path = (
+        repo_root / "examples" / "byoc-domain-operator-template" / "domain-pack.manifest.json"
+    )
+    raw_text = template_manifest_path.read_text(encoding="utf-8")
+    assert "lark" not in raw_text.lower()
+    raw = json.loads(raw_text)
+    validated = adapter.validate_domain_pack_manifest(raw)
+    assert validated["ok"] is True, validated
+    for cap in validated["manifest"]["capabilities"]:
+        assert (repo_root / cap["entrypoint"]).is_file(), cap["entrypoint"]
+
+    receipt = adapter.qualify_domain_pack_execution(
+        raw,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["example.allocation.operator.verify"],
+    )
+    assert receipt["qualified"] is True, receipt
+
+    # Rejects dotted reserved namespace, undeclared credential/path fields, and newer Core commands.
+    hardened_reject = adapter.validate_domain_pack_manifest(
+        _sample_manifest(
+            domain_state_projection={
+                "storage_backend": "self_hosted_postgres",
+                "namespace": "public.private_eval",
+                "projection_mode": "digest_only",
+                "core_schema_coupling": False,
+                "zero_egress_required": True,
+                "dsn": "postgresql://user:secret@127.0.0.1:5432/db",
+            },
+            cli_tools=[
+                {
+                    "tool_id": "sample.cli.shadow_dp",
+                    "command": "domain-pack",
+                    "capability_id": "sample.operator.run",
+                    "extension_id": None,
+                    "input_schema_version": "sample_v0",
+                    "side_effect": "read_only",
+                    "requires_execute_flag": False,
+                    "local_path": "/private/bin/tool",
+                }
+            ],
+        )
+    )
+    assert hardened_reject["ok"] is False
+    hardened_codes = {item["code"] for item in hardened_reject["violations"]}
+    assert "reserved_state_projection_namespace" in hardened_codes
+    assert "state_projection_forbidden_field" in hardened_codes
+    assert "cli_tool_reserved_command" in hardened_codes
+    assert "cli_tool_forbidden_field" in hardened_codes

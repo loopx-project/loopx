@@ -221,6 +221,20 @@ def main() -> int:
     assert "cli_tool_reserved_command" in bad_crd_codes
     assert "cli_tool_side_effect_escalation" in bad_crd_codes
 
+    # 5. Clean-room BYOC operator template CRD manifest validates and qualifies cleanly.
+    clean_room_path = (
+        ROOT / "examples" / "byoc-domain-operator-template" / "domain-pack.manifest.json"
+    )
+    clean_room_raw = json.loads(clean_room_path.read_text(encoding="utf-8"))
+    clean_room_receipt = qualify_domain_pack_execution(
+        clean_room_raw,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["example.allocation.operator.verify"],
+    )
+    assert clean_room_receipt["qualified"] is True, clean_room_receipt
+
     print(
         json.dumps(
             {
@@ -229,6 +243,7 @@ def main() -> int:
                 "public_receipt_digest": public_receipt["receipt_digest"],
                 "pinned_receipt_digest": pinned_receipt["receipt_digest"],
                 "crd_receipt_digest": crd_receipt["receipt_digest"],
+                "clean_room_receipt_digest": clean_room_receipt["receipt_digest"],
                 "negative_cases_verified": 4,
             }
         )

@@ -1,0 +1,63 @@
+{
+  "schema_version": "loopx_domain_pack_manifest_v0",
+  "pack_id": "example.byoc_allocation_operator",
+  "pack_version": "0.1.0",
+  "title": "Clean-Room BYOC Allocation Domain Operator Pack",
+  "capabilities": [
+    {
+      "capability_id": "example.allocation.operator.verify",
+      "kind": "operator",
+      "entrypoint": "examples/byoc-domain-operator-template/loopx-byoc-operator",
+      "side_effect": "read_only",
+      "requires_network": false
+    }
+  ],
+  "verify_tree_pack": {
+    "pack_id": "example.byoc_allocation_operator.verify_tree",
+    "tiers": [
+      "L0_core",
+      "L1_public"
+    ],
+    "manifest_sha256": null,
+    "pinned_revision": null,
+    "optional_for_public_contributors": true
+  },
+  "external_event_ledger": {
+    "enabled": false,
+    "schema_version": "loopx_external_event_ledger_v0",
+    "editable_by_owner": true,
+    "zero_egress_required": true
+  },
+  "byoc_policy": {
+    "zero_egress_required": true,
+    "network_policy": "loopback_only",
+    "allowed_hosts": [
+      "127.0.0.1",
+      "localhost"
+    ],
+    "require_telemetry_suppressed": true
+  },
+  "authority_policy": {
+    "grants_goal_authority": false,
+    "grants_merge_authority": false,
+    "require_explicit_owner_gate_for_external_writes": true
+  },
+  "domain_state_projection": {
+    "storage_backend": "self_hosted_postgres",
+    "namespace": "domain_pack.allocation_example",
+    "projection_mode": "digest_only",
+    "core_schema_coupling": false,
+    "zero_egress_required": true
+  },
+  "cli_tools": [
+    {
+      "tool_id": "example.allocation.cli.check",
+      "command": "allocation-check",
+      "capability_id": "example.allocation.operator.verify",
+      "extension_id": "loopx-byoc-operator-example",
+      "input_schema_version": "byoc_domain_operator_example_v0",
+      "side_effect": "read_only",
+      "requires_execute_flag": false
+    }
+  ]
+}

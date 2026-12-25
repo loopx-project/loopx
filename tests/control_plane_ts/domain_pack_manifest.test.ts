@@ -497,3 +497,96 @@ test("validateDomainPackManifest fails closed on core schema coupling, reserved/
   assert.ok(cliCodes.has("cli_tool_unknown_capability"));
   assert.ok(cliCodes.has("invalid_cli_tool_extension_id"));
 });
+
+test("validateDomainPackManifest blocks dotted reserved schemas, forbidden secret/path fields, and expanded Core CLI commands", () => {
+  for (const ns of [
+    "public.eval_state",
+    "information_schema.tables",
+    "loopx_internal.state",
+    "domain_pack.pg_temp_1",
+  ]) {
+    const res = validateDomainPackManifest(
+      makeValidManifest({
+        domain_state_projection: {
+          storage_backend: "self_hosted_postgres",
+          namespace: ns,
+          projection_mode: "digest_only",
+          core_schema_coupling: false,
+          zero_egress_required: true,
+        },
+      }),
+    );
+    assert.equal(res.ok, false, `expected reserved namespace rejection for ${ns}`);
+    assert.ok(
+      res.violations.some((v) => v.code === "reserved_state_projection_namespace"),
+      `missing reserved_state_projection_namespace for ${ns}`,
+    );
+  }
+
+  for (const badNs of ["foo..bar", ".leading", "trailing.", "a::b"]) {
+    const res = validateDomainPackManifest(
+      makeValidManifest({
+        domain_state_projection: {
+          storage_backend: "self_hosted_postgres",
+          namespace: badNs,
+          projection_mode: "digest_only",
+          core_schema_coupling: false,
+          zero_egress_required: true,
+        },
+      }),
+    );
+    assert.equal(res.ok, false, `expected invalid namespace rejection for ${badNs}`);
+    assert.ok(
+      res.violations.some((v) => v.code === "invalid_state_projection_namespace"),
+    );
+  }
+
+  const secretFields = validateDomainPackManifest(
+    makeValidManifest({
+      domain_state_projection: {
+        storage_backend: "self_hosted_postgres",
+        namespace: "domain_pack.safe_eval",
+        projection_mode: "digest_only",
+        core_schema_coupling: false,
+        zero_egress_required: true,
+        dsn: "postgresql://admin:pw@127.0.0.1:5432/eval",
+        local_path: "/private/pg",
+      },
+      cli_tools: [
+        {
+          tool_id: "sample.cli.shadow_dp",
+          command: "domain-pack",
+          capability_id: "sample.operator.evaluate",
+          extension_id: null,
+          input_schema_version: "sample_v0",
+          side_effect: "read_only",
+          requires_execute_flag: false,
+          secret: "top-secret",
+        },
+        {
+          tool_id: "sample.cli.shadow_cap",
+          command: "capability",
+          capability_id: "sample.operator.evaluate",
+          extension_id: null,
+          input_schema_version: "sample_v0",
+          side_effect: "read_only",
+          requires_execute_flag: false,
+        },
+        {
+          tool_id: "sample.cli.shadow_diag",
+          command: "diagnose",
+          capability_id: "sample.operator.evaluate",
+          extension_id: null,
+          input_schema_version: "sample_v0",
+          side_effect: "read_only",
+          requires_execute_flag: false,
+        },
+      ],
+    }),
+  );
+  assert.equal(secretFields.ok, false);
+  const codes = new Set(secretFields.violations.map((v) => v.code));
+  assert.ok(codes.has("state_projection_forbidden_field"));
+  assert.ok(codes.has("cli_tool_forbidden_field"));
+  assert.ok(codes.has("cli_tool_reserved_command"));
+});

@@ -112,39 +112,110 @@ const RESERVED_STATE_NAMESPACES = new Set([
   "loopx_internal",
 ]);
 const RESERVED_CORE_CLI_COMMANDS = new Set([
+  "agent-capabilities",
+  "agent-context",
+  "agent-directory",
+  "agent-onboard",
+  "agent-turn-recall",
   "auth",
+  "authority-archive",
+  "automation-cadence",
+  "backup-state",
+  "benchmark",
+  "bind-agent-thread",
   "bootstrap",
+  "bootstrap-command-pack",
   "canary",
+  "capability",
+  "change-window",
   "chat",
   "check",
+  "checkpoint-context",
+  "commands",
+  "configuration-backup",
+  "configure-goal",
+  "connect",
+  "connector",
+  "coordination-shadow",
   "dashboard",
+  "deepresearch",
+  "delegation",
+  "diagnose",
   "doctor",
+  "domain-pack",
   "explore",
   "extension",
+  "external-evidence",
+  "first-run-report",
   "goal",
   "goal-acceptance",
+  "goal-lifecycle",
   "handoff",
+  "handoff-mode",
+  "heartbeat-prequota",
+  "heartbeat-prompt",
   "help",
   "history",
+  "host-mode-plan",
   "init",
+  "issue-fix",
   "lark",
   "lark-inbox",
   "machine-config",
   "manager-inbox",
+  "migrate-local-state",
+  "ml-experiment",
+  "operator-gate",
+  "performance-diagnosis",
   "pr-review",
+  "presentation",
+  "preset",
   "project",
   "quota",
+  "read-only-map",
+  "ready-score",
   "refresh-state",
+  "register-agent",
+  "registry",
+  "registry-boundary",
+  "remote-authority",
+  "review-batch",
+  "reward",
   "run",
   "scheduler",
+  "serve-status",
+  "slash-commands",
+  "start-goal",
   "status",
   "steward",
+  "summary-all",
+  "task-lease",
   "todo",
   "turn",
+  "update",
   "upgrade",
+  "upgrade-plan",
+  "usage-ping",
   "verify",
   "version",
   "workbench",
+  "workflow-skills",
+]);
+const ALLOWED_STATE_PROJECTION_KEYS = new Set([
+  "storage_backend",
+  "namespace",
+  "projection_mode",
+  "core_schema_coupling",
+  "zero_egress_required",
+]);
+const ALLOWED_CLI_TOOL_KEYS = new Set([
+  "tool_id",
+  "command",
+  "capability_id",
+  "extension_id",
+  "input_schema_version",
+  "side_effect",
+  "requires_execute_flag",
 ]);
 const SIDE_EFFECT_RANK: Readonly<Record<DomainPackSideEffectMode, number>> = {
   read_only: 0,
@@ -816,6 +887,18 @@ export function validateDomainPackManifest(
       );
     } else {
       const sp = raw.domain_state_projection;
+      let hasForbiddenSpField = false;
+      for (const key of Object.keys(sp)) {
+        if (!ALLOWED_STATE_PROJECTION_KEYS.has(key)) {
+          hasForbiddenSpField = true;
+          push(
+            "state_projection_forbidden_field",
+            `domain_state_projection.${key}`,
+            `undeclared or sensitive field '${key}' is forbidden in domain_state_projection`,
+          );
+        }
+      }
+
       const validBackend =
         typeof sp.storage_backend === "string" &&
         (DOMAIN_PACK_STATE_STORAGE_BACKENDS as readonly string[]).includes(
@@ -837,16 +920,27 @@ export function validateDomainPackManifest(
         rawNamespace.includes("://") ||
         rawNamespace.includes("@") ||
         rawNamespace.includes("/") ||
-        rawNamespace.includes("\\");
+        rawNamespace.includes("\\") ||
+        rawNamespace.includes("..") ||
+        rawNamespace.startsWith(".") ||
+        rawNamespace.endsWith(".") ||
+        rawNamespace.startsWith(":") ||
+        rawNamespace.endsWith(":");
+      const namespaceSegments = lowerNamespace.split(/[.:]/);
       const namespaceReserved =
         RESERVED_STATE_NAMESPACES.has(lowerNamespace) ||
-        lowerNamespace.startsWith("pg_") ||
-        lowerNamespace.startsWith("loopx_core_") ||
-        lowerNamespace.startsWith("loopx_core.");
+        namespaceSegments.some(
+          (seg) =>
+            RESERVED_STATE_NAMESPACES.has(seg) ||
+            seg.startsWith("pg_") ||
+            seg.startsWith("loopx_core") ||
+            seg.startsWith("loopx_internal"),
+        );
       const validNamespace =
         rawNamespace.length > 0 &&
         rawNamespace.length <= MAX_STATE_NAMESPACE_CHARS &&
         !namespaceHasForbiddenUri &&
+        !namespaceSegments.some((seg) => seg.length === 0) &&
         IDENTIFIER_RE.test(rawNamespace) &&
         !namespaceReserved;
       if (namespaceReserved) {
@@ -899,6 +993,7 @@ export function validateDomainPackManifest(
       }
 
       if (
+        !hasForbiddenSpField &&
         validBackend &&
         validNamespace &&
         validMode &&
@@ -948,6 +1043,18 @@ export function validateDomainPackManifest(
             "cli_tools entry must be an object",
           );
           continue;
+        }
+
+        let hasForbiddenCliField = false;
+        for (const key of Object.keys(entry)) {
+          if (!ALLOWED_CLI_TOOL_KEYS.has(key)) {
+            hasForbiddenCliField = true;
+            push(
+              "cli_tool_forbidden_field",
+              `${fieldPrefix}.${key}`,
+              `undeclared or sensitive field '${key}' is forbidden in cli_tools entry`,
+            );
+          }
         }
 
         const toolId =
@@ -1080,6 +1187,7 @@ export function validateDomainPackManifest(
         }
 
         if (
+          !hasForbiddenCliField &&
           toolId &&
           validCommandSyntax &&
           !reservedCommand &&
