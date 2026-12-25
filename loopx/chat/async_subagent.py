@@ -31,7 +31,7 @@ LOGGER = logging.getLogger(__name__)
 _OPAQUE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 
 _SPAWN_GLOBAL_LOCK = threading.Lock()
-_SPAWN_PARENT_LOCKS: dict[str, threading.Lock] = {}
+_SPAWN_PARENT_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 _CALLBACK_LOCKS_GUARD = threading.Lock()
 _CALLBACK_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 
@@ -61,13 +61,32 @@ def _require_opaque_session_id(value: object, *, field: str) -> str:
     return token
 
 
-def _spawn_parent_lock(parent_session_id: str) -> threading.Lock:
-    with _SPAWN_GLOBAL_LOCK:
-        lock = _SPAWN_PARENT_LOCKS.get(parent_session_id)
-        if lock is None:
+def _acquire_spawn_parent_lock(parent_session_id: str) -> threading.Lock:
+    with _CALLBACK_LOCKS_GUARD:
+        entry = _SPAWN_PARENT_LOCKS.get(parent_session_id)
+        if entry is None:
             lock = threading.Lock()
-            _SPAWN_PARENT_LOCKS[parent_session_id] = lock
-        return lock
+            _SPAWN_PARENT_LOCKS[parent_session_id] = (lock, 1)
+        else:
+            lock, refs = entry
+            _SPAWN_PARENT_LOCKS[parent_session_id] = (lock, refs + 1)
+    lock.acquire()
+    return lock
+
+
+def _release_spawn_parent_lock(parent_session_id: str, lock: threading.Lock) -> None:
+    lock.release()
+    with _CALLBACK_LOCKS_GUARD:
+        entry = _SPAWN_PARENT_LOCKS.get(parent_session_id)
+        if entry is None:
+            return
+        cur_lock, refs = entry
+        if cur_lock is not lock:
+            return
+        if refs <= 1:
+            _SPAWN_PARENT_LOCKS.pop(parent_session_id, None)
+        else:
+            _SPAWN_PARENT_LOCKS[parent_session_id] = (cur_lock, refs - 1)
 
 
 def _acquire_callback_lock(child_session_id: str) -> threading.Lock:
@@ -284,8 +303,8 @@ def spawn_async_subagent(
     # Serialize count -> plan -> create_session -> create_queued_turn under both
     # a per-parent lock and the global spawn lock, while keeping worker dispatch
     # (`resume_session_queue`) strictly outside locks to prevent deadlocks.
-    parent_lock = _spawn_parent_lock(parent_sid)
-    with parent_lock:
+    parent_lock = _acquire_spawn_parent_lock(parent_sid)
+    try:
         with _SPAWN_GLOBAL_LOCK:
             parent = controller.store.load_session(parent_sid)
             if parent is None:
@@ -376,6 +395,8 @@ def spawn_async_subagent(
                 message=str(plan["prompt"]),
                 origin="subagent_spawn",
             )
+    finally:
+        _release_spawn_parent_lock(parent_sid, parent_lock)
 
     controller.resume_session_queue(
         session_id=child_id,

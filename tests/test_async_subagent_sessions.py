@@ -432,7 +432,16 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
             pass
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/tmp/claude-cfg")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp-secret-do-not-leak")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:8080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("NODE_EXTRA_CA_CERTS", "/etc/ssl/corp-ca.pem")
+    monkeypatch.setenv("OPENCODE_CUSTOM_FLAG", "enabled")
+    monkeypatch.setenv("LOOPX_HUB_TOKEN", "hub-secret-do-not-leak")
+    monkeypatch.setenv("LOOPX_WORKBENCH_SECRET", "wb-secret-do-not-leak")
+    monkeypatch.setenv("LOOPX_SESSION_TOKEN", "loopx-secret-do-not-leak")
     monkeypatch.setattr(OarChatAdapter, "start", classmethod(lambda cls, **kw: _StubOarAdapter(**kw)))
 
     store = ChatSessionStore(tmp_path / "rt-open", compact_on_init=False, startup_maintenance=False)
@@ -482,10 +491,54 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     env = call["client_environment"]
     assert env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
     assert env["LOOPX_PARENT_SESSION_ID"] == "child-cold-1"
-    assert "OPENAI_API_KEY" not in env  # P1-3: no secrets leaked
+    assert env["HTTPS_PROXY"] == "http://proxy.internal:8080"
+    assert env["NO_PROXY"] == "127.0.0.1,localhost"
+    assert env["NODE_EXTRA_CA_CERTS"] == "/etc/ssl/corp-ca.pem"
+    assert "OPENAI_API_KEY" not in env  # P1-3: agy-cli excludes unrelated credentials
+    assert "ANTHROPIC_API_KEY" not in env
     assert "GITHUB_TOKEN" not in env
+    assert "LOOPX_HUB_TOKEN" not in env
     persisted = store.load_session("child-cold-1")
     assert persisted is not None and persisted["upstream_thread_id"] == "real-native-thread-999"  # P0-1 writeback
+
+    # Round 2 P1-1: claude-code retains Anthropic/Claude + proxy/CA, excludes unrelated secrets
+    controller._start_adapter(
+        agent_id="claude-code",
+        work_dir=tmp_path,
+        goal_id="goal-demo",
+        objective="Claude check",
+        managed_read_default=True,
+        oar_permission_mode="unrestricted_explicit",
+        session_id="claude-session-1",
+    )
+    claude_env = captured_oar_calls[-1]["client_environment"]
+    assert claude_env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+    assert claude_env["CLAUDE_CONFIG_DIR"] == "/tmp/claude-cfg"
+    assert claude_env["HTTPS_PROXY"] == "http://proxy.internal:8080"
+    assert claude_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
+    assert claude_env["LOOPX_PARENT_SESSION_ID"] == "claude-session-1"
+    assert "OPENAI_API_KEY" not in claude_env
+    assert "GITHUB_TOKEN" not in claude_env
+    assert "LOOPX_HUB_TOKEN" not in claude_env
+
+    # Round 2 P1-1: other OAR runtimes (e.g. opencode) retain own env & proxy, strip LoopX hub secrets
+    controller._start_adapter(
+        agent_id="opencode",
+        work_dir=tmp_path,
+        goal_id="goal-demo",
+        objective="OpenCode check",
+        managed_read_default=True,
+        oar_permission_mode="unrestricted_explicit",
+        session_id="opencode-session-1",
+    )
+    oc_env = captured_oar_calls[-1]["client_environment"]
+    assert oc_env["OPENCODE_CUSTOM_FLAG"] == "enabled"
+    assert oc_env["HTTPS_PROXY"] == "http://proxy.internal:8080"
+    assert oc_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
+    assert oc_env["LOOPX_PARENT_SESSION_ID"] == "opencode-session-1"
+    assert "LOOPX_HUB_TOKEN" not in oc_env
+    assert "LOOPX_WORKBENCH_SECRET" not in oc_env
+    assert "LOOPX_SESSION_TOKEN" not in oc_env
     controller.close()
 
     # P1-2 (read-only parent cannot escalate), P1-4 (no scripted), P1-5 (concurrency cap), P1-6 (invalid ID -> 400)

@@ -713,20 +713,52 @@ class ChatSessionLifecycleMixin:
             chat_url = getattr(self, "local_chat_url", None)
             if not isinstance(chat_url, str) or not chat_url.strip() or not session_id:
                 return None
-            # Strict minimal non-secret allowlist: OAR's `oarProcessEnvironment`
-            # replaces `process.env` with `clientEnvironment`, so never copy the
-            # full `os.environ` (which may hold API keys/tokens) into runtimes
-            # that log env state. Only LOOPX_CHAT_URL and LOOPX_PARENT_SESSION_ID
-            # are injected on the OAR runtime path here; codex/antigravity LS
-            # launch contracts are managed separately.
-            safe_keys = (
+            # OAR's `oarProcessEnvironment` replaces `process.env` with
+            # `clientEnvironment`, so tailor the forwarded environment by runtime:
+            # - Common base includes proxy and CA bundle variables so devbox /
+            #   corporate proxies keep working.
+            # - `agy-cli` (known to log env state) receives only the non-secret base.
+            # - `claude-code` receives base + Anthropic/Claude/Bedrock/Vertex keys.
+            # - Other OAR runtimes retain host env minus LoopX/Workbench hub secrets.
+            base_keys = (
                 "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM",
                 "TMPDIR", "TMP", "TEMP", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "NO_COLOR",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+                "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
             )
+            base_prefixes = ("LC_", "XDG_")
+            claude_keys = (
+                "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
+                "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+                "GOOGLE_CLOUD_PROJECT", "CLOUD_ML_REGION",
+            )
+            claude_prefixes = ("ANTHROPIC_", "CLAUDE_", "VERTEX_")
+            hub_secret_prefixes = ("LOOPX_HUB_", "LOOPX_WORKBENCH_", "LOOPX_AUTH_", "LOOPX_DAEMON_")
+
             env: dict[str, str] = {}
-            for key, value in os.environ.items():
-                if key in safe_keys or key.startswith(("LC_", "XDG_")):
+            if agent_id == "agy-cli":
+                for key, value in os.environ.items():
+                    if key in base_keys or key.startswith(base_prefixes):
+                        env[key] = value
+            elif agent_id == "claude-code":
+                for key, value in os.environ.items():
+                    if (
+                        key in base_keys
+                        or key.startswith(base_prefixes)
+                        or key in claude_keys
+                        or key.startswith(claude_prefixes)
+                    ):
+                        env[key] = value
+            else:
+                for key, value in os.environ.items():
+                    upper = key.upper()
+                    if upper.startswith(hub_secret_prefixes):
+                        continue
+                    if upper.startswith("LOOPX_") and ("TOKEN" in upper or "SECRET" in upper):
+                        continue
                     env[key] = value
+
             env["LOOPX_CHAT_URL"] = chat_url.strip()
             env["LOOPX_PARENT_SESSION_ID"] = session_id
             return env
