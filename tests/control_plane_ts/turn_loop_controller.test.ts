@@ -457,6 +457,58 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     assert.deepEqual((res.value as JsonObject).followups, [{}]);
   }
 
+  // Journal-verified zero-write retryable host_failure (e.g. transport_lost) on autonomous_replan_required
+  // schedules bounded retries honoring host_failure retry policy and fails closed once exhausted or mutated.
+  const transportLostFailure = {
+    schema_version: "loopx_turn_host_failure_v0",
+    kind: "transport_lost",
+    attempt: 1,
+    retryable: true,
+    retry: {strategy: "same_configuration", max_attempts: 3, backoff_seconds: 10},
+  };
+  for (const [waitCount, expectedDelay] of [[1, 60], [2, 120]] as const) {
+    const retryRes = controllerRequest({
+      operation: "scheduled_followup",
+      decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation,
+      wait_count: waitCount,
+      checks: [makeReplanCheck(transportLostFailure, "transport_lost")],
+    });
+    assert.equal(retryRes.ok, true);
+    assert.deepEqual((retryRes.value as JsonObject).followups, [{recheck_after_seconds: expectedDelay}]);
+  }
+  const spoofedAuthFailure = {
+    schema_version: "loopx_turn_host_failure_v0",
+    kind: "auth_failed",
+    attempt: 1,
+    retryable: true,
+    retry: {strategy: "same_configuration", max_attempts: 3, backoff_seconds: 10},
+  };
+  const tamperedPolicyFailure = {
+    ...transportLostFailure,
+    retry: {strategy: "same_configuration", max_attempts: 3, backoff_seconds: 15},
+  };
+  for (const [waitCount, badRetryCheck] of [
+    [3, makeReplanCheck(transportLostFailure, "transport_lost")],
+    [1, makeReplanCheck(spoofedAuthFailure, "auth_failed")],
+    [1, makeReplanCheck(tamperedPolicyFailure, "transport_lost")],
+    [1, makeReplanCheck(transportLostFailure, "transport_lost", {
+      effects: {host_invoked: true, state_written: true, quota_spent: false, scheduler_acknowledged: false},
+    })],
+  ] as const) {
+    const failClosed = controllerRequest({
+      operation: "scheduled_followup",
+      decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation,
+      wait_count: waitCount,
+      checks: [badRetryCheck],
+    });
+    assert.equal(failClosed.ok, true);
+    assert.deepEqual((failClosed.value as JsonObject).followups, [{}]);
+  }
+
   const choiceSource = {
     ok: true,
     goal_id: identity.goal_id,

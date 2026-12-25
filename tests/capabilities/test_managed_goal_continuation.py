@@ -2703,3 +2703,25 @@ def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypat
     assert result is None
     assert submitted == []
     assert resolve_calls == 0
+
+
+def test_review_needs_journal_includes_retryable_host_failure_only() -> None:
+    from loopx.capabilities.native_chat.managed_retry import _review_needs_journal
+
+    assert _review_needs_journal({
+        "result_kind": "host_failure",
+        "host_failure": {"kind": "transport_lost", "retryable": True},
+    }) is True
+    assert _review_needs_journal({
+        "result_kind": "host_failure",
+        "error_code": "quota_exhausted",
+        "host_failure": {"kind": "quota_exhausted", "retryable": False},
+    }) is True
+    assert _review_needs_journal({
+        "result_kind": "host_failure",
+        "host_failure": {"kind": "auth_required", "retryable": False},
+    }) is False
+    assert _review_needs_journal({
+        "result_kind": "host_failure",
+        "host_failure": None,
+    }) is False
