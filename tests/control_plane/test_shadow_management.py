@@ -239,3 +239,81 @@ def test_mixed_root_digests_are_rejected_by_both_readers_without_touching_the_jo
     assert path.read_bytes() == before
     assert _typescript_reads(alias) == {"accepted": False, "code": "shadow_management_state_invalid"}
     assert path.read_bytes() == before
+
+
+def test_shadow_management_fails_closed_on_symlinks_hard_links_and_oversized_files(
+    tmp_path: Path,
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX symlink and hard-link semantics")
+    from loopx.control_plane.coordination.local_authority_shadow_projection import (
+        ShadowRegularFileError,
+        read_exclusive_regular_bytes,
+    )
+
+    state_path = shadow_management_state_path(tmp_path, "goal-a")
+    state_path.parent.mkdir(parents=True)
+    digest = _root_digest(tmp_path, canonical=True)
+    valid_bytes = json.dumps(_active_journal(state_digest=digest, binding_digest=digest)).encode("utf-8")
+
+    # Dangling symlink at state.json must NOT masquerade as absent state (None).
+    state_path.symlink_to(tmp_path / "missing-state.json")
+    with pytest.raises(ShadowManagementError) as failure:
+        require_shadow_primary_write_allowed(tmp_path, "goal-a")
+    assert failure.value.code == "shadow_management_state_invalid"
+
+    # Live symlink at state.json must fail closed.
+    external = tmp_path / "external-state.json"
+    external.write_bytes(valid_bytes)
+    state_path.unlink()
+    state_path.symlink_to(external)
+    with pytest.raises(ShadowManagementError) as failure:
+        read_shadow_management_state(tmp_path, "goal-a")
+    assert failure.value.code == "shadow_management_state_invalid"
+
+    # Hard-linked state.json must fail closed.
+    state_path.unlink()
+    os.link(external, state_path)
+    with pytest.raises(ShadowManagementError) as failure:
+        read_shadow_management_state(tmp_path, "goal-a")
+    assert failure.value.code == "shadow_management_state_invalid"
+    state_path.unlink()
+
+    # Positive control + size-cap check.
+    state_path.write_bytes(valid_bytes)
+    assert require_shadow_primary_write_allowed(tmp_path, "goal-a") is not None
+    with pytest.raises(ShadowRegularFileError) as oversized:
+        read_exclusive_regular_bytes(state_path, max_bytes=8)
+    assert oversized.value.kind == "too_large"
+
+
+@pytest.mark.stage2c_e2e
+@pytest.mark.parametrize("tamper", ["symlink", "dangling_symlink", "hard_link"])
+def test_bound_source_path_rejects_symlink_and_hard_linked_manifest(
+    tmp_path: Path, tamper: str
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX symlink and hard-link semantics")
+    from loopx.control_plane.coordination import shadow_management as management
+    from shadow_e2e_fixture import workspace
+
+    w = workspace(tmp_path)
+    binding = require_shadow_primary_write_allowed(w.runtime, w.goal)
+    assert binding is not None
+    [manifest] = management.shadow_management_directory(w.runtime, w.goal).glob(
+        "operations/*/manifest.json"
+    )
+    raw = manifest.read_bytes()
+    external = tmp_path / "external-manifest.json"
+    if tamper == "symlink":
+        external.write_bytes(raw)
+        manifest.unlink()
+        manifest.symlink_to(external)
+    elif tamper == "dangling_symlink":
+        manifest.unlink()
+        manifest.symlink_to(tmp_path / "missing-manifest.json")
+    else:
+        os.link(manifest, external)
+
+    with pytest.raises(ShadowManagementError, match="shadow_management_manifest_invalid"):
+        management.read_shadow_bootstrap_source_path(w.runtime, w.goal, binding)

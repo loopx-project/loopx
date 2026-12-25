@@ -2,8 +2,13 @@ import {verifyShadowRegistrySource, withShadowRegistrySource} from "./shadow_reg
 import {projectCoordinationSource, SOURCE_PROJECTION_REQUEST_SCHEMA, currentGraphTodoIds} from "./source_projection.ts";
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { open, readFile, readdir, lstat, realpath } from "node:fs/promises";
+import { open, readdir, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import {
+  readExclusiveRegularFile,
+  SHADOW_MAX_ARTIFACT_BYTES,
+  ShadowRegularFileError,
+} from "./shadow_regular_file_io.ts";
 
 import type { JsonObject } from "../effect_program.ts";
 import { withFileMutationLock } from "../effect_runtime_io.ts";
@@ -116,9 +121,19 @@ async function withPrePromotionSourceLocks<T>(request: ShadowRequest, operation:
 function bytesDigest(value: Uint8Array): string {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
 }
-async function optionalBytes(path: string): Promise<Buffer | null> {
-  try { return await readFile(path); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+async function optionalBytes(
+  path: string,
+  options: { allowHardLinks?: boolean; invalidErrorCode: string },
+): Promise<Buffer | null> {
+  try {
+    return await readExclusiveRegularFile(path, {
+      optional: true,
+      allowHardLinks: options.allowHardLinks ?? false,
+    });
+  } catch (error) {
+    if (error instanceof ShadowRegularFileError) {
+      throw new ShadowManagementError(options.invalidErrorCode);
+    }
     throw error;
   }
 }
@@ -140,12 +155,21 @@ async function sourceLeaseDirectory(root: string, goal: string): Promise<Stats |
 }
 async function sourceLeaseBytes(path: string): Promise<Buffer> {
   const before = await lstat(path);
-  if (!before.isFile() || before.isSymbolicLink()) throw new ShadowManagementError("source_lease_inventory_invalid");
+  if (!before.isFile() || before.isSymbolicLink()
+      || (process.platform !== "win32" && before.nlink > 1)
+      || before.size > SHADOW_MAX_ARTIFACT_BYTES) {
+    throw new ShadowManagementError("source_lease_inventory_invalid");
+  }
   const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || before.dev !== opened.dev || before.ino !== opened.ino) throw new ShadowManagementError("source_changed_retry");
+    if (!opened.isFile() || (process.platform !== "win32" && opened.nlink > 1)
+        || opened.size > SHADOW_MAX_ARTIFACT_BYTES) {
+      throw new ShadowManagementError("source_lease_inventory_invalid");
+    }
+    if (before.dev !== opened.dev || before.ino !== opened.ino) throw new ShadowManagementError("source_changed_retry");
     const bytes = await handle.readFile();
+    if (bytes.length > SHADOW_MAX_ARTIFACT_BYTES) throw new ShadowManagementError("source_lease_inventory_invalid");
     const after = await handle.stat();
     const current = await lstat(path);
     // Tolerate Windows ctime-only skew only with a volume and file index in
@@ -153,6 +177,7 @@ async function sourceLeaseBytes(path: string): Promise<Buffer> {
     const fenceCtime = process.platform !== "win32" ||
       !(before.dev && before.ino && after.dev && after.ino && current.dev && current.ino);
     if (current.isSymbolicLink() || current.dev !== opened.dev || current.ino !== opened.ino ||
+        (process.platform !== "win32" && (after.nlink > 1 || current.nlink > 1)) ||
         before.size !== bytes.length || after.size !== bytes.length || current.size !== bytes.length ||
         before.mtimeMs !== after.mtimeMs || after.mtimeMs !== current.mtimeMs ||
         (fenceCtime && (before.ctimeMs !== after.ctimeMs || after.ctimeMs !== current.ctimeMs))) {
@@ -200,7 +225,10 @@ export async function verifyShadowSourceSnapshot(request: ShadowRequest): Promis
   if (!canonicalAuthorityBytes(rebuilt).equals(canonicalAuthorityBytes(request.projection))) {
     throw new ShadowManagementError("source_projection_invalid");
   }
-  const bytes = await optionalBytes(String(snapshot.state_path));
+  const bytes = await optionalBytes(String(snapshot.state_path), {
+    allowHardLinks: true,
+    invalidErrorCode: "source_changed_retry",
+  });
   if (bytes === null || bytesDigest(bytes) !== snapshot.state_bytes_sha256) throw new ShadowManagementError("source_changed_retry");
   const directory = join(request.runtime_root, "goals", request.goal_id, "task-leases");
   const directoryBefore = await sourceLeaseDirectory(request.runtime_root, request.goal_id);
@@ -242,7 +270,10 @@ export async function verifyShadowSourceSnapshot(request: ShadowRequest): Promis
     exact(evidence, ["path", "bytes_sha256"], "evidence source");
     const path = text(evidence.path, "evidence path");
     if (!isAbsolute(path)) throw new ShadowManagementError("source_snapshot_invalid");
-    const data = await optionalBytes(path);
+    const data = await optionalBytes(path, {
+      allowHardLinks: true,
+      invalidErrorCode: "source_changed_retry",
+    });
     if ((data === null ? null : bytesDigest(data)) !== evidence.bytes_sha256) throw new ShadowManagementError("source_changed_retry");
   }
 }
@@ -300,7 +331,13 @@ async function pendingOutbox(root: string, goal: string,
   const inventory = await readdir(outbox, { withFileTypes: true });
   if (inventory.some((item) => !["manifest.json", "todos", "leases"].includes(item.name) || item.isSymbolicLink() ||
       (item.name === "manifest.json" ? !item.isFile() : !item.isDirectory()))) throw new ShadowLineageError("outbox_unproved_residue");
-  const manifestBytes = await optionalBytes(join(outbox, "manifest.json"));
+  let manifestBytes: Buffer | null;
+  try {
+    manifestBytes = await readExclusiveRegularFile(join(outbox, "manifest.json"), { optional: true });
+  } catch (error) {
+    if (error instanceof ShadowRegularFileError) throw new ShadowLineageError("outbox_manifest_unproved");
+    throw error;
+  }
   if (manifestBytes === null) throw new ShadowLineageError("outbox_manifest_unproved");
   let manifest: unknown;
   try { manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes)); }
@@ -322,7 +359,9 @@ async function pendingOutbox(root: string, goal: string,
     if (names.some((name) => name !== "drain-cursor.json")) return true;
     if (names.includes("drain-cursor.json")) {
       const stat = await lstat(join(directory, "drain-cursor.json"));
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new ShadowLineageError("outbox_file_invalid");
+      if (!stat.isFile() || stat.isSymbolicLink() || (process.platform !== "win32" && stat.nlink > 1)) {
+        throw new ShadowLineageError("outbox_file_invalid");
+      }
     }
     const cursor = await readOutboxCursor(directory, partition);
     const settled = transactions.slice(1).filter((transaction) => transaction.receipts[0]?.partition === partition);

@@ -1,7 +1,7 @@
 /** Exact outbox bytes and primary-lock evidence for source transaction recovery.
  * No provider opening, candidate mutation or cleanup belongs to this owner. */
 import {createHash} from "node:crypto";
-import {readFile, readdir} from "node:fs/promises";
+import {readdir} from "node:fs/promises";
 import {join} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
@@ -9,6 +9,7 @@ import {withFileMutationLock} from "../effect_runtime_io.ts";
 import {EffectRuntimeLockTimeoutError} from "../effect_runtime_errors.ts";
 import {authorityUnicodeCompare, canonicalAuthorityBytes, hasExactAuthorityKeys} from "./authority_store_codec.ts";
 import {readShadowBootstrapSourcePath, requireShadowCaptureBinding} from "./shadow_management.ts";
+import {readExclusiveRegularFile, ShadowRegularFileError} from "./shadow_regular_file_io.ts";
 import {OUTBOX_ENTRY_FILE_PATTERN, ShadowLineageError} from "./local_authority_shadow_identity.ts";
 import {legacyCoordinationTodoLockPath, taskLeaseLockPath} from "./legacy_writer_lock_paths.ts";
 import type {CommitEntryRequest, ShadowPartition} from "./local_authority_shadow.ts";
@@ -41,8 +42,14 @@ export async function verifyPendingEntryFiles(request: CommitEntryRequest): Prom
   const entry = request.entry;
   const directory = join(request.runtime_root, "authority-shadow", "outbox", request.goal_id, entry.partition);
   const stem = `${String(entry.seq).padStart(10, "0")}-${entry.entry_id}`;
-  const bytes = await readFile(join(directory, `${stem}.prepared.json`));
-  requireLineage(`sha256:${createHash("sha256").update(bytes).digest("hex")}` === entry.prepared_sha256,
+  let bytes: Buffer | null;
+  try {
+    bytes = await readExclusiveRegularFile(join(directory, `${stem}.prepared.json`));
+  } catch (error) {
+    if (error instanceof ShadowRegularFileError) throw new ShadowLineageError("outbox_file_invalid");
+    throw error;
+  }
+  requireLineage(bytes !== null && `sha256:${createHash("sha256").update(bytes).digest("hex")}` === entry.prepared_sha256,
     "outbox_prepared_bytes_mismatch");
   const prepared = requireJsonObject(JSON.parse(bytes.toString("utf8")), "prepared entry");
   requireLineage(prepared.schema_version === LOCAL_AUTHORITY_SHADOW_OUTBOX_ENTRY_SCHEMA &&
@@ -59,8 +66,11 @@ export async function verifyPendingEntryFiles(request: CommitEntryRequest): Prom
       "outbox_prepared_projection_mismatch");
   }
   let markerBytes: Buffer | null = null;
-  try { markerBytes = await readFile(join(directory, `${stem}.committed.json`)); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  try {
+    markerBytes = await readExclusiveRegularFile(join(directory, `${stem}.committed.json`), { optional: true });
+  } catch (error) {
+    if (error instanceof ShadowRegularFileError) throw new ShadowLineageError("outbox_file_invalid");
+    throw error;
   }
   requireLineage((markerBytes === null ? null : `sha256:${createHash("sha256").update(markerBytes).digest("hex")}`) === entry.committed_sha256,
     "outbox_committed_bytes_mismatch");
@@ -99,8 +109,14 @@ export async function withMarkerlessSourceProof<T>(
         (Number(match[1]) !== entry.seq || match[2] === entry.entry_id), "source_transaction_unproved");
     }
     let source: Buffer | null = null;
-    try { source = await readFile(sourcePath); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    try {
+      source = await readExclusiveRegularFile(sourcePath, {
+        optional: true,
+        allowHardLinks: entry.partition === "todos",
+      });
+    } catch (error) {
+      if (error instanceof ShadowRegularFileError) throw new ShadowLineageError("source_transaction_unproved");
+      throw error;
     }
     const digest = source === null ? null : `sha256:${createHash("sha256").update(source).digest("hex")}`;
     if (resolutionPolicy === "derive_from_source") {
