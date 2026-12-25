@@ -41,7 +41,8 @@ from .managed_material_review_recovery import (
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
-    _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
+    _is_quota_exhausted_native, _progress_after_wait, _retry_across_executors, held_choice_ids,
+    next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, task_stop_observation, _owned_execution,
@@ -604,6 +605,48 @@ def _next_advancement(
             # is an admission failure, not the wait of an excluded sibling.
             if choices and controller is not None and following is not None:
                 record_check(controller, actor["session_id"], "admission_failed", **(drift_facts or {}))
+            elif (
+                not choices
+                and isinstance(original, Mapping)
+                and original.get("ok") is False
+                and original.get("status") == "failed"
+                and original.get("result_kind") == "host_failure"
+                and not _is_quota_exhausted_native(original)
+            ):
+                orig_receipt = original.get("receipt")
+                orig_lineage = orig_receipt.get("lineage") if isinstance(orig_receipt, Mapping) else None
+                orig_tid = orig_lineage.get("todo_id") if isinstance(orig_lineage, Mapping) else None
+                if (
+                    isinstance(orig_lineage, Mapping)
+                    and orig_lineage.get("goal_id") == actor.get("goal_id")
+                    and orig_lineage.get("agent_id") == actor.get("agent_id")
+                    and isinstance(orig_tid, str)
+                    and orig_tid in todo_ids
+                ):
+                    if i < len(attempts) - 1 and following is not None and max_turns is None and controller is not None:
+                        from .managed_route import reviewed_after_wait
+                        if reviewed_after_wait(store, controller, actor, index, turn, orig_tid, before_turn=following):
+                            continue
+                    if i == len(attempts) - 1 and following is None:
+                        if (
+                            max_turns is None
+                            and candidate_operation is not None
+                            and wake_decision is not None
+                            and controller is not None
+                        ):
+                            from .managed_route import reviewed_after_wait
+                            if reviewed_after_wait(store, controller, actor, index, turn, orig_tid):
+                                decision = wake_decision
+                                if (decision.get("selected_todo") or {}).get("todo_id") != orig_tid:
+                                    decision = decision_for(orig_tid, f"managed-session.{candidate_operation}")
+                                if (
+                                    decision
+                                    and decision.get("should_run") is True
+                                    and (decision.get("selected_todo") or {}).get("todo_id") == orig_tid
+                                ):
+                                    return candidate_operation
+                        if on_wait is not None:
+                            on_wait(original.get("task_read_only") is True, None)
             return None
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else {}

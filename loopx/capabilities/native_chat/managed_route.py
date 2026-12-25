@@ -174,17 +174,33 @@ def _reviewed_targets(store: Any, controller: Any, actor: dict[str, Any],
 def reviewed_after_wait(
     store: Any, controller: Any, actor: dict[str, Any], index: ManagedHistory | None,
     turn: Mapping[str, Any], todo: str,
+    *, before_turn: Mapping[str, Any] | None = None,
 ) -> bool:
     """Only consult the latest review. Never scan past a superseding plan."""
     if not index or not index.replans:
         return False
-    review = index.replans[-1]
     try:
         ended = _resolve("parse_timestamp")(turn.get("completed_at"))
-        if not ended or review["start"] <= ended:
+        if not ended:
             return False
-        plan = _reviewed_targets(store, controller, actor, review, todo)
-        return plan is not None and todo in plan[0]
+        if before_turn is None:
+            review = index.replans[-1]
+            if review["start"] <= ended:
+                return False
+            plan = _reviewed_targets(store, controller, actor, review, todo)
+            return plan is not None and todo in plan[0]
+        before_dt = _resolve("parse_timestamp")(before_turn.get("created_at"))
+        if not before_dt or before_dt <= ended:
+            return False
+        for review in reversed(index.replans):
+            if review["start"] <= ended:
+                break
+            if review["start"] >= before_dt:
+                continue
+            plan = _reviewed_targets(store, controller, actor, review, todo)
+            if plan is not None and todo in plan[0] and plan[1] < before_dt:
+                return True
+        return False
     except (KeyError, OSError, RuntimeError, ValueError, TypeError):
         return False
 

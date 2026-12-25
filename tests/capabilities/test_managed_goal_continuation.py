@@ -2703,3 +2703,376 @@ def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypat
     assert result is None
     assert submitted == []
     assert resolve_calls == 0
+
+
+def test_host_failure_stop_marks_wait_and_admits_pending_delegation_replan(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from loopx.chat.store import ChatSessionStore
+    import loopx.capabilities.native_chat.managed_progress as mp
+    import loopx.capabilities.native_chat.managed_route as mr
+    import loopx.control_plane.quota.live_decision_turn_reads as ldtr
+
+    todo_id = "todo_" + "1" * 24
+    todo = {
+        "todo_id": todo_id,
+        "task_class": "advancement_task",
+        "status": "open",
+        "claimed_by": "worker",
+        "priority": "P1",
+        "content_revision": "crev-1",
+        "action_kind": "implement",
+        "text": "Investigate issue",
+    }
+    base_op = continuation.advancement_turn_id(todo)
+
+    def _make_env(subdir: str, native_payload: dict[str, object]):
+        store = ChatSessionStore(tmp_path / subdir)
+        created = store.create_session(
+            goal_id="g1",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="t-1",
+            executor_endpoint_id="codex",
+            session_mode="managed_runtime",
+            managed_agent_id="worker",
+            managed_workspace_path=str(tmp_path),
+            channel_id="agent.worker",
+        )
+        sid = created["session_id"]
+        actor = {
+            "schema_version": "loopx_managed_session_actor_v0",
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "session_id": sid,
+        }
+        accepted = store.accept_managed_turn(
+            sid,
+            client_turn_id=f"managed.{base_op}",
+            message="advance",
+            display_message="advance",
+            origin="native_loopx",
+            loopx_execution=True,
+            loopx_request={"operation": "native_turn", "todo_id": todo_id, "actor": actor},
+            automatic_continuation=True,
+        )
+        store.update_turn(
+            sid,
+            accepted.turn["turn_id"],
+            status="completed",
+            completed_at="2026-12-25T10:05:00Z",
+            response={"native_loopx": native_payload},
+        )
+        store.update_session(sid, active_turn_id=None, continue_goal=True, last_activity_at="2026-12-25T10:05:00Z")
+        return store, actor
+
+    valid_host_failure = {
+        "ok": False,
+        "status": "failed",
+        "result_kind": "host_failure",
+        "error_code": "host_gate",
+        "host_failure": {"kind": "executor_timeout", "retryable": True, "attempt": 1},
+        "receipt": {"lineage": {"goal_id": "g1", "agent_id": "worker", "todo_id": todo_id}},
+    }
+
+    # 1. Positive unit check: lineage-verified non-quota host_failure invokes on_wait while still returning None (no replay).
+    pos_store, pos_actor = _make_env("pos", valid_host_failure)
+    waits: list[tuple[bool, int | None]] = []
+    op = continuation._resolve_managed_advancement_operation_id(
+        pos_store,
+        pos_actor,
+        todo,
+        revision=base_op,
+        on_wait=lambda ro, dl: waits.append((ro, dl)),
+    )
+    assert op is None
+    assert waits == [(False, None)]
+
+    # 2. Fail-closed negative controls: quota_exhausted, foreign lineage, missing receipt, and non-host_failure never call on_wait.
+    for idx, bad_payload in enumerate((
+        {
+            **valid_host_failure,
+            "error_code": "quota_exhausted",
+            "host_failure": {"kind": "quota_exhausted", "retryable": False, "attempt": 1},
+        },
+        {
+            **valid_host_failure,
+            "receipt": {"lineage": {"goal_id": "g1", "agent_id": "other-agent", "todo_id": todo_id}},
+        },
+        {
+            **valid_host_failure,
+            "receipt": {"lineage": {"goal_id": "g1", "agent_id": "worker", "todo_id": "other-todo"}},
+        },
+        {
+            **valid_host_failure,
+            "receipt": None,
+        },
+        {
+            "ok": False,
+            "status": "failed",
+            "result_kind": "validation_failed",
+            "receipt": {"lineage": {"goal_id": "g1", "agent_id": "worker", "todo_id": todo_id}},
+        },
+    )):
+        neg_store, neg_actor = _make_env(f"neg_{idx}", bad_payload)
+        bad_waits: list[tuple[bool, int | None]] = []
+        bad_op = continuation._resolve_managed_advancement_operation_id(
+            neg_store,
+            neg_actor,
+            todo,
+            revision=base_op,
+            on_wait=lambda ro, dl: bad_waits.append((ro, dl)),
+        )
+        assert bad_op is None
+        assert bad_waits == []
+
+    # 3. End-to-end advance_idle_session: wakes on pending peer delegation after host_failure without replaying the Todo.
+    controller = SimpleNamespace(_managed_continuation_checks={})
+    service = SimpleNamespace(store=pos_store, controller=controller)
+    guard = {
+        "decision": "run",
+        "should_run": True,
+        "effective_action": "normal_run",
+        "goal_boundary": {},
+        "selected_todo": {"todo_id": todo_id, "task_class": "advancement_task", "claimed_by": "worker"},
+        "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+    }
+
+    monkeypatch.setattr(mp, "settle_idle_progress", lambda *_a, **_kw: False)
+    monkeypatch.setattr(mp, "settle_displaced_progress", lambda *_a, **_kw: False)
+    monkeypatch.setattr(continuation, "check_continuation", lambda _svc, act, *_a, **_kw: (act, guard))
+    monkeypatch.setattr(continuation, "cold_writer_busy", lambda *_a, **_kw: False)
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_a, **_kw: [dict(todo)])
+    monkeypatch.setattr(continuation, "recent_automatic_turns", lambda *_a, **_kw: [])
+    monkeypatch.setattr(mr, "persisted_revisions", lambda _s, _c, _a, revs, **_kw: dict(revs))
+    monkeypatch.setattr(continuation, "held_choice_ids", lambda *_a, **_kw: set())
+    monkeypatch.setattr(continuation, "recovery_probe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(continuation, "quota_recovery_probe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(continuation, "_bound_continuation_decision", lambda *_a, **_kw: None)
+    monkeypatch.setattr(continuation, "material_review", lambda *_a, **_kw: None, raising=False)
+
+    submitted: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        continuation,
+        "_submit_idle_replan",
+        lambda _svc, _act, *, observed=None, evidence=None: submitted.append(
+            {"observed": observed, "evidence": evidence}
+        )
+        or {"turn_id": "t_delegation_replan"},
+    )
+
+    monkeypatch.setattr(ldtr, "pending_delegation_revision", lambda *_a, **_kw: None)
+    assert continuation.advance_idle_session(service, dict(pos_actor)) is None
+    assert submitted == []
+
+    monkeypatch.setattr(ldtr, "pending_delegation_revision", lambda *_a, **_kw: "req-12425:1")
+    woken = continuation.advance_idle_session(service, dict(pos_actor))
+    assert woken == {"turn_id": "t_delegation_replan"}
+    assert len(submitted) == 1
+    assert submitted[0]["observed"] == "2026-12-25T10:05:00Z"
+    evidence = submitted[0]["evidence"]
+    assert isinstance(evidence, dict) and evidence["frontier_revision"] == "req-12425:1"
+    assert isinstance(evidence.get("held_advancement_digest"), str) and evidence["held_advancement_digest"]
+
+
+def test_committed_replan_retaining_todo_unlocks_post_host_failure_advancement_slot(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from loopx.chat.store import ChatSessionStore
+    import loopx.capabilities.native_chat.managed_route as mr
+
+    todo_id = "todo_" + "2" * 24
+    other_todo_id = "todo_" + "3" * 24
+    todo = {
+        "todo_id": todo_id,
+        "task_class": "advancement_task",
+        "status": "open",
+        "claimed_by": "worker",
+        "priority": "P2",
+        "content_revision": "crev-2",
+        "action_kind": "implement",
+        "text": "Continue tracked work",
+    }
+    base_op = continuation.advancement_turn_id(todo)
+    store = ChatSessionStore(tmp_path / "post_replan")
+    created = store.create_session(
+        goal_id="g1",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="t-2",
+        executor_endpoint_id="codex",
+        session_mode="managed_runtime",
+        managed_agent_id="worker",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker",
+    )
+    sid = created["session_id"]
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "g1",
+        "agent_id": "worker",
+        "session_id": sid,
+    }
+    failed0 = store.accept_managed_turn(
+        sid,
+        client_turn_id=f"managed.{base_op}",
+        message="advance",
+        display_message="advance",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request={
+            "operation": "native_turn",
+            "actor": actor,
+            "todo_id": todo_id,
+            "work_kind": "native_turn",
+            "turn_instance_id": f"managed-session.{base_op}",
+        },
+        automatic_continuation=True,
+    ).turn
+    store.update_turn(
+        sid,
+        failed0["turn_id"],
+        status="completed",
+        completed_at="2026-12-25T22:26:20Z",
+        response={
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "result_kind": "host_failure",
+                "error_code": "provider_overloaded",
+                "receipt": {"lineage": {"goal_id": "g1", "agent_id": "worker", "todo_id": todo_id}},
+            }
+        },
+    )
+    store.release_active_turn(sid, failed0["turn_id"], last_activity_at="2026-12-25T22:26:20Z", last_error_code=None)
+
+    controller = SimpleNamespace(_managed_continuation_checks={})
+    wake_other = {
+        "decision": "run",
+        "should_run": True,
+        "effective_action": "normal_run",
+        "selected_todo": {"todo_id": other_todo_id, "task_class": "advancement_task", "claimed_by": "worker"},
+    }
+    recheck_calls: list[tuple[str, str]] = []
+
+    def _decision_for(tid: str, turn_id: str) -> dict[str, object]:
+        recheck_calls.append((tid, turn_id))
+        return {
+            "ok": True,
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "agent_identity": {"agent_id": "worker"},
+            "decision": "run",
+            "should_run": True,
+            "effective_action": "normal_run",
+            "state": "eligible",
+            "recommended_action": "Advance.",
+            "normal_delivery_allowed": True,
+            "open_count": 0,
+            "action_required": False,
+            "selected_todo": {
+                "todo_id": tid,
+                "task_class": "advancement_task",
+                "claimed_by": "worker",
+                "status": "open",
+                "text": "Advance.",
+            },
+            "interaction_contract": {
+                "schema_version": "loopx_interaction_contract_v0",
+                "mode": "normal_run",
+                "user_channel": {"action_required": False, "notify": "DONT_NOTIFY"},
+                "agent_channel": {"must_attempt": True, "delivery_allowed": True, "quiet_noop_allowed": False},
+                "cli_channel": {"spend_after_validation": True, "turn_binding_required": False},
+            },
+        }
+
+    # 1. Without a post-failure committed replan: stays fail-closed (returns None, marks wait).
+    monkeypatch.setattr(mr, "reviewed_after_wait", lambda *_a, **_kw: False)
+    waits: list[tuple[bool, int | None]] = []
+    assert continuation._resolve_managed_advancement_operation_id(
+        store, actor, todo, revision=base_op,
+        on_wait=lambda ro, dl: waits.append((ro, dl)),
+        decision_builder=lambda turn_id: _decision_for(todo_id, turn_id),
+        controller=controller, wake_decision=wake_other,
+    ) is None
+    assert waits == [(False, None)]
+    assert recheck_calls == []
+
+    # 2. After a committed replan retaining todo_id: rechecks todo_id and admits .progress.1.
+    monkeypatch.setattr(mr, "reviewed_after_wait", lambda _s, _c, _a, _i, turn, tid, *, before_turn=None: (
+        turn["turn_id"] == failed0["turn_id"] and tid == todo_id
+    ))
+    next_op = continuation._resolve_managed_advancement_operation_id(
+        store, actor, todo, revision=base_op,
+        decision_builder=lambda turn_id: _decision_for(todo_id, turn_id),
+        controller=controller, wake_decision=wake_other,
+    )
+    assert next_op == f"{base_op}.progress.1"
+    assert recheck_calls == [(todo_id, f"managed-session.{base_op}.progress.1")]
+
+    # 3. Negative control: if decision_for declines (should_run=False), still fails closed.
+    assert continuation._resolve_managed_advancement_operation_id(
+        store, actor, todo, revision=base_op,
+        decision_builder=lambda _turn_id: {"should_run": False, "selected_todo": {"todo_id": todo_id}},
+        controller=controller, wake_decision=wake_other,
+    ) is None
+
+    # 4. If .progress.1 also fails with host_failure without a second replan: fails closed.
+    failed1 = store.accept_managed_turn(
+        sid,
+        client_turn_id=f"managed.{base_op}.progress.1",
+        message="advance",
+        display_message="advance",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request={
+            "operation": "native_turn",
+            "actor": actor,
+            "todo_id": todo_id,
+            "work_kind": "native_turn",
+            "turn_instance_id": f"managed-session.{base_op}.progress.1",
+        },
+        automatic_continuation=True,
+    ).turn
+    store.update_turn(
+        sid,
+        failed1["turn_id"],
+        status="completed",
+        completed_at="2026-12-25T23:35:00Z",
+        response={
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "result_kind": "host_failure",
+                "error_code": "provider_overloaded",
+                "receipt": {"lineage": {"goal_id": "g1", "agent_id": "worker", "todo_id": todo_id}},
+            }
+        },
+    )
+    store.release_active_turn(sid, failed1["turn_id"], last_activity_at="2026-12-25T23:35:00Z", last_error_code=None)
+    waits2: list[tuple[bool, int | None]] = []
+    assert continuation._resolve_managed_advancement_operation_id(
+        store, actor, todo, revision=base_op,
+        on_wait=lambda ro, dl: waits2.append((ro, dl)),
+        decision_builder=lambda turn_id: _decision_for(todo_id, turn_id),
+        controller=controller, wake_decision=wake_other,
+    ) is None
+    assert waits2 == [(False, None)]
+
+    # 5. Once .progress.1 succeeds (validated_progress), slot 0 is skipped and .progress.2 is admitted.
+    store.update_turn(
+        sid,
+        failed1["turn_id"],
+        response={
+            "native_loopx": _qualified_progress_execution(
+                goal_id="g1",
+                agent_id="worker",
+                todo_id=todo_id,
+                effect_id=f"g1:worker:{todo_id}:managed-session.{base_op}.progress.1",
+            )
+        },
+    )
+    op2 = continuation._resolve_managed_advancement_operation_id(
+        store, actor, todo, revision=base_op,
+        decision_builder=lambda turn_id: _decision_for(todo_id, turn_id),
+        controller=controller, wake_decision=wake_other,
+    )
+    assert op2 == f"{base_op}.progress.2"
