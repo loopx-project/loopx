@@ -58,6 +58,7 @@
   "goals.goal_channel_projection.policy",
   "goal.lifecycle_board.project",
   "goal.orphaned_state.evaluate",
+  "goal.start_contract.project",
   "goal.vision_packet.compact",
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
