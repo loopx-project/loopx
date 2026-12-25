@@ -812,8 +812,53 @@ def workspace_repair_decision(
     return None
 
 
+def _registered_watch_source(
+    service: Any, actor: dict[str, Any], session: Mapping[str, Any], guard: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    from .managed_watch import watch_source
+
+    selected = guard.get("selected_todo") or {}
+    agent = actor["agent_id"]
+    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+    if (eligibility.get("state") not in ("eligible", "unconfigured")
+            or action_portfolio_requires_explicit_selection(guard)
+            or selected.get("status") != "open" or selected.get("claimed_by") != agent
+            or not isinstance(selected.get("todo_id"), str) or not selected["todo_id"]):
+        return None
+    rows = native_agent_todos(service.controller, actor)
+    row = _candidates(rows, agent, guard, watch_session=session).get(selected["todo_id"])
+    source = watch_source(row, agent) if row else None
+    if source is None or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at")):
+        return None
+    return source
+
+
+def _registered_watch_window(
+    service: Any, actor: dict[str, Any], session: Mapping[str, Any], guard: Mapping[str, Any],
+) -> tuple[dict[str, Any], str] | None:
+    """Preview and worker use the same current host, inventory and prior receipts."""
+    from .managed_watch import observation_window
+
+    controller, sid = service.controller, actor["session_id"]
+    facts = _inbox_binding_drift_facts(guard)
+    source = _registered_watch_source(service, actor, session, guard)
+    if source is None:
+        record_check(controller, sid, "blocked", action=guard["effective_action"], **facts)
+        return None
+    operation, due = observation_window(service, actor, source, guard)
+    if operation:
+        record_check(controller, sid, "eligible", action=guard["effective_action"], **facts)
+        return source, operation
+    if due:
+        record_check(controller, sid, "scheduled", next_eligible_at_ms=int(due.timestamp() * 1000), **facts)
+    else:
+        record_check(controller, sid, "admission_failed", **facts)
+    return None
+
+
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
-                       session: Mapping[str, Any] | None = None, enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+                       session: Mapping[str, Any] | None = None, enrolling: bool = False,
+                       dispatching: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use the same admitted directory in the idle preview, binding and execution."""
     from .steward_managed_mode import managed_session_host_for_session
 
@@ -862,6 +907,13 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
                 elif _pending_replan(service, actor, guard, obligation):
                     record_check(controller, sid, "eligible", action=known, **drift_facts)
             return actor, guard
+        if (guard.get("should_run") is True
+                and action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.MONITOR_DUE.value)
+                and (guard.get("selected_todo") or {}).get("task_class") == "continuous_monitor"):
+            # A worker reads the same window once, after the busy-session fence.
+            if not dispatching:
+                _registered_watch_window(service, actor, session or {}, guard)
+            return actor, guard
         supported = (
             action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.LARK_INBOX_REPLY_DUE.value)
             or ready_deferred_successor_reopen_candidate(guard, agent_id=actor["agent_id"]) is not None
@@ -899,7 +951,9 @@ def advance_idle_session(
     enrolled = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
     for effective_reply_routes in (enrolled, ()):
         previous_actor = actor
-        actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
+        actor, guard = check_continuation(
+            service, actor, effective_reply_routes, session=session_row, dispatching=True,
+        )
         if actor != previous_actor:
             session_row = service.store.load_session(session) or {}
         cadence = guard.get("automation_cadence_readback") or {}
@@ -976,6 +1030,16 @@ def advance_idle_session(
         or (action == "monitor_due" and selected.get("task_class") != "continuous_monitor")
     ):
         return None
+    if selected.get("task_class") == "continuous_monitor":
+        window = _registered_watch_window(service, actor, session_row, guard)
+        if window is None:
+            return None
+        watch, operation = window
+        accepted, created = service.submit(
+            session, agent_id=agent, operation_id=operation, todo_id=selected_todo_id,
+            _automatic=True, _registered_watch=watch,
+        )
+        return accepted if created else None
     # Try the quota-selected task first. A retained attempt on an unchanged
     # revision must not pin the employee or block independent runnable Todos.
     # Filter out non-executable/blocked rows surfaced by quota's summary or
@@ -984,42 +1048,6 @@ def advance_idle_session(
     execution_holds: set[str] = set()
     all_todos = native_agent_todos(service.controller, actor, execution_holds)
     candidates = _candidates(all_todos, agent, guard)
-    if selected.get("task_class") == "continuous_monitor":
-        from .managed_watch import observation_window, watch_source
-
-        # Only the ordinary, bound watch may enter the read-only model lane.
-        # Dedicated session observations and calendar tasks have separate owners.
-        eligibility = cadence.get("eligibility") or {}
-        if (eligibility.get("state") not in ("eligible", "unconfigured")
-                or action_portfolio_requires_explicit_selection(guard)
-                or selected.get("status") != "open" or selected_todo_id not in candidates):
-            return None
-        source = watch_source(candidates[selected_todo_id], agent)
-        if source is None or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at")):
-            return None
-        operation, due = observation_window(service, actor, source, guard)
-        if not operation:
-            if due:
-                record_check(
-                    service.controller,
-                    session,
-                    "scheduled",
-                    next_eligible_at_ms=int(due.timestamp() * 1000),
-                    **drift_facts,
-                )
-            else:
-                record_check(
-                    service.controller,
-                    session,
-                    "admission_failed",
-                    **drift_facts,
-                )
-            return None
-        accepted, created = service.submit(
-            session, agent_id=agent, operation_id=operation, todo_id=selected_todo_id,
-            _automatic=True, _registered_watch=source,
-        )
-        return accepted if created else None
     rows = [row for row in candidates.values() if row["task_class"] == "advancement_task"]
     displaced = session_row.get("managed_worktree") and actor.get("workspace_path") == session_row.get("managed_workspace_path")
     if displaced:

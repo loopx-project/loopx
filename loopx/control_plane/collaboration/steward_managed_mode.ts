@@ -5,6 +5,9 @@
  * scheduling and execution retain their owners; a prepared identity never
  * advertises a running monitor or enabled host.
  */
+import {
+  managedEndpoint, managedSessionHostForSession, OAR_MANAGED_AGENT_ENDPOINTS, supportsManagedWatch,
+} from "../hosts/host_harness_capabilities.ts";
 import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
 import {isDeepStrictEqual} from "node:util";
@@ -448,22 +451,7 @@ function codexTaskPermission(mode: unknown): boolean {
   return mode === "read_only" || mode === "workspace_write" || mode === "unrestricted_explicit";
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "claude-code", "pi", "opencode"]);
 const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "claude", "pi", "opencode"]);
-
-function managedEndpoint(agent: unknown) {
-  if (agent === "codex") return {host: "codex-app-server", adapter: "codex_app_server"} as const;
-  if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
-    return {host: "oar", adapter: "oar_runtime"} as const;
-  }
-  return null;
-}
-
-function managedSessionHostForSession(session: JsonObject) {
-  const endpoint = managedEndpoint(session.agent_id);
-  return endpoint && session.executor_endpoint_id === session.agent_id && session.adapter_kind === endpoint.adapter
-    ? endpoint.host : null;
-}
 
 function requireDeliveryWorktree(params: JsonObject, agentId: unknown): void {
   const decision = requireJsonObject(params.workspace_repair, "managed workspace admission");
@@ -1199,7 +1187,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const source = requireJsonObject(params.registered_watch, "current watch source");
     const watch = requireJsonObject(request.registered_watch, "original watch source");
     if (request.work_kind !== "native_turn"
-        || expectedHost !== "codex-app-server"
+        || !supportsManagedWatch(expectedHost)
         || actor.agent_id === AGENT_ID
         || request.creation_request !== undefined || request.advancement_choices !== undefined
         || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
@@ -2797,7 +2785,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const readonly = {type: "readOnly", networkAccess: false};
   const codex = params.host === "codex-app-server";
   if (params.registered_watch !== undefined) {
-    if (!codex || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+    if (!supportsManagedWatch(params.host) || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
       throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
     }
     return readonly;

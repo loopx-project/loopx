@@ -2,6 +2,7 @@
  * composed, not replaced: neither decision dispatches a host or settles a Turn. */
 import { repeatableTurnStart, turnStartHookMutation } from "../capability_hooks.ts";
 import { isDeepStrictEqual } from "node:util";
+import { managedSessionHostForSession, supportsManagedWatch } from "../hosts/host_harness_capabilities.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { settlementIdentityFromPlan } from "../effect_program.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
@@ -730,6 +731,11 @@ function provenReplanRejection(result: JsonObject, observed: JsonObject, obligat
   }
 }
 
+function managedWatchAllowed(action: unknown, host: unknown): boolean {
+  return (action === EffectiveAction.NORMAL_RUN || action === EffectiveAction.MONITOR_DUE)
+    && supportsManagedWatch(host);
+}
+
 /** The independent monitor remains due after a failed read. This can only
  * close the old window, never retry its host or certify a successful poll. */
 function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject, actor: JsonObject): boolean {
@@ -741,12 +747,9 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
   const failed = hostFailed || contractValidationFailed;
   const matches = (todo: JsonObject) => todo.task_class === "continuous_monitor" && todo.status === "open"
     && todo.claimed_by === actor.agent_id && todo.todo_id === source.todo_id && todo.next_due_at === source.next_due_at;
-  const monitorAction = decision.effective_action === EffectiveAction.NORMAL_RUN
-    || decision.effective_action === EffectiveAction.MONITOR_DUE;
-  if (!monitorAction || !matches(selected)
+  if (!managedWatchAllowed(decision.effective_action, facts.host) || !matches(selected)
       || !text(source.todo_id) || !text(source.target_key) || source.target_key !== selected.target_key
       || !text(source.next_due_at) || !text(source.cadence) || source.todo_id !== origin.todo_id
-      || facts.host !== "codex-app-server"
       || object(result.host).kind !== facts.host
       || object(result.scheduler).completed === true
       || !originalScheduledExecution(result, actor, !failed) || result.mode !== "run_once"
@@ -1093,7 +1096,14 @@ export function controllerRequest(params: JsonObject): JsonObject {
   try {
     switch (params.operation) {
       case "direct_progress": return {ok: true, value: {eligible: directProgress(params)}};
-      case "continuation_candidates": return {ok: true, value: continuationCandidates(params)};
+      case "continuation_candidates": {
+        const watchOnly = has(params, "watch_session");
+        if (watchOnly) {
+          const host = managedSessionHostForSession(object(params.watch_session));
+          if (!managedWatchAllowed(params.effective_action, host)) return {ok: true, value: {ids: []}};
+        }
+        return {ok: true, value: continuationCandidates(params, watchOnly)};
+      }
       case "receipt": {
         const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);
         if (has(params, "original_task")) {

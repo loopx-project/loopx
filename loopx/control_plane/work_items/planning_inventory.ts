@@ -455,7 +455,7 @@ export function projectTodoPlanningInventory(value: unknown): TodoPlanningInvent
 
 /** Full inventory for a scheduled wake. Quota's summary can veto a row, never
  * grant a claim. The caller still needs a fresh bound Turn before dispatch. */
-export function continuationCandidates(params: JsonObject): JsonObject {
+export function continuationCandidates(params: JsonObject, watchOnly = false): JsonObject {
   const {agent, rows, selected} = params;
   if (typeof agent !== "string" || !agent || !Array.isArray(rows)) return {ids: []};
   const blocked = new Set<string>();
@@ -479,7 +479,7 @@ export function continuationCandidates(params: JsonObject): JsonObject {
     if (Array.isArray(row.dependencies) && row.dependencies.some(dep =>
       typeof dep === "string" && current.has(dep) && current.get(dep)?.status !== "done")) return false;
     if (row.task_class === "continuous_monitor") return id === selected;
-    return row.task_class === "advancement_task" && row.actionable === true
+    return !watchOnly && row.task_class === "advancement_task" && row.actionable === true
       && row.reserved !== true && row.action_kind !== "generate_periodic_report";
   });
   const priority = (value: unknown) => typeof value === "string" && /^P[0-3]$/.test(value) ? Number(value[1]) : 99;

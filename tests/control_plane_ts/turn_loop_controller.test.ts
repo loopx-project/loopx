@@ -830,6 +830,24 @@ test("wake inventory only narrows claims, including blocked summaries, duplicate
     {ids: ["watch", "next", "first", "free", "later", "primary"]});
 });
 
+test("watch preflight stays on the selected monitor and its exact sandbox", () => {
+  const codex = {agent_id: "codex", executor_endpoint_id: "codex", adapter_kind: "codex_app_server"};
+  const row = {claimed_by: "peer", status: "open", actionable: true};
+  const request = {operation: "continuation_candidates", agent: "peer", selected: "watch", summary: {},
+    rows: [{...row, todo_id: "watch", task_class: "continuous_monitor"},
+      {...row, todo_id: "work", task_class: "advancement_task"}],
+    watch_session: codex, effective_action: "monitor_due"};
+  for (const effective_action of ["monitor_due", "normal_run"]) {
+    assert.deepEqual(controllerRequest({...request, effective_action}).value, {ids: ["watch"]});
+  }
+  for (const change of [
+    {selected: "work"}, {effective_action: "governed_capability_intent"}, {effective_action: "quota_skip"},
+    {watch_session: null}, {watch_session: {...codex, executor_endpoint_id: "pi"}},
+    {watch_session: {...codex, adapter_kind: "oar_runtime"}},
+    {watch_session: {agent_id: "pi", executor_endpoint_id: "pi", adapter_kind: "oar_runtime"}},
+  ]) assert.deepEqual(controllerRequest({...request, ...change}).value, {ids: []});
+});
+
 test("only independent same-task progress can supersede a verified unspent host failure", () => {
   const request_instance = "fixture-instance", binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
   const base = {schema_version: "loopx_turn_execution_v0", execution_mode: "isolated-headless", dry_run: false, replayed: false};
