@@ -10,6 +10,9 @@ from __future__ import annotations
 from typing import Any, NoReturn, cast
 
 from collections.abc import Callable, Mapping, Sequence
+import errno
+import os
+import stat
 from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from pathlib import Path
 from uuid import uuid4
@@ -164,7 +167,19 @@ def local_authority_is_promoted(*, runtime_root: Path, goal_id: str) -> bool:
         goal_id=goal_id,
     )
     try:
-        fence_path.stat()
+        fence_stat = os.lstat(fence_path)
+        if stat.S_ISLNK(fence_stat.st_mode):
+            raise OSError(
+                errno.ELOOP,
+                "local coordination authority fence must not be a symlink",
+                str(fence_path),
+            )
+        if not stat.S_ISREG(fence_stat.st_mode) or getattr(fence_stat, "st_nlink", 1) != 1:
+            raise OSError(
+                errno.EINVAL,
+                "local coordination authority fence must be an exclusive regular file",
+                str(fence_path),
+            )
     except FileNotFoundError:
         return False
     except OSError as exc:

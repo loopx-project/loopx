@@ -10,8 +10,11 @@ canonical handler.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import errno
 import hashlib
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -281,7 +284,19 @@ def require_legacy_coordination_write_allowed(
         goal_id=goal_id,
     )
     try:
-        fence_path.stat()
+        fence_stat = os.lstat(fence_path)
+        if stat.S_ISLNK(fence_stat.st_mode):
+            raise OSError(
+                errno.ELOOP,
+                "legacy coordination writer fence must not be a symlink",
+                str(fence_path),
+            )
+        if not stat.S_ISREG(fence_stat.st_mode) or getattr(fence_stat, "st_nlink", 1) != 1:
+            raise OSError(
+                errno.EINVAL,
+                "legacy coordination writer fence must be an exclusive regular file",
+                str(fence_path),
+            )
     except FileNotFoundError:
         return
     except OSError as exc:
