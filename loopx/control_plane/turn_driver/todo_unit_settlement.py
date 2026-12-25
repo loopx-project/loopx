@@ -9,8 +9,14 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
+from typing import NoReturn
 
 from ...file_lock import exclusive_file_lock
+from ..effect_runtime import MAX_LOCAL_SNAPSHOT_BYTES, MAX_REQUEST_BYTES
+from ..runtime.document_io import atomic_write_state_text
+from ..runtime.file_paths import open_regular_capture
+from ..runtime.private_permissions import protect_private_path
 from ..quota.turn_envelope import (
     build_settlement_fold_eval_request,
     compute_covered_exploratory_digests,
@@ -42,6 +48,20 @@ from .semantic_unit_hook import (
 
 
 SEMANTIC_UNIT_STORE_SCHEMA = "loopx_semantic_unit_settlement_store_v0"
+MAX_SEMANTIC_UNIT_STORE_BYTES = MAX_REQUEST_BYTES
+MAX_SEMANTIC_UNIT_SQLITE_BYTES = MAX_LOCAL_SNAPSHOT_BYTES
+MAX_COMPLETION_SOURCE_BYTES = MAX_REQUEST_BYTES
+
+_STORE_MAPPING_FIELDS = ("anchors", "folds", "fold_anchors", "anchor_baselines")
+_COMPLETION_RECEIPT_IDENTITY_FIELDS = (
+    "turn_key",
+    "goal_id",
+    "agent_id",
+    "todo_id",
+    "turn_instance_id",
+    "completion_receipt_id",
+    "exit_code",
+)
 
 _HOST_WIRE_EXCLUDED_FOLD_TEXT_FIELDS = frozenset({
     "replacement_text",
@@ -180,17 +200,114 @@ def _ensure_sqlite_table(connection: sqlite3.Connection) -> None:
     )
 
 
+def _reject_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"unsupported JSON constant: {token}")
+
+
+def _validate_regular_dir_or_absent(path: Path, *, label: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{label} must be a regular directory")
+    return True
+
+
+def _ensure_private_store_dir(path: Path, *, label: str) -> None:
+    if not _validate_regular_dir_or_absent(path, label=label):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if not _validate_regular_dir_or_absent(path, label=label):
+            raise ValueError(f"{label} must be a regular directory")
+    protect_private_path(path, directory=True)
+
+
+def _validate_regular_file_or_absent(
+    path: Path, *, label: str, max_bytes: int | None = None,
+) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    if max_bytes is not None and info.st_size > max_bytes:
+        raise ValueError(f"{label} exceeds maximum allowed size")
+    return True
+
+
+def _sqlite_sidecar_paths(sqlite_path: Path) -> tuple[Path, Path]:
+    base = str(sqlite_path)
+    return Path(f"{base}-wal"), Path(f"{base}-shm")
+
+
+def _validate_sqlite_paths_or_absent(
+    sqlite_path: Path, *, max_bytes: int | None = None,
+) -> bool:
+    present = _validate_regular_file_or_absent(
+        sqlite_path, label="semantic-unit fold sqlite store", max_bytes=max_bytes,
+    )
+    for sidecar in _sqlite_sidecar_paths(sqlite_path):
+        _validate_regular_file_or_absent(
+            sidecar, label="semantic-unit fold sqlite sidecar", max_bytes=max_bytes,
+        )
+    return present
+
+
+def _read_bounded_regular_bytes(path: Path, *, max_bytes: int, label: str) -> bytes:
+    with os.fdopen(open_regular_capture(path), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if info.st_size > max_bytes:
+            raise ValueError(f"{label} exceeds maximum allowed size")
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum allowed size")
+    return raw
+
+
+def _read_bounded_regular_json_object(
+    path: Path, *, max_bytes: int, label: str,
+) -> dict[str, object]:
+    raw = _read_bounded_regular_bytes(path, max_bytes=max_bytes, label=label)
+    parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} must contain a JSON object")
+    return _as_dict(parsed)
+
+
+def _validate_store_payload(payload: object, *, scope_key: str) -> dict[str, object] | None:
+    if not isinstance(payload, Mapping):
+        return None
+    state = _as_dict(payload)
+    if state.get("schema_version") != SEMANTIC_UNIT_STORE_SCHEMA:
+        return None
+    if state.get("scope_key") != scope_key:
+        return None
+    for field in _STORE_MAPPING_FIELDS:
+        if field in state and not isinstance(state[field], Mapping):
+            return None
+    latest = state.get("latest_committed_fold")
+    if latest is not None and not isinstance(latest, Mapping):
+        return None
+    return state
+
+
 def _write_file_state(file_path: Path, state: Mapping[str, object]) -> None:
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = file_path.with_name(f".{file_path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(json.dumps(dict(state), ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, file_path)
+    file_path.parent.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_store_dir(file_path.parent, label="semantic-unit fold directory")
+    _validate_regular_file_or_absent(file_path, label="semantic-unit fold state file")
+    encoded = json.dumps(dict(state), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_SEMANTIC_UNIT_STORE_BYTES:
+        raise ValueError("semantic-unit fold state exceeds maximum allowed size")
+    atomic_write_state_text(file_path, encoded, private=True)
 
 
 def _write_sqlite_state(sqlite_path: Path, scope_key: str, state: Mapping[str, object]) -> None:
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    _validate_sqlite_paths_or_absent(sqlite_path, max_bytes=MAX_SEMANTIC_UNIT_SQLITE_BYTES)
     encoded = _stable_json(dict(state))
+    if len(encoded.encode("utf-8")) > MAX_SEMANTIC_UNIT_STORE_BYTES:
+        raise ValueError("semantic-unit fold state exceeds maximum allowed size")
     digest = _sha256_text(encoded)
     with closing(sqlite3.connect(sqlite_path, timeout=5.0, isolation_level=None)) as conn:
         _ensure_sqlite_table(conn)
@@ -212,38 +329,75 @@ def _write_sqlite_state(sqlite_path: Path, scope_key: str, state: Mapping[str, o
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+    if _validate_regular_file_or_absent(sqlite_path, label="semantic-unit fold sqlite store"):
+        protect_private_path(sqlite_path)
 
 
 def _read_store_state(file_path: Path, sqlite_path: Path, scope_key: str) -> tuple[dict[str, object], bool]:
-    """Read File & SQLite semantic-unit state; fail closed on conflicting digests."""
+    """Read File & SQLite semantic-unit state; fail closed on corruption, symlinks, or digest drift."""
     file_state: dict[str, object] | None = None
-    if file_path.exists():
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
-        if isinstance(raw, Mapping):
-            file_state = _as_dict(raw)
+    try:
+        if _validate_regular_dir_or_absent(file_path.parent, label="semantic-unit fold directory"):
+            if _validate_regular_file_or_absent(
+                file_path, label="semantic-unit fold state file", max_bytes=MAX_SEMANTIC_UNIT_STORE_BYTES,
+            ):
+                raw = _read_bounded_regular_json_object(
+                    file_path, max_bytes=MAX_SEMANTIC_UNIT_STORE_BYTES, label="semantic-unit fold state file",
+                )
+                file_state = _validate_store_payload(raw, scope_key=scope_key)
+                if file_state is None:
+                    return {}, True
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {}, True
+
     sqlite_state: dict[str, object] | None = None
-    if sqlite_path.exists():
-        with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
-            _ensure_sqlite_table(conn)
-            row = conn.execute(
-                "SELECT state_json, state_sha256 FROM semantic_unit_fold_records WHERE scope_key = ?",
-                (scope_key,),
-            ).fetchone()
-        if row is not None:
-            parsed = json.loads(row[0])
-            if isinstance(parsed, Mapping) and _sha256_text(_stable_json(parsed)) == row[1]:
-                sqlite_state = _as_dict(parsed)
-            else:
-                return {}, True
+    try:
+        if _validate_sqlite_paths_or_absent(sqlite_path, max_bytes=MAX_SEMANTIC_UNIT_SQLITE_BYTES):
+            with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
+                conn.execute("PRAGMA busy_timeout = 5000")
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'semantic_unit_fold_records'"
+                ).fetchone()
+                row = (
+                    conn.execute(
+                        "SELECT state_json, state_sha256 FROM semantic_unit_fold_records WHERE scope_key = ?",
+                        (scope_key,),
+                    ).fetchone()
+                    if has_table is not None
+                    else None
+                )
+            if row is not None:
+                raw_json, expected_digest = row[0], row[1]
+                if (
+                    not isinstance(raw_json, str)
+                    or not isinstance(expected_digest, str)
+                    or len(raw_json.encode("utf-8")) > MAX_SEMANTIC_UNIT_STORE_BYTES
+                ):
+                    return {}, True
+                parsed = json.loads(raw_json, parse_constant=_reject_json_constant)
+                validated = _validate_store_payload(parsed, scope_key=scope_key)
+                if validated is not None and _sha256_text(_stable_json(validated)) == expected_digest:
+                    sqlite_state = validated
+                else:
+                    return {}, True
+    except (sqlite3.Error, OSError, ValueError, TypeError, RecursionError):
+        return {}, True
+
     if file_state is not None and sqlite_state is not None:
         if _sha256_text(_stable_json(file_state)) != _sha256_text(_stable_json(sqlite_state)):
             return {}, True
         return file_state, False
     if file_state is not None:
-        _write_sqlite_state(sqlite_path, scope_key, file_state)
+        try:
+            _write_sqlite_state(sqlite_path, scope_key, file_state)
+        except (sqlite3.Error, OSError, ValueError):
+            return {}, True
         return file_state, False
     if sqlite_state is not None:
-        _write_file_state(file_path, sqlite_state)
+        try:
+            _write_file_state(file_path, sqlite_state)
+        except (OSError, ValueError):
+            return {}, True
         return sqlite_state, False
     return {
         "schema_version": SEMANTIC_UNIT_STORE_SCHEMA,
@@ -257,6 +411,9 @@ def _read_store_state(file_path: Path, sqlite_path: Path, scope_key: str) -> tup
 def _save_store_state(
     file_path: Path, sqlite_path: Path, scope_key: str, state: Mapping[str, object],
 ) -> None:
+    _validate_regular_dir_or_absent(file_path.parent, label="semantic-unit fold directory")
+    _validate_regular_file_or_absent(file_path, label="semantic-unit fold state file")
+    _validate_sqlite_paths_or_absent(sqlite_path, max_bytes=MAX_SEMANTIC_UNIT_SQLITE_BYTES)
     _write_file_state(file_path, state)
     _write_sqlite_state(sqlite_path, scope_key, state)
 
@@ -315,20 +472,31 @@ def _native_source_matches(
     if path.parent != directory or len(path.stem) != 64 or path.suffix != ".json":
         return False
     try:
-        if directory.parent.is_symlink() or directory.is_symlink() or path.is_symlink() or not path.is_file():
+        if (
+            not _validate_regular_dir_or_absent(directory.parent, label="semantic-unit fold directory")
+            or not _validate_regular_dir_or_absent(directory, label="semantic-unit fold receipts directory")
+        ):
             return False
-        raw = path.read_bytes()
+        raw = _read_bounded_regular_bytes(
+            path, max_bytes=MAX_COMPLETION_SOURCE_BYTES, label="native fold source receipt",
+        )
         if hashlib.sha256(raw).hexdigest() != source.get("sha256"):
             return False
-        record = _as_dict(json.loads(raw))
+        parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        if not isinstance(parsed, dict):
+            return False
+        record = _as_dict(parsed)
         key = str(record.get("turn_key") or "")
         if path.stem != _sha256_text(key):
             return False
         prior = turn_journal_path(goal_state_root.parent.parent, goal_id=goal_id, turn_key=key)
-        if prior.parent.is_symlink() or prior.is_symlink():
+        if (
+            not _validate_regular_dir_or_absent(prior.parent, label="turn journal directory")
+            or not _validate_regular_file_or_absent(prior, label="turn journal")
+        ):
             return False
         settled = load_turn_journal(prior) or {}
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return False
     completion = _as_dict(_as_dict(settled.get("writeback")).get("completion"))
     proof = _as_dict(settled.get("native_revert_anchor"))
@@ -553,21 +721,16 @@ def prepare_turn_semantic_unit_context(
             elif field in plan:
                 updated_request[field] = plan[field]
     metadata: dict[str, object] = {}
+    existing_fold = (
+        _as_dict(existing_journal.get("semantic_unit_fold"))
+        if isinstance(existing_journal, Mapping) and isinstance(existing_journal.get("semantic_unit_fold"), Mapping)
+        else None
+    )
 
-    with exclusive_file_lock(file_path, operation="semantic_unit_prepare"):
-        state, store_conflict = _read_store_state(file_path, sqlite_path, scope_key)
-        if store_conflict and conflict_reason is None:
-            conflict_reason = "store_digest_conflict"
-        existing_fold = (
-            _as_dict(existing_journal.get("semantic_unit_fold"))
-            if isinstance(existing_journal, Mapping) and isinstance(existing_journal.get("semantic_unit_fold"), Mapping)
-            else None
-        )
-        latest_fold = existing_fold or (
-            _as_dict(state.get("latest_committed_fold"))
-            if isinstance(state.get("latest_committed_fold"), Mapping)
-            else None
-        )
+    def _project_if_applicable(
+        latest_fold: Mapping[str, object] | None, effective_conflict: str | None,
+    ) -> None:
+        nonlocal updated_request
         if latest_fold is not None and (not todo_id or str(latest_fold.get("todo_id") or "") != todo_id):
             projected_fold, updated_request = _apply_fold_to_next_request(
                 plan=plan,
@@ -577,52 +740,75 @@ def prepare_turn_semantic_unit_context(
                 goal_id=goal_id,
                 agent_id=agent_id,
                 context_epoch=context_epoch,
-                conflict_reason=conflict_reason,
+                conflict_reason=effective_conflict,
                 options_host=host,
                 renderer=renderer,
             )
             metadata["semantic_unit_fold"] = projected_fold
 
-        if needs_host and todo_id and conflict_reason is None:
-            anchor_step_raw = fold_cfg.get("anchor_step_index")
-            anchors_map = _as_dict(state.get("anchors"))
-            baselines_map = _as_dict(state.get("anchor_baselines"))
-            next_step_guess = (
-                int(anchor_step_raw)
-                if isinstance(anchor_step_raw, int) and not isinstance(anchor_step_raw, bool) and anchor_step_raw >= 0
-                else len(anchors_map) + 1
+    try:
+        _validate_regular_dir_or_absent(file_path.parent, label="semantic-unit fold directory")
+    except (OSError, ValueError):
+        _project_if_applicable(existing_fold, conflict_reason or "store_digest_conflict")
+        return metadata or None, updated_request
+
+    try:
+        with exclusive_file_lock(file_path, operation="semantic_unit_prepare"):
+            state, store_conflict = _read_store_state(file_path, sqlite_path, scope_key)
+            if store_conflict and conflict_reason is None:
+                conflict_reason = "store_digest_conflict"
+            latest_fold = existing_fold or (
+                _as_dict(state.get("latest_committed_fold"))
+                if isinstance(state.get("latest_committed_fold"), Mapping)
+                else None
             )
-            anchor_digest = compute_turn_parent_prefix_digest(
-                updated_request,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                context_epoch=context_epoch,
-                fold_cfg=fold_cfg,
-                ignore_exploratory_todo_id=todo_id,
-            )
-            anchor = record_semantic_unit_anchor(
-                todo_id=todo_id,
-                turn_instance_id=turn_instance_id,
-                anchor_step_index=next_step_guess,
-                prefix_digest=anchor_digest,
-                context_epoch=context_epoch,
-                goal_id=goal_id,
-                agent_id=agent_id,
-            )
-            inline_part = partition_semantic_unit_exploratory(request=updated_request, todo_id=todo_id)
-            inline_exp_text = inline_part.get("baseline_inline_text")
-            if isinstance(inline_exp_text, str) and inline_exp_text:
-                baselines_map[todo_id] = inline_exp_text
-                state["anchor_baselines"] = baselines_map
-            anchors_map[todo_id] = anchor
-            state["anchors"] = anchors_map
-            _save_store_state(file_path, sqlite_path, scope_key, state)
-            metadata["semantic_unit_anchor"] = anchor
-            _sync_codex_context_if_configured(
-                plan=plan,
-                fold_cfg=fold_cfg,
-                event_fields={"semantic_unit_anchor": anchor},
-            )
+            _project_if_applicable(latest_fold, conflict_reason)
+
+            if needs_host and todo_id and conflict_reason is None:
+                anchor_step_raw = fold_cfg.get("anchor_step_index")
+                anchors_map = _as_dict(state.get("anchors"))
+                baselines_map = _as_dict(state.get("anchor_baselines"))
+                next_step_guess = (
+                    int(anchor_step_raw)
+                    if isinstance(anchor_step_raw, int) and not isinstance(anchor_step_raw, bool) and anchor_step_raw >= 0
+                    else len(anchors_map) + 1
+                )
+                anchor_digest = compute_turn_parent_prefix_digest(
+                    updated_request,
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    context_epoch=context_epoch,
+                    fold_cfg=fold_cfg,
+                    ignore_exploratory_todo_id=todo_id,
+                )
+                anchor = record_semantic_unit_anchor(
+                    todo_id=todo_id,
+                    turn_instance_id=turn_instance_id,
+                    anchor_step_index=next_step_guess,
+                    prefix_digest=anchor_digest,
+                    context_epoch=context_epoch,
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                )
+                inline_part = partition_semantic_unit_exploratory(request=updated_request, todo_id=todo_id)
+                inline_exp_text = inline_part.get("baseline_inline_text")
+                if isinstance(inline_exp_text, str) and inline_exp_text:
+                    baselines_map[todo_id] = inline_exp_text
+                    state["anchor_baselines"] = baselines_map
+                anchors_map[todo_id] = anchor
+                state["anchors"] = anchors_map
+                try:
+                    _save_store_state(file_path, sqlite_path, scope_key, state)
+                except (sqlite3.Error, OSError, ValueError):
+                    return metadata or None, updated_request
+                metadata["semantic_unit_anchor"] = anchor
+                _sync_codex_context_if_configured(
+                    plan=plan,
+                    fold_cfg=fold_cfg,
+                    event_fields={"semantic_unit_anchor": anchor},
+                )
+    except (OSError, ValueError):
+        _project_if_applicable(existing_fold, conflict_reason or "store_digest_conflict")
     return metadata or None, updated_request
 
 
@@ -632,15 +818,35 @@ def _write_immutable_completion_source_file(
     turn_key: str,
     completion_record: Mapping[str, object],
 ) -> dict[str, str]:
-    receipts_dir = goal_state_root / "semantic_unit_fold" / "receipts"
-    receipts_dir.mkdir(parents=True, exist_ok=True)
+    goal_state_root.mkdir(parents=True, exist_ok=True)
+    store_dir = goal_state_root / "semantic_unit_fold"
+    _ensure_private_store_dir(store_dir, label="semantic-unit fold directory")
+    receipts_dir = store_dir / "receipts"
+    _ensure_private_store_dir(receipts_dir, label="semantic-unit fold receipts directory")
     receipt_path = receipts_dir / f"{_sha256_text(turn_key)}.json"
-    if not receipt_path.exists():
-        tmp = receipt_path.with_name(f".{receipt_path.name}.tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(dict(completion_record), ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, receipt_path)
-    return {"path": str(receipt_path), "sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest()}
+    present = _validate_regular_file_or_absent(
+        receipt_path, label="immutable completion source receipt", max_bytes=MAX_COMPLETION_SOURCE_BYTES,
+    )
+    encoded = json.dumps(dict(completion_record), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_COMPLETION_SOURCE_BYTES:
+        raise ValueError("immutable completion source receipt exceeds maximum allowed size")
+    if not present:
+        try:
+            atomic_write_state_text(receipt_path, encoded, create_only=True, private=True)
+        except FileExistsError:
+            pass
+    raw = _read_bounded_regular_bytes(
+        receipt_path, max_bytes=MAX_COMPLETION_SOURCE_BYTES, label="immutable completion source receipt",
+    )
+    parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    if not isinstance(parsed, dict):
+        raise ValueError("immutable completion source receipt must contain a JSON object")
+    if "turn_key" in parsed and parsed.get("turn_key") != turn_key:
+        raise ValueError("immutable completion source receipt turn_key mismatch")
+    for field in _COMPLETION_RECEIPT_IDENTITY_FIELDS:
+        if field in completion_record and parsed.get(field) != completion_record[field]:
+            raise ValueError(f"immutable completion source receipt {field} mismatch")
+    return {"path": str(receipt_path), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def commit_turn_semantic_unit_fold_after_settlement(
@@ -695,156 +901,164 @@ def commit_turn_semantic_unit_fold_after_settlement(
     goal_state_root = journal_path.parent.parent
     file_path, sqlite_path = _store_paths(goal_state_root, scope_key)
 
-    with exclusive_file_lock(file_path, operation="semantic_unit_settle"):
-        state, store_conflict = _read_store_state(file_path, sqlite_path, scope_key)
-        if store_conflict:
-            return None
-        folds_map = _as_dict(state.get("folds"))
-        fold_anchors_map = _as_dict(state.get("fold_anchors"))
-        anchors_map = _as_dict(state.get("anchors"))
-        baselines_map = _as_dict(state.get("anchor_baselines"))
-        raw_vg = fold_cfg.get("verifier_gate")
-        verifier_gate_enabled = raw_vg is True or (
-            isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True
-        )
-        cached_fold = folds_map.get(replay_key)
-        had_cached_replay = isinstance(cached_fold, Mapping)
-        anchor = (
-            _as_dict(anchors_map.get(todo_id))
-            if isinstance(anchors_map.get(todo_id), Mapping)
-            else (
-                _as_dict(fold_anchors_map.get(replay_key))
-                if verifier_gate_enabled and had_cached_replay and isinstance(fold_anchors_map.get(replay_key), Mapping)
+    try:
+        _validate_regular_dir_or_absent(file_path.parent, label="semantic-unit fold directory")
+    except (OSError, ValueError):
+        return None
+
+    try:
+        with exclusive_file_lock(file_path, operation="semantic_unit_settle"):
+            state, store_conflict = _read_store_state(file_path, sqlite_path, scope_key)
+            if store_conflict:
+                return None
+            folds_map = _as_dict(state.get("folds"))
+            fold_anchors_map = _as_dict(state.get("fold_anchors"))
+            anchors_map = _as_dict(state.get("anchors"))
+            baselines_map = _as_dict(state.get("anchor_baselines"))
+            raw_vg = fold_cfg.get("verifier_gate")
+            verifier_gate_enabled = raw_vg is True or (
+                isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True
+            )
+            cached_fold = folds_map.get(replay_key)
+            had_cached_replay = isinstance(cached_fold, Mapping)
+            anchor = (
+                _as_dict(anchors_map.get(todo_id))
+                if isinstance(anchors_map.get(todo_id), Mapping)
                 else (
-                    _as_dict(fold_cfg.get("anchor"))
-                    if verifier_gate_enabled and isinstance(fold_cfg.get("anchor"), Mapping)
-                    else None
+                    _as_dict(fold_anchors_map.get(replay_key))
+                    if verifier_gate_enabled and had_cached_replay and isinstance(fold_anchors_map.get(replay_key), Mapping)
+                    else (
+                        _as_dict(fold_cfg.get("anchor"))
+                        if verifier_gate_enabled and isinstance(fold_cfg.get("anchor"), Mapping)
+                        else None
+                    )
                 )
             )
-        )
-        if (
-            had_cached_replay
-            and isinstance(cached_fold, Mapping)
-            and replayed_fold_satisfies_verifier_gate(
-                cached_fold,
-                fold_cfg,
+            if (
+                had_cached_replay
+                and isinstance(cached_fold, Mapping)
+                and replayed_fold_satisfies_verifier_gate(
+                    cached_fold,
+                    fold_cfg,
+                    anchor=anchor,
+                    todo_id=todo_id,
+                    context_epoch=context_epoch,
+                    goal_id=goal_id,
+                )
+            ):
+                return {**_as_dict(cached_fold), "replayed": True, "executed": False}
+
+            explicit_source = fold_cfg.get("source_ref")
+            if (
+                isinstance(explicit_source, Mapping)
+                and isinstance(explicit_source.get("path"), str)
+                and isinstance(explicit_source.get("sha256"), str)
+            ):
+                source_ref = {str(k): str(v) for k, v in explicit_source.items()}
+            else:
+                try:
+                    source_ref = _write_immutable_completion_source_file(
+                        goal_state_root,
+                        turn_key=turn_key,
+                        completion_record=_as_dict(scope.get("completion_record")),
+                    )
+                except (OSError, ValueError, TypeError, RecursionError):
+                    return None
+            recorded_baseline = baselines_map.get(todo_id)
+            settlement_prep = build_settlement_fold_eval_request(
+                fold_cfg=fold_cfg,
+                plan=dict(plan),
+                result=dict(result),
+                journal=dict(journal),
+                anchor=anchor,
+                source_ref=source_ref,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                todo_id=todo_id,
+                turn_instance_id=turn_instance_id,
+                context_epoch=context_epoch,
+                receipt_id=str(scope["receipt_id"]),
+                completion_record=_as_dict(scope.get("completion_record")),
+                recorded_baseline=recorded_baseline,
+                host_id=options.get("host"),
+            )
+            fold_eval_req = _as_dict(settlement_prep["fold_eval_req"])
+            quiescent = settlement_prep.get("quiescent") is True
+            covered_digests = settlement_prep.get("covered_exploratory_digests")
+
+            # Native provenance belongs to the successful host attempt. A configured
+            # verifier anchor (or a host result field) is never a thread/revert grant.
+            if anchor is not None:
+                anchor.pop("native_revert", None)
+                proof = journal.get("native_revert_anchor")
+                completion = _as_dict(_as_dict(journal.get("writeback")).get("completion"))
+                if ("source_ref" not in fold_cfg and "completion_receipt" not in fold_cfg
+                        and isinstance(proof, Mapping) and anchor == journal.get("semantic_unit_anchor")
+                        and anchor == anchors_map.get(todo_id) and completion.get("todo_id") == todo_id):
+                    anchor["native_revert"] = dict(proof)
+            outcome = _evaluate_semantic_unit_fold(
+                fold_req=fold_eval_req,
                 anchor=anchor,
                 todo_id=todo_id,
+                turn_instance_id=turn_instance_id,
                 context_epoch=context_epoch,
-                goal_id=goal_id,
+                quiescent=quiescent,
+                cwd=fold_cfg.get("cwd") or _as_dict(plan.get("session")).get("cwd"),
+                token_counter=None,
             )
-        ):
-            return {**_as_dict(cached_fold), "replayed": True, "executed": False}
-
-        explicit_source = fold_cfg.get("source_ref")
-        source_ref = (
-            {str(k): str(v) for k, v in explicit_source.items()}
-            if isinstance(explicit_source, Mapping)
-            and isinstance(explicit_source.get("path"), str)
-            and isinstance(explicit_source.get("sha256"), str)
-            else _write_immutable_completion_source_file(
-                goal_state_root,
-                turn_key=turn_key,
-                completion_record=_as_dict(scope.get("completion_record")),
-            )
-        )
-        recorded_baseline = baselines_map.get(todo_id)
-        settlement_prep = build_settlement_fold_eval_request(
-            fold_cfg=fold_cfg,
-            plan=dict(plan),
-            result=dict(result),
-            journal=dict(journal),
-            anchor=anchor,
-            source_ref=source_ref,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            todo_id=todo_id,
-            turn_instance_id=turn_instance_id,
-            context_epoch=context_epoch,
-            receipt_id=str(scope["receipt_id"]),
-            completion_record=_as_dict(scope.get("completion_record")),
-            recorded_baseline=recorded_baseline,
-            host_id=options.get("host"),
-        )
-        fold_eval_req = _as_dict(settlement_prep["fold_eval_req"])
-        quiescent = settlement_prep.get("quiescent") is True
-        covered_digests = settlement_prep.get("covered_exploratory_digests")
-
-        # Native provenance belongs to the successful host attempt. A configured
-        # verifier anchor (or a host result field) is never a thread/revert grant.
-        if anchor is not None:
-            anchor.pop("native_revert", None)
-            proof = journal.get("native_revert_anchor")
-            completion = _as_dict(_as_dict(journal.get("writeback")).get("completion"))
-            if ("source_ref" not in fold_cfg and "completion_receipt" not in fold_cfg
-                    and isinstance(proof, Mapping) and anchor == journal.get("semantic_unit_anchor")
-                    and anchor == anchors_map.get(todo_id) and completion.get("todo_id") == todo_id):
-                anchor["native_revert"] = dict(proof)
-        outcome = _evaluate_semantic_unit_fold(
-            fold_req=fold_eval_req,
-            anchor=anchor,
-            todo_id=todo_id,
-            turn_instance_id=turn_instance_id,
-            context_epoch=context_epoch,
-            quiescent=quiescent,
-            cwd=fold_cfg.get("cwd") or _as_dict(plan.get("session")).get("cwd"),
-            token_counter=None,
-        )
-        if outcome.get("operator") == "FoldToReceipt":
-            outcome = {**outcome, "covered_exploratory_digests": covered_digests}
-        state["latest_committed_fold"] = outcome
-        if outcome.get("operator") == "FoldToReceipt":
-            folds_map[replay_key] = outcome
-            state["folds"] = folds_map
-            outcome_vg = outcome.get("verifier_gate")
-            if (
-                verifier_gate_enabled
-                and anchor is not None
-                and isinstance(outcome_vg, Mapping)
-                and outcome_vg.get("action") == "FoldToReceipt"
-            ):
-                fold_anchors_map[replay_key] = anchor
-                state["fold_anchors"] = fold_anchors_map
-            elif replay_key in fold_anchors_map:
-                fold_anchors_map.pop(replay_key, None)
-                if fold_anchors_map:
+            if outcome.get("operator") == "FoldToReceipt":
+                outcome = {**outcome, "covered_exploratory_digests": covered_digests}
+            state["latest_committed_fold"] = outcome
+            should_sync_codex = False
+            if outcome.get("operator") == "FoldToReceipt":
+                folds_map[replay_key] = outcome
+                state["folds"] = folds_map
+                outcome_vg = outcome.get("verifier_gate")
+                if (
+                    verifier_gate_enabled
+                    and anchor is not None
+                    and isinstance(outcome_vg, Mapping)
+                    and outcome_vg.get("action") == "FoldToReceipt"
+                ):
+                    fold_anchors_map[replay_key] = anchor
                     state["fold_anchors"] = fold_anchors_map
-                else:
-                    state.pop("fold_anchors", None)
-            anchors_map.pop(todo_id, None)
-            baselines_map.pop(todo_id, None)
-            state["anchors"] = anchors_map
-            state["anchor_baselines"] = baselines_map
-            _sync_codex_context_if_configured(
-                plan=plan,
-                fold_cfg=fold_cfg,
-                event_fields={
-                    "semantic_unit_fold": {
-                        **fold_eval_req,
-                        "anchor": anchor,
-                        "obs_next_cmd": outcome.get("obs_next_cmd"),
-                    }
-                },
-            )
-        elif had_cached_replay:
-            folds_map.pop(replay_key, None)
-            state["folds"] = folds_map
-            if replay_key in fold_anchors_map:
-                fold_anchors_map.pop(replay_key, None)
-                if fold_anchors_map:
-                    state["fold_anchors"] = fold_anchors_map
-                else:
-                    state.pop("fold_anchors", None)
-            _sync_codex_context_if_configured(
-                plan=plan,
-                fold_cfg=fold_cfg,
-                event_fields={
-                    "semantic_unit_fold": {
-                        **fold_eval_req,
-                        "anchor": anchor,
-                        "obs_next_cmd": outcome.get("obs_next_cmd"),
-                    }
-                },
-            )
-        _save_store_state(file_path, sqlite_path, scope_key, state)
-        return outcome
+                elif replay_key in fold_anchors_map:
+                    fold_anchors_map.pop(replay_key, None)
+                    if fold_anchors_map:
+                        state["fold_anchors"] = fold_anchors_map
+                    else:
+                        state.pop("fold_anchors", None)
+                anchors_map.pop(todo_id, None)
+                baselines_map.pop(todo_id, None)
+                state["anchors"] = anchors_map
+                state["anchor_baselines"] = baselines_map
+                should_sync_codex = True
+            elif had_cached_replay:
+                folds_map.pop(replay_key, None)
+                state["folds"] = folds_map
+                if replay_key in fold_anchors_map:
+                    fold_anchors_map.pop(replay_key, None)
+                    if fold_anchors_map:
+                        state["fold_anchors"] = fold_anchors_map
+                    else:
+                        state.pop("fold_anchors", None)
+                should_sync_codex = True
+            try:
+                _save_store_state(file_path, sqlite_path, scope_key, state)
+            except (sqlite3.Error, OSError, ValueError):
+                return None
+            if should_sync_codex:
+                _sync_codex_context_if_configured(
+                    plan=plan,
+                    fold_cfg=fold_cfg,
+                    event_fields={
+                        "semantic_unit_fold": {
+                            **fold_eval_req,
+                            "anchor": anchor,
+                            "obs_next_cmd": outcome.get("obs_next_cmd"),
+                        }
+                    },
+                )
+            return outcome
+    except (OSError, ValueError):
+        return None
