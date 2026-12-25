@@ -755,6 +755,25 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
         })
         assert rejected["retry_allowed"] is False
 
+    # Unexplained state_written=True (read-only turn-start hook) on quota_exhausted
+    # or legacy selection_quota_exhausted must still fail closed.
+    for code in ("quota_exhausted", None):
+        admit_u, _, _, s_u, g_u, req_u, prior_u, nat_u = _unbound_choice_fixture(
+            suffix=suffix, error_code=code, local_hook_write=False,
+        )
+        nat_u["effects"]["state_written"] = True
+        if code is None:
+            nat_u.pop("error_code", None)
+        prior_u["response"]["native_loopx"] = nat_u
+        denied_u = admit_u("collaboration.session.managed_turn.admit", {
+            "session": s_u, "goal": g_u, "goal_active": True, "queued_turn_count": 0, "request": req_u,
+            "continuation_retry": {
+                "quota_recovery": True, "prior": prior_u, "journal": "absent", "now_ms": now_ms,
+                "selection_event": nat_u, "selection_quota_exhausted": True,
+            },
+        })
+        assert denied_u["retry_allowed"] is False
+
 
 def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_closed():
     admit, base_op, op, session, goal, request, prior, native = _unbound_choice_fixture(
@@ -784,6 +803,39 @@ def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_close
     })
     assert due["retry_allowed"] is True
     assert due["retry_operation"] == f"{base_op}.quota-retry.1"
+
+    # Real cadence-reserved turn_todo_selection_rejected (state_written=True with read-only hooks)
+    # recovers with backoff, while external hook writes still fail closed.
+    admit_c, _, _, s_c, g_c, req_c, prior_c, nat_c = _unbound_choice_fixture(
+        suffix=".precommit-retry", error_code="turn_todo_selection_rejected",
+        rejected_todo_id="todo_hallucinated", local_hook_write=False,
+    )
+    nat_c["effects"]["state_written"] = True
+    prior_c["response"]["native_loopx"] = nat_c
+    due_c = admit_c("collaboration.session.managed_turn.admit", {
+        "session": s_c, "goal": g_c, "goal_active": True, "queued_turn_count": 0, "request": req_c,
+        "continuation_retry": {
+            "quota_recovery": True, "prior": prior_c, "journal": "absent", "now_ms": due_ms,
+            "selection_event": nat_c, "selection_rejected": True,
+        },
+    })
+    assert due_c["retry_allowed"] is True
+    assert due_c["retry_operation"] == f"{base_op}.quota-retry.1"
+
+    admit_ext, _, _, s_ext, g_ext, req_ext, prior_ext, nat_ext = _unbound_choice_fixture(
+        suffix=".precommit-retry", error_code="turn_todo_selection_rejected",
+        rejected_todo_id="todo_hallucinated", local_hook_write=False, external_hook_write=True,
+    )
+    nat_ext["effects"]["state_written"] = True
+    prior_ext["response"]["native_loopx"] = nat_ext
+    denied_ext = admit_ext("collaboration.session.managed_turn.admit", {
+        "session": s_ext, "goal": g_ext, "goal_active": True, "queued_turn_count": 0, "request": req_ext,
+        "continuation_retry": {
+            "quota_recovery": True, "prior": prior_ext, "journal": "absent", "now_ms": due_ms,
+            "selection_event": nat_ext, "selection_rejected": True,
+        },
+    })
+    assert denied_ext["retry_allowed"] is False
 
     # Fail closed on unhealthy contract or unexpected recovery_action.
     for bad in ({"status_health_ok": False}, {"recovery_action": "repair_contract"}):

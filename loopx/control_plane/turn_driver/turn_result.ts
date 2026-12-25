@@ -58,22 +58,24 @@ function settlementEffect(execution: JsonObject, expectedEffect: string | null, 
 }
 
 /** A blocked writeback closes the attempt without qualifying it as paid work. */
+function blockedEffect(execution: JsonObject, expected: string | null, text: Text): string | null {
+  const receipt = object(execution.receipt);
+  if (receipt.closeout_kind !== "typed_blocked_writeback_no_spend") return null;
+  const eligibility = object(receipt.commit_eligibility), effects = object(execution.effects);
+  const replay = execution.replayed === true && effects.host_invoked === false && effects.state_written === false;
+  const original = execution.replayed === false && effects.state_written === true;
+  requireThat((execution.result_kind === "replan_required" || execution.result_kind === "validated_progress")
+    && execution.status === "committed" && execution.dry_run === false && (original || replay)
+    && expected === wireText(receipt.settlement_effect_id)
+    && eligibility.writeback === true && eligibility.quota_spend === false && eligibility.scheduler_ack === true
+    && effects.quota_spent === false && execution.quota_slot_spend_count === 0 && !Object.hasOwn(execution, "host_failure"),
+  "material Turn execution requires ordered validation/writeback/spend receipts consistent with zero spend");
+  return settlementEffect(execution, expected, text, false);
+}
+
 export function blockedNoSpendWriteback(execution: JsonObject): boolean {
-  const receipt = object(execution.receipt), eligibility = object(receipt.commit_eligibility);
-  const effects = object(execution.effects);
-  const replay = execution.replayed === true && execution.dry_run === false
-    && execution.status === "committed"
-    && execution.quota_slot_spend_count === 0
-    && effects.host_invoked === false && effects.state_written === false && effects.quota_spent === false;
-  if ((execution.result_kind !== "replan_required" && execution.result_kind !== "validated_progress")
-      || receipt.closeout_kind !== "typed_blocked_writeback_no_spend"
-      || eligibility.quota_spend !== false || eligibility.scheduler_ack !== true
-      || execution.quota_slot_spend_count !== 0 || effects.quota_spent === true
-      || (execution.replayed !== false && !replay)
-      || Object.hasOwn(execution, "host_failure")) return false;
   try {
-    settlementEffect(execution, wireText(receipt.settlement_effect_id), wireText, false);
-    return true;
+    return blockedEffect(execution, wireText(object(execution.receipt).settlement_effect_id), wireText) !== null;
   } catch (error) {
     if (error instanceof EffectRuntimeRequestError) return false;
     throw error;
@@ -81,20 +83,15 @@ export function blockedNoSpendWriteback(execution: JsonObject): boolean {
 }
 
 export function materialEffect(execution: JsonObject, expectedEffect: string | null, text: Text = wireText): string {
-  if (blockedNoSpendWriteback(execution)) {
-    const effect = settlementEffect(execution, expectedEffect, text, false);
-    requireThat(object(execution.scheduler).completed === true,
-      "material Turn execution is missing completed scheduler handoff");
-    return effect;
-  }
-  const effect = settlementEffect(execution, expectedEffect, text, true);
+  const blocked = blockedEffect(execution, expectedEffect, text);
+  const effect = blocked ?? settlementEffect(execution, expectedEffect, text, true);
   const effects = object(execution.effects);
   const replay = execution.replayed === true && execution.dry_run === false
     && execution.status === "committed"
     // Retain the historical Python numeric equality for this v0 replay marker.
     && (execution.quota_slot_spend_count === 1 || execution.quota_slot_spend_count === true)
     && effects.host_invoked === false && effects.state_written === false && effects.quota_spent === false;
-  requireThat(replay || effects.state_written === true && effects.quota_spent === true,
+  requireThat(blocked !== null || replay || effects.state_written === true && effects.quota_spent === true,
     "material Turn execution is missing durable effect evidence");
   requireThat(object(execution.scheduler).completed === true,
     "material Turn execution is missing completed scheduler handoff");
