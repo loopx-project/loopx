@@ -18,9 +18,10 @@ _ALLOWED_MANAGED_TO_STEWARD_IMPORTS: dict[str, frozenset[str]] = {
     "managed_history.py": frozenset({"steward_monitor_turns"}),
     "managed_inbox_read.py": frozenset({"steward_turn_common"}),
     "managed_material_review_recovery.py": frozenset({"steward_commands", "steward_monitor_turns"}),
-    "managed_progress.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_monitor_pump", "steward_turn_common"}),
-    "managed_retry.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_monitor_pump", "steward_monitor_turns", "steward_turn_common"}),
+    "managed_progress.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_turn_common"}),
+    "managed_retry.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_monitor_turns", "steward_turn_common"}),
     "managed_session_poll.py": frozenset({"steward_managed_mode"}),
+    "managed_session_scheduler.py": frozenset({"steward_commands", "steward_managed_mode", "steward_monitor_turns", "steward_reports"}),
     "managed_task_lease.py": frozenset({"steward_commands", "steward_turn_common"}),
     "managed_watch.py": frozenset({"steward_followup_reconcile", "steward_monitor_turns"}),
     "managed_worktree.py": frozenset({"steward_commands", "steward_managed_mode"}),
@@ -43,6 +44,13 @@ def test_ts_managed_session_admission_does_not_depend_on_steward_binding_or_sign
 def test_ts_steward_managed_mode_stays_decomposed_below_line_ceiling() -> None:
     lines = (TS_COLLAB_DIR / "steward_managed_mode.ts").read_text(encoding="utf-8").splitlines()
     assert len(lines) <= 550, f"steward_managed_mode.ts regrew to {len(lines)} lines; keep managed/signal logic split"
+
+
+def test_steward_monitor_pump_stays_decomposed_without_managed_session_scheduler_body() -> None:
+    lines = (PY_CHAT_CAP_DIR / "steward_monitor_pump.py").read_text(encoding="utf-8").splitlines()
+    assert len(lines) <= 350, f"steward_monitor_pump.py regrew to {len(lines)} lines; keep managed scheduling in managed_session_scheduler.py"
+    assert not any(line.startswith("def _process_managed_session(") for line in lines)
+    assert not any(line.startswith("def pump_managed_session_monitors(") for line in lines)
 
 
 def test_managed_progress_does_not_instantiate_steward_turn_host() -> None:
