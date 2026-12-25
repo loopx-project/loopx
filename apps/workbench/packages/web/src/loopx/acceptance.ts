@@ -3,6 +3,7 @@
  * the read-only observation (gaps, guards, next action) and the one write path (`/api/chat/goal-acceptance`).
  * Everything here is readback. The core decides what is accepted; this module never infers more than it says.
  */
+import { useCallback, useState } from 'react';
 import {
   parseAcceptanceTree, parseMountedVerifyTree, type AcceptanceTreeView, type GateNodeView, type MountedVerifyTreeView,
 } from '../../../daemon/src/adapters/loopx/acceptance-tree';
@@ -236,6 +237,95 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
     metrics: [],
     pendingOwnerGate: null,
   };
+}
+
+/** True when a Goal carries an `AcceptanceTree` (or pending `Owner Gate`) that should appear directly on the first screen; `{}` legacy Goals and non-Goal sessions return `false`. */
+export function goalHasFirstScreenAcceptanceTree(
+  goal: { goalId: string; acceptance?: Observation | null } | null | undefined,
+  goalId?: string | null,
+  liveTreeByGoalId?: ReadonlyMap<string, AcceptanceTreeView | null>,
+): boolean {
+  const targetGoalId = goalId ?? goal?.goalId ?? null;
+  if (!targetGoalId) return false;
+  if (liveTreeByGoalId?.has(targetGoalId) && (liveTreeByGoalId.get(targetGoalId) ?? null) !== null) {
+    return true;
+  }
+  const obs = goal?.acceptance?.goalId === targetGoalId ? goal.acceptance : null;
+  if (obs?.contract && resolveAcceptanceTreeView(obs.contract) !== null) return true;
+  if (obs?.guards.some(g => g.scope === 'acceptance_tree:owner_gate')) return true;
+  return false;
+}
+
+/**
+ * Resolves whether a desktop conversation overview dock should be open:
+ * - auto-opens on desktop when the selected bound Goal has an `AcceptanceTree` / `Owner Gate` (`autoEligible`)
+ *   without mutating the global `storedOpen` preference for ordinary chats or `{}` legacy Goals;
+ * - scopes per-thread `dismissedKeys` strictly to `autoEligible` threads so ordinary conversations and
+ *   legacy empty Goals always follow the global `storedOpen` preference across thread switches.
+ */
+export function resolveThreadOverviewOpenState(opts: {
+  storedOpen: boolean;
+  autoEligible: boolean;
+  threadKey: string | null;
+  dismissedKeys: ReadonlySet<string>;
+}): boolean {
+  if (!opts.autoEligible || opts.threadKey === null) {
+    return opts.storedOpen;
+  }
+  return !opts.dismissedKeys.has(opts.threadKey);
+}
+
+export function applyThreadOverviewDismissal(opts: {
+  nextOpen: boolean;
+  autoEligible: boolean;
+  threadKey: string | null;
+  dismissedKeys: ReadonlySet<string>;
+}): ReadonlySet<string> {
+  if (!opts.autoEligible || !opts.threadKey) {
+    return opts.dismissedKeys;
+  }
+  if (!opts.nextOpen) {
+    if (opts.dismissedKeys.has(opts.threadKey)) return opts.dismissedKeys;
+    const copy = new Set(opts.dismissedKeys);
+    copy.add(opts.threadKey);
+    return copy;
+  }
+  if (!opts.dismissedKeys.has(opts.threadKey)) return opts.dismissedKeys;
+  const copy = new Set(opts.dismissedKeys);
+  copy.delete(opts.threadKey);
+  return copy;
+}
+
+export function useThreadOverviewOpenState(opts: {
+  storedOpen: boolean;
+  setStoredOpen: (next: boolean) => void;
+  autoEligible: boolean;
+  threadKey: string | null;
+}) {
+  const { storedOpen, setStoredOpen, autoEligible, threadKey } = opts;
+  const [dismissedKeys, setDismissedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const open = resolveThreadOverviewOpenState({
+    storedOpen,
+    autoEligible,
+    threadKey,
+    dismissedKeys,
+  });
+  const setOpen = useCallback((next: boolean) => {
+    setDismissedKeys(prev =>
+      applyThreadOverviewDismissal({
+        nextOpen: next,
+        autoEligible,
+        threadKey,
+        dismissedKeys: prev,
+      }),
+    );
+    if (!next) {
+      setStoredOpen(false);
+    } else if (!autoEligible) {
+      setStoredOpen(true);
+    }
+  }, [autoEligible, setStoredOpen, threadKey]);
+  return { open, setOpen, dismissedKeys };
 }
 
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
