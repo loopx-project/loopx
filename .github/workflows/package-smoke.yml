@@ -201,6 +201,18 @@ jobs:
           LOOPX_STANDARD_TEST_WHEELHOUSE="$RUNNER_TEMP/core-dist" uv run --extra test python -m pytest -q \
             tests/test_core_standard_distribution.py
 
+      - name: Qualify material-lifecycle availability, architecture preview, and removal
+        env:
+          LOOPX_USAGE_PING: "0"
+        run: |
+          uv run --extra test python -m pytest -q tests/test_core_material_lifecycle_distribution.py
+          uv run --extra test python packages/loopx-core/prepare.py --distribution loopx-capability-material-lifecycle --output "$RUNNER_TEMP/material-lifecycle-source"
+          uv build --wheel "$RUNNER_TEMP/material-lifecycle-source" --out-dir "$RUNNER_TEMP/material-lifecycle-dist"
+          uv pip install --python "$LOOPX_CORE_TEST_PYTHON" "$RUNNER_TEMP"/material-lifecycle-dist/loopx_capability_material_lifecycle-*.whl
+          LOOPX_MATERIAL_LIFECYCLE_TEST_ENABLED=1 uv run --extra test python -m pytest -q tests/test_core_material_lifecycle_distribution.py
+          uv pip uninstall --python "$LOOPX_CORE_TEST_PYTHON" loopx-capability-material-lifecycle
+          uv run --extra test python -m pytest -q tests/test_core_material_lifecycle_distribution.py
+
       - name: Qualify research availability, Explore primary workflow, ledger recovery and removal
         env:
           LOOPX_USAGE_PING: "0"
@@ -245,7 +257,7 @@ jobs:
           "$install_root/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
             --find-links "$RUNNER_TEMP/meta-dist" --find-links "$RUNNER_TEMP/core-dist" \
             --find-links "$RUNNER_TEMP/workspace-dist" --find-links "$RUNNER_TEMP/benchmark-dist" \
-            --find-links "$RUNNER_TEMP/research-dist" "loopx==$version"
+            --find-links "$RUNNER_TEMP/material-lifecycle-dist" --find-links "$RUNNER_TEMP/research-dist" "loopx==$version"
           "$install_root/bin/python" -m pip check
           (
             cd "$RUNNER_TEMP"
@@ -269,6 +281,7 @@ jobs:
               "loopx-capability-agent-turn-recall",
               "loopx-capability-benchmark-toolkit",
               "loopx-capability-issue-fix",
+              "loopx-capability-material-lifecycle",
               "loopx-capability-pull-request-review",
               "loopx-capability-research",
           }, companions

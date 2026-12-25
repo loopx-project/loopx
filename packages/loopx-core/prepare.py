@@ -72,6 +72,7 @@ SOURCE_SUFFIXES = {".py", ".ts", ".json", ".mjs", ".js", ".md", ".toml"}
 RECALL_DISTRIBUTION = "loopx-capability-agent-turn-recall"
 PR_REVIEW_DISTRIBUTION = "loopx-capability-pull-request-review"
 ISSUE_FIX_DISTRIBUTION = "loopx-capability-issue-fix"
+MATERIAL_LIFECYCLE_DISTRIBUTION = "loopx-capability-material-lifecycle"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 STANDARD_CAPABILITY_DISTRIBUTIONS = (
     RECALL_DISTRIBUTION,
@@ -121,6 +122,13 @@ RESEARCH_FILES = {
     EXPLORE_DIRECTORY / "todo_branch_plan.py",
     EXPLORE_DIRECTORY / "worker_branch_plan.py",
 }
+MATERIAL_LIFECYCLE_DIRECTORY = Path("loopx/capabilities/material_lifecycle")
+MATERIAL_LIFECYCLE_CORE_FILES = {
+    "__init__.py", "catalog_entry.py", "README.md", "README.zh-CN.md",
+}
+MATERIAL_LIFECYCLE_FILES = {
+    Path("loopx/control_plane/capabilities/material_wave_ranking.ts"),
+}
 CAPABILITY_ENTRY_MODULES = {
     BENCHMARK_DISTRIBUTION: {
         Path("loopx/cli_commands/benchmark_dispatch.py"),
@@ -139,6 +147,10 @@ CAPABILITY_ENTRY_MODULES = {
     },
     ISSUE_FIX_DISTRIBUTION: {
         ISSUE_FIX_DIRECTORY / name for name in ("cli.py", "candidate_preflight.py", "workflow_plan.py", "acceptance_loop.py")
+    },
+    MATERIAL_LIFECYCLE_DISTRIBUTION: {
+        *(MATERIAL_LIFECYCLE_DIRECTORY / name for name in ("cli.py", "architecture.py", "inventory.py", "lifecycle.py", "ranking.py")),
+        *MATERIAL_LIFECYCLE_FILES,
     },
     RESEARCH_DISTRIBUTION: RESEARCH_FILES,
 }
@@ -166,6 +178,10 @@ def _optional_capability_sources(sources: list[Path]) -> dict[str, set[Path]]:
             | (tracked & CAPABILITY_ENTRY_MODULES[PR_REVIEW_DISTRIBUTION])
         ),
         ISSUE_FIX_DISTRIBUTION: _implementation_paths(sources, ISSUE_FIX_DIRECTORY, ISSUE_FIX_CORE_FILES),
+        MATERIAL_LIFECYCLE_DISTRIBUTION: (
+            _implementation_paths(sources, MATERIAL_LIFECYCLE_DIRECTORY, MATERIAL_LIFECYCLE_CORE_FILES)
+            | (tracked & MATERIAL_LIFECYCLE_FILES)
+        ),
         RESEARCH_DISTRIBUTION: (
             _implementation_paths(sources, EXPLORE_DIRECTORY, EXPLORE_CORE_FILES)
             | (tracked & RESEARCH_FILES)
