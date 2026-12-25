@@ -379,13 +379,12 @@ def _settlement_facts(
 def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry: Path, root: Path) -> dict[str, Any] | None:
     from ...cli_commands.turn import handle_turn_command
     from ...cli_runtime import _build_selected_parser
-    from .steward_turn import StewardTurnHost
+    from .managed_task_lease import task_execution_lease, task_lease_proof
 
     req = turn["loopx_request"]
     actor = req["actor"]
     selected = {**req, "todo_id": facts["identity"].get("todo_id")}
     key = facts["journal"]["turn_key"]
-    host = StewardTurnHost(service.controller)
     args = _build_selected_parser("turn").parse_args([
         "turn", "run-once", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
         "--project", actor["workspace_path"], "--host", "generic-cli", "--resume-turn-key", key, "--execute",
@@ -408,7 +407,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
 
     result: dict[str, Any] = {}
     binding = (facts["lease"], facts.get("lease_key", "")) if "lease" in facts else None
-    with (host._task_execution_lease(selected, turn["turn_id"], recovery=True, recovery_binding=binding)
+    with (task_execution_lease(service.controller, selected, turn["turn_id"], recovery=True, recovery_binding=binding)
           if binding else nullcontext(None)) as lease:
         handle_turn_command(
             args, registry_path=registry, runtime_root_arg=str(root),
@@ -419,7 +418,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },
             native_completion_lease_resolver=(lambda: {
-                **host._task_lease_proof(selected, lease), "expected_writeback_source": facts["writeback_source"],
+                **task_lease_proof(service.controller, selected, lease), "expected_writeback_source": facts["writeback_source"],
             }) if lease else None,
         )
     kind = facts["journal"]["host_result_kind"]
