@@ -22,10 +22,6 @@ test("an executor handoff keeps the same registered conversation and requires th
       if_permission_mode: to === "codex" ? "workspace_write" : "unrestricted_explicit",
       if_session_updated_at: session.updated_at};
     const request = {...input, session, handoff};
-    if (from === to) {
-      assert.throws(() => admitManagedSessionIdentity(request));
-      continue;
-    }
     assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
     if (to === "codex") {
       assert.deepEqual(
@@ -37,7 +33,8 @@ test("an executor handoff keeps the same registered conversation and requires th
         {...identity, executor: "codex"},
       );
     }
-    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
+    const wrongFrom = from === "codex" ? "pi" : "codex";
+    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: wrongFrom},
       {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"},
       {if_permission_mode: "unknown"}, {if_permission_mode: undefined},
       ...(to === "codex"

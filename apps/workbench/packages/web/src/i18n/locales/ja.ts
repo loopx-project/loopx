@@ -4889,6 +4889,8 @@ export const ja: Messages = {
   'loopx.switch.subscription': 'サブスクリプションを選ばない場合は端末の既定値を使い、以前の指定は引き継ぎません。',
   'loopx.switch.reader': '元の記録の確認にのみ使います。引き継ぎ先は作業ツリーと履歴を保ち、自分のアカウントで新しいスレッドを開始します。',
   'loopx.switch.open': (name: string) => name + 'に引き継ぐ',
+  'loopx.switch.openInPlace': (name: string) => name + 'で新規スレッド引き継ぎ',
+  'loopx.switch.inPlaceOption': (name: string) => name + '（新規スレッド）',
   'loopx.switch.unsupported': '管理実行はサポートされていません。',
   'loopx.switch.unavailable': 'この実行環境は利用できません。ログインと実行環境を確認してください。',
   'loopx.switch.select': '選択',

@@ -669,7 +669,7 @@ export async function handoffManagedSession(
   token: string, signal: AbortSignal, slot?: string,
 ): Promise<OriginalConversation> {
   signal.throwIfAborted();
-  if (!managedHandoffSource(row) || row.executorId !== target.from || row.executorId === target.id
+  if (!managedHandoffSource(row) || row.executorId !== target.from
     || (row.requiredMode !== undefined && row.requiredMode !== target.currentPermission)
     || !knownPermission(target.permissionMode) || target.unrestricted !== (target.permissionMode === 'unrestricted_explicit')
     || !target.available || !target.supported || !modelValue(target.id)
@@ -694,7 +694,9 @@ export async function handoffManagedSession(
     || result.session.session_id !== row.sessionId || result.session.agent_id !== target.id
     || result.session.executor_endpoint_id !== target.id || (result.session.subscription_slot ?? undefined) !== slot
     || result.session.agent_model_id !== choice.value
-    || (choice.effort !== undefined && result.session.agent_reasoning_effort !== choice.effort)) {
+    || (choice.effort !== undefined && result.session.agent_reasoning_effort !== choice.effort)
+    || (target.id === target.from && (typeof result.session.updated_at !== 'string'
+      || !Number.isFinite(Date.parse(result.session.updated_at)) || result.session.updated_at === row.updatedAt))) {
     throw new ManagedDirectoryChanged();
   }
   return parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);

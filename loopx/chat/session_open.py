@@ -20,7 +20,7 @@ An explicit pick is the caller's own choice and always travels.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 import threading
@@ -1723,6 +1723,21 @@ class ChatSessionLifecycleMixin:
         try:
             if history_restore.checked:
                 history_restore.check()
+            rotated_changes: dict[str, Any] = {}
+            rotation_cutover: AbstractContextManager[Any] = nullcontext(None)
+            if (oar_worktree_rotated or oar_bloat_rotated) and manager_runtime is None:
+                rotated_changes = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
+                if rotated_changes and session.get("managed_agent_id"):
+                    from ..managed_runtime import prepare_core_executor_cutover
+
+                    rotation_cutover = prepare_core_executor_cutover(
+                        self,
+                        source=session,
+                        receiver={**session, "upstream_thread_id": str(adapter.upstream_thread_id)},
+                        from_executor=str(session.get("agent_id") or selected_agent),
+                        to_executor=str(selected_agent),
+                        auto_rotation=True,
+                    )
             with commit():
                 if quota_route:
                     check_route_configuration()
@@ -1798,14 +1813,13 @@ class ChatSessionLifecycleMixin:
                     if (conversation_scope(session)["kind"] == "owner_goal"
                             and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE):
                         goal_changes["coordination_context_version"] = PROJECT_CONTEXT_VERSION
-                    if oar_worktree_rotated or oar_bloat_rotated:
-                        rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
-                        if rotated:
-                            goal_changes.update(rotated, last_error_code=None)
+                    if rotated_changes:
+                        goal_changes.update(rotated_changes, last_error_code=None)
                     goal_changes.update(recovery_changes)
                     if recovered_empty_oar_resume:
                         goal_changes["expected_statuses"] = {session["status"], "resuming"}
-                    self.store.update_session(session_id, **goal_changes)
+                    with rotation_cutover:
+                        self.store.update_session(session_id, **goal_changes)
                 self.store.restore_managed_session_if_idle(
                     session_id, upstream_thread_id=adapter.upstream_thread_id,
                     upstream_mode=("chat" if selected_agent == "codex" else "default")

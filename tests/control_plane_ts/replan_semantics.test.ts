@@ -1724,6 +1724,54 @@ test("handoff preserves v0 identity, explicit review and bounded executor histor
     ledger: {...active, acknowledged_revisions: acks}}).review, null);
 });
 
+test("same-executor in-place cutover supports auto_rotation without unbound replan stall and keeps cross-executor fail-closed", () => {
+  const operation = "executor_handoff";
+  const receiver = {executor_id: "oar:antigravity", host: "oar", runtime_id: "antigravity",
+    native_session_id: "thread-new-001", bound_at: "2026-12-26T01:00:00Z"};
+  const ledger = {goal_id: "demo", agent_id: "review-a", has_prior_work: true,
+    active_executor: {executor_id: "oar:antigravity", host: "oar", native_session_id: "thread-old-001"},
+    pending_cutover: null, cutover_history: [], acknowledged_revisions: []};
+
+  // Automatic bloat/timeout same-executor rotation: writes pending_cutover for full three-pillar orientation,
+  // does not pollute cutover_history, sets replan_required=false so no extra unbound replan turn stalls,
+  // and auto-retires on the first committed turn.
+  const autoCutover = projectReplanSemantics({operation, event: "cutover", ledger, receiver,
+    source_executor: "oar:antigravity", prior_work: true, auto_rotation: true,
+    prior_transcript_path: "messages.jsonl"}).changes as JsonObject;
+  const autoPending = autoCutover.pending_cutover as JsonObject;
+  assert.equal(autoPending.from_executor, "oar:antigravity");
+  assert.equal(autoPending.to_executor, "oar:antigravity");
+  assert.equal(autoPending.native_session_id, "thread-new-001");
+  assert.equal(autoPending.prior_transcript_path, "messages.jsonl");
+  assert.equal(autoPending.orientation_acknowledged, false);
+  assert.equal(autoPending.replan_required, false);
+  assert.deepEqual(autoCutover.cutover_history, []);
+  const afterAuto = {...ledger, ...autoCutover};
+  assert.equal(projectReplanSemantics({operation, event: "pending", ledger: afterAuto}).review, null);
+  const autoObserved = projectReplanSemantics({operation, event: "observe", receiver, ledger: afterAuto,
+    turn_committed: true, triggers: []}).changes as JsonObject;
+  assert.equal(autoObserved.pending_cutover, null);
+  assert.deepEqual(autoObserved.acknowledged_revisions, [autoPending.frontier_revision]);
+
+  // Explicit same-executor in-place handoff (auto_rotation omitted/false): keeps replan_required=true on prior work.
+  const explicitCutover = projectReplanSemantics({operation, event: "cutover", ledger, receiver,
+    source_executor: "oar:antigravity", prior_work: true,
+    prior_transcript_path: "messages.jsonl"}).changes as JsonObject;
+  const explicitPending = explicitCutover.pending_cutover as JsonObject;
+  assert.equal(explicitPending.replan_required, true);
+  assert.deepEqual(explicitCutover.cutover_history, []);
+  assert.deepEqual(projectReplanSemantics({operation, event: "pending", ledger: {...ledger, ...explicitCutover}}).review,
+    {agent_id: "review-a", frontier_revision: explicitPending.frontier_revision});
+
+  // Cross-executor cutover remains fail-closed even if auto_rotation is passed.
+  const crossReceiver = {executor_id: "codex-app-server", host: "codex-app-server", runtime_id: null,
+    native_session_id: "codex-001", bound_at: "2026-12-26T01:05:00Z"};
+  const crossCutover = projectReplanSemantics({operation, event: "cutover", ledger, receiver: crossReceiver,
+    source_executor: "oar:antigravity", prior_work: true, auto_rotation: true}).changes as JsonObject;
+  assert.equal((crossCutover.pending_cutover as JsonObject).replan_required, true);
+  assert.equal((crossCutover.cutover_history as JsonObject[]).length, 1);
+});
+
 test("the first required Vision cannot discharge its obligation with another review's context", () => {
   const current = {...obligation, replan_context: {context_id: defaultContextId}};
   const qualify = (id: string) => projectReplanSemantics({operation: "qualify", obligation: current,

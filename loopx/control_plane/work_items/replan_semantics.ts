@@ -121,6 +121,7 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   const key = [ledger.goal_id, ledger.agent_id, from, target, session || "", at];
   const history = Array.isArray(ledger.cutover_history) ? [...ledger.cutover_history] : [];
   if (source && source !== target) history.push({from_executor: source, to_executor: target, cutover_at: at});
+  const sameExecutorAutoRotation = Boolean(source && source === target && request.auto_rotation === true);
   return {changes: {
     active_executor: {...receiver, host: receiver.host || target.split(":", 1)[0]},
     has_prior_work: priorWork, cutover_history: history.slice(-16),
@@ -128,7 +129,8 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
       frontier_revision: createHash("sha256").update(pythonJson(key)).digest("hex"),
       from_executor: from, to_executor: target, cutover_at: at, native_session_id: session,
       prior_transcript_path: request.prior_transcript_path ?? pending.prior_transcript_path ?? null,
-      orientation_acknowledged: false, replan_required: request.explicit_replan === true || priorWork,
+      orientation_acknowledged: false,
+      replan_required: request.explicit_replan === true || (!sameExecutorAutoRotation && priorWork),
     },
   }};
 }
