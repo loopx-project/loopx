@@ -29,6 +29,7 @@ import {isQuotaExhaustedHostFailure, quotaCooldownSeconds} from "../quota/run_de
 import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
+  declaredAuthorReviewDisposition,
   headBindingExplicitlyBindsCurrentHead,
   isCommentedRequestChangesObjection,
   parseHeadCommitTime,
@@ -2066,16 +2067,19 @@ function activeExactHeadReviewMap(
   const latestByActor = new Map<string, { verdict: string; declaration: string; review: JsonObject }>();
   const formalVerdictByLogin = new Map<string, string>();
   let hasConflict = reviewSummary.has_review_conflict === true;
-  for (const entry of exactReviews) {
+  for (const [reviewIndex, entry] of exactReviews.entries()) {
     const review = jsonObject(entry);
     if (!review) continue;
     const actionable = actionableExactHeadReviewVerdict(review, headCommitTime);
     if (actionable === null) continue;
     const loginKey = String(review.author_login ?? "").trim().toLowerCase();
-    const actorKey = `${loginKey}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
+    const declarationKey = String(review.reviewer_declaration ?? "").trim().toLowerCase();
+    const actorKey = `${loginKey}\0${declarationKey}`;
     const state = String(review.state ?? "").trim().toUpperCase();
     const isNonAuthor = review.author_is_pr_author !== true;
+    const disposition = declaredAuthorReviewDisposition(state, actionable, !isNonAuthor, declarationKey);
     if (actionable === "DISMISSED") {
+      if (disposition === "dismiss_record_only") continue;
       latestByActor.delete(actorKey);
       if (isNonAuthor && loginKey) formalVerdictByLogin.delete(loginKey);
     } else if (actionable === "CONFLICT") {
@@ -2104,7 +2108,11 @@ function activeExactHeadReviewMap(
       if (isNonAuthor && loginKey && (state === "APPROVED" || state === "CHANGES_REQUESTED")) {
         formalVerdictByLogin.set(loginKey, actionable);
       }
-      latestByActor.set(actorKey, {
+      // A shared author account and its declaration do not identify the
+      // reviewer who could withdraw a different COMMENTED objection.
+      const opinionKey = disposition === "preserve_objection"
+        ? `${actorKey}\0objection\0${reviewIndex}` : actorKey;
+      latestByActor.set(opinionKey, {
         verdict: actionable,
         declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
         review,

@@ -21,6 +21,7 @@ from ..pr_review_queue.review_body import (
     english_review_verdict,
     reviewer_declaration_lines,
 )
+from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.runtime.time import chronology_key, parse_timestamp
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...registry import load_registry, registry_goals
@@ -498,7 +499,7 @@ def _summarize_request_changes_stall(
     row: Mapping[str, Any],
     *,
     raw_reviews: Sequence[Mapping[str, Any]],
-    latest_record_by_actor: Mapping[tuple[str, str], tuple[str, dict[str, Any]]],
+    latest_record_by_actor: Mapping[tuple[str, str, int | None], tuple[str, dict[str, Any]]],
     head_oid: str,
     pr_author: str,
 ) -> tuple[str | None, str | None, bool, bool]:
@@ -614,29 +615,51 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
         timed_reviews.sort(key=lambda entry: (entry[0], entry[1]["id"] or ""))
         exact_reviews = [review for _, review in timed_reviews]
 
-    latest_by_actor: dict[tuple[str, str], str | None] = {}
-    latest_record_by_actor: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    actionable_reviews = [_actor_actionable_verdict(record) for record in exact_reviews]
+    declared_author_reviews = [
+        (index, {
+            "state": record["state"],
+            "verdict": actionable_reviews[index],
+            "is_author": True,
+            "declaration": record["reviewer_declaration"],
+        })
+        for index, record in enumerate(exact_reviews)
+        if record["author_is_pr_author"] and record["reviewer_declaration"]
+        and actionable_reviews[index] is not None
+    ]
+    dispositions = {}
+    if len(declared_author_reviews) > 1:
+        projected = effect_runtime_result(
+            "capabilities.pr_review.author_comment_dispositions",
+            {"reviews": [review for _, review in declared_author_reviews]},
+        )
+        dispositions = dict(zip(
+            (index for index, _ in declared_author_reviews), projected["dispositions"], strict=True
+        ))
+
+    latest_record_by_actor: dict[tuple[str, str, int | None], tuple[str, dict[str, Any]]] = {}
     formal_verdict_by_login: dict[str, str] = {}
     inconsistent_verdict = False
-    for record in exact_reviews:
-        actionable = _actor_actionable_verdict(record)
+    for index, (record, actionable) in enumerate(zip(exact_reviews, actionable_reviews, strict=True)):
         if actionable is None:
             continue
         login_key = (record["author_login"] or "").casefold()
+        disposition = dispositions.get(index)
+        if disposition == "dismiss_record_only":
+            continue
         actor_key = (
             login_key,
             (record["reviewer_declaration"] or "").casefold(),
+            index if disposition == "preserve_objection" else None,
         )
         state = str(record.get("state") or "").upper()
         is_non_author = record.get("author_is_pr_author") is not True
         if actionable == "DISMISSED":
-            latest_by_actor.pop(actor_key, None)
             latest_record_by_actor.pop(actor_key, None)
             if is_non_author and login_key:
                 formal_verdict_by_login.pop(login_key, None)
         elif actionable == "CONFLICT":
             inconsistent_verdict = True
-            latest_by_actor[actor_key] = "REQUEST_CHANGES"
             latest_record_by_actor[actor_key] = ("REQUEST_CHANGES", record)
             if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
                 formal_verdict_by_login[login_key] = "REQUEST_CHANGES"
@@ -654,7 +677,6 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
                 formal_verdict_by_login[login_key] = actionable
-            latest_by_actor[actor_key] = actionable
             latest_record_by_actor[actor_key] = (actionable, record)
 
     latest_rc_review_id, stalled_since, author_replied_after_rc, comments_coverage_incomplete = (
@@ -667,7 +689,7 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
         )
     )
 
-    verdicts = {val for val in latest_by_actor.values() if val}
+    verdicts = {verdict for verdict, _ in latest_record_by_actor.values()}
     review_decision = str(row.get("reviewDecision") or "").strip().upper()
     has_conflict = (
         inconsistent_verdict
