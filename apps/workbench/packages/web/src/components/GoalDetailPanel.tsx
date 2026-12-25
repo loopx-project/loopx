@@ -21,6 +21,8 @@ export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispa
   token: string | undefined;
   cadenceThreadId?: string | null;
   onRenameGoal?: (goalId: string, title: string) => void;
+  onAutoRenameGoal?: (goalId: string) => void;
+  autoRenamingGoal?: boolean;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
   goalTurns?: GoalTurns;
@@ -57,6 +59,8 @@ export function GoalDetailPanel({
   cadenceThreadId,
   onOpenCadenceThread,
   onRenameGoal,
+  onAutoRenameGoal,
+  autoRenamingGoal = false,
   surfaceApi,
   goalTurns,
   surfaceEvent,
@@ -234,6 +238,8 @@ export function GoalDetailPanel({
                 onOpenCadenceThread={onOpenCadenceThread}
                 headerSlot={goalTools}
                 onRenameGoal={missing ? undefined : onRenameGoal}
+                onAutoRenameGoal={missing ? undefined : onAutoRenameGoal}
+                autoRenamingGoal={autoRenamingGoal}
                 surfaceApi={surfaceApi}
                 surfaceEvent={surfaceEvent}
                 hostId={hostId}

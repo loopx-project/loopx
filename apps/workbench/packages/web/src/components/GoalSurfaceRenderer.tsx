@@ -149,7 +149,7 @@ function GenerationAgentPicker({ api, value, onChange, disabled }: {
   </Popover>;
 }
 
-function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, onNewConversation, tools, feedback, headerSlot, onRenameGoal, reader, renderExploration }: {
+function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, onNewConversation, tools, feedback, headerSlot, onRenameGoal, onAutoRenameGoal, autoRenamingGoal = false, reader, renderExploration }: {
   api: Api;
   surfaceEvent?: GoalSurfaceChangedEvent;
   /** Host identity scoping drafts and live surface reads; null/empty for the local hub. */
@@ -167,6 +167,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   feedback?: ReactNode;
   headerSlot?: HTMLElement | null;
   onRenameGoal?: () => void;
+  onAutoRenameGoal?: () => void;
+  autoRenamingGoal?: boolean;
   reader?: GoalSurfaceReader;
   renderExploration?: (detail: LoopxGoalDetail, data: GoalSurfaceDocument['dataModel'], previous?: GoalSurfaceDocument['dataModel']) => ReactNode;
   onChanged?: () => void;
@@ -574,7 +576,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     refresh_reflect: 'a2ui.action.refresh_reflect',
   };
 
-  const menu = <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={onRenameGoal}>
+  const menu = <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={onRenameGoal} onAutoRenameGoal={onAutoRenameGoal} autoRenamingGoal={autoRenamingGoal}>
     {close => <>
       {onNewConversation && <button type="button" data-testid="goal-reader-new-chat" onClick={() => { close(); onNewConversation(); }}>
         <IconPlus size={15} />{t('loopx.goal.newChat')}

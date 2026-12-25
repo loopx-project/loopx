@@ -430,7 +430,7 @@ export function goalTasksReadOnly(bound: boolean, directReader?: boolean, readOn
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader unless opened in the full operator route. */
-export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onRenameGoal, onAutoRenameGoal, autoRenamingGoal = false, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -438,6 +438,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   headerSlot?: HTMLElement | null;
 
   onRenameGoal?: (goalId: string, title: string) => void;
+  onAutoRenameGoal?: (goalId: string) => void;
+  autoRenamingGoal?: boolean;
   surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   machineAvailable?: boolean;
@@ -725,6 +727,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   const tree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
   const rename = machineAvailable && token && !hostId && goal?.goalId === goalId && onRenameGoal
     ? () => onRenameGoal(goalId, goalDisplayTitle(goal.title || goalId)) : undefined;
+  const autoRename = machineAvailable && token && !hostId && goal?.goalId === goalId && onAutoRenameGoal
+    ? () => onAutoRenameGoal(goalId) : undefined;
   const newChat = (close?: () => void, menuItem?: boolean) => onNewConversation && (
     <button type="button" className={menuItem ? 'managed-goal-more-item' : undefined} data-testid="goal-reader-new-chat"
       onClick={() => { close?.(); onNewConversation(); }}>
@@ -743,6 +747,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         refreshKey={snapshot.version}
         headerSlot={headerSlot}
         onRenameGoal={rename}
+        onAutoRenameGoal={autoRename}
+        autoRenamingGoal={autoRenamingGoal}
         onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
           ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl,
@@ -760,7 +766,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
-    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename}>
+    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename} onAutoRenameGoal={autoRename} autoRenamingGoal={autoRenamingGoal}>
       {close => newChat(close)}
     </GoalReaderMenu>}
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}

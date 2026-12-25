@@ -1,6 +1,6 @@
 import { useGoalJoin, type JoinGoalResult } from './loopx/join';
 import { GoalChatCanvas } from './components/GoalChatCanvas';
-import { goalDisplayTitle } from './loopx/goal-summary';
+import { findGoalTitleSyncMismatch, goalDisplayTitle } from './loopx/goal-summary';
 import { GoalItemActions } from './components/GoalItemActions';
 import { useGoalTurns, TurnFeedback } from './components/GoalInlineTurns';
 import type { GoalTurnFeed } from './loopx/goal-loop-turn';
@@ -2854,6 +2854,29 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   };
 
   const autotitleExt = extensions?.find((e) => e.manifest.id === 'autotitle');
+  const autotitleEnabled = Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled);
+  const [autoRenamingGoalIds, setAutoRenamingGoalIds] = useState<ReadonlySet<string>>(() => new Set());
+  const autoRenameGoal = async (goalId: string) => {
+    if (!api || api.demo || autoRenamingGoalIds.has(goalId)) return;
+    setAutoRenamingGoalIds(prev => {
+      const next = new Set(prev);
+      next.add(goalId);
+      return next;
+    });
+    try {
+      await api.autotitleGoal(goalId);
+      goalsChanged();
+    } catch (e) {
+      handleError(e);
+    } finally {
+      setAutoRenamingGoalIds(prev => {
+        if (!prev.has(goalId)) return prev;
+        const next = new Set(prev);
+        next.delete(goalId);
+        return next;
+      });
+    }
+  };
   const boardExt = extensions?.find((e) => e.manifest.id === 'board');
   const openReceiver = (thread: Thread, result: AgentHandoff) => {
     if (!result.sessionId || result.phase !== 'completed' || thread.loopx?.goalId !== result.source.goalId) return;
@@ -2865,7 +2888,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   };
   const threadActions = useThreadActions({
     api,
-    autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
+    autotitle: autotitleEnabled,
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
     isGoalMainThread: (thread) => !api?.demo && isGoalMainThreadRef.current(thread),
     agents,
@@ -4208,6 +4231,38 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   useEffect(() => {
     if (messageGoalId && loopxStatus && !messageGoal) loopxRead.reload();
   }, [hostId, messageGoalId]);
+  // Refresh the Goal directory & steward surface when a background Goal auto-rename updates a bound thread's goalTitle.
+  const syncedGoalTitlesRef = useRef(new Map<string, Set<string>>());
+  useEffect(() => {
+    syncedGoalTitlesRef.current.clear();
+  }, [hostId]);
+  useEffect(() => {
+    if (loopxRead.failure) {
+      syncedGoalTitlesRef.current.clear();
+      return;
+    }
+    const goals = loopxStatus?.goals;
+    if (goals?.length) {
+      for (const goal of goals) {
+        const seen = syncedGoalTitlesRef.current.get(goal.goalId);
+        if (!seen) continue;
+        seen.delete(goal.title.trim());
+        if (seen.size === 0) syncedGoalTitlesRef.current.delete(goal.goalId);
+      }
+    }
+    const mismatches = findGoalTitleSyncMismatch(threads, goals, syncedGoalTitlesRef.current);
+    if (!mismatches.length) return;
+    for (const item of mismatches) {
+      let seen = syncedGoalTitlesRef.current.get(item.goalId);
+      if (!seen) {
+        seen = new Set();
+        syncedGoalTitlesRef.current.set(item.goalId, seen);
+      }
+      seen.add(item.title);
+    }
+    reloadGoals();
+    stewardSurfaceState.reload();
+  }, [threads, loopxStatus?.goals, loopxRead.failure]);
   isGoalMainThreadRef.current = (thread) =>
     !dispatchedParentByChild.has(thread.id) && isGoalMainConversationThread(thread, goalMainThreadIds);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
@@ -5186,7 +5241,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                     section={goalRequest?.section ?? null}
                     agents={sidebarAgents} onNewConversation={newConversation(readerGoal)}
                     onSelectConversation={thread => openGoalBoundThread(readerGoalId, thread)}
-                    directReader readOnlySession={readOnlySession} headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
+                    directReader readOnlySession={readOnlySession} headerSlot={goalTools} onRenameGoal={openRenameGoal}
+                    onAutoRenameGoal={autotitleEnabled && !readOnlySession && !hostId && !api?.demo && ownerView ? autoRenameGoal : undefined}
+                    autoRenamingGoal={autoRenamingGoalIds.has(readerGoalId)}
+                    onChanged={goalsChanged} goalTurns={goalTurns}
                     onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
@@ -5856,6 +5914,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           <GoalItemActions.Provider value={goalItemActions(activeGoalPanel.goalId, boundThread)}>
           <GoalDetailPanel
             onRenameGoal={openRenameGoal}
+            onAutoRenameGoal={autotitleEnabled && !readOnlySession && !hostId && !api?.demo && ownerView ? autoRenameGoal : undefined}
+            autoRenamingGoal={autoRenamingGoalIds.has(activeGoalPanel.goalId)}
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
             surfaceApi={api}

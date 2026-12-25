@@ -305,6 +305,8 @@ test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-gran
 test('a confirmation cannot raise the permission it was previewed with, and read_only runs on Core managed_runtime', async () => {
   receiver = defaultReceiver();
   const { service, threads, turns } = harness();
+  const createdEvents: Array<{ goalId: string; threadId: string | null; agent: string; objective: string; initialTitle: string }> = [];
+  service.onGoalCreated = (event) => createdEvents.push(event);
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'read_only' });
   assert.equal(preview.executionOwner, 'core_turn');
   const before = applies;
@@ -316,6 +318,12 @@ test('a confirmation cannot raise the permission it was previewed with, and read
   assert.equal(service.binding(done.threadId)!.managedLaunch?.confirmed, true);
   assert.equal(receiver.codexPermission, 'read_only');
   assert.deepEqual(turns, [], 'zero Attached local turns');
+  assert.equal(createdEvents.length, 1, 'default-titled Goal creation triggers onGoalCreated auto-title hook');
+  assert.equal(createdEvents[0]!.goalId, done.goalId);
+  assert.equal(createdEvents[0]!.threadId, done.threadId);
+  assert.equal(createdEvents[0]!.agent, 'codex');
+  assert.equal(createdEvents[0]!.objective, launch.objective);
+  assert.equal(createdEvents[0]!.initialTitle, preview.title);
 });
 
 test('oversized UTF-8 or escaped launch text cannot leave an applied Goal without its request', async () => {

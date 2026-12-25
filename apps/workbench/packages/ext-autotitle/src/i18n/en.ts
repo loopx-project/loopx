@@ -16,7 +16,7 @@ export const en: typeof zh = {
   again: 'Name again after the 3rd turn',
   againHint: 'Catches a conversation that drifted; titles you set are left alone',
   rules: 'Naming rules',
-  rulesHint: 'Sent as written. The defaults already ask for a fitting emoji; change them as you like.',
+  rulesHint: 'Sent as written. The defaults ask for a plain short title without emoji; change them as you like.',
   resetRules: 'Restore default rules',
   save: 'Save rules',
   saved: 'Saved',

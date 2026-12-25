@@ -374,5 +374,17 @@ export function goalCreateRequest(d: GoalDraft) {
 }
 
 export const previewGoalCreate = (d: GoalDraft, core?: URL) => coreJson<{ proposal: any }>('/api/actions/preview', { body: goalCreateRequest(d) }, core);
+export const previewGoalRename = (goalId: string, title: string, operationId: string, core?: URL) => {
+  const cleanTitle = boundedVisibleText(title, CORE_GOAL_TITLE_MAX);
+  return coreJson<{ proposal: any }>('/api/actions/preview', {
+    body: {
+      action_kind: 'goal.update',
+      context: { kind: 'goal', goal_id: goalId },
+      idempotency_key: `workbench-goal.autotitle-${operationId}`,
+      summary: boundedVisibleText(`Rename goal to ${cleanTitle}`, CORE_GOAL_SUMMARY_MAX),
+      normalized_parameters: { goal_id: goalId, title: cleanTitle },
+    },
+  }, core);
+};
 export const loadProposal = (id: string, core?: URL) => coreJson<{ proposal: any }>(`/api/actions/${encodeURIComponent(id)}`, {}, core);
 export const applyProposal = (id: string, core?: URL) => coreJson<{ proposal: any; turn: unknown }>(`/api/actions/${encodeURIComponent(id)}/apply`, { body: {} }, core);
