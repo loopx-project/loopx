@@ -13,6 +13,7 @@ export const ASYNC_SUBAGENT_LIST_SCHEMA_VERSION = "loopx_async_subagent_list_v0"
 
 export const ASYNC_SUBAGENT_MAX_DEPTH = 2;
 export const ASYNC_SUBAGENT_MAX_ACTIVE_CHILDREN = 8;
+export const ASYNC_SUBAGENT_MAX_GLOBAL_ACTIVE_CHILDREN = 16;
 export const ASYNC_SUBAGENT_MAX_ROLE_LENGTH = 120;
 export const ASYNC_SUBAGENT_MAX_PROMPT_LENGTH = 16_000;
 export const ASYNC_SUBAGENT_MAX_MODEL_LENGTH = 120;
@@ -26,9 +27,15 @@ export const ASYNC_SUBAGENT_SUPPORTED_AGENTS = [
   "codex",
   "claude",
   "claude-code",
-  "scripted",
 ] as const;
 export type AsyncSubagentSupportedAgent = (typeof ASYNC_SUBAGENT_SUPPORTED_AGENTS)[number];
+
+export const ASYNC_SUBAGENT_PERMISSION_MODES = [
+  "unrestricted_explicit",
+  "workspace_write",
+  "read_only",
+] as const;
+export type AsyncSubagentPermissionMode = (typeof ASYNC_SUBAGENT_PERMISSION_MODES)[number];
 
 export const ASYNC_SUBAGENT_CALLBACK_MODES = ["auto_wake", "passive"] as const;
 export type AsyncSubagentCallbackMode = (typeof ASYNC_SUBAGENT_CALLBACK_MODES)[number];
@@ -68,6 +75,7 @@ export type AsyncSubagentCallbackSkipReason =
 const OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SUPPORTED_AGENT_SET = new Set<string>(ASYNC_SUBAGENT_SUPPORTED_AGENTS);
+const PERMISSION_MODE_SET = new Set<string>(ASYNC_SUBAGENT_PERMISSION_MODES);
 const CALLBACK_MODE_SET = new Set<string>(ASYNC_SUBAGENT_CALLBACK_MODES);
 const CALLBACK_STATE_SET = new Set<string>(ASYNC_SUBAGENT_CALLBACK_STATES);
 const PARENT_STATUS_SET = new Set<string>(ASYNC_SUBAGENT_PARENT_STATUSES);
@@ -172,6 +180,7 @@ export interface AsyncSubagentMeta {
   parent_turn_id: string | null;
   role: string;
   depth: number;
+  permission_mode: AsyncSubagentPermissionMode;
   callback_mode: AsyncSubagentCallbackMode;
   callback_state: AsyncSubagentCallbackState;
   callback_reason: string | null;
@@ -187,6 +196,7 @@ export interface AsyncSubagentSpawnPlan {
   role: string;
   prompt: string;
   agent_id: AsyncSubagentSupportedAgent;
+  permission_mode: AsyncSubagentPermissionMode;
   model: string | null;
   reasoning_effort: string | null;
   workspace_path: string | null;
@@ -217,6 +227,32 @@ export function evaluateAsyncSubagentSpawnPlan(params: JsonObject): AsyncSubagen
       `Async subagent max concurrent children (${ASYNC_SUBAGENT_MAX_ACTIVE_CHILDREN}) exceeded`,
       "max_active_children_exceeded",
     );
+  }
+
+  const globalActiveChildCount = requireNonNegativeInt(
+    input.global_active_child_count ?? 0,
+    "global_active_child_count",
+  );
+  if (globalActiveChildCount >= ASYNC_SUBAGENT_MAX_GLOBAL_ACTIVE_CHILDREN) {
+    throw new EffectRuntimeRequestError(
+      `Async subagent global active limit (${ASYNC_SUBAGENT_MAX_GLOBAL_ACTIVE_CHILDREN}) exceeded`,
+      "max_global_active_children_exceeded",
+    );
+  }
+
+  const rawParentPermission = optionalNonEmptyString(
+    input.parent_permission_mode,
+    "parent_permission_mode",
+  );
+  let permissionMode: AsyncSubagentPermissionMode = "read_only";
+  if (rawParentPermission !== null) {
+    if (!PERMISSION_MODE_SET.has(rawParentPermission)) {
+      throw new EffectRuntimeRequestError(
+        `Unsupported parent_permission_mode: ${rawParentPermission}`,
+        "invalid_permission_mode",
+      );
+    }
+    permissionMode = rawParentPermission as AsyncSubagentPermissionMode;
   }
 
   const rawRole = requireNonEmptyString(input.role, "role").trim();
@@ -278,6 +314,7 @@ export function evaluateAsyncSubagentSpawnPlan(params: JsonObject): AsyncSubagen
     role: rawRole,
     prompt: rawPrompt,
     agent_id: agentId as AsyncSubagentSupportedAgent,
+    permission_mode: permissionMode,
     model: rawModel ?? null,
     reasoning_effort: rawEffort ?? null,
     workspace_path: rawWorkspace ?? null,
@@ -288,6 +325,7 @@ export function evaluateAsyncSubagentSpawnPlan(params: JsonObject): AsyncSubagen
       parent_turn_id: parentTurnId,
       role: rawRole,
       depth,
+      permission_mode: permissionMode,
       callback_mode: callbackMode,
       callback_state: "pending",
       callback_reason: null,

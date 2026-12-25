@@ -1559,6 +1559,8 @@ class ChatRequestHandler(
             self._send_json(payload)
         except AsyncSubagentError as exc:
             self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400, error_code="invalid_id")
 
     def _handle_read_async_subagent(self, parent_session_id: str, child_session_id: str) -> None:
         from .async_subagent import AsyncSubagentError, read_async_subagent
@@ -1569,6 +1571,8 @@ class ChatRequestHandler(
             self._send_json(payload)
         except AsyncSubagentError as exc:
             self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400, error_code="invalid_id")
 
     def _handle_spawn_async_subagent(self, parent_session_id: str) -> None:
         from .async_subagent import AsyncSubagentError, spawn_async_subagent
@@ -1598,6 +1602,8 @@ class ChatRequestHandler(
             self._send_json(payload, status=201)
         except AsyncSubagentError as exc:
             self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400, error_code="invalid_id")
 
     def _handle_cancel_async_subagent(self, parent_session_id: str, child_session_id: str) -> None:
         from .async_subagent import AsyncSubagentError, cancel_async_subagent
@@ -1609,6 +1615,8 @@ class ChatRequestHandler(
             self._send_json(payload)
         except AsyncSubagentError as exc:
             self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400, error_code="invalid_id")
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -1752,9 +1760,10 @@ def serve_chat(
         hard_timeout_sec=hard_timeout_sec,
     )
     bound_host = str(server.server_address[0])
-    if is_loopback_host(bound_host):
+    bound_port = int(server.server_address[1])
+    if is_loopback_host(bound_host) and bound_port > 0:
         host_token = f"[{bound_host}]" if ":" in bound_host else bound_host
-        server.runtime_controller.local_chat_url = f"http://{host_token}:{int(server.server_address[1])}"
+        server.runtime_controller.local_chat_url = f"http://{host_token}:{bound_port}"
     server.request_inventory_scope_resolver = bound_steward_inventory_scope(
         server.runtime_controller, manager_scope_resolver=manager_scope)
     from ..capabilities.native_chat.transports import install_conversation_transports

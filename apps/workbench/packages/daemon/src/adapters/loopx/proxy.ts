@@ -75,12 +75,23 @@ function isGoalResults(path: string | null): boolean {
   return path !== null && /^\/api\/chat\/goal-results(?:[;/]|$)/.test(path);
 }
 
-/** Match Core async subagent write routes (spawn and cancel), normalizing trailing slashes and final path params. */
+/** Normalize duplicate slashes, trailing slashes, and final path params consistently with Core dispatch. */
+function normalizeSubagentRoute(path: string): string {
+  return path.replace(/\/+/g, '/').replace(/\/+$/, '');
+}
+
+/** Match Core async subagent spawn route (`POST /api/chat/sessions/:id/subagents`). */
+export function isAsyncSubagentSpawn(path: string | null, method?: string): boolean {
+  if (path === null) return false;
+  if (method !== undefined && method.toUpperCase() !== 'POST') return false;
+  return /^\/api\/chat\/sessions\/[^/]+\/subagents(?:;[^/]*)?$/.test(normalizeSubagentRoute(path));
+}
+
+/** Match Core async subagent write routes (spawn and cancel), normalizing slashes and final path params. */
 export function isAsyncSubagentMutation(path: string | null, method?: string): boolean {
   if (path === null) return false;
   if (method !== undefined && method.toUpperCase() !== 'POST') return false;
-  const normalized = path.replace(/\/+$/, '');
-  return /^\/api\/chat\/sessions\/[^/]+\/subagents(?:\/[^/]+\/cancel)?(?:;[^/]*)?$/.test(normalized);
+  return /^\/api\/chat\/sessions\/[^/]+\/subagents(?:\/[^/]+\/cancel)?(?:;[^/]*)?$/.test(normalizeSubagentRoute(path));
 }
 
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
@@ -113,6 +124,41 @@ interface ProxyRejection {
   error: string;
 }
 
+function validateWorkspacePath(rawWorkspace: unknown, allowedWorkdirs?: readonly string[]): ProxyRejection | null {
+  if (rawWorkspace === undefined || rawWorkspace === null || rawWorkspace === '') return null;
+  const roots = (allowedWorkdirs ?? []).filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
+  if (typeof rawWorkspace !== 'string' || !rawWorkspace.trim() || rawWorkspace.includes('\0') || !isAbsolute(rawWorkspace.trim())) {
+    return { status: 400, error_code: 'invalid_workspace_path', error: 'workspace_path must be an existing absolute directory' };
+  }
+  let real: string;
+  try {
+    real = realpathSync(rawWorkspace.trim());
+    if (!statSync(real).isDirectory()) throw new Error('not a directory');
+  } catch {
+    return { status: 400, error_code: 'invalid_workspace_path', error: 'workspace_path does not exist' };
+  }
+  if (!roots.length || !isWithinWorkdirs(real, roots)) {
+    return { status: 403, error_code: 'workspace_not_allowed', error: 'workspace_path is not in the allowed workdirs' };
+  }
+  return null;
+}
+
+function validateProxiedAsyncSubagentSpawn(payload: Buffer, allowedWorkdirs?: readonly string[]): ProxyRejection | null {
+  if (!payload.length) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const body = parsed as Record<string, unknown>;
+  if (body.workspace_path === undefined || body.workspace_path === null || body.workspace_path === '') {
+    return null;
+  }
+  return validateWorkspacePath(body.workspace_path, allowedWorkdirs);
+}
+
 function validateProxiedActionPreview(payload: Buffer, allowedWorkdirs?: readonly string[]): ProxyRejection | null {
   if (!payload.length) return null;
   let parsed: unknown;
@@ -130,19 +176,8 @@ function validateProxiedActionPreview(payload: Buffer, allowedWorkdirs?: readonl
   const roots = (allowedWorkdirs ?? []).filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
 
   if (params.workspace_path !== undefined && params.workspace_path !== null) {
-    if (typeof params.workspace_path !== 'string' || !params.workspace_path.trim() || params.workspace_path.includes('\0') || !isAbsolute(params.workspace_path.trim())) {
-      return { status: 400, error_code: 'invalid_workspace_path', error: 'workspace_path must be an existing absolute directory' };
-    }
-    let real: string;
-    try {
-      real = realpathSync(params.workspace_path.trim());
-      if (!statSync(real).isDirectory()) throw new Error('not a directory');
-    } catch {
-      return { status: 400, error_code: 'invalid_workspace_path', error: 'workspace_path does not exist' };
-    }
-    if (!roots.length || !isWithinWorkdirs(real, roots)) {
-      return { status: 403, error_code: 'workspace_not_allowed', error: 'workspace_path is not in the allowed workdirs' };
-    }
+    const rejected = validateWorkspacePath(params.workspace_path, allowedWorkdirs);
+    if (rejected) return rejected;
   }
 
   if (params.workspace_subpath !== undefined || params.workspace_root_ref !== undefined) {
@@ -299,6 +334,15 @@ export function proxyToCore(
     const send = (payload: Buffer) => {
     if (path === '/api/actions/preview' && (req.method ?? 'GET').toUpperCase() === 'POST') {
       const rejected = validateProxiedActionPreview(payload, options?.allowedWorkdirs);
+      if (rejected) {
+        res.writeHead(rejected.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: rejected.error, error_code: rejected.error_code }));
+        resolve();
+        return;
+      }
+    }
+    if (isAsyncSubagentSpawn(path, req.method)) {
+      const rejected = validateProxiedAsyncSubagentSpawn(payload, options?.allowedWorkdirs);
       if (rejected) {
         res.writeHead(rejected.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: false, error: rejected.error, error_code: rejected.error_code }));

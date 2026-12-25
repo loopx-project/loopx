@@ -7,10 +7,17 @@ import os
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 DEFAULT_LOOPBACK_CHAT_URL = "http://127.0.0.1:8767"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Fail closed on 30x redirects so X-LoopX-Local-Owner never leaves loopback."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise ValueError(f"Refusing HTTP redirect ({code}) from LoopX Core.")
 
 
 def _validated_loopback_base_url(raw_url: str | None) -> str:
@@ -21,9 +28,17 @@ def _validated_loopback_base_url(raw_url: str | None) -> str:
         raise ValueError(
             "loopx subagent only sends local-owner requests to loopback http:// URLs (127.0.0.1, localhost, [::1])."
         )
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise ValueError("loopx subagent URL must not embed credentials.")
-    return candidate
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("loopx subagent URL must be a bare loopback origin without path, query, or fragment.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("loopx subagent URL has an invalid port.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("loopx subagent URL port must be between 1 and 65535.")
+    return f"http://{f'[{host}]' if ':' in host else host}" + (f":{port}" if port is not None else "")
 
 
 def _resolve_parent_session(raw_parent: str | None) -> str:
@@ -50,10 +65,13 @@ def _request_json(
     if send_owner_header:
         headers["X-LoopX-Local-Owner"] = "1"
     req = Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    opener = build_opener(_NoRedirectHandler())
     try:
-        with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - validated loopback http URL only
+        with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - validated loopback origin, redirects disabled
             payload = json.loads(resp.read().decode("utf-8"))
             return int(resp.status), payload if isinstance(payload, dict) else {"ok": True, "data": payload}
+    except ValueError as exc:
+        return 400, {"ok": False, "error": str(exc)}
     except HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         try:

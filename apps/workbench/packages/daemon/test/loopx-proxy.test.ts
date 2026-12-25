@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { CORE_URL_DEFAULT, corePath, coreUrl, isAsyncSubagentMutation, proxyToCore } from '../src/adapters/loopx/proxy.js';
+import { CORE_URL_DEFAULT, corePath, coreUrl, isAsyncSubagentMutation, isAsyncSubagentSpawn, proxyToCore } from '../src/adapters/loopx/proxy.js';
 
 test('default core port is 8767 and respects LOOPX_WORKBENCH_LOOPX_CORE_URL (with legacy LOOCHAT_LOOPX_CORE_URL fallback)', () => {
   assert.equal(CORE_URL_DEFAULT, 'http://127.0.0.1:8767');
@@ -267,6 +267,18 @@ test('async subagent reads forward openly while spawn and cancel require local o
   assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents/child-1/cancel', 'POST'), true);
   assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents/child-1/cancel/', 'POST'), true);
   assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents/child-1', 'GET'), false);
+  assert.equal(isAsyncSubagentMutation('//api/chat/sessions//parent-1/subagents', 'POST'), true);
+  assert.equal(isAsyncSubagentSpawn('//api/chat/sessions//parent-1/subagents/', 'POST'), true);
+  assert.equal(isAsyncSubagentSpawn('/api/chat/sessions/parent-1/subagents/child-1/cancel', 'POST'), false);
+
+  const rootDir = mkdtempSync(join(tmpdir(), 'lx-subagent-allow-'));
+  const allowedDir = join(rootDir, 'repo');
+  const outsideDir = mkdtempSync(join(tmpdir(), 'lx-subagent-outside-'));
+  mkdirSync(allowedDir, { recursive: true });
+  t.after(() => {
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
 
   const seen: Array<{ method?: string; url?: string; owner?: string }> = [];
   const core = createServer((req, res) => {
@@ -287,7 +299,7 @@ test('async subagent reads forward openly while spawn and cancel require local o
   const front = createServer((req, res) => {
     const mapped = corePath(req.url ?? '');
     if (!mapped) { res.writeHead(404); res.end(); return; }
-    void proxyToCore(req, res, mapped, '', target, { localOwner });
+    void proxyToCore(req, res, mapped, '', target, { localOwner, allowedWorkdirs: [realpathSync(rootDir)] });
   });
   await new Promise<void>((r) => front.listen(0, '127.0.0.1', r));
   t.after(() => front.close());
@@ -322,12 +334,20 @@ test('async subagent reads forward openly while spawn and cancel require local o
   assert.equal(remoteDenied.status, 403);
   assert.equal((await remoteDenied.json()).code, 'owner_required');
 
-  // Local owner on loopback Core forwards with x-loopx-local-owner: 1.
+  // Local owner on loopback Core forwards with x-loopx-local-owner: 1 and enforces allowedWorkdirs.
   target = loopbackCore;
+  const escapeRes = await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role: 'Reviewer', prompt: 'Check diff', workspace_path: outsideDir }),
+  });
+  assert.equal(escapeRes.status, 403);
+  assert.equal((await escapeRes.json()).error_code, 'workspace_not_allowed');
+
   assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role: 'Reviewer', prompt: 'Check diff' }),
+    body: JSON.stringify({ role: 'Reviewer', prompt: 'Check diff', workspace_path: allowedDir }),
   })).status, 201);
   assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
     method: 'POST',

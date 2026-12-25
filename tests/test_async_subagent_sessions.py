@@ -17,7 +17,7 @@ from loopx.chat.async_subagent import (
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import CHAT_SESSION_MODE_MANAGED, ChatSessionStore
-from loopx.cli_commands.subagent import _validated_loopback_base_url
+from loopx.cli_commands.subagent import _NoRedirectHandler, _validated_loopback_base_url
 
 
 class _FakeAdapter:
@@ -141,6 +141,7 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
             channel_id="goal.goal-demo",
             session_mode=CHAT_SESSION_MODE_MANAGED,
         )
+        parent = store.update_session(parent["session_id"], manager_runtime_profile="trusted_owner")
         other_parent = store.create_session(
             goal_id="goal-demo",
             agent_id="agy-cli",
@@ -149,6 +150,7 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
             channel_id="goal.goal-demo",
             session_mode=CHAT_SESSION_MODE_MANAGED,
         )
+        other_parent = store.update_session(other_parent["session_id"], manager_runtime_profile="trusted_owner")
         parent_id = parent["session_id"]
         other_id = other_parent["session_id"]
 
@@ -311,6 +313,7 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
             channel_id="goal.goal-demo",
             session_mode=CHAT_SESSION_MODE_MANAGED,
         )
+        parent = store.update_session(parent["session_id"], manager_runtime_profile="trusted_owner")
         parent_id = parent["session_id"]
 
         # Cancel stops a running child cleanly.
@@ -380,11 +383,197 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
         assert recovered_meta["callback_state"] == "delivered"
         assert recovered_meta["callback_turn_id"]
 
-        # CLI loopback guard rejects non-loopback URLs.
+        # CLI loopback guard rejects non-loopback URLs, paths, queries, fragments, @, and redirects.
         with pytest.raises(ValueError, match="loopback"):
             _validated_loopback_base_url("https://example.com")
         with pytest.raises(ValueError, match="loopback"):
             _validated_loopback_base_url("http://192.168.1.5:8767")
+        with pytest.raises(ValueError, match="credentials"):
+            _validated_loopback_base_url("http://user@127.0.0.1:8767")
+        with pytest.raises(ValueError, match="bare loopback origin"):
+            _validated_loopback_base_url("http://127.0.0.1:8767/extra")
+        with pytest.raises(ValueError, match="bare loopback origin"):
+            _validated_loopback_base_url("http://127.0.0.1:8767?x=1")
+        with pytest.raises(ValueError, match="bare loopback origin"):
+            _validated_loopback_base_url("http://127.0.0.1:8767#frag")
+        with pytest.raises(ValueError, match="invalid port"):
+            _validated_loopback_base_url("http://127.0.0.1:notaport")
+        with pytest.raises(ValueError, match="Refusing HTTP redirect"):
+            _NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "https://evil.example")
         assert _validated_loopback_base_url("http://127.0.0.1:8767/") == "http://127.0.0.1:8767"
     finally:
+        cleanup()
+
+
+def test_async_subagent_session_open_cold_start_model_env_and_security_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers P0-1, P1-1, P1-2, P1-3, P1-4, P1-5, and P1-6."""
+    from loopx.chat.oar_chat_adapter import OarChatAdapter
+
+    # P0-1 + P1-1 + P1-3: direct _prepare_owned_adapter (no _start_adapter mock!)
+    captured_oar_calls: list[dict[str, Any]] = []
+
+    class _StubOarAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_oar_calls.append(kwargs)
+            self.upstream_thread_id = "real-native-thread-999"
+            self.confirmed_native_id = "real-native-thread-999"
+            self.current_model_id = kwargs.get("model")
+            self.model_settings = {"agent_reasoning_effort": kwargs.get("reasoning_effort"), "agent_service_tier": None}
+
+        def capabilities(self) -> dict[str, Any]:
+            return {"adapter_kind": "oar_runtime"}
+
+        def healthcheck(self) -> bool:
+            return True
+
+        def close_session(self) -> None:
+            pass
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-secret-do-not-leak")
+    monkeypatch.setattr(OarChatAdapter, "start", classmethod(lambda cls, **kw: _StubOarAdapter(**kw)))
+
+    store = ChatSessionStore(tmp_path / "rt-open", compact_on_init=False, startup_maintenance=False)
+    controller = ChatRuntimeController(store=store, codex_bin="codex")
+    controller.local_chat_url = "http://127.0.0.1:19999"
+    child = store.create_session(
+        session_id="child-cold-1",
+        goal_id="goal-demo",
+        agent_id="agy-cli",
+        adapter_kind="oar_runtime",
+        upstream_thread_id="pending-child-cold-1",
+        channel_id="subagent.child-cold-1",
+        session_mode=CHAT_SESSION_MODE_MANAGED,
+        requested_agent_model_id="gemini-pro",
+        requested_agent_reasoning_effort="high",
+        async_subagent={
+            "schema_version": "loopx_async_subagent_meta_v0",
+            "parent_session_id": "parent-1",
+            "parent_turn_id": None,
+            "role": "Cold Start Check",
+            "depth": 1,
+            "permission_mode": "unrestricted_explicit",
+            "callback_mode": "auto_wake",
+            "callback_state": "pending",
+            "workspace_path": str(tmp_path),
+            "requested_agent_id": "agy-cli",
+        },
+    )
+    turn, _ = store.create_queued_turn(
+        child["session_id"],
+        client_turn_id="subagent_start_child-cold-1",
+        message="hello",
+        origin="subagent_spawn",
+    )
+    child = store.update_session(child["session_id"], active_turn_id=turn["turn_id"])
+    controller._prepare_owned_adapter(
+        child,
+        work_dir=tmp_path,
+        objective="Async subagent role: Cold Start Check",
+        accepted_turn_id=turn["turn_id"],
+    )
+    assert len(captured_oar_calls) == 1
+    call = captured_oar_calls[0]
+    assert call["resume_thread_id"] is None  # P0-1: never resume pending-<id>
+    assert call["model"] == "gemini-pro"  # P1-1: requested model preserved for agy-cli
+    assert call["permission_mode"] == "unrestricted_explicit"  # P1-2: inherited ceiling
+    env = call["client_environment"]
+    assert env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
+    assert env["LOOPX_PARENT_SESSION_ID"] == "child-cold-1"
+    assert "OPENAI_API_KEY" not in env  # P1-3: no secrets leaked
+    assert "GITHUB_TOKEN" not in env
+    persisted = store.load_session("child-cold-1")
+    assert persisted is not None and persisted["upstream_thread_id"] == "real-native-thread-999"  # P0-1 writeback
+    controller.close()
+
+    # P1-2 (read-only parent cannot escalate), P1-4 (no scripted), P1-5 (concurrency cap), P1-6 (invalid ID -> 400)
+    hold = threading.Event()
+    release = threading.Event()
+
+    def slow_handler(_adapter: _FakeAdapter, _message: str, _sink) -> dict[str, Any]:
+        hold.set()
+        release.wait(timeout=10)
+        return {"message": "done"}
+
+    store2, controller2, base_url, cleanup = _make_harness(tmp_path / "http", slow_handler)
+    try:
+        ro_parent = store2.create_session(
+            goal_id="goal-demo",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="ro-thread",
+            channel_id="goal.goal-demo",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+        )
+        unrestricted_parent = store2.create_session(
+            goal_id="goal-demo",
+            agent_id="agy-cli",
+            adapter_kind="oar_runtime",
+            upstream_thread_id="rw-thread",
+            channel_id="agent.rw",
+            managed_agent_id="rw",
+            managed_workspace_path=str(tmp_path),
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+        )
+
+        # P1-6: invalid / encoded session IDs return 400 invalid_id
+        for bad_path in (
+            "/api/chat/sessions/..%2Ffoo/subagents",
+            "/api/chat/sessions/../subagents",
+            "/api/chat/sessions/a%20b/subagents",
+        ):
+            st, body = _http_json(base_url, "GET", bad_path)
+            assert st == 400, (bad_path, st, body)
+            assert body["error_code"] == "invalid_id"
+
+        # P1-4: scripted rejected with 400
+        st, body = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{unrestricted_parent['session_id']}/subagents",
+            body={"role": "Bad", "prompt": "hi", "agent_id": "scripted", "workspace_path": str(tmp_path)},
+            headers={"X-LoopX-Local-Owner": "1"},
+        )
+        assert st == 400
+        assert body["error_code"] == "unsupported_agent"
+
+        # P1-2: read-only parent cannot spawn unrestricted OAR child
+        st, body = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{ro_parent['session_id']}/subagents",
+            body={"role": "Escalate", "prompt": "hi", "agent_id": "agy-cli", "workspace_path": str(tmp_path)},
+            headers={"X-LoopX-Local-Owner": "1"},
+        )
+        assert st == 403
+        assert body["error_code"] == "permission_escalation_denied"
+
+        # P1-5: concurrent spawn burst of 12 caps strictly at 8 created (4 x 429)
+        results: list[int] = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(12)
+
+        def spawn_one(idx: int) -> None:
+            barrier.wait()
+            st_i, _ = _http_json(
+                base_url,
+                "POST",
+                f"/api/chat/sessions/{unrestricted_parent['session_id']}/subagents",
+                body={"role": f"Worker {idx}", "prompt": "WAIT", "workspace_path": str(tmp_path)},
+                headers={"X-LoopX-Local-Owner": "1"},
+            )
+            with results_lock:
+                results.append(st_i)
+
+        threads = [threading.Thread(target=spawn_one, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        assert results.count(201) == 8, results
+        assert results.count(429) == 4, results
+    finally:
+        release.set()
         cleanup()

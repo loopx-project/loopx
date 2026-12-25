@@ -4,6 +4,7 @@ import {
   ASYNC_SUBAGENT_LIST_SCHEMA_VERSION,
   ASYNC_SUBAGENT_MAX_ACTIVE_CHILDREN,
   ASYNC_SUBAGENT_MAX_DEPTH,
+  ASYNC_SUBAGENT_MAX_GLOBAL_ACTIVE_CHILDREN,
   ASYNC_SUBAGENT_MAX_LIST_ITEMS,
   ASYNC_SUBAGENT_MAX_MESSAGE_CHARS,
   ASYNC_SUBAGENT_SPAWN_PLAN_SCHEMA_VERSION,
@@ -79,6 +80,58 @@ test("spawn plan enforces max depth, max concurrency, and allowlisted agents", (
     (err: unknown) =>
       err instanceof EffectRuntimeRequestError && err.code === "max_active_children_exceeded",
   );
+
+  assert.throws(
+    () =>
+      evaluateAsyncSubagentSpawnPlan({
+        parent_session_id: "p1",
+        parent_agent_id: "codex",
+        parent_depth: 0,
+        active_child_count: 0,
+        global_active_child_count: ASYNC_SUBAGENT_MAX_GLOBAL_ACTIVE_CHILDREN,
+        role: "Global Overflow",
+        prompt: "Too many globally",
+      }),
+    (err: unknown) =>
+      err instanceof EffectRuntimeRequestError && err.code === "max_global_active_children_exceeded",
+  );
+
+  // "scripted" is no longer allowed in production spawn plans.
+  assert.throws(
+    () =>
+      evaluateAsyncSubagentSpawnPlan({
+        parent_session_id: "p1",
+        parent_agent_id: "scripted",
+        parent_depth: 0,
+        active_child_count: 0,
+        role: "Scripted",
+        prompt: "Run",
+      }),
+    (err: unknown) => err instanceof EffectRuntimeRequestError && err.code === "unsupported_agent",
+  );
+
+  const readOnlyPlan = evaluateAsyncSubagentSpawnPlan({
+    parent_session_id: "p1",
+    parent_agent_id: "codex",
+    parent_permission_mode: "read_only",
+    parent_depth: 0,
+    active_child_count: 0,
+    role: "RO Child",
+    prompt: "Inspect",
+  });
+  assert.equal(readOnlyPlan.permission_mode, "read_only");
+  assert.equal(readOnlyPlan.async_subagent_meta.permission_mode, "read_only");
+
+  const unrestrictedPlan = evaluateAsyncSubagentSpawnPlan({
+    parent_session_id: "p1",
+    parent_agent_id: "codex",
+    parent_permission_mode: "unrestricted_explicit",
+    parent_depth: 0,
+    active_child_count: 0,
+    role: "RW Child",
+    prompt: "Fix",
+  });
+  assert.equal(unrestrictedPlan.permission_mode, "unrestricted_explicit");
 
   assert.throws(
     () =>

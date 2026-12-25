@@ -713,11 +713,23 @@ class ChatSessionLifecycleMixin:
             chat_url = getattr(self, "local_chat_url", None)
             if not isinstance(chat_url, str) or not chat_url.strip() or not session_id:
                 return None
-            return {
-                **os.environ,
-                "LOOPX_CHAT_URL": chat_url.strip(),
-                "LOOPX_PARENT_SESSION_ID": session_id,
-            }
+            # Strict minimal non-secret allowlist: OAR's `oarProcessEnvironment`
+            # replaces `process.env` with `clientEnvironment`, so never copy the
+            # full `os.environ` (which may hold API keys/tokens) into runtimes
+            # that log env state. Only LOOPX_CHAT_URL and LOOPX_PARENT_SESSION_ID
+            # are injected on the OAR runtime path here; codex/antigravity LS
+            # launch contracts are managed separately.
+            safe_keys = (
+                "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM",
+                "TMPDIR", "TMP", "TEMP", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "NO_COLOR",
+            )
+            env: dict[str, str] = {}
+            for key, value in os.environ.items():
+                if key in safe_keys or key.startswith(("LC_", "XDG_")):
+                    env[key] = value
+            env["LOOPX_CHAT_URL"] = chat_url.strip()
+            env["LOOPX_PARENT_SESSION_ID"] = session_id
+            return env
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
         if manager_runtime is not None and manager_runtime.get("runtime_profile") == "trusted_owner":
@@ -1382,6 +1394,17 @@ class ChatSessionLifecycleMixin:
             trusted_owner_oar,
         )
 
+        is_async_subagent = isinstance(session.get("async_subagent"), dict)
+        async_subagent_permission = (
+            (session.get("async_subagent") or {}).get("permission_mode")
+            if is_async_subagent
+            else None
+        )
+        async_subagent_unrestricted = is_async_subagent and async_subagent_permission == "unrestricted_explicit"
+        is_unbound_async_subagent = is_async_subagent and (
+            not str(session.get("upstream_thread_id") or "").strip()
+            or str(session.get("upstream_thread_id") or "").startswith("pending-")
+        )
         resume_unrestricted_oar = bool(
             session.get("managed_agent_id") is not None
             and session.get("session_mode") == "managed_runtime"
@@ -1398,7 +1421,7 @@ class ChatSessionLifecycleMixin:
         refresh_oar_model = resume_trusted_steward_oar and model_allocation is not None and not quota_route
         last_model = session.get("agent_model_id")
         requested_model = last_model
-        if refresh_oar_model or resume_unrestricted_oar:
+        if refresh_oar_model or resume_unrestricted_oar or is_async_subagent:
             # A previous observation is not a selection to reapply on resume.
             requested_model = session.get("requested_agent_model_id")
         elif session["agent_id"] == "codex":
@@ -1562,7 +1585,13 @@ class ChatSessionLifecycleMixin:
                     answer_review=answer_fallback, read_only_review=bool(recovery.get("read_only_review")))
             working_continuation = history_restore.working_continuation
             native_resume = (
-                None if working_continuation or legacy_provider_context or legacy_manager_context or legacy_project_context
+                None if (
+                    working_continuation
+                    or legacy_provider_context
+                    or legacy_manager_context
+                    or legacy_project_context
+                    or is_unbound_async_subagent
+                )
                 else str(session["upstream_thread_id"]))
             # Isolated answer review receives verified results at dispatch;
             # importing unrelated conversation history needlessly compacts it.
@@ -1624,7 +1653,7 @@ class ChatSessionLifecycleMixin:
                 execution_mode=str(session.get("channel_id") or "").startswith("task."),
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
-                managed_read_default=session.get("managed_agent_id") is not None or isinstance(session.get("async_subagent"), dict),
+                managed_read_default=session.get("managed_agent_id") is not None or async_subagent_unrestricted,
                 managed_agent_id=(
                     str(session["managed_agent_id"])
                     if isinstance(session.get("managed_agent_id"), str) and session.get("managed_agent_id")
@@ -1641,7 +1670,7 @@ class ChatSessionLifecycleMixin:
                 working_continuation=working_continuation,
                 oar_permission_mode=(
                     "unrestricted_explicit"
-                    if resume_unrestricted_oar or resume_trusted_steward_oar or isinstance(session.get("async_subagent"), dict)
+                    if resume_unrestricted_oar or resume_trusted_steward_oar or async_subagent_unrestricted
                     else "read_only"
                 ),
             )
@@ -1752,6 +1781,15 @@ class ChatSessionLifecycleMixin:
                     # not when a service happens to start in a new environment.
                     self.store.update_session(
                         session_id, codex_home=str(codex_context.home_for_project(selected_codex_home, session.get("project_context"))))
+                if (is_unbound_async_subagent
+                        and adapter.upstream_thread_id
+                        and adapter.upstream_thread_id != session.get("upstream_thread_id")):
+                    self.store.update_session(
+                        session_id,
+                        expected_statuses={session["status"], "resuming"},
+                        expected_upstream_thread_id=session["upstream_thread_id"],
+                        upstream_thread_id=adapter.upstream_thread_id,
+                    )
                 recovery_changes: dict[str, Any] = {}
                 if recovered_empty_oar_resume:
                     # Publish the replacement identity in the same commit block

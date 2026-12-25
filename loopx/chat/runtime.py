@@ -974,6 +974,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 )
                 if finalized is not None:
                     self.turn_release_wakeup.notify()
+                    if isinstance(session.get("async_subagent"), Mapping):
+                        try:
+                            from .async_subagent import settle_async_subagent_callback
+                            settle_async_subagent_callback(self, session_id, turn_id)
+                        except Exception:  # noqa: BLE001 - recovery must fail open.
+                            pass
                 return
             if managed_turn_recovery_allowed(session, turn, managed=managed, owner_dead=True):
                 code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
