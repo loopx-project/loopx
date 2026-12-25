@@ -1,11 +1,12 @@
 /** Disposable parsing acceleration; the bytes on disk remain the authority. */
 import { createHash } from "node:crypto";
-import type { BigIntStats } from "node:fs";
-import { open, readFile, stat } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import { type FileHandle, lstat, open, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
 import type { JsonObject } from "../effect_program.ts";
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject } from "../runtime_decode.ts";
 import { jsonLineMembers } from "./json_line_members.ts";
 
@@ -313,11 +314,103 @@ function bigIntStatsMatch(left: BigIntStats, right: BigIntStats): boolean {
   );
 }
 
+const RECEIPT_LOG_PATH_UNSAFE = "receipt_log_path_unsafe";
+
+function receiptLogPathUnsafe(message: string): EffectRuntimeRequestError {
+  return new EffectRuntimeRequestError(message, RECEIPT_LOG_PATH_UNSAFE);
+}
+
+function assertExclusiveRegularBigIntStat(
+  info: BigIntStats,
+  expected: BigIntStats | null = null,
+): void {
+  if (info.isSymbolicLink()) {
+    throw receiptLogPathUnsafe("Receipt log path must not be a symbolic link");
+  }
+  if (info.isDirectory()) {
+    throw Object.assign(
+      new Error("EISDIR: illegal operation on a directory, read"),
+      { code: "EISDIR", syscall: "read" },
+    );
+  }
+  if (!info.isFile()) {
+    throw receiptLogPathUnsafe("Receipt log path must be an exclusive regular file");
+  }
+  if (info.nlink !== 1n) {
+    throw receiptLogPathUnsafe("Receipt log path must not be a hard link");
+  }
+  if (
+    expected !== null &&
+    (expected.dev !== 0n || expected.ino !== 0n) &&
+    (info.dev !== 0n || info.ino !== 0n) &&
+    (info.dev !== expected.dev || info.ino !== expected.ino)
+  ) {
+    throw receiptLogPathUnsafe("Receipt log path changed before it was opened");
+  }
+}
+
 async function safePathStat(path: string): Promise<BigIntStats | null> {
+  let info: BigIntStats;
   try {
-    return await stat(path, { bigint: true });
+    info = await lstat(path, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw error;
+  }
+  assertExclusiveRegularBigIntStat(info);
+  return info;
+}
+
+async function openExclusiveReceiptLogRead(
+  path: string,
+): Promise<{ handle: FileHandle; fdStat: BigIntStats } | null> {
+  const expected = await safePathStat(path);
+  if (expected === null) return null;
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP") {
+      throw receiptLogPathUnsafe("Receipt log path must not be a symbolic link");
+    }
+    throw error;
+  }
+  try {
+    const fdStat = await handle.stat({ bigint: true });
+    assertExclusiveRegularBigIntStat(fdStat, expected);
+    return { handle, fdStat };
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+}
+
+async function readExclusiveReceiptLogBytes(
+  path: string,
+  key: string,
+): Promise<{ bytes: Buffer; closePromise: Promise<void> } | null> {
+  let opened: { handle: FileHandle; fdStat: BigIntStats } | null;
+  try {
+    opened = await openExclusiveReceiptLogRead(path);
+  } catch (error) {
+    forget(key);
+    throw error;
+  }
+  if (opened === null) {
+    forget(key);
+    return null;
+  }
+  try {
+    const bytes = await readFile(opened.handle);
+    // Start closing immediately without delaying entry into decodeReceiptLogBytes,
+    // while callers still await closePromise before returning.
+    const closePromise = opened.handle.close().catch(() => {});
+    return { bytes, closePromise };
+  } catch (error) {
+    forget(key);
+    await opened.handle.close().catch(() => {});
     throw error;
   }
 }
@@ -393,26 +486,27 @@ async function tryWarmStreamRead(
   ) {
     return WARM_FALLBACK;
   }
-  let handle;
+  let opened: { handle: FileHandle; fdStat: BigIntStats } | null;
   try {
-    handle = await open(path, "r");
+    opened = await openExclusiveReceiptLogRead(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      forget(key);
-      if (!withStat) {
-        return { snapshot: null, stat: MISSING_RECEIPT_LOG_STAT, stable: false };
-      }
-      const postMissing = await safePathStat(path);
-      return {
-        snapshot: null,
-        stat: MISSING_RECEIPT_LOG_STAT,
-        stable: pre === null && postMissing === null,
-      };
-    }
+    forget(key);
     throw error;
   }
+  if (opened === null) {
+    forget(key);
+    if (!withStat) {
+      return { snapshot: null, stat: MISSING_RECEIPT_LOG_STAT, stable: false };
+    }
+    const postMissing = await safePathStat(path);
+    return {
+      snapshot: null,
+      stat: MISSING_RECEIPT_LOG_STAT,
+      stable: pre === null && postMissing === null,
+    };
+  }
+  const { handle, fdStat } = opened;
   try {
-    const fdStat = await handle.stat({ bigint: true });
     if (fdStat.size > BigInt(Number.MAX_SAFE_INTEGER)) return WARM_FALLBACK;
     const targetEnd = Number(fdStat.size);
     if (targetEnd < prior.bytes) return WARM_FALLBACK;
@@ -508,7 +602,13 @@ export async function readReceiptLogSnapshotWithStat(
 ): Promise<ReceiptLogSnapshotWithStat> {
   const { maxRetainedBytes, maxRetainedLogs, warmStreamThresholdBytes } = resolveOptions(options);
   const key = JSON.stringify([resolve(path), schemaVersion ?? null, recoveryKeys]);
-  const pre = await safePathStat(path);
+  let pre: BigIntStats | null;
+  try {
+    pre = await safePathStat(path);
+  } catch (error) {
+    forget(key);
+    throw error;
+  }
   const warm = await tryWarmStreamRead(
     path,
     key,
@@ -521,38 +621,37 @@ export async function readReceiptLogSnapshotWithStat(
     pre,
   );
   if (warm !== WARM_FALLBACK) return warm;
-  let bytes: Buffer;
-  try {
-    bytes = await readFile(path);
-  } catch (error) {
-    forget(key);
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      const postMissing = await safePathStat(path);
-      return {
-        snapshot: null,
-        stat: MISSING_RECEIPT_LOG_STAT,
-        stable: pre === null && postMissing === null,
-      };
-    }
-    throw error;
+  const readResult = await readExclusiveReceiptLogBytes(path, key);
+  if (readResult === null) {
+    const postMissing = await safePathStat(path);
+    return {
+      snapshot: null,
+      stat: MISSING_RECEIPT_LOG_STAT,
+      stable: pre === null && postMissing === null,
+    };
   }
-  const post = await safePathStat(path);
-  const stable =
-    pre !== null &&
-    post !== null &&
-    bigIntStatsMatch(pre, post) &&
-    BigInt(bytes.length) === pre.size;
-  const consumedStat = stable ? formatReceiptLogStat(pre) : MISSING_RECEIPT_LOG_STAT;
-  const snapshot = await decodeReceiptLogBytes(
-    bytes,
-    key,
-    schemaVersion,
-    recoveryKeys,
-    stable,
-    maxRetainedBytes,
-    maxRetainedLogs,
-  );
-  return { snapshot, stat: consumedStat, stable };
+  const { bytes, closePromise } = readResult;
+  try {
+    const post = await safePathStat(path);
+    const stable =
+      pre !== null &&
+      post !== null &&
+      bigIntStatsMatch(pre, post) &&
+      BigInt(bytes.length) === pre.size;
+    const consumedStat = stable && pre !== null ? formatReceiptLogStat(pre) : MISSING_RECEIPT_LOG_STAT;
+    const snapshot = await decodeReceiptLogBytes(
+      bytes,
+      key,
+      schemaVersion,
+      recoveryKeys,
+      stable,
+      maxRetainedBytes,
+      maxRetainedLogs,
+    );
+    return { snapshot, stat: consumedStat, stable };
+  } finally {
+    await closePromise;
+  }
 }
 
 async function decodeReceiptLogBytes(
@@ -601,15 +700,21 @@ export async function readReceiptLogSnapshot(
     null,
   );
   if (warm !== WARM_FALLBACK) return warm.snapshot;
-  let bytes: Buffer;
+  const readResult = await readExclusiveReceiptLogBytes(path, key);
+  if (readResult === null) return null;
   try {
-    bytes = await readFile(path);
-  } catch (error) {
-    forget(key);
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
+    return await decodeReceiptLogBytes(
+      readResult.bytes,
+      key,
+      schemaVersion,
+      recoveryKeys,
+      true,
+      maxRetainedBytes,
+      maxRetainedLogs,
+    );
+  } finally {
+    await readResult.closePromise;
   }
-  return decodeReceiptLogBytes(bytes, key, schemaVersion, recoveryKeys, true, maxRetainedBytes, maxRetainedLogs);
 }
 
 async function parseSnapshot(

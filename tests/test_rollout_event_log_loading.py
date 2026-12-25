@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -606,3 +608,121 @@ def test_iter_reverse_rollout_events_by_kind_handles_unicode_escape_and_literal_
             )
         )
         assert [event["id"] for event in events] == ["direct-4", "u-escaped-3"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation requires privileges")
+def test_rollout_event_log_append_and_reads_fail_closed_on_symlink_hardlink_and_directory(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "victim.jsonl"
+    victim_bytes = (
+        json.dumps(
+            {
+                "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+                "event_kind": "pr_review_ack",
+                "id": "victim-row",
+            }
+        ).encode("utf-8")
+        + b"\n{\"unterminated\":true"
+    )
+    victim.write_bytes(victim_bytes)
+    event = build_rollout_event(
+        goal_id="goal-a",
+        event_kind="quota_should_run",
+        run_id="turn-unsafe-check",
+        summary="must not follow unsafe log path",
+        recorded_at="2026-12-26T00:00:00Z",
+    )
+
+    # Live symlink: append, append_once, and all three readers must fail closed.
+    live_link = tmp_path / "live-link.jsonl"
+    live_link.symlink_to(victim)
+    with pytest.raises(OSError) as sym_append:
+        append_rollout_event(live_link, event)
+    assert sym_append.value.errno == errno.ELOOP
+    with pytest.raises(OSError) as sym_once:
+        append_rollout_event_once(live_link, event, identity_fields=("run_id",))
+    assert sym_once.value.errno == errno.ELOOP
+    for reader in (
+        lambda: list(iter_rollout_events(live_link)),
+        lambda: load_rollout_events(live_link, limit=5),
+        lambda: list(
+            rollout_event_log.iter_reverse_rollout_events_by_kind(
+                live_link, event_kind="pr_review_ack"
+            )
+        ),
+    ):
+        with pytest.raises(OSError) as sym_read:
+            reader()
+        assert sym_read.value.errno == errno.ELOOP
+    assert victim.read_bytes() == victim_bytes
+    assert live_link.is_symlink()
+
+    # Dangling symlink must also fail closed without creating the target.
+    missing_target = tmp_path / "missing-target.jsonl"
+    dangling = tmp_path / "dangling-link.jsonl"
+    dangling.symlink_to(missing_target)
+    with pytest.raises(OSError) as dang_append:
+        append_rollout_event(dangling, event)
+    assert dang_append.value.errno == errno.ELOOP
+    with pytest.raises(OSError) as dang_read:
+        load_rollout_events(dangling, limit=5)
+    assert dang_read.value.errno == errno.ELOOP
+    assert not missing_target.exists()
+    assert dangling.is_symlink()
+
+    # Hard link must fail closed without mutating the shared external inode.
+    hard_link = tmp_path / "hard-link.jsonl"
+    os.link(victim, hard_link)
+    with pytest.raises(OSError) as hard_append:
+        append_rollout_event(hard_link, event)
+    assert hard_append.value.errno == errno.EINVAL
+    with pytest.raises(OSError) as hard_read:
+        load_rollout_events(hard_link, limit=5)
+    assert hard_read.value.errno == errno.EINVAL
+    assert victim.read_bytes() == victim_bytes
+    assert os.lstat(hard_link).st_nlink == 2
+
+    # Directory at log path must fail closed and stay intact.
+    dir_path = tmp_path / "dir-log.jsonl"
+    dir_path.mkdir()
+    with pytest.raises(OSError) as dir_append:
+        append_rollout_event(dir_path, event)
+    assert dir_append.value.errno == errno.EINVAL
+    with pytest.raises(OSError) as dir_read:
+        list(iter_rollout_events(dir_path))
+    assert dir_read.value.errno == errno.EINVAL
+    assert dir_path.is_dir()
+
+
+def test_append_rollout_event_creates_exclusive_durable_file_and_fsyncs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_path = tmp_path / "durable.jsonl"
+    fsynced_inodes: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+
+    def tracked_fsync(fd: int) -> None:
+        fd_stat = os.fstat(fd)
+        fsynced_inodes.append((fd_stat.st_dev, fd_stat.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(rollout_event_log.os, "fsync", tracked_fsync)
+
+    event = build_rollout_event(
+        goal_id="goal-a",
+        event_kind="quota_should_run",
+        run_id="turn-durable-1",
+        summary="durable append check",
+        recorded_at="2026-12-26T00:00:01Z",
+    )
+    append_rollout_event(log_path, event)
+
+    info = os.lstat(log_path)
+    assert (info.st_dev, info.st_ino) in fsynced_inodes
+    assert stat.S_ISREG(info.st_mode)
+    assert info.st_nlink == 1
+    if os.name == "posix":
+        assert stat.S_IMODE(info.st_mode) == 0o600
+    assert load_rollout_events(log_path) == [event]

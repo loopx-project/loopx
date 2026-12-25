@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import errno
 import hashlib
+import io
 import json
+import os
+import stat
 from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -207,15 +211,140 @@ def _idempotency_body(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in payload.items() if key != "event_id"}
 
 
+def _inspect_exclusive_rollout_log(log_path: Path) -> os.stat_result | None:
+    try:
+        info = os.lstat(log_path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError(
+            errno.ELOOP,
+            "rollout event log must not be a symlink",
+            str(log_path),
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(
+            errno.EINVAL,
+            "rollout event log must be an exclusive regular file",
+            str(log_path),
+        )
+    if getattr(info, "st_nlink", 1) != 1:
+        raise OSError(
+            errno.EINVAL,
+            "rollout event log must not be a hard link",
+            str(log_path),
+        )
+    return info
+
+
+def _verify_opened_rollout_fd(
+    fd: int,
+    log_path: Path,
+    expected: os.stat_result | None,
+) -> None:
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode):
+        raise OSError(
+            errno.EINVAL,
+            "rollout event log must be an exclusive regular file",
+            str(log_path),
+        )
+    if getattr(opened, "st_nlink", 1) != 1:
+        raise OSError(
+            errno.EINVAL,
+            "rollout event log must not be a hard link",
+            str(log_path),
+        )
+    if (
+        expected is not None
+        and (expected.st_dev or expected.st_ino)
+        and (opened.st_dev or opened.st_ino)
+        and (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino)
+    ):
+        raise OSError(
+            errno.EINVAL,
+            "rollout event log changed before it was opened",
+            str(log_path),
+        )
+
+
+def _open_rollout_log_read(log_path: Path) -> BinaryIO | None:
+    expected = _inspect_exclusive_rollout_log(log_path)
+    try:
+        handle = log_path.open("rb")
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            fd: int | None = handle.fileno()
+        except (AttributeError, OSError, io.UnsupportedOperation):
+            fd = None
+        if fd is not None:
+            _verify_opened_rollout_fd(fd, log_path, expected)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def _open_rollout_log_append(log_path: Path, *, allow_create_race: bool = True) -> int:
+    expected = _inspect_exclusive_rollout_log(log_path)
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if expected is None:
+        try:
+            fd = os.open(
+                log_path,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | no_follow,
+                0o600,
+            )
+        except FileExistsError:
+            if allow_create_race:
+                return _open_rollout_log_append(log_path, allow_create_race=False)
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise OSError(
+                    errno.ELOOP,
+                    "rollout event log must not be a symlink",
+                    str(log_path),
+                ) from exc
+            raise
+        try:
+            _verify_opened_rollout_fd(fd, log_path, None)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    try:
+        fd = os.open(log_path, os.O_RDWR | no_follow, 0o600)
+    except FileNotFoundError:
+        if allow_create_race:
+            return _open_rollout_log_append(log_path, allow_create_race=False)
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(
+                errno.ELOOP,
+                "rollout event log must not be a symlink",
+                str(log_path),
+            ) from exc
+        raise
+    try:
+        _verify_opened_rollout_fd(fd, log_path, expected)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _iter_rollout_event_lines(
     log_path: Path,
     *,
     strict: bool = False,
     committed_only: bool = False,
 ) -> Iterator[tuple[int, str]]:
-    try:
-        handle = log_path.open("rb")
-    except OSError:
+    handle = _open_rollout_log_read(log_path)
+    if handle is None:
         return
     with handle:
         for line_number, encoded_line in enumerate(handle, start=1):
@@ -255,9 +384,13 @@ def _append_rollout_event_line(
         json.dumps(dict(payload), sort_keys=True, ensure_ascii=False).encode("utf-8")
         + b"\n"
     )
-    with log_path.open("a+b") as handle:
+    fd = _open_rollout_log_append(log_path)
+    with os.fdopen(fd, "r+b") as handle:
         _drop_unterminated_tail(handle)
+        handle.seek(0, 2)
         handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _drop_unterminated_tail(handle: BinaryIO) -> None:
@@ -621,9 +754,8 @@ def _reverse_rollout_lines(handle: BinaryIO) -> Iterator[bytes]:
 
 def _recent_rollout_events(log_path: Path, *, limit: int) -> list[dict[str, Any]]:
     events: deque[dict[str, Any]] = deque(maxlen=limit)
-    try:
-        handle = log_path.open("rb")
-    except OSError:
+    handle = _open_rollout_log_read(log_path)
+    if handle is None:
         return []
 
     def parsed_lines(lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
@@ -707,9 +839,8 @@ def iter_reverse_rollout_events_by_kind(
 
     def _iterate() -> Iterator[dict[str, Any]]:
         marker = event_kind.encode("utf-8")
-        try:
-            handle = log_path.open("rb")
-        except OSError:
+        handle = _open_rollout_log_read(log_path)
+        if handle is None:
             return
         with handle:
             raw_lines: Iterator[bytes] = (
