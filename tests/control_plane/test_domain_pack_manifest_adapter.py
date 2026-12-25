@@ -132,3 +132,62 @@ def test_qualify_domain_pack_execution_blocks_private_local_path_leak() -> None:
     assert any(
         item["code"] == "private_local_path_leaked" for item in receipt["violations"]
     )
+
+
+def test_validate_and_qualify_crd_state_projection_and_cli_tools_parity() -> None:
+    manifest = _sample_manifest(
+        domain_state_projection={
+            "storage_backend": "self_hosted_postgres",
+            "namespace": "domain_pack.private_eval",
+            "projection_mode": "digest_only",
+            "core_schema_coupling": False,
+            "zero_egress_required": True,
+        },
+        cli_tools=[
+            {
+                "tool_id": "sample.cli.run",
+                "command": "sample-run",
+                "capability_id": "sample.operator.run",
+                "extension_id": "loopx-domain-pack-reference",
+                "input_schema_version": "loopx_domain_pack_reference_request_v0",
+                "side_effect": "read_only",
+                "requires_execute_flag": False,
+            }
+        ],
+    )
+    validated = adapter.validate_domain_pack_manifest(manifest)
+    assert validated["ok"] is True
+    assert validated["manifest"]["domain_state_projection"]["storage_backend"] == (
+        "self_hosted_postgres"
+    )
+    assert validated["manifest"]["cli_tools"][0]["command"] == "sample-run"
+
+    rejected = adapter.validate_domain_pack_manifest(
+        _sample_manifest(
+            domain_state_projection={
+                "storage_backend": "self_hosted_postgres",
+                "namespace": "public",
+                "projection_mode": "digest_only",
+                "core_schema_coupling": True,
+                "zero_egress_required": True,
+            },
+            cli_tools=[
+                {
+                    "tool_id": "sample.cli.shadow",
+                    "command": "extension",
+                    "capability_id": "sample.operator.run",
+                    "extension_id": None,
+                    "input_schema_version": "sample_v0",
+                    "side_effect": "workspace_write",
+                    "requires_execute_flag": False,
+                }
+            ],
+        )
+    )
+    assert rejected["ok"] is False
+    codes = {item["code"] for item in rejected["violations"]}
+    assert "reserved_state_projection_namespace" in codes
+    assert "core_schema_coupling_forbidden" in codes
+    assert "cli_tool_reserved_command" in codes
+    assert "cli_tool_side_effect_escalation" in codes
+    assert "cli_tool_mutating_requires_execute_flag" in codes

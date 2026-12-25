@@ -312,3 +312,188 @@ test("qualifyDomainPackExecution verifies mounted VerifyTree pins and blocks loc
     leakedMount.violations.some((v) => v.code === "private_local_path_leaked"),
   );
 });
+
+test("validateDomainPackManifest validates external self-hosted domain_state_projection and cli_tools while preserving legacy digests", () => {
+  const legacy = validateDomainPackManifest(makeValidManifest());
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.manifest?.domain_state_projection, undefined);
+  assert.equal(legacy.manifest?.cli_tools, undefined);
+
+  const extended = validateDomainPackManifest(
+    makeValidManifest({
+      capabilities: [
+        {
+          capability_id: "sample.operator.evaluate",
+          kind: "operator",
+          entrypoint: "operators/evaluate.ts",
+          side_effect: "read_only",
+          requires_network: false,
+        },
+        {
+          capability_id: "sample.verifier.audit",
+          kind: "verifier",
+          entrypoint: "verifiers/audit.ts",
+          side_effect: "workspace_write",
+          requires_network: false,
+        },
+      ],
+      domain_state_projection: {
+        storage_backend: "self_hosted_postgres",
+        namespace: "domain_pack.sample_eval",
+        projection_mode: "digest_only",
+        core_schema_coupling: false,
+        zero_egress_required: true,
+      },
+      cli_tools: [
+        {
+          tool_id: "sample.cli.evaluate",
+          command: "sample-evaluate",
+          capability_id: "sample.operator.evaluate",
+          extension_id: "loopx-domain-pack-reference",
+          input_schema_version: "loopx_domain_pack_reference_request_v0",
+          side_effect: "read_only",
+          requires_execute_flag: false,
+        },
+        {
+          tool_id: "sample.cli.audit",
+          command: "sample-audit",
+          capability_id: "sample.verifier.audit",
+          extension_id: null,
+          input_schema_version: "sample_audit_request_v0",
+          side_effect: "workspace_write",
+          requires_execute_flag: true,
+        },
+      ],
+    }),
+  );
+
+  assert.equal(extended.ok, true);
+  assert.ok(extended.manifest);
+  assert.notEqual(extended.manifest_digest, legacy.manifest_digest);
+  assert.equal(
+    extended.manifest.domain_state_projection?.storage_backend,
+    "self_hosted_postgres",
+  );
+  assert.equal(extended.manifest.domain_state_projection?.core_schema_coupling, false);
+  assert.equal(extended.manifest.cli_tools?.length, 2);
+
+  // State projection with zero_egress_required=true must enforce LOOPX_BYOC_ZERO_EGRESS=1
+  // even when byoc_policy.zero_egress_required is false.
+  const stateZeroEgressReceipt = qualifyDomainPackExecution({
+    manifest: makeValidManifest({
+      external_event_ledger: {
+        enabled: false,
+        schema_version: EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
+        editable_by_owner: true,
+        zero_egress_required: false,
+      },
+      byoc_policy: {
+        zero_egress_required: false,
+        network_policy: "loopback_only",
+        allowed_hosts: ["127.0.0.1"],
+        require_telemetry_suppressed: true,
+      },
+      domain_state_projection: {
+        storage_backend: "self_hosted_postgres",
+        namespace: "domain_pack.private_eval",
+        projection_mode: "opaque_summary_ref",
+        core_schema_coupling: false,
+        zero_egress_required: true,
+      },
+    }),
+    env: {},
+    byoc_guard: null,
+  });
+  assert.equal(stateZeroEgressReceipt.qualified, false);
+  assert.equal(stateZeroEgressReceipt.zero_egress_enforced, true);
+  assert.ok(
+    stateZeroEgressReceipt.violations.some(
+      (v) => v.code === "byoc_zero_egress_env_required",
+    ),
+  );
+});
+
+test("validateDomainPackManifest fails closed on core schema coupling, reserved/DSN namespaces, and invalid cli_tools", () => {
+  const badState = validateDomainPackManifest(
+    makeValidManifest({
+      domain_state_projection: {
+        storage_backend: "self_hosted_postgres",
+        namespace: "pg_catalog",
+        projection_mode: "raw_dump",
+        core_schema_coupling: true,
+        zero_egress_required: false,
+      },
+    }),
+  );
+  assert.equal(badState.ok, false);
+  const stateCodes = new Set(badState.violations.map((v) => v.code));
+  assert.ok(stateCodes.has("reserved_state_projection_namespace"));
+  assert.ok(stateCodes.has("invalid_state_projection_mode"));
+  assert.ok(stateCodes.has("core_schema_coupling_forbidden"));
+  assert.ok(stateCodes.has("state_projection_zero_egress_mismatch"));
+
+  const dsnLeak = validateDomainPackManifest(
+    makeValidManifest({
+      domain_state_projection: {
+        storage_backend: "self_hosted_postgres",
+        namespace: "postgresql://user:secret@127.0.0.1:5432/private_eval",
+        projection_mode: "digest_only",
+        core_schema_coupling: false,
+        zero_egress_required: true,
+      },
+    }),
+  );
+  assert.equal(dsnLeak.ok, false);
+  assert.ok(
+    dsnLeak.violations.some((v) => v.code === "invalid_state_projection_namespace"),
+  );
+
+  const coreReserved = validateDomainPackManifest(
+    makeValidManifest({
+      domain_state_projection: {
+        storage_backend: "self_hosted_postgres",
+        namespace: "loopx_core.tasks",
+        projection_mode: "digest_only",
+        core_schema_coupling: false,
+        zero_egress_required: true,
+      },
+    }),
+  );
+  assert.equal(coreReserved.ok, false);
+  assert.ok(
+    coreReserved.violations.some((v) => v.code === "reserved_state_projection_namespace"),
+  );
+
+  const badCli = validateDomainPackManifest(
+    makeValidManifest({
+      cli_tools: [
+        {
+          tool_id: "sample.cli.shadow",
+          command: "quota",
+          capability_id: "sample.operator.evaluate",
+          extension_id: "loopx-domain-pack-reference",
+          input_schema_version: "sample_req_v0",
+          side_effect: "workspace_write",
+          requires_execute_flag: false,
+        },
+        {
+          tool_id: "sample.cli.shadow",
+          command: "sample-dangling",
+          capability_id: "missing.capability",
+          extension_id: "https://example.invalid/ext",
+          input_schema_version: "sample_req_v0",
+          side_effect: "read_only",
+          requires_execute_flag: false,
+        },
+      ],
+    }),
+  );
+  assert.equal(badCli.ok, false);
+  const cliCodes = new Set(badCli.violations.map((v) => v.code));
+  assert.ok(cliCodes.has("cli_tool_reserved_command"));
+  assert.ok(cliCodes.has("cli_tool_side_effect_escalation"));
+  assert.ok(cliCodes.has("cli_tool_mutating_requires_execute_flag"));
+  assert.ok(cliCodes.has("duplicate_cli_tool_id"));
+  assert.ok(cliCodes.has("cli_tool_unknown_capability"));
+  assert.ok(cliCodes.has("invalid_cli_tool_extension_id"));
+});

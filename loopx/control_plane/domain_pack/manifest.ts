@@ -6,6 +6,10 @@
  * - Pack capability declarations (`operator`, `verifier`, `adapter`, `connector`)
  * - Mounted/pinned VerifyTree pack bindings (`L0_core`..`L3_held_out`)
  * - Auditable external event ledger policy (`loopx_external_event_ledger_v0`)
+ * - External private domain state projection boundary (`domain_state_projection`:
+ *   self-hosted PostgreSQL / local JSONL / external out-of-tree, zero core schema coupling)
+ * - CLI tool registration contract (`cli_tools`, non-colliding with Core commands and
+ *   bounded by the backing capability's side-effect ceiling)
  * - BYOC Zero-Egress isolation & telemetry suppression (`LOOPX_BYOC_ZERO_EGRESS=1`)
  * - Non-escalating authority ceiling (packs never grant Goal or merge authority)
  */
@@ -67,10 +71,27 @@ export const DOMAIN_PACK_VERIFY_TREE_QUALIFICATION_STATUSES = [
 export type DomainPackVerifyTreeQualificationStatus =
   (typeof DOMAIN_PACK_VERIFY_TREE_QUALIFICATION_STATUSES)[number];
 
+export const DOMAIN_PACK_STATE_STORAGE_BACKENDS = [
+  "self_hosted_postgres",
+  "local_jsonl_ledger",
+  "external_out_of_tree",
+] as const;
+export type DomainPackStateStorageBackend =
+  (typeof DOMAIN_PACK_STATE_STORAGE_BACKENDS)[number];
+
+export const DOMAIN_PACK_STATE_PROJECTION_MODES = [
+  "digest_only",
+  "opaque_summary_ref",
+] as const;
+export type DomainPackStateProjectionMode =
+  (typeof DOMAIN_PACK_STATE_PROJECTION_MODES)[number];
+
 const IDENTIFIER_RE = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+const CLI_COMMAND_RE = /^[a-z][a-z0-9-]{1,63}$/;
 const SEMVER_LIKE_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?$/i;
 const SHA1_HEX_RE = /^[0-9a-f]{40}$/i;
 const REMOTE_URL_RE = /\b(?:https?|ftp|wss?|s3|gs):\/\/[^\s"'<>]+/i;
+const DSN_URI_RE = /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|sqlite):\/\//i;
 const WINDOWS_ABS_PATH_RE = /^[a-z]:[\\/]/i;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const PRIVATE_VERIFY_TREE_TIERS = new Set<string>([
@@ -82,7 +103,57 @@ const MOUNTED_PACK_STATUSES = new Set([
   "mounted_unverified",
   "missing_checkout",
 ]);
+const RESERVED_STATE_NAMESPACES = new Set([
+  "public",
+  "pg_catalog",
+  "pg_toast",
+  "information_schema",
+  "loopx_core",
+  "loopx_internal",
+]);
+const RESERVED_CORE_CLI_COMMANDS = new Set([
+  "auth",
+  "bootstrap",
+  "canary",
+  "chat",
+  "check",
+  "dashboard",
+  "doctor",
+  "explore",
+  "extension",
+  "goal",
+  "goal-acceptance",
+  "handoff",
+  "help",
+  "history",
+  "init",
+  "lark",
+  "lark-inbox",
+  "machine-config",
+  "manager-inbox",
+  "pr-review",
+  "project",
+  "quota",
+  "refresh-state",
+  "run",
+  "scheduler",
+  "status",
+  "steward",
+  "todo",
+  "turn",
+  "upgrade",
+  "verify",
+  "version",
+  "workbench",
+]);
+const SIDE_EFFECT_RANK: Readonly<Record<DomainPackSideEffectMode, number>> = {
+  read_only: 0,
+  workspace_write: 1,
+  external_gated: 2,
+};
 const MAX_CAPABILITIES = 64;
+const MAX_CLI_TOOLS = 32;
+const MAX_STATE_NAMESPACE_CHARS = 64;
 const MAX_ALLOWED_HOSTS = 32;
 const MAX_TITLE_CHARS = 160;
 
@@ -122,6 +193,24 @@ export interface DomainPackAuthorityPolicy {
   readonly require_explicit_owner_gate_for_external_writes: boolean;
 }
 
+export interface DomainPackStateProjectionPolicy {
+  readonly storage_backend: DomainPackStateStorageBackend;
+  readonly namespace: string;
+  readonly projection_mode: DomainPackStateProjectionMode;
+  readonly core_schema_coupling: false;
+  readonly zero_egress_required: boolean;
+}
+
+export interface DomainPackCliToolDecl {
+  readonly tool_id: string;
+  readonly command: string;
+  readonly capability_id: string;
+  readonly extension_id: string | null;
+  readonly input_schema_version: string;
+  readonly side_effect: DomainPackSideEffectMode;
+  readonly requires_execute_flag: boolean;
+}
+
 export interface DomainPackManifest {
   readonly schema_version: typeof DOMAIN_PACK_MANIFEST_SCHEMA_VERSION;
   readonly pack_id: string;
@@ -132,6 +221,8 @@ export interface DomainPackManifest {
   readonly external_event_ledger: DomainPackExternalEventLedgerPolicy;
   readonly byoc_policy: DomainPackByocPolicy;
   readonly authority_policy: DomainPackAuthorityPolicy;
+  readonly domain_state_projection?: DomainPackStateProjectionPolicy;
+  readonly cli_tools?: readonly DomainPackCliToolDecl[];
   readonly manifest_digest: string;
 }
 
@@ -715,6 +806,307 @@ export function validateDomainPackManifest(
     }
   }
 
+  let stateProjection: DomainPackStateProjectionPolicy | undefined;
+  if (raw.domain_state_projection !== undefined && raw.domain_state_projection !== null) {
+    if (!isPlainRecord(raw.domain_state_projection)) {
+      push(
+        "invalid_state_projection",
+        "domain_state_projection",
+        "domain_state_projection must be an object when provided",
+      );
+    } else {
+      const sp = raw.domain_state_projection;
+      const validBackend =
+        typeof sp.storage_backend === "string" &&
+        (DOMAIN_PACK_STATE_STORAGE_BACKENDS as readonly string[]).includes(
+          sp.storage_backend,
+        );
+      if (!validBackend) {
+        push(
+          "invalid_state_projection_backend",
+          "domain_state_projection.storage_backend",
+          `storage_backend must be one of: ${DOMAIN_PACK_STATE_STORAGE_BACKENDS.join(", ")}`,
+        );
+      }
+
+      const rawNamespace = typeof sp.namespace === "string" ? sp.namespace.trim() : "";
+      const lowerNamespace = rawNamespace.toLowerCase();
+      const namespaceHasForbiddenUri =
+        REMOTE_URL_RE.test(rawNamespace) ||
+        DSN_URI_RE.test(rawNamespace) ||
+        rawNamespace.includes("://") ||
+        rawNamespace.includes("@") ||
+        rawNamespace.includes("/") ||
+        rawNamespace.includes("\\");
+      const namespaceReserved =
+        RESERVED_STATE_NAMESPACES.has(lowerNamespace) ||
+        lowerNamespace.startsWith("pg_") ||
+        lowerNamespace.startsWith("loopx_core_") ||
+        lowerNamespace.startsWith("loopx_core.");
+      const validNamespace =
+        rawNamespace.length > 0 &&
+        rawNamespace.length <= MAX_STATE_NAMESPACE_CHARS &&
+        !namespaceHasForbiddenUri &&
+        IDENTIFIER_RE.test(rawNamespace) &&
+        !namespaceReserved;
+      if (namespaceReserved) {
+        push(
+          "reserved_state_projection_namespace",
+          "domain_state_projection.namespace",
+          "domain_state_projection.namespace must not collide with reserved Core or PostgreSQL system schemas",
+        );
+      } else if (!validNamespace) {
+        push(
+          "invalid_state_projection_namespace",
+          "domain_state_projection.namespace",
+          "domain_state_projection.namespace must be a compact non-DSN identifier up to 64 chars",
+        );
+      }
+
+      const validMode =
+        typeof sp.projection_mode === "string" &&
+        (DOMAIN_PACK_STATE_PROJECTION_MODES as readonly string[]).includes(
+          sp.projection_mode,
+        );
+      if (!validMode) {
+        push(
+          "invalid_state_projection_mode",
+          "domain_state_projection.projection_mode",
+          `projection_mode must be one of: ${DOMAIN_PACK_STATE_PROJECTION_MODES.join(", ")}`,
+        );
+      }
+
+      if (sp.core_schema_coupling !== false) {
+        push(
+          "core_schema_coupling_forbidden",
+          "domain_state_projection.core_schema_coupling",
+          "DomainPack external state projections must set core_schema_coupling=false",
+        );
+      }
+
+      if (typeof sp.zero_egress_required !== "boolean") {
+        push(
+          "invalid_state_projection",
+          "domain_state_projection.zero_egress_required",
+          "zero_egress_required must be a boolean",
+        );
+      } else if (byocPolicy?.zero_egress_required && !sp.zero_egress_required) {
+        push(
+          "state_projection_zero_egress_mismatch",
+          "domain_state_projection.zero_egress_required",
+          "domain_state_projection.zero_egress_required must be true when byoc_policy.zero_egress_required is true",
+        );
+      }
+
+      if (
+        validBackend &&
+        validNamespace &&
+        validMode &&
+        sp.core_schema_coupling === false &&
+        typeof sp.zero_egress_required === "boolean"
+      ) {
+        stateProjection = {
+          storage_backend: sp.storage_backend as DomainPackStateStorageBackend,
+          namespace: rawNamespace,
+          projection_mode: sp.projection_mode as DomainPackStateProjectionMode,
+          core_schema_coupling: false,
+          zero_egress_required: sp.zero_egress_required,
+        };
+      }
+    }
+  }
+
+  let cliTools: DomainPackCliToolDecl[] | undefined;
+  if (raw.cli_tools !== undefined && raw.cli_tools !== null) {
+    if (!Array.isArray(raw.cli_tools) || raw.cli_tools.length === 0) {
+      push(
+        "invalid_cli_tools",
+        "cli_tools",
+        "cli_tools must be a non-empty array when provided",
+      );
+    } else if (raw.cli_tools.length > MAX_CLI_TOOLS) {
+      push(
+        "too_many_cli_tools",
+        "cli_tools",
+        `cli_tools count exceeds limit (${String(MAX_CLI_TOOLS)})`,
+      );
+    } else {
+      const capabilityById = new Map<string, DomainPackCapabilityDecl>(
+        capabilities.map((cap) => [cap.capability_id, cap]),
+      );
+      const seenToolIds = new Set<string>();
+      const seenCommands = new Set<string>();
+      const parsedTools: DomainPackCliToolDecl[] = [];
+
+      for (let index = 0; index < raw.cli_tools.length; index += 1) {
+        const entry = raw.cli_tools[index];
+        const fieldPrefix = `cli_tools[${String(index)}]`;
+        if (!isPlainRecord(entry)) {
+          push(
+            "invalid_cli_tool_entry",
+            fieldPrefix,
+            "cli_tools entry must be an object",
+          );
+          continue;
+        }
+
+        const toolId =
+          typeof entry.tool_id === "string" && IDENTIFIER_RE.test(entry.tool_id.trim())
+            ? entry.tool_id.trim()
+            : "";
+        if (!toolId) {
+          push(
+            "invalid_cli_tool_id",
+            `${fieldPrefix}.tool_id`,
+            `tool_id must match ${IDENTIFIER_RE.source}`,
+          );
+        } else if (seenToolIds.has(toolId)) {
+          push(
+            "duplicate_cli_tool_id",
+            `${fieldPrefix}.tool_id`,
+            `duplicate cli_tool tool_id: ${toolId}`,
+          );
+        } else {
+          seenToolIds.add(toolId);
+        }
+
+        const command =
+          typeof entry.command === "string" ? entry.command.trim() : "";
+        const validCommandSyntax = CLI_COMMAND_RE.test(command);
+        const reservedCommand = RESERVED_CORE_CLI_COMMANDS.has(command);
+        if (!validCommandSyntax) {
+          push(
+            "invalid_cli_tool_command",
+            `${fieldPrefix}.command`,
+            `command must match ${CLI_COMMAND_RE.source}`,
+          );
+        } else if (reservedCommand) {
+          push(
+            "cli_tool_reserved_command",
+            `${fieldPrefix}.command`,
+            `cli_tool command '${command}' collides with a reserved Core CLI command`,
+          );
+        } else if (seenCommands.has(command)) {
+          push(
+            "duplicate_cli_tool_command",
+            `${fieldPrefix}.command`,
+            `duplicate cli_tool command: ${command}`,
+          );
+        } else {
+          seenCommands.add(command);
+        }
+
+        const capabilityId =
+          typeof entry.capability_id === "string" ? entry.capability_id.trim() : "";
+        const backingCap = capabilityId ? capabilityById.get(capabilityId) : undefined;
+        if (!backingCap) {
+          push(
+            "cli_tool_unknown_capability",
+            `${fieldPrefix}.capability_id`,
+            "cli_tool capability_id must reference a declared capability in capabilities",
+          );
+        }
+
+        let extensionId: string | null = null;
+        let extensionIdValid = true;
+        if (entry.extension_id !== undefined && entry.extension_id !== null) {
+          const trimmedExt =
+            typeof entry.extension_id === "string" ? entry.extension_id.trim() : "";
+          if (!trimmedExt || !IDENTIFIER_RE.test(trimmedExt) || REMOTE_URL_RE.test(trimmedExt)) {
+            extensionIdValid = false;
+            push(
+              "invalid_cli_tool_extension_id",
+              `${fieldPrefix}.extension_id`,
+              `extension_id must be null or match ${IDENTIFIER_RE.source}`,
+            );
+          } else {
+            extensionId = trimmedExt;
+          }
+        }
+
+        const inputSchemaVersion =
+          typeof entry.input_schema_version === "string" &&
+          IDENTIFIER_RE.test(entry.input_schema_version.trim()) &&
+          !REMOTE_URL_RE.test(entry.input_schema_version)
+            ? entry.input_schema_version.trim()
+            : "";
+        if (!inputSchemaVersion) {
+          push(
+            "invalid_cli_tool_input_schema",
+            `${fieldPrefix}.input_schema_version`,
+            `input_schema_version must match ${IDENTIFIER_RE.source}`,
+          );
+        }
+
+        const sideEffect = entry.side_effect;
+        const validSideEffect =
+          typeof sideEffect === "string" &&
+          (DOMAIN_PACK_SIDE_EFFECT_MODES as readonly string[]).includes(sideEffect);
+        if (!validSideEffect) {
+          push(
+            "invalid_cli_tool_side_effect",
+            `${fieldPrefix}.side_effect`,
+            `side_effect must be one of: ${DOMAIN_PACK_SIDE_EFFECT_MODES.join(", ")}`,
+          );
+        } else if (
+          backingCap &&
+          SIDE_EFFECT_RANK[sideEffect as DomainPackSideEffectMode] >
+            SIDE_EFFECT_RANK[backingCap.side_effect]
+        ) {
+          push(
+            "cli_tool_side_effect_escalation",
+            `${fieldPrefix}.side_effect`,
+            `cli_tool side_effect '${sideEffect}' exceeds backing capability ceiling '${backingCap.side_effect}'`,
+          );
+        }
+
+        const requiresExecuteFlag = entry.requires_execute_flag;
+        if (typeof requiresExecuteFlag !== "boolean") {
+          push(
+            "invalid_cli_tool_requires_execute_flag",
+            `${fieldPrefix}.requires_execute_flag`,
+            "requires_execute_flag must be a boolean",
+          );
+        } else if (
+          validSideEffect &&
+          sideEffect !== "read_only" &&
+          !requiresExecuteFlag
+        ) {
+          push(
+            "cli_tool_mutating_requires_execute_flag",
+            `${fieldPrefix}.requires_execute_flag`,
+            "mutating cli_tools must set requires_execute_flag=true",
+          );
+        }
+
+        if (
+          toolId &&
+          validCommandSyntax &&
+          !reservedCommand &&
+          backingCap &&
+          extensionIdValid &&
+          inputSchemaVersion &&
+          validSideEffect &&
+          typeof requiresExecuteFlag === "boolean"
+        ) {
+          parsedTools.push({
+            tool_id: toolId,
+            command,
+            capability_id: backingCap.capability_id,
+            extension_id: extensionId,
+            input_schema_version: inputSchemaVersion,
+            side_effect: sideEffect as DomainPackSideEffectMode,
+            requires_execute_flag: requiresExecuteFlag,
+          });
+        }
+      }
+
+      if (parsedTools.length > 0) {
+        cliTools = parsedTools;
+      }
+    }
+  }
+
   if (
     violations.length > 0 ||
     !verifyTreeBinding ||
@@ -735,6 +1127,10 @@ export function validateDomainPackManifest(
     external_event_ledger: ledgerPolicy,
     byoc_policy: byocPolicy,
     authority_policy: authorityPolicy,
+    ...(stateProjection !== undefined
+      ? { domain_state_projection: stateProjection }
+      : {}),
+    ...(cliTools !== undefined ? { cli_tools: cliTools } : {}),
   };
   const computedDigest = canonicalManifestDigest(baseManifest);
 
@@ -784,7 +1180,8 @@ function finalizeReceipt(
 
 export function domainPackManifestRequiresZeroEgress(manifest: DomainPackManifest): boolean {
   return manifest.byoc_policy.zero_egress_required ||
-    (manifest.external_event_ledger.enabled && manifest.external_event_ledger.zero_egress_required);
+    (manifest.external_event_ledger.enabled && manifest.external_event_ledger.zero_egress_required) ||
+    Boolean(manifest.domain_state_projection?.zero_egress_required);
 }
 
 export function qualifyDomainPackExecution(
