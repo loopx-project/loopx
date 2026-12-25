@@ -632,7 +632,7 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
         assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
     # Restore as part of the production tick. Keep model scheduling under its usual owner.
-    def check_only(owner, actor):
+    def check_only(owner, actor, **_):
         continuation.check_continuation(owner, actor, (), session=store.load_session(sid))
 
     monkeypatch.setattr(continuation, "advance_idle_session", check_only)
