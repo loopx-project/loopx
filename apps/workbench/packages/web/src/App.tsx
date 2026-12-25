@@ -1209,6 +1209,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [threadManagedTools, setThreadManagedTools] = useState<HTMLDivElement | null>(null);
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
   const inGoalSteward = Boolean(readerGoalId && goalRequest?.section === 'steward');
+  const goalStewardDraftKey = readerGoalId
+    ? (hostId ? `host:${hostId}:goal-steward:${readerGoalId}` : `goal-steward:${readerGoalId}`)
+    : null;
+  const onGoalStewardNotesChange = useCallback((notes: DraftNote[]) => {
+    if (goalStewardDraftKey) onNotesChangeFor(goalStewardDraftKey, notes);
+  }, [goalStewardDraftKey, onNotesChangeFor]);
+  useEffect(() => () => { if (goalStewardDraftKey) onNotesChangeFor(goalStewardDraftKey, []); }, [goalStewardDraftKey, onNotesChangeFor]);
   const goalDraft = inGoalSteward && goalRequest?.stewardDraft?.hostId === hostId ? goalRequest.stewardDraft : undefined;
   const sourceLoop = readerGoalId && goalDraft?.threadId ? goalConversation(readerGoalId, threads, goalDraft.threadId) : null;
   const readerGoalBoundThread = useMemo(
@@ -5161,6 +5168,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 : !readerGoal && <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>}
               initialDraft={goalDraft?.text}
               onOpenGoal={id => { if (id === readerGoalId) openGoalDetailReader(id); }}
+              noteTargetKey={goalStewardDraftKey ?? undefined}
+              note={goalStewardDraftKey && noteSignal?.draftKey === goalStewardDraftKey ? noteSignal.note : null}
+              onNoteConsumed={consumeNote}
+              onNotesChange={onGoalStewardNotesChange}
             />
             </FileLinkJump.Provider>
           </div>
