@@ -17,6 +17,7 @@ import pytest
 
 from loopx.control_plane import effect_runtime
 from loopx.control_plane.runtime.private_permissions import (
+    PrivatePathChangedError,
     protect_private_path,
     require_private_path,
 )
@@ -125,3 +126,18 @@ def test_snapshot_read_rejects_a_hard_linked_leaf_without_changing_it(tmp_path: 
         )
     assert sentinel.read_bytes() == original
     assert link.stat().st_nlink == 2
+
+
+def test_require_private_path_raises_typed_error_on_inode_replacement(tmp_path: Path) -> None:
+    directory, leaf, _payload = _exclusive_leaf(tmp_path)
+    descriptor = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        replacement = directory / "response.next.json"
+        replacement.write_bytes(b'{"sentinel":"replaced"}')
+        protect_private_path(replacement)
+        os.replace(replacement, leaf)
+        with pytest.raises(PrivatePathChangedError, match="private IO path changed after open") as exc_info:
+            require_private_path(leaf, descriptor=descriptor)
+        assert isinstance(exc_info.value, OSError)
+    finally:
+        os.close(descriptor)

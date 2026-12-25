@@ -1034,6 +1034,98 @@ def test_default_runtime_dir_hashes_home_without_getuid_and_windows_locator_chec
     assert exc_info.value.code == "oar_locator_untrusted"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX atomic rename race test")
+def test_read_locator_retries_atomic_replacement_and_still_fails_closed_on_untrusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    locator_dir = tmp_path / "oar-race"
+    locator_dir.mkdir(mode=0o700)
+    os.chmod(locator_dir, 0o700)
+    locator = locator_dir / "oar-host-fp.json"
+    old_payload = json.dumps({
+        "schema_version": oar_client.OAR_HOST_INFO_SCHEMA,
+        "fingerprint": "fp-race",
+        "host": "127.0.0.1",
+        "port": 11111,
+        "token": "old-tok",
+        "pid": 1111,
+    })
+    new_payload = json.dumps({
+        "schema_version": oar_client.OAR_HOST_INFO_SCHEMA,
+        "fingerprint": "fp-race",
+        "host": "127.0.0.1",
+        "port": 22222,
+        "token": "new-tok",
+        "pid": 2222,
+    })
+    locator.write_text(old_payload, encoding="utf-8")
+    os.chmod(locator, 0o600)
+
+    real_require = oar_client.require_private_path
+    replaced = {"done": False}
+
+    def _replace_once(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
+        if not directory and descriptor is not None and not replaced["done"]:
+            replaced["done"] = True
+            staged = locator_dir / "oar-host-fp.json.tmp"
+            staged.write_text(new_payload, encoding="utf-8")
+            os.chmod(staged, 0o600)
+            os.replace(staged, locator)
+        real_require(path, directory=directory, descriptor=descriptor)
+
+    monkeypatch.setattr(oar_client, "require_private_path", _replace_once)
+    monkeypatch.setattr(oar_client, "_LOCATOR_READ_RETRY_SLEEP_SECONDS", 0.0)
+    endpoint = oar_client._read_locator(locator, "fp-race")
+    assert endpoint is not None
+    assert endpoint.port == 22222
+    assert endpoint.auth_nonce == "new-tok"
+
+    # Concurrent unlink between os.open and require_private_path returns None (retired).
+    unlinked = {"done": False}
+
+    def _unlink_once(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
+        if not directory and descriptor is not None and not unlinked["done"]:
+            unlinked["done"] = True
+            locator.unlink()
+        real_require(path, directory=directory, descriptor=descriptor)
+
+    monkeypatch.setattr(oar_client, "require_private_path", _unlink_once)
+    assert oar_client._read_locator(locator, "fp-race") is None
+
+    # Atomic replacement with an over-permissive 0644 file MUST still fail closed.
+    locator.write_text(old_payload, encoding="utf-8")
+    os.chmod(locator, 0o600)
+    swapped_bad = {"done": False}
+
+    def _replace_with_world_readable(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
+        if not directory and descriptor is not None and not swapped_bad["done"]:
+            swapped_bad["done"] = True
+            staged = locator_dir / "oar-host-fp.bad.tmp"
+            staged.write_text(new_payload, encoding="utf-8")
+            os.chmod(staged, 0o644)
+            os.replace(staged, locator)
+        real_require(path, directory=directory, descriptor=descriptor)
+
+    monkeypatch.setattr(oar_client, "require_private_path", _replace_with_world_readable)
+    with pytest.raises(OarHostError) as exc_bad:
+        oar_client._read_locator(locator, "fp-race")
+    assert exc_bad.value.code == "oar_locator_untrusted"
+
+    # Continuous replacement beyond the bounded retry window MUST fail closed.
+    locator.write_text(old_payload, encoding="utf-8")
+    os.chmod(locator, 0o600)
+
+    def _always_changed(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
+        if not directory and descriptor is not None:
+            raise oar_client.PrivatePathChangedError("private IO path changed after open")
+        real_require(path, directory=directory, descriptor=descriptor)
+
+    monkeypatch.setattr(oar_client, "require_private_path", _always_changed)
+    with pytest.raises(OarHostError) as exc_thrash:
+        oar_client._read_locator(locator, "fp-race")
+    assert exc_thrash.value.code == "oar_locator_untrusted"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX containment test")
 def test_posix_shutdown_fallback_terminates_owned_daemon_and_avoids_reaped_pid_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -97,6 +97,10 @@ def _protect_windows_path(path: Path, *, directory: bool) -> None:
             kernel.CloseHandle(token)
 
 
+class PrivatePathChangedError(OSError):
+    """Raised when a verified private path's inode changed between open and lstat."""
+
+
 def require_private_path(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
     """Read OS access facts without repairing an untrusted caller's file."""
     info = path.lstat()
@@ -110,7 +114,7 @@ def require_private_path(path: Path, *, directory: bool = False, descriptor: int
     if descriptor is not None:
         opened = os.fstat(descriptor)
         if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-            raise OSError("private IO path changed after open")
+            raise PrivatePathChangedError("private IO path changed after open")
         if not directory and (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1):
             raise OSError("private IO path is not a regular owned leaf")
         info = opened
