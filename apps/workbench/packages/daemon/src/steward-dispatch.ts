@@ -64,6 +64,24 @@ export interface StewardWorkspaceResolved {
   queuePosition: number | null;
 }
 
+export const DELEGATION_REQUEST_ID_RE = /^[0-9a-f]{64}$/;
+
+export type StewardReturnAudience = 'owner' | 'peer' | 'group';
+
+export interface StewardDelegationBinding {
+  requestId: string;
+  revision: number;
+  goalId?: string;
+  agentId?: string;
+}
+
+export interface StewardReturnTarget {
+  channel: string;
+  conversationId?: string;
+  threadId?: string;
+  audience: StewardReturnAudience;
+}
+
 export interface StewardReturnRoute {
   channel?: string;
   laneKey?: string;
@@ -71,6 +89,8 @@ export interface StewardReturnRoute {
   goalId?: string;
   goalInstanceId?: string;
   parentThreadId?: string;
+  delegation?: StewardDelegationBinding;
+  returnTarget?: StewardReturnTarget;
 }
 
 export const STEWARD_TASK_PERMISSION_MODES = ['read_only', 'ask', 'auto_edit', 'full_access'] as const;
@@ -929,19 +949,105 @@ export class StewardDispatchService {
     return (row?.max_seq ?? 0) + 1;
   }
 
+  private normalizeDelegationBinding(raw: unknown): StewardDelegationBinding | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new HttpError(400, 'invalid_delegation_binding');
+    }
+    const obj = raw as Record<string, unknown>;
+    const rawId = obj.requestId ?? obj.request_id;
+    const rawRevision = obj.revision ?? obj.requestRevision ?? obj.request_revision;
+    if (typeof rawId !== 'string' || !DELEGATION_REQUEST_ID_RE.test(rawId.trim())) {
+      throw new HttpError(400, 'invalid_delegation_binding');
+    }
+    if (typeof rawRevision !== 'number' || !Number.isSafeInteger(rawRevision) || rawRevision < 1) {
+      throw new HttpError(400, 'invalid_delegation_binding');
+    }
+    const rawGoal = obj.goalId ?? obj.goal_id;
+    const rawAgent = obj.agentId ?? obj.agent_id;
+    const goalId = typeof rawGoal === 'string' && rawGoal.trim() ? rawGoal.trim() : undefined;
+    const agentId = typeof rawAgent === 'string' && rawAgent.trim() ? rawAgent.trim() : undefined;
+    if (rawGoal !== undefined && rawGoal !== null && !goalId) {
+      throw new HttpError(400, 'invalid_delegation_binding');
+    }
+    if (rawAgent !== undefined && rawAgent !== null && !agentId) {
+      throw new HttpError(400, 'invalid_delegation_binding');
+    }
+    return {
+      requestId: rawId.trim(),
+      revision: rawRevision,
+      ...(goalId ? { goalId } : {}),
+      ...(agentId ? { agentId } : {}),
+    };
+  }
+
+  private normalizeReturnTarget(raw: unknown): StewardReturnTarget | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new HttpError(400, 'invalid_return_target');
+    }
+    const obj = raw as Record<string, unknown>;
+    const channel = typeof obj.channel === 'string' && obj.channel.trim() ? obj.channel.trim() : '';
+    const audience = obj.audience;
+    if (!channel || (audience !== 'owner' && audience !== 'peer' && audience !== 'group')) {
+      throw new HttpError(400, 'invalid_return_target');
+    }
+    const rawConversation = obj.conversationId ?? obj.conversation_id;
+    const rawThread = obj.threadId ?? obj.thread_id;
+    const conversationId =
+      typeof rawConversation === 'string' && rawConversation.trim() ? rawConversation.trim() : undefined;
+    const threadId = typeof rawThread === 'string' && rawThread.trim() ? rawThread.trim() : undefined;
+    if (rawConversation !== undefined && rawConversation !== null && !conversationId) {
+      throw new HttpError(400, 'invalid_return_target');
+    }
+    if (rawThread !== undefined && rawThread !== null && !threadId) {
+      throw new HttpError(400, 'invalid_return_target');
+    }
+    return {
+      channel,
+      ...(conversationId ? { conversationId } : {}),
+      ...(threadId ? { threadId } : {}),
+      audience,
+    };
+  }
+
   private normalizeReturnRoute(raw: StewardReturnRoute | null | undefined): StewardReturnRoute | null {
     if (!raw || typeof raw !== 'object') return null;
+    const rawRecord = raw as Record<string, unknown>;
     const channel = typeof raw.channel === 'string' && raw.channel.trim() ? raw.channel.trim() : undefined;
-    const laneKey = typeof raw.laneKey === 'string' && raw.laneKey.trim() ? raw.laneKey.trim() : undefined;
-    const originId = typeof raw.originId === 'string' && raw.originId.trim() ? raw.originId.trim() : undefined;
+    const laneKey =
+      typeof (rawRecord.laneKey ?? rawRecord.lane_key) === 'string' && String(rawRecord.laneKey ?? rawRecord.lane_key).trim()
+        ? String(rawRecord.laneKey ?? rawRecord.lane_key).trim()
+        : undefined;
+    const originId =
+      typeof (rawRecord.originId ?? rawRecord.origin_id) === 'string' && String(rawRecord.originId ?? rawRecord.origin_id).trim()
+        ? String(rawRecord.originId ?? rawRecord.origin_id).trim()
+        : undefined;
     let goalInstanceId: string | undefined;
-    let goalId = typeof raw.goalId === 'string' && raw.goalId.trim() ? raw.goalId.trim() : undefined;
+    let goalId =
+      typeof (rawRecord.goalId ?? rawRecord.goal_id) === 'string' && String(rawRecord.goalId ?? rawRecord.goal_id).trim()
+        ? String(rawRecord.goalId ?? rawRecord.goal_id).trim()
+        : undefined;
+    const rawParentThread = rawRecord.parentThreadId ?? rawRecord.parent_thread_id;
     const parentThreadId =
-      typeof raw.parentThreadId === 'string' && raw.parentThreadId.trim()
-        ? raw.parentThreadId.trim()
+      typeof rawParentThread === 'string' && rawParentThread.trim()
+        ? rawParentThread.trim()
         : channel === 'main_conversation'
           ? originId
           : undefined;
+    const delegation = this.normalizeDelegationBinding(
+      rawRecord.delegation !== undefined
+        ? rawRecord.delegation
+        : rawRecord.delegationRequestId !== undefined || rawRecord.delegation_request_id !== undefined
+          ? {
+              requestId: rawRecord.delegationRequestId ?? rawRecord.delegation_request_id,
+              revision: rawRecord.delegationRevision ?? rawRecord.delegation_revision,
+              goalId: rawRecord.delegationGoalId ?? rawRecord.delegation_goal_id,
+              agentId: rawRecord.delegationAgentId ?? rawRecord.delegation_agent_id,
+            }
+          : undefined,
+    );
+    const returnTarget = this.normalizeReturnTarget(rawRecord.returnTarget ?? rawRecord.return_target);
     if (channel === 'main_conversation' && !parentThreadId) {
       throw new HttpError(400, 'parent_thread_required');
     }
@@ -964,7 +1070,7 @@ export class StewardDispatchService {
         }
       }
     }
-    if (!channel && !laneKey && !originId && !goalId && !parentThreadId) return null;
+    if (!channel && !laneKey && !originId && !goalId && !parentThreadId && !delegation && !returnTarget) return null;
     return {
       ...(channel ? { channel } : {}),
       ...(laneKey ? { laneKey } : {}),
@@ -972,6 +1078,8 @@ export class StewardDispatchService {
       ...(goalId ? { goalId } : {}),
       ...(goalInstanceId ? { goalInstanceId } : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
+      ...(delegation ? { delegation } : {}),
+      ...(returnTarget ? { returnTarget } : {}),
     };
   }
 
@@ -1576,22 +1684,40 @@ export class StewardDispatchService {
     planId?: string | null;
     goalId?: string | null;
     parentThreadId?: string | null;
+    delegationRequestId?: string | null;
+    delegationRevision?: number | null;
     limit?: number;
   } = {}): StewardTaskRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const { where, args } = this.taskScopeFilter(opts);
+    const queryArgs: Array<string | number | null> = [...args];
     if (opts.status) {
       where.push('status = ?');
-      args.push(opts.status);
+      queryArgs.push(opts.status);
     }
     if (opts.planId) {
       where.push('plan_id = ?');
-      args.push(opts.planId);
+      queryArgs.push(opts.planId);
+    }
+    if (opts.delegationRequestId !== undefined && opts.delegationRequestId !== null && opts.delegationRequestId !== '') {
+      const trimmed = opts.delegationRequestId.trim();
+      if (!DELEGATION_REQUEST_ID_RE.test(trimmed)) {
+        throw new HttpError(400, 'invalid_delegation_binding');
+      }
+      where.push(`json_valid(return_route_json) AND json_extract(return_route_json, '$.delegation.requestId') = ?`);
+      queryArgs.push(trimmed);
+    }
+    if (opts.delegationRevision !== undefined && opts.delegationRevision !== null) {
+      if (!Number.isSafeInteger(opts.delegationRevision) || opts.delegationRevision < 1) {
+        throw new HttpError(400, 'invalid_delegation_binding');
+      }
+      where.push(`json_valid(return_route_json) AND json_extract(return_route_json, '$.delegation.revision') = ?`);
+      queryArgs.push(opts.delegationRevision);
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
-      .all(...args, limit) as unknown as StewardTaskRow[];
+      .all(...queryArgs, limit) as unknown as StewardTaskRow[];
     return rows.map((row) => this.hydrateTask(rowToTask(row)));
   }
 

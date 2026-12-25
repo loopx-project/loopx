@@ -1893,7 +1893,7 @@ export function stewardServer(service: StewardLedgerService): Server {
             };
           }),
           requireApproval: (params.requireApproval ?? params.require_approval) === true,
-          returnRoute: (params.returnRoute ?? params.return_route) as { channel?: string; laneKey?: string; originId?: string } | null | undefined,
+          returnRoute: (params.returnRoute ?? params.return_route) as StewardReturnRoute | null | undefined,
         });
       } else if (method === 'steward_session_handoff') {
         const target = (params.target_ref && typeof params.target_ref === 'object' ? params.target_ref : null) as Record<string, unknown> | null;
@@ -1940,10 +1940,14 @@ export function stewardServer(service: StewardLedgerService): Server {
         result = await service.dispatch.agentInterrupt(targetThreadId);
       } else if (method === 'steward_task_list') {
         const rawStatus = params.status;
+        const rawDelegationRequestId = params.delegationRequestId ?? params.delegation_request_id;
+        const rawDelegationRevision = params.delegationRevision ?? params.delegation_revision;
         result = {
           tasks: service.dispatch.listTasks({
             status: typeof rawStatus === 'string' && rawStatus ? (rawStatus as StewardTaskStatus) : null,
             planId: typeof (params.planId ?? params.plan_id) === 'string' ? String(params.planId ?? params.plan_id) : null,
+            delegationRequestId: typeof rawDelegationRequestId === 'string' ? rawDelegationRequestId : null,
+            delegationRevision: typeof rawDelegationRevision === 'number' ? rawDelegationRevision : null,
             ...(caller.role === 'main_conversation'
               ? { goalId: mainBinding!.goalId, parentThreadId: caller.threadId }
               : {
@@ -1956,14 +1960,30 @@ export function stewardServer(service: StewardLedgerService): Server {
             limit: typeof params.limit === 'number' ? params.limit : undefined,
           }).map(task => {
             const evidence = service.supervision.currentTaskEvidence(task);
-            if (!evidence) return task;
+            const followthrough = service.supervision.describeTaskFollowthrough(task);
+            if (!evidence) return { ...task, followthrough };
             const { closeout, review, nextRetryAt } = evidence;
             // Only transport typed, turn-bound facts. A worker report is never acceptance.
             return {
               ...task,
-              ...(closeout ? { workerReport: { status: closeout.status, verification: closeout.verification } } : {}),
+              ...(closeout ? {
+                workerReport: {
+                  status: closeout.status,
+                  verification: closeout.verification,
+                  merged: closeout.merged,
+                  deployed: closeout.deployed,
+                  did: closeout.did,
+                  artifacts: closeout.artifacts,
+                  verified: closeout.verified,
+                  missing: closeout.missing,
+                  waiting: closeout.waiting,
+                  unblock: closeout.unblock,
+                  next: closeout.next,
+                },
+              } : {}),
               ...(review ? { reviewStatus: review.reviewStatus } : {}),
               ...(nextRetryAt ? { nextRetryAt } : {}),
+              followthrough,
             };
           }),
         };
@@ -2088,6 +2108,7 @@ export function stewardServer(service: StewardLedgerService): Server {
             findings: Array.isArray(params.findings) ? (params.findings as StewardReviewFinding[]) : undefined,
             forceEscalate: (params.forceEscalate ?? params.force_escalate) === true,
             recordMemory: (params.recordMemory ?? params.record_memory) !== false,
+            requireReworkGrant: true,
           },
         );
       } else if (method === 'steward_task_reviews_list') {

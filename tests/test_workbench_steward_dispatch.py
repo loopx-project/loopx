@@ -222,9 +222,19 @@ def test_private_owner_steward_dispatches_controls_and_surfaces_409_conflict(mon
         assert interrupted["ok"] is True
         assert interrupted["dequeuedTaskId"] == "task_next"
 
-        listed = inspector.read(STEWARD_TASK_LIST_TOOL_NAME, {"status": "running", "limit": 10})
+        listed = inspector.read(
+            STEWARD_TASK_LIST_TOOL_NAME,
+            {
+                "status": "running",
+                "delegation_request_id": "a" * 64,
+                "delegation_revision": 2,
+                "limit": 10,
+            },
+        )
         assert listed["ok"] is True
         assert listed["tasks"][0]["id"] == "task_1"
+        assert calls[-1]["payload"]["params"]["delegationRequestId"] == "a" * 64
+        assert calls[-1]["payload"]["params"]["delegationRevision"] == 2
 
         approved = inspector.read(STEWARD_PLAN_APPROVE_TOOL_NAME, {"id": "plan_abc123"})
         assert approved["ok"] is True
