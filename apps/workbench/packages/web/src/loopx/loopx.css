@@ -1387,6 +1387,82 @@ button.goal-task-session { padding-inline: 7px; }
   color: var(--faint); font-size: 11.5px; font-weight: 400; line-height: 1.35;
   white-space: normal; overflow-wrap: anywhere;
 }
+/* Quiet-by-default Core async subagents strip and single-layer inspection drawer. */
+.core-subagent-strip {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+  min-width: 0; margin: 2px 0 8px; padding: 0;
+}
+.core-subagent-strip-label {
+  color: var(--faint); font-size: 11.5px; font-weight: 500; white-space: nowrap;
+}
+.core-subagent-list {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0;
+}
+.core-subagent-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  min-height: 26px; padding: 2px 9px;
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  border-radius: 999px; background: var(--surface-2); color: var(--text);
+  font-size: 12px; line-height: 1.25; cursor: pointer;
+}
+.core-subagent-chip:hover { border-color: var(--border-strong, var(--border)); }
+.core-subagent-dot {
+  width: 6px; height: 6px; border-radius: 999px; flex: none; background: var(--muted);
+}
+.core-subagent-status-running .core-subagent-dot,
+.core-subagent-status-queued .core-subagent-dot { background: #2563eb; }
+.core-subagent-status-completed .core-subagent-dot { background: #16a34a; }
+.core-subagent-status-failed .core-subagent-dot,
+.core-subagent-status-timed_out .core-subagent-dot { background: #dc2626; }
+.core-subagent-role { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
+.core-subagent-agent,
+.core-subagent-state,
+.core-subagent-callback { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.core-subagent-callback { color: #15803d; }
+@media (prefers-color-scheme: dark) {
+  .core-subagent-callback { color: #4ade80; }
+  .core-subagent-stop-btn { color: #f87171; }
+  .core-subagent-status-running .core-subagent-dot,
+  .core-subagent-status-queued .core-subagent-dot { background: #60a5fa; }
+}
+.core-subagent-backdrop {
+  position: fixed; inset: 0; z-index: 60;
+  display: flex; justify-content: flex-end;
+  background: rgba(15, 23, 42, 0.36);
+}
+.core-subagent-drawer {
+  display: flex; flex-direction: column;
+  width: min(520px, 100vw); height: 100%;
+  background: var(--surface, var(--bg)); color: var(--text);
+  border-left: 1px solid var(--border);
+  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.14);
+}
+.core-subagent-drawer-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 14px 16px; border-bottom: 1px solid var(--border);
+}
+.core-subagent-drawer-title { display: grid; gap: 2px; min-width: 0; }
+.core-subagent-drawer-title strong { font-size: 14px; overflow-wrap: anywhere; }
+.core-subagent-meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.core-subagent-drawer-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.core-subagent-stop-btn { color: #dc2626; }
+.core-subagent-drawer-body { flex: 1; overflow: auto; padding: 14px 16px; }
+.core-subagent-messages {
+  display: grid; gap: 10px; list-style: none; margin: 0; padding: 0;
+}
+.core-subagent-msg {
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  border-radius: 10px; padding: 8px 10px; background: var(--surface-2);
+}
+.core-subagent-msg-error { border-color: color-mix(in srgb, #dc2626 45%, var(--border)); }
+.core-subagent-msg-head {
+  display: flex; justify-content: space-between; gap: 8px;
+  margin-bottom: 4px; color: var(--muted); font-size: 11px; text-transform: uppercase;
+}
+.core-subagent-msg-text {
+  margin: 0; font-family: inherit; font-size: 12.5px; line-height: 1.45;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
 /* Technical evidence is a quiet disclosure, not a second bordered form. */
 .original-tech-fold { min-width: 0; margin-top: 0; border: 0; border-radius: 0; background: transparent; overflow: visible; }
 .original-tech-fold > summary {

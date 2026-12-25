@@ -1,5 +1,6 @@
 import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
+import { CoreAsyncSubagentsStrip } from './CoreAsyncSubagentsStrip';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -1743,6 +1744,16 @@ function AgentConversations({
     {permissionBadge && <div className="original-permission-line">
       <div className="original-managed-title">{permissionBadge}</div>
     </div>}
+    {!linked && view.kind === 'history' && selected?.sessionId && (
+      <CoreAsyncSubagentsStrip
+        sessionId={selected.sessionId}
+        token={token}
+        active={active}
+        canManage={canManage}
+        hostId={getLoopxHostId()}
+        refreshKey={`${selected.updatedAt ?? ''}:${selected.transcriptRevision ?? ''}`}
+      />
+    )}
     {view.kind === 'history' && selected && canManage && activeStartContinueError && (
       <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
     )}

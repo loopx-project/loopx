@@ -229,6 +229,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         requested_agent_reasoning_effort: str | None | object = _MODEL_SELECTION_UNSET,
         codex_chat_configuration: dict[str, Any] | None = None, initial_input: ManagedInitialInput | None = None,
         agent_reasoning_effort: str | None = None, agent_service_tier: str | None = None,
+        async_subagent: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         model_settings = normalize_session_model_settings(
             model=agent_model_id, effort=agent_reasoning_effort, tier=agent_service_tier,
@@ -263,7 +264,9 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             "upstream_thread_id": upstream_thread_id, "upstream_mode": upstream_mode, "channel_id": channel_id,
             "session_id": session_id, "session_mode": session_mode, "executor_endpoint_id": executor_endpoint_id,
             "host_surface": host_surface, "attached_capabilities": attached_capabilities, "codex_home": codex_home,
-            "project_context": project_context, "steward_context": steward_context, "model_settings": model_settings,
+            "project_context": project_context, "steward_context": steward_context,
+            "async_subagent": dict(async_subagent) if isinstance(async_subagent, Mapping) else async_subagent,
+            "model_settings": model_settings,
             "codex_chat_configuration": codex_chat_configuration,
             "initial_input": dict(initial_input) if initial_input is not None else None,
             "initial_worktree_fields": worktree_fields,

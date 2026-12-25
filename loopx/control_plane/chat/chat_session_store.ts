@@ -129,6 +129,7 @@ const ALLOWED_SESSION_UPDATE_FIELDS = new Set([
   "continue_goal",
   "continuation_reply_route",
   "continuation_reply_routes",
+  "async_subagent",
 ]);
 const MANAGER_ALLOCATION_FIELDS = [
   "schema_version",
@@ -610,6 +611,9 @@ function buildPublicSessionSync(
   out.project_ref = isRecord(payload.project_context)
     ? (payload.project_context.project_ref ?? null)
     : null;
+  if (isRecord(payload.async_subagent)) {
+    out.async_subagent = { ...payload.async_subagent };
+  }
   out.manager_runtime =
     channel.startsWith("manager") && payload.manager_runtime_profile
       ? {
@@ -699,6 +703,15 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
   let stewardContext: JsonObject | null = isRecord(params.steward_context)
     ? params.steward_context
     : null;
+  let asyncSubagent: JsonObject | null = null;
+  if (params.async_subagent !== null && params.async_subagent !== undefined) {
+    if (!isRecord(params.async_subagent)) {
+      throwChatValueError("async_subagent must be an object");
+    }
+    asyncSubagent = { ...params.async_subagent };
+    const metaTokens = inputNumbers.get(params.async_subagent);
+    if (metaTokens) inputNumbers.set(asyncSubagent, new Map(metaTokens));
+  }
   const rawGoalId = params.goal_id ?? null;
   const rawGoalInstanceId = params.goal_instance_id ?? null;
   const rawChannelId = params.channel_id ?? null;
@@ -739,7 +752,7 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
   }
   const normalizedGoalId =
     rawGoalId !== null ? opaqueId(rawGoalId, "goal_id") : null;
-  if (normalizedGoalId === null && projectContext === null) {
+  if (normalizedGoalId === null && projectContext === null && asyncSubagent === null) {
     throwChatValueError("goal_id is required outside ordinary project Sessions");
   }
   const normalizedAgentId = opaqueId(params.agent_id, "agent_id");
@@ -808,6 +821,7 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
     ...(managedSubscription !== null ? { managed_subscription: managedSubscription } : {}),
     ...(projectContext !== null ? { project_context: projectContext } : {}),
     ...(stewardContext !== null ? { steward_context: stewardContext } : {}),
+    ...(asyncSubagent !== null ? { async_subagent: asyncSubagent } : {}),
     ...(rawGoalInstanceId !== null
       ? { goal_instance_id: opaqueId(rawGoalInstanceId, "goal_instance_id") }
       : {}),
@@ -1034,6 +1048,16 @@ export async function updateSession(params: JsonObject): Promise<JsonObject> {
     if (unknown.length > 0) {
       const formatted = unknown.map((k) => `'${k}'`).join(", ");
       throwChatValueError(`unsupported chat session fields: [${formatted}]`);
+    }
+    if (Object.hasOwn(changes, "async_subagent")) {
+      const meta = changes.async_subagent;
+      if (!isRecord(meta)) {
+        throwChatValueError("async_subagent must be an object");
+      }
+      const cloned = { ...meta };
+      const metaTokens = changeNumbers.get(meta);
+      if (metaTokens) changeNumbers.set(cloned, new Map(metaTokens));
+      changes.async_subagent = cloned;
     }
     if (
       Object.hasOwn(changes, "continue_goal") &&

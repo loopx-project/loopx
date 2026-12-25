@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
+import os
 import threading
 from typing import TYPE_CHECKING, Any, cast
 
@@ -706,7 +707,17 @@ class ChatSessionLifecycleMixin:
         history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
         oar_permission_mode: str = "read_only",
+        session_id: str | None = None,
     ) -> ChatRuntimeAdapter:
+        def _managed_client_env() -> dict[str, str] | None:
+            chat_url = getattr(self, "local_chat_url", None)
+            if not isinstance(chat_url, str) or not chat_url.strip() or not session_id:
+                return None
+            return {
+                **os.environ,
+                "LOOPX_CHAT_URL": chat_url.strip(),
+                "LOOPX_PARENT_SESSION_ID": session_id,
+            }
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
         if manager_runtime is not None and manager_runtime.get("runtime_profile") == "trusted_owner":
@@ -780,6 +791,7 @@ class ChatSessionLifecycleMixin:
                     model=agent_config.get("model") if agent_config else None,
                     reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
                     permission_mode="unrestricted_explicit",
+                    client_environment=_managed_client_env(),
                 )
             return ClaudeCodeAdapter.start(
                 idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
@@ -865,6 +877,7 @@ class ChatSessionLifecycleMixin:
                 model=oar_config.get("model"),
                 reasoning_effort=oar_config.get("reasoning_effort"),
                 permission_mode=oar_permission_mode,
+                client_environment=_managed_client_env(),
             )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
@@ -1605,12 +1618,13 @@ class ChatSessionLifecycleMixin:
             recovered_empty_oar_resume = False
             start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
+                session_id=session_id,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
                 objective=objective, history=native_history,
                 execution_mode=str(session.get("channel_id") or "").startswith("task."),
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
-                managed_read_default=session.get("managed_agent_id") is not None,
+                managed_read_default=session.get("managed_agent_id") is not None or isinstance(session.get("async_subagent"), dict),
                 managed_agent_id=(
                     str(session["managed_agent_id"])
                     if isinstance(session.get("managed_agent_id"), str) and session.get("managed_agent_id")
@@ -1627,7 +1641,7 @@ class ChatSessionLifecycleMixin:
                 working_continuation=working_continuation,
                 oar_permission_mode=(
                     "unrestricted_explicit"
-                    if resume_unrestricted_oar or resume_trusted_steward_oar
+                    if resume_unrestricted_oar or resume_trusted_steward_oar or isinstance(session.get("async_subagent"), dict)
                     else "read_only"
                 ),
             )

@@ -1252,6 +1252,10 @@ class ChatRequestHandler(
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
             return self._project_collaboration(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "subagents":
+            return self._handle_list_async_subagents(parts[3])
+        if len(parts) == 6 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "subagents":
+            return self._handle_read_async_subagent(parts[3], parts[5])
         if path == DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH:
             return self._handle_extension_presentation_surfaces()
         if path == DEFAULT_EXTENSION_PROJECTION_PATH:
@@ -1510,6 +1514,10 @@ class ChatRequestHandler(
             return post_dispatch[path]()
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "uploads":
             return self._upload_steward_file(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "subagents":
+            return self._handle_spawn_async_subagent(parts[3])
+        if len(parts) == 7 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "subagents" and parts[6] == "cancel":
+            return self._handle_cancel_async_subagent(parts[3], parts[5])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
             return self._managed_native_turn(parts[3], execute=True)
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
@@ -1535,6 +1543,72 @@ class ChatRequestHandler(
         if len(parts) == 7 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "turns" and parts[6] == "interrupt":
             return self._interrupt_turn(parts[3], parts[5])
         self._send_error("unknown path", status=404)
+
+    def _require_subagent_owner(self) -> bool:
+        if not is_loopback_host(str(self.server.server_address[0])) or self.headers.get("X-LoopX-Local-Owner") != "1":
+            self._send_error("Owner access required.", status=403, error_code="owner_required")
+            return False
+        return True
+
+    def _handle_list_async_subagents(self, parent_session_id: str) -> None:
+        from .async_subagent import AsyncSubagentError, list_async_subagents
+
+        try:
+            with effect_runtime_request_scope():
+                payload = list_async_subagents(self.server.runtime_controller, parent_session_id)
+            self._send_json(payload)
+        except AsyncSubagentError as exc:
+            self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+
+    def _handle_read_async_subagent(self, parent_session_id: str, child_session_id: str) -> None:
+        from .async_subagent import AsyncSubagentError, read_async_subagent
+
+        try:
+            with effect_runtime_request_scope():
+                payload = read_async_subagent(self.server.runtime_controller, parent_session_id, child_session_id)
+            self._send_json(payload)
+        except AsyncSubagentError as exc:
+            self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+
+    def _handle_spawn_async_subagent(self, parent_session_id: str) -> None:
+        from .async_subagent import AsyncSubagentError, spawn_async_subagent
+
+        if not self._require_subagent_owner():
+            return
+        try:
+            body = self._read_json()
+        except ValueError as exc:
+            self._send_error(str(exc), status=400, error_code="invalid_json")
+            return
+        if body.get("read_only") is True:
+            self._send_error("Read-only requests cannot spawn async subagents.", status=403, error_code="read_only_forbidden")
+            return
+        try:
+            payload = spawn_async_subagent(
+                self.server.runtime_controller,
+                parent_session_id=parent_session_id,
+                role=body.get("role") if isinstance(body.get("role"), str) else "",
+                prompt=body.get("prompt") if isinstance(body.get("prompt"), str) else "",
+                agent_id=body.get("agent_id") if isinstance(body.get("agent_id"), str) else None,
+                model=body.get("model") if isinstance(body.get("model"), str) else None,
+                reasoning_effort=body.get("reasoning_effort") if isinstance(body.get("reasoning_effort"), str) else None,
+                workspace_path=body.get("workspace_path") if isinstance(body.get("workspace_path"), str) else None,
+                callback_mode=str(body.get("callback_mode") or "auto_wake"),
+            )
+            self._send_json(payload, status=201)
+        except AsyncSubagentError as exc:
+            self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+
+    def _handle_cancel_async_subagent(self, parent_session_id: str, child_session_id: str) -> None:
+        from .async_subagent import AsyncSubagentError, cancel_async_subagent
+
+        if not self._require_subagent_owner():
+            return
+        try:
+            payload = cancel_async_subagent(self.server.runtime_controller, parent_session_id, child_session_id)
+            self._send_json(payload)
+        except AsyncSubagentError as exc:
+            self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -1677,6 +1751,10 @@ def serve_chat(
         idle_timeout_sec=idle_timeout_sec,
         hard_timeout_sec=hard_timeout_sec,
     )
+    bound_host = str(server.server_address[0])
+    if is_loopback_host(bound_host):
+        host_token = f"[{bound_host}]" if ":" in bound_host else bound_host
+        server.runtime_controller.local_chat_url = f"http://{host_token}:{int(server.server_address[1])}"
     server.request_inventory_scope_resolver = bound_steward_inventory_scope(
         server.runtime_controller, manager_scope_resolver=manager_scope)
     from ..capabilities.native_chat.transports import install_conversation_transports

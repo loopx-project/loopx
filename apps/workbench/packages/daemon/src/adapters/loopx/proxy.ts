@@ -75,6 +75,14 @@ function isGoalResults(path: string | null): boolean {
   return path !== null && /^\/api\/chat\/goal-results(?:[;/]|$)/.test(path);
 }
 
+/** Match Core async subagent write routes (spawn and cancel), normalizing trailing slashes and final path params. */
+export function isAsyncSubagentMutation(path: string | null, method?: string): boolean {
+  if (path === null) return false;
+  if (method !== undefined && method.toUpperCase() !== 'POST') return false;
+  const normalized = path.replace(/\/+$/, '');
+  return /^\/api\/chat\/sessions\/[^/]+\/subagents(?:\/[^/]+\/cancel)?(?:;[^/]*)?$/.test(normalized);
+}
+
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
 export function requiresLocalOwner(path: string | null): boolean {
   return isGoalResults(path) || path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns))\/*(?:;[^/]*)?$/.test(path);
@@ -249,6 +257,13 @@ export function proxyToCore(
       resolve();
       return;
     }
+    const subagentMutation = isAsyncSubagentMutation(path, req.method);
+    if (subagentMutation && (options?.localOwner !== true || !localCore(core))) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: 'owner_required' }));
+      resolve();
+      return;
+    }
     const uploadRoute = isStewardUploads(path);
     if (uploadRoute && !canUseStewardUploads) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -263,7 +278,7 @@ export function proxyToCore(
     let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
     if ((canUseStewardUploads && attachmentRequest) ||
-        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns))) headers['x-loopx-local-owner'] = '1';
+        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || subagentMutation))) headers['x-loopx-local-owner'] = '1';
     // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {

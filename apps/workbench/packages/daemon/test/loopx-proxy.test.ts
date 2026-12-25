@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { CORE_URL_DEFAULT, corePath, coreUrl, proxyToCore } from '../src/adapters/loopx/proxy.js';
+import { CORE_URL_DEFAULT, corePath, coreUrl, isAsyncSubagentMutation, proxyToCore } from '../src/adapters/loopx/proxy.js';
 
 test('default core port is 8767 and respects LOOPX_WORKBENCH_LOOPX_CORE_URL (with legacy LOOCHAT_LOOPX_CORE_URL fallback)', () => {
   assert.equal(CORE_URL_DEFAULT, 'http://127.0.0.1:8767');
@@ -257,4 +257,83 @@ test('proxyToCore forwards configuration-backup JSON and state-recovery binary o
   assert.equal(seen[1]!.contentLength, String(binaryPayload.length));
   assert.equal(seen[1]!.transferEncoding, undefined);
   assert.deepEqual(seen[1]!.bytes, binaryPayload);
+});
+
+test('async subagent reads forward openly while spawn and cancel require local owner on loopback core', async (t) => {
+  assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents', 'GET'), false);
+  assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents', 'POST'), true);
+  assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents/', 'POST'), true);
+  assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents;x=1', 'POST'), true);
+  assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents/child-1/cancel', 'POST'), true);
+  assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents/child-1/cancel/', 'POST'), true);
+  assert.equal(isAsyncSubagentMutation('/api/chat/sessions/parent-1/subagents/child-1', 'GET'), false);
+
+  const seen: Array<{ method?: string; url?: string; owner?: string }> = [];
+  const core = createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, owner: req.headers['x-loopx-local-owner'] as string | undefined });
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(req.method === 'POST' && req.url?.endsWith('/subagents') ? 201 : 200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise<void>((r) => core.listen(0, '127.0.0.1', r));
+  t.after(() => core.close());
+  const loopbackCore = new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`);
+  const remoteCore = new URL('https://example.invalid');
+
+  let localOwner = false;
+  let target = loopbackCore;
+  const front = createServer((req, res) => {
+    const mapped = corePath(req.url ?? '');
+    if (!mapped) { res.writeHead(404); res.end(); return; }
+    void proxyToCore(req, res, mapped, '', target, { localOwner });
+  });
+  await new Promise<void>((r) => front.listen(0, '127.0.0.1', r));
+  t.after(() => front.close());
+  const base = `http://127.0.0.1:${(front.address() as AddressInfo).port}`;
+
+  // Reads forward cleanly without owner header.
+  assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`)).status, 200);
+  assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1`)).status, 200);
+  assert.equal(seen[0]!.owner, undefined);
+  assert.equal(seen[1]!.owner, undefined);
+
+  // Non-owner mutations fail closed with 403 even if caller spoofs X-LoopX-Local-Owner.
+  for (const path of ['/api/loopx/api/chat/sessions/p1/subagents', '/api/loopx/api/chat/sessions/p1/subagents/c1/cancel']) {
+    const denied = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-loopx-local-owner': '1' },
+      body: '{}',
+    });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json()).code, 'owner_required');
+  }
+  assert.equal(seen.length, 2);
+
+  // Local owner on remote (non-loopback) Core also fails closed.
+  localOwner = true;
+  target = remoteCore;
+  const remoteDenied = await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(remoteDenied.status, 403);
+  assert.equal((await remoteDenied.json()).code, 'owner_required');
+
+  // Local owner on loopback Core forwards with x-loopx-local-owner: 1.
+  target = loopbackCore;
+  assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role: 'Reviewer', prompt: 'Check diff' }),
+  })).status, 201);
+  assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })).status, 200);
+  assert.equal(seen[2]!.owner, '1');
+  assert.equal(seen[3]!.owner, '1');
 });
