@@ -396,11 +396,13 @@ export class LoopxService implements LoopxHooks {
       }
     }
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
-    for (const [threadId, binding] of this.bindings.entries()) {
-      const found = await this.lookup().goal(binding.goalId);
-      if (found === null || this.bindings.get(threadId) !== binding) continue;
-      const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
-      if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
+    if (!this.bindings.degraded) {
+      for (const [threadId, binding] of this.bindings.entries()) {
+        const found = await this.lookup().goal(binding.goalId);
+        if (found === null || this.bindings.get(threadId) !== binding) continue;
+        const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
+        if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
+      }
     }
     const reserved = (sessionId: string) => this.managedUpstream.has(sessionId) || this.bindings.get(sessionId) !== null;
     for (const session of sessions) {
@@ -408,6 +410,8 @@ export class LoopxService implements LoopxHooks {
       if (!info || info.missing || info.source === 'workbench' || reserved(session.sessionId)) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
+        // Never import new Goal sessions as unbound threads while the binding store cannot be persisted.
+        if (this.bindings.degraded) continue;
         // An incomplete Core scan cannot establish that this upstream is free to import.
         if (!this.managedUpstreamComplete) continue;
         // A conversation that is still being written to by its host is left until it has been quiet a while.
@@ -436,13 +440,19 @@ export class LoopxService implements LoopxHooks {
       try { if (root) registered = realpathSync(root); } catch { /* no verified project */ }
       if (registered && !isWithinWorkdirs(registered, this.deps.dirs.all())) registered = undefined;
       const workspace = registered ?? thread.cwd;
+      if (this.bindings.degraded) continue;
       const defaults = this.bindings.joinDefaults(info.goalId);
+      const hasPriorBinding = this.bindings.entries().some(([, binding]) => binding.goalId === info.goalId);
       const earlier = defaults?.workspace === registered ? defaults : undefined;
       // A fallback directory is enough to show history, never to inherit write access.
       const readOnly = permissionAvailable(adapter, 'read_only').ok;
-      if (!readOnly && (defaults?.permission === 'read_only' || (defaults && !earlier))) continue;
-      const permission: LoopxPermission = earlier?.permission === 'workspace_auto' || !readOnly
-        ? 'workspace_auto' : 'read_only';
+      if (!readOnly && (defaults?.permission === 'read_only' || (hasPriorBinding && !earlier))) continue;
+      const canWrite = Boolean(registered && permissionAvailable(adapter, 'workspace_auto').ok);
+      const permission: LoopxPermission = earlier
+        ? (earlier.permission === 'read_only' ? 'read_only' : 'workspace_auto')
+        : (!hasPriorBinding && canWrite) || !readOnly
+          ? 'workspace_auto'
+          : 'read_only';
       this.bindings.set(thread.id, {
         goalId: info.goalId, goalAgentId, managedAgentId: info.agentId ?? (nativeHost(info) ? null : earlier?.managedAgentId ?? null),
         goalInstanceId: nativeHost(info) ? null : earlier?.goalInstanceId ?? null,
@@ -571,7 +581,11 @@ export class LoopxService implements LoopxHooks {
   async joinCapabilities(joinGoalId: string) {
     const workspace = await this.resolveGoalWorkspace(joinGoalId, []);
     const defaults = this.bindings.joinDefaults(joinGoalId);
-    const ceiling = defaults?.workspace === workspace ? defaults.permission : 'read_only';
+    const hasPriorOrUnknownBinding = this.bindings.degraded
+      || this.bindings.entries().some(([, binding]) => binding.goalId === joinGoalId);
+    const ceiling: LoopxPermission = !this.bindings.degraded && defaults?.workspace === workspace
+      ? defaults.permission
+      : hasPriorOrUnknownBinding ? 'read_only' : 'workspace_auto';
     return { joinGoalId, workspace, agents: this.capabilities(false, ceiling) };
   }
 
@@ -586,7 +600,14 @@ export class LoopxService implements LoopxHooks {
     return { adapter, goalAgentId, permission };
   }
 
+  private requireWritableBindings(): void {
+    if (this.bindings.degraded) {
+      throw new HttpError(503, 'LoopX binding store is degraded; refusing to modify bindings', { code: 'bindings_degraded' });
+    }
+  }
+
   async setGoalPermission(goalId: string, input: unknown) {
+    this.requireWritableBindings();
     if (!input || typeof input !== 'object' || Array.isArray(input)
       || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) {
       throw new HttpError(400, 'invalid_goal_permission');
@@ -890,6 +911,7 @@ export class LoopxService implements LoopxHooks {
   }
 
   private async activateManagedLaunchOnce(threadId: string, input: Record<string, unknown>) {
+    this.requireWritableBindings();
     const manager = this.manager!;
     const thread = manager.threadView(threadId);
     const binding = this.bindings.get(threadId);
@@ -1166,6 +1188,7 @@ export class LoopxService implements LoopxHooks {
 
   private async applyOnce(proposalId: string, input: any, owner: boolean) {
     validateManagedLaunchInput(input);
+    this.requireWritableBindings();
     const manager = this.manager!;
     const known = this.bindings.byProposal(proposalId);
     const bound = known ? this.bindings.get(known) : undefined;
@@ -1292,8 +1315,9 @@ export class LoopxService implements LoopxHooks {
 
   /**
    * Shared join/attach invariant enforcement:
-   * - Permission ceiling is shared by the existing conversations of this Goal (`read_only` by default);
-   *   callers may never escalate above the ceiling or silently fall back from `read_only` to `workspace_auto`.
+   * - Permission ceiling is shared by existing conversations of this Goal (new CLI/unbound Goals default to
+   *   `workspace_auto`, while moved/conflicting Goals fail closed to `read_only`); callers may never escalate
+   *   above the ceiling or silently fall back from `read_only` to `workspace_auto`.
    * - Adapter capability is checked fail-closed via `this.pick()`.
    */
   private prepareGoalPermission(goalId: string, agent: unknown, requestedPermission: unknown) {
@@ -1304,15 +1328,19 @@ export class LoopxService implements LoopxHooks {
       }
       return this.pick(agent, asked);
     };
-    const initial = this.bindings.joinDefaults(goalId);
-    const picked = select(initial?.permission ?? 'read_only');
+    const initial = this.bindings.degraded ? undefined : this.bindings.joinDefaults(goalId);
+    const hadPriorOrUnknownBinding = this.bindings.degraded
+      || this.bindings.entries().some(([, binding]) => binding.goalId === goalId);
+    const picked = select(initial?.permission ?? (hadPriorOrUnknownBinding ? 'read_only' : 'workspace_auto'));
     // Core lookups yield to permission changes. Honor reductions without acquiring
     // a higher default or another project's receiver while the request is pending.
     return (workspace: string) => {
-      const current = this.bindings.joinDefaults(goalId);
+      const current = this.bindings.degraded ? undefined : this.bindings.joinDefaults(goalId);
+      const hasPriorOrUnknownBinding = this.bindings.degraded
+        || this.bindings.entries().some(([, binding]) => binding.goalId === goalId);
       const earlier = current?.workspace === workspace && initial?.workspace === workspace
         && current.goalInstanceId === initial.goalInstanceId ? current : undefined;
-      const limit = earlier?.permission ?? 'read_only';
+      const limit: LoopxPermission = earlier?.permission ?? (hasPriorOrUnknownBinding ? 'read_only' : 'workspace_auto');
       const effective = exceedsGoalPermission(picked.permission, limit) ? select(limit) : picked;
       return { ...effective, earlier };
     };
@@ -1353,7 +1381,7 @@ export class LoopxService implements LoopxHooks {
       throw new HttpError(409, `这个 Goal 的工作目录不存在：${root}`, { code: 'goal_root_unknown' });
     }
     if (!isWithinWorkdirs(workspace, this.deps.dirs.all())) {
-      throw new HttpError(400, 'Goal 的工作目录不在允许的目录内', { code: 'workspace_not_allowed' });
+      throw new HttpError(400, `Goal 的工作目录不在允许的目录内：${workspace}`, { code: 'workspace_not_allowed', workspace });
     }
     for (const dir of checkedCwds) {
       if (dir !== workspace) {
@@ -1372,6 +1400,7 @@ export class LoopxService implements LoopxHooks {
   async join(input: any) {
     const manager = this.manager;
     if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
+    this.requireWritableBindings();
     const goalId = asText(input.goalId, 'goalId', 200);
     const resolvePermission = this.prepareGoalPermission(goalId, input.agent, input.permission);
     let state: GoalState;
@@ -1466,6 +1495,7 @@ export class LoopxService implements LoopxHooks {
     if (input.threadId) {
       const manager = this.manager;
       if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
+      this.requireWritableBindings();
       this.requireLocalOwner(input.threadId);
       thread = manager.threadView(input.threadId);
     }
@@ -1783,6 +1813,7 @@ export class LoopxService implements LoopxHooks {
     const ws = await this.workspace(input.cwd);
     if (input.threadId) {
       if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
+      this.requireWritableBindings();
       this.requireLocalOwner(input.threadId);
       const thread = this.manager.threadView(input.threadId);
       const threadBaseCwd = thread.worktree?.of || thread.cwd;

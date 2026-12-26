@@ -28,7 +28,7 @@ export function LoopxToggle({ active, onToggle, disabledReason }: { active: bool
   );
 }
 
-const permissionIcon = (p: GoalPermission) => p === 'full_access' ? IconShieldAlert : p === 'workspace_auto' ? IconShield : IconHand;
+const permissionIcon = (p: GoalPermission) => p === 'full_access' ? IconShieldAlert : IconShield;
 
 export interface GoalAutoContinueMenuOption {
   checked: boolean;
@@ -39,15 +39,32 @@ export interface GoalAutoContinueMenuOption {
   onChange: () => void;
 }
 
-export function GoalPermissionPicker({ capability, value, onChange, disabled = false, openSignal, autoContinue }: {
+export interface GoalWorkspaceAccessOption {
+  path: string;
+  allowed: boolean;
+  busy?: boolean;
+  canAuthorize?: boolean;
+  error?: string;
+  onAuthorize: () => void | Promise<void>;
+}
+
+const FALLBACK_PERMISSIONS: GoalPermission[] = ['read_only', 'workspace_auto', 'full_access'];
+
+export function GoalPermissionPicker({ capability, value, onChange, disabled = false, openSignal, autoContinue, workspaceAccess }: {
   capability: GoalAgentCapability | undefined;
   value: GoalPermission;
   onChange: (p: GoalPermission) => void;
   disabled?: boolean;
   openSignal?: number;
   autoContinue?: GoalAutoContinueMenuOption;
+  workspaceAccess?: GoalWorkspaceAccessOption;
 }) {
-  const Icon = permissionIcon(value);
+  const workspaceBlocked = Boolean(workspaceAccess && !workspaceAccess.allowed);
+  const Icon = workspaceBlocked
+    ? (workspaceAccess?.busy ? IconRefresh : IconShieldAlert)
+    : permissionIcon(value);
+  const label = workspaceBlocked ? t('loopx.goal.workspaceUnauthorized') : permissionCopy(value, capability).label;
+  const triggerTitle = workspaceBlocked ? workspaceAccess!.path : permissionCopy(value, capability).hint;
   const continueActive = Boolean(autoContinue && autoContinue.available && autoContinue.checked);
   const continueHint = autoContinue
     ? !autoContinue.available
@@ -56,28 +73,45 @@ export function GoalPermissionPicker({ capability, value, onChange, disabled = f
         ? t(autoContinue.reviewed ? 'loopx.goal.autoContinueReviewedHint' : 'loopx.goal.autoContinueManagedHint')
         : t('loopx.goal.autoContinueOffHint')
     : '';
+  const permissionRows = capability?.permissions.length
+    ? capability.permissions
+    : workspaceBlocked
+      ? FALLBACK_PERMISSIONS.map(id => ({ id, available: false, reason: t('loopx.goal.workspaceAuthorizeFirst') }))
+      : [];
   return (
-    <Popover openSignal={openSignal} disabled={disabled || !capability} label={t('loopx.goal.permission')} triggerClassName="tool-btn icon-only composer-permission composer-goal-permission" triggerLabel={`${t('loopx.goal.permission')}：${permissionCopy(value, capability).label}`} triggerTitle={permissionCopy(value, capability).hint}
-      trigger={<><Icon size={16} /><span className="composer-goal-permission-name">{permissionCopy(value, capability).label}</span></>}>
-      {(close) => <>
-        <div className="pop-title">{t('loopx.goal.permissionTitle')}</div>
-        {(capability?.permissions ?? []).map((p) => {
+    <Popover
+      openSignal={openSignal}
+      disabled={disabled || (!capability && !workspaceAccess)}
+      label={t('loopx.goal.permission')}
+      triggerClassName={`tool-btn icon-only composer-permission composer-goal-permission${workspaceBlocked ? ' is-attention' : ''}`}
+      triggerTestId="composer-goal-permission"
+      triggerBusy={Boolean(workspaceAccess?.busy)}
+      triggerLabel={`${t('loopx.goal.permission')}：${label}`}
+      triggerTitle={triggerTitle}
+      trigger={<><Icon size={16} /><span className="composer-goal-permission-name">{label}</span></>}
+    >
+      {(close) => {
+        const permissionItems = permissionRows.map((p) => {
           const ItemIcon = permissionIcon(p.id);
-          const reason = p.reason === 'full_access_unavailable' ? t('loopx.goal.perm.full_access.unavailable')
-            : p.reason === 'read_only_unavailable' ? t('loopx.goal.perm.read_only.unavailable') : p.reason;
+          const itemDisabled = disabled || workspaceBlocked || !p.available;
+          const reason = workspaceBlocked
+            ? t('loopx.goal.workspaceAuthorizeFirst')
+            : p.reason === 'full_access_unavailable' ? t('loopx.goal.perm.full_access.unavailable')
+              : p.reason === 'read_only_unavailable' ? t('loopx.goal.perm.read_only.unavailable') : p.reason;
+          const checked = !workspaceBlocked && p.id === value;
           return (
-            <button key={p.id} type="button" role="menuitemradio" aria-checked={p.id === value} aria-disabled={disabled || !p.available} disabled={disabled || !p.available}
+            <button key={p.id} type="button" role="menuitemradio" aria-checked={checked} aria-disabled={itemDisabled} disabled={itemDisabled}
               className="pop-item" title={reason} onClick={() => { onChange(p.id); close(); }}>
               <span className="pop-item-icon"><ItemIcon size={18} /></span>
               <span className="pop-item-text">
                 <span className="pop-item-label">{permissionCopy(p.id, capability).label}</span>
-                <span className="pop-item-hint">{p.available ? permissionCopy(p.id, capability).hint : reason}</span>
+                <span className="pop-item-hint">{!workspaceBlocked && p.available ? permissionCopy(p.id, capability).hint : reason}</span>
               </span>
-              {p.id === value && <span className="pop-item-check"><IconCheck size={16} /></span>}
+              {checked && <span className="pop-item-check"><IconCheck size={16} /></span>}
             </button>
           );
-        })}
-        {autoContinue && <>
+        });
+        const autoContinueSection = autoContinue && <>
           <div className="pop-divider" />
           <div className="pop-title">{t('loopx.goal.launchModeTitle')}</div>
           <button
@@ -98,8 +132,53 @@ export function GoalPermissionPicker({ capability, value, onChange, disabled = f
             </span>
             {continueActive && <span className="pop-item-check is-positive"><IconCheck size={16} /></span>}
           </button>
-        </>}
-      </>}
+        </>;
+        if (!workspaceAccess) {
+          return <>
+            <div className="pop-title">{t('loopx.goal.permissionTitle')}</div>
+            {permissionItems}
+            {autoContinueSection}
+          </>;
+        }
+        return <>
+          <div className="pop-title">{t('loopx.goal.workspaceAccessTitle')}</div>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={workspaceAccess.allowed}
+            aria-disabled={disabled || Boolean(workspaceAccess.busy) || workspaceAccess.allowed || !workspaceAccess.canAuthorize}
+            disabled={disabled || Boolean(workspaceAccess.busy) || workspaceAccess.allowed || !workspaceAccess.canAuthorize}
+            className="pop-item"
+            data-testid="goal-permission-allow-workdir"
+            title={workspaceAccess.path}
+            onClick={() => { if (!workspaceAccess.allowed) void workspaceAccess.onAuthorize(); }}
+          >
+            <span className="pop-item-icon">
+              {workspaceAccess.busy ? <IconRefresh size={16} /> : workspaceAccess.allowed ? <IconShield size={16} /> : <IconShieldAlert size={16} />}
+            </span>
+            <span className="pop-item-text">
+              <span className="pop-item-label">
+                {workspaceAccess.busy
+                  ? t('loopx.goal.workspaceAuthorizing')
+                  : workspaceAccess.allowed
+                    ? t('loopx.goal.workspaceAuthorized')
+                    : t('loopx.goal.workspaceAuthorizeAction')}
+              </span>
+              <span className="pop-item-hint workspace-path" dir="auto">
+                {!workspaceAccess.allowed && !workspaceAccess.canAuthorize
+                  ? t('loopx.goal.workspaceAuthorizeReadOnly')
+                  : workspaceAccess.path}
+              </span>
+            </span>
+            {workspaceAccess.allowed && <span className="pop-item-check is-positive"><IconCheck size={16} /></span>}
+          </button>
+          {workspaceAccess.error && <p className="pop-error" role="alert">{workspaceAccess.error}</p>}
+          <div className="pop-divider" />
+          <div className="pop-title">{t('loopx.goal.permissionTitle')}</div>
+          {permissionItems}
+          {autoContinueSection}
+        </>;
+      }}
     </Popover>
   );
 }

@@ -38,8 +38,15 @@ const permissionLevels: GoalPermission[] = ['read_only', 'workspace_auto', 'full
 const permissionLabel = (level: GoalPermission) => level === 'full_access'
   ? t('turns.full_access') : t(`loopx.goal.perm.${level}`);
 
-export function TurnPermission({ control }: { control: GoalTurns }) {
+export function TurnPermission({ control, variant = 'toolbar', openSignal }: {
+  control: GoalTurns;
+  variant?: 'toolbar' | 'composer';
+  openSignal?: number;
+}) {
   const [confirm, setConfirm] = useState(false);
+  // Ignore a pre-existing shortcut counter value at mount so switching into a Loop chat never pops open unsolicited.
+  const initialSignalRef = useRef(openSignal ?? 0);
+  const deltaSignal = openSignal !== undefined && openSignal > initialSignalRef.current ? openSignal : undefined;
   const state = control.snapshot?.permissions;
   const level = state?.permission;
   if (!state || !level || !permissionLevels.includes(level)) return null;
@@ -48,24 +55,41 @@ export function TurnPermission({ control }: { control: GoalTurns }) {
     || !state.availablePermissions?.some(p => p !== level && permissionLevels.includes(p));
   const Icon = level === 'full_access' ? IconShieldAlert : IconShield;
   const label = permissionLabel(level);
-  return <Popover placement="below" label={t('loopx.goal.permission')} triggerLabel={t('loopx.goal.permission') + ' · ' + label}
-    triggerClassName="turn-permission" panelClassName="turn-permission-panel" disabled={disabled}
-    triggerBusy={busy} onOpen={() => setConfirm(false)}
-    trigger={<>{busy ? <IconRefresh size={14} /> : <Icon size={15} />}{label}</>}>
+  const inComposer = variant === 'composer';
+  return <Popover
+    placement={inComposer ? 'above' : 'below'}
+    openSignal={deltaSignal}
+    label={t('loopx.goal.permission')}
+    triggerLabel={t('loopx.goal.permission') + ' · ' + label}
+    triggerClassName={inComposer ? 'tool-btn icon-only composer-permission composer-goal-permission' : 'turn-permission'}
+    triggerTestId={inComposer ? 'composer-goal-permission' : undefined}
+    panelClassName="turn-permission-panel"
+    disabled={disabled}
+    triggerBusy={busy}
+    onOpen={() => setConfirm(false)}
+    trigger={inComposer
+      ? <>{busy ? <IconRefresh size={15} /> : <Icon size={16} />}<span className="composer-goal-permission-name">{label}</span></>
+      : <>{busy ? <IconRefresh size={14} /> : <Icon size={15} />}{label}</>}
+  >
     {close => <>
-      {permissionLevels.map(p => <button type="button" key={p} className="pop-item" role="menuitemradio"
-        aria-checked={level === p} disabled={disabled || !state.availablePermissions?.includes(p)}
-        onClick={() => {
-          if (level !== p && p === 'full_access') { setConfirm(true); return; }
-          close();
-          if (level !== p) void control.feed.setPermission(p);
-        }}>
-        <span className="pop-item-text">
-          <span className="pop-item-label">{permissionLabel(p)}</span>
-          <span className="pop-item-hint">{t(`turns.limit.${p}`)}</span>
-        </span>
-        {level === p && <IconCheck size={15} />}
-      </button>)}
+      {inComposer && <div className="pop-title">{t('loopx.goal.permissionTitle')}</div>}
+      {permissionLevels.map(p => {
+        const ItemIcon = p === 'full_access' ? IconShieldAlert : IconShield;
+        return <button type="button" key={p} className="pop-item" role="menuitemradio"
+          aria-checked={level === p} disabled={disabled || !state.availablePermissions?.includes(p)}
+          onClick={() => {
+            if (level !== p && p === 'full_access') { setConfirm(true); return; }
+            close();
+            if (level !== p) void control.feed.setPermission(p);
+          }}>
+          {inComposer && <span className="pop-item-icon"><ItemIcon size={18} /></span>}
+          <span className="pop-item-text">
+            <span className="pop-item-label">{permissionLabel(p)}</span>
+            <span className="pop-item-hint">{t(`turns.limit.${p}`)}</span>
+          </span>
+          {level === p && <IconCheck size={15} />}
+        </button>;
+      })}
       {confirm && level !== 'full_access' && <button type="button" className="primary"
         disabled={disabled || !state.availablePermissions?.includes('full_access')}
         onClick={() => { close(); void control.feed.setPermission('full_access'); }}>{t('turns.allowFull')}</button>}

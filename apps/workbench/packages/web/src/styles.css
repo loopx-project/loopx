@@ -16803,8 +16803,44 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 .permission-full-allow:hover:not(:disabled) { opacity: .9; }
 
+.composer-bar .composer-permission.composer-goal-permission {
+  width: auto;
+  padding: 0 12px;
+  gap: 6px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .composer-goal-permission[aria-busy="true"] svg {
+    animation: turn-spin 1s linear infinite;
+  }
+}
+
+.composer-bar .composer-goal-permission.is-attention {
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+
+.composer-bar .composer-goal-permission.is-attention:hover:not(:disabled) {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.pop-item-hint.workspace-path {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.pop-error {
+  margin: 4px 10px 6px;
+  font-size: 12px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 640px) {
   .permission-shield-panel { width: min(320px, calc(100vw - 24px)); }
   .composer-bar .composer-permission,
   .original-composer-pill .composer-permission { width: 32px; height: 32px; min-height: 32px; }
+  .composer-bar .composer-permission.composer-goal-permission { width: auto; padding: 0 10px; }
 }

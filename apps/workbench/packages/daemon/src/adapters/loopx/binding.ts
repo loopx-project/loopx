@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { HandoffCheckpoint } from './handoff-core.js';
 import type { PermissionMode } from '../types.js';
@@ -59,21 +59,52 @@ export interface LoopxBinding {
   attachedAgentId?: string | null;
 }
 
+/** Load integrity of `loopx-threads.json`: distinguishes a genuinely fresh install from unreadable/corrupt state. */
+export type BindingLoadState = 'fresh' | 'loaded' | 'degraded';
+
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
 export class LoopxBindings {
   private map = new Map<string, LoopxBinding>();
   private generation = Symbol();
+  private state: BindingLoadState = 'fresh';
 
   /** Changes only when the replacement map becomes visible, including a same-size rebind. */
   get revision(): symbol { return this.generation; }
 
+  /** Authoritative load state of the persisted binding store. */
+  get loadState(): BindingLoadState { return this.state; }
+
+  /** True when the binding file existed on disk but could not be cleanly read or contained invalid rows. */
+  get degraded(): boolean { return this.state === 'degraded'; }
+
   constructor(private readonly file: string) {
-    if (!existsSync(file)) return;
     try {
-      const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, LoopxBinding>;
-      for (const [id, binding] of Object.entries(raw)) if (isBinding(binding)) this.map.set(id, binding);
+      lstatSync(file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        this.state = 'fresh';
+        return;
+      }
+      // Permission errors, symlink loops, or ENOTDIR mean prior state cannot be trusted as empty.
+      this.state = 'degraded';
+      return;
+    }
+    try {
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        this.state = 'degraded';
+        return;
+      }
+      let rejected = false;
+      for (const [id, binding] of Object.entries(raw as Record<string, unknown>)) {
+        if (isBinding(binding)) this.map.set(id, binding);
+        else rejected = true;
+      }
+      this.state = rejected ? 'degraded' : 'loaded';
     } catch {
-      // An unreadable file is treated as no bindings rather than blocking every thread.
+      // Never block unrelated threads on an unreadable file, but mark degraded so permission defaults fail closed
+      // and writes never overwrite the corrupt file with an empty map.
+      this.state = 'degraded';
     }
   }
 
@@ -111,6 +142,7 @@ export class LoopxBindings {
 
   /** A directory refresh changes only titles. Persist once before readers see any changes. */
   syncTitles(titles: ReadonlyMap<string, string>): string[] {
+    if (this.state === 'degraded') return [];
     const changed: string[] = [];
     let next: Map<string, LoopxBinding> | undefined;
     for (const [id, binding] of this.map) {
@@ -143,16 +175,21 @@ export class LoopxBindings {
   }
 
   delete(threadId: string): void {
+    if (this.state === 'degraded') return;
     const next = new Map(this.map);
     if (next.delete(threadId)) this.save(next);
   }
 
   private save(next: Map<string, LoopxBinding>): void {
+    if (this.state === 'degraded') {
+      throw new Error('LoopX binding store is degraded; refusing to overwrite existing file');
+    }
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(next), null, 1));
     renameSync(tmp, this.file);
     this.map = next;
+    this.state = 'loaded';
     this.generation = Symbol();
   }
 }

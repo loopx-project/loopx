@@ -608,3 +608,202 @@ test('a media draft sends only after reading the correct joined thread and does 
   assert.deepEqual(sends, [{ id: 'media', text: 'caption', images: [{ data: 'AA==', mimeType: 'image/png' }] }]);
   assert.deepEqual(opened, ['media']);
 });
+
+test('joinGoalConversation preserves workspace_not_allowed code and concrete workspace on LoopxError', async context => {
+  const { joinGoalConversation } = await import('../src/loopx/join');
+  const { LoopxError } = await import('../src/loopx/launch');
+  context.mock.method(globalThis, 'fetch', async () => Response.json(
+    { error: 'Goal 的工作目录不在允许的目录内', code: 'workspace_not_allowed', workspace: '/tmp/outside-repo' },
+    { status: 400 },
+  ));
+  await assert.rejects(
+    () => joinGoalConversation('owner', { goalId: 'g', agent: 'codex' }),
+    (err: unknown) => err instanceof LoopxError && err.status === 400 && err.code === 'workspace_not_allowed' && err.workspace === '/tmp/outside-repo',
+  );
+});
+
+test('GoalChatCanvas exposes workspace authorization inside the composer GoalPermissionPicker and unlocks on check', async context => {
+  const { GoalPermissionPicker } = await import('../src/components/LoopxGoal');
+  let allowed = false;
+  let capCalls = 0;
+  let addCalls = 0;
+  let releaseAdd!: () => void;
+  let failOnce = true;
+  const addedDirs: string[] = [];
+  const synced: string[][] = [];
+  context.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.ok(url.includes('/api/loopx/capabilities?joinGoalId=g'));
+    capCalls++;
+    if (!allowed) {
+      return Response.json(
+        { error: 'Goal 的工作目录不在允许的目录内', code: 'workspace_not_allowed', workspace: '/tmp/outside-repo' },
+        { status: 400 },
+      );
+    }
+    const unlockedCaps = capabilities.map(cap => ({
+      ...cap,
+      permissions: [
+        { id: 'read_only', available: true, isDefault: true },
+        { id: 'workspace_auto', available: true, isDefault: false, sandboxed: true },
+        { id: 'full_access', available: true, isDefault: false },
+      ],
+    }));
+    return Response.json({ joinGoalId: 'g', workspace: '/tmp/outside-repo', agents: unlockedCaps });
+  });
+  const api = {
+    thread: async (id: string) => ({ ...recent, id }),
+    addWorkdir: async (path: string) => {
+      addCalls++;
+      addedDirs.push(path);
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('disk busy');
+      }
+      await new Promise<void>(resolve => { releaseAdd = resolve; });
+      allowed = true;
+      return { workdirs: ['/approved', path], pinned: ['/approved', path] };
+    },
+  };
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(h(GoalChatCanvas, {
+      api, token: 'owner', goal, agents, capabilities, recent,
+      onWorkdirAdded: cfg => synced.push(cfg.workdirs),
+      onCreated() {}, onClose() {},
+    }));
+  });
+  context.after(() => act(async () => ui.unmount()));
+
+  // No generic stateUnavailable alert; composer left keeps GoalPermissionPicker mounted with workspaceAccess.
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  const submit = () => ui.root.findByProps({ className: 'send-btn' });
+  assert.equal(submit().props.disabled, true);
+  const picker = () => ui.root.findByType(GoalPermissionPicker);
+  assert.equal(picker().props.workspaceAccess?.path, '/tmp/outside-repo');
+  assert.equal(picker().props.workspaceAccess?.allowed, false);
+  assert.equal(picker().props.workspaceAccess?.canAuthorize, true);
+
+  // First authorize fails -> releases lock and exposes inline error for retry.
+  await act(async () => { await picker().props.workspaceAccess!.onAuthorize(); });
+  assert.equal(addCalls, 1);
+  assert.equal(picker().props.workspaceAccess?.busy, false);
+  assert.match(picker().props.workspaceAccess?.error ?? '', /disk busy/);
+  assert.equal(submit().props.disabled, true);
+
+  // Concurrent double-click while in flight dedupes to a single addWorkdir call.
+  let firstFlight!: Promise<void>;
+  await act(async () => {
+    firstFlight = Promise.resolve(picker().props.workspaceAccess!.onAuthorize());
+    void picker().props.workspaceAccess!.onAuthorize();
+  });
+  assert.equal(addCalls, 2);
+  assert.equal(picker().props.workspaceAccess?.busy, true);
+  assert.equal(submit().props.disabled, true);
+
+  await act(async () => { releaseAdd(); await firstFlight; });
+  assert.deepEqual(addedDirs, ['/tmp/outside-repo', '/tmp/outside-repo']);
+  assert.deepEqual(synced, [['/approved', '/tmp/outside-repo']]);
+  assert.equal(capCalls, 2);
+  assert.equal(picker().props.workspaceAccess?.allowed, true);
+  assert.equal(picker().props.workspaceAccess?.path, '/tmp/outside-repo');
+  assert.equal(submit().props.disabled, false);
+});
+
+test('GoalChatCanvas blocks folder authorization in readOnlySession and discards stale addWorkdir after Goal switch', async context => {
+  const { GoalPermissionPicker } = await import('../src/components/LoopxGoal');
+  let addCalls = 0;
+  let releaseAdd!: () => void;
+  const synced: string[][] = [];
+  context.mock.method(globalThis, 'fetch', async () => Response.json(
+    { error: 'Goal 的工作目录不在允许的目录内', code: 'workspace_not_allowed', workspace: '/tmp/outside-repo' },
+    { status: 400 },
+  ));
+  const api = {
+    thread: async (id: string) => ({ ...recent, id }),
+    addWorkdir: async (path: string) => {
+      addCalls++;
+      await new Promise<void>(resolve => { releaseAdd = resolve; });
+      return { workdirs: ['/approved', path], pinned: ['/approved', path] };
+    },
+  };
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(h(GoalChatCanvas, {
+      api, token: 'owner', goal, agents, capabilities, recent, readOnlySession: true,
+      onWorkdirAdded: cfg => synced.push(cfg.workdirs),
+      onCreated() {}, onClose() {},
+    }));
+  });
+  context.after(() => act(async () => ui.unmount()));
+  const picker = () => ui.root.findByType(GoalPermissionPicker);
+  assert.equal(picker().props.workspaceAccess?.canAuthorize, false);
+  await act(async () => { await picker().props.workspaceAccess!.onAuthorize(); });
+  assert.equal(addCalls, 0);
+
+  // Switch to writable session, start addWorkdir, then switch Goal mid-flight -> stale completion must be ignored.
+  await act(async () => {
+    ui.update(h(GoalChatCanvas, {
+      api, token: 'owner', goal, agents, capabilities, recent, readOnlySession: false,
+      onWorkdirAdded: cfg => synced.push(cfg.workdirs),
+      onCreated() {}, onClose() {},
+    }));
+  });
+  let flight!: Promise<void>;
+  await act(async () => { flight = Promise.resolve(picker().props.workspaceAccess!.onAuthorize()); });
+  assert.equal(addCalls, 1);
+  await act(async () => {
+    ui.update(h(GoalChatCanvas, {
+      api, token: 'owner', goal: { ...goal, goalId: 'g-other' }, agents, capabilities, recent, readOnlySession: false,
+      onWorkdirAdded: cfg => synced.push(cfg.workdirs),
+      onCreated() {}, onClose() {},
+    }));
+  });
+  await act(async () => { releaseAdd(); await flight; });
+  assert.deepEqual(synced, []);
+});
+
+test('GoalChatCanvas discards stale addWorkdir snapshot when unmounted via keyed Goal switch mid-flight', async context => {
+  const { GoalPermissionPicker } = await import('../src/components/LoopxGoal');
+  let releaseA!: () => void;
+  const synced: string[][] = [];
+  context.mock.method(globalThis, 'fetch', async () => Response.json(
+    { error: 'Goal 的工作目录不在允许的目录内', code: 'workspace_not_allowed', workspace: '/tmp/goal-a-repo' },
+    { status: 400 },
+  ));
+  const api = {
+    thread: async (id: string) => ({ ...recent, id }),
+    addWorkdir: async (path: string) => {
+      await new Promise<void>(resolve => { releaseA = resolve; });
+      return { workdirs: ['/approved', path], pinned: ['/approved', path] };
+    },
+  };
+  let ui!: ReactTestRenderer;
+  // Mount Goal A with key="g-a" (matching App.tsx <GoalChatCanvas key={newChatGoal.goalId} />).
+  await act(async () => {
+    ui = create(h(GoalChatCanvas, {
+      key: 'g-a',
+      api, token: 'owner', goal: { ...goal, goalId: 'g-a' }, agents, capabilities, recent,
+      onWorkdirAdded: cfg => synced.push(cfg.workdirs),
+      onCreated() {}, onClose() {},
+    }));
+  });
+  context.after(() => act(async () => ui.unmount()));
+
+  const picker = ui.root.findByType(GoalPermissionPicker);
+  let flightA!: Promise<void>;
+  await act(async () => { flightA = Promise.resolve(picker.props.workspaceAccess!.onAuthorize()); });
+
+  // Switch to Goal B with a different React key -> unmounts Goal A's instance while addWorkdir is in flight.
+  await act(async () => {
+    ui.update(h(GoalChatCanvas, {
+      key: 'g-b',
+      api, token: 'owner', goal: { ...goal, goalId: 'g-b' }, agents, capabilities, recent,
+      onWorkdirAdded: cfg => synced.push(cfg.workdirs),
+      onCreated() {}, onClose() {},
+    }));
+  });
+
+  // Goal A's stale addWorkdir response now arrives -> must NOT publish stale workdir snapshot to parent.
+  await act(async () => { releaseA(); await flightA; });
+  assert.deepEqual(synced, [], 'unmounted GoalChatCanvas must not invoke onWorkdirAdded with stale snapshot');
+});
