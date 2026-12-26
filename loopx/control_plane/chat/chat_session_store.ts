@@ -57,6 +57,7 @@ export {
   acceptManagedTurn,
   claimNextQueuedTurn,
 } from "./chat_managed_turn_store.ts";
+import { BARE_SHA256_PATTERN as BARE_SHA256 } from "../content_digest.ts";
 import { readPagedHistoryMessagesUnlocked } from "./chat_session_history.ts";
 export {
   appendMessage,

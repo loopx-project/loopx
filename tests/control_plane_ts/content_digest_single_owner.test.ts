@@ -60,7 +60,7 @@ const RECORDED_EXCEPTIONS: Record<string, string> = {
 const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
   "control_plane/chat/chat_activity.ts": {
     count: 8,
-    reason: "secret masking, local path redaction, and review tag token patterns from runtime constants, not a digest matcher",
+    reason: "secret-masking and path-redaction patterns built from shell/header/provider fragments, not digest matchers",
   },
   "control_plane/coordination/authority_format_inspection.ts": {
     count: 1,
