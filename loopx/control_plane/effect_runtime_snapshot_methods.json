@@ -5,6 +5,7 @@
   "presentation.global_summary.project",
   "presentation.global_gates.project",
   "todo.read",
+  "todo.projection_document.evaluate",
   "todo.quota_planning.project",
   "goal.vision_wait.project",
   "collaboration.inbox.read",

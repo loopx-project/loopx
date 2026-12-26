@@ -1149,3 +1149,62 @@ def test_bounded_active_view_selection_compaction_and_frontmatter_helpers() -> N
     assert doc._extract_frontmatter_goal_id("# No frontmatter\ngoal_id: nope\n") is None
     assert doc._extract_frontmatter_goal_id("---\ngoal_id: invalid space\n---\n") is None
     assert doc._extract_frontmatter_goal_id("---\nstatus: active\n---\ngoal_id: after-fence\n") is None
+
+
+def test_bounded_active_view_batches_role_compaction_with_o1_policy_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.todos import projection_document as doc
+
+    calls: list[str] = []
+    real_call_policy = doc._call_policy
+
+    def spy_call_policy(operation: str, payload: dict) -> object:
+        calls.append(operation)
+        return real_call_policy(operation, payload)
+
+    monkeypatch.setattr(doc, "_call_policy", spy_call_policy)
+    base = _records()[0]
+    counts_by_size: dict[int, list[str]] = {}
+    for size in (2, 50, 200):
+        calls.clear()
+        records = [
+            {
+                **base,
+                "todo_id": f"todo_open_{idx:03d}",
+                "index": idx + 1,
+                "status": "open",
+                "done": False,
+                "archive_state": "active",
+                "priority": "P1",
+                "title": (
+                    f"Short task {idx}"
+                    if idx % 2 == 0
+                    else f"Long task {idx} " + ("detail " * 35)
+                ).strip(),
+                "text": (
+                    f"[P1] Short task {idx}"
+                    if idx % 2 == 0
+                    else f"[P1] Long task {idx} " + ("detail " * 35)
+                ),
+                **({"evidence": f"evidence-{idx}"} if idx % 2 == 1 else {}),
+            }
+            for idx in range(size)
+        ]
+        rendered = render_canonical_todo_sections(
+            SOURCE,
+            records,
+            provider_revision="test",
+            bounded_active_view=True,
+        )
+        counts_by_size[size] = list(calls)
+        assert "compact_record" not in calls
+        assert "format_active_omission_pointer" not in calls
+        assert calls.count("project_bounded_active_role") == 1
+        assert rendered.active_fields_omitted == size // 2
+        assert len(rendered.omitted_active_records) == size // 2
+        assert [entry["todo_id"] for entry in rendered.omitted_active_records] == [
+            f"todo_open_{idx:03d}" for idx in range(1, size, 2)
+        ]
+        assert f"todo_open_{size - 1:03d}" in rendered.markdown
+    assert counts_by_size[2] == counts_by_size[50] == counts_by_size[200]
