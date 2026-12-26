@@ -582,11 +582,8 @@ def _auxiliary_monitor_poll(
         else None
     )
     ordinary_eligible = bool(
-        not ordinary_suppressed
-        and (
-            (eligible_ordinary_count is not None and eligible_ordinary_count > 0)
-            or (eligible_ordinary_count is None and ordinary_head_eligible)
-        )
+        ordinary_head_eligible
+        and (eligible_ordinary_count is None or eligible_ordinary_count > 0)
     )
     items = watches
     if (

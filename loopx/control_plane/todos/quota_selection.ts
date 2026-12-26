@@ -222,7 +222,6 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     a.schedule!.dueAt! - b.schedule!.dueAt! || a.index - b.index);
   const watchOnlyMonitors = monitors.filter(row => row.watchOnly);
   const ordinaryDue = admittedDue.filter(row => !row.watchOnly);
-  const eligibleOrdinaryDueCount = ordinaryDue.filter(row => monitorCanPreemptAdvancement(row.payload)).length;
   const first = executable[0];
   const history = summaryObject(request.monitor_history) ? request.monitor_history : {};
   const checks = summaryRows(history.checks);
@@ -244,6 +243,9 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   const preemptiveHead = !userMode
     ? ordinaryDue.find(row => sameLeadGroup(row) && monitorCanPreemptAdvancement(row.payload))
     : undefined;
+  const eligibleOrdinaryDueCount = preemptiveHead
+    ? ordinaryDue.filter(row => monitorCanPreemptAdvancement(row.payload)).length
+    : 0;
   const deliveredAt = timestamp(history.delivered_at);
   let catchUp: Row | undefined;
   if (agent && !userMode && first && first.priority > 0 && !first.missing.length &&

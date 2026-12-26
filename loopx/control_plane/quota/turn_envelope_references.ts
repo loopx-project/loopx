@@ -1101,6 +1101,45 @@ function positiveSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+/** Compact an offloaded agent_todo_summary to actionable scalar counts while
+ * preserving positive monitor backlog, overdue catch-up, and peer-watch signals. */
+export function compactThinAgentTodoSummary(
+  origAgentSummary: JsonObject,
+  pointer: string,
+  precision?: ReplanReadPrecision,
+): JsonObject {
+  const watchCount = jsonObject(origAgentSummary.stale_peer_watches)?.count;
+  const overdueTurn = jsonObject(origAgentSummary.overdue_monitor_turn);
+  const deferred = jsonObject(origAgentSummary.deferred_work_counts);
+  const executableCount = typeof origAgentSummary.executable_count === "number"
+    ? origAgentSummary.executable_count
+    : (Array.isArray(origAgentSummary.first_executable_items) ? origAgentSummary.first_executable_items.length : 0);
+  const blockedCount = typeof origAgentSummary.blocked_count === "number"
+    ? origAgentSummary.blocked_count
+    : (typeof deferred?.blocked === "number" ? deferred.blocked : 0);
+  const thinAgentSummary: JsonObject = {
+    ...(typeof origAgentSummary.schema_version === "string" ? {schema_version: origAgentSummary.schema_version} : {}),
+    ...(typeof origAgentSummary.open_count === "number" ? {open_count: origAgentSummary.open_count} : {}),
+    ...(typeof origAgentSummary.done_count === "number" ? {done_count: origAgentSummary.done_count} : {}),
+    ...(typeof origAgentSummary.total_count === "number" ? {total_count: origAgentSummary.total_count} : {}),
+    executable_count: executableCount,
+    blocked_count: blockedCount,
+    ...(positiveSafeInt(origAgentSummary.monitor_due_count) ? {monitor_due_count: origAgentSummary.monitor_due_count} : {}),
+    ...(positiveSafeInt(origAgentSummary.watch_only_monitor_due_count)
+      ? {watch_only_monitor_due_count: origAgentSummary.watch_only_monitor_due_count} : {}),
+    ...(positiveSafeInt(origAgentSummary.monitor_schedule_gap_count)
+      ? {monitor_schedule_gap_count: origAgentSummary.monitor_schedule_gap_count} : {}),
+    ...(overdueTurn && typeof overdueTurn.todo_id === "string" && overdueTurn.todo_id
+      ? {overdue_monitor_turn: overdueTurn} : {}),
+    ...(positiveSafeInt(watchCount)
+      ? {stale_peer_watches: {count: watchCount, diagnostic_only: true, pointer: `${pointer}/stale_peer_watches`}}
+      : {}),
+    offloaded: true,
+    pointer,
+  };
+  return precision?.retain(thinAgentSummary, origAgentSummary) ?? thinAgentSummary;
+}
+
 /** Surface overdue, unscheduled and peer-watch monitor counts during staged
  * replanning without copying full Todo bodies or changing selection authority. */
 function compactReviewMonitorSummary(

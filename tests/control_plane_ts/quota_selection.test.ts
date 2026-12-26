@@ -595,10 +595,14 @@ test("non-preemptive private monitors do not block urgent polls, overdue catch-u
     assert.equal(ids((urgent.lanes as JsonObject).non_watch_only_monitor_due_items)[0], "urgent_p0");
     assert.equal(ids((urgent.lanes as JsonObject).monitor_due_items)[0], "urgent_p0");
 
-    // Leading claimed group cannot cross into unclaimed bucket to borrow catch-up work.
+    // Leading claimed group cannot cross into unclaimed bucket to borrow catch-up work
+    // or count cross-bucket ordinary monitors as auxiliary-eligible when the lead group is restricted.
     const unclaimedP2 = mon("unclaimed_p2", 2, 200, {action_kind: "monitor"}, {claim: null, raw_claimed: false, index: 7});
     const crossBucket = projectQuotaSelection(request([work, restrictedP0, unclaimedP2], {monitor_history: history}), now);
     assert.equal((crossBucket.claim_visibility as JsonObject).overdue_monitor_turn, undefined);
+    assert.equal((crossBucket.lanes as JsonObject).eligible_non_watch_only_monitor_due_count, 0);
+    const crossBucketEligible = projectQuotaSelection(request([work, urgentP0, unclaimedP2], {monitor_history: history}), now);
+    assert.equal((crossBucketEligible.lanes as JsonObject).eligible_non_watch_only_monitor_due_count, 2);
 
     // Monitor-only schedules keep their raw admitted order untouched.
     const monitorOnly = projectQuotaSelection(request([restrictedP0, overdueP2]), now);

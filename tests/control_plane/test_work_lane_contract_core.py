@@ -678,3 +678,24 @@ def test_auxiliary_poll_preserves_full_eligible_due_count_across_sampled_lanes()
         mixed_poll = mixed_guard["work_lane_contract"]["auxiliary_monitor_poll"]
         assert mixed_poll["monitor_due_count"] == 8
         assert mixed_poll["selected_todo_id"] == "todo_watch_0"
+
+    # A restricted claimed ordinary head must not count an unclaimed lower-bucket ordinary monitor.
+    cross_bucket_restricted = build_work_lane_contract(
+        progress_scope="primary_goal",
+        external_poll_signal=False,
+        todo_counts={"open": 8, "advancement": 1, "monitor": 7, "complete": True},
+        monitor_due_count=7,
+        due_monitor_items=[watches[0]],
+        watch_only_monitor_due_count=5,
+        watch_only_due_monitor_items=[watches[0]],
+        non_watch_only_due_monitor_items=[{**ordinary[0], "action_kind": "private_monitor"}],
+        eligible_non_watch_only_monitor_due_count=1,
+        first_advancement=advancement,
+        due_monitor_preempts_advancement=False,
+        outcome_followthrough=None,
+        next_action_requires_advancement=False,
+        monitor_due_item_limit=1,
+    )
+    assert cross_bucket_restricted is not None
+    assert cross_bucket_restricted["auxiliary_monitor_poll"]["monitor_due_count"] == 5
+    assert cross_bucket_restricted["auxiliary_monitor_poll"]["selected_todo_id"] == "todo_watch_0"

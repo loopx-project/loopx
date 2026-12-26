@@ -269,3 +269,50 @@ def test_mixed_restricted_ordinary_monitor_permutations_keep_exact_eligible_auxi
     assert all_restricted_summary["watch_only_monitor_due_count"] == 5
     assert all_restricted_aux["monitor_due_count"] == 5
     assert all_restricted_aux["selected_todo_id"] == "todo_watch_0"
+
+    # Cross-bucket control: when the claimed lead ordinary monitor is restricted and only an unclaimed
+    # lower-bucket ordinary monitor is unrestricted, auxiliary poll stays watch-only (count=5, not 6).
+    cross_dir = tmp_path / "cross-bucket-restricted"
+    cross_lines: list[str] = []
+    for index in range(5):
+        cross_lines.extend((
+            f"- [ ] [P2] Watch external feed {index}.",
+            f"  <!-- loopx:todo todo_id=todo_watch_{index} status=open claimed_by=codex-fixture "
+            f"task_class=continuous_monitor action_kind=monitor target_key=watch-{index} "
+            f"watch_only=true next_due_at=2001-01-01T00%3A0{index}%3A00Z priority=P2 -->",
+        ))
+    cross_lines.extend((
+        "- [ ] [P0] Claimed restricted ordinary monitor.",
+        "  <!-- loopx:todo todo_id=todo_priv_claimed status=open claimed_by=codex-fixture "
+        "task_class=continuous_monitor action_kind=private_monitor target_key=priv-0 "
+        "cadence=5m next_due_at=2001-01-01T01%3A00%3A00Z priority=P0 -->",
+        "- [ ] [P1] Unclaimed eligible ordinary monitor.",
+        "  <!-- loopx:todo todo_id=todo_ord_unclaimed status=open "
+        "task_class=continuous_monitor action_kind=monitor target_key=ord-1 "
+        "cadence=5m next_due_at=2001-01-01T01%3A05%3A00Z priority=P1 -->",
+    ))
+    _project, runtime, registry = _write_live_fixture(
+        cross_dir, provider=provider, extra_agent_todo_lines=tuple(cross_lines),
+    )
+    rc, plan = _run_cli(
+        registry, runtime, "turn", "plan",
+        "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture",
+        "--available-capability", "network",
+        "--available-capability", "external_evidence_poll",
+        "--turn-instance-id", f"turn-cross-bucket-{provider}",
+        "--host", "generic-cli", "--execution-mode", "isolated-headless",
+        "--include-transaction-detail",
+    )
+    assert rc == 0 and plan["route"]["would_invoke_host"], plan
+    captured = prepare_turn_decision_capture(
+        plan, journal_path=cross_dir / "journal.json",
+        decision=plan["work_contract"], existing_journal=False,
+    )
+    model = extract_turn_authority(build_loopx_turn_host_request(captured))["_model_input"]
+    cross_summary = model["task_context"]["agent_todo_summary"]
+    cross_aux = model["task_context"]["interaction_contract"]["agent_channel"]["auxiliary_monitor_poll"]
+    assert cross_summary["monitor_due_count"] == 7
+    assert cross_summary["watch_only_monitor_due_count"] == 5
+    assert cross_aux["monitor_due_count"] == 5
+    assert cross_aux["selected_todo_id"] == "todo_watch_0"
