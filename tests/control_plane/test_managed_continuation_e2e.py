@@ -17,6 +17,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
+    "bound-contract", "legacy-contract", "persistent-contract",
     "delayed", "delayed-choice", "observed-quota", "repeated-quota", "selected-quota", "selected-contract", "rejected-retry", "retry-contract",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
@@ -44,7 +45,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     delayed = mode in ("delayed", "delayed-choice")
     if delayed:
         mode = "single" if mode == "delayed" else "alternate"
-    single = mode in ("observed-quota", "repeated-quota", "single", "resume-one", "repaired")
+    bound_contract = mode in ("bound-contract", "legacy-contract", "persistent-contract")
+    single = bound_contract or mode in ("observed-quota", "repeated-quota", "single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
     selection_gap = mode in ("selection-gap", "selection-gap-intervening")
     resume = waited or mode == "repaired" or selection_gap
@@ -183,13 +185,18 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
         monkeypatch.setattr(turn_start, "attach_turn_start_effects", observe)
 
+    wait_detail = "The cart has no verified subtotal. " * 15 + "Do not submit the order."
     corrections = []
 
     def answer(adapter, prompt, sink, policy, **kwargs):
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
         if policy["type"] == "workspaceWrite":
-            if (mode, len(dispatches)) in (("selected-contract", 2), ("retry-contract", 4)):
+            if bound_contract:
+                assert "A rejected reply does not undo work" in prompt
+            writes = sum(s == "workspaceWrite" for _, s in dispatches)
+            if (bound_contract and (mode == "persistent-contract" or writes <= (2 if mode == "legacy-contract" else 1))
+                    or (mode, len(dispatches)) in (("selected-contract", 2), ("retry-contract", 4))):
                 invalid = json.loads(progress)
                 invalid.pop("agent_vision_json")
                 invalid["vision_unchanged_reason"] = "x" * 241
@@ -206,11 +213,17 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             ):
                 return {"message": json.dumps({"result_kind": "user_action_required", "classification": "missing_input",
                     "summary": "Coupon terms unavailable.", "next_action": "Supply the coupon terms."})}
-            if mode in ("all-waits", "single-after-wait") or waited and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
+            if mode == "all-waits":
+                answer = {"result_kind": "wait", "next_action": "Resume when a verified subtotal arrives."}
+                if sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
+                    assert "optional for wait" in prompt and "reason and resume condition" in prompt
+                    answer["summary"] = wait_detail
+                return {"message": json.dumps(answer)}
+            if mode == "single-after-wait" or waited and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
                 return {"message": json.dumps({"result_kind": "wait", "classification": "observation",
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
-        if mode in ("selected-contract", "retry-contract") and "host_result_contract validation" in prompt:
+        if (bound_contract or mode in ("selected-contract", "retry-contract")) and "host_result_contract validation" in prompt:
             # The optional in-Turn correction is unavailable. It must not be
             # mistaken for another selection or another writable dispatch.
             corrections.append(policy["type"])
@@ -382,6 +395,53 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
         assert "rounding rule" in offers[0][choices[0]]
+    if bound_contract:
+        from datetime import datetime
+
+        from loopx.capabilities.native_chat import managed_goal_continuation, managed_retry, steward_monitor_turns
+
+        def wake():
+            controller._steward_monitor_next_check.clear()
+            return pump_managed_session_monitors(controller)
+
+        def after(turn):
+            failed = turn["response"]["native_loopx"]
+            assert failed["validation_stage"] == "host_result_contract" and failed["quota_slot_spend_count"] == 0
+            return int(datetime.fromisoformat(turn["completed_at"]).timestamp() * 1000) + 60_000
+
+        def finish(turn):
+            return controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=30)
+
+        now = after(first_done)
+        clock = SimpleNamespace(time_ns=lambda: now * 1_000_000, time=lambda: now / 1000)
+        for module in (managed_retry, managed_goal_continuation, steward_monitor_turns):
+            monkeypatch.setattr(module, "time", clock)
+        if mode == "legacy-contract":
+            # Persist the second attempt made by the old idle pump.
+            with monkeypatch.context() as patch:
+                patch.setattr(steward_monitor_turns, "_is_precommit_retryable_advancement_turn", lambda *_a, **_k: True)
+                retry, = wake()
+            assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
+            now = after(finish(retry))
+        now -= 1
+        assert not wake()
+        now += 1
+        fresh, = wake()
+        assert fresh["loopx_request"]["todo_id"] == todo_id
+        assert fresh["client_turn_id"] == first["client_turn_id"] + ".progress.1"
+        done = finish(fresh)
+        if mode == "persistent-contract":
+            now = after(done) + 3_600_000
+            assert not wake()
+            assert sum(s == "workspaceWrite" for _, s in dispatches) == 2
+        else:
+            result = done["response"]["native_loopx"]
+            assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+            assert result["receipt"]["turn_key"] != first_done["response"]["native_loopx"]["receipt"]["turn_key"]
+            later, = wake()
+            assert later["client_turn_id"] == first["client_turn_id"] + ".progress.2"
+            assert finish(later)["response"]["native_loopx"]["result_kind"] == "validated_progress"
+        return
     if mode in ("rejected-retry", "retry-contract"):
         choices.append(choices[0])
         _check_choice_retry(controller, first_done, dispatches, monkeypatch, mode)
@@ -495,7 +555,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"]
         return
     if mode == "all-waits":
-        assert first_done["response"]["native_loopx"]["result_kind"] == "wait"
+        stop = first_done["response"]["native_loopx"]
+        assert (stop["status"], stop["result_kind"], stop["quota_slot_spend_count"]) == ("stopped", "wait", 0)
+        captures = [json.loads(path.read_bytes()) for path in (runtime / "context-delivery").glob("recovery-*/required-context.json")]
+        assert [x["evidence"]["summary"] for x in captures if x.get("turn_key") == stop["receipt"]["turn_key"]] == [[wait_detail]]
         for remaining in (2, 1):
             controller._steward_monitor_next_check.clear()
             next_turn, = pump_managed_session_monitors(controller)

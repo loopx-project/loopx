@@ -790,6 +790,26 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     completed_phases: invalid.completed_phases, validation_stage: rejected.validation_stage,
     has_result: false, has_attempted_effect: false, inspection: {...inspection, journal_status: "failed"}};
   assert.deepEqual(checkWait(rejectedProof, rejected), [{resume_todo_id: identity.todo_id}]);
+  // A directly assigned worker has no selector. Its own binding and journal
+  // must qualify both the original slot and a fresh nomination.
+  const {agent_selection: _selector, ...directFailure} = rejected;
+  const directProof = {...rejectedProof, bound_todo: identity.todo_id};
+  assert.deepEqual(history(directFailure, directProof).value, {requires_window: true});
+  assert.deepEqual(checkWait(directProof, directFailure), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...directProof, observed_at_ms: due - 1}, directFailure),
+    [{exclude_todo_id: identity.todo_id, next_eligible_at_ms: due}]);
+  for (const patch of [{automatic: false}, {has_attempted_effect: true}, {has_result: true},
+    {bound_todo: "other"}, {request_instance: "wrong"}, {attempt: 2}, {journal_host: "other"},
+    {inspection: {...directProof.inspection, recorded_effects: {...zero, quota_spent: true}}}]) {
+    const mismatched = {...directProof, ...patch};
+    assert.equal(history(directFailure, mismatched).ok, false);
+    assert.deepEqual(checkWait(mismatched, directFailure), [{}]);
+  }
+  for (const patch of [{replayed: true}, {quota_slot_spend_count: 1}, {validation_stage: "task_postcondition"},
+    {effects: {...zero, scheduler_acknowledged: true}}, {settlement_result: {}}, {turn_start_capability_hook_dispatch: dispatch}]) {
+    assert.equal(history({...directFailure, ...patch}, directProof).ok, false);
+    assert.deepEqual(checkWait(directProof, {...directFailure, ...patch}), [{}]);
+  }
   for (const bad of [{observed_at_ms: due - 1}, {attempt: 2}, {automatic: false}, {has_result: true},
     {has_attempted_effect: true}, {validation_stage: "task_postcondition"}, {task_validation: {}},
     {host_failure: hostFailure}, {request_instance: "wrong"}, {journal_host: "another"},

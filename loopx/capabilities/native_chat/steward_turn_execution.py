@@ -72,6 +72,15 @@ def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
     return not any(marker in lowered for marker in _INTERNAL_CONTROL_PAYLOAD_MARKERS)
 
 
+def _managed_answer(built: Mapping[str, object]) -> str:
+    from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
+
+    summary = str(built.get("summary") or "")
+    if built.get("result_kind") == "wait" and ENVELOPED_SHA256_PATTERN.fullmatch(summary):
+        return str(built.get("next_action") or "")
+    return summary
+
+
 def _resolve_live_steered_wait_answer(
     store: object,
     *,
@@ -998,7 +1007,7 @@ def execute_steward_turn(
             may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
                            and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
-            managed_answer = str(built.get("summary") or "")
+            managed_answer = _managed_answer(built)
         # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
@@ -1131,7 +1140,7 @@ def execute_steward_turn(
         if built.get("result_kind") != raw_kind:
             return None
         if managed_turn or steward_advancement:
-            managed_answer = str(built.get("summary") or "")
+            managed_answer = _managed_answer(built)
         if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
             next_action = built.get("next_action")
             stopped_answer = managed_answer if raw_kind == "user_action_required" else ""

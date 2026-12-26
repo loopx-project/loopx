@@ -12,7 +12,7 @@ import { isOptimisticThreadId, UnconfirmedTurnError } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
-import { channelRows, childTaskReportSummary, noteImageKey, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
+import { channelRows, childTaskReportSummary, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
 import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
@@ -64,11 +64,37 @@ import {
   type GoalOptimizeApi,
 } from './GoalOptimizeStrip';
 import { t } from '../i18n';
+import {
+  EMPTY_NOTE_EDIT,
+  addNoteWithImages,
+  applyNoteComment,
+  beginNoteEdit,
+  cancelNoteEditSession,
+  classifyNoteEditKey,
+  commitNoteEditSession,
+  isImeComposing,
+  removeDraftImage,
+  removeDraftNote,
+  resolveDraftNotesForSend,
+  type DraftNote,
+  type NoteEditSession,
+} from './draft-notes';
 
-/** A passage noted for the next message. The id ties it to its highlight in the conversation. */
-export interface DraftNote extends Note {
-  id: string;
-}
+export {
+  EMPTY_NOTE_EDIT,
+  addNoteWithImages,
+  applyNoteComment,
+  beginNoteEdit,
+  cancelNoteEditSession,
+  classifyNoteEditKey,
+  commitNoteEditSession,
+  isImeComposing,
+  removeDraftImage,
+  removeDraftNote,
+  resolveDraftNotesForSend,
+  type DraftNote,
+  type NoteEditSession,
+};
 
 /** What is left unsent in a box: the words, noted passages and pictures. */
 interface Draft {
@@ -87,7 +113,8 @@ interface Draft {
 }
 
 /** A box's content as the one text it is sent as: the notes, numbered, then the words. */
-const asMessage = (text: string, notes: Note[], references: ContextReference[] = []) => withNotes(notes, withReferences(attachedReferences(references, notes), text));
+const asMessage = (text: string, notes: DraftNote[], references: ContextReference[] = [], images: PreparedImage[] = []) =>
+  withNotes(resolveDraftNotesForSend(notes, images), withReferences(attachedReferences(references, notes), text));
 
 /** How long a send may take before the button says it is still going. */
 const SLOW_SEND_MS = 400;
@@ -98,10 +125,6 @@ const SEND_CLICK_SUPPRESS_MS = 500;
 /** Safety timeout if a mobile IME commits silently on blur without firing compositionend. */
 const IME_FALLBACK_MS = 120;
 const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
-
-/** Safari may report composition as ended on the Enter keydown that still belongs to the IME. */
-export const isImeComposing = (event: Pick<KeyboardEvent<HTMLElement>, 'nativeEvent'>): boolean =>
-  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
 
 /**
  * While the thread's own agent is out of plan, bringing one other local instance in with @ hands it
@@ -581,6 +604,9 @@ export function Composer({
   const [notePreview, setNotePreview] = useState<{ noteId: string; url: string; name: string } | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingComment, setEditingComment] = useState('');
+  const noteEditRef = useRef<NoteEditSession>(EMPTY_NOTE_EDIT);
+  const noteEditComposingRef = useRef(false);
+  const noteEditInputRef = useRef<HTMLInputElement | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -599,7 +625,7 @@ export function Composer({
   const [unconfirmed, setUnconfirmed] = useState<UnconfirmedDraft[]>();
   const [inspecting, setInspecting] = useState<UnconfirmedDraft>();
   const inFlight = useRef<Sending | null>(null);
-  const unsettled = inFlight.current != null && matchesSendingText(asMessage(text, notes, references), inFlight.current);
+  const unsettled = inFlight.current != null && matchesSendingText(asMessage(text, notes, references, images), inFlight.current);
   const draftRef = useRef<Draft>({ text, notes, references, images, videos });
   // A navigation renders before its layout cleanup. Keep the departing draft, not the arriving key's stale state.
   if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, unconfirmed, ...(unsettled ? { sending: inFlight.current! } : {}) };
@@ -745,9 +771,74 @@ export function Composer({
     updateDraft({ references: (current.references ?? []).map(replace), notes: current.notes.map(note => note.reference?.id === id ? { ...note, reference: replace(note.reference) } : note) });
   }, onError, () => attachedReferences(draftRef.current.references ?? [], draftRef.current.notes));
   const referencePending = () => referencePaste.isPending() || pickerPending.current || attachedReferences(draftRef.current.references ?? [], draftRef.current.notes).some(value => value.pending);
+  const syncNoteEditDomValue = (targetId?: string) => {
+    const input = noteEditInputRef.current;
+    const current = noteEditRef.current;
+    if (input && current.id && (targetId === undefined || current.id === targetId)) {
+      noteEditRef.current = { ...current, comment: input.value };
+    }
+  };
+  const resetNoteEdit = () => {
+    noteEditRef.current = EMPTY_NOTE_EDIT;
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+  };
+  const focusNoteEditEnd = () => {
+    const input = noteEditInputRef.current;
+    if (!input) return;
+    input.focus();
+    const len = input.value.length;
+    try {
+      input.setSelectionRange(len, len);
+    } catch {
+      // Ignore input types that do not support selection ranges.
+    }
+  };
+  const startNoteEdit = (targetId: string) => {
+    syncNoteEditDomValue();
+    const next = beginNoteEdit(draftRef.current.notes, noteEditRef.current, targetId);
+    noteEditRef.current = next.session;
+    noteEditComposingRef.current = false;
+    flushSync(() => {
+      if (next.changed) updateDraft({ notes: next.notes });
+      setEditingNoteId(next.session.id);
+      setEditingComment(next.session.comment);
+    });
+    focusNoteEditEnd();
+  };
+  const changeNoteEdit = (value: string) => {
+    if (noteEditRef.current.id) noteEditRef.current = { ...noteEditRef.current, comment: value };
+    setEditingComment(value);
+  };
+  const commitNoteEdit = (targetId?: string, durable = true) => {
+    syncNoteEditDomValue(targetId);
+    const next = commitNoteEditSession(draftRef.current.notes, noteEditRef.current, targetId);
+    if (next.session === noteEditRef.current) return;
+    noteEditRef.current = next.session;
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+    if (next.changed) updateDraft({ notes: next.notes }, durable);
+  };
+  const cancelNoteEdit = () => {
+    noteEditRef.current = cancelNoteEditSession(noteEditRef.current);
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+    ref.current?.focus();
+  };
+  const blurNoteEdit = (targetId: string) => {
+    if (noteEditRef.current.canceled) {
+      noteEditRef.current = EMPTY_NOTE_EDIT;
+      noteEditComposingRef.current = false;
+      return;
+    }
+    commitNoteEdit(targetId);
+  };
   useLayoutEffect(() => {
     setReferenceSignal(0); setReferenceQuery(''); setPickerPending(false);
-    setEditingNoteId(null); setNotePreview(null);
+    resetNoteEdit(); setNotePreview(null);
     referenceMention.current = null;
   }, [scope]);
   const chooseReference = (reference: ContextReference) => {
@@ -796,10 +887,20 @@ export function Composer({
     if (!note) return;
     const { nonce: _nonce, ...added } = note;
     const current = draftRef.current;
-    const dupImage = added.image && !added.comment.trim()
-      && current.notes.some((existing) => existing.image && !existing.comment.trim() && noteImageKey(existing.image) === noteImageKey(added.image!));
-    if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) onError(t('references.limit', 12));
-    else if (!dupImage && !current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
+    if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) {
+      added.pendingImages?.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      onError(t('references.limit', 12));
+    } else {
+      const merged = addNoteWithImages(current.notes, current.images, added, MAX_IMAGES, preparing);
+      merged.rejectedUrls.forEach((url) => URL.revokeObjectURL(url));
+      if (merged.droppedCount > 0) onError(t('composer.maxImagesDropped', MAX_IMAGES));
+      if (merged.addedNote) {
+        updateDraft({
+          notes: merged.notes,
+          ...(merged.images.length !== current.images.length ? { images: merged.images } : {}),
+        });
+      }
+    }
     onNoteConsumed?.(added.id);
     ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -910,11 +1011,13 @@ export function Composer({
 
   const takeDraft = (): string => {
     if (sendingRef.current) return '';
+    commitNoteEdit(undefined, false);
     const current = draftRef.current;
-    const message = asMessage(current.text, current.notes, current.references);
+    const message = asMessage(current.text, current.notes, current.references, current.images);
     referencePaste.invalidate();
     setReferenceSignal(0);
     // The box may be gone before it renders again; its last word on the draft must be the empty one.
+    resetNoteEdit();
     updateDraft({ text: '', notes: [], references: [] });
     return message;
   };
@@ -972,6 +1075,7 @@ export function Composer({
     setImages([]);
     setText('');
     setNotes([]);
+    resetNoteEdit();
     setReferences([]);
     setMentions([]);
     if (draftKey !== undefined) keepDraft(draftKey, draftRef.current.unconfirmed?.length
@@ -1054,7 +1158,7 @@ export function Composer({
     const ready = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
     const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (failed) onError(failed.reason instanceof Error ? failed.reason.message : t('composer.imageFailed'));
-    if (ready.length) setImages((prev) => [...prev, ...ready]);
+    if (ready.length) updateDraft({ images: [...draftRef.current.images, ...ready] }, false);
     ref.current?.focus();
   };
 
@@ -1113,11 +1217,9 @@ export function Composer({
   };
 
   const removeImage = (id: string) => {
-    setImages((prev) => {
-      const gone = prev.find((img) => img.id === id);
-      if (gone) URL.revokeObjectURL(gone.previewUrl);
-      return prev.filter((img) => img.id !== id);
-    });
+    const next = removeDraftImage(draftRef.current.notes, draftRef.current.images, id);
+    if (next.removed) URL.revokeObjectURL(next.removed.previewUrl);
+    updateDraft({ images: next.images, notes: next.notes });
   };
 
   const choose = (row: Selectable) => {
@@ -1333,6 +1435,7 @@ export function Composer({
     // A real send wins over any stale optimize preview / error / fill-undo chip: cancel the model
     // call and clear every optimize surface so a late reply can never touch the sent draft.
     optimize.dismiss();
+    commitNoteEdit(undefined, false);
     const sent: Draft = {
       text: draftRef.current.text,
       notes: [...draftRef.current.notes],
@@ -1343,7 +1446,7 @@ export function Composer({
     };
     const attached = attachedReferences(sent.references ?? [], sent.notes).map(value => value.id);
     if (attached.length > 12) return onError(t('references.limit', 12));
-    const message = asMessage(sent.text, sent.notes, sent.references);
+    const message = asMessage(sent.text, sent.notes, sent.references, sent.images);
     const previous = inFlight.current?.text === message ? inFlight.current.delivery : undefined;
     if (previous && previous.scope !== delivery?.scope) return onError(t('composer.sendScopeChanged'));
     const identity = previous ?? (delivery?.scope ? {
@@ -1376,6 +1479,7 @@ export function Composer({
     }
     setText('');
     setNotes([]);
+    resetNoteEdit();
     setReferences([]);
     setMentions([]);
     setImages([]);
@@ -1908,15 +2012,15 @@ export function Composer({
               {notes.map((n, i) => {
                 const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
                 const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+                const boundImages = (n.attachedImageIds ?? [])
+                  .map((imgId) => {
+                    const idx = images.findIndex((img) => img.id === imgId);
+                    return idx >= 0 ? { image: images[idx]!, index: idx + 1 } : null;
+                  })
+                  .filter((entry): entry is { image: PreparedImage; index: number } => entry !== null);
                 const editing = editingNoteId === n.id;
-                const commitComment = () => {
-                  const trimmed = editingComment.trim();
-                  setEditingNoteId(null);
-                  if (trimmed === n.comment) return;
-                  updateDraft({ notes: draftRef.current.notes.map((value) => (value.id === n.id ? { ...value, comment: trimmed } : value)) });
-                };
                 return (
-                <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
+                <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}${editing ? ' editing' : ''}`}>
                   <span className="note-num">{i + 1}</span>
                   {n.image && (
                     <NoteImageThumb
@@ -1926,30 +2030,44 @@ export function Composer({
                       onOpen={(url, name) => setNotePreview({ noteId: n.id, url, name })}
                     />
                   )}
-                  <span className="note-body">
+                  <span
+                    className={`note-body${editing ? ' editing' : ''}`}
+                    onMouseDown={(e) => {
+                      if (!editing) e.preventDefault();
+                    }}
+                    onClick={() => {
+                      if (!editing) startNoteEdit(n.id);
+                    }}
+                  >
                     {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
                     <span className="note-quote" title={n.quote || imgLabel}>
                       {n.quote || imgLabel}
                     </span>
                     {editing ? (
                       <input
-                        autoFocus
+                        ref={noteEditInputRef}
                         type="text"
                         className="note-edit-input"
                         value={editingComment}
                         placeholder={t('composer.noteCommentPlaceholder')}
                         aria-label={t('composer.editNoteComment')}
-                        onChange={(e) => setEditingComment(e.target.value)}
-                        onBlur={commitComment}
+                        onChange={(e) => changeNoteEdit(e.target.value)}
+                        onCompositionStart={() => { noteEditComposingRef.current = true; }}
+                        onCompositionEnd={(e) => {
+                          noteEditComposingRef.current = false;
+                          changeNoteEdit(e.currentTarget.value);
+                        }}
+                        onBlur={() => blurNoteEdit(n.id)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !isImeComposing(e)) {
+                          const action = classifyNoteEditKey(e, noteEditComposingRef.current);
+                          if (action === 'commit') {
                             e.preventDefault();
-                            commitComment();
+                            commitNoteEdit(n.id);
                             ref.current?.focus();
-                          } else if (e.key === 'Escape') {
+                          } else if (action === 'cancel') {
                             e.preventDefault();
-                            setEditingNoteId(null);
-                            ref.current?.focus();
+                            e.stopPropagation();
+                            cancelNoteEdit();
                           }
                         }}
                       />
@@ -1957,7 +2075,24 @@ export function Composer({
                       n.comment && <span className="note-comment">{n.comment}</span>
                     )}
                   </span>
-                  {n.image && (
+                  {boundImages.length > 0 && (
+                    <button
+                      type="button"
+                      className="note-attached-chip with-thumbs"
+                      aria-label={t('composer.noteAttachedLabel', boundImages.length)}
+                      title={t('files.preview')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setPreview(boundImages[0]!.image)}
+                    >
+                      <span className="note-attached-thumbs">
+                        {boundImages.slice(0, 3).map((entry) => (
+                          <img key={entry.image.id} src={entry.image.previewUrl} alt="" draggable={false} />
+                        ))}
+                      </span>
+                      <span>{t('composer.noteAttached', boundImages.length)}</span>
+                    </button>
+                  )}
+                  <span className="note-actions">
                     <button
                       type="button"
                       className="note-edit-btn"
@@ -1966,29 +2101,32 @@ export function Composer({
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         if (editing) {
-                          commitComment();
+                          commitNoteEdit(n.id);
+                          ref.current?.focus();
                         } else {
-                          setEditingNoteId(n.id);
-                          setEditingComment(n.comment);
+                          startNoteEdit(n.id);
                         }
                       }}
                     >
                       <IconEdit size={13} />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="quote-remove"
-                    aria-label={t('composer.removeNote', i + 1)}
-                    title={t('composer.removeNoteTitle')}
-                    onClick={() => {
-                      if (editingNoteId === n.id) setEditingNoteId(null);
-                      if (notePreview?.noteId === n.id) setNotePreview(null);
-                      updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) });
-                    }}
-                  >
-                    <IconClose size={13} />
-                  </button>
+                    <button
+                      type="button"
+                      className="quote-remove"
+                      aria-label={t('composer.removeNote', i + 1)}
+                      title={t('composer.removeNoteTitle')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (noteEditRef.current.id === n.id) resetNoteEdit();
+                        if (notePreview?.noteId === n.id) setNotePreview(null);
+                        const next = removeDraftNote(draftRef.current.notes, draftRef.current.images, n.id);
+                        next.removedImages.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+                        updateDraft({ notes: next.notes, images: next.images });
+                      }}
+                    >
+                      <IconClose size={13} />
+                    </button>
+                  </span>
                 </div>
                 );
               })}

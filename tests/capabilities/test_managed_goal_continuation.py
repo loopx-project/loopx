@@ -2596,6 +2596,10 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
             "seen_runs": list(status["goals"][0]["runs"]),
         }
 
+    # Load the launch caller before patching its imports. Otherwise a cold
+    # worker retains the test doubles for every subsequent real admission.
+    from loopx.cli_commands import turn_decision
+
     monkeypatch.setattr(status_mod, "collect_status", fake_collect_status)
     monkeypatch.setattr(quota_context_mod, "live_admission_inputs", fake_live_admission_inputs)
     monkeypatch.setattr(live_decision_mod, "build_live_quota_should_run_decision", fake_build_decision)
@@ -2633,6 +2637,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     assert first is not None and first["seen_runs"] == ["todo-1"]
     assert second is not None and second["seen_runs"] == ["todo-2"]
     assert observed_statuses[0] is not observed_statuses[1]
+    assert turn_decision.live_admission_inputs is not fake_live_admission_inputs
 
 
 def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypatch) -> None:
