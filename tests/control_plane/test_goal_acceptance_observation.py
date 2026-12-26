@@ -1070,3 +1070,128 @@ def test_lifecycle_projection_delivery_outcome_enum_and_string_parity():
     assert enum_payload == str_payload
     for member, projected in zip(DeliveryOutcome, enum_payload["run_history"]["goals"], strict=True):
         assert projected["artifact_lifecycle"]["lifecycle_phase"] == expected_phase[member]
+
+
+def test_whole_tree_python_whitespace_and_stalled_selection_parity():
+    from loopx.control_plane.goals.artifact_lifecycle import (
+        attach_goal_artifact_lifecycle_projections,
+        build_goal_artifact_lifecycle_projection,
+    )
+
+    # 1. BOM (U+FEFF) prefix must NOT strip as whitespace in Python str.strip();
+    #    NEL (U+0085) and ASCII separators (U+001C..U+001F) MUST strip.
+    bom_outcome = build_goal_artifact_lifecycle_projection(
+        goal_id="g-bom-outcome",
+        goal={"status": "active"},
+        user_todo_summary={"gate_open_items": []},
+        agent_todo_summary={"open_count": 1},
+        run_history={"latest_runs": [{"run_id": "r1", "delivery_outcome": "\ufeffprimary_goal_outcome"}]},
+    )
+    assert bom_outcome["milestones"] == []
+    assert bom_outcome["lifecycle_phase"] == "qualifying"
+
+    for ws in ("\u0085", "\u001c", "\u001d", "\u001e", "\u001f"):
+        ws_outcome = build_goal_artifact_lifecycle_projection(
+            goal_id="g-ws-outcome",
+            goal={"status": "active"},
+            user_todo_summary={"gate_open_items": []},
+            agent_todo_summary={"open_count": 1},
+            run_history={"latest_runs": [{"run_id": "r1", "delivery_outcome": f"{ws}primary_goal_outcome{ws}"}]},
+        )
+        assert len(ws_outcome["milestones"]) == 1
+        assert ws_outcome["milestones"][0]["id"] == "primary_goal_outcome"
+        assert ws_outcome["milestones"][0]["reached"] is True
+        assert ws_outcome["milestones"][0]["reached_evidence_refs"] == ["r1"]
+
+    # 2. Terminal goal status: U+FEFF-prefixed "closed" stays qualifying; U+0085/U+001F close.
+    bom_closed = build_goal_artifact_lifecycle_projection(
+        goal_id="g-bom-closed",
+        goal={"status": "\ufeffclosed"},
+        user_todo_summary={"gate_open_items": []},
+        agent_todo_summary={"open_count": 1},
+        run_history={"latest_runs": []},
+    )
+    assert bom_closed["lifecycle_phase"] == "qualifying"
+
+    for ws in ("\u0085", "\u001f"):
+        ws_closed = build_goal_artifact_lifecycle_projection(
+            goal_id="g-ws-closed",
+            goal={"status": f"{ws}closed{ws}"},
+            user_todo_summary={"gate_open_items": []},
+            agent_todo_summary={"open_count": 1},
+            run_history={"latest_runs": []},
+        )
+        assert ws_closed["lifecycle_phase"] == "closed"
+
+    # 3. Single vs batch facade parity across all whitespace edge cases.
+    cases = [
+        ("g-bom-outcome", "active", [{"run_id": "r1", "delivery_outcome": "\ufeffprimary_goal_outcome"}]),
+        ("g-nel-outcome", "active", [{"run_id": "r1", "delivery_outcome": "\u0085primary_goal_outcome"}]),
+        ("g-bom-closed", "\ufeffclosed", []),
+        ("g-nel-closed", "\u0085closed", []),
+    ]
+    payload = {
+        "run_history": {"goals": [{"id": gid, "latest_runs": []} for gid, _, _ in cases]},
+        "attention_queue": {
+            "items": [
+                {"goal_id": gid, "agent_todos": {"open_count": 1}, "user_todos": {"gate_open_items": []}}
+                for gid, _, _ in cases
+            ]
+        },
+    }
+    history = {
+        "goals": [{"id": gid, "status": st, "latest_runs": runs} for gid, st, runs in cases]
+    }
+    attach_goal_artifact_lifecycle_projections(payload, history=history)
+    for (gid, st, runs), projected in zip(cases, payload["run_history"]["goals"], strict=True):
+        expected = build_goal_artifact_lifecycle_projection(
+            goal_id=gid,
+            goal={"status": st},
+            user_todo_summary={"gate_open_items": []},
+            agent_todo_summary={"open_count": 1},
+            run_history={"latest_runs": runs},
+        )
+        assert projected["artifact_lifecycle"] == expected
+
+    # 4. Acceptance observation stalled_l4_branching: U+FEFF vs U+0085 vs padded selected_metric_id
+    #    plus exact :g round-half-to-even midpoint formatting through the Python facade.
+    def _stalled_obs(selected_id: str, row_id: str, window_minutes: float = 10.03125) -> dict:
+        return build_goal_acceptance_observation(
+            {"id": "g-stalled", "latest_runs": []},
+            {
+                "goal_id": "g-stalled",
+                "goal_acceptance_contract": {
+                    "acceptance_tree": {
+                        "turn_guidance": {
+                            "kind": "stalled_l4_branching",
+                            "selected_metric_id": selected_id,
+                            "recommended_action": "retain_verified_checkpoint_budget_exhausted",
+                            "stalled_metrics": [
+                                {
+                                    "id": row_id,
+                                    "best_candidate_ref": "cand-1",
+                                    "budget_feasibility": {
+                                        "status": "deadline_infeasible",
+                                        "recommended_action": "retain_verified_checkpoint_budget_exhausted",
+                                        "remaining_work_window_minutes": window_minutes,
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                },
+            },
+        )
+
+    bom_stalled = _stalled_obs("\ufeff", "\ufeff", 10.03125)
+    assert bom_stalled["acceptance_gaps"][0]["reason_code"] == "l4_branching_budget_infeasible"
+    assert "10.0312m" in bom_stalled["acceptance_gaps"][0]["resolution_hint"]
+
+    midpoint_100 = _stalled_obs("m1", "m1", 100.0625)
+    assert "100.062m" in midpoint_100["acceptance_gaps"][0]["resolution_hint"]
+
+    nel_stalled = _stalled_obs("\u0085", "\u0085")
+    assert nel_stalled["acceptance_gaps"][0]["reason_code"] == "stalled_metric_selection_unavailable"
+
+    padded_stalled = _stalled_obs(" m1 ", "m1")
+    assert padded_stalled["acceptance_gaps"][0]["reason_code"] == "stalled_metric_selection_unavailable"

@@ -13,6 +13,7 @@ import {
   GOAL_ACCEPTANCE_OBSERVATION_SCHEMA_VERSION,
   OBSERVATION_LIMIT,
   projectGoalAcceptanceObservation,
+  selectStalledMetric,
 } from "../../loopx/control_plane/goals/acceptance_observation_policy.ts";
 import {
   evaluateGoalArtifactLifecyclePolicy,
@@ -749,5 +750,114 @@ test("both policy RPC handlers support O(1) project_batch and fail closed on inv
         goal: { goal_id: "missing-obs" },
       }),
     /acceptance_facts or precomputed_observation/,
+  );
+});
+
+test("whole-tree Python whitespace parity: U+FEFF is content while U+0085 and U+001C..U+001F strip", () => {
+  // 1. Artifact lifecycle delivery_outcome: U+FEFF prefix must NOT create a milestone;
+  //    U+0085 (NEL) and U+001C..U+001F (Python whitespace) MUST strip identically to str.strip().
+  const bomOutcome = projectGoalArtifactLifecycle({
+    goal_id: "g-bom-outcome",
+    goal_status: "active",
+    agent_open_count: 1,
+    agent_id: null,
+    milestone_runs: [
+      { delivery_outcome: "\ufeffprimary_goal_outcome", evidence_ref: "r1" },
+    ],
+    explicit_acceptance_gaps: null,
+    work_lane: null,
+    work_next_action: null,
+    work_must_attempt: false,
+    acceptance_facts: baseAcceptanceFacts({ goal_id: "g-bom-outcome" }),
+  });
+  assert.deepEqual(bomOutcome.milestones, []);
+  assert.equal(bomOutcome.lifecycle_phase, PHASE_QUALIFYING);
+
+  for (const ws of ["\u0085", "\u001c", "\u001d", "\u001e", "\u001f"]) {
+    const pyWsOutcome = projectGoalArtifactLifecycle({
+      goal_id: "g-pyws-outcome",
+      goal_status: "active",
+      agent_open_count: 1,
+      agent_id: null,
+      milestone_runs: [
+        { delivery_outcome: `${ws}primary_goal_outcome${ws}`, evidence_ref: "r1" },
+      ],
+      explicit_acceptance_gaps: null,
+      work_lane: null,
+      work_next_action: null,
+      work_must_attempt: false,
+      acceptance_facts: baseAcceptanceFacts({ goal_id: "g-pyws-outcome" }),
+    });
+    assert.equal((pyWsOutcome.milestones as Array<Record<string, unknown>>).length, 1);
+    assert.equal(
+      (pyWsOutcome.milestones as Array<Record<string, unknown>>)[0].reached,
+      true,
+    );
+    assert.deepEqual(
+      (pyWsOutcome.milestones as Array<Record<string, unknown>>)[0].reached_evidence_refs,
+      ["r1"],
+    );
+  }
+
+  // 2. Artifact lifecycle goal_status: U+FEFF-prefixed "closed" stays qualifying;
+  //    U+0085 and U+001F-prefixed "closed" become PHASE_CLOSED.
+  const bomClosed = projectGoalArtifactLifecycle({
+    goal_id: "g-bom-closed",
+    goal_status: "\ufeffclosed",
+    agent_open_count: 1,
+    agent_id: null,
+    milestone_runs: [],
+    explicit_acceptance_gaps: null,
+    work_lane: null,
+    work_next_action: null,
+    work_must_attempt: false,
+    acceptance_facts: baseAcceptanceFacts({ goal_id: "g-bom-closed" }),
+  });
+  assert.equal(bomClosed.lifecycle_phase, PHASE_QUALIFYING);
+
+  for (const ws of ["\u0085", "\u001f"]) {
+    const pyWsClosed = projectGoalArtifactLifecycle({
+      goal_id: "g-pyws-closed",
+      goal_status: `${ws}closed${ws}`,
+      agent_open_count: 1,
+      agent_id: null,
+      milestone_runs: [],
+      explicit_acceptance_gaps: null,
+      work_lane: null,
+      work_next_action: null,
+      work_must_attempt: false,
+      acceptance_facts: baseAcceptanceFacts({ goal_id: "g-pyws-closed" }),
+    });
+    assert.equal(pyWsClosed.lifecycle_phase, PHASE_CLOSED);
+  }
+
+  // 3. Acceptance observation selectStalledMetric: U+FEFF is non-blank content,
+  //    U+0085 / U+001C are blank (fail closed), and padded IDs do not match unpadded rows.
+  const action = "retain_verified_checkpoint_budget_exhausted";
+  const bomMetric = selectStalledMetric({
+    selected_metric_id: "\ufeff",
+    recommended_action: action,
+    stalled_metrics: [{ id: "\ufeff", budget_feasibility: { recommended_action: action } }],
+  });
+  assert.ok(bomMetric !== null);
+  assert.equal(bomMetric.action, action);
+
+  for (const ws of ["\u0085", "\u001c"]) {
+    assert.equal(
+      selectStalledMetric({
+        selected_metric_id: ws,
+        recommended_action: action,
+        stalled_metrics: [{ id: ws, budget_feasibility: { recommended_action: action } }],
+      }),
+      null,
+    );
+  }
+  assert.equal(
+    selectStalledMetric({
+      selected_metric_id: " metric-1 ",
+      recommended_action: action,
+      stalled_metrics: [{ id: "metric-1", budget_feasibility: { recommended_action: action } }],
+    }),
+    null,
   );
 });

@@ -11,6 +11,7 @@
 
 import {
   compactPythonWhitespace,
+  hasPythonNonWhitespaceText,
   isPythonWhitespaceCode,
 } from "../coordination/python_whitespace.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
@@ -213,7 +214,7 @@ export function selectStalledMetric(
   let action: unknown = guidance.recommended_action;
   if (Object.prototype.hasOwnProperty.call(guidance, "selected_metric_id")) {
     const selected = guidance.selected_metric_id;
-    if (typeof selected !== "string" || !selected.trim()) {
+    if (typeof selected !== "string" || !hasPythonNonWhitespaceText(selected)) {
       return null;
     }
     rows = rows.filter((row) => row.id === selected);

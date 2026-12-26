@@ -97,9 +97,11 @@ def _prepare_turn_guidance_facts(
         "kind": g_kind if isinstance(g_kind, str) else None,
         "recommended_action": _text(guidance.get("recommended_action")),
     }
-    # Preserve key presence vs omission so null/blank selected_metric_id fails closed.
+    # Preserve key presence vs omission and exact raw string identity for matching
+    # (selected_metric_id / row.id are never rendered into output text).
     if "selected_metric_id" in guidance:
-        facts["selected_metric_id"] = _text(guidance.get("selected_metric_id"))
+        raw_selected = guidance.get("selected_metric_id")
+        facts["selected_metric_id"] = raw_selected if isinstance(raw_selected, str) else None
     if g_kind == "blocked_m1_prerequisite":
         fg_ids = ", ".join(str(g.get("id")) for g in _rows(guidance.get("failing_gates")) if g.get("id"))
         facts["failing_gate_ids_text"], facts["failing_gate_ids_unsafe"] = _safe_template_fragment(fg_ids or None)
@@ -107,7 +109,15 @@ def _prepare_turn_guidance_facts(
         nm = _rows(guidance.get("noise_limited_metrics"))
         facts["first_noise_probe_candidate_ref"] = _text((nm[0] if nm else {}).get("probe_candidate_ref"))
     elif g_kind == "stalled_l4_branching":
-        facts["stalled_metrics"] = [_sanitize_public(row) for row in _rows(guidance.get("stalled_metrics"))]
+        sanitized_rows: list[dict[str, Any]] = []
+        for row in _rows(guidance.get("stalled_metrics")):
+            sanitized = _sanitize_public(row)
+            if isinstance(sanitized, dict):
+                raw_id = row.get("id")
+                if isinstance(raw_id, str):
+                    sanitized["id"] = raw_id
+                sanitized_rows.append(sanitized)
+        facts["stalled_metrics"] = sanitized_rows
     elif g_kind == "awaiting_owner_gate":
         pog = _dict(guidance.get("pending_owner_gate"))
         raw_gate_id = pog.get("gate_id")

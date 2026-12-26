@@ -7,6 +7,7 @@
  * acceptance-observation or delivery-outcome policy.
  */
 
+import { stripPythonWhitespace } from "../coordination/python_whitespace.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   requireJsonObject,
@@ -97,12 +98,12 @@ function isPythonTruthy(value: unknown): boolean {
 
 function isClosedGoalStatus(status: unknown): boolean {
   if (typeof status !== "string") return false;
-  return TERMINAL_GOAL_STATUSES.has(status.trim().toLowerCase());
+  return TERMINAL_GOAL_STATUSES.has(stripPythonWhitespace(status).toLowerCase());
 }
 
 function normalizeDeliveryOutcome(value: unknown): DeliveryOutcome | null {
   if (typeof value !== "string") return null;
-  const trimmed = value.trim();
+  const trimmed = stripPythonWhitespace(value);
   if (!trimmed) return null;
   return (DELIVERY_OUTCOMES as readonly string[]).includes(trimmed)
     ? (trimmed as DeliveryOutcome)
