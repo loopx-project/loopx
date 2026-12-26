@@ -6,8 +6,8 @@ This optional exercise shows the underlying work state. Run it only when you
 want to inspect the CLI directly. Use the assistant quickstart for ordinary setup.
 
 Create a disposable Goal, check one release note, and read the result back
-from a new CLI process. The example uses a POSIX shell, LoopX 2.3.0, a
-supported Node runtime (22.22.3 or later on the Node 22 line), and `jq`.
+from a new CLI process. The example uses a POSIX shell, LoopX 2.4.5, Node.js
+24.21.0 or later (Node 24 LTS), and `jq`.
 Start with the [installation guide](../../../guides/getting-started.md) if
 `loopx` is missing.
 

@@ -29,7 +29,7 @@ assistant and reopen it. If
 the host cannot activate continuation, ask the assistant to explain the
 missing step before relying on it to resume.
 
-These steps use the entries packaged in [LoopX 2.3.0](https://github.com/loopx-project/loopx/releases/tag/v2.3.0).
+These steps use the entries packaged in [LoopX 2.4.5](https://github.com/loopx-project/loopx/releases/tag/v2.4.5) (requires Node.js 24.21.0 or later; see the [installation guide](../../../guides/installing-loopx.md)).
 For other hosts, see [which entry and continuation each host supports](../../../guides/newcomer-command-path.md#choose-the-loop-driver).
 If you need a project with known failures, use the
 [bug-fixing practice project](../../../guides/first-bugfix-loop.md).
