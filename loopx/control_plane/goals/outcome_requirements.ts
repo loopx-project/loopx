@@ -616,13 +616,15 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
       const ownResult = (receipt?.results as JsonObject[] | undefined)?.find(result => result.criterion_id === r.id);
       const passed = acceptance.status === "accepted" || acceptance.status === "failed" && receipt?.todo_id === null
         && receipt.contract_revision === acceptance.revision && receipt.contract_digest === acceptance.digest && ownResult?.passed === true;
+      // A passing result still needs fresh evidence. Its sibling's failure
+      // cannot turn a missing or stale observation into a failed check.
       const checked = current && criterion && covered && passed && (!oracle || oracle.state === "current");
       const review = o.review?.items.find(item => item.id === r.id) ?? r.agent_review as (ReviewItem & {basis_current?: boolean}) | undefined;
       const reviewCurrent = current && ((review as (ReviewItem & {basis_current?: boolean}) | undefined)?.basis_current ?? o.review_basis_current ?? false);
       const configured = criteria.some(c => c.id === r.id);
       return {...r, ...(review ? {agent_review: {...review, basis_current: reviewCurrent, independently_verified: false}} : {}),
         planning_satisfied: !!checked || (!configured && reviewCurrent && review?.conclusion === "met"),
-        status: checked ? "accepted" : current && criterion && covered && acceptance.status !== "accepted" ? acceptance.status : "unverified"};
+        status: checked ? "accepted" : current && criterion && covered && !passed ? acceptance.status : "unverified"};
     }),
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {
