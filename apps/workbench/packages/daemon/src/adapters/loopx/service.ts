@@ -1447,6 +1447,28 @@ export class LoopxService implements LoopxHooks {
     } catch (err) { return this.fail(err); }
   }
 
+  /** Idempotently retry recording an existing Goal-bound Workbench thread into Core's registry. */
+  async rebindThread(input: unknown) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new HttpError(400, 'Expected a request object');
+    }
+    const threadId = asText((input as Record<string, unknown>).threadId, 'threadId', 200);
+    const manager = this.manager;
+    if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
+    this.requireLocalOwner(threadId);
+    if (typeof manager.threadView === 'function') manager.threadView(threadId);
+    const binding = this.bindings.get(threadId);
+    if (!binding || binding.goalMissing) {
+      throw new HttpError(404, 'Thread is not bound to an active Goal', { code: 'goal_binding_missing' });
+    }
+    const agentId = binding.managedAgentId || binding.goalAgentId;
+    if (!agentId) {
+      throw new HttpError(409, 'Thread has no Goal agent identity to bind', { code: 'goal_agent_missing' });
+    }
+    const coreBinding = await recordWorkbenchThreadBinding(this.cli, binding.goalId, threadId, agentId);
+    return { threadId, goalId: binding.goalId, coreBinding };
+  }
+
   /**
    * S4 single-owner handoff: attach an existing Workbench thread (preserving its ID, transcript,
    * and worktree) to an existing active Core Goal while enforcing the full `join()` boundary invariants:
@@ -2152,6 +2174,7 @@ export class LoopxService implements LoopxHooks {
       return true;
     }
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
+    if (path === '/api/loopx/launch/rebind' && method === 'POST') { send(res, 200, await this.rebindThread(await body(req, 4096))); return true; }
     const inline = /^\/api\/loopx\/goals\/([^/]+)\/(inline-turns|gates\/([^/]+)\/resolve)$/.exec(path);
     if (inline) {
       if (!this.manager) throw new HttpError(503, 'LoopX adapter unavailable');

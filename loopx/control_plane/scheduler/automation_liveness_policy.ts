@@ -5,6 +5,7 @@ import {
 } from "../agents/agent_scope_frontier.generated.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {schedulerQuotaContext, SCHEDULER_QUOTA_GUIDANCE} from "../quota/turn_envelope.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 
 export const AUTOMATION_LIVENESS_REQUEST_SCHEMA =
@@ -39,17 +40,8 @@ function pyStrOrEmpty(value: unknown): string {
 }
 
 export function buildAutomationLiveness(payload: JsonObject): JsonObject {
-  const heartbeatRecommendation = isRecord(payload.heartbeat_recommendation)
-    ? payload.heartbeat_recommendation
-    : {};
-  const executionObligation = isRecord(payload.execution_obligation)
-    ? payload.execution_obligation
-    : {};
+  const {recommended_mode: recommendedMode, must_attempt_work} = schedulerQuotaContext(payload);
   const effectiveAction = pyStrOrEmpty(payload.effective_action);
-  const recommendedMode = pyStrOrEmpty(
-    heartbeatRecommendation.recommended_mode,
-  );
-  const mustAttemptWork = pyTruthy(executionObligation.must_attempt_work);
 
   const base: JsonObject = {
     schema_version: AUTOMATION_LIVENESS_OUTPUT_SCHEMA,
@@ -227,15 +219,13 @@ export function buildAutomationLiveness(payload: JsonObject): JsonObject {
     };
   }
   if (
-    mustAttemptWork ||
+    pyTruthy(must_attempt_work) ||
     recommendedMode === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
   ) {
     return {
       ...base,
       automation_action: "execute_bounded_work",
-      reason:
-        "execution_obligation requires a bounded progress or replan segment " +
-        "before another quiet no-op",
+      reason: SCHEDULER_QUOTA_GUIDANCE.boundedWork,
       spend_policy: "spend once only after validation and durable writeback",
     };
   }
@@ -254,9 +244,7 @@ export function buildAutomationLiveness(payload: JsonObject): JsonObject {
     automation_action: "keep_active",
     reason:
       "heartbeat liveness should be preserved unless the repair path is stuck",
-    spend_policy:
-      "follow heartbeat_recommendation; spend only after validated delivery or " +
-      "safe-bypass writeback",
+    spend_policy: SCHEDULER_QUOTA_GUIDANCE.fallbackSpend,
   };
 }
 
