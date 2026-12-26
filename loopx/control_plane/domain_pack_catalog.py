@@ -3,19 +3,18 @@
 All standard-pack definitions, manifest validation, canonical digesting, and
 BYOC zero-egress qualification rules remain owned by TypeScript
 (`loopx/control_plane/domain_pack/standard_packs.ts` and `manifest.ts`).
-This module only handles Node subprocess transport and fail-closed local
-regular-file I/O for the `loopx domain-pack` CLI.
+This module routes catalog/scaffold calls over the persistent `effect_runtime`
+bridge and enforces fail-closed local regular-file I/O for `loopx domain-pack`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import inspect
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
-import subprocess
 from typing import Any
 
 from loopx.control_plane.domain_pack_manifest import (
@@ -23,56 +22,35 @@ from loopx.control_plane.domain_pack_manifest import (
     qualify_domain_pack_execution,
     validate_domain_pack_manifest,
 )
-
-MAX_DOMAIN_PACK_MANIFEST_BYTES = 262_144
-
-_TS_STANDARD_PACKS_MODULE = (
-    Path(__file__).resolve().parent / "domain_pack" / "standard_packs.ts"
+from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.runtime.effect_client_errors import (
+    EffectRuntimeHostPermissionError,
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
 )
 
-
-def _resolve_node_binary() -> str:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        raise DomainPackManifestTransportError(
-            "node executable is required to invoke loopx/control_plane/domain_pack/standard_packs.ts"
-        )
-    return node_bin
+MAX_DOMAIN_PACK_MANIFEST_BYTES = 262_144
+_OS_ROOT_SYMLINK_ALIASES = frozenset({"/tmp", "/var", "/etc"})
 
 
-def _invoke_ts_standard_packs(action: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-    node_bin = _resolve_node_binary()
-    proc = subprocess.run(
-        [
-            node_bin,
-            "--no-warnings",
-            "--experimental-strip-types",
-            str(_TS_STANDARD_PACKS_MODULE),
-            "--action",
-            action,
-        ],
-        input=json.dumps(payload, separators=(",", ":")),
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}"
-        raise DomainPackManifestTransportError(
-            f"StandardLoopPacks TS bridge failed ({action}): {detail}"
-        )
+def _invoke_standard_packs_runtime(
+    action: str,
+    payload: Mapping[str, object],
+) -> dict[str, Any]:
+    method = f"domain_pack.standard_packs.{action}"
     try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        result = effect_runtime_result(method, payload)
+    except EffectRuntimeHostPermissionError:
+        raise
+    except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         raise DomainPackManifestTransportError(
-            f"StandardLoopPacks TS bridge returned invalid JSON ({action}): {exc}"
+            f"StandardLoopPacks TS runtime bridge failed ({method}): {exc}"
         ) from exc
-    if not isinstance(parsed, dict):
+    if not isinstance(result, dict):
         raise DomainPackManifestTransportError(
-            f"StandardLoopPacks TS bridge returned non-object JSON ({action})"
+            f"StandardLoopPacks TS runtime bridge returned non-object JSON ({method})"
         )
-    return parsed
+    return result
 
 
 def load_domain_pack_manifest_file(
@@ -142,26 +120,31 @@ def _write_new_regular_file(path: Path, content: str) -> None:
 
 
 def _ensure_safe_target_directory(target_dir: Path) -> None:
-    """Reject symlinked target directories or non-directory paths fail-closed."""
-    if target_dir.is_symlink():
+    """Reject symlinked target directories, symlinked parents, or non-directory paths fail-closed."""
+    abs_target = Path(os.path.abspath(target_dir))
+    if abs_target.is_symlink():
         raise ValueError("destination must not be a symlink")
-    if target_dir.exists() and not target_dir.is_dir():
+    if abs_target.exists() and not abs_target.is_dir():
         raise ValueError("destination exists and is not a directory")
-    for ancestor in target_dir.parents:
-        if ancestor.is_symlink():
-            # Existing OS paths like /var -> /private/var on macOS are normal;
-            # only stop when a direct non-existent child is reached.
+    for ancestor in abs_target.parents:
+        if ancestor == ancestor.parent:
             break
+        if ancestor.is_symlink():
+            if len(ancestor.parts) == 2 and ancestor.as_posix() in _OS_ROOT_SYMLINK_ALIASES:
+                continue
+            raise ValueError("destination parent must not traverse a symlink")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError("destination parent exists and is not a directory")
 
 
 def list_standard_loop_packs() -> dict[str, Any]:
     """Return the validated catalog of neutral Standard Loop Packs from TypeScript."""
-    return _invoke_ts_standard_packs("list", {})
+    return _invoke_standard_packs_runtime("list", {})
 
 
 def show_standard_loop_pack(slug: str) -> dict[str, Any]:
     """Return one validated Standard Loop Pack entry from TypeScript."""
-    return _invoke_ts_standard_packs("show", {"slug": slug})
+    return _invoke_standard_packs_runtime("show", {"slug": slug})
 
 
 def scaffold_standard_loop_pack(
@@ -174,7 +157,7 @@ def scaffold_standard_loop_pack(
     execute: bool = False,
 ) -> dict[str, Any]:
     """Preview (default) or materialize a neutral Standard Loop Pack starter."""
-    plan = _invoke_ts_standard_packs(
+    plan = _invoke_standard_packs_runtime(
         "scaffold",
         {
             "template": template,
@@ -267,6 +250,7 @@ def qualify_domain_pack_manifest_file(
     path: Path,
     *,
     available_capabilities: Sequence[str] | None = None,
+    registered_capabilities: Sequence[Mapping[str, Any]] | None = None,
     offline_preview: bool = False,
 ) -> dict[str, Any]:
     """Qualify a manifest file via TypeScript manifest.ts (live probe by default)."""
@@ -281,6 +265,13 @@ def qualify_domain_pack_manifest_file(
                 if isinstance(cap, Mapping) and isinstance(cap.get("capability_id"), str)
             ]
 
+    extra_kwargs: dict[str, Any] = {}
+    if (
+        registered_capabilities is not None
+        and "registered_capabilities" in inspect.signature(qualify_domain_pack_execution).parameters
+    ):
+        extra_kwargs["registered_capabilities"] = registered_capabilities
+
     if offline_preview:
         receipt = qualify_domain_pack_execution(
             raw_manifest,
@@ -292,6 +283,7 @@ def qualify_domain_pack_manifest_file(
             },
             mounted_verify_tree_packs=[],
             available_capabilities=resolved_capabilities,
+            **extra_kwargs,
         )
         observation_mode = "synthetic_offline_preview"
     else:
@@ -299,6 +291,7 @@ def qualify_domain_pack_manifest_file(
             raw_manifest,
             mounted_verify_tree_packs=[],
             available_capabilities=resolved_capabilities,
+            **extra_kwargs,
         )
         observation_mode = "live_host_probe"
 

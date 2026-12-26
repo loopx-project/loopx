@@ -296,3 +296,67 @@ def test_cli_domain_pack_init_rejects_symlink_destination(tmp_path: Path, slug: 
     payload = json.loads(res.stdout)
     assert payload["ok"] is False
     assert "symlink" in payload["error"].lower()
+
+
+def test_cli_domain_pack_init_rejects_symlinked_parent_directory(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent)
+    nested_dest = link_parent / "nested-pack"
+
+    res = _run_loopx(
+        "domain-pack",
+        "init",
+        "issue-fix",
+        "--destination",
+        str(nested_dest),
+        "--execute",
+        "--format",
+        "json",
+    )
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is False
+    assert "symlink" in payload["error"].lower()
+    assert not (real_parent / "nested-pack").exists()
+
+
+def test_domain_pack_catalog_uses_persistent_effect_runtime_without_cold_subprocesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import domain_pack_catalog as catalog_adapter
+    from loopx.control_plane.domain_pack_manifest import DomainPackManifestTransportError
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
+
+    # Warm persistent Effect RPC once, then forbid any new subprocess.run calls.
+    warmup = catalog_adapter.list_standard_loop_packs()
+    assert warmup["ok"] is True
+
+    def _forbid_subprocess(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"unexpected cold subprocess spawn: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    listed = catalog_adapter.list_standard_loop_packs()
+    assert listed["pack_count"] == 3
+    shown = catalog_adapter.show_standard_loop_pack("issue-fix")
+    assert shown["ok"] is True
+    planned = catalog_adapter.scaffold_standard_loop_pack(template="issue-fix", execute=False)
+    assert planned["ok"] is True
+
+    monkeypatch.setattr(
+        catalog_adapter,
+        "effect_runtime_result",
+        lambda method, params: (_ for _ in ()).throw(
+            EffectRuntimeRemoteError(
+                "synthetic remote error",
+                error_kind="internal",
+                diagnostic_code="internal_error",
+            )
+        ),
+    )
+    with pytest.raises(
+        DomainPackManifestTransportError,
+        match="domain_pack.standard_packs.list",
+    ):
+        catalog_adapter.list_standard_loop_packs()

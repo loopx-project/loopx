@@ -1028,6 +1028,18 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({verifyExternalEventLedgerFromRuntime}) => verifyExternalEventLedgerFromRuntime),
     ],
     [
+      "domain_pack.standard_packs.list",
+      lazyHandler(() => import("./domain_pack/standard_packs.ts"), ({listStandardLoopPacksFromRuntime}) => listStandardLoopPacksFromRuntime),
+    ],
+    [
+      "domain_pack.standard_packs.show",
+      lazyHandler(() => import("./domain_pack/standard_packs.ts"), ({showStandardLoopPackFromRuntime}) => showStandardLoopPackFromRuntime),
+    ],
+    [
+      "domain_pack.standard_packs.scaffold",
+      lazyHandler(() => import("./domain_pack/standard_packs.ts"), ({planStandardLoopPackScaffoldFromRuntime}) => planStandardLoopPackScaffoldFromRuntime),
+    ],
+    [
       "handoff.fragments.evaluate",
       lazyHandler(() => import("./handoff/handoff_fragments_policy.ts"), ({evaluateHandoffFragments}) => evaluateHandoffFragments),
     ],

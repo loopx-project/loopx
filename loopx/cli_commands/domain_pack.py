@@ -212,9 +212,16 @@ def handle_domain_pack_command(
                 Path(str(args.manifest)).expanduser()
             )
         elif subcommand == "qualify":
+            from ..capabilities import catalog as capability_catalog
+
+            obs_helper = getattr(
+                capability_catalog, "domain_pack_capability_observations", None
+            )
+            registered_caps = obs_helper() if callable(obs_helper) else None
             payload = qualify_domain_pack_manifest_file(
                 Path(str(args.manifest)).expanduser(),
                 available_capabilities=getattr(args, "allow_capabilities", None),
+                registered_capabilities=registered_caps,
                 offline_preview=bool(getattr(args, "offline_preview", False)),
             )
         else:

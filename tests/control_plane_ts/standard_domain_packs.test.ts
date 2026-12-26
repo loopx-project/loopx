@@ -12,9 +12,16 @@ import {
   STANDARD_LOOP_PACK_CATALOG_SCHEMA_VERSION,
   STANDARD_LOOP_PACK_SCAFFOLD_SCHEMA_VERSION,
   listStandardLoopPacks,
+  listStandardLoopPacksFromRuntime,
   planStandardLoopPackScaffold,
+  planStandardLoopPackScaffoldFromRuntime,
   showStandardLoopPack,
+  showStandardLoopPackFromRuntime,
 } from "../../loopx/control_plane/domain_pack/standard_packs.ts";
+import {
+  createEffectRuntimeHandlers,
+  dispatchEffectRuntimeMethod,
+} from "../../loopx/control_plane/effect_runtime_handlers.ts";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -137,4 +144,38 @@ test("planStandardLoopPackScaffold produces validated neutral files and rejects 
     template: "unknown",
   });
   assert.equal(badTemplate.ok, false);
+});
+
+test("Effect RPC handlers dispatch standard_packs list, show, and scaffold identically to direct exports", async () => {
+  const handlers = createEffectRuntimeHandlers({
+    fingerprint: "standard-packs-test",
+    requestShutdown: () => {},
+  });
+
+  const rpcList = await dispatchEffectRuntimeMethod(
+    handlers,
+    "domain_pack.standard_packs.list",
+    {},
+  );
+  assert.deepEqual(rpcList, listStandardLoopPacksFromRuntime());
+
+  const rpcShow = await dispatchEffectRuntimeMethod(
+    handlers,
+    "domain_pack.standard_packs.show",
+    { slug: "issue-fix" },
+  );
+  assert.deepEqual(rpcShow, showStandardLoopPackFromRuntime({ slug: "issue-fix" }));
+
+  const scaffoldParams = {
+    template: "exact-head-pr-review",
+    pack_id: "community.review.rpc",
+    title: "Community Review RPC Pack",
+    pack_version: "0.2.0",
+  };
+  const rpcScaffold = await dispatchEffectRuntimeMethod(
+    handlers,
+    "domain_pack.standard_packs.scaffold",
+    scaffoldParams,
+  );
+  assert.deepEqual(rpcScaffold, planStandardLoopPackScaffoldFromRuntime(scaffoldParams));
 });

@@ -9,9 +9,7 @@
  * - Public L0/L1 VerifyTree bindings with optional private L2/L3 degradation
  */
 
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import type { JsonObject } from "../effect_program.ts";
 import {
   DOMAIN_PACK_MANIFEST_SCHEMA_VERSION,
   EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
@@ -476,68 +474,23 @@ export function planStandardLoopPackScaffold(
   };
 }
 
-function runCli(argv: readonly string[]): number {
-  let action = "";
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--action" && i + 1 < argv.length) {
-      action = argv[i + 1];
-      i += 1;
-    }
-  }
-  if (action !== "list" && action !== "show" && action !== "scaffold") {
-    process.stderr.write(
-      JSON.stringify({
-        ok: false,
-        error: "expected --action list|show|scaffold",
-      }) + "\n",
-    );
-    return 2;
-  }
-
-  const stdinText = fs.readFileSync(0, "utf8");
-  let payload: unknown = {};
-  if (stdinText.trim() !== "") {
-    try {
-      payload = JSON.parse(stdinText);
-    } catch (error) {
-      process.stderr.write(
-        JSON.stringify({
-          ok: false,
-          error: `invalid JSON input: ${error instanceof Error ? error.message : String(error)}`,
-        }) + "\n",
-      );
-      return 2;
-    }
-  }
-
-  if (action === "list") {
-    process.stdout.write(JSON.stringify(listStandardLoopPacks()) + "\n");
-    return 0;
-  }
-
-  const record = isPlainRecord(payload) ? payload : {};
-  if (action === "show") {
-    process.stdout.write(JSON.stringify(showStandardLoopPack(record.slug)) + "\n");
-    return 0;
-  }
-
-  process.stdout.write(
-    JSON.stringify(
-      planStandardLoopPackScaffold({
-        template: record.template,
-        pack_id: record.pack_id,
-        title: record.title,
-        pack_version: record.pack_version,
-      }),
-    ) + "\n",
-  );
-  return 0;
+export function listStandardLoopPacksFromRuntime(): JsonObject {
+  return listStandardLoopPacks() as unknown as JsonObject;
 }
 
-const isMainModule =
-  process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+export function showStandardLoopPackFromRuntime(
+  params: JsonObject,
+): JsonObject {
+  return showStandardLoopPack(params.slug) as unknown as JsonObject;
+}
 
-if (isMainModule) {
-  process.exitCode = runCli(process.argv.slice(2));
+export function planStandardLoopPackScaffoldFromRuntime(
+  params: JsonObject,
+): JsonObject {
+  return planStandardLoopPackScaffold({
+    template: params.template,
+    pack_id: params.pack_id,
+    title: params.title,
+    pack_version: params.pack_version,
+  }) as unknown as JsonObject;
 }
