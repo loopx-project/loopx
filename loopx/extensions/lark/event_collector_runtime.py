@@ -277,40 +277,6 @@ def _find_message(value: object, message_id: str) -> Mapping[str, Any] | None:
     return None
 
 
-def _read_message(
-    *,
-    runner: CommandRunner,
-    command_prefix: Sequence[str],
-    profile: str,
-    message_id: str,
-    attempts: int,
-    sleeper: Sleeper,
-) -> Mapping[str, Any] | None:
-    for attempt in range(max(1, attempts)):
-        payload = _run_json(
-            runner,
-            [
-                *command_prefix,
-                "--profile",
-                profile,
-                "im",
-                "+messages-mget",
-                "--message-ids",
-                message_id,
-                "--as",
-                "bot",
-                "--no-reactions",
-                "--format",
-                "json",
-            ],
-        )
-        if message := _find_message(payload, message_id):
-            return message
-        if attempt + 1 < max(1, attempts):
-            sleeper(0.5 * (attempt + 1))
-    return None
-
-
 def _read_message_with_status(
     *,
     runner: CommandRunner,
