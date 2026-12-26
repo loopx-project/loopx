@@ -23,6 +23,11 @@ import type { JsonObject } from "../effect_program.ts";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import {
+  assertSafeRegularTargetSync,
+  readRegularTextFileSync,
+  UnsafeRegularFileError,
+} from "./oar_regular_file_io.ts";
+import {
   normalizeOarInputId,
   OarSessionHub,
   type OpenOarSessionParams,
@@ -400,6 +405,9 @@ export function buildGoalQuotaArgs(
   return args;
 }
 
+const MAX_GOAL_WORKER_STATE_BYTES = 4 * 1024 * 1024;
+const MAX_GOAL_WORKER_LOCK_BYTES = 256 * 1024;
+
 export function createGoalWorkerStateStore(options: {
   readonly root?: string;
   readonly now?: () => number;
@@ -414,7 +422,10 @@ export function createGoalWorkerStateStore(options: {
   return {
     async read(goalId: string): Promise<GoalWorkerState | null> {
       try {
-        const raw = await fs.readFile(statePath(goalId), "utf8");
+        const raw = readRegularTextFileSync(statePath(goalId), {
+          maxBytes: MAX_GOAL_WORKER_STATE_BYTES,
+          requireSingleLink: true,
+        });
         const parsed = JSON.parse(raw) as GoalWorkerState;
         if (!parsed || typeof parsed !== "object") return null;
         if (parsed.goalId !== goalId) {
@@ -434,7 +445,9 @@ export function createGoalWorkerStateStore(options: {
           `goal worker state write mismatch: key '${goalId}' does not match state.goalId '${state.goalId}'`,
         );
       }
-      await atomicWriteJson(statePath(goalId), { ...state, updatedAt: now() } as unknown as JsonObject);
+      const target = statePath(goalId);
+      assertSafeRegularTargetSync(target, { allowMissing: true, requireSingleLink: true });
+      await atomicWriteJson(target, { ...state, updatedAt: now() } as unknown as JsonObject);
     },
     async acquireLease(
       goalId: string,
@@ -443,7 +456,10 @@ export function createGoalWorkerStateStore(options: {
       const target = lockPath(goalId);
       return withFileMutationLock(target, async () => {
         try {
-          const raw = await fs.readFile(target, "utf8");
+          const raw = readRegularTextFileSync(target, {
+            maxBytes: MAX_GOAL_WORKER_LOCK_BYTES,
+            requireSingleLink: true,
+          });
           const existing = JSON.parse(raw) as GoalWorkerLock;
           if (existing.goalId !== undefined && existing.goalId !== goalId) {
             throw new Error(
@@ -458,13 +474,17 @@ export function createGoalWorkerStateStore(options: {
             return { acquired: false, existing };
           }
         } catch (error) {
-          if (error instanceof Error && error.message.startsWith("goal worker lease identity mismatch")) {
+          if (
+            error instanceof UnsafeRegularFileError ||
+            (error instanceof Error && error.message.startsWith("goal worker lease identity mismatch"))
+          ) {
             throw error;
           }
           if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
             // Malformed or unreadable lock is treated as stale and reclaimed.
           }
         }
+        assertSafeRegularTargetSync(target, { allowMissing: true, requireSingleLink: true });
         const ts = now();
         await atomicWriteJson(target, {
           goalId,
@@ -481,7 +501,10 @@ export function createGoalWorkerStateStore(options: {
       await withFileMutationLock(target, async () => {
         let existing: GoalWorkerLock;
         try {
-          const raw = await fs.readFile(target, "utf8");
+          const raw = readRegularTextFileSync(target, {
+            maxBytes: MAX_GOAL_WORKER_LOCK_BYTES,
+            requireSingleLink: true,
+          });
           existing = JSON.parse(raw) as GoalWorkerLock;
         } catch (error) {
           throw new GoalWorkerLeaseLostError(
@@ -502,6 +525,7 @@ export function createGoalWorkerStateStore(options: {
             `goal worker lease taken over by pid ${String(existing.pid)}`,
           );
         }
+        assertSafeRegularTargetSync(target, { allowMissing: false, requireSingleLink: true });
         const ts = now();
         await atomicWriteJson(target, {
           goalId,
@@ -520,8 +544,14 @@ export function createGoalWorkerStateStore(options: {
       const target = lockPath(goalId);
       await withFileMutationLock(target, async () => {
         try {
+          if (!assertSafeRegularTargetSync(target, { allowMissing: true, requireSingleLink: true })) {
+            return;
+          }
           if (ownerId !== undefined) {
-            const raw = await fs.readFile(target, "utf8");
+            const raw = readRegularTextFileSync(target, {
+              maxBytes: MAX_GOAL_WORKER_LOCK_BYTES,
+              requireSingleLink: true,
+            });
             const existing = JSON.parse(raw) as GoalWorkerLock;
             const ownedByOther =
               existing.ownerId !== undefined
