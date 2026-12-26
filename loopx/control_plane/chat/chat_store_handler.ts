@@ -5,6 +5,7 @@ import {
   appendEventsBatch,
   compactCompletedEvents,
   compactRowsHandler,
+  eventsAfterHandler,
   listCompletingTurns,
 } from "./chat_event_store.ts";
 import {
@@ -54,6 +55,7 @@ import {
   publicSession,
   readHistoryMessage,
   readMessages,
+  recordContextUsage,
   releaseActiveTurn,
   reserveLoopxOutcomeRequest,
   restoreManagedSessionIfIdle,
@@ -73,6 +75,7 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
   "session.bind_managed_worktree": bindManagedWorktree,
   "session.prepare_resume": prepareManagedSessionResume,
   "session.restore_if_idle": restoreManagedSessionIfIdle,
+  "session.record_context_usage": recordContextUsage,
   "session.release_active_turn": releaseActiveTurn,
   "session.candidates": sessionCandidates,
   "session.list": listSessions,
@@ -116,6 +119,7 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
   "event.append_batch": appendEventsBatch,
   "event.compact_completed": compactCompletedEvents,
   "event.compact_rows": compactRowsHandler,
+  "event.events_after": eventsAfterHandler,
   "event.list_completing": listCompletingTurns,
 };
 
@@ -149,6 +153,7 @@ const OPS_WITH_TURN_ID = new Set([
   "turn.complete_attached",
   "event.append_completed_response",
   "event.append_batch",
+  "event.events_after",
 ]);
 
 export async function transactChatStore(rawParams: JsonObject): Promise<JsonObject> {

@@ -24,6 +24,10 @@ import {
   planChatTurnAcceptance,
 } from "../turn_driver/chat_turn_acceptance.ts";
 import {
+  coerceContextUsage,
+  projectContextUsage,
+} from "./chat_context_usage.ts";
+import {
   recoverQueuedTurnInputUnlocked,
   settleExpiredQueuedTurnsUnlocked,
   failUnrecoverableQueuedTurnUnlocked,
@@ -90,7 +94,6 @@ const MANAGER_AGENT_GOAL_ID = "loopx-manager";
 const PROJECT_CONTEXT_VERSION = 2;
 const BARE_SHA256 = /^[0-9a-f]{64}$/;
 const SLOT_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
-const MAX_TOKEN_COUNT = Number.MAX_SAFE_INTEGER;
 const RESUMABLE_SESSION_STATES = new Set(["ready", "busy", "stale", "resuming"]);
 const MODEL_SETTING_STATES = new Set(["ready", "busy", "resuming", "resume_failed"]);
 const MANAGED_UNRESTRICTED_OAR_AGENT_IDS = new Set([
@@ -151,15 +154,6 @@ const ALLOWED_SESSION_UPDATE_FIELDS = new Set([
   "continuation_reply_route",
   "continuation_reply_routes",
 ]);
-const CONTEXT_USAGE_FIELDS = [
-  "context_tokens",
-  "context_window",
-  "input_tokens",
-  "cached_input_tokens",
-  "cache_write_tokens",
-  "output_tokens",
-  "total_tokens",
-] as const;
 const MANAGER_ALLOCATION_FIELDS = [
   "schema_version",
   "selection_policy",
@@ -416,29 +410,6 @@ function attachmentDigest(
     uploads,
   };
   return jsonDigest(wrapper, numbers);
-}
-
-function tokenCount(value: unknown): number | null {
-  if (typeof value === "boolean" || typeof value !== "number") return null;
-  if (!Number.isFinite(value) || !Number.isInteger(value)) return null;
-  if (value < 0 || value > MAX_TOKEN_COUNT) return null;
-  return value;
-}
-
-function projectContextUsage(value: unknown): JsonObject | null {
-  if (!isRecord(value)) return null;
-  const built: JsonObject = {};
-  let hasData = false;
-  for (const field of CONTEXT_USAGE_FIELDS) {
-    const count = tokenCount(value[field]);
-    built[field] = count;
-    if (count !== null) hasData = true;
-  }
-  if (!hasData) return null;
-  if (value.usage_scope === "request" || value.usage_scope === "session") {
-    built.usage_scope = value.usage_scope;
-  }
-  return built;
 }
 
 function sessionModelSettingsSupported(session: JsonObject): boolean {
@@ -1767,6 +1738,47 @@ export async function restoreManagedSessionIfIdle(params: JsonObject): Promise<J
       source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
     };
   }, { heldLocks });
+}
+
+export async function recordContextUsage(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(String(params.runtime_root));
+  const sessionId = String(params.session_id);
+  const inputNumbers = applySourceNumberTokens(params, params.source_number_tokens);
+  const normalized = coerceContextUsage(params.value, inputNumbers);
+  if (normalized === null) {
+    throwChatValueError("unsupported chat session context usage");
+  }
+  const sPath = sessionPath(paths, sessionId);
+  const heldLocks = parseHeldLocks(params.held_locks);
+  return await withChatLocks(
+    paths,
+    [sPath],
+    async () => {
+      const parsed = await loadSessionParsed(sPath, paths);
+      if (parsed === null) throwChatKeyError("chat session was not found");
+      const payload = parsed.value;
+      if (jsonDeepEqualWithNumbers(payload.latest_context_usage, parsed.numbers, normalized, undefined)) {
+        const out: JsonObject = { session: payload };
+        return {
+          ...out,
+          source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
+        };
+      }
+      payload.latest_context_usage = normalized;
+      parsed.numbers.get(payload)?.delete("latest_context_usage");
+      await atomicWriteChatJson(sPath, payload, {
+        preserveMode: true,
+        numbers: parsed.numbers,
+        paths,
+      });
+      const out: JsonObject = { session: payload };
+      return {
+        ...out,
+        source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
+      };
+    },
+    { heldLocks },
+  );
 }
 
 export async function releaseActiveTurn(params: JsonObject): Promise<JsonObject> {
