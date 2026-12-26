@@ -6,11 +6,16 @@
  * Strictly isolated from `authority-*.sqlite` so SQLite Authority v2 commit
  * proof chains and migrations remain 100% untouched.
  */
-import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, mkdirSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { RawEvent } from "@botiverse/oar";
 
+import {
+  assertRegularDirectorySync,
+  openRegularFileReadSync,
+  readRegularTextFileSync,
+} from "./oar_regular_file_io.ts";
 import { OAR_RESPONSE_BUDGET, oarRecordPageWithBytes, remainingOarRecordBytes } from "./session_wire.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
@@ -124,22 +129,29 @@ function safeOpaqueSessionId(sessionKey: string): boolean {
 }
 
 const LEGACY_PAGE_BYTES = 1024 * 1024;
+const MAX_LEGACY_SESSION_METADATA_BYTES = 4 * 1024 * 1024;
 type LegacyPage = Pick<DualReadSessionResult, "legacy_messages" | "next_legacy_offset">;
 
 function readLegacyPage(filePath: string, offset: number, limit: number, responseBudget: number, hasRecords: boolean): LegacyPage {
   const rows: Record<string, unknown>[] = [];
   const page = (next: number | null): LegacyPage => ({ legacy_messages: rows, next_legacy_offset: next });
   const invalidOffset = () => new EffectRuntimeRequestError("legacy_offset must point to a JSONL message boundary", "invalid_request");
+  if (!assertRegularDirectorySync(path.dirname(filePath))) {
+    if (offset !== 0) throw invalidOffset();
+    return page(null);
+  }
   let fd: number;
+  let end: number;
   try {
-    fd = openSync(filePath, "r");
+    const opened = openRegularFileReadSync(filePath);
+    fd = opened.fd;
+    end = opened.size;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     if (offset !== 0) throw invalidOffset();
     return page(null);
   }
   try {
-    const end = fstatSync(fd).size;
     if (offset > end) throw invalidOffset();
     const buffer = Buffer.allocUnsafe(64 * 1024);
     if (offset > 0 && (readSync(fd, buffer, 0, 1, offset - 1) !== 1 || buffer[0] !== 0x0a)) throw invalidOffset();
@@ -532,10 +544,14 @@ export class OarSessionSqliteStore {
     if (!safeOpaqueSessionId(sessionKey)) {
       return null;
     }
-    const sessionPath = path.join(legacyRoot, sessionKey, "session.json");
+    const sessionDir = path.join(legacyRoot, sessionKey);
+    const sessionPath = path.join(sessionDir, "session.json");
     let parsed: Record<string, unknown>;
     try {
-      const raw = JSON.parse(readFileSync(sessionPath, "utf8")) as unknown;
+      if (!assertRegularDirectorySync(sessionDir)) return null;
+      const raw = JSON.parse(
+        readRegularTextFileSync(sessionPath, { maxBytes: MAX_LEGACY_SESSION_METADATA_BYTES }),
+      ) as unknown;
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
       parsed = raw as Record<string, unknown>;
     } catch {

@@ -9,10 +9,11 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { createExclusiveRegularFileSync, readRegularTextFileSync } from "./oar_regular_file_io.ts";
 import type {
   AvailableInstallation,
   Runtime,
@@ -240,7 +241,7 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
     const pluginPath = path.join(dir, "budget-overlay.mjs");
     const patchPath = path.join(dir, "budget-patch.json");
     const pluginSource = [
-      'import { writeFileSync } from "node:fs";',
+      'import { closeSync, constants, openSync, writeSync } from "node:fs";',
       'export const name = "loopx-dsh-max-tokens";',
       "export function apply(ctx, config) {",
       "  const limit = config?.maxTokens;",
@@ -252,13 +253,14 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
       "    return { ...resolved, maxTokens: limit };",
       "  });",
       '  if (typeof config?.appliedPath === "string" && config.appliedPath.length > 0) {',
-      '    writeFileSync(config.appliedPath, `${String(limit)}\\n`, { mode: 0o600 });',
+      "    const fd = openSync(config.appliedPath, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o600);",
+      '    try { writeSync(fd, `${String(limit)}\\n`, undefined, "utf8"); } finally { closeSync(fd); }',
       "  }",
       "}",
       "",
     ].join("\n");
-    writeFileSync(pluginPath, pluginSource, { mode: 0o600 });
-    writeFileSync(
+    createExclusiveRegularFileSync(pluginPath, pluginSource, 0o600);
+    createExclusiveRegularFileSync(
       patchPath,
       JSON.stringify([
         {
@@ -271,12 +273,12 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
           ],
         },
       ]),
-      { mode: 0o600 },
+      0o600,
     );
     const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
     if (process.platform === "win32") {
       const helperPath = path.join(dir, "dsh-wrapper.mjs");
-      writeFileSync(
+      createExclusiveRegularFileSync(
         helperPath,
         [
           'import { spawnSync } from "node:child_process";',
@@ -288,12 +290,12 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
           "process.exit(res.status ?? 1);",
           "",
         ].join("\n"),
-        { mode: 0o600 },
+        0o600,
       );
-      writeFileSync(
+      createExclusiveRegularFileSync(
         wrapperPath,
         `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
-        { mode: 0o700 },
+        0o700,
       );
     } else {
       const quotedReal = shellQuoteSingle(command);
@@ -308,7 +310,7 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
         `exec ${quotedReal} "$@"`,
         "",
       ].join("\n");
-      writeFileSync(wrapperPath, wrapperSource, { mode: 0o700 });
+      createExclusiveRegularFileSync(wrapperPath, wrapperSource, 0o700);
     }
     return { wrapperCommand: wrapperPath, appliedPath, cleanup };
   } catch (error) {
@@ -317,13 +319,18 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
   }
 }
 
-function verifyDshMaxTokensOverlayApplied(
+export function verifyDshMaxTokensOverlayApplied(
   overlay: DshMaxTokensOverlay,
   expectedMaxTokens: number,
 ): void {
-  const applied =
-    existsSync(overlay.appliedPath) &&
-    readFileSync(overlay.appliedPath, "utf8").trim() === String(expectedMaxTokens);
+  let applied = false;
+  try {
+    applied =
+      readRegularTextFileSync(overlay.appliedPath, { maxBytes: 1024, requireSingleLink: true }).trim() ===
+      String(expectedMaxTokens);
+  } catch {
+    applied = false;
+  }
   if (!applied) {
     throw new EffectRuntimeRequestError(
       "DSH runtime did not apply the requested per-request maxTokens limit",
