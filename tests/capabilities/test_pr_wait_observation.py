@@ -704,3 +704,89 @@ def test_prequota_observes_blocked_and_transitive_peer_pr_dependencies(tmp_path,
     assert list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=peer_prereq_id)["todo"]["resume_ready"] is True
     assert list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=unrelated_peer_id)["todo"]["resume_ready"] is False
     assert list_goal_todos(registry_path=registry, goal_id="goal-a", todo_id=monitor_peer_id)["todo"]["resume_ready"] is False
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_zero_token_external_pr_fingerprint_wakes_only_on_material_state_transitions(
+    tmp_path, monkeypatch, provider,
+):
+    from loopx.capabilities.issue_fix import pr_lifecycle, pr_wait_reconcile
+    from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
+
+    registry, runtime, _, _, _ = _native_wait_turn(tmp_path, provider)
+    timestamps = iter([
+        "2026-10-01T00:00:00Z", "2026-10-01T00:00:01Z",
+        "2026-10-01T01:00:00Z", "2026-10-01T01:00:01Z",
+        "2026-10-01T02:00:00Z", "2026-10-01T02:00:01Z",
+        "2026-10-01T03:00:00Z", "2026-10-01T03:00:01Z",
+    ])
+    monkeypatch.setattr(pr_wait_reconcile, "now_utc_iso", lambda: next(timestamps))
+
+    snapshots = iter([
+        {
+            "state": "OPEN", "isDraft": False, "reviewDecision": "REVIEW_REQUIRED",
+            "mergeStateStatus": "CLEAN", "headRefOid": "head1",
+            "url": "https://github.com/owner/repo/pull/42",
+        },
+        {
+            "state": "OPEN", "isDraft": False, "reviewDecision": "CHANGES_REQUESTED",
+            "mergeStateStatus": "CLEAN", "headRefOid": "head1",
+            "url": "https://github.com/owner/repo/pull/42",
+        },
+        {
+            "state": "OPEN", "isDraft": False, "reviewDecision": "CHANGES_REQUESTED",
+            "mergeStateStatus": "CLEAN", "headRefOid": "head1",
+            "url": "https://github.com/owner/repo/pull/42",
+        },
+        {
+            "state": "MERGED", "isDraft": False, "reviewDecision": "APPROVED",
+            "mergeStateStatus": "CLEAN", "headRefOid": "head2",
+            "mergedAt": "2026-10-01T02:55:00Z",
+            "url": "https://github.com/owner/repo/pull/42",
+        },
+    ])
+    monkeypatch.setattr(pr_lifecycle, "fetch_github_pr_lifecycle_payload", lambda *_a, **_kw: next(snapshots))
+
+    # Poll 1: ordinary OPEN baseline -> 0-token quiet (no wake).
+    first = pr_wait_reconcile.reconcile_pr_wait_dependencies(
+        registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a", agent_id="agent-a",
+    )
+    assert first["fingerprint_changed_count"] == 0
+    assert first["wake_recommended_count"] == 0
+    assert first["results"][0]["wake_reason"] == "baseline_recorded"
+    fp1 = first["results"][0]["external_state_fingerprint"]
+    assert fp1 and fp1.startswith("sha256:")
+
+    # Poll 2: external reviewer requests changes -> edge-triggered wake!
+    second = pr_wait_reconcile.reconcile_pr_wait_dependencies(
+        registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a", agent_id="agent-a",
+    )
+    assert second["fingerprint_changed_count"] == 1
+    assert second["wake_recommended_count"] == 1
+    assert second["changed_pr_refs"] == ["owner/repo#42"]
+    assert second["results"][0]["previous_fingerprint"] == fp1
+    assert second["results"][0]["wake_reason"] == "pr_changes_requested"
+    fp2 = second["results"][0]["external_state_fingerprint"]
+    assert fp2 != fp1
+
+    # Poll 3: identical CHANGES_REQUESTED state -> strict 0-token dedup (no re-wake).
+    third = pr_wait_reconcile.reconcile_pr_wait_dependencies(
+        registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a", agent_id="agent-a",
+    )
+    assert third["fingerprint_changed_count"] == 0
+    assert third["wake_recommended_count"] == 0
+    assert third["results"][0]["previous_fingerprint"] == fp2
+    assert third["results"][0]["wake_reason"] == "unchanged"
+
+    # Poll 4: PR merges -> terminal wake + merge rollout event recorded.
+    fourth = pr_wait_reconcile.reconcile_pr_wait_dependencies(
+        registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a", agent_id="agent-a",
+    )
+    assert fourth["merged_count"] == 1
+    assert fourth["wake_recommended_count"] == 1
+    assert fourth["results"][0]["wake_reason"] == "pr_merged"
+    events = load_rollout_events(rollout_event_log_path(runtime, "goal-a"))
+    val_events = [e for e in events if e.get("classification") == "pr_wait_observation"]
+    assert len(val_events) == 4
+    assert val_events[1]["details"]["wake_reason"] == "pr_changes_requested"
+    assert val_events[2]["details"]["wake_recommended"] is False
