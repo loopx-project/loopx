@@ -10,6 +10,10 @@ import importlib
 from pathlib import Path
 from typing import Any
 
+from .work_item_regular_file_io import read_regular_file_bytes
+
+_MAX_GOAL_STATE_BYTES = 16 * 1024 * 1024
+
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "load_registry": ("...history", "load_registry"),
     "DEFAULT_REQUEST_TIMEOUT_SECONDS": ("..effect_runtime", "DEFAULT_REQUEST_TIMEOUT_SECONDS"),
@@ -61,7 +65,12 @@ def _source_content(
         _goal, _project, state_file = _resolve("resolve_goal_state")(
             registry=_resolve("load_registry")(registry_path), goal_id=goal_id,
             project_override=None, state_file_override=None)
-        source_bytes = state_file.read_bytes()
+        source_bytes = read_regular_file_bytes(
+            state_file.expanduser().resolve(),
+            max_bytes=_MAX_GOAL_STATE_BYTES,
+            label="goal state file",
+            allow_hard_links=True,
+        )
         text = source_bytes.decode("utf-8")
         content: dict[str, Any] = {"state_file": str(state_file),
             "revision": "sha256:" + sha256(source_bytes).hexdigest()}

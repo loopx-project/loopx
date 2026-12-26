@@ -27,12 +27,18 @@ from ..projects.registry_codec import (
     require_runtime_compatible_project_registry,
 )
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..work_items.work_item_regular_file_io import (
+    read_regular_file_bytes,
+    read_regular_file_text,
+)
 from .driver import session_identity_fields, turn_host_lineage
 from .session_recovery import native_session_digest
 
 CODEX_CLI_SESSION_SCHEMA_VERSION = "loopx_codex_cli_session_v1"
 MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
 SESSION_ID_MAX_CHARS = 256
+_MAX_SESSION_DOC_BYTES = 1 * 1024 * 1024
+_MAX_CODEX_CONFIG_BYTES = 4 * 1024 * 1024
 _UNCHECKED_SESSION_DOCUMENT = object()
 _ABSENT_WORK_CONTRACT = object()
 _ABSENT_EXECUTOR_ADAPTER = object()
@@ -177,11 +183,18 @@ def _read_codex_cli_session_document(
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
 ) -> dict[str, Any] | None:
     path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
-    if not path.exists():
-        return None
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw = read_regular_file_text(
+            path,
+            max_bytes=_MAX_SESSION_DOC_BYTES,
+            label="codex CLI session document",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        if raw is None:
+            return None
+        value = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {"malformed": True}
     return value if isinstance(value, dict) else {"malformed": True}
 
@@ -741,10 +754,14 @@ def validate_checkpoint_model_transition(value: Mapping[str, str]) -> None:
 
 
 def read_codex_user_config(home: Path) -> bytes:
-    try:
-        return (home / "config.toml").read_bytes()
-    except FileNotFoundError:
-        return b""
+    raw = read_regular_file_bytes(
+        (home / "config.toml").expanduser().resolve(),
+        max_bytes=_MAX_CODEX_CONFIG_BYTES,
+        label="codex user config",
+        allow_hard_links=True,
+        missing_ok=True,
+    )
+    return b"" if raw is None else raw
 
 
 def _same_toml_values(before: Any, after: Any) -> bool:

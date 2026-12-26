@@ -8,6 +8,10 @@ from pathlib import Path
 import threading
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
+from ..work_items.work_item_regular_file_io import read_regular_file_bytes
+
+_MAX_TIKTOKEN_CACHE_BYTES = 16 * 1024 * 1024
+
 if TYPE_CHECKING:
     import tiktoken
 
@@ -64,9 +68,12 @@ def read_verified_tiktoken_cache(cache_dir: Path, *, encoding_name: str = DEFAUL
         return None
     target = cache_dir / tiktoken_cache_filename(encoding_name)
     try:
-        if not target.is_file():
-            return None
-        data = target.read_bytes()
+        data = read_regular_file_bytes(
+            target,
+            max_bytes=_MAX_TIKTOKEN_CACHE_BYTES,
+            label="tiktoken cache file",
+            allow_hard_links=True,
+        )
     except OSError:
         return None
     return data if hashlib.sha256(data).hexdigest() == spec[1] else None

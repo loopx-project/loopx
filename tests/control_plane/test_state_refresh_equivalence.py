@@ -691,7 +691,46 @@ def test_refresh_state_run_sqlite_next_action_eliminates_redundant_rereads(
         rec_io_load_calls.append(path.resolve())
         return history_load_registry(path)
 
+    original_rec_read_text = recommendation_source_io.read_regular_file_text
+
+    def strict_rec_read_text(
+        path: Path,
+        *,
+        max_bytes: int,
+        label: str,
+        encoding: str = "utf-8",
+        allow_hard_links: bool = False,
+        missing_ok: bool = False,
+    ) -> str | None:
+        if path.resolve() == state_path.resolve():
+            state_reads.append(path)
+            caller = inspect.currentframe()
+            if caller is not None and caller.f_back is not None:
+                if (
+                    Path(caller.f_back.f_code.co_filename).name == "recommendation_source_io.py"
+                    and caller.f_back.f_code.co_name == "load_refresh_planning_source"
+                ):
+                    planning_state_reads.append(path)
+        if missing_ok:
+            return original_rec_read_text(
+                path,
+                max_bytes=max_bytes,
+                label=label,
+                encoding=encoding,
+                allow_hard_links=allow_hard_links,
+                missing_ok=True,
+            )
+        return original_rec_read_text(
+            path,
+            max_bytes=max_bytes,
+            label=label,
+            encoding=encoding,
+            allow_hard_links=allow_hard_links,
+            missing_ok=False,
+        )
+
     monkeypatch.setattr(Path, "read_text", strict_read_text)
+    monkeypatch.setattr(recommendation_source_io, "read_regular_file_text", strict_rec_read_text)
     monkeypatch.setattr(Path, "read_bytes", strict_read_bytes)
     monkeypatch.setattr(recommendation_source_io, "load_registry", counted_rec_io_load)
 

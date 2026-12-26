@@ -19,6 +19,11 @@ from loopx.control_plane.turn_driver.codex_sessions import (
     require_codex_session_profile,
     select_codex_cli_session,
 )
+from loopx.control_plane.work_items.work_item_regular_file_io import (
+    read_regular_file_bytes,
+)
+
+_MAX_CHECKPOINT_ATTEMPT_BYTES = 1 * 1024 * 1024
 
 
 class CodexAgentSession:
@@ -154,8 +159,15 @@ class CodexAgentSession:
                {"pre_replan_basis": pre_replan_basis})}
         basis = {"binding": self.binding, "refresh": refresh}
         with exclusive_file_lock(attempt):
-            if attempt.exists():
-                prior = json.loads(attempt.read_bytes())
+            prior_bytes = read_regular_file_bytes(
+                attempt,
+                max_bytes=_MAX_CHECKPOINT_ATTEMPT_BYTES,
+                label="checkpoint refresh attempt",
+                allow_hard_links=False,
+                missing_ok=True,
+            )
+            if prior_bytes is not None:
+                prior = json.loads(prior_bytes)
                 if prior.get("basis") != basis:
                     raise ValueError("checkpoint context refresh attempt source differs")
                 original_output = Path(prior["stdout"])

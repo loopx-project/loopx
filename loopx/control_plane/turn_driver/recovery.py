@@ -32,8 +32,11 @@ from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
+from ..work_items.work_item_regular_file_io import read_regular_file_bytes
 from .transaction import HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS, LOOPX_TURN_RESULT_SCHEMA_VERSION, TRANSACTION_PHASES
 from .turn_journal_runtime import interpret_turn_journal_projection
+
+_MAX_RECOVERY_REGISTRY_BYTES = 16 * 1024 * 1024
 
 
 LOOPX_TURN_RECOVERY_AUDIT_SCHEMA_VERSION = "loopx_turn_recovery_audit_v0"
@@ -267,7 +270,16 @@ def inspect_loopx_turn_journal(
             registry_path, session_id = controller_attachment
             registry_path = registry_path.expanduser().resolve()
             input_enabled = journal["plan"]["host"].get("codex_role_operator_input") is True
-            registry_bytes = registry_path.read_bytes() if input_enabled else None
+            registry_bytes = (
+                read_regular_file_bytes(
+                    registry_path,
+                    max_bytes=_MAX_RECOVERY_REGISTRY_BYTES,
+                    label="controller registry",
+                    allow_hard_links=True,
+                )
+                if input_enabled
+                else None
+            )
             require_original_controller_attachment(
                 journal, runtime_root=runtime_root, registry_path=registry_path,
                 goal_id=safe_goal_id, session_id=session_id,
@@ -279,7 +291,15 @@ def inspect_loopx_turn_journal(
                 from ..goals.activation_service import goal_activation_source_fingerprint
                 from ..projects.registry_codec import decode_project_registry
 
-                if registry_path.read_bytes() != registry_bytes:
+                if (
+                    read_regular_file_bytes(
+                        registry_path,
+                        max_bytes=_MAX_RECOVERY_REGISTRY_BYTES,
+                        label="controller registry",
+                        allow_hard_links=True,
+                    )
+                    != registry_bytes
+                ):
                     raise ValueError("Goal registration changed during the Controller read")
                 goal = find_registry_goal(decode_project_registry(registry_bytes), safe_goal_id)
                 if goal is not None:

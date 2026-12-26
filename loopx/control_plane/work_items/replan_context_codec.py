@@ -15,6 +15,9 @@ from ..runtime.time import now_utc_iso, parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
 from ..goals.acceptance_readback import has_acceptance_readback
+from .work_item_regular_file_io import read_regular_file_text
+
+_MAX_GOAL_STATE_BYTES = 16 * 1024 * 1024
 
 if TYPE_CHECKING:
     from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
@@ -282,12 +285,19 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
             facts["registry_objective"] = goal_text(goal.get("objective"))
             path = goal_state_path(goal)
             if path:
-                facts["goal_read_action"] = "cat -- " + shlex.quote(str(path.resolve()))
-            if path and path.exists():
-                state = path.read_text(encoding="utf-8")
-                metadata, _ = split_state_frontmatter(state)
-                objective = active_state_section_text(state, "Objective") or metadata.get("objective")
-                facts["active_state_objective"] = goal_text(objective)
+                resolved_path = path.expanduser().resolve()
+                facts["goal_read_action"] = "cat -- " + shlex.quote(str(resolved_path))
+                state = read_regular_file_text(
+                    resolved_path,
+                    max_bytes=_MAX_GOAL_STATE_BYTES,
+                    label="goal active state",
+                    allow_hard_links=True,
+                    missing_ok=True,
+                )
+                if state is not None:
+                    metadata, _ = split_state_frontmatter(state)
+                    objective = active_state_section_text(state, "Objective") or metadata.get("objective")
+                    facts["active_state_objective"] = goal_text(objective)
     if acceptance and has_acceptance_readback(acceptance):
         # This is the acceptance owner's public projection, including its scope.
         # It must never be mistaken for the whole Goal's original objective.
