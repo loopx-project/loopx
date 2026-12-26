@@ -322,8 +322,10 @@ def start_oar_codex_chat_session(
                         client.close_session(allocated_key, timeout=0.25)
                 raise
     except (OarHostError, OSError) as exc:
+        from .oar_chat_adapter import public_oar_startup_summary
+
         raise error_cls(
-            f"OAR Codex chat session could not start: {exc}",
+            public_oar_startup_summary("Codex", exc),
             gate=gate_fn(
                 "Codex host tool could not start via OAR for LoopX Chat.",
                 "Verify the Codex CLI installation and authentication, then retry.",

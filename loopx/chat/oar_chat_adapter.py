@@ -47,7 +47,23 @@ _OAR_TIMEOUT_PUBLIC_SUMMARIES: dict[str, str] = {
     "oar_host_startup_timeout": "turn timed out while starting the runtime host.",
     "oar_open_timeout": "turn timed out while opening the runtime session.",
     "oar_prompt_timeout": "turn timed out waiting for the runtime.",
+    "oar_host_startup_failed": "runtime host failed to start.",
 }
+
+
+def public_oar_startup_summary(label: str, exc: OarHostError | OSError) -> str:
+    """Return a user-safe startup summary without daemon stderr details.
+
+    Startup failures can embed local paths and tracebacks in ``exc.message``;
+    only the typed code and an allow-listed public sentence are surfaced.
+    """
+    code = getattr(exc, "code", None)
+    reason = _OAR_TIMEOUT_PUBLIC_SUMMARIES.get(code or "")
+    if reason:
+        return f"{label} OAR session could not start: {reason}"
+    if isinstance(exc, OSError):
+        return f"{label} OAR session could not start: {type(exc).__name__}."
+    return f"{label} OAR session could not start: {code or 'provider_error'}."
 
 
 def classify_oar_timeout(
@@ -472,7 +488,7 @@ class OarChatAdapter:
                 self._unhealthy = True
                 raise _oar_chat_error(
                     self.display_name,
-                    f"{self.display_name} OAR session could not start: {exc}",
+                    public_oar_startup_summary(self.display_name, exc),
                     error_code=exc.failure_kind or exc.code,
                 ) from exc
             self._oar_session_key = str(opened["session_key"])

@@ -272,7 +272,9 @@ def test_host_runner_classifies_chat_agent_errors_and_persists_journal_readback(
             telemetry_result={"exited": True},
         ),
     )
-    assert reloaded["reason"] == "CodexChatTimeoutError:hard_timeout"
+    # An immediate prompt timeout is an executor/upstream timeout, not the
+    # configured hard deadline (deadline has not elapsed yet).
+    assert reloaded["reason"] == "CodexChatTimeoutError:executor_timeout"
     assert record["kind"] == "executor_timeout" and retryable is True
 
     reloaded, record, retryable = run_oar(
