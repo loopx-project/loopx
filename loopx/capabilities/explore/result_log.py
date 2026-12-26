@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypedDict
 
+from .explore_regular_file_io import append_regular_text, open_regular_text_read, read_regular_bytes_if_exists
 from .recent_findings import read_recent_explore_findings as read_recent_explore_findings
 from ...file_lock import exclusive_file_lock
 from ...control_plane.runtime.time import chronology_key
@@ -508,8 +509,7 @@ def append_explore_result_event(path: Path, event: PayloadView) -> Payload:
         if validated.get("research_observation"):
             from .research_evidence import validate_research_append
             validate_research_append(load_explore_result_events_strict(log_path, goal_id=str(validated["goal_id"])), validated)
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(validated, ensure_ascii=False, sort_keys=True) + "\n")
+        append_regular_text(log_path, json.dumps(validated, ensure_ascii=False, sort_keys=True) + "\n")
     return {
         "ok": True,
         "schema_version": EXPLORE_RESULT_EVENT_SCHEMA_VERSION,
@@ -617,7 +617,7 @@ def _append_validated_explore_result_events(
     with exclusive_file_lock(log_path):
         existing_by_id: dict[str, Payload] = {}
         if require_ordered_prefix:
-            raw = log_path.read_bytes() if log_path.exists() else b""
+            raw = read_regular_bytes_if_exists(log_path) or b""
             if raw and not raw.endswith(b"\n"):
                 raise ValueError("Explore result prefix has an incomplete tail")
             current_events = load_explore_result_events_strict(log_path, goal_id=expected_goal_id)
@@ -676,8 +676,7 @@ def _append_validated_explore_result_events(
             # the lock wait and CAS. The log never decides that authority.
             if before_commit is not None:
                 before_commit()
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(payload)
+            append_regular_text(log_path, payload)
             appended = len(pending)
     return {
         "ok": True,
@@ -689,9 +688,11 @@ def _append_validated_explore_result_events(
 
 
 def _iter_jsonl_rows(log_path: Path, *, strict: bool) -> Iterator[tuple[int, Payload]]:
-    if not log_path.exists():
+    try:
+        handle = open_regular_text_read(log_path, encoding="utf-8")
+    except FileNotFoundError:
         return
-    with log_path.open("r", encoding="utf-8") as handle:
+    with handle:
         for line_number, line in enumerate(handle, start=1):
             stripped = line.strip()
             if not stripped:

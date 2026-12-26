@@ -1,6 +1,7 @@
 """Transport for the Explore research contract; TypeScript owns its rules."""
 from __future__ import annotations
 
+from .explore_regular_file_io import append_regular_text
 from .machine_defaults import resolve_explore_goal
 
 from collections.abc import Mapping
@@ -159,7 +160,8 @@ def append_research_observation(
             evidence_refs=node["evidence_refs"], tags=node["tags"], supersedes=node["supersedes"] or None,
             research_observation=canonical,
         )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+        append_regular_text(
+            path,
+            json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n",
+        )
     return {"ok": True, "written": True, "replayed": False, "observation": canonical}

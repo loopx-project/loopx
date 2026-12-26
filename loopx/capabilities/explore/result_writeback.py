@@ -24,6 +24,7 @@ from ...cli_commands.post_writeback import dispatch_committed_cli_post_writeback
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...control_plane.todos.mutation_api import update_goal_todo
 from ...control_plane.work_items.task_lease import lease_is_active
+from .explore_regular_file_io import read_regular_bytes
 from .turn_context import _policy, project_work_yardstick_sources
 from .result_log import (
     append_explore_result_events,
@@ -368,7 +369,7 @@ def _work_finding_commit_guard(*, registry_path, runtime_root, goal_id, agent_id
             "agent_id": agent_id, "todo_id": todo_id, "node_id": node_id,
             "lock": cross_runtime_lock_witness(target),
             "registry_source": {"path": str(registry_path.resolve()),
-                                "sha256": hashlib.sha256(registry_path.read_bytes()).hexdigest()},
+                                "sha256": hashlib.sha256(read_regular_bytes(registry_path, reject_hardlinks=False)).hexdigest()},
             "expected_registry_sha256": registry_sha256,
             "expected_provider_revision": provider_revision,
             "profile_id": load_registry(registry_path).get("profile_id"),
@@ -477,7 +478,7 @@ def _record_work_finding_scoped(attachment, *, registry_path, runtime_root, goal
     if not (agent_id and todo_id and turn_instance_id):
         raise ValueError("A work finding requires --agent-id, --todo-id and --turn-instance-id")
     require_registered_agent_id(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id)
-    registry_sha256 = hashlib.sha256(registry_path.read_bytes()).hexdigest()
+    registry_sha256 = hashlib.sha256(read_regular_bytes(registry_path, reject_hardlinks=False)).hexdigest()
     goal, graph_enabled, gate = _policy(registry_path, goal_id, runtime_root)
     if not (graph_enabled or gate["enabled"]):
         raise ValueError("A work finding requires enabled Explore evidence or planning mode")
