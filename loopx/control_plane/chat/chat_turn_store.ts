@@ -561,6 +561,10 @@ export async function finalizeManagedTurnCompletion(
             attachments,
             messageId: `managed.${turnId}.completed`,
             goalDraft: isRecord(response.goal_draft) ? response.goal_draft : null,
+            gitChanges:
+              isRecord(response.git_changes) && Object.keys(response.git_changes).length > 0
+                ? response.git_changes
+                : null,
           },
           turnParsed.numbers,
         );
