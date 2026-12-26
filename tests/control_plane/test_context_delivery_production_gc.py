@@ -617,6 +617,41 @@ print(f"{{r.swept}}|{{r.skipped_reason}}|{{r.deleted}}")
     assert len(remaining) == 6, remaining
 
 
+def test_readonly_empty_marker_refreshes_mtime_and_throttles_next_sweep(tmp_path: Path) -> None:
+    """An owned 0400 zero-byte legacy marker still updates mtime so the next call throttles."""
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX 0400 marker mode test")
+
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    sweep_now = time.time()
+    stale_mtime = sweep_now - 3600.0
+    marker = root / ".retention-sweep"
+    marker.write_bytes(b"")
+    os.utime(marker, (stale_mtime, stale_mtime))
+    os.chmod(marker, 0o400)
+    try:
+        first = maybe_prune_context_delivery_root(
+            root,
+            now=sweep_now,
+            min_sweep_interval_seconds=300.0,
+        )
+        assert first.swept is True and not first.failed
+        assert abs(marker.stat().st_mtime - sweep_now) < 1.0
+
+        second = maybe_prune_context_delivery_root(
+            root,
+            now=sweep_now + 1.0,
+            min_sweep_interval_seconds=300.0,
+        )
+        assert second.swept is False and second.skipped_reason == "throttled"
+    finally:
+        os.chmod(marker, 0o600)
+
+
 def test_session_level_hol_starvation_cured_via_witness_cache(tmp_path: Path) -> None:
     """Session-scoped `.retention-protected.json` entries prevent unsettled session children from starving later sessions."""
     runtime_root = tmp_path / "runtime"

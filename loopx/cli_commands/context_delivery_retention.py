@@ -229,6 +229,9 @@ def _set_marker_timestamp(fd: int, marker_path: Path, current_now: float) -> Non
     try:
         if os.fstat(fd).st_size == 0:
             os.write(fd, b"1")
+    except OSError:
+        pass
+    try:
         if os.utime in os.supports_fd:
             os.utime(fd, (current_now, current_now))
         elif os.utime in os.supports_follow_symlinks:
