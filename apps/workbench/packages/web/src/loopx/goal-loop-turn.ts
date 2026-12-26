@@ -110,7 +110,9 @@ function legacySnapshot(detail: Awaited<ReturnType<Api['getGoalDetail']>> | null
     const end = task.settledAt && Date.parse(task.settledAt);
     turns.push({
       id: task.id, source: 'co_create', turnNumber: 0, title: task.title,
-      status: task.status === 'queued_workspace' ? 'queued' : task.status,
+      status: task.status === 'queued_workspace' ? 'queued'
+        : task.status === 'dispatch_unconfirmed' ? 'paused' : task.status,
+      phase: task.status,
       startedAt: task.startedAt || task.createdAt, updatedAt: task.updatedAt,
       elapsedMs: typeof end === 'number' && typeof start === 'number' && end >= start ? end - start : null,
       tokensUsed: null, threadId: task.threadId, executorLabel: task.agent, objective: task.objective,
