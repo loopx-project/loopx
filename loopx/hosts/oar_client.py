@@ -43,6 +43,7 @@ from ..control_plane.runtime.node_probe import (
     probe_node,
 )
 from ..control_plane.runtime.private_permissions import (
+    PrivatePathChangedError,
     protect_private_path,
     require_private_path,
 )
@@ -470,6 +471,10 @@ def _ensure_private_runtime_dir(runtime_dir: Path) -> None:
         ) from exc
 
 
+_LOCATOR_READ_RETRIES = 3
+_LOCATOR_READ_RETRY_SLEEP_SECONDS = 0.025
+
+
 def _read_locator(info_path: Path, expected_fingerprint: str) -> OarHostEndpoint | None:
     try:
         require_private_path(info_path.parent, directory=True)
@@ -478,39 +483,73 @@ def _read_locator(info_path: Path, expected_fingerprint: str) -> OarHostEndpoint
             "oar_runtime_dir_untrusted",
             f"OAR runtime directory failed private ownership/permission check: {exc}",
         ) from exc
-    if sys.platform == "win32":
-        # Windows lacks O_NOFOLLOW; verify leaf type, reparse points, link count,
-        # and DACL ownership before opening the path.
+    raw_text: str | None = None
+    for attempt in range(_LOCATOR_READ_RETRIES + 1):
+        if sys.platform == "win32":
+            # Windows lacks O_NOFOLLOW; verify leaf type, reparse points, link count,
+            # and DACL ownership before opening the path.
+            try:
+                require_private_path(info_path)
+            except FileNotFoundError:
+                return None
+            except PermissionError as exc:
+                if attempt < _LOCATOR_READ_RETRIES:
+                    time.sleep(_LOCATOR_READ_RETRY_SLEEP_SECONDS)
+                    continue
+                raise OarHostError(
+                    "oar_locator_untrusted",
+                    f"OAR locator path failed private ownership/symlink check: {exc}",
+                ) from exc
+            except OSError as exc:
+                raise OarHostError(
+                    "oar_locator_untrusted",
+                    f"OAR locator path failed private ownership/symlink check: {exc}",
+                ) from exc
         try:
-            require_private_path(info_path)
+            descriptor = os.open(info_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except FileNotFoundError:
             return None
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise OarHostError(
+                    "oar_locator_untrusted",
+                    f"OAR locator path failed private ownership/symlink check: {exc}",
+                ) from exc
+            if exc.errno in {errno.EACCES, errno.EPERM}:
+                if sys.platform == "win32" and attempt < _LOCATOR_READ_RETRIES:
+                    time.sleep(_LOCATOR_READ_RETRY_SLEEP_SECONDS)
+                    continue
+                raise OarHostError(
+                    "oar_locator_untrusted",
+                    f"OAR locator path failed private ownership/symlink check: {exc}",
+                ) from exc
+            return None
+        try:
+            with os.fdopen(descriptor, "rb") as handle:
+                require_private_path(info_path, descriptor=handle.fileno())
+                raw_text = handle.read().decode("utf-8")
+            break
+        except FileNotFoundError:
+            # Locator was retired/unlinked concurrently between os.open and lstat.
+            return None
+        except PrivatePathChangedError as exc:
+            # Another legitimate daemon startup atomically replaced the locator
+            # between os.open and lstat; re-open and verify the new inode.
+            if attempt < _LOCATOR_READ_RETRIES:
+                time.sleep(_LOCATOR_READ_RETRY_SLEEP_SECONDS)
+                continue
             raise OarHostError(
                 "oar_locator_untrusted",
-                f"OAR locator path failed private ownership/symlink check: {exc}",
+                f"OAR locator failed private ownership/permission check: {exc}",
             ) from exc
-    try:
-        descriptor = os.open(info_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.EACCES, errno.EPERM}:
+        except OSError as exc:
             raise OarHostError(
                 "oar_locator_untrusted",
-                f"OAR locator path failed private ownership/symlink check: {exc}",
+                f"OAR locator failed private ownership/permission check: {exc}",
             ) from exc
-        return None
-    try:
-        with os.fdopen(descriptor, "rb") as handle:
-            require_private_path(info_path, descriptor=handle.fileno())
-            raw_text = handle.read().decode("utf-8")
-    except OSError as exc:
-        raise OarHostError(
-            "oar_locator_untrusted",
-            f"OAR locator failed private ownership/permission check: {exc}",
-        ) from exc
-    except UnicodeError:
+        except UnicodeError:
+            return None
+    if raw_text is None:
         return None
     try:
         raw = json.loads(raw_text)

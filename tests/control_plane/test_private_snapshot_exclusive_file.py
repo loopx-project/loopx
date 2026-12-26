@@ -17,6 +17,7 @@ import pytest
 
 from loopx.control_plane import effect_runtime
 from loopx.control_plane.runtime.private_permissions import (
+    PrivatePathChangedError,
     protect_private_path,
     require_private_path,
 )
@@ -125,3 +126,111 @@ def test_snapshot_read_rejects_a_hard_linked_leaf_without_changing_it(tmp_path: 
         )
     assert sentinel.read_bytes() == original
     assert link.stat().st_nlink == 2
+
+
+def test_require_private_path_raises_typed_error_on_inode_replacement(tmp_path: Path) -> None:
+    directory, leaf, _payload = _exclusive_leaf(tmp_path)
+    descriptor = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        replacement = directory / "response.next.json"
+        replacement.write_bytes(b'{"sentinel":"replaced"}')
+        protect_private_path(replacement)
+        os.replace(replacement, leaf)
+        with pytest.raises(PrivatePathChangedError, match="private IO path changed after open") as exc_info:
+            require_private_path(leaf, descriptor=descriptor)
+        assert isinstance(exc_info.value, OSError)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX lstat-to-fstat race tests")
+def test_require_private_path_handles_post_lstat_replace_unlink_and_hardlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Atomic replacement after path.lstat() and before os.fstat(descriptor)
+    #    drops opened.st_nlink to 0 while keeping dev/ino equal to the stale lstat.
+    directory, leaf, _payload = _exclusive_leaf(tmp_path)
+    descriptor = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    real_fstat = os.fstat
+    replaced = {"done": False}
+
+    def _replace_before_fstat(fd: int) -> os.stat_result:
+        if fd == descriptor and not replaced["done"]:
+            replaced["done"] = True
+            replacement = directory / "response.next.json"
+            replacement.write_bytes(b'{"sentinel":"post-lstat"}')
+            protect_private_path(replacement)
+            os.replace(replacement, leaf)
+        return real_fstat(fd)
+
+    try:
+        monkeypatch.setattr(os, "fstat", _replace_before_fstat)
+        with pytest.raises(PrivatePathChangedError, match="private IO path changed after open"):
+            require_private_path(leaf, descriptor=descriptor)
+    finally:
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        os.close(descriptor)
+
+    # 2. Concurrent unlink after lstat and before fstat propagates FileNotFoundError.
+    _dir_u, leaf_u, _ = _exclusive_leaf(tmp_path)
+    fd_u = os.open(leaf_u, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    unlinked = {"done": False}
+
+    def _unlink_before_fstat(fd: int) -> os.stat_result:
+        if fd == fd_u and not unlinked["done"]:
+            unlinked["done"] = True
+            leaf_u.unlink()
+        return real_fstat(fd)
+
+    try:
+        monkeypatch.setattr(os, "fstat", _unlink_before_fstat)
+        with pytest.raises(FileNotFoundError):
+            require_private_path(leaf_u, descriptor=fd_u)
+    finally:
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        os.close(fd_u)
+
+    # 3. Replacing with a symlink after lstat fails closed with plain OSError (not PrivatePathChangedError).
+    dir_s, leaf_s, _ = _exclusive_leaf(tmp_path)
+    target = dir_s / "target.json"
+    target.write_bytes(b'{"sentinel":"target"}')
+    protect_private_path(target)
+    fd_s = os.open(leaf_s, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    swapped_sym = {"done": False}
+
+    def _symlink_before_fstat(fd: int) -> os.stat_result:
+        if fd == fd_s and not swapped_sym["done"]:
+            swapped_sym["done"] = True
+            sym = dir_s / "sym.tmp"
+            sym.symlink_to(target)
+            os.replace(sym, leaf_s)
+        return real_fstat(fd)
+
+    try:
+        monkeypatch.setattr(os, "fstat", _symlink_before_fstat)
+        with pytest.raises(OSError, match="private IO path is not a regular owned leaf") as sym_exc:
+            require_private_path(leaf_s, descriptor=fd_s)
+        assert not isinstance(sym_exc.value, PrivatePathChangedError)
+    finally:
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        os.close(fd_s)
+
+    # 4. Adding a hard link after lstat (st_nlink == 2) fails closed with plain OSError.
+    dir_h, leaf_h, _ = _exclusive_leaf(tmp_path)
+    fd_h = os.open(leaf_h, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    linked = {"done": False}
+
+    def _hardlink_before_fstat(fd: int) -> os.stat_result:
+        if fd == fd_h and not linked["done"]:
+            linked["done"] = True
+            os.link(leaf_h, dir_h / "extra-link.json")
+        return real_fstat(fd)
+
+    try:
+        monkeypatch.setattr(os, "fstat", _hardlink_before_fstat)
+        with pytest.raises(OSError, match="private IO path is not a regular owned leaf") as hl_exc:
+            require_private_path(leaf_h, descriptor=fd_h)
+        assert not isinstance(hl_exc.value, PrivatePathChangedError)
+    finally:
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        os.close(fd_h)
