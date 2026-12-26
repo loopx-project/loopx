@@ -1097,7 +1097,11 @@ export class OarSessionHub {
           ? oarProcessEnvironment(snapshot, effectiveOverrides)
           : { ...(effectiveOverrides ?? {}), ...oarSecretDenyOverlay(effectiveOverrides), ...tokenOverlay }
         : undefined;
-      const sessionEnv = processEnv ?? (effectiveOverrides ? { ...effectiveOverrides, ...oarSecretDenyOverlay(effectiveOverrides), ...tokenOverlay } : undefined);
+      const sessionEnv =
+        processEnv ??
+        (params.env
+          ? { ...params.env, ...oarSecretDenyOverlay(params.env), ...tokenOverlay }
+          : undefined);
       const installation = await resolveRuntimeInstallation(runtime, params.executablePath, processEnv);
       openSignal.throwIfAborted();
 

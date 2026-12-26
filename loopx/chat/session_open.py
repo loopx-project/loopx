@@ -867,6 +867,7 @@ class ChatSessionLifecycleMixin:
                     reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
                     permission_mode="unrestricted_explicit",
                     client_environment=_managed_client_env(),
+                    session_env=_managed_subagent_env(),
                 )
             return ClaudeCodeAdapter.start(
                 idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,

@@ -1023,11 +1023,18 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         session_id="ordinary-claude-1",
     )
     ordinary_claude_env = captured_oar_calls[-1]["client_environment"]
+    ordinary_claude_sub_env = captured_oar_calls[-1]["session_env"]
     assert ordinary_claude_env["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock"
     assert ordinary_claude_env["CUSTOM_TOOL_VAR"] == "keep-me"
     assert ordinary_claude_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
     assert ordinary_claude_env["LOOPX_PARENT_SESSION_ID"] == "ordinary-claude-1"
     assert "LOOPX_OAR_HOST_TOKEN" not in ordinary_claude_env
+    assert "LOOPX_SUBAGENT_TOKEN" not in ordinary_claude_env
+    assert verify_subagent_capability_token(
+        store_root=store.root,
+        token=ordinary_claude_sub_env["LOOPX_SUBAGENT_TOKEN"],
+        expected_parent_session_id="ordinary-claude-1",
+    ).scope == "session"
 
     # When local_chat_url is unset: ordinary sessions keep client_environment=None,
     # while async subagent sessions still enforce the narrow allowlist.
@@ -1071,6 +1078,7 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         is_async_subagent=True,
     )
     claude_env = captured_oar_calls[-1]["client_environment"]
+    claude_sub_env = captured_oar_calls[-1]["session_env"]
     assert claude_env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
     assert claude_env["CLAUDE_CONFIG_DIR"] == "/tmp/claude-cfg"
     assert claude_env["HTTPS_PROXY"] == "http://proxy.internal:8080"
@@ -1080,6 +1088,12 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     assert "GITHUB_TOKEN" not in claude_env
     assert "CUSTOM_TOOL_VAR" not in claude_env
     assert "LOOPX_HUB_TOKEN" not in claude_env
+    assert "LOOPX_SUBAGENT_TOKEN" not in claude_env
+    assert verify_subagent_capability_token(
+        store_root=store.root,
+        token=claude_sub_env["LOOPX_SUBAGENT_TOKEN"],
+        expected_parent_session_id="claude-session-1",
+    ).scope == "session"
 
     # P2 #3: other / unknown OAR subagent runtimes (e.g. opencode, pi) fail closed to minimal safe base env.
     for unknown_agent in ("opencode", "pi"):

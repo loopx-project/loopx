@@ -2972,4 +2972,29 @@ test("channel separation isolates LOOPX_SUBAGENT_TOKEN across workbenchEnvironme
   });
   assert.equal(capturedEnvs[2]?.LOOPX_SUBAGENT_TOKEN, "core-minted-tok");
   assert.equal(capturedEnvs[2]?.loopx_subagent_token, null);
+
+  // 5) non-process runtime with workbenchEnvironment: true preserves benign params.env keys while stripping secrets and LOOPX_SUBAGENT_TOKEN.
+  const nonProcEnvs: Array<Record<string, string | null> | undefined> = [];
+  const fakeNonProcRuntime = {
+    id: "codex",
+    execution: "in_process",
+    installation: async () => ({ kind: "available", via: "sdk", version: "1.0.0" }),
+    session: async (_inst: unknown, opts: { readonly env?: Record<string, string | null> }) => {
+      nonProcEnvs.push(opts.env);
+      return makeFakeSession(`np-${nonProcEnvs.length}`);
+    },
+  };
+  const nonProcHub = new OarSessionHub({ runtimeResolver: async () => fakeNonProcRuntime as never });
+  t.after(() => nonProcHub.disposeAll());
+  await nonProcHub.openSession({
+    sessionKey: "wb-nonproc-env",
+    runtimeId: "codex",
+    cwd,
+    permissionMode: "read_only",
+    workbenchEnvironment: true,
+    env: { WB_SAFE_KEY: "keep", LOOPX_WORKBENCH_TOKEN: "drop-wb", LOOPX_SUBAGENT_TOKEN: "drop-sub" },
+  });
+  assert.equal(nonProcEnvs[0]?.WB_SAFE_KEY, "keep");
+  assert.equal(nonProcEnvs[0]?.LOOPX_WORKBENCH_TOKEN, null);
+  assert.equal(nonProcEnvs[0]?.LOOPX_SUBAGENT_TOKEN, null);
 });
