@@ -258,6 +258,8 @@ def resolve_turn_host_execution_binding(
             goal_ref=goal_ref,
             goal_admission=goal_admission,
             current_launch_decision=current_launch_decision,
+            on_session_stored=on_candidate_session_stored,
+            on_usage_observed=observe_usage if observe_codex_usage else None,
         )
 
         def resolve_oar_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
@@ -386,7 +388,10 @@ def resolve_turn_execution_wiring(
         observed_host_usage = measurement
 
     observe_codex_usage = (
-        args.host == "codex-cli"
+        (
+            args.host == "codex-cli"
+            or (args.host == "oar" and native_host_runner is None)
+        )
         and role_preview is None
         and not getattr(args, "codex_operation_tools", False)
     )

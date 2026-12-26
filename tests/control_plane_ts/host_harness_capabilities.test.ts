@@ -173,7 +173,13 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
   );
   assert.deepEqual(getHostCapabilities("dsh"), DSH_HOST_CAPABILITIES);
   assert.equal(OAR_HOST_CAPABILITIES.integration_tier, "boundary_cli");
-  assert.deepEqual(OAR_HOST_CAPABILITIES.supported_capabilities, ["session_identity_binding"]);
+  assert.deepEqual(OAR_HOST_CAPABILITIES.supported_capabilities, [
+    "epoch_reset",
+    "managed_thread_resume",
+    "local_file_pointer_read",
+    "session_identity_binding",
+    "delta_captured_file",
+  ]);
   assert.deepEqual(getHostCapabilities("oar"), OAR_HOST_CAPABILITIES);
   assert.equal(Object.isFrozen(AGY_HOST_CAPABILITIES), true);
   assert.equal(Object.isFrozen(CLAUDE_HOST_CAPABILITIES.supported_capabilities), true);
@@ -237,11 +243,11 @@ test("capability lookup and tier/capability list filters behave deterministicall
     listHostCapabilities({ capability: "managed_thread_resume" }).map(
       (item) => item.host_id,
     ),
-    ["codex-app-server", "codex-cli"],
+    ["codex-app-server", "codex-cli", "oar"],
   );
   assert.deepEqual(
     listHostCapabilities({ capability: "epoch_reset" }).map((item) => item.host_id),
-    ["codex-cli", "codex-cli-hooks"],
+    ["codex-cli", "codex-cli-hooks", "oar"],
   );
   assert.deepEqual(
     listHostCapabilities({ capability: "fold_and_prefetch" }).map(

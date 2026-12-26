@@ -256,3 +256,55 @@ def test_oar_failure_keeps_only_the_selected_resume_identity(turn, monkeypatch, 
     expected = {"open": "transport_lost", "outcome": "rate_limited"}.get(phase, "contract_rejected")
     assert failure.value.failure_kind == expected
     assert failure.value.native_session_sha256 == (native_session_digest("original") if resumed else None)
+
+
+@pytest.mark.parametrize(
+    ("raw_usage", "expected_in", "expected_out", "expected_cached"),
+    [
+        ({"input": 1200, "output": 340, "cacheRead": 960}, 1200, 340, 960),
+        ({"tokens": {"input_tokens": 2500, "output_tokens": 500, "cached_input_tokens": 1800}}, 2500, 500, 1800),
+    ],
+)
+def test_oar_turn_emits_session_stored_and_usage_readback(
+    turn, raw_usage, expected_in, expected_out, expected_cached,
+):
+    client, run = turn
+    client.outcome = {
+        "kind": "ended",
+        "outcome": {"kind": "completed"},
+        "usage": raw_usage,
+    }
+    stored_docs: list[dict] = []
+    observed_usage: list[dict] = []
+    result = run(
+        model="deepseek-flash",
+        on_session_stored=stored_docs.append,
+        on_usage_observed=lambda m: observed_usage.append(dict(m)),
+    )
+    assert result["result_kind"] == "wait"
+    assert stored_docs and stored_docs[-1]["session_id"] == "original"
+    assert len(observed_usage) == 1
+    assert observed_usage[0]["model"] == "deepseek-flash"
+    assert observed_usage[0]["input_tokens"] == expected_in
+    assert observed_usage[0]["output_tokens"] == expected_out
+    assert observed_usage[0]["cache_tokens"] == expected_cached
+
+
+def test_oar_turn_cli_records_host_usage_readback_in_journal(oar_cli):
+    runtime, client, _, run = oar_cli
+    client.outcome = {
+        "kind": "ended",
+        "outcome": {"kind": "completed"},
+        "usage": {"input": 4200, "output": 310, "cacheRead": 3000},
+    }
+    code, result = run("pi", "--oar-model", "deepseek/deepseek-flash", "--turn-instance-id", "oar-usage-check")
+    assert code == 0 and result["status"] == "stopped"
+    journal_path, = (runtime / "goals/loopx-turn-fixture/turns").glob("*.json")
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    attempt_usage = journal.get("host_attempt_usage") or {}
+    assert attempt_usage, f"expected host_attempt_usage in journal: {journal.keys()}"
+    latest_usage = next(iter(attempt_usage.values()))
+    assert latest_usage["model"] == "deepseek/deepseek-flash"
+    assert latest_usage["input_tokens"] == 4200
+    assert latest_usage["output_tokens"] == 310
+    assert latest_usage["cache_tokens"] == 3000

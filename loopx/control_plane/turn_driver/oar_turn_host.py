@@ -211,6 +211,8 @@ def run_oar_turn_host(
     oar_client: OarSessionClient | None = None,
     oar_scripted_turns: list[dict[str, Any]] | None = None,
     timeout_seconds: float | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one governed LoopX Turn on any OAR runtime via ``OarSessionHost``."""
     assert_turn_host_request_version(request)
@@ -315,6 +317,8 @@ def run_oar_turn_host(
                 session_profile_digest=profile_digest, session_file=session_file,
                 expected_document=original,
             )
+            if original is not None and on_session_stored is not None:
+                on_session_stored(original)
 
         if goal_admission is None:
             commit()
@@ -396,6 +400,14 @@ def run_oar_turn_host(
         or prompt_result.get("compaction_observed") is True
     )
     store_session(final_id or native_session_id, reserved_epoch if compacted else delivered_epoch)
+    if on_usage_observed is not None:
+        from .codex_cli import _observe_oar_codex_usage
+
+        _observe_oar_codex_usage(
+            prompt_result,
+            model=model or (opened.get("model") if isinstance(opened.get("model"), str) else None),
+            observe=on_usage_observed,
+        )
 
     raw_text = str(prompt_result.get("text") or "")
     parsed = parse_model_json(raw_text)
@@ -421,6 +433,8 @@ def build_oar_turn_host_runner(
     goal_ref: Mapping[str, Any] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     current_launch_decision: Callable[[Path], Mapping[str, Any]] | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
+    on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Create a ``host_runner`` callable for ``loopx turn run-once --host oar``."""
     raw_runtime = getattr(args, "oar_runtime", None) or ""
@@ -456,6 +470,8 @@ def build_oar_turn_host_runner(
             permission_mode=permission_mode,
             goal_admission=admission,
             timeout_seconds=timeout_seconds,
+            on_session_stored=on_session_stored,
+            on_usage_observed=on_usage_observed,
         )
 
     return _run
