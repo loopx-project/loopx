@@ -98,6 +98,7 @@ function progressHistory(params: JsonObject): JsonObject {
   const allowed = new Set(ids);
   const latest = new Map<string, JsonObject>();
   const turns = new Set<string>(), effects = new Set<string>();
+  let incomplete = 0, incompleteRetry: JsonObject | undefined;
   let finalTodo = "";
   for (const [index, value] of runs.entries()) {
     const run = object(value);
@@ -120,6 +121,7 @@ function progressHistory(params: JsonObject): JsonObject {
           : closedBoundWindow(run, bounds.lineage, proof)),
       "a non-progress attempt needs its original task journal");
       if (final) return {requires_window: true};
+      incomplete = 0;
       turns.add(key);
       effects.add(effect);
       continue;
@@ -142,7 +144,14 @@ function progressHistory(params: JsonObject): JsonObject {
           && (final || (ids.length === 1 && closedTaskWindow(run, proof))),
       "only a verified stop may close a task window");
       if (final && repair) return {requires_window: true};
+      // Count only consecutive malformed replies in this verified history.
+      // A genuine wait is a dependency, not another failed attempt.
+      incomplete = receipt.result_kind === "wait" && proof.incomplete_result === true ? incomplete + 1 : 0;
+      if (final && incomplete && proof.delivered_live_steer !== true) {
+        incompleteRetry = incompleteWindow(incomplete, proof);
+      }
     } else {
+      incomplete = 0;
       requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
         && receipt.status === "committed" && run.status === "committed"
         && (!has(run, "ok") || run.ok === true) && (!has(run, "dry_run") || run.dry_run === false)
@@ -159,7 +168,7 @@ function progressHistory(params: JsonObject): JsonObject {
   requireThat(latest.size === ids.length && finalTodo === bounds.lineage.todo_id,
     "progress history must cover every Todo and end on the requested lineage");
   const exhausted = latest.get(finalTodo)?.status === "committed" && bounds.completed_turns === bounds.max_turns;
-  return {latest: [...latest.values()], exhausted};
+  return {latest: [...latest.values()], exhausted, ...(incompleteRetry && {incomplete_retry: incompleteRetry})};
 }
 
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;
@@ -532,6 +541,17 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
     && object(result.agent_selection).host_invoked === true
     && object(result.agent_selection).todo_id === binding.todo_id
     && turnStartHookMutation(result) !== null;
+}
+
+// A recheck may request fresh Quota admission. It never grants a Turn.
+function incompleteWindow(count: number, proof: JsonObject): JsonObject {
+  if (count === 1) return {recheck: true};
+  const now = proof.observed_at_ms;
+  if (count > 4 || typeof now !== "number" || !Number.isSafeInteger(now)
+      || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
+  const due = Date.parse(proof.stop) + 300_000 * 2 ** (count - 2);
+  if (!Number.isSafeInteger(due)) return {};
+  return now >= due ? {recheck: true} : {next_eligible_at_ms: due};
 }
 
 function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject, waiting = false, minSeconds = 0): number | null {

@@ -209,6 +209,12 @@ export function projectPeerCoordinationDigest(value: unknown): JsonObject {
 
   const omittedCount = newOpportunities.length - packed.length;
   const digest = makeDigestEnvelope(packed, omittedCount);
+  // Pack facts first. A display cursor deduplicates optional suggestions,
+  // without establishing a retained model baseline or an acknowledgement.
+  if (packed.length && !activeOpportunityIds.some(id => seenSet.has(id))) {
+    const optional = "agent-directory";
+    if (serializedDeltaBytes({...digest, optional}) <= maxBytes) digest.optional = optional;
+  }
   const serializedBytes = serializedDeltaBytes(digest);
   if (serializedBytes > maxBytes) {
     throw new EffectRuntimeRequestError(

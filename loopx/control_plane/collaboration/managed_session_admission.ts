@@ -217,23 +217,30 @@ function matchesReplanAttempt(prior: JsonObject, request: JsonObject, attempt: s
     && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
 }
 
-/** The immediately preceding executor may differ. Never change the
- * revision set, checkout or actor and never authorize a task replay. */
-function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
+function lastExecutorHandoff(session: JsonObject) {
   const history = session.upstream_context_history;
   const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
   const source = managedEndpoint(previous?.agent_id);
   if (!previous || !source || previous.agent_id === session.agent_id
       || typeof previous.thread_id !== "string" || !previous.thread_id
       || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
-      || previous.thread_id === session.upstream_thread_id
-      || !isDeepStrictEqual(prior.loopx_request, {...request, host: source.host})) return false;
+      || previous.thread_id === session.upstream_thread_id) return null;
+  const at = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
+  return {previous, source, at};
+}
+
+/** The immediately preceding executor may differ. Never change the
+ * revision set, checkout or actor and never authorize a task replay. */
+function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
+  const move = lastExecutorHandoff(session);
+  if (!move || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
+  const {previous, source, at: cutover} = move;
+  const history = session.upstream_context_history;
   // Original cutovers recorded only the endpoint. Within one transport
   // we must know the interruption preceded this particular handoff.
   if (previous.handoff_at === undefined) return source.host !== request.host
     && (receiverStart === undefined || Array.isArray(history) && history.length === 1);
   const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
-  const cutover = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
   return end !== null && cutover !== null && end <= cutover
     && (receiverStart === undefined || cutover <= receiverStart);
 }
@@ -523,7 +530,7 @@ function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: Json
 
 /** The short retry must follow a matching unstarted attempt in the same slot. */
 function resumeFailureAfterRefusal(
-  request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
+  session: JsonObject, request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
 ): boolean {
   const first = jsonObject(basis.preparation_source);
   if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
@@ -535,6 +542,17 @@ function resumeFailureAfterRefusal(
   if (end === null || next === null || end >= next || next > stop) return false;
   if (basis.obligation == null) {
     return isManagedPreDispatchFailure(first) && first.started_at === null && first.error_code === "resume_failed";
+  }
+  // Two OAR executors can have identical requests. A handoff during or
+  // after the refusal cannot authorize recovery on the receiving endpoint.
+  const history = session.upstream_context_history;
+  if (request.host === "oar" && history != null) {
+    if (!Array.isArray(history)) return false;
+    if (history.length) {
+      const entered = lastExecutorHandoff(session)?.at ?? null;
+      const created = typeof first.created_at === "string" ? parseTodoTimestampMicros(first.created_at) : null;
+      if (entered === null || created === null || created < entered || created > end) return false;
+    }
   }
   return refusedReviewStart(first, basis.journal);
 }
@@ -600,10 +618,10 @@ function quotaRecoveryAttempt(
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
   const retryOperation = nextManagedRetryOperation(parsed);
   const afterDelay = (seconds: number) => evaluateManagedRetryDelay(completedMicros, nowMs, seconds, retryOperation);
+  const validTarget = review || choices
+    ? request.todo_id === null
+    : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     // Stop is durable before Chat changes status. Even server_restarted can mask it.
     if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
       return {retry_allowed: false};
@@ -618,19 +636,17 @@ function quotaRecoveryAttempt(
     return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
   }
   if (transientPrehost) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || result === null || effects === null
         || !isManagedPreHostZeroEffectFailure(prior, result, effects, basis.journal)) {
       return {retry_allowed: false};
     }
+    // An attempted selection has its own receipt and retry rules.
+    if (choices && parsed.is_primary && result.error_code !== "lock_acquire_timeout"
+        && (result.agent_selection !== undefined || result.effects_scope !== "current_invocation"
+            || !repeatableTurnStart(result))) return {retry_allowed: false};
     return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
   }
   if (basis.pre_dispatch_recovery === true) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || basis.journal !== "absent"
         || (!refusedReview && !isManagedPreDispatchFailure(prior))) {
       return {retry_allowed: false};
@@ -642,7 +658,7 @@ function quotaRecoveryAttempt(
         && prior.error_code === "runtime_unavailable"
         && isManagedPreDispatchFailure(prior);
       if (!runtimeUnavailableRetry && (parsed.preliminary_suffix !== "precommit-retry"
-          || !resumeFailureAfterRefusal(request, slot, basis, prior, completedMicros))) {
+          || !resumeFailureAfterRefusal(session, request, slot, basis, prior, completedMicros))) {
         return {retry_allowed: false};
       }
     }

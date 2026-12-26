@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .m4_live_replay import DEFAULT_M4_LIVE_CODEX_MODEL, run_m4_live_pilot
 from .m4_session_retrieval import (
     M4_MAX_HIT_CHARS,
     M4_MAX_READ_SLICE_CHARS,
@@ -94,9 +95,9 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
         lines.append("- M6 uses the separate interactive discovery study. This run contains no M6 model result.")
     if "m5_live_replay" in payload:
         lines.append("- M5 requires Tier-0. Live replay is unavailable.")
-    if "m4_live_replay" in payload:
-        lines.append("- M4 live replay is unavailable. Run `--tier 0 --suite m4` for provider checks.")
-    if isinstance(tier1, dict) and tier1.get("passed") is not None:
+    if payload.get("m4_live_replay") == "unimplemented":
+        lines.append("- M4 live replay requires `--live`. Run `--tier 0 --suite m4` for deterministic provider checks.")
+    if isinstance(tier1, dict) and not tier1.get("skipped") and tier1.get("passed") is not None:
         lines.append(
             f"- **Tier-1 Dual-Model Suite:** `passed={tier1['passed']}` "
             f"(`wall={tier1['wall_seconds']}s`)"
@@ -129,6 +130,23 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
                 f"{base_eff.get('prompt_tokens')} → {head_eff.get('prompt_tokens')} | "
                 f"{d.get('uncached_input_tokens')} | {d.get('completion_tokens')} | "
                 f"{base_eff.get('total_tokens')} → {head_eff.get('total_tokens')} | {d.get('total_tokens')} |"
+            )
+        lines.append("")
+    m4_live = payload.get("m4_tier1_live")
+    if isinstance(m4_live, dict) and not m4_live.get("skipped"):
+        lines.extend(
+            [
+                f"- **M4 Stage 1B Live Replay (`model={m4_live['model_id']}`, `pairs={m4_live['pair_count']}`, `wall={m4_live['wall_seconds']}s`):**",
+                "",
+                "| Arm | Pass Rate | Uptake Rate | Dead-End Rate | Harmful Adoption | Uncached Tok | Total Tok | Sentinel OK |",
+                "|---|---:|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for arm_id, row in m4_live.get("arms", {}).items():
+            lines.append(
+                f"| `{arm_id}` | `{row['pass_rate']}` | `{row['uptake_rate']}` | "
+                f"`{row['repeated_dead_end_rate']}` | `{row['harmful_adoption_rate']}` | "
+                f"`{row['uncached_input_tokens_sum']}` | `{row['total_tokens_sum']}` | `{row['sentinel_passed']}` |"
             )
         lines.append("")
     return "\n".join(lines)
@@ -200,6 +218,12 @@ def _parser() -> argparse.ArgumentParser:
         default="auto",
         help="M1 context-delivery mode: auto = Base off vs Head on; off/on = pin both arms to same setting.",
     )
+    parser.add_argument(
+        "--m4-pair-limit",
+        type=int,
+        default=24,
+        help="Number of paired M4 decision points to replay in Tier-1 live runs (default: 24 = 12 M4a + 12 M4b).",
+    )
     parser.add_argument("--max-total-seconds", type=_positive_finite_float, default=180.0)
     parser.add_argument("--per-call-timeout-seconds", type=_positive_finite_float, default=45.0)
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
@@ -216,6 +240,8 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.m4_pair_limit < 1:
+        parser.error("--m4-pair-limit must be positive")
     if args.pin_exact_base_ref and not args.base_ref:
         parser.error("--pin-exact-base-ref requires --base-ref")
     effective_main_ref = args.base_ref if args.pin_exact_base_ref else args.main_ref
@@ -253,20 +279,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         if any(s in M6_IDS for s in selected_scenarios):
             report["m6_live_replay"] = "use_separate_discovery_study"
             report["passed"] = False
-        if any(s in M4_SCENARIO_IDS for s in selected_scenarios):
-            report["m4_live_replay"] = "unimplemented"
-            report["passed"] = False
         if any(s in M5_IDS for s in selected_scenarios):
             report["m5_live_replay"] = "unimplemented"
             report["passed"] = False
         tier1_scenarios = tuple(s for s in selected_scenarios if s in MICROBENCH_SCENARIO_IDS)
+        m4_selected = tuple(s for s in selected_scenarios if s in M4_SCENARIO_IDS)
+        if m4_selected:
+            if not args.live:
+                report["m4_live_replay"] = "unimplemented"
+                report["passed"] = False
+                report["m4_tier1_live"] = {
+                    "schema_version": "loopx_m4_live_stage1b_pilot_v0",
+                    "skipped": True,
+                    "reason": "live_opt_in_required",
+                }
+            else:
+                m4_model = DEFAULT_M4_LIVE_CODEX_MODEL if args.codex_model == DEFAULT_CODEX_MODEL else args.codex_model
+                report["m4_tier1_live"] = run_m4_live_pilot(
+                    pair_limit=args.m4_pair_limit,
+                    scenarios=m4_selected,
+                    model_id=m4_model,
+                    per_trial_timeout_seconds=args.per_call_timeout_seconds,
+                )
+                report["passed"] = report["passed"] and report["m4_tier1_live"]["passed"]
         if not tier1_scenarios:
             report["tier1"] = {
                 "schema_version": "loopx_microbench_receipt_v0",
                 "tier": "tier1_dual_model",
                 "skipped": True,
-                "reason": "m6_separate_study" if "m6_live_replay" in report else "m5_live_replay_unimplemented" if "m5_live_replay" in report else "m4_live_replay_unimplemented",
-                "passed": None,
+                "reason": "m6_separate_study" if "m6_live_replay" in report else "m5_live_replay_unimplemented" if "m5_live_replay" in report else "m4_only_suite_selected" if args.live else "m4_live_replay_unimplemented",
+                "passed": report["passed"] if args.live and m4_selected else None,
             }
         elif not args.live:
             report["tier1"] = {
@@ -308,14 +350,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     assert_public_safe_payload(report, label="microbench_suite_report")
     json_payload = json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
-    rendered = render_microbench_markdown(report) if args.format == "markdown" else json_payload
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered + "\n", encoding="utf-8")
     if args.output_json is not None:
         assert_public_safe_payload(report, label="microbench_output_json")
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json_payload + "\n", encoding="utf-8")
+    rendered = render_microbench_markdown(report) if args.format == "markdown" else json_payload
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
     return 0 if report["passed"] else 1
 

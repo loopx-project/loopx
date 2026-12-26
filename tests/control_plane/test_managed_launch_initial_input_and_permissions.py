@@ -408,16 +408,16 @@ def test_http_managed_codex_session_uses_guarded_permission_and_delivers_initial
 
         if permission_mode == "workspace_write":
             from loopx.chat import store as storage
-            write = storage._atomic_write_json
+            real_tx = storage.chat_store_transact
 
-            def fail_input(path: Path, *args: Any, **kwargs: Any) -> None:
-                if path.name == failed_file:
-                    raise OSError("injected launch write failure")
-                write(path, *args, **kwargs)
+            def fail_create(runtime_root: Path, op: str, params: Any = None, **kwargs: Any) -> Any:
+                if op == "session.create":
+                    raise OSError(f"injected launch write failure ({failed_file})")
+                return real_tx(runtime_root, op, params, **kwargs)
 
             for failed_file in ("initial_input.json", "session.json"):
                 with monkeypatch.context() as fault:
-                    fault.setattr(storage, "_atomic_write_json", fail_input)
+                    fault.setattr(storage, "chat_store_transact", fail_create)
                     failed, _ = request_json("/api/chat/sessions", launch)
                     assert failed >= 400
                 assert store.list_sessions(goal_id=goal_id) == []

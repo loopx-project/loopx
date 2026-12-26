@@ -70,6 +70,12 @@ uv run --extra test python -m benchmark.microbench.run \
   --live \
   --max-total-seconds 180 \
   --format markdown
+uv run --extra test python -m benchmark.microbench.run \
+  --tier 1 \
+  --suite m4 \
+  --live \
+  --m4-pair-limit 6 \
+  --format markdown
 ```
 
 ## Comparing saved runs

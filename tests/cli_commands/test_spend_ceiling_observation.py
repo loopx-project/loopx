@@ -177,6 +177,18 @@ def _void_receipt(*, ago: timedelta = timedelta(hours=1), slots: int = 1) -> dic
     return receipt
 
 
+def _spend_receipt(*, ago: timedelta = timedelta(hours=1), slots: int = 1) -> dict:
+    """A readable slot-spend ledger receipt, not a run that carried usage."""
+    receipt = _run("spent", ago=ago)
+    receipt["classification"] = "quota_slot_spent"
+    receipt["quota_event"] = {
+        "event_type": "quota_slot_spent",
+        "run_generated_at": receipt["generated_at"],
+        "slots": slots,
+    }
+    return receipt
+
+
 def test_slot_void_bookkeeping_rows_do_not_break_measured_coverage(tmp_path: Path) -> None:
     voided = _void_receipt()
     rows = [
@@ -186,6 +198,158 @@ def test_slot_void_bookkeeping_rows_do_not_break_measured_coverage(tmp_path: Pat
     root = _runtime(tmp_path, rows)
     assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
         "unit": "tokens", "observed": 30, "coverage": "complete"}
+
+
+def test_ledger_receipt_only_window_measures_complete_zero_spend(tmp_path: Path) -> None:
+    rows = [
+        _run("aged-out", ago=timedelta(days=3), usage=_usage(input_tokens=50, cost_usd=0.5)),
+        _spend_receipt(ago=timedelta(hours=2)),
+        _void_receipt(ago=timedelta(hours=1)),
+    ]
+    root = _runtime(tmp_path, rows)
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 0, "coverage": "complete"}
+    assert _observed_spend(root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0, "coverage": "complete"}
+    assert _observed_spend(root, GOAL_ID, "tokens", "7d") == {
+        "unit": "tokens", "observed": 50, "coverage": "complete"}
+
+    fresh = _runtime(tmp_path / "fresh", [_void_receipt(ago=timedelta(hours=1))])
+    assert _observed_spend(fresh, GOAL_ID, "tokens", "7d") == {
+        "unit": "tokens", "observed": 0, "coverage": "complete"}
+    assert _observed_spend(fresh, GOAL_ID, "usd", "7d") == {
+        "unit": "usd", "observed": 0, "coverage": "complete"}
+
+
+def test_preview_and_admit_succeed_when_only_ledger_receipts_are_in_window(
+    tmp_path: Path,
+) -> None:
+    rows = [_spend_receipt(ago=timedelta(hours=2)), _void_receipt(ago=timedelta(hours=1))]
+    root = _runtime(tmp_path, rows)
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "24h", "amount": 100},
+    ])
+
+    rc, preview = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+    assert rc == 0, preview
+    assert preview["decision"]["decision"] == "admit", preview["decision"]
+    assert preview["decision"]["observed"] == 0, preview["decision"]
+
+    rc, admitted = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-receipt-only",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-2",
+    ])
+    assert rc == 0, admitted
+    assert admitted["decision"]["decision"] == "admit", admitted["decision"]
+
+    usd_root = _runtime(tmp_path / "usd", [_void_receipt(ago=timedelta(hours=1))])
+    _configure(tmp_path / "usd", usd_root, [
+        {"agent_id": None, "unit": "usd", "mode": "hard", "window": "24h", "amount": 5},
+    ])
+    rc, usd_preview = _cli(tmp_path / "usd", usd_root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "1", "--launch-bound-unit", "usd",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-usd",
+    ])
+    assert rc == 0, usd_preview
+    assert usd_preview["decision"]["decision"] == "admit", usd_preview["decision"]
+    assert usd_preview["decision"]["observed"] == 0, usd_preview["decision"]
+
+
+def test_unreadable_or_malformed_ledger_receipt_alone_still_fails_closed(
+    tmp_path: Path,
+) -> None:
+    unreadable = _run("broken-void", ago=timedelta(hours=1))
+    unreadable["classification"] = "quota_slot_voided"
+    root = _runtime(tmp_path / "unreadable", [unreadable])
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 0, "coverage": "partial"}
+    assert _observed_spend(root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0, "coverage": "partial"}
+
+    bad_timestamp = _void_receipt(ago=timedelta(hours=1))
+    bad_timestamp["generated_at"] = "not-a-timestamp"
+    bad_ts_root = _runtime(tmp_path / "bad-ts", [bad_timestamp])
+    assert _observed_spend(bad_ts_root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 0, "coverage": "partial"}
+
+
+def test_ledger_receipt_carrying_unpriced_usage_fails_closed_for_usd(tmp_path: Path) -> None:
+    unpriced_receipt = _spend_receipt(ago=timedelta(hours=1))
+    unpriced_receipt["usage"] = _usage(input_tokens=500, output_tokens=100)
+    alone_root = _runtime(tmp_path / "alone", [unpriced_receipt])
+    assert _observed_spend(alone_root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 600, "coverage": "complete"}
+    assert _observed_spend(alone_root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0, "coverage": "partial"}
+
+    mixed_root = _runtime(tmp_path / "mixed", [
+        _run("priced", ago=timedelta(hours=1), usage=_usage(input_tokens=20, cost_usd=0.25)),
+        unpriced_receipt,
+    ])
+    assert _observed_spend(mixed_root, GOAL_ID, "usd", "24h") == {
+        "unit": "usd", "observed": 0.25, "coverage": "partial"}
+
+
+def test_agent_scoped_ledger_receipt_only_window_is_complete_zero(tmp_path: Path) -> None:
+    agent_receipt = _void_receipt(ago=timedelta(hours=1))
+    agent_receipt["agent_id"] = "agent-a"
+    rows = [
+        agent_receipt,
+        _run("other", ago=timedelta(hours=1), agent_id="agent-b",
+             usage=_usage(input_tokens=45, cost_usd=0.45)),
+    ]
+    root = _runtime(tmp_path, rows)
+    rules = [
+        {"agent_id": None, "unit": "tokens", "window": "24h"},
+        {"agent_id": "agent-a", "unit": "tokens", "window": "24h"},
+    ]
+    assert _observed_for_rules(root, GOAL_ID, rules) == {
+        "": {"unit": "tokens", "observed": 45, "coverage": "complete"},
+        "agent-a": {"unit": "tokens", "observed": 0, "coverage": "complete"},
+    }
+    assert _observed_spend(root, GOAL_ID, "usd", "24h", agent_id="agent-a") == {
+        "unit": "usd", "observed": 0, "coverage": "complete"}
+
+
+def test_usage_coverage_shares_observation_clock_at_window_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.quota.spend_observation as spend_observation_module
+
+    fixed_now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+    boundary_unmeasured = {
+        "goal_id": GOAL_ID,
+        "run_id": "boundary-unmeasured",
+        "generated_at": (fixed_now - timedelta(hours=24)).isoformat(),
+    }
+    recent_measured = {
+        "goal_id": GOAL_ID,
+        "run_id": "recent-measured",
+        "generated_at": (fixed_now - timedelta(hours=1)).isoformat(),
+        "usage": _usage(input_tokens=40),
+    }
+    root = _runtime(tmp_path, [boundary_unmeasured, recent_measured])
+    _configure(tmp_path, root, [
+        {"agent_id": None, "unit": "tokens", "mode": "hard", "window": "24h", "amount": 1000},
+    ])
+
+    ticks = iter([fixed_now, fixed_now + timedelta(seconds=5), fixed_now + timedelta(seconds=10)])
+    monkeypatch.setattr(spend_observation_module, "now_utc", lambda: next(ticks))
+
+    rc, preview = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--preview",
+        "--launch-bound-amount", "10", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-clock",
+    ])
+    assert rc == 0, preview
+    assert preview["decision"]["decision"] == "deny", preview["decision"]
+    assert preview["decision"]["reason_code"] == "spend_measurement_incomplete", preview["decision"]
 
 
 def test_preview_admits_when_only_bookkeeping_rows_join_measured_history(tmp_path: Path) -> None:
