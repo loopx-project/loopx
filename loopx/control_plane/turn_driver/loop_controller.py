@@ -441,7 +441,11 @@ def decide_loop_disposition(
 _DecisionBuilder = Callable[[], Mapping[str, Any] | None]
 
 
-def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+def _progress_facts(
+    execution: Mapping[str, Any], observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if observation and execution.get("status") == "failed":
+        return ScheduledTurnCheck(execution, stop_observation=observation).facts()["execution"]
     if "status" not in execution:
         return _interrupted_facts(execution)["interrupted"]
     facts = _execution_facts(execution)
@@ -513,7 +517,11 @@ def resolve_validated_progress_continuation_step(
     with effect_runtime_request_scope():
         if any(not isinstance(execution, Mapping) for execution in prior_executions):
             return None
-        runs = [_progress_facts(execution) for execution in prior_executions]
+        runs = [
+            _progress_facts(run, stop_observation if i == len(prior_executions) - 1
+                            else (closed_windows or {}).get(str(run.get("resume_turn_key"))))
+            for i, run in enumerate(prior_executions)
+        ]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
         if quota_bound and closed_windows:

@@ -597,11 +597,12 @@ def _next_advancement(
         elif result is None and len(todo_ids) == 1:
             result = progress_after_failed_start(store, actor, next(iter(todo_ids)), slot, first, turn, following)
             substituted = True
-        # Carry an interrupted bound attempt in its own slot. Its journal
+        # Carry an unsettled bound attempt in its own slot. Its journal
         # and a fresh wake must both qualify before we can offer more work.
-        interrupted = (result is None and original is not None and "status" not in original
-                       and not choices and max_turns is None and controller is not None and len(todo_ids) == 1)
-        if interrupted:
+        unsettled = (result is None and original is not None
+                     and ("status" not in original or original.get("result_kind") == "validation_failed")
+                     and not choices and max_turns is None and controller is not None and len(todo_ids) == 1)
+        if unsettled:
             result, substituted = original, False
         if result is None:
             # A missing earlier selection in an already advanced sequence
@@ -613,7 +614,7 @@ def _next_advancement(
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else {}
         if not isinstance(lineage, Mapping):
             return None
-        tid = next(iter(todo_ids)) if interrupted else lineage.get("todo_id")
+        tid = next(iter(todo_ids)) if unsettled else lineage.get("todo_id")
         if not isinstance(tid, str) or tid not in todo_ids:
             return None
         if substituted:
@@ -624,7 +625,7 @@ def _next_advancement(
             if newer is not None:
                 result = newer
                 recovered.add(tid)
-        if prefix and not interrupted:
+        if prefix and not unsettled:
             actual = result.get("receipt")
             if (not isinstance(actual, Mapping) or not isinstance(actual.get("turn_key"), str)
                     or not isinstance(actual.get("settlement_effect_id"), (str, type(None)))
@@ -632,14 +633,14 @@ def _next_advancement(
                     or actual.get("settlement_effect_id") in effects):
                 return None
         writeback = not choices and max_turns is None and needs_settlement_journal(result)
-        if controller is not None and (result.get("status") == "stopped" or writeback or interrupted) and not substituted:
+        if controller is not None and (result.get("status") == "stopped" or writeback or unsettled) and not substituted:
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
                 latest = i == len(attempts) - 1
                 observation = task_stop_observation(controller, session, owner, turn, result, latest=latest)
-                if interrupted and observation and (observation["turn_key"] in keys
+                if unsettled and observation and (observation["turn_key"] in keys
                         or observation["identity"].get("effect_id") in effects):
                     return None
                 if latest:
