@@ -1047,6 +1047,10 @@ export function createEffectRuntimeHandlers(
       "async_subagent.list.project",
       lazyHandler(() => import("./collaboration/async_subagent.ts"), ({projectAsyncSubagentList}) => projectAsyncSubagentList),
     ],
+    [
+      "async_subagent.redact_text",
+      lazyHandler(() => import("./collaboration/async_subagent.ts"), ({redactAsyncSubagentText}) => redactAsyncSubagentText),
+    ],
   ]);
 }
 

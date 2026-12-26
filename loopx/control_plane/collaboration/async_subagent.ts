@@ -882,6 +882,17 @@ export interface ProjectedAsyncSubagentList {
   truncated: boolean;
 }
 
+/** Redact capability tokens/secrets from raw child transcript text. */
+export function redactAsyncSubagentText(params: JsonObject): { texts: string[] } {
+  const input = requireJsonObject(params, "async_subagent.redact_text params");
+  const rawTexts = Array.isArray(input.texts) ? input.texts : [];
+  const redactedTokens = normalizeRedactedTokens(input.redacted_tokens);
+  const texts = rawTexts
+    .filter((value): value is string => typeof value === "string")
+    .map(value => redactSubagentSecrets(value, redactedTokens));
+  return { texts };
+}
+
 export function projectAsyncSubagentList(params: JsonObject): ProjectedAsyncSubagentList {
   const input = requireJsonObject(params, "async_subagent.list.project params");
   const parentSessionId = requireOpaqueId(input.parent_session_id, "parent_session_id");

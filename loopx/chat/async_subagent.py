@@ -1215,15 +1215,33 @@ def read_async_subagent(controller: Any, parent_session_id: str, child_session_i
     )
     item = (projected.get("subagents") or [None])[0]
     raw_messages = controller.store.messages(child_sid)[-100:]
+    raw_texts = [
+        str(msg.get("text") or "")[:8000]
+        for msg in raw_messages
+        if isinstance(msg, Mapping)
+    ]
+    # Transcript text is returned to read-only link viewers; apply the same
+    # capability-token/secret redaction as callbacks and list projections.
+    redacted = effect_runtime_result(
+        "async_subagent.redact_text",
+        {"texts": raw_texts},
+    )
+    redacted_texts = redacted.get("texts") if isinstance(redacted, Mapping) else None
+    if not isinstance(redacted_texts, list) or len(redacted_texts) != len(raw_texts):
+        raise AsyncSubagentError(
+            "subagent transcript redaction unavailable",
+            status_code=503,
+            error_code="subagent_redaction_failed",
+        )
     messages = [
         {
             "id": str(msg.get("id") or msg.get("message_id") or ""),
             "role": str(msg.get("role") or "agent"),
-            "text": str(msg.get("text") or "")[:8000],
+            "text": redacted_texts[index],
             "turn_id": msg.get("turn_id"),
             "created_at": msg.get("created_at"),
         }
-        for msg in raw_messages
+        for index, msg in enumerate(raw_messages)
         if isinstance(msg, Mapping)
     ]
     return {"ok": True, "subagent": item, "messages": messages}
