@@ -1,8 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  readRegularBytesSync,
+  readRegularTextSync,
+} from "./verify_tree_regular_file_io.ts";
+
+const MAX_DRIFT_GUARD_FILE_BYTES = 32 * 1024 * 1024;
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {
   LOOPX_VERIFY_TREE_PACK,
@@ -450,6 +456,16 @@ function evaluateV2ManifestAndDiscover(
         });
         continue;
       }
+      if (entryLstat.isSymbolicLink()) {
+        failed = true;
+        findings.push({
+          code: "EXTERNAL_PACK_MOUNT_ERROR",
+          severity: "error",
+          subject: entryRel,
+          message: `External pack '${binding.pack_id}' entry '${entryRel}' must not be a symlink.`,
+        });
+        continue;
+      }
       if (targetStat.isDirectory()) {
         if (entryName === "__pycache__" || entryName.startsWith(".")) {
           continue;
@@ -468,7 +484,21 @@ function evaluateV2ManifestAndDiscover(
         continue;
       }
       if (entryName.endsWith(".py")) {
-        const fileHash = sha256Hex(readFileSync(entryAbs));
+        let fileHash: string;
+        try {
+          fileHash = sha256Hex(
+            readRegularBytesSync(entryAbs, { maxBytes: MAX_DRIFT_GUARD_FILE_BYTES }),
+          );
+        } catch (err) {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MOUNT_ERROR",
+            severity: "error",
+            subject: entryRel,
+            message: `External pack '${binding.pack_id}' entry '${entryRel}' could not be read${formatErrnoSuffix(err)}.`,
+          });
+          continue;
+        }
         if (entryName.startsWith("_")) {
           helpers.push([entryRel, fileHash]);
         } else if (patternMatcher(entryName)) {
@@ -553,9 +583,9 @@ function evaluateV2ManifestAndDiscover(
         }
         const artAbs = path.join(packDir, normArt);
         try {
-          const artStat = statSync(artAbs);
+          const artLstat = lstatSync(artAbs);
           const artReal = realpathSync(artAbs);
-          if (!artStat.isFile() || !isStrictlyInsideRealDir(artReal, packDirReal)) {
+          if (artLstat.isSymbolicLink() || !artLstat.isFile() || !isStrictlyInsideRealDir(artReal, packDirReal)) {
             failed = true;
             findings.push({
               code: "EXTERNAL_PACK_MOUNT_ERROR",
@@ -565,7 +595,9 @@ function evaluateV2ManifestAndDiscover(
             });
             continue;
           }
-          const actualArtSha = sha256Hex(readFileSync(artAbs));
+          const actualArtSha = sha256Hex(
+            readRegularBytesSync(artAbs, { maxBytes: MAX_DRIFT_GUARD_FILE_BYTES }),
+          );
           if (actualArtSha !== art.sha256) {
             failed = true;
             findings.push({
@@ -729,8 +761,8 @@ function evaluateSingleExternalPackBinding(
     const manifestAbs = path.join(mountDir, manifestRel);
     let manifestBytes: Buffer | undefined;
     try {
-      const manifestStat = statSync(manifestAbs);
-      if (!manifestStat.isFile()) {
+      const manifestStat = lstatSync(manifestAbs);
+      if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
         failed = true;
         findings.push({
           code: "EXTERNAL_PACK_MOUNT_ERROR",
@@ -739,7 +771,9 @@ function evaluateSingleExternalPackBinding(
           message: `External pack '${binding.pack_id}' manifest '${manifestRel}' is not a regular file in mounted checkout.`,
         });
       } else {
-        manifestBytes = readFileSync(manifestAbs);
+        manifestBytes = readRegularBytesSync(manifestAbs, {
+          maxBytes: MAX_DRIFT_GUARD_FILE_BYTES,
+        });
       }
     } catch (err) {
       failed = true;
@@ -1432,7 +1466,20 @@ export function evaluateVerifyTreeDrift(
         });
         continue;
       }
-      const rfcText = readFileSync(rfcAbs, "utf-8");
+      let rfcText: string;
+      try {
+        rfcText = readRegularTextSync(rfcAbs, {
+          maxBytes: MAX_DRIFT_GUARD_FILE_BYTES,
+        });
+      } catch {
+        findings.push({
+          code: "MISSING_ACTIVE_FILE",
+          severity: "error",
+          subject: rfcRel,
+          message: `Canonical VerifyTree RFC '${rfcRel}' is unreadable or not a regular file on disk.`,
+        });
+        continue;
+      }
       const missingIds = requiredCanonicalIds.filter(
         (id) => !containsCanonicalNodeId(rfcText, id),
       );
@@ -1556,7 +1603,9 @@ function runCli(argv: readonly string[]): number {
   const openPullRequests: readonly ExternalPullRequestSummary[] | undefined =
     openPrsJsonPath
       ? (JSON.parse(
-          readFileSync(openPrsJsonPath, "utf-8"),
+          readRegularTextSync(openPrsJsonPath, {
+            maxBytes: MAX_DRIFT_GUARD_FILE_BYTES,
+          }),
         ) as ExternalPullRequestSummary[])
       : undefined;
 

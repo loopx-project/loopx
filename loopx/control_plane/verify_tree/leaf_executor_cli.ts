@@ -17,6 +17,9 @@ import {
   freezeOutOfTreeSeal,
   verifyOutOfTreeSeal,
 } from "./out_of_tree_seal.ts";
+import { readRegularTextSync } from "./verify_tree_regular_file_io.ts";
+
+const MAX_LEAF_CLI_INPUT_BYTES = 16 * 1024 * 1024;
 import {
   type CommandMeasurementSpec,
   type LeafExecutionStrategy,
@@ -49,7 +52,7 @@ function readJsonInput(args: readonly string[]): unknown {
   const inputIdx = args.indexOf("--input");
   const raw =
     inputIdx >= 0 && args[inputIdx + 1]
-      ? readFileSync(args[inputIdx + 1], "utf8")
+      ? readRegularTextSync(args[inputIdx + 1], { maxBytes: MAX_LEAF_CLI_INPUT_BYTES })
       : readFileSync(0, "utf8");
   return JSON.parse(raw);
 }
