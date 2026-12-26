@@ -8,6 +8,7 @@ which runs are in the window.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +74,7 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
     if not index_path.is_file():
         return None
     try:
-        return load_index_snapshot(
+        snapshot = load_index_snapshot(
             index_path,
             tolerate_undecodable=True,
             runs_dir=index_path.parent,
@@ -81,6 +82,14 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
         )
     except (OSError, ValueError):
         return _UNREADABLE_SNAPSHOT
+
+    # Legacy rows inherit the directory's Goal. An explicit mismatch is a
+    # hole in this index and cannot prove a pending settlement by run ID.
+    records = [row for row in snapshot.records if row.get("goal_id") in (None, "", goal_id)]
+    rejected = len(snapshot.records) - len(records)
+    if rejected:
+        return replace(snapshot, records=records, invalid_count=snapshot.invalid_count + rejected)
+    return snapshot
 
 
 def _observe_scope(

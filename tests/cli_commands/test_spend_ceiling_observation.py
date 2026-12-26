@@ -12,6 +12,7 @@ from loopx.control_plane.quota.spend_observation import (
     _observed_for_rules,
     _observed_spend,
     _rule_bindings,
+    _visible_run_usage,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
@@ -296,6 +297,30 @@ def test_preview_fails_closed_on_partial_history(tmp_path: Path) -> None:
 
     assert rc == 0, payload
     assert payload["decision"]["reason_code"] == "spend_measurement_incomplete", payload["decision"]
+
+
+@pytest.mark.parametrize("operation", ["--preview", "--admit"])
+def test_foreign_usage_cannot_certify_spend_or_release_a_hold(tmp_path: Path, operation: str) -> None:
+    legacy = _run("local", ago=timedelta(hours=1), usage=_usage(input_tokens=20))
+    del legacy["goal_id"]
+    foreign = _run("pending", ago=timedelta(hours=1), usage=_usage(input_tokens=50))
+    foreign["goal_id"] = "another-goal"
+    root = _runtime(tmp_path, [legacy, foreign])
+    _configure(tmp_path, root, [{"amount": 100}])
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, operation, "--request-id", "new-launch",
+        "--launch-bound-amount", "40", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "readback-1",
+    ])
+
+    assert rc == 0, payload
+    assert payload["decision"]["decision"] == "deny", payload["decision"]
+    assert payload["decision"]["reason_code"] == "spend_measurement_incomplete"
+    assert payload["decision"]["observed"] == 20
+    assert payload["outstanding_reserved"] == []
+    tracked = {"local": {"tokens"}, "pending": {"tokens"}}
+    assert _visible_run_usage(root, GOAL_ID, tracked) == {"local": {"tokens": 20}}
 
 
 def test_rule_bindings_pin_the_observed_policy(tmp_path: Path) -> None:
