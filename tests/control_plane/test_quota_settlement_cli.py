@@ -96,8 +96,12 @@ def _can_run_cli_inprocess(argv: list[str]) -> bool:
         return False
     if any(token in ("scheduler-ack-current", "scheduler-fail-current") for token in argv):
         return False
-    pythonpath = os.environ.get("PYTHONPATH")
-    return pythonpath in (None, "", str(REPO_ROOT))
+    import loopx
+
+    loopx_file = getattr(loopx, "__file__", None)
+    if not loopx_file:
+        return False
+    return Path(loopx_file).resolve().is_relative_to(REPO_ROOT.resolve())
 
 
 def _invoke_loopx_cli(
@@ -3102,7 +3106,9 @@ def test_unbound_automatic_turn_backs_off_until_explicit_selection(
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     _initialize_fixture_authority(project, runtime, provider=provider)
-    clock = datetime.now(timezone.utc).replace(microsecond=0)
+    # Anchor the synthetic clock in the past so recorded ACK timestamps are also
+    # elapsed relative to wall-clock time when LOOPX_TEST_FORCE_SUBPROCESS_CLI=1.
+    clock = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30)
     monkeypatch.setattr(scheduler_hint, "now_utc", lambda: clock)
     guard_args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
 
@@ -3143,6 +3149,19 @@ def test_unbound_automatic_turn_backs_off_until_explicit_selection(
     assert selected["heartbeat_receipt"]["settlement_identity"]["todo_id"] == ALTERNATIVE_TODO_ID
     assert selected["scheduler_hint"]["app_automation"]["recommended_rrule"] == "FREQ=MINUTELY;INTERVAL=3"
     assert _spend_run_count(runtime) == 0
+
+
+def test_inprocess_cli_guard_survives_inherited_release_pythonpath(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    foreign_release = tmp_path / "installed-release"
+    foreign_release.mkdir()
+    monkeypatch.setenv("PYTHONPATH", str(foreign_release))
+    monkeypatch.delenv("LOOPX_TEST_FORCE_SUBPROCESS_CLI", raising=False)
+    assert _can_run_cli_inprocess(["quota", "should-run", "--goal-id", GOAL_ID]) is True
+    assert _can_run_cli_inprocess(["quota", "scheduler-ack-current"]) is False
+    monkeypatch.setenv("LOOPX_TEST_FORCE_SUBPROCESS_CLI", "1")
+    assert _can_run_cli_inprocess(["quota", "should-run", "--goal-id", GOAL_ID]) is False
 
 
 @pytest.mark.parametrize("profile", ["codex_app_heartbeat"])
