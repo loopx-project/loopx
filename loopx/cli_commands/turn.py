@@ -594,6 +594,26 @@ def _handle_turn_command_scoped(
                                 or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
                                 or decision.get("normal_delivery_allowed") is not True):
                             raise ValueError(preparation_error)
+                if (
+                    args.turn_command == "run-once"
+                    and args.execute
+                    and not getattr(args, "resume_turn_key", None)
+                    and decision.get("normal_delivery_allowed") is True
+                ):
+                    from ..control_plane.turn_driver.task_lease_keepalive import (
+                        renew_expiring_task_lease_before_turn,
+                    )
+
+                    if renew_expiring_task_lease_before_turn(
+                        decision,
+                        registry_path=registry_path,
+                        runtime_root=runtime_root,
+                        agent_id=args.agent_id,
+                    ):
+                        decision_owner, fresh = resolve_turn_read(read_decision_owner)
+                        operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
+                        scheduler_context = decision_owner.scheduler_execution_context
+                        decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
             if (
                 args.turn_command == "run-once"
                 and args.execute

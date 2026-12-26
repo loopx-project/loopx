@@ -1572,6 +1572,66 @@ def _preview_turn_execution(
     return preview_execution_payload(plan, host_projection, effects)
 
 
+def _run_host_and_validation_stages(
+    plan: Mapping[str, Any],
+    request: Mapping[str, Any],
+    *,
+    host_runner: HostRunner | None,
+    usage_runtime_root: Path,
+    usage_goal_id: str,
+    host_usage_readback: Callable[[], Mapping[str, Any] | None] | None,
+    argv: Sequence[str] | None,
+    completion_lifecycle_configured: bool,
+    project: Path,
+    timeout_seconds: float | None,
+    journal: dict[str, Any],
+    persist_journal: JournalPersist,
+    effects: dict[str, bool],
+    confirm_start: Callable[[], None] | None,
+    host_launch_guard: Callable[[], AbstractContextManager[None]] | None,
+    host_execution_context: AbstractContextManager[Any] | None,
+    capture_dispatch: Callable[[str], None] | None,
+    finalize_request: HostRequestFinalizer | None,
+    task_validator: TaskValidator | None,
+    defer_progress_settlement: bool,
+) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
+    """Run host execution and independent validation under one lease-keepalive scope."""
+    with host_execution_context if host_execution_context is not None else nullcontext():
+        result, completed_phases, terminal = _host_result_stage(
+            plan,
+            request,
+            host_runner=host_runner,
+            usage_runtime_root=usage_runtime_root,
+            usage_goal_id=usage_goal_id,
+            host_usage_readback=host_usage_readback,
+            argv=argv,
+            completion_lifecycle_configured=completion_lifecycle_configured,
+            project=project,
+            timeout_seconds=timeout_seconds,
+            journal=journal,
+            persist_journal=persist_journal,
+            effects=effects,
+            confirm_start=confirm_start,
+            host_launch_guard=host_launch_guard,
+            capture_dispatch=capture_dispatch,
+            finalize_request=finalize_request,
+        )
+        if terminal is not None:
+            return None, completed_phases, terminal
+        assert result is not None
+        completed_phases, terminal = _task_validation_stage(
+            plan,
+            result,
+            task_validator=task_validator,
+            completed_phases=completed_phases,
+            journal=journal,
+            persist_journal=persist_journal,
+            effects=effects,
+            defer_progress_settlement=defer_progress_settlement,
+        )
+        return result, completed_phases, terminal
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1613,6 +1673,7 @@ def run_loopx_turn_once(
     confirm_start: Callable[[], None] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
+    host_execution_context: AbstractContextManager[Any] | None = None,
     epoch_prefetch: Mapping[str, Any] | None = None,
     quiet_turn: bool | Mapping[str, Any] = False,
     semantic_unit_fold: Mapping[str, Any] | None = None,
@@ -1864,7 +1925,7 @@ def run_loopx_turn_once(
             record_host_dispatch(value, journal=journal, persist_journal=persist_journal, path=journal_path,
                                  turn_key=turn_key, argv=argv or ["codex-cli"], descriptor=host_recovery, project=project)
 
-        result, completed_phases, terminal = _host_result_stage(
+        result, completed_phases, terminal = _run_host_and_validation_stages(
             plan,
             request,
             host_runner=host_runner,
@@ -1880,29 +1941,19 @@ def run_loopx_turn_once(
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
             host_launch_guard=host_launch_guard,
+            host_execution_context=host_execution_context,
             capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(
                 host_runner, plan, request, original_request, metadata=epoch_metadata, options=quiet_options,
                 journal=journal, persist=persist_journal, journal_path=journal_path, goal_id=goal_id,
                 settlement_lineage=settlement_lineage,
             ),
-        )
-        if terminal is not None:
-            return finish_recovery(terminal)
-        assert result is not None
-
-        completed_phases, terminal = _task_validation_stage(
-            plan,
-            result,
             task_validator=task_validator,
-            completed_phases=completed_phases,
-            journal=journal,
-            persist_journal=persist_journal,
-            effects=effects,
             defer_progress_settlement=defer_progress_settlement,
         )
         if terminal is not None:
             return finish_recovery(terminal)
+        assert result is not None
 
         with settlement_admission() if settlement_admission is not None else nullcontext():
             settled = _typed_settlement_stage(
