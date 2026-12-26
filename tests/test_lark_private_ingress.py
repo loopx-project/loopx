@@ -1582,6 +1582,30 @@ def test_private_ingress_observes_and_recovers_dropped_p2p_thread_reply(source_m
     assert history["root_id"] == "om_known"
     assert history["parent_id"] == "om_known"
 
+    # A rich reply can contain only styled text. Neither a hidden resource
+    # nor a command can be inferred to be prose from its rendered preview.
+    def post_runner(args, cwd=None, timeout=None):
+        result = runner(args, cwd, timeout)
+        data = json.loads(result["stdout"])
+        if "+messages-mget" in args:
+            data["data"]["messages"][-1].update(msg_type="post", content=rendered)
+        if "/open-apis/im/v1/messages/mget" in args:
+            data["data"]["items"][-1].update(msg_type="post", body={"content": json.dumps(post)})
+        return {**result, "stdout": json.dumps(data)}
+
+    f.transport.runner = post_runner
+    rendered = "**Follow up**"
+    nodes = [{"tag": "text", "text": "Follow up", "style": ["bold"]}]
+    post = {"title": "", "content": [nodes], "content_v2": [nodes]}
+    assert list(f.monitor.answer_candidates()) == [(profile, {**history, "message_type": "post", "content": rendered})]
+    for unsafe in ({"tag": "img"}, {"tag": "at"}, {"tag": "media"}, {"tag": "text", "text": "/stop"}):
+        post["content_v2"] = [[unsafe]]
+        assert list(f.monitor.answer_candidates()) == []
+    rendered = "**/new**"
+    post = {"content": [[{"tag": "text", "text": "/new", "style": ["bold"]}]]}
+    assert list(f.monitor.answer_candidates()) == []
+    f.transport.runner = runner
+
     # The owner retried before discovery. A queued retry or an answer
     # in another thread cannot stand in for delivery in this one.
     retry = {**f.carrier, "request_ref": "2" * 24, "status": "accepted",

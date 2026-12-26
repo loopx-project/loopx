@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any
 
+import pytest
+
 from loopx.extensions.lark.conversation_identity import identity_ref
 from test_native_steward_private import finish, steward  # noqa: F401
 
@@ -1420,7 +1422,8 @@ def test_steward_queue_worker_recovers_slot_and_turn_when_lane_setup_raises(
         runtime.close()
 
 
-def test_history_answer_uses_existing_topic_without_creating_one(steward, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("kind", ["text", "post"])
+def test_history_answer_uses_existing_topic_without_creating_one(steward, monkeypatch, kind):  # noqa: F811
     from datetime import datetime, timedelta
     from loopx.capabilities.native_chat import external_conversations
 
@@ -1445,6 +1448,13 @@ def test_history_answer_uses_existing_topic_without_creating_one(steward, monkey
     original = transport.core.read_request(ref)
     assert finish(runtime, original)["status"] == "completed"
     missed, key = question("missed")
+    if kind == "post":
+        missed.update(message_type=kind, content="**Explain** the report",
+                      create_time=provider.messages[missed["message_id"]]["create_time"])
+        body = {"title": "", "content": [[{"tag": "text", "text": "Explain", "style": ["bold"]},
+                                         {"tag": "text", "text": " the report"}]]}
+        provider.messages[missed["message_id"]].update(
+            msg_type=kind, content=missed["content"], body={"content": json.dumps(body)})
     # Observe the verified message after the source freshness interval.
     with monkeypatch.context() as clock:
         clock.setattr(external_conversations, "datetime", ObservationClock)
@@ -1470,3 +1480,47 @@ def test_history_answer_uses_existing_topic_without_creating_one(steward, monkey
     held = json.loads((transport.root / f"{other_key}.json").read_text())
     assert held["history_answer_hold"] == "original_session_unavailable"
     assert not (transport.core.root / f"{other_key}.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["text", "post"])
+def test_topic_capture_survives_session_lookup_timeout(steward, monkeypatch, kind):  # noqa: F811
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    profile = "steward-app"
+    root = provider.event(profile, "report", "Report")["message_id"]
+    ancestry = dict(root_id=root, parent_id=root, thread_id="omt_report")
+    event = provider.event(profile, "question", "Explain the report", kind=kind)
+    event.update(ancestry)
+    provider.messages[event["message_id"]].update(ancestry)
+    ref = identity_ref(binding["provider_ref"], event["message_id"])
+    path = transport.root / f"{ref}.json"
+
+    def unavailable(**kwargs):
+        assert ".topic." in kwargs["channel_id"]
+        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "list_sessions", unavailable)
+        assert transport.admit(profile, event)["status"] == "captured"
+    original = path.read_bytes()
+    assert json.loads(original)["event"] == event
+    assert path in transport.pending_delivery_paths()
+    assert not (transport.core.root / path.name).exists()
+    with monkeypatch.context() as changed:
+        changed.setattr(transport, "_binding", lambda _: {**binding, "binding_id": "replacement"})
+        assert transport.reconcile_request(path) == 0
+        assert not (transport.core.root / path.name).exists()
+    assert transport.admit(profile, {**event, "parent_id": "om_elsewhere"})["status"] == "source_conflict"
+    assert transport.admit(profile, event, history_review=True)["status"] == "history_answer_held"
+    assert path.read_bytes() == original
+
+    transport.reconcile_request(path)
+    request = transport.core.read_request(ref)
+    assert request["source"]["topic_ref"] == identity_ref(binding["provider_ref"], event["chat_id"], root)
+    assert not request.get("context_recovery")
+    assert finish(runtime, request)["status"] == "completed"
+    transport.reconcile_request(path)
+    assert json.loads(path.read_text())["deliveries"]["terminal"]["verified"] is True
+    transport.admit(profile, event)
+    assert transport.core.read_request(ref)["turn_id"] == request["turn_id"]
