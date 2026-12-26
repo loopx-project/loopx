@@ -193,6 +193,136 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
 export const isLoopxRow = (thread: Thread): boolean =>
   Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
 
+/** Authoritative sidebar session mode determined strictly from binding/runtime data (never title or badges). */
+export type SidebarSessionMode = 'managed' | 'attached' | 'ordinary';
+
+/** Visual execution state tone applied to the left-column mode icon without altering its mode shape. */
+export type SidebarSessionStateTone = 'waiting' | 'error' | 'running' | 'autocontinue' | 'idle';
+
+/** Preserved real binding/runtime integrity state so incomplete, unknown, or unavailable bindings stay explicit. */
+export type SidebarBindingStatus =
+  | 'ordinary'
+  | 'managed_bound'
+  | 'managed_receiver_unverified'
+  | 'handoff_incomplete'
+  | 'launch_unconfirmed'
+  | 'attached_core'
+  | 'attached_workbench'
+  | 'attached_unverified'
+  | 'attached_detached'
+  | 'goal_missing';
+
+export interface SidebarSessionClassification {
+  mode: SidebarSessionMode;
+  stateTone: SidebarSessionStateTone;
+  bindingStatus: SidebarBindingStatus;
+  managed: boolean;
+  autoContinue: boolean;
+  handoffIncomplete: boolean;
+  goalMissing: boolean;
+}
+
+export interface SidebarSessionRuntimeInput {
+  receiver?: { activeTurnId?: string | null; continueGoal?: boolean; goalId: string } | null;
+  canContinue?: boolean;
+  offline?: boolean;
+  isWaiting?: boolean;
+  isError?: boolean;
+  isRunning?: boolean;
+}
+
+/**
+ * Classifies a sidebar thread row strictly from its authoritative LoopX binding (`thread.loopx`,
+ * `thread.loopxInfo`, `thread.external?.loopx`) and verified runtime state. Never infers mode from
+ * titles, list position, or absence of inline pills, and preserves incomplete/unverified/unavailable states.
+ */
+export function classifySidebarSession(
+  thread: Thread,
+  runtime: SidebarSessionRuntimeInput = {},
+): SidebarSessionClassification {
+  const binding = thread.external ? null : goalOf(thread);
+  const info = thread.external ? (thread.external.loopx ?? null) : (thread.loopxInfo ?? null);
+  const handoff = binding?.handoff;
+  const launch = binding?.managedLaunch;
+  const handoffCompleted = handoff?.phase === 'completed';
+  const handoffIncomplete = Boolean(handoff && handoff.phase !== 'completed');
+  const launchConfirmed = Boolean(launch?.confirmed === true && launch.sessionId?.trim());
+  const launchUnconfirmed = Boolean(launch && !launchConfirmed);
+  const managed = handoff ? handoffCompleted : launchConfirmed;
+  const goalMissing = Boolean(binding?.goalMissing || info?.missing);
+  const hasGoalBinding = Boolean(binding || info);
+
+  const mode: SidebarSessionMode = managed ? 'managed' : hasGoalBinding ? 'attached' : 'ordinary';
+
+  let bindingStatus: SidebarBindingStatus;
+  if (!hasGoalBinding) {
+    bindingStatus = 'ordinary';
+  } else if (goalMissing) {
+    bindingStatus = 'goal_missing';
+  } else if (managed) {
+    bindingStatus = runtime.receiver ? 'managed_bound' : 'managed_receiver_unverified';
+  } else if (handoffIncomplete) {
+    bindingStatus = 'handoff_incomplete';
+  } else if (launchUnconfirmed) {
+    bindingStatus = 'launch_unconfirmed';
+  } else if (binding?.nativeHistory && binding.attachedAgentId === null) {
+    bindingStatus = 'attached_detached';
+  } else if (Boolean(binding?.attachedAgentId?.trim()) || binding?.basis === 'core' || info?.basis === 'core') {
+    bindingStatus = 'attached_core';
+  } else if (binding?.basis === 'content' || info?.basis === 'content') {
+    bindingStatus = 'attached_unverified';
+  } else if (binding?.basis === 'workbench' || info?.basis === 'workbench') {
+    bindingStatus = 'attached_workbench';
+  } else {
+    bindingStatus = 'attached_unverified';
+  }
+
+  const isWaiting = Boolean(runtime.isWaiting);
+  const isError = !isWaiting && Boolean(runtime.isError);
+  const isRunning = !isWaiting && !isError && Boolean(runtime.isRunning);
+  const autoContinue = Boolean(
+    !runtime.offline && !isWaiting && !isError && !isRunning
+    && managed && runtime.receiver?.continueGoal === true && runtime.canContinue === true,
+  );
+  const stateTone: SidebarSessionStateTone = isWaiting
+    ? 'waiting'
+    : isError
+      ? 'error'
+      : isRunning
+        ? 'running'
+        : autoContinue
+          ? 'autocontinue'
+          : 'idle';
+
+  return { mode, stateTone, bindingStatus, managed, autoContinue, handoffIncomplete, goalMissing };
+}
+
+/** Classifies a Core-discovered managed original session row in the sidebar. */
+export function classifySidebarOriginal(
+  row: { activeTurnId?: string | null; continueGoal?: boolean; status?: string | null },
+  opts: { canContinue?: boolean; offline?: boolean } = {},
+): SidebarSessionClassification {
+  const isRunning = Boolean(row.activeTurnId);
+  const isError = !isRunning && (row.status === 'failed' || row.status === 'error');
+  const autoContinue = Boolean(!opts.offline && !isRunning && !isError && row.continueGoal === true && opts.canContinue === true);
+  const stateTone: SidebarSessionStateTone = isError
+    ? 'error'
+    : isRunning
+      ? 'running'
+      : autoContinue
+        ? 'autocontinue'
+        : 'idle';
+  return {
+    mode: 'managed',
+    stateTone,
+    bindingStatus: 'managed_bound',
+    managed: true,
+    autoContinue,
+    handoffIncomplete: false,
+    goalMissing: false,
+  };
+}
+
 export interface HostedLoop {
   thread: Thread;
   hostId: string | null;
