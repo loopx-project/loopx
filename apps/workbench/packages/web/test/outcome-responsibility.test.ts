@@ -82,3 +82,92 @@ test('readback accepts observed empty sets and rejects malformed forward edges w
     assert.equal(parseAcceptanceReadback('g', raw).outcomeResponsibility, undefined);
   }
 });
+
+function transferred(claims: unknown) {
+  const raw = reply();
+  Object.assign(raw.goal_acceptance_contract.outcome_requirements.outcomes[0], {
+    todo_ids: ['export', 'draft', 'shared'],
+    work: [{ todo_id: 'export', status: 'open' }, { todo_id: 'draft', status: 'open' }, { todo_id: 'shared', status: 'done' }],
+    handoff_claims: claims,
+  });
+  return raw;
+}
+
+test('a transferred outcome keeps foreign claims separate from owner and origin across roster refreshes', async () => {
+  const absent = { todo_id: 'export', claimed_by: 'editor', owner_registration_missing: true };
+  const peer = { todo_id: 'draft', claimed_by: 'reviewer' };
+  const previous = await read(transferred([absent, peer]));
+  const index = previous.outcomeResponsibility!;
+  const claim = { outcomeId: 'first', todoId: 'export', claimedBy: 'editor', registrationMissing: true };
+  assert.deepEqual(index.byOutcome.get('first')?.handoffClaims, [
+    claim, { outcomeId: 'first', todoId: 'draft', claimedBy: 'reviewer' },
+  ]);
+  assert.deepEqual(index.byAgent.get('editor'), {
+    registeredOwnerOf: [], missingOwnerOf: [], handoffOriginOf: [], handoffClaims: [claim],
+  });
+  assert.equal(index.byAgent.get('origin')?.handoffClaims, undefined);
+  assert.equal(index.byOutcome.get('first')?.agentId, 'receiver');
+  const returned = await read(transferred([{ todo_id: 'export', claimed_by: 'editor' }, peer]));
+  const next = mergeAcceptanceReadback(previous, returned);
+  assert.deepEqual(next.outcomeResponsibility?.byAgent.get('editor')?.handoffClaims, [
+    { outcomeId: 'first', todoId: 'export', claimedBy: 'editor' },
+  ]);
+  assert.deepEqual(next.contract, previous.contract, 'roster refresh does not verify or complete work');
+  assert.equal(mergeAcceptanceReadback(next, await read(transferred(undefined))).outcomeResponsibility?.byAgent.has('editor'), false);
+});
+
+test('invalid handoff evidence cannot create a claimant or erase the independently observed owner', () => {
+  const valid = { todo_id: 'export', claimed_by: 'editor', owner_registration_missing: true };
+  for (const claims of [
+    null, valid, [valid, valid], [valid, { ...valid, claimed_by: 'other' }],
+    [{ ...valid, todo_id: 'shared' }], [{ ...valid, todo_id: 'unknown' }],
+    [{ ...valid, claimed_by: 'receiver' }], [{ ...valid, claimed_by: ' ' }],
+    [{ ...valid, owner_registration_missing: 'true' }],
+  ]) {
+    const index = parseAcceptanceReadback('g', transferred(claims)).outcomeResponsibility!;
+    assert.equal(index.byOutcome.get('first')?.agentId, 'receiver');
+    assert.equal(index.byOutcome.get('first')?.handoffClaims, undefined);
+    assert.equal(index.byAgent.has('editor'), false);
+  }
+});
+
+test('shared work links each handoff once and a conflicting claimant wins in neither order', () => {
+  const claim = { todo_id: 'export', claimed_by: 'editor', owner_registration_missing: true };
+  const raw = transferred([claim]);
+  const outcomes = raw.goal_acceptance_contract.outcome_requirements.outcomes;
+  outcomes.push({ ...outcomes[0], id: 'third' });
+  raw.outcome_responsibility[0].handoff_origin_of.push('third');
+  raw.outcome_responsibility[1].registered_owner_of.push('third');
+  const readIndex = () => parseAcceptanceReadback('g', raw).outcomeResponsibility!;
+  assert.deepEqual(readIndex().byAgent.get('editor')?.handoffClaims?.map(c => c.outcomeId), ['first', 'third']);
+  Object.assign(outcomes[2], { handoff_claims: [{ ...claim, claimed_by: 'other' }] });
+  for (let i = 0; i < 2; i++) {
+    outcomes.reverse();
+    const index = readIndex();
+    assert.equal(index.byAgent.has('editor'), false);
+    assert.equal(index.byAgent.has('other'), false);
+    assert.equal(index.byOutcome.get('first')?.handoffClaims, undefined);
+    assert.equal(index.byOutcome.get('third')?.handoffClaims, undefined);
+  }
+});
+
+test('missing ownership is independent of a foreign claim and never travels with a stale tree', () => {
+  const raw = transferred([{ todo_id: 'export', claimed_by: 'origin', owner_registration_missing: true }]);
+  const readIndex = () => parseAcceptanceReadback('g', raw);
+  const current = readIndex();
+  const member = current.outcomeResponsibility?.byAgent.get('origin');
+  assert.deepEqual(member?.handoffClaims, [
+    { outcomeId: 'first', todoId: 'export', claimedBy: 'origin', registrationMissing: true },
+  ]);
+  assert.deepEqual(member?.missingOwnerOf, ['second']);
+  assert.deepEqual(member?.handoffOriginOf, ['first']);
+  const newer = { ...current, contract: { ...current.contract, acceptanceTree: { revision: 3 } } } as Readback;
+  assert.equal(mergeAcceptanceReadback(newer, current).outcomeResponsibility, undefined);
+
+  const [first] = raw.goal_acceptance_contract.outcome_requirements.outcomes;
+  first.work.push({ todo_id: 'export', status: 'done' });
+  assert.equal(readIndex().outcomeResponsibility?.byAgent.get('origin')?.handoffClaims, undefined);
+  first.work.pop();
+  raw.goal_acceptance_contract.outcome_requirements.current_lifetime = false;
+  assert.equal(readIndex().outcomeResponsibility, undefined);
+});

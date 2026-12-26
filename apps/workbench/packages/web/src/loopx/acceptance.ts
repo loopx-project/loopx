@@ -152,12 +152,21 @@ export interface Observation {
   contract: Contract | null;
 }
 
+interface HandoffClaim {
+  outcomeId: string;
+  todoId: string;
+  claimedBy: string;
+  /** Only Core can establish absence. A claim never attests to a live execution. */
+  registrationMissing?: true;
+}
 interface MemberOutcomes {
+  handoffClaims?: HandoffClaim[];
   registeredOwnerOf: string[];
   missingOwnerOf: string[];
   handoffOriginOf: string[];
 }
 interface OutcomeOwner {
+  handoffClaims?: HandoffClaim[];
   agentId: string;
   registrationMissing: boolean;
   handoffOrigin: string | null;
@@ -358,6 +367,46 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
 
 const ACCEPTANCE = '/api/loopx/api/chat/goal-acceptance';
 
+/** Only join Core's explicit claim facts to open work on the same handoff.
+ * Stage edges before indexing so malformed claims cannot poison either lookup. */
+function indexHandoffClaims(outcomes: unknown[], byAgent: Map<string, MemberOutcomes>, byOutcome: Map<string, OutcomeOwner>) {
+  const claims = new Map<string, HandoffClaim[]>();
+  for (const value of outcomes) {
+    const row = record(value);
+    if (!Array.isArray(row.handoff_claims) || !row.declaration_owner_agent_id) continue;
+    const outcomeId = text(row.id);
+    if (!outcomeId) continue;
+    const linked = new Set(list(row.todo_ids));
+    const open = new Map<unknown, boolean>();
+    for (const work of list(row.work)) {
+      const { todo_id, status } = record(work);
+      open.set(todo_id, !open.has(todo_id) && status === 'open');
+    }
+    for (const entry of row.handoff_claims) {
+      const { todo_id, claimed_by, owner_registration_missing: missing } = record(entry);
+      const todoId = text(todo_id), claimedBy = text(claimed_by);
+      if (!todoId || !linked.has(todoId) || !open.get(todoId) || !claimedBy || claimedBy === row.owner_agent_id
+        || (missing !== undefined && missing !== true)) continue;
+      const group = claims.get(todoId) ?? [];
+      group.push({ outcomeId, todoId, claimedBy, ...(missing ? { registrationMissing: true } : {}) });
+      claims.set(todoId, group);
+    }
+  }
+  for (const group of claims.values()) {
+    const { claimedBy, registrationMissing } = group[0];
+    const member: MemberOutcomes = byAgent.get(claimedBy) ?? { registeredOwnerOf: [], missingOwnerOf: [], handoffOriginOf: [] };
+    if (new Set(group.map(c => c.outcomeId)).size !== group.length
+      || group.some(c => c.claimedBy !== claimedBy || c.registrationMissing !== registrationMissing)
+      || (registrationMissing ? member.registeredOwnerOf.length : member.missingOwnerOf.length)) continue;
+    byAgent.set(claimedBy, member);
+    for (const claim of group) {
+      const owner = byOutcome.get(claim.outcomeId)!;
+      (owner.handoffClaims ??= []).push(claim);
+      (member.handoffClaims ??= []).push(claim);
+    }
+  }
+}
+
 /** Decode both directions from one full Core response. Never repair partial
  * membership with Todo assignees, declaration history or a cached roster. */
 function parseOutcomeResponsibility(raw: Record<string, unknown>): OutcomeResponsibility | undefined {
@@ -401,7 +450,9 @@ function parseOutcomeResponsibility(raw: Record<string, unknown>): OutcomeRespon
       || owner.registrationMissing !== missing) return undefined;
     remaining.delete(id);
   }
-  return remaining.size === 0 ? { byAgent, byOutcome } : undefined;
+  if (remaining.size) return undefined;
+  indexHandoffClaims(declaration.outcomes, byAgent, byOutcome);
+  return { byAgent, byOutcome };
 }
 
 export function parseAcceptanceReadback(goalId: string, raw: Record<string, unknown>): Readback {
