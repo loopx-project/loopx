@@ -32,9 +32,11 @@ const GOAL_B = {
 };
 
 test("released Todo manifests replay without rewriting history and allow the next capture", async (t) => {
-  const withoutCreatedAt = ["created_at"];
+  const withoutSuperviseRecommendation = ["supervise_recommendation"];
+  const withoutCreatedAt = [...withoutSuperviseRecommendation, "created_at"];
   const withoutMonitorScope = [...withoutCreatedAt, "material_change_scope", "material_change_scope_generations"];
   for (const absent of [
+    withoutSuperviseRecommendation,
     withoutCreatedAt,
     withoutMonitorScope,
     [...withoutMonitorScope, "completion_receipt_id"],
