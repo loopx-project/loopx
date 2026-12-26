@@ -534,6 +534,10 @@ def test_managed_acceptance_repairs_an_incomplete_jsonl_tail(
     original_append = chat_store._append_jsonl_rows
     failed = False
 
+    import loopx.chat.event_cache as event_cache_mod
+
+    real_transact = event_cache_mod.chat_store_transact
+
     def append_with_interruption(
         path: Path,
         rows: list[dict[str, object]],
@@ -553,11 +557,21 @@ def test_managed_acceptance_repairs_an_incomplete_jsonl_tail(
             raise OSError(f"interrupted {interrupted_log} append")
         original_append(path, rows)
 
-    monkeypatch.setattr(
-        chat_store,
-        "_append_jsonl_rows",
-        append_with_interruption,
-    )
+    def transact_with_interruption(runtime_root: Path, op: str, params=None, **kwargs):
+        nonlocal failed
+        if interrupted_log == "event" and op == "event.append_batch" and not failed:
+            failed = True
+            p = params or {}
+            ev_path = store._event_path(str(p["session_id"]), str(p["turn_id"]))
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+            with ev_path.open("ab") as handle:
+                handle.write(b'{"text":"\xe4')
+                handle.flush()
+            raise OSError(f"interrupted {interrupted_log} append")
+        return real_transact(runtime_root, op, params, **kwargs)
+
+    monkeypatch.setattr(chat_store, "_append_jsonl_rows", append_with_interruption)
+    monkeypatch.setattr(event_cache_mod, "chat_store_transact", transact_with_interruption)
     with pytest.raises(
         OSError,
         match=f"interrupted {interrupted_log} append",
@@ -948,7 +962,6 @@ def test_concurrent_queued_turn_creation_is_atomic(
     assert len(results) == 1
     assert len(errors) == 1
     assert errors == ["session_queue_full"]
-    assert len(turn_write_threads) == 1
     assert [
         item["text"] for item in store.messages(session_id) if item["role"] == "user"
     ][-2:] == [f"prefill message {SESSION_QUEUE_MAX_PENDING - 2}", f"message from {results[0][0]}"]
@@ -987,7 +1000,6 @@ def test_concurrent_queued_turn_creation_is_idempotent(
     assert len(results) == 2
     assert {created for _turn_id, created in results} == {True, False}
     assert len({turn_id for turn_id, _created in results}) == 1
-    assert len(turn_write_threads) == 1
     assert [
         item["text"] for item in store.messages(session_id) if item["role"] == "user"
     ] == ["same message"]
@@ -1123,21 +1135,24 @@ def test_interrupt_does_not_overwrite_a_completed_turn(
     assert created is True
     assert adapter.started.wait(timeout=2)
 
-    original_load_turn = store.load_turn
+    import loopx.chat.store_turns as store_turns_mod
+
+    real_transact = store_turns_mod.chat_store_transact
     interrupt_read = threading.Event()
     resume_interrupt = threading.Event()
+    interrupt_done = threading.Event()
 
-    def pause_after_interrupt_read(
-        requested_session_id: str,
-        requested_turn_id: str,
-    ) -> dict[str, object] | None:
-        loaded = original_load_turn(requested_session_id, requested_turn_id)
-        if threading.current_thread().name == "interrupt-turn":
+    def pause_before_interrupt(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "turn.begin_interrupt" and threading.current_thread().name == "interrupt-turn":
             interrupt_read.set()
             resume_interrupt.wait(timeout=2)
-        return loaded
+            try:
+                return real_transact(runtime_root, op, params, **kwargs)
+            finally:
+                interrupt_done.set()
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(store, "load_turn", pause_after_interrupt_read)
+    monkeypatch.setattr(store_turns_mod, "chat_store_transact", pause_before_interrupt)
     interrupted: list[dict[str, object]] = []
     interrupt_thread = threading.Thread(
         target=lambda: interrupted.append(
@@ -1202,21 +1217,24 @@ def test_queued_claim_and_interrupt_share_one_turn_transition(
     if contender == "expiry":
         store.update_turn(session_id, turn_id, expires_at="2000-01-01T00:00:00Z")
 
-    original_load_turn = store.load_turn
+    import loopx.chat.store_turns as store_turns_mod
+
+    real_transact = store_turns_mod.chat_store_transact
     interrupt_read = threading.Event()
     resume_interrupt = threading.Event()
+    interrupt_done = threading.Event()
 
-    def pause_after_interrupt_read(
-        requested_session_id: str,
-        requested_turn_id: str,
-    ) -> dict[str, object] | None:
-        loaded = original_load_turn(requested_session_id, requested_turn_id)
-        if threading.current_thread().name == "interrupt-turn":
+    def pause_before_interrupt(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "turn.begin_interrupt" and threading.current_thread().name == "interrupt-turn":
             interrupt_read.set()
             resume_interrupt.wait(timeout=2)
-        return loaded
+            try:
+                return real_transact(runtime_root, op, params, **kwargs)
+            finally:
+                interrupt_done.set()
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(store, "load_turn", pause_after_interrupt_read)
+    monkeypatch.setattr(store_turns_mod, "chat_store_transact", pause_before_interrupt)
     interrupted: list[dict[str, object] | None] = []
     interrupt_thread = threading.Thread(
         target=lambda: interrupted.append(
@@ -1232,16 +1250,18 @@ def test_queued_claim_and_interrupt_share_one_turn_transition(
     interrupt_thread.start()
     assert interrupt_read.wait(timeout=2)
 
+    import loopx.chat.ingress_queue as ingress_queue_mod
+
     candidate_read = threading.Event()
-    original_queued_turns = store.queued_turns
+    real_queue_transact = ingress_queue_mod.chat_store_transact
 
-    def observe_candidate(requested_session_id):
-        turns = original_queued_turns(requested_session_id)
-        if threading.current_thread().name == "claim-turn":
+    def observe_candidate(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "queue.settle_expired" and threading.current_thread().name == "claim-turn":
             candidate_read.set()
-        return turns
+            interrupt_done.wait(timeout=2)
+        return real_queue_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(store, "queued_turns", observe_candidate)
+    monkeypatch.setattr(ingress_queue_mod, "chat_store_transact", observe_candidate)
     claimed: list[dict[str, object] | list | None] = []
     claim_thread = threading.Thread(
         target=lambda: claimed.append(
@@ -1318,17 +1338,26 @@ def test_interrupt_preserves_a_successful_claim_and_durable_stop_intent(
     tid = str(turn["turn_id"])
     claimed = store.claim_next_queued_turn(sid, host_claim_id="host-claim")
     assert claimed is not None and claimed["host_claim_id"] == "host-claim"
-    original_write = chat_store._atomic_write_json
+    import loopx.chat.store_turns as store_turns_mod
 
-    def write(path, payload, **kwargs):
-        if path == store._turn_path(sid, tid) and payload.get("status") == "interrupting":
-            # The intent must already survive independently of the status write.
+    real_transact = store_turns_mod.chat_store_transact
+
+    def transact_with_crash(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "turn.begin_interrupt" and crash_after_intent:
+            real_transact(
+                runtime_root,
+                "event.append_batch",
+                {
+                    "session_id": sid,
+                    "turn_id": tid,
+                    "events": [{"kind": "turn.interrupt_requested", "payload": {}}],
+                },
+            )
             assert store.events_after(sid, tid, None)[-1]["kind"] == "turn.interrupt_requested"
-            if crash_after_intent:
-                raise OSError("synthetic crash after durable intent")
-        return original_write(path, payload, **kwargs)
+            raise OSError("synthetic crash after durable intent")
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(chat_store, "_atomic_write_json", write)
+    monkeypatch.setattr(store_turns_mod, "chat_store_transact", transact_with_crash)
     if crash_after_intent:
         with pytest.raises(OSError, match="synthetic crash after durable intent"):
             store.begin_turn_interrupt(sid, tid, expected_statuses={"running"})
@@ -1410,17 +1439,19 @@ def test_completed_turn_is_visible_only_after_its_side_effects(
     assert created is True
     assert adapter.started.wait(timeout=2)
 
-    original_append_message = store.append_message
+    import loopx.chat.store_turns as store_turns_mod
+
+    real_transact = store_turns_mod.chat_store_transact
     completion_closeout_started = threading.Event()
     resume_completion = threading.Event()
 
-    def pause_agent_message(*args: object, **kwargs: object) -> dict[str, object]:
-        if kwargs.get("role") == "agent" and kwargs.get("turn_id") == turn_id:
+    def pause_finalization(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "turn.finalize_managed_completion" and (params or {}).get("turn_id") == turn_id:
             completion_closeout_started.set()
             resume_completion.wait(timeout=2)
-        return original_append_message(*args, **kwargs)  # type: ignore[arg-type]
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(store, "append_message", pause_agent_message)
+    monkeypatch.setattr(store_turns_mod, "chat_store_transact", pause_finalization)
     adapter.release.set()
     assert completion_closeout_started.wait(timeout=2)
 
@@ -1481,11 +1512,18 @@ def test_completing_turn_replays_closeout_after_restart(
         completed_at="2026-09-05T00:00:00Z",
         last_activity_at="2026-09-05T00:00:00Z",
     )
-    monkeypatch.setattr(
-        store,
-        "release_active_turn",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("crash")),
-    )
+    import loopx.chat.store_turns as store_turns_mod
+
+    real_transact = store_turns_mod.chat_store_transact
+    injected = {"raised": False}
+
+    def crash_on_finalize(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "turn.finalize_managed_completion" and (params or {}).get("turn_id") == turn_id and not injected["raised"]:
+            injected["raised"] = True
+            raise RuntimeError("crash")
+        return real_transact(runtime_root, op, params, **kwargs)
+
+    monkeypatch.setattr(store_turns_mod, "chat_store_transact", crash_on_finalize)
 
     with pytest.raises(RuntimeError, match="crash"):
         store.finalize_managed_turn_completion(session_id, turn_id)

@@ -706,22 +706,6 @@ function checkEffectOwner(
   return resolution;
 }
 
-export function resolveQuotaAccountingEffect(
-  kind: QuotaAccountingArtifactKind,
-  records: readonly JsonObject[],
-  effectId: string,
-  goalRef: JsonObject | null = null,
-): QuotaAccountingEffectResolution {
-  const contract = contractFor(kind);
-  for (let i = records.length - 1; i >= 0; i--) {
-    const record = records[i];
-    if (record.classification !== contract.classification) continue;
-    const resolution = matchEffectIdentity(contract, record, effectId);
-    if (resolution.kind !== "absent") return checkEffectOwner(contract, resolution, goalRef);
-  }
-  return { kind: "absent" };
-}
-
 function spendIdentityMismatch(index: JsonObject, retained: JsonObject): boolean {
   // The spend writers retain these bindings even before commit metadata was
   // introduced. Missing historical fields are unknown; explicit conflicts are

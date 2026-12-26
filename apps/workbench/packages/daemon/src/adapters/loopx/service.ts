@@ -68,8 +68,8 @@ const asText = (v: unknown, field: string, max = 4000): string => {
 type StagedUploads = { stagingId: string; videoIds: string[] };
 const STAGING_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBSCRIPTION_SLOT_RE = /^[a-z][a-z0-9-]{0,23}$/;
-const CORE_NATIVE_IMAGE_MAX_COUNT = 4;
-const CORE_NATIVE_IMAGE_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const CORE_NATIVE_IMAGE_MAX_COUNT = 20;
+const CORE_NATIVE_IMAGE_MAX_TOTAL_BYTES = 40 * 1024 * 1024;
 
 // Account for Core's UTF-8 JSON separators and normalized image headers, excluding image data.
 function launchText(value: unknown, field: string, headers: string[] = []) {

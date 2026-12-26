@@ -48,9 +48,11 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
 
 /** A later reply is a boundary unless its receipt proves another binding.
  * Candidate membership is not selection. A replan is bound to its obligation. */
-function independentReplies(later: unknown, prior: JsonObject, actor: JsonObject, request: JsonObject): boolean {
+function independentReplies(
+  later: unknown, prior: JsonObject, actor: JsonObject, host: unknown, originalTodo: unknown,
+): boolean {
   if (!Array.isArray(later) || !later.length || later.length >= 64 || prior._automatic_continuation !== true
-      || typeof request.todo_id !== "string" || !request.todo_id || request.advancement_choices !== undefined
+      || typeof originalTodo !== "string" || !originalTodo
       || typeof actor.goal_id !== "string" || typeof actor.agent_id !== "string") return false;
   let boundary = observedTime(prior.completed_at);
   const seen = new Set([prior.client_turn_id]);
@@ -62,7 +64,7 @@ function independentReplies(later: unknown, prior: JsonObject, actor: JsonObject
         || !row || row.session_id !== actor.session_id || row.status !== "completed" || row.origin !== "native_loopx"
         || row.loopx_execution !== true || row._automatic_continuation !== true || row.same_actor !== true
         || row.delivery !== false || row.other_work !== false || typeof client !== "string" || seen.has(client)
-        || next?.operation !== "native_turn" || next.work_kind !== "native_turn" || next.host !== request.host
+        || next?.operation !== "native_turn" || next.work_kind !== "native_turn" || next.host !== host
         || next.turn_instance_id !== "managed-session." + client.slice("managed.".length)
         || result?.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
         || receipt?.schema_version !== "loopx_turn_receipt_validation_v0" || receipt.ok !== true
@@ -79,7 +81,7 @@ function independentReplies(later: unknown, prior: JsonObject, actor: JsonObject
           || !(result.result_kind === "replan_required" && result.status === "committed" && result.ok === true
             || result.result_kind === "validation_failed" && result.status === "failed" && result.ok === false)) return false;
     } else {
-      if (typeof todo !== "string" || !todo || todo.trim() !== todo || todo === request.todo_id || obligation != null
+      if (typeof todo !== "string" || !todo || todo.trim() !== todo || todo === originalTodo || obligation != null
           || !client.startsWith("managed.advancement.") || result.ok !== true || result.status !== "committed"
           || result.result_kind !== "validated_progress") return false;
       if (row.choice === true) {
@@ -179,13 +181,16 @@ export function recoverableProgress(
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   const displaced = facts.later !== undefined;
-  if (displaced && !independentReplies(facts.later, prior, actor, request)) return null;
+  // Only a scheduler acknowledgement may follow an interrupted choice across
+  // other replies. Compare against the verified selection, never the null offer.
+  if (displaced && ((request.advancement_choices !== undefined && !schedulerRead)
+      || !independentReplies(facts.later, prior, actor, request.host, identity.todo_id))) return null;
 
   // A crash between settlement and Chat publication needs no new execution lease.
   // A committed typed_blocked_writeback_no_spend journal legitimately has quota_spent === false.
   if (journal.status === "committed") {
     const completedPhases = Array.isArray(inspection.completed_phases) ? inspection.completed_phases : [];
-    const committedNoSpend = recorded.quota_spent === false
+    const committedNoSpend = !schedulerRead && recorded.quota_spent === false
       && completedPhases.includes("typed_blocked_writeback_no_spend");
     return recovery.action === "return_existing" && inspection.replay_legal === true
       && recorded.state_written === true && (recorded.quota_spent === true || committedNoSpend) ? {} : null;

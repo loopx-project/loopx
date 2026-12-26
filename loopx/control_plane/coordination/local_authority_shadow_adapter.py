@@ -30,8 +30,6 @@ from .local_authority_shadow_readback import (
 )
 
 
-
-
 # ---------------------------------------------------------------------------
 # Transaction-bound outbox drain (Stage 2C second half plumbing).
 #
@@ -86,14 +84,6 @@ class DrainResult:
     @property
     def drained_count(self) -> int:
         return self.delivered + self.replayed + self.reconciled
-
-    def entry_outcome(self, entry_id: str | None) -> dict[str, Any] | None:
-        if entry_id is None:
-            return None
-        for item in self.entries:
-            if item.get("entry_id") == entry_id:
-                return item
-        return None
 
     def to_payload(self) -> dict[str, Any]:
         payload = asdict(self)

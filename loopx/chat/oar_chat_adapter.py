@@ -13,7 +13,10 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
 from dataclasses import dataclass, field
+import math
+import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import threading
@@ -185,6 +188,119 @@ def oar_chat_model_options(
             if _oar_model_options_inflight.get(cache_key) is flight:
                 _oar_model_options_inflight.pop(cache_key, None)
         flight.event.set()
+
+
+DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES = 12 * 1024 * 1024
+_AGY_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_AGY_STREAM_TIMEOUT_MARKERS = ("stream idle timeout", "context deadline exceeded")
+
+
+def _agy_idle_override() -> float | None:
+    """Silence alone is not a failure. Honor an explicit operator limit."""
+    try:
+        seconds = float(os.environ.get("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "0"))
+    except ValueError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def _agy_oar_max_transcript_bytes() -> int:
+    raw = os.environ.get("LOOPX_AGY_MAX_TRANSCRIPT_BYTES")
+    if raw is not None and raw.strip():
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
+    return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
+
+
+def _latest_terminal_managed_failure_or_untyped(controller: Any, session: Mapping[str, Any]) -> bool:
+    if session.get("last_error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+        return True
+    sid = str(session.get("session_id") or "")
+    if not sid:
+        return False
+    from .store import TERMINAL_TURN_STATES
+
+    store = controller.store
+    seen: set[str] = set()
+    try:
+        messages = store.messages(sid)
+    except Exception:
+        return False
+    for row in reversed(messages):
+        tid = row.get("turn_id") if isinstance(row, Mapping) else None
+        if not isinstance(tid, str) or not tid or tid in seen:
+            continue
+        seen.add(tid)
+        if len(seen) > 16:
+            break
+        try:
+            turn = store.load_turn(sid, tid)
+        except Exception:
+            continue
+        if not isinstance(turn, Mapping) or turn.get("origin") != "native_loopx":
+            continue
+        if turn.get("status") not in TERMINAL_TURN_STATES:
+            continue
+        if turn.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+            return True
+        nlx = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
+        if isinstance(nlx, Mapping):
+            if nlx.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+                return True
+            if nlx.get("result_kind") == "wait":
+                from ..capabilities.native_chat.managed_progress import stopped_wait_reason
+
+                # Older host-only results carry the explicit diagnostic inline.
+                if "receipt" not in nlx:
+                    host = nlx.get("host_result")
+                    return isinstance(host, Mapping) and host.get("classification") == "no_typed_host_result"
+                if turn.get("session_id") != sid:
+                    return False
+                return stopped_wait_reason(controller, store, turn, nlx) == "no_typed_host_result"
+        return False
+    return False
+
+
+def should_rotate_bloated_agy_oar_thread(
+    controller: Any, *, session: Mapping[str, Any], selected_agent: str, native_resume: str | None,
+) -> bool:
+    """Rotate managed agy-cli OAR sessions off bloated or stream-stalled upstream threads."""
+    if not (session.get("managed_agent_id") and selected_agent == "agy-cli" and native_resume):
+        return False
+    if not _AGY_THREAD_ID_RE.fullmatch(native_resume):
+        return False
+    max_bytes = _agy_oar_max_transcript_bytes()
+    if max_bytes <= 0:
+        return False
+    brain_root_raw = os.environ.get("LOOPX_AGY_BRAIN_ROOT")
+    brain_root = (
+        Path(brain_root_raw).expanduser()
+        if brain_root_raw and brain_root_raw.strip()
+        else Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    )
+    transcript = brain_root / native_resume / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        size = transcript.stat().st_size if transcript.is_file() else 0
+    except OSError:
+        size = 0
+    if size >= max_bytes:
+        return True
+    if not _latest_terminal_managed_failure_or_untyped(controller, session):
+        return False
+    if size >= max(1, max_bytes // 3):
+        return True
+    if size > 0:
+        try:
+            with transcript.open("rb") as fh:
+                fh.seek(max(0, size - 4096))
+                tail = fh.read().decode("utf-8", errors="replace").lower()
+            if any(marker in tail for marker in _AGY_STREAM_TIMEOUT_MARKERS):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 @dataclass
@@ -596,6 +712,7 @@ class OarChatAdapter:
         emit("turn.started", started_payload)
         emit("agent.phase", {"label": f"正在连接 {self.display_name}"})
         parts: list[str] = []
+        stream_errors: list[str] = []
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
         activity_steps = OarActivitySteps(protected_paths=[self.work_dir])
         visible_delta_count = 0
@@ -612,6 +729,10 @@ class OarChatAdapter:
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
+            if kind in {"error", "stream_error", "turn_error", "runtime_error"}:
+                err_text = str(event.get("error") or event.get("message") or event.get("reason") or "").strip()
+                if err_text:
+                    stream_errors.append(err_text)
             if kind == "turn_started" and is_oar_root_event(event, self.session_id):
                 turn.prompt_started()
             elif kind in {
@@ -654,6 +775,9 @@ class OarChatAdapter:
                 session_primed=self._turn_prompt_primed,
             )
         )
+        idle_timeout = self.idle_timeout_sec
+        if idle_timeout is None and self.runtime_id == "antigravity" and self.permission_mode == "unrestricted_explicit":
+            idle_timeout = _agy_idle_override()
         try:
             prompt_result = turn.prompt(
                 client,
@@ -667,7 +791,7 @@ class OarChatAdapter:
                 },
                 on_event=on_stream_event,
                 timeout=self.hard_timeout_sec,
-                idle_timeout=self.idle_timeout_sec,
+                idle_timeout=idle_timeout,
                 launch_guard=launch_guard,
             )
         except OarHostError as exc:
@@ -679,6 +803,10 @@ class OarChatAdapter:
                     turn.mark_unconfirmed(client, session_key)
                     self._unhealthy = True
                     raise self._unconfirmed_timeout_error(turn.id, cause=exc)
+                if self.runtime_id == "antigravity" and self.permission_mode == "unrestricted_explicit":
+                    # Drop the cached OAR session so the next turn re-enters session_open
+                    # and can rotate away from a bloated or stream-stalled upstream thread.
+                    self._unhealthy = True
                 # Cancellation/terminal state is confirmed; keep the persistent
                 # OAR session healthy for subsequent turns.
                 hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
@@ -769,6 +897,13 @@ class OarChatAdapter:
         result_text = str(prompt_result.get("text") or "")
         streamed_response = "".join(parts)
         raw_response = streamed_response if streamed_response.strip() else result_text
+        if stream_errors and (not raw_response.strip() or (raw_prompt and "{" not in raw_response)):
+            self._unhealthy = True
+            raise _oar_chat_error(
+                self.display_name,
+                f"{self.display_name} encountered upstream stream errors without a verifiable result: {stream_errors[-1]}",
+                error_code="upstream_stream_timeout",
+            )
         if not raw_response.strip():
             raise _oar_chat_error(
                 self.display_name,

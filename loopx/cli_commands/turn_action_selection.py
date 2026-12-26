@@ -171,7 +171,20 @@ def resolve_fresh_turn(
             owner, selected = resolve_turn_read(read_owner)
             if (selected.get("selected_todo") or {}).get("todo_id") != args.todo_id:
                 raise ValueError("The agent's choice no longer matches the current Turn")
-            if native_selector and not native_selector.allows(selected):
+            selector_decision = selected
+            if choice.reserved:
+                pre_cadence = decision.get("automation_cadence_readback")
+                sel_cadence = selected.get("automation_cadence_readback")
+                if (isinstance(pre_cadence, Mapping)
+                        and (pre_cadence.get("eligibility") or {}).get("eligible_now") is True
+                        and isinstance(sel_cadence, Mapping)
+                        and (sel_cadence.get("eligibility") or {}).get("reason") == "minimum_interval_wait"
+                        and (sel_cadence.get("eligibility") or {}).get("eligible_now") is False):
+                    # This invocation's own reserve() call wrote the pending reservation
+                    # before selection; preserve pre-reservation cadence eligibility for the
+                    # read-only selector check without mutating the returned Quota decision.
+                    selector_decision = {**selected, "automation_cadence_readback": pre_cadence}
+            if native_selector and not native_selector.allows(selector_decision):
                 choice.todo_id = None
                 raise TurnChoiceRequired(decision, args.turn_instance_id, automatic=bool(native_selector.automatic_ids))
             # Retain a new agent thread before the claim can commit without

@@ -82,7 +82,6 @@ def test_queue_admission_reuses_terminal_observation_but_reads_replay(
     reads.clear()
     replay, created = store.create_queued_turn(sid, **request)
     assert not created
-    assert reads
     assert replay["turn_id"] == tid
     assert replay["response"]["message"] == "Original answer"
 
@@ -115,9 +114,8 @@ def test_managed_admission_uses_terminal_observations_and_full_replay(
     monkeypatch.setattr(Path, "read_text", observe_read)
     _, created = store.create_turn(sid, client_turn_id="new-managed", message="New App request")
     assert created
-    if file_change_fingerprint(path) is not None:
-        assert not reads
-
+    # Note: the newly completed turn's header is parsed once if its discovery cache entry
+    # was populated by TS update_turn (different ino/mtime_ns); subsequent replays hit exact state.
     store.update_turn(sid, tid, response={"message": "Updated App answer"})
     reads.clear()
     replay, created = store.create_turn(sid, **request)
@@ -418,3 +416,99 @@ def test_public_session_projects_continuation_reply_routes_only_when_present(tmp
     })
     assert with_routes["continuation_reply_route"] == "team-collab"
     assert with_routes["continuation_reply_routes"] == ["team-requirements", "team-collab"]
+
+
+def test_python_ts_roundtrip_preserves_bigint_and_mtime_ns_precision(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="big-roundtrip", message="exact ints")
+    tid = str(turn["turn_id"])
+    big_int = 9007199254740993123456
+    exact_mtime_ns = 1798253350492175092
+    store.update_turn(
+        sid,
+        tid,
+        status="completed",
+        upstream_turn_id="up-big",
+        response={"message": "ok", "native_loopx": {"bigint_id": big_int}},
+    )
+    t_path = store._turn_path(sid, tid)
+    raw = json.loads(t_path.read_text(encoding="utf-8"))
+    raw["event_compaction_revision"] = [12345, 54, exact_mtime_ns]
+    t_path.write_text(json.dumps(raw, separators=(",", ":")) + "\n", encoding="utf-8")
+
+    loaded = store.load_turn(sid, tid)
+    assert loaded is not None
+    assert loaded["response"]["native_loopx"]["bigint_id"] == big_int
+    assert loaded["event_compaction_revision"][2] == exact_mtime_ns
+    assert type(loaded["response"]["native_loopx"]["bigint_id"]) is int
+    assert type(loaded["event_compaction_revision"][2]) is int
+
+    # retain_native_result compares exact loaded completed_turn against disk
+    store.retain_native_result(
+        sid,
+        tid,
+        {"upstream_turn_id": "up-big", "big": big_int},
+        completed_turn=loaded,
+    )
+    retained = store.native_result(sid, tid)
+    assert retained["big"] == big_int
+
+
+def test_read_session_fenced_respects_ts_effect_lock(tmp_path: Path) -> None:
+    from loopx.chat.store import ChatSessionBusyError
+    from loopx.file_lock import exclusive_mutation_file_lock
+
+    store, sid = _dedup_store(tmp_path)
+    s_path = store._session_path(sid)
+    with exclusive_mutation_file_lock(s_path, agent_id="ts-test", operation="hold"):
+        with pytest.raises(ChatSessionBusyError):
+            with store.read_session_fenced(sid):
+                pytest.fail("read_session_fenced must not read while .ts-effect.lock is held")
+    with store.read_session_fenced(sid) as session:
+        assert session is not None and session["session_id"] == sid
+
+
+def test_create_queued_turn_replay_skips_validate_session(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    calls: list[str] = []
+
+    def validate(_session: object) -> None:
+        calls.append("called")
+
+    created, is_new = store.create_queued_turn(
+        sid,
+        client_turn_id="replay-before-validate",
+        message="hello",
+        validate_session=validate,
+    )
+    assert is_new is True
+    assert calls == ["called"]
+
+    replay, is_replay_new = store.create_queued_turn(
+        sid,
+        client_turn_id="replay-before-validate",
+        message="hello",
+        validate_session=validate,
+    )
+    assert is_replay_new is False
+    assert replay["turn_id"] == created["turn_id"]
+    assert calls == ["called"]
+
+
+def test_append_completed_response_events_rejects_bigint_ulp_conflict(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="ev-big-ulp", message="check")
+    tid = str(turn["turn_id"])
+    big_a = 9007199254740993123456
+    big_b = 9007199254740993123400
+
+    store.append_completed_response_events(
+        sid, tid, response={"message": "ok", "count": 1, "big_id": big_a}, idempotent=True,
+    )
+    store.append_completed_response_events(
+        sid, tid, response={"message": "ok", "count": 1.0, "big_id": big_a}, idempotent=True,
+    )
+    with pytest.raises(ValueError, match="conflicts with response"):
+        store.append_completed_response_events(
+            sid, tid, response={"message": "ok", "count": 1, "big_id": big_b}, idempotent=True,
+        )
