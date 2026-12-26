@@ -19,7 +19,7 @@ from typing import Any
 
 from loopx.control_plane.domain_pack_manifest import (
     DomainPackManifestTransportError,
-    qualify_domain_pack_execution,
+    qualify_domain_pack_execution as qualify_domain_pack_execution,
     validate_domain_pack_manifest,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result

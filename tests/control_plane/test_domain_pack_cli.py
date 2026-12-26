@@ -53,7 +53,7 @@ register_domain_pack_commands(
 )
 parsed = parser.parse_args(["domain-pack", "show", "issue-fix"])
 forbidden = [
-    "loopx.control_plane.domain_pack_catalog",
+    "loopx.domain_packs.catalog",
     "loopx.control_plane.domain_pack_manifest",
     "loopx.control_plane.runtime.byoc_zero_egress",
     "loopx.extensions.runtime",
@@ -325,7 +325,7 @@ def test_cli_domain_pack_init_rejects_symlinked_parent_directory(tmp_path: Path)
 def test_domain_pack_catalog_uses_persistent_effect_runtime_without_cold_subprocesses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.control_plane import domain_pack_catalog as catalog_adapter
+    from loopx.domain_packs import catalog as catalog_adapter
     from loopx.control_plane.domain_pack_manifest import DomainPackManifestTransportError
     from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
 
@@ -401,7 +401,7 @@ def test_domain_pack_cli_runs_without_registry_when_both_default_registries_exis
 def test_domain_pack_manifest_read_rejects_hard_links_and_symlinked_parents(
     tmp_path: Path,
 ) -> None:
-    from loopx.control_plane import domain_pack_catalog as catalog_adapter
+    from loopx.domain_packs import catalog as catalog_adapter
 
     scaffold = catalog_adapter.scaffold_standard_loop_pack(
         template="issue-fix",
@@ -432,7 +432,7 @@ def test_domain_pack_qualify_does_not_self_certify_manifest_capabilities(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.control_plane import domain_pack_catalog as catalog_adapter
+    from loopx.domain_packs import catalog as catalog_adapter
 
     catalog_adapter.scaffold_standard_loop_pack(
         template="issue-fix",
@@ -468,3 +468,29 @@ def test_domain_pack_qualify_does_not_self_certify_manifest_capabilities(
         v.get("code") == "missing_runtime_capability"
         for v in denied.get("violations", [])
     )
+
+
+def test_cli_domain_pack_init_rejects_multiline_title_injection(
+    tmp_path: Path,
+) -> None:
+    dest = tmp_path / "injected-pack"
+    res = _run_loopx(
+        "domain-pack",
+        "init",
+        "issue-fix",
+        "--destination",
+        str(dest),
+        "--title",
+        "Safe Title\n## Injected Section",
+        "--execute",
+        "--format",
+        "json",
+    )
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is False
+    assert any(
+        v.get("code") == "invalid_scaffold_control_chars" and v.get("field") == "title"
+        for v in payload.get("violations", [])
+    )
+    assert not dest.exists()

@@ -183,7 +183,7 @@ def handle_domain_pack_command(
     if args.command != "domain-pack":
         return None
 
-    from ..control_plane.domain_pack_catalog import (
+    from ..domain_packs.catalog import (
         list_standard_loop_packs,
         qualify_domain_pack_manifest_file,
         scaffold_standard_loop_pack,

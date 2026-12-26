@@ -376,18 +376,42 @@ function renderScaffoldReadme(entry: {
   ].join("\n");
 }
 
-function stripDigestForFile(manifest: DomainPackManifest): Record<string, unknown> {
-  return {
-    schema_version: manifest.schema_version,
-    pack_id: manifest.pack_id,
-    pack_version: manifest.pack_version,
-    title: manifest.title,
-    capabilities: manifest.capabilities,
-    verify_tree_pack: manifest.verify_tree_pack,
-    external_event_ledger: manifest.external_event_ledger,
-    byoc_policy: manifest.byoc_policy,
-    authority_policy: manifest.authority_policy,
-  };
+const SCAFFOLD_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+function resolveOptionalStringOverride(
+  field: "pack_id" | "title" | "pack_version",
+  rawValue: unknown,
+  fallback: string,
+  violations: DomainPackViolation[],
+): string {
+  if (rawValue === undefined || rawValue === null) {
+    return fallback;
+  }
+  if (typeof rawValue !== "string") {
+    violations.push({
+      code: "invalid_scaffold_override_type",
+      field,
+      message: `${field} override must be a string`,
+    });
+    return fallback;
+  }
+  if (SCAFFOLD_CONTROL_CHAR_RE.test(rawValue)) {
+    violations.push({
+      code: "invalid_scaffold_control_chars",
+      field,
+      message: `${field} override must be single-line text without ASCII control characters`,
+    });
+    return fallback;
+  }
+  const trimmed = rawValue.trim();
+  return trimmed !== "" ? trimmed : fallback;
+}
+
+export function stripDigestForFile(
+  manifest: DomainPackManifest,
+): Record<string, unknown> {
+  const { manifest_digest: _omittedDigest, ...rest } = manifest;
+  return { ...rest };
 }
 
 export function planStandardLoopPackScaffold(
@@ -404,20 +428,34 @@ export function planStandardLoopPackScaffold(
   }
 
   const baseRaw = blueprint.raw_manifest;
-  const packId =
-    input.pack_id !== undefined && input.pack_id !== null && String(input.pack_id).trim() !== ""
-      ? String(input.pack_id).trim()
-      : String(baseRaw.pack_id);
-  const title =
-    input.title !== undefined && input.title !== null && String(input.title).trim() !== ""
-      ? String(input.title).trim()
-      : String(baseRaw.title);
-  const packVersion =
-    input.pack_version !== undefined &&
-    input.pack_version !== null &&
-    String(input.pack_version).trim() !== ""
-      ? String(input.pack_version).trim()
-      : String(baseRaw.pack_version);
+  const overrideViolations: DomainPackViolation[] = [];
+  const packId = resolveOptionalStringOverride(
+    "pack_id",
+    input.pack_id,
+    String(baseRaw.pack_id),
+    overrideViolations,
+  );
+  const title = resolveOptionalStringOverride(
+    "title",
+    input.title,
+    String(baseRaw.title),
+    overrideViolations,
+  );
+  const packVersion = resolveOptionalStringOverride(
+    "pack_version",
+    input.pack_version,
+    String(baseRaw.pack_version),
+    overrideViolations,
+  );
+  if (overrideViolations.length > 0) {
+    return {
+      ok: false,
+      schema_version: STANDARD_LOOP_PACK_SCAFFOLD_SCHEMA_VERSION,
+      template: blueprint.slug,
+      violations: overrideViolations,
+      error: "scaffolded domain pack overrides failed validation",
+    };
+  }
 
   const rawVerifyTree = isPlainRecord(baseRaw.verify_tree_pack)
     ? baseRaw.verify_tree_pack

@@ -17,6 +17,7 @@ import {
   planStandardLoopPackScaffoldFromRuntime,
   showStandardLoopPack,
   showStandardLoopPackFromRuntime,
+  stripDigestForFile,
 } from "../../loopx/control_plane/domain_pack/standard_packs.ts";
 import {
   createEffectRuntimeHandlers,
@@ -144,6 +145,53 @@ test("planStandardLoopPackScaffold produces validated neutral files and rejects 
     template: "unknown",
   });
   assert.equal(badTemplate.ok, false);
+
+  const multilineTitle = planStandardLoopPackScaffold({
+    template: "issue-fix",
+    title: "Injected\n## Fake Heading\n```bash\necho pwned\n```",
+  });
+  assert.equal(multilineTitle.ok, false);
+  assert.equal(
+    multilineTitle.violations?.some(
+      (v) => v.code === "invalid_scaffold_control_chars" && v.field === "title",
+    ),
+    true,
+  );
+
+  const nonStringOverride = planStandardLoopPackScaffold({
+    template: "issue-fix",
+    pack_id: { nested: true },
+    title: 12345,
+    pack_version: ["1.0.0"],
+  });
+  assert.equal(nonStringOverride.ok, false);
+  assert.deepEqual(
+    nonStringOverride.violations?.map((v) => `${v.code}:${v.field}`),
+    [
+      "invalid_scaffold_override_type:pack_id",
+      "invalid_scaffold_override_type:title",
+      "invalid_scaffold_override_type:pack_version",
+    ],
+  );
+});
+
+test("stripDigestForFile removes manifest_digest while preserving optional CRD extension fields", () => {
+  const catalog = listStandardLoopPacks();
+  const baseManifest = catalog.packs[0].manifest;
+  const extendedManifest = {
+    ...baseManifest,
+    builtin_capabilities: ["workspace.read"],
+    domain_state_projection: { schema_version: "loopx_domain_state_projection_v0" },
+    cli_tools: [{ command: "demo-tool" }],
+  } as typeof baseManifest & Record<string, unknown>;
+
+  const stripped = stripDigestForFile(extendedManifest);
+  assert.equal("manifest_digest" in stripped, false);
+  assert.deepEqual(stripped.builtin_capabilities, ["workspace.read"]);
+  assert.deepEqual(stripped.domain_state_projection, {
+    schema_version: "loopx_domain_state_projection_v0",
+  });
+  assert.deepEqual(stripped.cli_tools, [{ command: "demo-tool" }]);
 });
 
 test("Effect RPC handlers dispatch standard_packs list, show, and scaffold identically to direct exports", async () => {
