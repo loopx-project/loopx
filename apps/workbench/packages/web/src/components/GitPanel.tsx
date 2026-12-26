@@ -121,7 +121,11 @@ export function GitPanel({ api, threadId, target, initialWorktree = null, initia
         setWorktrees(worktreesValue);
         if (wt && worktreesValue.length > 0) {
           const exact = worktreesValue.find(w => w.relPath === wt || w.path === wt);
-          if (!exact) {
+          if (exact) {
+            if (exact.relPath !== wt && (exact.relPath || null) !== wt) {
+              setSelectedWorktree(exact.relPath || null);
+            }
+          } else {
             const byName = worktreesValue.filter(w => w.name === wt);
             if (byName.length === 1) {
               setSelectedWorktree(byName[0]!.relPath || null);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
@@ -289,11 +289,52 @@ test("LOOPX_DISABLE_GIT_TURN_SNAPSHOT=1 returns null without spawning git", asyn
     }) as Record<string, unknown>;
     assert.equal(base.baseline, null);
     assert.equal(existsSync(marker), false, "git must not be spawned when snapshot is disabled");
+
+    // Direct call to chat.turn.git_changes must also respect the disable switch without spawning git.
+    const direct = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: { repo_root: repo, turn_root: repo, scan_complete: true, worktrees: {} },
+    }) as Record<string, unknown>;
+    assert.equal(direct.git_changes, null);
+    assert.equal(existsSync(marker), false, "git must not be spawned by computeGitTurnChanges when snapshot is disabled");
   } finally {
     if (prevPath === undefined) delete process.env.PATH;
     else process.env.PATH = prevPath;
     if (prevDisable === undefined) delete process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT;
     else process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT = prevDisable;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("symlinked and trailing-slash turn_root still prioritizes the turn checkout", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  try {
+    const repo = initRepo(tmp);
+    const wtRoot = join(tmp, "wts");
+    mkdirSync(wtRoot, { recursive: true });
+    let lastWt = repo;
+    for (let i = 0; i < 34; i += 1) {
+      const wt = join(wtRoot, `s-${String(i).padStart(2, "0")}`);
+      git(repo, "worktree", "add", "-b", `codex/s-${i}`, wt, "main");
+      lastWt = wt;
+    }
+    const linkPath = join(tmp, "last-wt-link");
+    symlinkSync(lastWt, linkPath);
+
+    const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: `${linkPath}/`,
+    }) as Record<string, any>;
+    assert.ok(base.baseline);
+    assert.equal(base.baseline.turn_root, realpathSync(lastWt));
+    assert.ok(realpathSync(lastWt) in base.baseline.worktrees);
+
+    writeFileSync(join(lastWt, "via-link.txt"), "ok\n");
+    const res = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: { ...base.baseline, turn_root: `${linkPath}/` },
+    }) as Record<string, any>;
+    assert.ok(res.git_changes);
+    assert.equal(res.git_changes.branch, "codex/s-33");
+    assert.deepEqual(res.git_changes.files, [{ path: "via-link.txt", status: "A", added: 1, removed: 0 }]);
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

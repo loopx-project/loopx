@@ -185,10 +185,11 @@ async function scanWorktrees(
   const mainRoot = eligible[0]?.worktree ? safeRealpath(eligible[0].worktree) : repoRoot;
 
   // Always scan the turn's own checkout first so MAX_WORKTREES or deadline pressure never drops it.
-  const ordered = priorityRoot
+  const normalizedPriority = priorityRoot ? safeRealpath(priorityRoot) : undefined;
+  const ordered = normalizedPriority
     ? [
-        ...eligible.filter((item) => safeRealpath(item.worktree!) === priorityRoot),
-        ...eligible.filter((item) => safeRealpath(item.worktree!) !== priorityRoot),
+        ...eligible.filter((item) => safeRealpath(item.worktree!) === normalizedPriority),
+        ...eligible.filter((item) => safeRealpath(item.worktree!) !== normalizedPriority),
       ]
     : eligible;
 
@@ -339,6 +340,9 @@ export async function captureGitTurnBaseline(params: JsonObject): Promise<JsonOb
 
 /** Compute bounded, public-safe net Git changes across the repository and linked worktrees. */
 export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObject> {
+  if (process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT === "1") {
+    return { git_changes: null };
+  }
   if (params.baseline === null || params.baseline === undefined) {
     return { git_changes: null };
   }

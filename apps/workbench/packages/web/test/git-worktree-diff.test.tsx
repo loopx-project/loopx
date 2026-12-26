@@ -307,3 +307,56 @@ test('GitPanel normalizes outside-checkout basename initialWorktree to relPath s
   assert.match(wtButtons[1]!.props.className, /is-active/);
   await act(async () => { panel.unmount(); });
 });
+
+test('GitPanel normalizes full-path internal linked worktree initialWorktree to relPath so pill renders selected', async t => {
+  installWindowStub(t);
+  const worktrees: GitWorktree[] = [
+    { path: '/repo', relPath: '', name: 'repo', branch: 'main', head: HASH_A, main: true, dirtyCount: 0, baseBranch: 'main', aheadOfBase: 0 },
+    { path: '/repo/.worktrees/s1', relPath: '.worktrees/s1', name: 's1', branch: 'codex/s1', head: HASH_B, main: false, dirtyCount: 1, baseBranch: 'main', aheadOfBase: 1 },
+  ];
+  const api = {
+    gitWorktrees: async () => ({ worktrees }),
+    gitStatus: async (_target: string | GitTarget, _signal?: AbortSignal, worktree?: string | null): Promise<GitStatus> => ({
+      isRepo: true,
+      root: worktree ? '/repo/.worktrees/s1' : '/repo',
+      branch: worktree ? 'codex/s1' : 'main',
+      upstream: null,
+      ahead: null,
+      behind: null,
+      head: worktree ? HASH_B : HASH_A,
+      operation: false,
+      files: [],
+      agentBusy: false,
+      fetchedAt: null,
+    }),
+    gitBranchDiff: async (): Promise<GitBranchDiff> => ({
+      baseRef: 'main',
+      mergeBase: HASH_A,
+      head: HASH_B,
+      files: [],
+      added: 0,
+      removed: 0,
+      truncated: false,
+    }),
+  } as unknown as Api;
+
+  let panel!: ReturnType<typeof create>;
+  await act(async () => {
+    panel = create(React.createElement(GitPanel, {
+      api,
+      target: { kind: 'goal', goalId: 'goal-internal-fullpath' },
+      initialWorktree: '/repo/.worktrees/s1',
+      initialTab: 'branch',
+      phone: false,
+      running: false,
+      onClose: () => {},
+    }));
+  });
+  const switcher = panel.root.find(n => n.props['data-git-worktrees'] === 'true');
+  const wtButtons = switcher.findAllByType('button');
+  assert.equal(wtButtons.length, 2);
+  assert.equal(wtButtons[0]!.props['aria-selected'], false);
+  assert.equal(wtButtons[1]!.props['aria-selected'], true);
+  assert.match(wtButtons[1]!.props.className, /is-active/);
+  await act(async () => { panel.unmount(); });
+});

@@ -1295,6 +1295,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     execution_dispatch="committed") is None:
                 return
             handoff_allowed: Callable[[], bool] | None = None
+            git_baseline: dict[str, Any] | None = None
             if instruction:
                 from ..managed_runtime import ManagedSessionTurn
                 response = ManagedSessionTurn(self).execute_instruction(
@@ -1402,7 +1403,6 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # Manager/native/external conversations have different execution
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
-                git_baseline = None
                 work_dir = getattr(adapter, "work_dir", None) or getattr(
                     getattr(adapter, "session", None), "work_dir", None
                 )

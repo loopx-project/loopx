@@ -119,3 +119,62 @@ def test_runtime_captures_git_changes_from_adapter_session_work_dir(tmp_path: Pa
         assert git_events[0]["payload"]["files"][0]["path"] == "app.txt"
     finally:
         runtime.close()
+
+
+def test_runtime_native_turn_branch_does_not_hit_unbound_git_baseline(tmp_path: Path, monkeypatch) -> None:
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+
+    class _StubAdapter:
+        upstream_thread_id = "native-thread-fixture"
+
+        def healthcheck(self) -> bool:
+            return True
+
+        def close_session(self) -> None:
+            pass
+
+    store = ChatSessionStore(tmp_path / "chat-store")
+    session_id = store.create_session(
+        goal_id="goal-fixture",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="native-thread-fixture",
+        upstream_mode="managed",
+    )["session_id"]
+    turn, _ = store.create_turn(
+        session_id,
+        client_turn_id="native-branch-no-unbound",
+        message="native check",
+        origin="native_loopx",
+    )
+    store.update_turn(session_id, turn["turn_id"], loopx_request={"operation": "native_turn"})
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    adapter = _StubAdapter()
+    monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **k: adapter)
+    monkeypatch.setattr(StewardTurnHost, "_admit", lambda self, *a, **k: {})
+    monkeypatch.setattr(
+        StewardTurnHost,
+        "execute",
+        lambda self, **k: {"message": "Native turn finished cleanly."},
+    )
+    runtime.adapters[session_id] = adapter  # type: ignore[assignment]
+    try:
+        runtime._run_turn(
+            session_id=session_id,
+            turn_id=turn["turn_id"],
+            message="native check",
+            attachments=[],
+            adapter=adapter,  # type: ignore[arg-type]
+            loopx_execution=False,
+        )
+        saved = store.load_turn(session_id, turn["turn_id"])
+        assert saved is not None and saved["status"] == "completed", saved
+        agent_messages = [m for m in store.messages(session_id) if m["role"] == "agent"]
+        assert len(agent_messages) == 1
+        assert "git_changes" not in agent_messages[0]
+        events = store.events_after(session_id, turn["turn_id"], None)
+        assert not any(e.get("kind") == "git.changes" for e in events)
+    finally:
+        runtime.close()
