@@ -3,7 +3,16 @@ import { test, type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { setLocale } from '../src/i18n/index.js';
-import { applyManagerEvent, parseSseFrame, readManagerWork, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
+import {
+  applyManagerEvent,
+  parseSseFrame,
+  readManagerWork,
+  resolveSteeredDisplay,
+  streamManagerEvents,
+  type ManagerEvent,
+  type ManagerMessage,
+  type ManagerTurn,
+} from '../src/loopx/manager.js';
 import { resolveTurnTimeBounds, StoredTurnWork, storedTurnWork } from '../src/components/StoredTurnWork.js';
 import { setLoopxHostId } from '../src/loopx/host-url.js';
 import { FileLinkJump } from '../src/components/EntityMarkdown.js';
@@ -767,4 +776,213 @@ test('compactLive sets inner.inert when a live turn transitions from 0 steps to 
   assert.equal(innerMock.inert, false);
   await press(trigger());
   assert.equal(innerMock.inert, true);
+});
+
+const steerEvent = (
+  id: string,
+  payload: Record<string, unknown>,
+  createdAt?: string,
+): ManagerEvent => ({ id, kind: 'turn.steered', payload, ...(createdAt ? { createdAt } : {}) });
+
+test('turn.steered seals prior work chronologically, keeps late updates in their segment, deduplicates and enriches, and clears on completion', () => {
+  const events: ManagerEvent[] = [
+    delta('Inspecting before steer'),
+    work('pre-1', 'running'),
+    work('pre-2', 'completed'),
+    delta('Draft before steer'),
+    steerEvent('ev-s1', { client_ingress_id: 'ing-1' }),
+    // Duplicate steer with same client_ingress_id enriches metadata instead of splitting again.
+    steerEvent('ev-s1-dup', { client_ingress_id: 'ing-1', message_id: 'msg-s1', message: 'Focus on tests first' }),
+    delta('Post-steer note'),
+    work('post-1', 'running'),
+    // Late completion of a pre-steer step updates segment 0 in place without cutting post-steer answer.
+    delta('Post-steer answer'),
+    work('pre-1', 'completed'),
+    steerEvent('ev-s2', { client_ingress_id: 'ing-2', message: 'Also check narrow layout' }),
+    work('post-2', 'running'),
+    delta('Final live text'),
+  ];
+  const live = events.reduce(applyManagerEvent, idle);
+  assert.equal(live.segments?.length, 2);
+  assert.equal(live.segments?.[0]?.steered.clientIngressId, 'ing-1');
+  assert.equal(live.segments?.[0]?.steered.messageId, 'msg-s1');
+  assert.equal(live.segments?.[0]?.steered.message, 'Focus on tests first');
+  assert.equal(live.segments?.[0]?.answer, 'Draft before steer');
+  assert.deepEqual(live.segments?.[0]?.workSteps.map(s => [s.id, s.state, s.note]), [
+    ['pre-1', 'completed', 'Inspecting before steer'],
+    ['pre-2', 'completed', undefined],
+  ]);
+  assert.equal(live.segments?.[1]?.steered.clientIngressId, 'ing-2');
+  assert.equal(live.segments?.[1]?.steered.message, 'Also check narrow layout');
+  assert.equal(live.segments?.[1]?.answer, 'Post-steer answer');
+  assert.deepEqual(live.segments?.[1]?.workSteps.map(s => [s.id, s.note]), [
+    ['post-1', 'Post-steer note'],
+  ]);
+  assert.deepEqual(live.workSteps?.map(s => s.id), ['post-2']);
+  assert.equal(live.answer, 'Final live text');
+
+  // Terminal completion clears live segments.
+  const done = applyManagerEvent(live, { id: '99', kind: 'turn.completed', payload: { response: { message: 'Done' } } });
+  assert.deepEqual(done.segments, []);
+  assert.deepEqual(done.workSteps, []);
+  assert.equal(done.answer, 'Done');
+});
+
+test('LIVE_WORK_LIMIT stays bounded across steered segments', () => {
+  const pre = Array.from({ length: 50 }, (_, i) => work(`pre-${i}`));
+  const post = Array.from({ length: 50 }, (_, i) => work(`post-${i}`));
+  const live = [...pre, steerEvent('s1', { client_ingress_id: 'ing-cap', message: 'Continue' }), ...post]
+    .reduce(applyManagerEvent, idle);
+  const total = (live.segments?.[0]?.workSteps.length ?? 0) + (live.workSteps?.length ?? 0);
+  assert.equal(total, 80);
+  assert.equal(live.earlierSteps, true);
+  assert.equal(live.segments?.[0]?.earlierSteps, true);
+  assert.equal(live.workSteps?.length, 50);
+  assert.equal(live.segments?.[0]?.workSteps.length, 30);
+});
+
+test('resolveSteeredDisplay never fabricates delivery status text when body is absent and hydrates from messages/updates', () => {
+  const bare = resolveSteeredDisplay({ clientIngressId: 'ing-bare' }, [], []);
+  assert.equal(bare.hasContent, false);
+  assert.equal(bare.text, '');
+  assert.doesNotMatch(bare.text, /已送达|Delivered/);
+
+  const fromUpdate = resolveSteeredDisplay(
+    { clientIngressId: 'ing-up' },
+    [],
+    [{ id: 'op-1', clientIngressId: 'ing-up', message: 'Check mobile header', images: [{ name: '1.png', data_url: 'data:image/png;base64,AA==' }] }],
+  );
+  assert.equal(fromUpdate.hasContent, true);
+  assert.equal(fromUpdate.text, 'Check mobile header');
+  assert.equal(fromUpdate.images?.length, 1);
+
+  const storedMsg: ManagerMessage = {
+    id: 'msg-stored',
+    role: 'user',
+    turnId: 't1',
+    clientIngressId: 'ing-stored',
+    createdAt: null,
+    text: 'Stored steered instruction',
+  };
+  const fromMessage = resolveSteeredDisplay({ clientIngressId: 'ing-stored', message: 'Inline copy' }, [storedMsg], []);
+  assert.equal(fromMessage.hasContent, true);
+  assert.equal(fromMessage.text, 'Stored steered instruction');
+});
+
+test('readManagerWork and StoredTurnWork split structured segments without note bleed and respect pagination boundaries', async t => {
+  localSession(t);
+  const preSteps = Array.from({ length: 85 }, (_, i) => work(`pre-${i}`));
+  const frames = [
+    frame({ id: '0', kind: 'turn.started', payload: {} }, { created_at: '2026-03-01T09:00:00Z' }),
+    ...preSteps.map(e => frame(e)),
+    frame(delta('Pre-steer orphan prose that must not bleed')),
+    frame(steerEvent('s1', { client_ingress_id: 'ing-p1', message_id: 'msg-p1', message: 'Switch to pagination check' })),
+    frame(work('post-1')),
+    terminal({ created_at: '2026-03-01T09:00:12Z' }),
+  ].join('');
+  t.mock.method(globalThis, 'fetch', async () => new Response(frames));
+
+  const replay = await readManagerWork(undefined, 'review', 'correction', new AbortController().signal);
+  assert.equal(replay.segments?.length, 2);
+  assert.equal(replay.segments?.[0]?.steps.length, 85);
+  assert.equal(replay.segments?.[1]?.steps.length, 1);
+  assert.equal(replay.segments?.[1]?.steps[0]?.note, undefined);
+
+  const steerMsg: ManagerMessage = {
+    id: 'msg-p1', role: 'user', turnId: 'correction', clientIngressId: 'ing-p1', createdAt: null, text: 'Switch to pagination check',
+  };
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(storedTurnWork([steerMsg, reply], 'fixture', 'review')(reply)!);
+  });
+  t.after(() => act(async () => ui.unmount()));
+
+  await press(ui.root.findByProps({ 'data-stored-turn-work': 'correction' }));
+  // Page 1 shows only 80 of 85 pre-steer steps: the steer divider must NOT appear prematurely mid-segment.
+  assert.equal(ui.root.findAll(n => n.props?.['data-work-steer-divider'] !== undefined).length, 0);
+
+  await press(ui.root.findByProps({ className: 'text-btn history-more' }));
+  // After loading the remaining 6 steps, segment 0 is complete and the steer divider appears between pre and post work.
+  const dividers = ui.root.findAll(n => n.props?.['data-work-steer-divider'] !== undefined);
+  assert.equal(dividers.length, 1);
+  assert.equal(dividers[0]!.props['data-work-steer-divider'], 'ing-p1');
+  assert.match(JSON.stringify(ui.toJSON()), /Switch to pagination check/);
+});
+
+test('readManagerWork splits phase-only history across turn.steered without merging identical labels across segments', async t => {
+  localSession(t);
+  // Exact regression for review #pullrequestreview-6476428488: phase-only history with agent.phase + manager.evidence_read.
+  const phaseEvents = [
+    frame({ id: '1', kind: 'turn.started', payload: {} }, { created_at: '2026-03-01T09:00:00Z' }),
+    frame({ id: '2', kind: 'agent.phase', payload: { label: 'Before tool' } }),
+    frame(steerEvent('3', { client_ingress_id: 'ing-1', message_id: 'steer-1', message: 'Pivot now' })),
+    frame({ id: '4', kind: 'agent.phase', payload: { label: 'After tool' } }),
+    frame({ id: '5', kind: 'manager.evidence_read', payload: { view: 'goal_status' } }),
+    terminal({ created_at: '2026-03-01T09:00:05Z' }),
+  ].join('');
+  t.mock.method(globalThis, 'fetch', async () => new Response(phaseEvents));
+  const split = await readManagerWork(undefined, 'review', 'phase-split', new AbortController().signal);
+  assert.deepEqual(split.segments?.map(seg => seg.steps.length), [1, 2]);
+  assert.equal(split.segments?.[0]?.steps[0]?.title, 'Before tool');
+  assert.deepEqual(split.segments?.[1]?.steps.map(s => s.title), ['After tool', 'goal_status']);
+  assert.equal(split.count, 3);
+
+  // Identical labels on both sides of turn.steered remain separate segments (never collapsed across the steer).
+  const identicalLabels = [
+    frame({ id: '1', kind: 'turn.started', payload: {} }),
+    frame({ id: '2', kind: 'agent.phase', payload: { label: 'Checking status' } }),
+    frame({ id: '3', kind: 'agent.phase', payload: { label: 'Checking status' } }),
+    frame(steerEvent('4', { client_ingress_id: 'ing-2', message: 'Recheck after steer' })),
+    frame({ id: '5', kind: 'agent.phase', payload: { label: 'Checking status' } }),
+    terminal(),
+  ].join('');
+  t.mock.method(globalThis, 'fetch', async () => new Response(identicalLabels));
+  const separated = await readManagerWork(undefined, 'review', 'phase-same-label', new AbortController().signal);
+  assert.deepEqual(separated.segments?.map(seg => seg.steps.map(s => [s.title, s.count])), [
+    [['Checking status', 2]],
+    [['Checking status', undefined]],
+  ]);
+  assert.equal(separated.count, 2);
+
+  // Zero-steer phase-only history stays unsegmented as before.
+  const noSteer = [
+    frame({ id: '1', kind: 'turn.started', payload: {} }),
+    frame({ id: '2', kind: 'agent.phase', payload: { label: 'Only phase' } }),
+    terminal(),
+  ].join('');
+  t.mock.method(globalThis, 'fetch', async () => new Response(noSteer));
+  const plain = await readManagerWork(undefined, 'review', 'phase-plain', new AbortController().signal);
+  assert.equal(plain.segments, undefined);
+  assert.equal(plain.steps.length, 1);
+  assert.equal(plain.steps[0]?.title, 'Only phase');
+});
+
+test('answer.final with concatenated pre+post text never duplicates prior steered segments and turn.completed preserves merged live fallback', () => {
+  const afterSteer = [
+    delta('First half before steer.'),
+    steerEvent('ev-steer-1', { client_ingress_id: 'ing-cat', message: 'Now pivot' }),
+    delta('Second half after steer.'),
+  ].reduce(applyManagerEvent, idle);
+  assert.equal(afterSteer.segments?.length, 1);
+  assert.equal(afterSteer.segments?.[0]?.answer, 'First half before steer.');
+  assert.equal(afterSteer.answer, 'Second half after steer.');
+
+  // Concatenated answer.final strips the pre-steer prefix so the live post-steer bubble never duplicates segment 0.
+  const finalConcat = applyManagerEvent(afterSteer, {
+    id: 'ev-final-1',
+    kind: 'answer.final',
+    payload: { response: { message: 'First half before steer.\n\nSecond half after steer.' } },
+  });
+  assert.equal(finalConcat.segments?.[0]?.answer, 'First half before steer.');
+  assert.equal(finalConcat.answer, 'Second half after steer.');
+
+  // When turn.completed omits response.message, merged live segments + tail are preserved intact.
+  const completedNoMsg = applyManagerEvent(finalConcat, {
+    id: 'ev-done-1',
+    kind: 'turn.completed',
+    payload: {},
+  });
+  assert.equal(completedNoMsg.state, 'idle');
+  assert.deepEqual(completedNoMsg.segments, []);
+  assert.equal(completedNoMsg.answer, 'First half before steer.\n\nSecond half after steer.');
 });

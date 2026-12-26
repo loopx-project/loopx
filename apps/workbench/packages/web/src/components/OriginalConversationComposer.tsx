@@ -155,6 +155,8 @@ async function prepareChatImage(file: File): Promise<DraftChatImage> {
   return { id: image.id, name: image.name, data_url: `data:${image.mimeType};base64,${image.data}` };
 }
 
+export const STEER_NOTICE_MS = 4_000;
+
 export interface OriginalConversationComposerProps {
   target: OriginalConversation;
   operatorLinkId?: string;
@@ -443,8 +445,23 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   }, [storageKey]);
 
   useEffect(() => {
-    if (!activeTurn) setQueuedNotice(false);
+    if (!activeTurn) {
+      setQueuedNotice(false);
+      setSteeredNotice(null);
+    }
   }, [activeTurn]);
+
+  useEffect(() => {
+    if (!steeredNotice) return;
+    if (error || steeredNotice !== activeTurn?.turnId) {
+      setSteeredNotice(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setSteeredNotice(current => (current === steeredNotice ? null : current));
+    }, STEER_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [steeredNotice, activeTurn?.turnId, error]);
 
   const accepted = Boolean(retry?.turnId);
   const hasActiveTurn = Boolean(activeTurn);

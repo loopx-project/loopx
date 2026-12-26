@@ -3453,3 +3453,76 @@ test('P1-1 & P1-2: Steward preserves clientTurnId on retry of image-attached not
     await act(async () => ui?.unmount());
   }
 });
+
+test('StewardConversation renders live turn.steered chronologically, suppresses duplicate history, and never turns bodyless receipts into user bubbles', async ctx => {
+  const bus = eventBus();
+  const savedFetch = globalThis.fetch;
+  const encoder = new TextEncoder();
+  let streamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    if (streamCtrl) { try { streamCtrl.close(); } catch { /* closed */ } }
+    await act(async () => ui?.unmount());
+    globalThis.fetch = savedFetch;
+    bus.restore();
+  });
+
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (url.pathname.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
+    if (url.pathname.endsWith('/api/chat/sessions')) return json({ session_id: 'sess-st' });
+    if (url.pathname.endsWith('/api/chat/sessions/sess-st')) {
+      return json({
+        session: {
+          session_id: 'sess-st',
+          channel_id: 'manager',
+          goal_id: 'loopx-manager',
+          status: 'busy',
+          active_turn_id: 'turn-st',
+          steering: true,
+          steering_images: true,
+        },
+        messages: [
+          { message_id: 'u-init', role: 'user', turn_id: 'turn-st', text: 'Initial steward request' },
+          { message_id: 'msg-st-1', role: 'user', turn_id: 'turn-st', client_ingress_id: 'ing-st-1', text: 'Steward steered instruction' },
+        ],
+        active_turn: { turn_id: 'turn-st', status: 'running', started_at: '2026-12-20T09:00:00Z' },
+      });
+    }
+    if (url.pathname.endsWith('/turns/turn-st/events')) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamCtrl = controller;
+          controller.enqueue(encoder.encode([
+            'id: 1\nevent: answer.delta\ndata: {"payload":{"text":"Steward pre-steer note"}}\n\n',
+            'id: 2\nevent: turn.steered\ndata: {"payload":{"client_ingress_id":"ing-st-1","message_id":"msg-st-1"}}\n\n',
+            'id: 3\nevent: answer.delta\ndata: {"payload":{"text":"Steward mid-steer note"}}\n\n',
+            'id: 4\nevent: turn.steered\ndata: {"payload":{"client_ingress_id":"ing-st-bare"}}\n\n',
+            'id: 5\nevent: answer.delta\ndata: {"payload":{"text":"Steward post-steer note"}}\n\n',
+          ].join('')));
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return json({ adapters: [] });
+  };
+
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null }));
+    for (let i = 0; i < 8; i++) await tick();
+  });
+
+  const fullText = JSON.stringify(ui.toJSON());
+  const iPre = fullText.indexOf('Steward pre-steer note');
+  const iSteer = fullText.indexOf('Steward steered instruction');
+  const iMid = fullText.indexOf('Steward mid-steer note');
+  const iPost = fullText.indexOf('Steward post-steer note');
+  assert.ok(iPre >= 0 && iSteer > iPre && iMid > iSteer && iPost > iMid,
+    `expected chronological steward segments, got: ${fullText}`);
+
+  // Persisted msg-st-1 is suppressed from the upper list and rendered once in live segments.
+  assert.equal(fullText.split('Steward steered instruction').length - 1, 1);
+  // Bodyless receipt renders as non-bubble marker, NEVER as a pseudo user bubble with "已送达当前回合".
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 1);
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered-marker': 'true' }).length, 1);
+  assert.doesNotMatch(fullText, /已送达当前回合|Delivered to current turn/);
+});

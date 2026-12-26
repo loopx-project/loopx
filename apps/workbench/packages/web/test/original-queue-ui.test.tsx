@@ -41,6 +41,10 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   steering?: boolean;
   queueInputGate?: Promise<Response>;
   directMessageId?: string;
+  directSteerGate?: Promise<Response>;
+  directSteerError?: { status: number; body: Record<string, unknown> };
+  directReader?: boolean;
+  initialSse?: string;
   queuedText?: string;
   readInputGate?: Promise<Response>;
 } = {}) {
@@ -121,6 +125,10 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
           events_url: `/api/chat/sessions/second/turns/${turnId}/events`, status: 'queued' }, { status: 202 });
       }
       if (url.includes(`/turns/${activeTurnId}/steer`)) {
+        if (options.directSteerGate) return options.directSteerGate;
+        if (options.directSteerError) {
+          return Response.json(options.directSteerError.body, { status: options.directSteerError.status });
+        }
         return Response.json({ ok: true, session_id: 'second', turn_id: activeTurnId,
           client_ingress_id: body.client_ingress_id, message_id: options.directMessageId, status: 'delivered', created: true });
       }
@@ -129,7 +137,8 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
           streamController = controller;
-          controller.enqueue(encoder.encode('id: 1\nevent: agent.phase\ndata: {"payload":{"label":"Working"}}\n\n'));
+          controller.enqueue(encoder.encode(options.initialSse
+            ?? 'id: 1\nevent: agent.phase\ndata: {"payload":{"label":"Working"}}\n\n'));
         },
       }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
     }
@@ -172,13 +181,14 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   let ui!: ReturnType<typeof create>;
   await act(async () => {
     ui = create(React.createElement(OriginalConversations, {
-      goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true,
+      goalId: 'goal', agents: ['writer'], token: 'tok', directReader: options.directReader ?? true, active: true,
     }));
   });
   const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
   for (let i = 0; i < 8; i += 1) {
     await act(async () => { await flush(); });
-    if (ui.root.findAllByProps({ 'data-original-queue': 'true' }).length) break;
+    if (ui.root.findAllByProps({ 'data-original-queue': 'true' }).length
+      || ui.root.findAllByProps({ 'data-live-turn': activeTurnId }).length) break;
   }
   ctx.after(() => {
     if (streamController) { try { streamController.close(); } catch { /* already closed */ } }
@@ -187,6 +197,12 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
 
   return {
     ui, act, posts, flush,
+    pushSse: async (raw: string) => {
+      await act(async () => {
+        streamController?.enqueue(encoder.encode(raw));
+        await flush(); await flush();
+      });
+    },
     queueText: () => textOf(ui.root.findByProps({ 'data-original-queue': 'true' })),
     historyText: () => textOf(ui.root.findByType('ol')),
     queueRows: () => ui.root.findAll(node => Boolean(node.props?.['data-queue-item'])),
@@ -617,4 +633,195 @@ test('cancelled input reads cannot reopen an editor or write', async ctx => {
   });
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-edit-input': 'true' }).length, 0);
   assert.equal(env.posts.length, 0);
+});
+
+for (const directReader of [true, false]) {
+  test(`live turn.steered interleaves pre-steer progress, steered instruction, and post-steer progress chronologically (directReader=${directReader})`, async ctx => {
+    const messages = [
+      { message_id: 'msg-active', role: 'user', text: 'Initial task prompt', turn_id: activeTurnId,
+        created_at: '2026-12-20T08:58:00Z' },
+      // Persisted steer already present on reload must not duplicate the live chronological bubble.
+      { message_id: 'msg-s1', role: 'user', text: 'First mid-turn steer', turn_id: activeTurnId,
+        client_ingress_id: 'ing-s1', created_at: '2026-12-20T08:59:00Z' },
+    ];
+    const initialSse = [
+      'id: 1\nevent: agent.phase\ndata: {"payload":{"step":{"id":"st-pre","kind":"command","state":"completed","title":"Run pre-check"}}}\n\n',
+      'id: 2\nevent: answer.delta\ndata: {"payload":{"text":"Pre-steer analysis"}}\n\n',
+      'id: 3\nevent: turn.steered\ndata: {"payload":{"client_ingress_id":"ing-s1","message_id":"msg-s1"}}\n\n',
+      'id: 4\nevent: answer.delta\ndata: {"payload":{"text":"Mid-steer update"}}\n\n',
+      'id: 5\nevent: turn.steered\ndata: {"payload":{"client_ingress_id":"ing-s2","message":"Second consecutive steer"}}\n\n',
+      'id: 6\nevent: answer.delta\ndata: {"payload":{"text":"Post-steer output"}}\n\n',
+    ].join('');
+    const env = await mountConversation(ctx, { directReader, messages, queue: [], initialSse });
+    if (!directReader) {
+      for (let i = 0; i < 8; i += 1) {
+        if (env.ui.root.findAllByProps({ className: 'goal-files-row' }).length) break;
+        await env.act(async () => { await env.flush(); });
+      }
+      await env.act(async () => {
+        env.ui.root.findByProps({ className: 'goal-files-row' }).props.onClick();
+        await env.flush(); await env.flush();
+      });
+      for (let i = 0; i < 8; i += 1) {
+        if (env.ui.root.findAllByProps({ 'data-live-turn': activeTurnId }).length) break;
+        await env.act(async () => { await env.flush(); });
+      }
+    }
+    const live = env.ui.root.findByProps({ 'data-live-turn': activeTurnId });
+    const rendered = textOf(live);
+    const iPre = rendered.indexOf('Pre-steer analysis');
+    const iSteer1 = rendered.indexOf('First mid-turn steer');
+    const iMid = rendered.indexOf('Mid-steer update');
+    const iSteer2 = rendered.indexOf('Second consecutive steer');
+    const iPost = rendered.indexOf('Post-steer output');
+    assert.ok(iPre >= 0 && iSteer1 > iPre && iMid > iSteer1 && iSteer2 > iMid && iPost > iSteer2,
+      `expected strict chronological order, got: ${rendered}`);
+
+    // Persisted msg-s1 must appear exactly once overall (suppressed from <ol> while placed in live segments).
+    const allText = textOf(env.ui.root);
+    assert.equal(allText.split('First mid-turn steer').length - 1, 1);
+    assert.equal(allText.split('Second consecutive steer').length - 1, 1);
+    assert.equal(env.ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 2);
+    assert.equal(env.ui.root.findAllByProps({ 'data-steered-list': 'true' }).length, 0);
+  });
+}
+
+test('bodyless SSE turn.steered never creates a pseudo user bubble and merges cleanly when HTTP receipt resolves out of order', async ctx => {
+  let resolveSteer!: (res: Response) => void;
+  const directSteerGate = new Promise<Response>(resolve => { resolveSteer = resolve; });
+  const env = await mountConversation(ctx, {
+    queue: [],
+    messages: [{ message_id: 'msg-active', role: 'user', text: 'Active original prompt', turn_id: activeTurnId, created_at: '2026-12-20T08:58:00Z' }],
+    directSteerGate,
+    initialSse: 'id: 1\nevent: answer.delta\ndata: {"payload":{"text":"Before steer output"}}\n\n',
+  });
+  const { ui, act, flush } = env;
+
+  // Send direct steer (HTTP POST stays in flight).
+  await act(async () => {
+    ui.root.findByType('textarea').props.onChange({ target: { value: 'Real user follow-up text' } });
+  });
+  await act(async () => {
+    ui.root.findByType('textarea').props.onKeyDown({
+      key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false,
+      nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {},
+    });
+    await flush(); await flush();
+  });
+  const steerPost = env.posts.find(post => post.url.endsWith(`/turns/${activeTurnId}/steer`));
+  assert.ok(steerPost);
+  const ingressId = String(steerPost.body.client_ingress_id);
+
+  // SSE delivers a bodyless turn.steered receipt BEFORE HTTP returns, followed by post-steer output.
+  await env.pushSse(
+    `id: 2\nevent: turn.steered\ndata: {"payload":{"client_ingress_id":${JSON.stringify(ingressId)}}}\n\n`
+    + 'id: 3\nevent: answer.delta\ndata: {"payload":{"text":"After steer output"}}\n\n',
+  );
+
+  // Must render a non-bubble status marker, NEVER a pseudo user bubble with "已送达当前回合".
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered-marker': 'true' }).length, 1);
+  assert.doesNotMatch(textOf(ui.root.findByProps({ 'data-live-turn': activeTurnId })), /已送达当前回合|Delivered to current turn/);
+
+  // Now HTTP POST resolves with a server-returned client_ingress_id matching ingressId:
+  // the marker upgrades in-place to ONE real user bubble in chronological position, with ZERO duplicate bubbles.
+  await act(async () => {
+    resolveSteer(Response.json({
+      ok: true, session_id: 'second', turn_id: activeTurnId,
+      client_ingress_id: ingressId, message_id: 'steer-real-1', status: 'delivered', created: true,
+    }));
+    await flush(); await flush();
+  });
+  const bubbles = ui.root.findAllByProps({ 'data-original-steered': 'true' });
+  assert.equal(bubbles.length, 1);
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered-marker': 'true' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ 'data-steered-list': 'true' }).length, 0);
+  const liveText = textOf(ui.root.findByProps({ 'data-live-turn': activeTurnId }));
+  assert.ok(
+    liveText.indexOf('Before steer output') < liveText.indexOf('Real user follow-up text')
+    && liveText.indexOf('Real user follow-up text') < liveText.indexOf('After steer output'),
+    `expected chronological upgrade, got: ${liveText}`,
+  );
+  assert.doesNotMatch(textOf(bubbles[0]), /已送达当前回合|Delivered to current turn/);
+});
+
+test('queued-to-steered promotion interleaves chronologically once SSE turn.steered arrives', async ctx => {
+  const env = await mountConversation(ctx, {
+    initialSse: 'id: 1\nevent: answer.delta\ndata: {"payload":{"text":"Pre-promotion progress"}}\n\n',
+  });
+  await env.expandQueue();
+  await env.act(async () => {
+    env.ui.root.findAllByProps({ 'data-queue-now': 'true' })[0]!.props.onClick();
+    await env.flush(); await env.flush();
+  });
+  const steerPost = env.posts.find(post => post.url.endsWith('/queue/q-1/steer'));
+  assert.ok(steerPost);
+  const ingressId = String(steerPost.body.client_ingress_id);
+  await env.pushSse(
+    `id: 2\nevent: turn.steered\ndata: {"payload":{"client_ingress_id":${JSON.stringify(ingressId)},"queued_turn_id":"q-1"}}\n\n`
+    + 'id: 3\nevent: answer.delta\ndata: {"payload":{"text":"Post-promotion progress"}}\n\n',
+  );
+  assert.equal(env.ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 1);
+  assert.equal(env.ui.root.findAllByProps({ 'data-steered-list': 'true' }).length, 0);
+  const liveText = textOf(env.ui.root.findByProps({ 'data-live-turn': activeTurnId }));
+  assert.ok(
+    liveText.indexOf('Pre-promotion progress') < liveText.indexOf('Full first queued text from history')
+    && liveText.indexOf('Full first queued text from history') < liveText.indexOf('Post-promotion progress'),
+    `expected promoted steer in chronological position, got: ${liveText}`,
+  );
+});
+
+test('steered delivery notice auto-dismisses while steer failures preserve error and retry state', async ctx => {
+  const { STEER_NOTICE_MS } = await import('../src/components/OriginalConversationComposer.js');
+  const timers: Array<{ fn: () => void; ms: number }> = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  ctx.mock.method(globalThis, 'setTimeout', ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === STEER_NOTICE_MS) {
+      const entry = { fn: () => fn(...args), ms };
+      timers.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout);
+  ctx.mock.method(globalThis, 'clearTimeout', ((id: unknown) => {
+    const idx = timers.indexOf(id as { fn: () => void; ms: number });
+    if (idx >= 0) timers.splice(idx, 1);
+    else origClearTimeout(id as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+
+  const env = await mountConversation(ctx, { queue: [] });
+  await env.act(async () => {
+    env.ui.root.findByType('textarea').props.onChange({ target: { value: 'Transient notice steer' } });
+  });
+  await env.act(async () => {
+    env.ui.root.findByType('textarea').props.onKeyDown({
+      key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false,
+      nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {},
+    });
+    await env.flush(); await env.flush();
+  });
+  assert.equal(env.ui.root.findAllByProps({ className: 'original-steer-notice' }).length, 1);
+  assert.equal(timers.length, 1);
+
+  await env.act(async () => { timers[0]!.fn(); });
+  assert.equal(env.ui.root.findAllByProps({ className: 'original-steer-notice' }).length, 0);
+
+  // Failure preserves error alert and draft for retry.
+  const failing = await mountConversation(ctx, {
+    queue: [],
+    directSteerError: { status: 503, body: { ok: false, error: 'Runtime busy, retry steer' } },
+  });
+  await failing.act(async () => {
+    failing.ui.root.findByType('textarea').props.onChange({ target: { value: 'Keep my draft on error' } });
+  });
+  await failing.act(async () => {
+    failing.ui.root.findByType('textarea').props.onKeyDown({
+      key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false,
+      nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {},
+    });
+    await failing.flush(); await failing.flush();
+  });
+  assert.match(textOf(failing.ui.root.findByProps({ role: 'alert' })), /Runtime busy, retry steer/);
+  assert.equal(failing.ui.root.findByType('textarea').props.value, 'Keep my draft on error');
 });
