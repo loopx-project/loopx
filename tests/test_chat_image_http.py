@@ -165,7 +165,7 @@ def test_http_screenshot_reaches_codex_once_and_survives_readback(image_conversa
         {
             "message": "Inspect",
             "client_turn_id": "count",
-            "attachments": [screenshot_attachment()] * 5,
+            "attachments": [screenshot_attachment()] * 21,
         },
         {
             "message": "Inspect",

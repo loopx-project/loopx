@@ -103,18 +103,18 @@ def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkey
             "type": "agentMessage", "phase": "final_answer", "text": text}}})
         native.messages.put({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
 
-    publish = store.append_completed_response_events
+    publish = store.finalize_managed_turn_completion
     failures = []
 
-    def fail_first_publication(session_id, turn_id, **kwargs):
+    def fail_first_publication(session_id, turn_id, *args, **kwargs):
         if turn_id == original["turn_id"] and not failures:
             failures.append(turn_id)
             raise OSError(errno.EIO, "PRIVATE_ERROR_DETAIL")
-        return publish(session_id, turn_id, **kwargs)
+        return publish(session_id, turn_id, *args, **kwargs)
 
     monkeypatch.setattr(native, "_write", write)
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **kw: CodexAppServerAdapter(native))
-    monkeypatch.setattr(store, "append_completed_response_events", fail_first_publication)
+    monkeypatch.setattr(store, "finalize_managed_turn_completion", fail_first_publication)
     runtime.resume_session_queue(session_id=sid, work_dir=tmp_path, objective="Answer requests")
     try:
         assert runtime.wait_for_turn(session_id=sid, turn_id=followup["turn_id"], timeout_sec=10)["status"] == "completed"

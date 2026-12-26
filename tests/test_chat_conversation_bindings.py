@@ -736,7 +736,7 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     def unreadable(*_, **__):
         raise PermissionError("private journal path")
     with monkeypatch.context() as patch:
-        patch.setattr(store, "_paged_history_messages", unreadable)
+        patch.setattr(store, "session_snapshot", unreadable)
         code, unavailable = request(path + "?message_limit=200")
     assert code == 503 and "private journal path" not in json.dumps(unavailable)
 

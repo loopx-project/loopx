@@ -597,8 +597,13 @@ def test_deferred_inbox_read_retries_transient_goal_lock_timeout_and_distinguish
     sid, agent = session["session_id"], actor["agent_id"]
     _deliver(runtime, actor, allow_workspace=True)
     waits: list[float] = []
-    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
-    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    real_sleep = execution.time.sleep
+    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.011, 0.022))
+    monkeypatch.setattr(
+        execution.time,
+        "sleep",
+        lambda delay: waits.append(delay) if delay in (0.011, 0.022) else real_sleep(delay),
+    )
 
     real_read = inbox.managed_inbox_read
     attempts = 0
@@ -618,7 +623,7 @@ def test_deferred_inbox_read_retries_transient_goal_lock_timeout_and_distinguish
     result = finish(runtime, turn)
     assert result["status"] == "completed", result.get("error")
     assert result["response"]["native_loopx"]["status"] == "committed"
-    assert attempts == 3 and waits == [0.01, 0.02]
+    assert attempts == 3 and waits == [0.011, 0.022]
 
 
 def test_deferred_inbox_read_exhausted_lock_timeout_reports_goal_lock_wait(

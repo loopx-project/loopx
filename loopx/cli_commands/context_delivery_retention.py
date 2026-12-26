@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import errno
 import math
@@ -207,39 +207,31 @@ _ACTIVE_SWEEP_ROOTS: set[str] = set()
 
 def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None, bool]:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    for flags, created in (
-        (os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, True),
-        (os.O_RDWR | nofollow, False),
-        (os.O_RDONLY | nofollow, False),
-    ):
+    modes = ((os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, True), (os.O_RDWR | nofollow, False), (os.O_RDONLY | nofollow, False))
+    for flags, created in modes:
         try:
             return os.open(marker_path, flags, 0o600), None, created
         except FileExistsError:
             continue
         except PermissionError:
-            if flags & os.O_RDWR:
-                continue
-            return None, "marker_unwritable", False
+            if not (flags & os.O_RDWR):
+                return None, "marker_unwritable", False
         except OSError as exc:
             return None, "unsafe_marker" if getattr(exc, "errno", None) == errno.ELOOP else "marker_unwritable", False
     return None, "marker_unwritable", False
 
 
 def _set_marker_timestamp(fd: int, marker_path: Path, current_now: float) -> None:
-    try:
+    with suppress(OSError):
         if os.fstat(fd).st_size == 0:
             os.write(fd, b"1")
-    except OSError:
-        pass
-    try:
+    with suppress(OSError):
         if os.utime in os.supports_fd:
             os.utime(fd, (current_now, current_now))
         elif os.utime in os.supports_follow_symlinks:
             os.utime(marker_path, (current_now, current_now), follow_symlinks=False)
         else:
             os.utime(marker_path, (current_now, current_now))
-    except OSError:
-        pass
 
 
 @contextmanager

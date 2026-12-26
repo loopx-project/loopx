@@ -311,7 +311,9 @@ def test_reply_image_validation_and_malformed_inputs(tmp_path: Path) -> None:
 
     assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, []) == []
     assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, ["https://x.test/a.png"]) == []
-    assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, [str(ok_img)] * 5) == [None]
+    from loopx.chat.attachments import CHAT_IMAGE_MAX_COUNT
+
+    assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, [str(ok_img)] * (CHAT_IMAGE_MAX_COUNT + 1)) == [None]
 
     plan = fd.capture_reply_image_plan(
         tmp_path,
