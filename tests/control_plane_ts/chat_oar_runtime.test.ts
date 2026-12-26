@@ -1424,3 +1424,106 @@ test("interruptTurn during updateTurn before sendPrompt succeeds with zero upstr
     }
   });
 });
+
+test("interruptTurn winning while post-updateTurn executionEnded awaits stale snapshot skips sendPrompt", async () => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const hub = new OarSessionHub();
+    const runtime = new TsChatOarRuntime({
+      runtimeRoot: root,
+      hub,
+      eventFlushIntervalMs: 10,
+      metadataCheckpointIntervalMs: 25,
+    });
+    try {
+      const sObj = await createManagedSession(root, workDir, {
+        session_id: "sess-exec-ended-race",
+      });
+      const sessionId = String(sObj.session_id);
+      const bound = await runtime.openOrResumeSession(sessionId, {
+        runtimeId: "scripted",
+        cwd: workDir,
+        scriptedTurns: [{ text: "must not dispatch" }],
+      });
+
+      let sendPromptCalls = 0;
+      const origSend = hub.sendPrompt.bind(hub);
+      hub.sendPrompt = async (params, onEvent) => {
+        sendPromptCalls += 1;
+        return await origSend(params, onEvent);
+      };
+
+      const abortOutcomes: unknown[] = [];
+      const origAbort = hub.abortTurn.bind(hub);
+      hub.abortTurn = async (sessionKey, expectedTurnId) => {
+        const res = await origAbort(sessionKey, expectedTurnId);
+        abortOutcomes.push(res.outcome);
+        return res;
+      };
+
+      const runtimeInternal = runtime as unknown as {
+        persistUpstreamTurnId: (
+          sessionId: string,
+          turnId: string,
+          upstreamTurnId: string,
+        ) => Promise<void>;
+        loadExecutionState: (
+          sessionId: string,
+          turnId: string,
+        ) => Promise<{ session: JsonObject | null; turn: JsonObject | null }>;
+      };
+      let persisted = false;
+      const origPersist = runtimeInternal.persistUpstreamTurnId.bind(runtime);
+      runtimeInternal.persistUpstreamTurnId = async (sid, tid, upstreamId) => {
+        await origPersist(sid, tid, upstreamId);
+        persisted = true;
+      };
+
+      const intHolder: { promise: Promise<JsonObject> | null } = { promise: null };
+      const origLoadState = runtimeInternal.loadExecutionState.bind(runtime);
+      runtimeInternal.loadExecutionState = async (sid, tid) => {
+        const staleSnapshot = await origLoadState(sid, tid);
+        if (persisted && intHolder.promise === null) {
+          // Pre-interrupt snapshot is still "starting"; interrupt wins BEFORE this await returns.
+          assert.equal(staleSnapshot.turn?.status, "starting");
+          intHolder.promise = runtime.interruptTurn(sid, tid, { timeoutMs: 2000 });
+          for (let i = 0; i < 100; i += 1) {
+            const cur = (await loadTurn({ runtime_root: root, session_id: sid, turn_id: tid })).turn as JsonObject;
+            if (cur?.status === "interrupting" && abortOutcomes.length > 0) break;
+            await new Promise((r) => setTimeout(r, 5));
+          }
+          assert.equal(abortOutcomes.length, 1);
+          assert.equal((abortOutcomes[0] as JsonObject).code, "no_active_turn");
+        }
+        return staleSnapshot;
+      };
+
+      const sub = await runtime.submitTurn(sessionId, {
+        clientTurnId: "ct-exec-ended-race",
+        message: "Cancel while executionEnded awaits stale snapshot",
+        openOptions: {
+          runtimeId: "scripted",
+          cwd: workDir,
+          scriptedTurns: [{ text: "must not dispatch" }],
+        },
+      });
+      const turnId = String(sub.turn.turn_id);
+      const execResult = await sub.completion;
+      assert.ok(intHolder.promise);
+      const intResult = await intHolder.promise;
+
+      assert.equal(intResult.status, "interrupted");
+      assert.ok(execResult?.status === "interrupting" || execResult?.status === "interrupted");
+      assert.equal(sendPromptCalls, 0);
+      assert.equal(bound.activeTurnId, null);
+      assert.equal(bound.activeUpstreamTurnId, null);
+
+      const reloadedSession = (await loadSession({ runtime_root: root, session_id: sessionId })).session as JsonObject;
+      assert.equal(reloadedSession.active_turn_id, null);
+      const reloadedTurn = (await loadTurn({ runtime_root: root, session_id: sessionId, turn_id: turnId })).turn as JsonObject;
+      assert.equal(reloadedTurn.status, "interrupted");
+    } finally {
+      await runtime.close().catch(() => {});
+      await hub.disposeAll().catch(() => {});
+    }
+  });
+});

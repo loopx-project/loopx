@@ -1136,19 +1136,15 @@ export class TsChatOarRuntime {
 
       const executionEnded = async (): Promise<boolean> => {
         if (this.cancelledTurns.has(turnKey)) {
-          this.cancelledTurns.delete(turnKey);
           return true;
         }
-        const [sessionRes, turnRes] = await Promise.all([
-          loadSession({ runtime_root: this.runtimeRoot, session_id: sessionId }),
-          loadTurn({
-            runtime_root: this.runtimeRoot,
-            session_id: sessionId,
-            turn_id: turnId,
-          }),
-        ]);
-        const s = isRecord(sessionRes.session) ? sessionRes.session : null;
-        const t = isRecord(turnRes.turn) ? turnRes.turn : null;
+        const { session: s, turn: t } = await this.loadExecutionState(
+          sessionId,
+          turnId,
+        );
+        if (this.cancelledTurns.has(turnKey)) {
+          return true;
+        }
         if (!s || !t) return true;
         const decision = mayContinueChatTurn({
           session: {
@@ -1344,6 +1340,11 @@ export class TsChatOarRuntime {
             runtimeProfile,
             sessionPrimed: bound.turnPromptPrimed,
           });
+
+      if (this.cancelledTurns.has(turnKey)) {
+        await buffer.close();
+        return await this.loadTurnRecord(sessionId, turnId);
+      }
 
       let promptResult: Record<string, unknown>;
       armIdleTimer();
@@ -1674,6 +1675,11 @@ export class TsChatOarRuntime {
       }
       return await this.loadTurnRecord(sessionId, turnId);
     } finally {
+      const bound = this.boundSessions.get(sessionId);
+      if (bound && bound.activeTurnId === turnId && bound.unconfirmedTurnId === null) {
+        bound.activeTurnId = null;
+        bound.activeUpstreamTurnId = null;
+      }
       this.turnBuffers.delete(turnKey);
       if (buffer) {
         await buffer.close().catch(() => {});
@@ -1787,10 +1793,11 @@ export class TsChatOarRuntime {
       return current;
     }
 
-    const session = await this.loadSessionRecord(sessionId);
-    const targetIsActive = Boolean(session && session.active_turn_id === turnId);
     const turnKey = keyOf(sessionId, turnId);
     this.cancelledTurns.add(turnKey);
+
+    const session = await this.loadSessionRecord(sessionId);
+    const targetIsActive = Boolean(session && session.active_turn_id === turnId);
 
     const bound = this.boundSessions.get(sessionId);
     const inflight = this.inflightTurns.get(turnKey);
@@ -2373,6 +2380,24 @@ export class TsChatOarRuntime {
       turn_id: turnId,
     });
     return isRecord(res.turn) ? res.turn : null;
+  }
+
+  private async loadExecutionState(
+    sessionId: string,
+    turnId: string,
+  ): Promise<{ session: JsonObject | null; turn: JsonObject | null }> {
+    const [sessionRes, turnRes] = await Promise.all([
+      loadSession({ runtime_root: this.runtimeRoot, session_id: sessionId }),
+      loadTurn({
+        runtime_root: this.runtimeRoot,
+        session_id: sessionId,
+        turn_id: turnId,
+      }),
+    ]);
+    return {
+      session: isRecord(sessionRes.session) ? sessionRes.session : null,
+      turn: isRecord(turnRes.turn) ? turnRes.turn : null,
+    };
   }
 
   private async persistUpstreamTurnId(

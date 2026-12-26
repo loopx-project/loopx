@@ -736,3 +736,49 @@ def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_content
         operation="execute_chat_turn",
     ):
         pass
+
+    # 4) Inner acquisition raising a non-timeout OSError propagates AND releases outer marker lock.
+    @contextmanager
+    def failing_kernel_lock(*_args, **_kwargs):
+        raise OSError("inner failure")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", failing_kernel_lock)
+    with pytest.raises(OSError, match="inner failure"):
+        with chat_runtime_mod._try_execution_file_lock(
+            lock_path,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ):
+            pytest.fail("body must not execute when inner lock acquisition raises")
+
+    with exclusive_mutation_file_lock(
+        lock_path,
+        policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+        timeout_seconds=0.0,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ):
+        pass
+
+    # 5) Real kernel contention (try_exclusive_file_lock yielding None) releases outer marker lock
+    #    BEFORE yielding None to the caller's body.
+    @contextmanager
+    def contended_kernel_lock(*_args, **_kwargs):
+        yield None
+
+    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", contended_kernel_lock)
+    with chat_runtime_mod._try_execution_file_lock(
+        lock_path,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ) as ownership:
+        assert ownership is None
+        with exclusive_mutation_file_lock(
+            lock_path,
+            policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+            timeout_seconds=0.0,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ):
+            pass
