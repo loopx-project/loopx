@@ -502,3 +502,184 @@ test("snapshot rejects changed, missing, malformed and unsafe references", async
     await assert.rejects(projectReplanHistorySnapshot(ref), /replan history schema/);
   });
 });
+
+test("multi-window single-Todo streak counts across ACKs and fails closed on other Todos or unattributed work", () => {
+  const key = (n: number) => JSON.stringify(["worker-a", `turn-${n}`]);
+  const runs = [
+    run(6),
+    run(5),
+    run(99, { classification: "quota_monitor_poll", monitor: { mode: "due_monitor_observed_without_material_transition", material_change: false } }),
+    run(98, { agent_id: "peer", todo_id: "todo_peer" }),
+    run(97, { accepted_ack: true, classification: "replan_ack" }),
+    run(4),
+    run(3),
+    run(2, { accepted_ack: true }),
+    run(1),
+    run(0),
+  ];
+  const qualified = new Map<string, string | null>([
+    [key(6), "todo_long"],
+    [key(5), "todo_long"],
+    [key(4), "todo_long"],
+    [key(3), "todo_long"],
+    [key(2), "todo_long"],
+    [key(1), "todo_long"],
+    [key(0), "todo_other"],
+  ]);
+  const res = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    qualified,
+  ).trigger as JsonObject;
+  assert.equal(res.kind, "periodic_review_due");
+  assert.equal(res.single_todo_id, "todo_long");
+  assert.equal(res.run_count, 2);
+  assert.equal(res.single_todo_consecutive_turns, 6);
+  assert.equal(res.single_todo_review_windows, 3);
+  assert.match(String(res.text), /6 consecutive settled Turns across 3 review windows/);
+
+  // Intervening work on another Todo immediately before the ACK breaks the multi-window streak.
+  const broken = new Map(qualified).set(key(4), "todo_sibling");
+  const singleWindow = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    broken,
+  ).trigger as JsonObject;
+  assert.equal(singleWindow.single_todo_id, "todo_long");
+  assert.equal(singleWindow.single_todo_consecutive_turns, undefined);
+  assert.equal(singleWindow.single_todo_review_windows, undefined);
+
+  // Unattributed settled work fails closed instead of bridging two windows.
+  const unattributed = new Map(qualified).set(key(4), null);
+  const capped = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    unattributed,
+  ).trigger as JsonObject;
+  assert.equal(capped.single_todo_id, "todo_long");
+  assert.equal(capped.single_todo_consecutive_turns, undefined);
+  assert.equal(capped.single_todo_review_windows, undefined);
+});
+
+test("multi-window single-Todo streak crosses settled todo-less autonomous replan ACKs on both settlement and public paths", () => {
+  const key = (n: number) => JSON.stringify(["worker-a", `turn-${n}`]);
+  const withTodo = (n: number, todoId: string | null, extra: JsonObject = {}) => run(n, {
+    todo_id: todoId,
+    settlement_identity: { agent_id: "worker-a", turn_instance_id: `turn-${n}`, todo_id: todoId },
+    ...extra,
+  });
+  const runs = [
+    withTodo(6, "todo_long"),
+    withTodo(5, "todo_long"),
+    withTodo(4, null, { accepted_ack: true, classification: "replan_required" }),
+    withTodo(3, null, { accepted_ack: true, classification: "replan_required" }),
+    withTodo(2, "todo_long"),
+    withTodo(1, "todo_long"),
+  ];
+  const qualified = new Map<string, string | null>([
+    [key(6), "todo_long"],
+    [key(5), "todo_long"],
+    [key(4), null],
+    [key(3), null],
+    [key(2), "todo_long"],
+    [key(1), "todo_long"],
+  ]);
+
+  // Settlement-qualified path: back-to-back todo-less ACKs count as one window boundary (4 turns, 2 windows).
+  const settled = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    qualified,
+  ).trigger as JsonObject;
+  assert.equal(settled.kind, "periodic_review_due");
+  assert.equal(settled.single_todo_id, "todo_long");
+  assert.equal(settled.single_todo_consecutive_turns, 4);
+  assert.equal(settled.single_todo_review_windows, 2);
+
+  // Public-history path (qualified undefined): matches settlement-qualified streak counts.
+  const pub = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+  ).trigger as JsonObject;
+  assert.equal(pub.kind, "periodic_review_due");
+  assert.equal(pub.single_todo_id, "todo_long");
+  assert.equal(pub.single_todo_consecutive_turns, 4);
+  assert.equal(pub.single_todo_review_windows, 2);
+
+  // A todo-bound ACK on a different Todo still breaks the streak.
+  const otherTodoAck = new Map(qualified).set(key(4), "todo_other");
+  const broken = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    otherTodoAck,
+  ).trigger as JsonObject;
+  assert.equal(broken.single_todo_id, "todo_long");
+  assert.equal(broken.single_todo_consecutive_turns, undefined);
+  assert.equal(broken.single_todo_review_windows, undefined);
+});
+
+test("combined work+ACK turn switching to a new Todo does not falsely trigger a multi-window streak", () => {
+  const key = (n: number) => JSON.stringify(["worker-a", `turn-${n}`]);
+  const withTodo = (n: number, todoId: string | null, extra: JsonObject = {}) => run(n, {
+    todo_id: todoId,
+    settlement_identity: { agent_id: "worker-a", turn_instance_id: `turn-${n}`, todo_id: todoId },
+    ...extra,
+  });
+  const singleRowSwitch = [
+    withTodo(4, "todo_new"),
+    withTodo(3, "todo_new"),
+    withTodo(2, "todo_new", { accepted_ack: true }),
+    withTodo(1, "todo_prev"),
+  ];
+  const singleRowQualified = new Map<string, string | null>([
+    [key(4), "todo_new"],
+    [key(3), "todo_new"],
+    [key(2), "todo_new"],
+    [key(1), "todo_prev"],
+  ]);
+  for (const qualified of [singleRowQualified, undefined]) {
+    const trigger = projectReplanHistory(
+      request(singleRowSwitch, { operation: "periodic", periodic_threshold: 2 }),
+      qualified,
+    ).trigger as JsonObject;
+    assert.equal(trigger.kind, "periodic_review_due");
+    assert.equal(trigger.single_todo_id, "todo_new");
+    assert.equal(trigger.single_todo_consecutive_turns, undefined);
+    assert.equal(trigger.single_todo_review_windows, undefined);
+  }
+
+  // Multi-row combined work+ACK turn (neutral ACK row + work row sharing turn_id) behaves identically.
+  const multiRowSwitch = [
+    withTodo(4, "todo_new"),
+    withTodo(3, "todo_new"),
+    withTodo(2, "todo_new", { accepted_ack: true, classification: "quota_slot_spent" }),
+    withTodo(2, "todo_new"),
+    withTodo(1, "todo_prev"),
+  ];
+  for (const qualified of [singleRowQualified, undefined]) {
+    const trigger = projectReplanHistory(
+      request(multiRowSwitch, { operation: "periodic", periodic_threshold: 2 }),
+      qualified,
+    ).trigger as JsonObject;
+    assert.equal(trigger.single_todo_id, "todo_new");
+    assert.equal(trigger.single_todo_consecutive_turns, undefined);
+    assert.equal(trigger.single_todo_review_windows, undefined);
+  }
+
+  // When prior pre-ACK work was ALSO on the same Todo, a combined work+ACK turn still yields 2 windows.
+  const trueTwoWindow = [
+    withTodo(4, "todo_long"),
+    withTodo(3, "todo_long"),
+    withTodo(2, "todo_long", { accepted_ack: true }),
+    withTodo(1, "todo_long"),
+  ];
+  const trueQualified = new Map<string, string | null>([
+    [key(4), "todo_long"],
+    [key(3), "todo_long"],
+    [key(2), "todo_long"],
+    [key(1), "todo_long"],
+  ]);
+  for (const qualified of [trueQualified, undefined]) {
+    const trigger = projectReplanHistory(
+      request(trueTwoWindow, { operation: "periodic", periodic_threshold: 2 }),
+      qualified,
+    ).trigger as JsonObject;
+    assert.equal(trigger.single_todo_id, "todo_long");
+    assert.equal(trigger.single_todo_consecutive_turns, 4);
+    assert.equal(trigger.single_todo_review_windows, 2);
+  }
+});

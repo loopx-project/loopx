@@ -150,7 +150,13 @@ Keeping all three values `unknown` is reserved for the honest no-history case;
 a citation alone does not turn an all-unknown review into an evaluation. If a
 record belongs to another Todo, omit it and reassess the bound Todo instead.
 If progress is uncertain, choose `true` and reassess
-without having to switch tasks.
+without having to switch tasks. When two or more consecutive periodic windows
+(at least twice the configured cadence threshold) stay on the same single Todo,
+`periodic_review_due` surfaces `single_todo_consecutive_turns` and
+`single_todo_review_windows` and `writeback_contract.single_todo_streak`
+requires `review=true` with a grounded `stride_decision` before retaining that
+same Todo again, while still allowing evidenced continuation without a fixed-turn
+task switch.
 
 At writeback the bound Todo itself must still be runnable
 for the agent. Another runnable Todo cannot substitute for it. Other triggers
@@ -183,7 +189,7 @@ cannot establish the benefit of the other branch.
 `adoption`、`information_gain`、`goal_gain` 其中一项。三项全为 `unknown`
 只适用于确实没有后续记录的诚实未知；仅有引用不能把全 unknown 变成复盘。
 如果记录属于另一个 Todo，应忽略它并重新检查绑定任务。
-进展存疑时选 `true` 复盘，仍可保留原任务。写回时当前执行者仍须能执行所保留的绑定任务，
+进展存疑时选 `true` 复盘，仍可保留原任务。当连续两个及以上周期窗口（累计达到至少两倍周期阈值）都停留在同一个 Todo 上时，`periodic_review_due` 会暴露 `single_todo_consecutive_turns` 与 `single_todo_review_windows`，`writeback_contract.single_todo_streak` 要求在再次保留同一任务前提交 `review=true` 与有证据支撑的 `stride_decision`；有证据支撑的长任务仍可继续，不按固定轮数强制换任务。写回时当前执行者仍须能执行所保留的绑定任务，
 其他可执行任务不能替代它。
 其他触发条件的门禁保持不变。验证工作后只结算一次，中断时恢复原效果。
 推荐项、纯规划回执或待结算记录均不授权交付。

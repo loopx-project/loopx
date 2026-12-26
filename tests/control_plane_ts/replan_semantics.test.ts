@@ -1738,3 +1738,137 @@ test("the first required Vision cannot discharge its obligation with another rev
   assert.deepEqual(recovery.replan_context, current.replan_context);
   assert.deepEqual(qualify(defaultContextId).satisfying_outcomes, ["fresh_vision_path_outcome"]);
 });
+
+test("multi-window single-Todo streak blocks periodic_review=false shortcut while allowing evidenced stride continuation", () => {
+  const due = {
+    kind: "periodic_review_due",
+    run_count: 6,
+    threshold: 6,
+    single_todo_id: "todo_long",
+    single_todo_consecutive_turns: 12,
+    single_todo_review_windows: 2,
+  };
+  const point = {
+    obligation_id: "replan-3333333333333333",
+    triggers: [due],
+    replan_context: {
+      context_id: "replan-context-" + "3".repeat(24),
+      decision_followthrough: {
+        previous_decision: {
+          todo_id: "todo_long",
+          evidence_ref: "replan-decision-" + "3".repeat(24),
+          path_delta: { outcome: "continue", evidence_refs: ["evidence:prior"] },
+        },
+      },
+    },
+  };
+  const req = projectReplanSemantics({
+    operation: "requirements",
+    obligation: point,
+    normal_delivery_allowed: true,
+  });
+  const contract = req.writeback_contract as JsonObject;
+  assert.deepEqual(contract.single_todo_streak, {
+    todo_id: "todo_long",
+    consecutive_turns: 12,
+    review_windows: 2,
+    rule: "Latest 12 consecutive work Turns across 2 periodic review windows stayed on todo_long. " +
+      "Use review=true with stride_decision to compare closeout, a bounded split, and due or sibling work before retaining it again. " +
+      "Continuing with evidence is allowed.",
+  });
+  assert.match(String(contract.rule), /multi-window single-Todo streaks/);
+
+  const periodicReview = {
+    reference_context_id: point.replan_context.context_id,
+    reference_obligation_id: point.obligation_id,
+    review: false,
+  };
+  const vision = {
+    state: "active",
+    vision_patch: { acceptance_summary: "Updated wording should not bypass multi-window review." },
+    path_delta: { outcome: "continue", evidence_refs: ["evidence:subsequent"] },
+    todo_delta: ["retain:todo_long", "Batch 2 descriptive note."],
+    periodic_review: periodicReview,
+  };
+  const replay = {
+    previous_decision_ref: point.replan_context.decision_followthrough.previous_decision.evidence_ref,
+    continuation_todo_id: "todo_long",
+    evidence_ref: "evidence:subsequent",
+  };
+
+  // Even with descriptive todo_delta entries, updated vision_patch, and valid subsequent evidence,
+  // periodic_review=false cannot skip stride_decision on a >=2x threshold multi-window single-Todo streak.
+  const refused = projectReplanSemantics({
+    operation: "qualify",
+    obligation: point,
+    agent_vision: vision,
+    bound_work_todo_id: "todo_long",
+    runnable_bound_todo_id: "todo_long",
+    open_runnable_advancement_count: 2,
+    stride_review_evidence: replay,
+    observation_delta: { delta_kinds: ["new_surface"] },
+  });
+  assert.equal(refused.accepted, false);
+  assert.equal(refused.reason_code, "periodic_retention_requires_review");
+  assert.match(String(refused.reason), /12 consecutive work Turns across 2 periodic review windows/);
+
+  // Continuing the same productive long task with review=true + grounded stride_decision is allowed.
+  const allowedContinue = projectReplanSemantics({
+    operation: "qualify",
+    obligation: point,
+    agent_vision: {
+      ...vision,
+      periodic_review: { ...periodicReview, review: true },
+      stride_decision: {
+        ...strideDecision(),
+        reference_context_id: point.replan_context.context_id,
+        reference_obligation_id: point.obligation_id,
+        previous_review: {
+          reference_decision_ref: point.replan_context.decision_followthrough.previous_decision.evidence_ref,
+          adoption: "unknown",
+          information_gain: "unknown",
+          goal_gain: "unknown",
+          evidence_refs: [],
+          lesson: "Verified long-task progress; retain bounded work.",
+        },
+      },
+    },
+    bound_work_todo_id: "todo_long",
+    runnable_bound_todo_id: "todo_long",
+    open_runnable_advancement_count: 2,
+    observation_delta: { delta_kinds: [] },
+  });
+  assert.equal(allowedContinue.accepted, true);
+
+  // Switching to a sibling Todo is NOT blocked by todo_long's streak.
+  const allowedSwitch = projectReplanSemantics({
+    operation: "qualify",
+    obligation: point,
+    agent_vision: { ...vision, todo_delta: ["retain:todo_sibling"] },
+    bound_work_todo_id: "todo_sibling",
+    runnable_bound_todo_id: "todo_sibling",
+    open_runnable_advancement_count: 2,
+    observation_delta: { delta_kinds: [] },
+  });
+  assert.equal(allowedSwitch.accepted, true);
+
+  // An early unrelated ACK (e.g. 1 + 6 = 7 < 12 turns) does not prematurely block first full window.
+  const earlyAck = { ...point, triggers: [{ ...due, single_todo_consecutive_turns: 7, single_todo_review_windows: 2 }] };
+  const earlyReq = projectReplanSemantics({
+    operation: "requirements",
+    obligation: earlyAck,
+    normal_delivery_allowed: true,
+  });
+  assert.equal((earlyReq.writeback_contract as JsonObject).single_todo_streak, undefined);
+  const allowedEarly = projectReplanSemantics({
+    operation: "qualify",
+    obligation: earlyAck,
+    agent_vision: vision,
+    bound_work_todo_id: "todo_long",
+    runnable_bound_todo_id: "todo_long",
+    open_runnable_advancement_count: 2,
+    stride_review_evidence: replay,
+    observation_delta: { delta_kinds: [] },
+  });
+  assert.equal(allowedEarly.accepted, true);
+});
