@@ -1242,9 +1242,14 @@ export class TsChatOarRuntime {
     }
     const bound = this.boundSessions.get(sessionId);
     if (bound && bound.unconfirmedTurnId !== null) {
+      const summary = "Previous cancellation remains unconfirmed; steering blocked.";
       throw new TsChatOarRuntimeError(
-        "Previous cancellation remains unconfirmed; steering blocked.",
+        summary,
         "oar_abort_unconfirmed",
+        hostToolGate(
+          summary,
+          "Inspect or interrupt the active turn before steering.",
+        ),
       );
     }
     if (!bound || bound.unhealthy) {
@@ -1499,7 +1504,16 @@ export class TsChatOarRuntime {
         text: UNCONFIRMED_INTERRUPT_MESSAGE,
         turn_id: turnId,
       });
-      throw new TsChatOarRuntimeError(UNCONFIRMED_INTERRUPT_MESSAGE, errCode);
+      throw new TsChatOarRuntimeError(
+        UNCONFIRMED_INTERRUPT_MESSAGE,
+        errCode,
+        errCode === "oar_abort_unconfirmed"
+          ? hostToolGate(
+              UNCONFIRMED_INTERRUPT_MESSAGE,
+              "Retry interrupting the active turn before sending a new prompt.",
+            )
+          : null,
+      );
     }
 
     if (buffer) {

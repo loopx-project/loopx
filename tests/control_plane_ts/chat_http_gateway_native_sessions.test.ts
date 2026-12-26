@@ -36,6 +36,7 @@ import {
   atomicWriteChatJson,
   chatStorePaths,
   eventPath,
+  ingressPath,
   sessionPath,
 } from "../../loopx/control_plane/chat/chat_store_io.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
@@ -904,7 +905,12 @@ test("interrupt returns 424 when OAR abort cannot be confirmed", async () => {
           path: `/api/chat/sessions/sess-unconf/turns/${turnId}/interrupt`,
         });
         assert.equal(res.status, 424);
-        assert.equal(JSON.parse(res.body).error_code, "oar_abort_unconfirmed");
+        const resJson = JSON.parse(res.body) as {
+          error_code: string;
+          gate?: Record<string, unknown>;
+        };
+        assert.equal(resJson.error_code, "oar_abort_unconfirmed");
+        assert.equal(resJson.gate?.kind, "host_tool_gate");
       } finally {
         hub.abortTurn = originalAbort;
         await oarRuntime.interruptTurn("sess-unconf", turnId).catch(() => {});
@@ -1632,6 +1638,25 @@ test("Round 2 regressions: early steer bounded wait (ok + timeout), pre-written 
       });
       assert.equal(accepted.status, 202);
       const turnId = (JSON.parse(accepted.body) as { turn_id: string }).turn_id;
+
+      // Corrupt receipt file during early wait must fail closed immediately as 409 unresolved,
+      // not time out as live_steering_turn_not_started / not_delivered.
+      const corruptIngress = "ing-corrupt-early";
+      const corruptPath = ingressPath(chatStorePaths(root), "sess-early-timeout", corruptIngress);
+      await mkdir(path.dirname(corruptPath), { recursive: true });
+      await writeFile(corruptPath, "{not-valid-json", "utf8");
+      const corruptSteer = await httpRequest(port, {
+        method: "POST",
+        path: `/api/chat/sessions/sess-early-timeout/turns/${turnId}/steer`,
+        body: { message: "corrupt receipt", client_ingress_id: corruptIngress },
+      });
+      assert.equal(corruptSteer.status, 409);
+      const corruptJson = JSON.parse(corruptSteer.body) as {
+        error_code: string;
+        delivery_state: string;
+      };
+      assert.equal(corruptJson.error_code, "live_steering_delivery_unresolved");
+      assert.equal(corruptJson.delivery_state, "unresolved");
 
       const timedOutSteer = await httpRequest(port, {
         method: "POST",

@@ -15,7 +15,10 @@ import { stat } from "node:fs/promises";
 import type http from "node:http";
 
 import type { JsonObject } from "../effect_program.ts";
-import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import {
+  EffectRuntimeConflictError,
+  EffectRuntimeRequestError,
+} from "../effect_runtime_errors.ts";
 import { resolveOarRuntimeId } from "../oar/runtime_loader.ts";
 import { planChatSteeringReadback } from "../turn_driver/chat_queue_steering.ts";
 import { publicActivityEvent } from "./chat_activity.ts";
@@ -461,11 +464,18 @@ async function waitForSteeringStart(
       return "disconnected";
     }
     if (options.stopOnExistingReceipt) {
-      const existing = await strictIngressReceipt({
-        runtime_root: deps.runtimeRoot,
-        session_id: sessionId,
-        client_ingress_id: ingressId,
-      }).catch(() => ({ receipt: null }));
+      let existing: JsonObject;
+      try {
+        existing = await strictIngressReceipt({
+          runtime_root: deps.runtimeRoot,
+          session_id: sessionId,
+          client_ingress_id: ingressId,
+        });
+      } catch {
+        // Fail closed into the locked createIngressReceipt path so unreadable/corrupt
+        // receipts surface as 409 unresolved instead of timing out as not_delivered.
+        return "stopped";
+      }
       if (isRecord(existing.receipt)) {
         return "stopped";
       }
@@ -1466,7 +1476,7 @@ async function handleSteerTurn(
           return;
         }
         if (
-          error instanceof EffectRuntimeRequestError &&
+          error instanceof EffectRuntimeConflictError &&
           error.code === "chat_session_conflict"
         ) {
           deps.sendError(res, error.message, 409, origin, error.code, {
