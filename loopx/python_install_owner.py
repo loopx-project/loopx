@@ -76,6 +76,7 @@ CLI_COMPAT_RESOURCES = (
     "loopx/control_plane/testing/model_behavior_retained_cases.py",
     "loopx/control_plane/testing/model_tool_behavior.py",
     "loopx/control_plane/testing/onboarding_model_behavior_qualification.py",
+    "loopx/control_plane/testing/patch_reevaluation_policy.py",
     "loopx/control_plane/testing/quota_fixtures.py",
     "loopx/control_plane/testing/quota_should_run_parity.py",
     "loopx/control_plane/testing/release_commit_qualification.py",
