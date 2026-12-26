@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from .benchmark_regular_file_io import open_regular_text_read
 from .experiment_identity import experiment_token_text as _token
 from ...registry import atomic_write_json
 
@@ -293,7 +294,7 @@ def convert_traex_events_to_atif(events: Iterable[Mapping[str, Any]]) -> dict[st
 
 def _read_jsonl(source: Path) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
-    with source.open(encoding="utf-8") as stream:
+    with open_regular_text_read(source, encoding="utf-8", reject_hardlinks=False) as stream:
         for line_number, line in enumerate(stream, start=1):
             if not line.strip():
                 continue

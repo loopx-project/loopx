@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .benchmark_regular_file_io import read_regular_json
+
 REWARD_CONTRACT_SCHEMA_VERSION = "verifier_reward_contract_v0"
 REWARD_MAX_ENTRIES = 64
 
@@ -72,7 +74,7 @@ def verify_verifier_reward_file(path: str | Path) -> dict[str, Any]:
     """
 
     try:
-        payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        payload = read_regular_json(Path(path).expanduser(), reject_hardlinks=False)
     except FileNotFoundError:
         return {
             "ok": False,

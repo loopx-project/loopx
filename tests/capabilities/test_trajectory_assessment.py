@@ -311,7 +311,8 @@ def test_cli_retry_preparation_preserves_status_and_attempt_sequence(prepared, t
               "--runtime-root", str(tmp_path / "runtime"), "--format", "json", "benchmark"]
     command = [*prefix, "trajectory-assess", "--input-json", str(tmp_path / "input.json"),
                "--output-dir", str(tmp_path / "jobs"), "--model", "fixture", "--execute"]
-    obstruction = directory / "input.tmp"
+    obstruction = directory / "input.json"
+    obstruction.unlink(missing_ok=True)
     obstruction.mkdir()
     rejected = subprocess.run([*command, "--retry"], capture_output=True, text=True)
     assert rejected.returncode != 0
