@@ -60,10 +60,12 @@ from loopx.capabilities.periodic_report import core as periodic_core
 from loopx.capabilities.semantic_preference import catalog_entry as sp_catalog
 from loopx.capabilities.semantic_preference import contract as sp_contract
 from loopx.control_plane.handoff import review_batch
-from loopx.extensions import openviking_semantic_preference
 from loopx.extensions.lark import miaoda_report, periodic_report_delivery
 from loopx.extensions.openviking_periodic_report import (
     provider as openviking_report_provider,
+)
+from loopx.extensions.openviking_semantic_preference import (
+    provider as openviking_sp_provider,
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -109,7 +111,7 @@ DECISIONS: dict[str, tuple[str, ModuleType, str, list[tuple[str, ModuleType]]]] 
         [
             (
                 "loopx/extensions/openviking_semantic_preference/provider.py",
-                openviking_semantic_preference.provider,
+                openviking_sp_provider,
             ),
             ("loopx/capabilities/semantic_preference/catalog_entry.py", sp_catalog),
         ],
@@ -121,7 +123,7 @@ DECISIONS: dict[str, tuple[str, ModuleType, str, list[tuple[str, ModuleType]]]] 
         [
             (
                 "loopx/extensions/openviking_semantic_preference/provider.py",
-                openviking_semantic_preference.provider,
+                openviking_sp_provider,
             ),
         ],
     ),
