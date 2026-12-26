@@ -11,11 +11,13 @@ from urllib.request import Request, urlopen
 import pytest
 
 from loopx.chat.async_subagent import (
+    is_async_subagent_session,
     recover_pending_async_subagent_callbacks,
     settle_async_subagent_callback,
 )
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.session_open import session_context
 from loopx.chat.store import CHAT_SESSION_MODE_MANAGED, ChatSessionStore
 from loopx.cli_commands.subagent import _NoRedirectHandler, _validated_loopback_base_url
 
@@ -435,10 +437,13 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/tmp/claude-cfg")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp-secret-do-not-leak")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("CUSTOM_TOOL_VAR", "keep-me")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:8080")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("NODE_EXTRA_CA_CERTS", "/etc/ssl/corp-ca.pem")
     monkeypatch.setenv("OPENCODE_CUSTOM_FLAG", "enabled")
+    monkeypatch.setenv("LOOPX_OAR_HOST_TOKEN", "oar-host-secret")
     monkeypatch.setenv("LOOPX_HUB_TOKEN", "hub-secret-do-not-leak")
     monkeypatch.setenv("LOOPX_WORKBENCH_SECRET", "wb-secret-do-not-leak")
     monkeypatch.setenv("LOOPX_SESSION_TOKEN", "loopx-secret-do-not-leak")
@@ -494,14 +499,98 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     assert env["HTTPS_PROXY"] == "http://proxy.internal:8080"
     assert env["NO_PROXY"] == "127.0.0.1,localhost"
     assert env["NODE_EXTRA_CA_CERTS"] == "/etc/ssl/corp-ca.pem"
-    assert "OPENAI_API_KEY" not in env  # P1-3: agy-cli excludes unrelated credentials
+    assert "OPENAI_API_KEY" not in env  # P1-3: agy-cli async subagent excludes unrelated credentials
     assert "ANTHROPIC_API_KEY" not in env
     assert "GITHUB_TOKEN" not in env
+    assert "SSH_AUTH_SOCK" not in env
+    assert "CUSTOM_TOOL_VAR" not in env
     assert "LOOPX_HUB_TOKEN" not in env
     persisted = store.load_session("child-cold-1")
     assert persisted is not None and persisted["upstream_thread_id"] == "real-native-thread-999"  # P0-1 writeback
 
-    # Round 2 P1-1: claude-code retains Anthropic/Claude + proxy/CA, excludes unrelated secrets
+    # P1 #1 regression: ordinary (non-subagent) managed agy-cli & claude-code sessions
+    # keep full host env (including SSH_AUTH_SOCK and custom vars) plus chat coordinates.
+    import loopx.chat.session_open as _session_open_mod
+
+    monkeypatch.setattr(_session_open_mod, "require_managed_agent_session", lambda *_a, **_kw: None)
+    ordinary_agy = store.create_session(
+        session_id="ordinary-agy-1",
+        goal_id="goal-demo",
+        agent_id="agy-cli",
+        adapter_kind="oar_runtime",
+        upstream_thread_id="ordinary-agy-thread",
+        channel_id="agent.ordinary-agy",
+        managed_agent_id="ordinary-agy",
+        managed_workspace_path=str(tmp_path),
+        session_mode=CHAT_SESSION_MODE_MANAGED,
+    )
+    ordinary_turn, _ = store.create_queued_turn(
+        ordinary_agy["session_id"],
+        client_turn_id="ordinary-turn-1",
+        message="hello ordinary",
+        origin="user",
+    )
+    ordinary_agy = store.update_session(ordinary_agy["session_id"], active_turn_id=ordinary_turn["turn_id"])
+    controller._prepare_owned_adapter(
+        ordinary_agy,
+        work_dir=tmp_path,
+        objective="Goal: goal-demo",
+        accepted_turn_id=ordinary_turn["turn_id"],
+    )
+    ordinary_agy_env = captured_oar_calls[-1]["client_environment"]
+    assert ordinary_agy_env["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock"
+    assert ordinary_agy_env["CUSTOM_TOOL_VAR"] == "keep-me"
+    assert ordinary_agy_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
+    assert ordinary_agy_env["LOOPX_PARENT_SESSION_ID"] == "ordinary-agy-1"
+    assert "LOOPX_OAR_HOST_TOKEN" not in ordinary_agy_env
+
+    controller._start_adapter(
+        agent_id="claude-code",
+        work_dir=tmp_path,
+        goal_id="goal-demo",
+        objective="Ordinary Claude check",
+        managed_read_default=True,
+        oar_permission_mode="unrestricted_explicit",
+        session_id="ordinary-claude-1",
+    )
+    ordinary_claude_env = captured_oar_calls[-1]["client_environment"]
+    assert ordinary_claude_env["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock"
+    assert ordinary_claude_env["CUSTOM_TOOL_VAR"] == "keep-me"
+    assert ordinary_claude_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
+    assert ordinary_claude_env["LOOPX_PARENT_SESSION_ID"] == "ordinary-claude-1"
+    assert "LOOPX_OAR_HOST_TOKEN" not in ordinary_claude_env
+
+    # When local_chat_url is unset: ordinary sessions keep client_environment=None,
+    # while async subagent sessions still enforce the narrow allowlist.
+    controller.local_chat_url = None
+    controller._start_adapter(
+        agent_id="agy-cli",
+        work_dir=tmp_path,
+        goal_id="goal-demo",
+        objective="Ordinary no-url check",
+        managed_read_default=True,
+        oar_permission_mode="unrestricted_explicit",
+        session_id="ordinary-agy-no-url",
+    )
+    assert captured_oar_calls[-1]["client_environment"] is None
+    controller._start_adapter(
+        agent_id="agy-cli",
+        work_dir=tmp_path,
+        goal_id="goal-demo",
+        objective="Subagent no-url check",
+        managed_read_default=True,
+        oar_permission_mode="unrestricted_explicit",
+        session_id="subagent-agy-no-url",
+        is_async_subagent=True,
+    )
+    sub_no_url_env = captured_oar_calls[-1]["client_environment"]
+    assert sub_no_url_env is not None
+    assert "CUSTOM_TOOL_VAR" not in sub_no_url_env
+    assert "SSH_AUTH_SOCK" not in sub_no_url_env
+    assert "LOOPX_CHAT_URL" not in sub_no_url_env
+    controller.local_chat_url = "http://127.0.0.1:19999"
+
+    # Round 2 P1-1: claude-code async subagent retains Anthropic/Claude + proxy/CA, excludes unrelated secrets
     controller._start_adapter(
         agent_id="claude-code",
         work_dir=tmp_path,
@@ -510,6 +599,7 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         managed_read_default=True,
         oar_permission_mode="unrestricted_explicit",
         session_id="claude-session-1",
+        is_async_subagent=True,
     )
     claude_env = captured_oar_calls[-1]["client_environment"]
     assert claude_env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
@@ -519,9 +609,10 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     assert claude_env["LOOPX_PARENT_SESSION_ID"] == "claude-session-1"
     assert "OPENAI_API_KEY" not in claude_env
     assert "GITHUB_TOKEN" not in claude_env
+    assert "CUSTOM_TOOL_VAR" not in claude_env
     assert "LOOPX_HUB_TOKEN" not in claude_env
 
-    # Round 2 P1-1: other OAR runtimes (e.g. opencode) retain own env & proxy, strip LoopX hub secrets
+    # Round 2 P1-1: other OAR subagent runtimes (e.g. opencode) retain own env & proxy, strip LoopX hub secrets
     controller._start_adapter(
         agent_id="opencode",
         work_dir=tmp_path,
@@ -530,6 +621,7 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         managed_read_default=True,
         oar_permission_mode="unrestricted_explicit",
         session_id="opencode-session-1",
+        is_async_subagent=True,
     )
     oc_env = captured_oar_calls[-1]["client_environment"]
     assert oc_env["OPENCODE_CUSTOM_FLAG"] == "enabled"
@@ -629,4 +721,153 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         assert results.count(429) == 4, results
     finally:
         release.set()
+        cleanup()
+
+
+def test_async_subagent_get_list_readonly_and_session_context_reuse(tmp_path: Path) -> None:
+    """P1 #2 (GET /subagents read-only without owner header) and P2 #1/#2 (session_context + helper)."""
+    adapter_calls: list[tuple[str, str]] = []
+
+    def handler(adapter: _FakeAdapter, message: str, _sink) -> dict[str, Any]:
+        adapter_calls.append((adapter.session_id, message))
+        return {"message": "WOKE_PARENT"}
+
+    store, controller, base_url, cleanup = _make_harness(tmp_path, handler)
+    try:
+        # P2 #1/#2: shared typed helper and goal-less async subagent session_context.
+        project_dir = tmp_path / "proj-ws"
+        project_dir.mkdir()
+        subagent_no_goal = {
+            "session_id": "sub-no-goal",
+            "goal_id": None,
+            "channel_id": "subagent.sub-no-goal",
+            "async_subagent": {
+                "parent_session_id": "parent-proj",
+                "role": "Project Reviewer",
+                "workspace_path": str(project_dir),
+            },
+        }
+        assert is_async_subagent_session(subagent_no_goal) is True
+        assert is_async_subagent_session({"session_id": "plain"}) is False
+        assert is_async_subagent_session(None) is False
+        ctx = session_context(
+            controller,
+            subagent_no_goal,
+            lambda gid: (_ for _ in ()).throw(AssertionError(f"should not call goal_context({gid!r})")),
+        )
+        assert ctx["project"] == project_dir.resolve()
+        assert ctx["objective"] == "Async subagent role: Project Reviewer"
+        assert ctx["title"] == "Project Reviewer"
+
+        # Set up a registry with a real goal workspace & objective so P2 #1 wake path uses session_context.
+        goal_ws = tmp_path / "goal-repo"
+        goal_ws.mkdir()
+        (goal_ws / "state.md").write_text(
+            "# Real Goal Title\n\n## Objective\nReal goal objective from registry\n",
+            encoding="utf-8",
+        )
+        registry_path = tmp_path / "registry.json"
+        registry_path.write_text(
+            json.dumps(
+                {
+                    "common_runtime_root": str(tmp_path / "runtime"),
+                    "goals": [
+                        {
+                            "id": "goal-demo",
+                            "domain": "engineering",
+                            "status": "active",
+                            "repo": str(goal_ws),
+                            "state_file": "state.md",
+                            "adapter": {"kind": "engineering", "status": "connected-read-only"},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        controller.registry_path = registry_path
+
+        parent = store.create_session(
+            goal_id="goal-demo",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="parent-ro-thread",
+            channel_id="goal.goal-demo",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+        )
+        parent_id = parent["session_id"]
+
+        child = store.create_session(
+            session_id="pending-cb-child",
+            goal_id="goal-demo",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="child-ro-thread",
+            channel_id="subagent.pending-cb-child",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+            async_subagent={
+                "schema_version": "loopx_async_subagent_meta_v0",
+                "parent_session_id": parent_id,
+                "parent_turn_id": None,
+                "role": "Pending Callback Child",
+                "depth": 1,
+                "callback_mode": "auto_wake",
+                "callback_state": "pending",
+                "callback_reason": None,
+                "callback_turn_id": None,
+                "delivered_at": None,
+                "workspace_path": str(goal_ws),
+            },
+        )
+        child_turn, _ = store.create_queued_turn(
+            child["session_id"],
+            client_turn_id="subagent_start_pending-cb-child",
+            message="work",
+            origin="subagent_spawn",
+        )
+        store.update_turn(
+            child["session_id"],
+            child_turn["turn_id"],
+            expected_statuses={"queued"},
+            status="completing",
+            response={"message": "FINISHED_PENDING"},
+        )
+        store.finalize_managed_turn_completion(child["session_id"], child_turn["turn_id"])
+
+        # Capture the work_dir/objective passed to resume_session_queue when settling.
+        wake_calls: list[tuple[str, Path, str]] = []
+        orig_resume = controller.resume_session_queue
+
+        def recording_resume(*, session_id: str, work_dir: Path, objective: str, **kw: Any):
+            wake_calls.append((session_id, work_dir, objective))
+            return orig_resume(session_id=session_id, work_dir=work_dir, objective=objective, **kw)
+
+        controller.resume_session_queue = recording_resume  # type: ignore[method-assign]
+
+        # P1 #2: GET WITHOUT X-LoopX-Local-Owner is strictly read-only!
+        st_ro, body_ro = _http_json(base_url, "GET", f"/api/chat/sessions/{parent_id}/subagents")
+        assert st_ro == 200
+        assert body_ro["subagents"][0]["callback_state"] == "pending"
+        assert (store.load_session("pending-cb-child") or {})["async_subagent"]["callback_state"] == "pending"
+        parent_turns_dir = store._session_dir(parent_id) / "turns"
+        assert not parent_turns_dir.exists() or list(parent_turns_dir.glob("*.json")) == []
+        assert store.messages(parent_id) == []
+        assert adapter_calls == []
+        assert wake_calls == []
+
+        # P1 #2: GET WITH X-LoopX-Local-Owner settles cleanly and wakes parent via session_context (P2 #1)!
+        st_owner, body_owner = _http_json(
+            base_url,
+            "GET",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            headers={"X-LoopX-Local-Owner": "1"},
+        )
+        assert st_owner == 200
+        assert body_owner["subagents"][0]["callback_state"] == "delivered"
+        _wait_until(lambda: any(sid == parent_id for sid, _ in adapter_calls))
+        assert len(wake_calls) == 1
+        assert wake_calls[0][0] == parent_id
+        assert wake_calls[0][1] == goal_ws.resolve()
+        assert wake_calls[0][2] == "Real goal objective from registry"
+    finally:
         cleanup()

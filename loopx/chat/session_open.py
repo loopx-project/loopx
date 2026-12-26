@@ -59,6 +59,7 @@ from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
 from .attachments import ManagedInitialInput
 from .agent import CodexChatAgentError, agent_endpoint_error
+from .async_subagent import is_async_subagent_session
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
 from .manager import (
@@ -189,6 +190,20 @@ def session_context(controller: ChatRuntimeController, session: dict[str, object
                     goal_context: Callable[[str], dict[str, object]]) -> dict[str, object]:
     if session.get("project_context") is not None:
         return controller.project_contexts.session_context(session)
+    if is_async_subagent_session(session):
+        meta = cast(Mapping[str, Any], session["async_subagent"])
+        role = str(meta.get("role") or "Subagent").strip() or "Subagent"
+        workspace_raw = meta.get("workspace_path")
+        project = (
+            Path(workspace_raw.strip()).expanduser().resolve()
+            if isinstance(workspace_raw, str) and workspace_raw.strip()
+            else Path.cwd().resolve()
+        )
+        return {
+            "project": project,
+            "objective": f"Async subagent role: {role}",
+            "title": role,
+        }
     if is_manager_channel(session.get("channel_id")):
         channel_id = str(session["channel_id"])
         raw_steward_ctx = session.get("steward_context")
@@ -708,13 +723,23 @@ class ChatSessionLifecycleMixin:
         working_continuation: NativeWorkingContinuation | None = None,
         oar_permission_mode: str = "read_only",
         session_id: str | None = None,
+        is_async_subagent: bool = False,
     ) -> ChatRuntimeAdapter:
         def _managed_client_env() -> dict[str, str] | None:
             chat_url = getattr(self, "local_chat_url", None)
-            if not isinstance(chat_url, str) or not chat_url.strip() or not session_id:
-                return None
-            # OAR's `oarProcessEnvironment` replaces `process.env` with
-            # `clientEnvironment`, so tailor the forwarded environment by runtime:
+            has_chat_context = isinstance(chat_url, str) and bool(chat_url.strip()) and bool(session_id)
+            if not is_async_subagent:
+                if not has_chat_context:
+                    return None
+                from ..hosts.oar_client import _client_environment as _base_oar_client_environment
+
+                env = _base_oar_client_environment()
+                env["LOOPX_CHAT_URL"] = chat_url.strip()
+                env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
+                return env
+            # For async subagent sessions only, OAR's `oarProcessEnvironment`
+            # replaces `process.env` with `clientEnvironment`, so tailor the
+            # forwarded environment by runtime:
             # - Common base includes proxy and CA bundle variables so devbox /
             #   corporate proxies keep working.
             # - `agy-cli` (known to log env state) receives only the non-secret base.
@@ -759,8 +784,9 @@ class ChatSessionLifecycleMixin:
                         continue
                     env[key] = value
 
-            env["LOOPX_CHAT_URL"] = chat_url.strip()
-            env["LOOPX_PARENT_SESSION_ID"] = session_id
+            if has_chat_context:
+                env["LOOPX_CHAT_URL"] = chat_url.strip()
+                env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
             return env
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
@@ -1426,7 +1452,7 @@ class ChatSessionLifecycleMixin:
             trusted_owner_oar,
         )
 
-        is_async_subagent = isinstance(session.get("async_subagent"), dict)
+        is_async_subagent = is_async_subagent_session(session)
         async_subagent_permission = (
             (session.get("async_subagent") or {}).get("permission_mode")
             if is_async_subagent
@@ -1680,6 +1706,7 @@ class ChatSessionLifecycleMixin:
             start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
                 session_id=session_id,
+                is_async_subagent=is_async_subagent,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
                 objective=objective, history=native_history,
                 execution_mode=str(session.get("channel_id") or "").startswith("task."),

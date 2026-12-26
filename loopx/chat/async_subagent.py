@@ -36,6 +36,11 @@ _CALLBACK_LOCKS_GUARD = threading.Lock()
 _CALLBACK_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 
 
+def is_async_subagent_session(session: Mapping[str, Any] | None) -> bool:
+    """Return True when session metadata identifies an async subagent session."""
+    return isinstance(session, Mapping) and isinstance(session.get("async_subagent"), Mapping)
+
+
 class AsyncSubagentError(ValueError):
     """Typed HTTP-mappable error for async subagent operations."""
 
@@ -169,7 +174,7 @@ def _resolve_session_workspace(session: Mapping[str, Any] | None, *, fallback: P
         for candidate in (
             session.get("managed_workspace_path"),
             (session.get("async_subagent") or {}).get("workspace_path")
-            if isinstance(session.get("async_subagent"), Mapping)
+            if is_async_subagent_session(session)
             else None,
             (session.get("project_context") or {}).get("workspace_path")
             if isinstance(session.get("project_context"), Mapping)
@@ -182,13 +187,41 @@ def _resolve_session_workspace(session: Mapping[str, Any] | None, *, fallback: P
 
 def _resolve_session_objective(session: Mapping[str, Any] | None) -> str:
     if isinstance(session, Mapping):
-        meta = session.get("async_subagent")
-        if isinstance(meta, Mapping) and isinstance(meta.get("role"), str) and meta["role"].strip():
-            return f"Async subagent role: {meta['role'].strip()}"
+        if is_async_subagent_session(session):
+            meta = session["async_subagent"]
+            if isinstance(meta.get("role"), str) and meta["role"].strip():
+                return f"Async subagent role: {meta['role'].strip()}"
         goal_id = session.get("goal_id")
         if isinstance(goal_id, str) and goal_id.strip():
             return f"Goal: {goal_id.strip()}"
     return "LoopX conversation"
+
+
+def _resolve_parent_wake_context(controller: Any, parent: Mapping[str, Any] | None) -> tuple[Path, str]:
+    """Resolve parent workspace and objective via shared session_context, with safe fallback."""
+    if isinstance(parent, Mapping):
+        from .session_open import session_context
+
+        registry_path = getattr(controller, "registry_path", None)
+
+        def _goal_context(goal_id: str) -> dict[str, object]:
+            if registry_path is not None and Path(registry_path).is_file():
+                from .server import _goal_public_context, _load_registry_and_goal
+
+                return _goal_public_context(*_load_registry_and_goal(Path(registry_path), goal_id))
+            raise LookupError("registry unavailable")
+
+        try:
+            ctx = session_context(controller, dict(parent), _goal_context)
+            project = ctx.get("project")
+            objective = str(ctx.get("objective") or ctx.get("title") or "").strip()
+            if isinstance(project, Path):
+                return project, objective or _resolve_session_objective(parent)
+            if isinstance(project, str) and project.strip():
+                return Path(project.strip()).expanduser().resolve(), objective or _resolve_session_objective(parent)
+        except Exception:  # noqa: BLE001 - fall back when registry/goal metadata is absent in tests/recovery.
+            pass
+    return _resolve_session_workspace(parent), _resolve_session_objective(parent)
 
 
 def _latest_turn_for_session(store: Any, session: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -252,9 +285,9 @@ def _count_active_children(store: Any, parent_session_id: str) -> tuple[int, int
     parent_active = 0
     global_active = 0
     for _, row in store.iter_session_metadata():
-        meta = row.get("async_subagent")
-        if not isinstance(meta, Mapping):
+        if not is_async_subagent_session(row):
             continue
+        meta = row["async_subagent"]
         if row.get("status") == "closed":
             continue
         latest_turn = _latest_turn_for_session(store, row)
@@ -463,9 +496,9 @@ def settle_async_subagent_callback(
         child = store.load_session(child_session_id)
         if child is None:
             return None
-        meta = child.get("async_subagent")
-        if not isinstance(meta, Mapping):
+        if not is_async_subagent_session(child):
             return None
+        meta = child["async_subagent"]
         turn = store.load_turn(child_session_id, child_turn_id)
         if turn is None or turn.get("status") not in TERMINAL_TURN_STATES:
             return None
@@ -524,8 +557,7 @@ def settle_async_subagent_callback(
                 delivered_at=utc_now(),
                 callback_summary=summary,
             )
-            parent_cwd = _resolve_session_workspace(parent)
-            parent_objective = _resolve_session_objective(parent)
+            parent_cwd, parent_objective = _resolve_parent_wake_context(controller, parent)
             controller.resume_session_queue(
                 session_id=parent_session_id,
                 work_dir=parent_cwd,
@@ -550,8 +582,10 @@ def recover_pending_async_subagent_callbacks(controller: Any) -> int:
     """Deliver any pending callbacks whose child session already reached a terminal turn."""
     settled = 0
     for _, row in controller.store.iter_session_metadata():
-        meta = row.get("async_subagent")
-        if not isinstance(meta, Mapping) or meta.get("callback_state") != "pending":
+        if not is_async_subagent_session(row):
+            continue
+        meta = row["async_subagent"]
+        if meta.get("callback_state") != "pending":
             continue
         child_session_id = str(row.get("session_id") or "")
         if not child_session_id:
@@ -600,19 +634,27 @@ def _raw_child_row(store: Any, row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_async_subagents(controller: Any, parent_session_id: str) -> dict[str, Any]:
+def list_async_subagents(
+    controller: Any,
+    parent_session_id: str,
+    *,
+    allow_settle: bool = False,
+) -> dict[str, Any]:
     parent_sid = _require_opaque_session_id(parent_session_id, field="parent_session_id")
     parent = controller.store.load_session(parent_sid)
     if parent is None:
         raise AsyncSubagentError("Parent chat session was not found.", status_code=404, error_code="parent_not_found")
     raw_items: list[dict[str, Any]] = []
     for _, row in controller.store.iter_session_metadata():
-        meta = row.get("async_subagent")
-        if not isinstance(meta, Mapping) or meta.get("parent_session_id") != parent_sid:
+        if not is_async_subagent_session(row):
             continue
-        # Opportunistically reconcile any terminal child whose callback is still pending.
+        meta = row["async_subagent"]
+        if meta.get("parent_session_id") != parent_sid:
+            continue
+        # Only owner-authenticated callers may opportunistically settle a
+        # terminal child whose callback is still pending.
         child_id = str(row.get("session_id") or "")
-        if meta.get("callback_state") == "pending" and child_id:
+        if allow_settle and meta.get("callback_state") == "pending" and child_id:
             latest = _latest_turn_for_session(controller.store, row)
             if latest is not None and latest.get("status") in TERMINAL_TURN_STATES:
                 settle_async_subagent_callback(controller, child_id, str(latest["turn_id"]))

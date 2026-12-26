@@ -1544,8 +1544,11 @@ class ChatRequestHandler(
             return self._interrupt_turn(parts[3], parts[5])
         self._send_error("unknown path", status=404)
 
+    def _has_subagent_owner(self) -> bool:
+        return is_loopback_host(str(self.server.server_address[0])) and self.headers.get("X-LoopX-Local-Owner") == "1"
+
     def _require_subagent_owner(self) -> bool:
-        if not is_loopback_host(str(self.server.server_address[0])) or self.headers.get("X-LoopX-Local-Owner") != "1":
+        if not self._has_subagent_owner():
             self._send_error("Owner access required.", status=403, error_code="owner_required")
             return False
         return True
@@ -1555,7 +1558,11 @@ class ChatRequestHandler(
 
         try:
             with effect_runtime_request_scope():
-                payload = list_async_subagents(self.server.runtime_controller, parent_session_id)
+                payload = list_async_subagents(
+                    self.server.runtime_controller,
+                    parent_session_id,
+                    allow_settle=self._has_subagent_owner(),
+                )
             self._send_json(payload)
         except AsyncSubagentError as exc:
             self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
