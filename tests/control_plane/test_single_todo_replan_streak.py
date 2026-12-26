@@ -29,7 +29,9 @@ def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory) -> Iterator
         yield
 
 
-def _setup_streak_fixture(tmp_path: Path, provider: str) -> tuple[Path, Path, Path]:
+def _setup_streak_fixture(
+    tmp_path: Path, provider: str, *, replan_after_turns: int = 2
+) -> tuple[Path, Path, Path]:
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_git_checkout(project)
     data = json.loads(registry.read_text())
@@ -43,7 +45,7 @@ def _setup_streak_fixture(tmp_path: Path, provider: str) -> tuple[Path, Path, Pa
         "--goal-id",
         GOAL_ID,
         "--execution-replan-after-turns",
-        "2",
+        str(replan_after_turns),
         "--execute",
     )
     assert rc == 0, configured
@@ -493,3 +495,129 @@ def test_multi_window_single_todo_streak_survives_todoless_autonomous_replan_ack
     )
     assert rc == 1 and "4 consecutive work Turns across 2 periodic review windows" in str(refused), refused
     assert _classification_count(runtime, "quota_slot_spent") == 5
+
+
+def test_project_replan_history_unscoped_monitor_target_parity(tmp_path: Path) -> None:
+    """Strict and tolerant modes agree via Python project_replan_history when only monitor_target.agent_id is set."""
+    from loopx.control_plane.work_items.replan_history_codec import (
+        effective_turn_cadence_context,
+        project_replan_history,
+    )
+
+    project, runtime, registry = _setup_streak_fixture(tmp_path, "file", replan_after_turns=6)
+
+    def cli(*args: str) -> tuple[int, dict[str, Any]]:
+        return _run_cli(registry, runtime, *args, cwd=project)
+
+    def settle_ordinary(turn_id: str) -> None:
+        binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", turn_id)
+        rc_g, guard = cli("quota", "should-run", "--codex-app", *binding)
+        assert rc_g == 0 and guard["normal_delivery_allowed"], guard
+        rc_r, res = cli(
+            "refresh-state",
+            *binding,
+            "--classification",
+            "validated_progress",
+            "--delivery-batch-scale",
+            "implementation",
+            "--delivery-outcome",
+            "outcome_progress",
+            "--delivery-boundary",
+            "in_flight_continuation",
+            "--no-global-sync",
+            "--suppress-external-sinks",
+            "--settle-turn",
+            "--settlement-receipt",
+        )
+        assert rc_r == 0, res
+
+    settle_ordinary("mt-t1")
+    settle_ordinary("mt-t2")
+    settle_ordinary("mt-t3")
+    settle_ordinary("mt-t4")
+
+    goal_meta = json.loads(registry.read_text())["goals"][0]
+    goal_meta["execution_profile"] = {"replan_after_effective_turns": 2}
+
+    def run_row(turn_id: str, seq: int, *, ack: bool = False, omit_top_agent: bool = False, agent: str = AGENT_ID) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "turn_instance_id": turn_id,
+            "classification": "validated_progress",
+            "generated_at": f"2026-12-26T00:00:0{seq}Z",
+            "monitor_target": {"agent_id": agent},
+            "accepted_ack": ack,
+        }
+        if not omit_top_agent:
+            row["agent_id"] = agent
+        return row
+
+    runs_resolved_only = [
+        run_row("mt-t4", 5, omit_top_agent=True),
+        run_row("mt-t3", 4, omit_top_agent=True),
+        run_row("mt-ack", 3, ack=True),
+        run_row("mt-t2", 2),
+        run_row("mt-t1", 1),
+    ]
+
+    for query_agent in (None, AGENT_ID):
+        results = {}
+        for tolerate in (True, False):
+            cadence = effective_turn_cadence_context(
+                goal_meta,
+                runtime,
+                registry_path=registry,
+                tolerate_malformed_history=tolerate,
+            )
+            assert cadence is not None
+            results[tolerate] = project_replan_history(
+                runs_resolved_only,
+                operation="periodic",
+                agent_id=query_agent,
+                ack_recorded=lambda row: bool(row.get("accepted_ack")),
+                effective_turn_cadence=cadence,
+            )
+        assert results[True] == results[False], results
+        trigger = results[True]
+        assert trigger is not None
+        assert trigger["kind"] == "periodic_review_due"
+        assert trigger["agent_id"] is None
+        assert trigger["single_todo_id"] == TODO_ID
+        assert trigger["single_todo_consecutive_turns"] == 4
+        assert trigger["single_todo_review_windows"] == 2
+
+    # Mixed internal agents with agent_id=None must not cross-agent backfill in either mode.
+    runs_mixed = [
+        run_row("mt-t4", 6, omit_top_agent=True),
+        run_row("mt-t3", 5, omit_top_agent=True),
+        {
+            "turn_instance_id": "peer-turn",
+            "classification": "validated_progress",
+            "generated_at": "2026-12-26T00:00:04Z",
+            "monitor_target": {"agent_id": "peer"},
+            "accepted_ack": False,
+        },
+        run_row("mt-ack", 3, ack=True),
+        run_row("mt-t2", 2),
+        run_row("mt-t1", 1),
+    ]
+    mixed_results = {}
+    for tolerate in (True, False):
+        cadence = effective_turn_cadence_context(
+            goal_meta,
+            runtime,
+            registry_path=registry,
+            tolerate_malformed_history=tolerate,
+        )
+        assert cadence is not None
+        mixed_results[tolerate] = project_replan_history(
+            runs_mixed,
+            operation="periodic",
+            agent_id=None,
+            ack_recorded=lambda row: bool(row.get("accepted_ack")),
+            effective_turn_cadence=cadence,
+        )
+    assert mixed_results[True] == mixed_results[False], mixed_results
+    assert mixed_results[True] is not None
+    assert mixed_results[True]["agent_id"] is None
+    assert "single_todo_id" not in mixed_results[True]
+    assert "single_todo_consecutive_turns" not in mixed_results[True]

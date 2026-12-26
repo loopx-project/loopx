@@ -682,4 +682,32 @@ test("combined work+ACK turn switching to a new Todo does not falsely trigger a 
     assert.equal(trigger.single_todo_consecutive_turns, 4);
     assert.equal(trigger.single_todo_review_windows, 2);
   }
+
+  // A trailing neutral accounting row (quota_slot_spent, accepted_ack=false) sharing
+  // a todo-less ACK turn_id must never create a second/phantom review window when sorted
+  // ahead of a fast post-ACK work turn sharing the same second.
+  const interleavedNeutralAckSpend = [
+    withTodo(5, "todo_long"),
+    run(3, { turn_id: "replan-ack", classification: "quota_slot_spent", accepted_ack: false }),
+    withTodo(4, "todo_long"),
+    run(3, { turn_id: "replan-ack", classification: "replan_required", accepted_ack: true }),
+    withTodo(2, "todo_long"),
+    withTodo(1, "todo_long"),
+  ];
+  const interleavedQualified = new Map<string, string | null>([
+    [key(5), "todo_long"],
+    [key(4), "todo_long"],
+    [JSON.stringify(["antigravity", "replan-ack"]), null],
+    [key(2), "todo_long"],
+    [key(1), "todo_long"],
+  ]);
+  for (const qualified of [interleavedQualified, undefined]) {
+    const trigger = projectReplanHistory(
+      request(interleavedNeutralAckSpend, { operation: "periodic", periodic_threshold: 2 }),
+      qualified,
+    ).trigger as JsonObject;
+    assert.equal(trigger.single_todo_id, "todo_long");
+    assert.equal(trigger.single_todo_consecutive_turns, 4);
+    assert.equal(trigger.single_todo_review_windows, 2);
+  }
 });

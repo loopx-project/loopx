@@ -895,3 +895,80 @@ test("tolerant and strict settlement modes preserve multi-window streak across a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("tolerant and strict modes agree on multi-window streaks when only internal lane attribution is present", async () => {
+  const root = await createSettledTurnFixture(["t-1", "t-2", "t-3", "t-4"]);
+  try {
+    // Unspecified request.agent_id and omitted public_agent_id on recent rows, while
+    // internal agent_id resolves uniquely to AGENT_ID (e.g., via monitor_target.agent_id).
+    const resolvedOnlyRuns = [
+      { ...makeRunRow("t-4", 5), public_agent_id: null },
+      { ...makeRunRow("t-3", 4), public_agent_id: null },
+      makeRunRow("ack-1", 3, { ack: true }),
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+    for (const agentId of [null, AGENT_ID]) {
+      const tolerant = await projectSettledReplanHistory(
+        makeRequest(root, resolvedOnlyRuns, {
+          operation: "periodic",
+          agentId,
+          periodicThreshold: 2,
+          tolerate: true,
+        }),
+      );
+      const strict = await projectSettledReplanHistory(
+        makeRequest(root, resolvedOnlyRuns, {
+          operation: "periodic",
+          agentId,
+          periodicThreshold: 2,
+          tolerate: false,
+        }),
+      );
+      assert.deepEqual(tolerant, strict);
+      const trigger = requireJsonObject(tolerant.trigger, "trigger");
+      assert.equal(trigger.kind, "periodic_review_due");
+      assert.equal(trigger.agent_id, null);
+      assert.equal(trigger.single_todo_id, TODO_ID);
+      assert.equal(trigger.run_count, 2);
+      assert.equal(trigger.single_todo_consecutive_turns, 4);
+      assert.equal(trigger.single_todo_review_windows, 2);
+    }
+
+    // Negative control: mixed internal agents in the current window with unspecified
+    // request.agent_id must never backfill across agents in either mode.
+    const mixedRuns = [
+      { ...makeRunRow("t-4", 6), public_agent_id: null },
+      { ...makeRunRow("t-3", 5), public_agent_id: null },
+      { ...makeRunRow("peer-note", 4, { agent: "peer" }), public_agent_id: null },
+      makeRunRow("ack-1", 3, { ack: true }),
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+    const mixedTolerant = await projectSettledReplanHistory(
+      makeRequest(root, mixedRuns, {
+        operation: "periodic",
+        agentId: null,
+        periodicThreshold: 2,
+        tolerate: true,
+      }),
+    );
+    const mixedStrict = await projectSettledReplanHistory(
+      makeRequest(root, mixedRuns, {
+        operation: "periodic",
+        agentId: null,
+        periodicThreshold: 2,
+        tolerate: false,
+      }),
+    );
+    assert.deepEqual(mixedTolerant, mixedStrict);
+    const mixedTrigger = requireJsonObject(mixedTolerant.trigger, "trigger");
+    assert.equal(mixedTrigger.kind, "periodic_review_due");
+    assert.equal(mixedTrigger.agent_id, null);
+    assert.equal(mixedTrigger.single_todo_id, undefined);
+    assert.equal(mixedTrigger.single_todo_consecutive_turns, undefined);
+    assert.equal(mixedTrigger.single_todo_review_windows, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

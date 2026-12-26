@@ -304,6 +304,7 @@ function singleTodoStreak(
     ? qualified.get(JSON.stringify([row.agent, row.turn])) : row.recordedTodo;
   const ackTurns = laneAckTurns(request.runs, lane);
   const seenTurns = new Set<string>();
+  const seenAckBoundaries = new Set<string>();
   let consecutiveTurns = 0;
   let reviewWindows = 1;
   let pendingAckBoundary = false;
@@ -311,20 +312,28 @@ function singleTodoStreak(
   for (const run of request.runs) {
     if (run.agent && run.agent !== lane) continue;
     const key = run.turn ? JSON.stringify([run.agent ?? lane, run.turn]) : null;
-    const isAck = run.ack || (run.agent === lane && key !== null && ackTurns.has(key));
     if (!isCountablePeriodicWork(run, request, qualified)) {
-      if (isAck) {
+      // Only an explicit accepted ACK row marks a review window boundary.
+      // Neutral accounting rows (e.g. quota_slot_spent) sharing an ACK turn_id
+      // may carry a slightly later timestamp and must never create a duplicate
+      // or out-of-order window boundary.
+      if (run.ack && (key === null || !seenAckBoundaries.has(key))) {
         pendingAckBoundary = true;
         ackBoundaryKey = key;
+        if (key !== null) seenAckBoundaries.add(key);
       }
       continue;
     }
+    const isAck = run.ack || (run.agent === lane && key !== null && ackTurns.has(key));
     if (key && seenTurns.has(key)) continue;
     if (key) seenTurns.add(key);
     const runTodo = boundTodo(run);
     if (isAck && run.agent === lane && runTodo === null) {
-      pendingAckBoundary = true;
-      ackBoundaryKey = key;
+      if (key === null || !seenAckBoundaries.has(key)) {
+        pendingAckBoundary = true;
+        ackBoundaryKey = key;
+        if (key !== null) seenAckBoundaries.add(key);
+      }
       continue;
     }
     if (run.agent !== lane || runTodo !== todo) break;
@@ -335,9 +344,10 @@ function singleTodoStreak(
       ackBoundaryKey = null;
     }
     consecutiveTurns += 1;
-    if (isAck) {
+    if (isAck && (key === null || !seenAckBoundaries.has(key))) {
       pendingAckBoundary = true;
       ackBoundaryKey = key;
+      if (key !== null) seenAckBoundaries.add(key);
     }
   }
   return reviewWindows >= 2 ? { consecutiveTurns, reviewWindows } : null;
@@ -538,6 +548,25 @@ export function periodicCandidateTurns(
     candidates.push({ agent: row.agent, turn: row.turn, key });
   }
   return candidates;
+}
+
+export function periodicStreakLane(
+  prepared: PreparedReplanHistory,
+  qualified?: ReadonlyMap<string, string | null>,
+): string | null {
+  if (prepared.request.agent !== null) return prepared.request.agent;
+  const windowLane = sole(prepared.windowRuns.map(run => run.agent));
+  if (windowLane === null) return null;
+  if (!qualified) return windowLane;
+  const verifiedAgents = new Set<string>();
+  for (const row of prepared.windowRuns) {
+    if (!isCountablePeriodicWork(row, prepared.request, qualified)) continue;
+    if (row.agent === null) return null;
+    verifiedAgents.add(row.agent);
+  }
+  return verifiedAgents.size === 1 && verifiedAgents.has(windowLane)
+    ? windowLane
+    : null;
 }
 
 export function periodicStreakCandidateTurns(

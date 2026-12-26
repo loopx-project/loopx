@@ -19,6 +19,7 @@ import {
   finishReplanHistory,
   periodicCandidateTurns,
   periodicStreakCandidateTurns,
+  periodicStreakLane,
   prepareReplanHistory,
   projectReplanHistory,
 } from "./replan_history.ts";
@@ -181,7 +182,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       initialTrigger?.kind === "periodic_review_due" &&
       typeof initialTrigger.single_todo_id === "string"
     ) {
-      const streakLane = agentId ?? (typeof initialTrigger.agent_id === "string" ? initialTrigger.agent_id : null);
+      const streakLane = periodicStreakLane(prepared, qualified);
       if (streakLane) {
         const streakCandidates = periodicStreakCandidateTurns(prepared, streakLane, checked);
         if (streakCandidates.length > 0) {
