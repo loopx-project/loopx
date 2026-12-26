@@ -1653,6 +1653,58 @@ def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
     plan = {
         "host": {"kind": "codex-cli"},
         "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
+        "transaction": {"turn_key": "sha256:" + "9" * 64},
+        "route": {"selected_todo": {"todo_id": "todo_1"}},
+    }
+    # Step 1: On a resumed KeepRaw turn with an oversized, compacted rollout, Core records
+    # latest_context_telemetry and exposes it to the next resumed turn's contract.
+    keep_receipt = evaluate_and_commit_turn_context_strategy(
+        plan=plan,
+        result={
+            "turn_key": "sha256:" + "9" * 64,
+            "result_kind": "validated_progress",
+            "summary": "Continued long-horizon run past 8 MiB rollout without resetting yet.",
+            "work_evidence": ["measured kernel"],
+            "validation_evidence": ["runner passed"],
+        },
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        project=workspace,
+        strategy_config={"mode": "auto", "enabled": True, "cold_prefill_amortization_tokens": 1024},
+    )
+    assert keep_receipt["core_adoption"]["adopted_operator"] == "KeepRaw", keep_receipt
+    resume_reg = context_strategy_turn_registration(
+        {
+            "host": {"kind": "codex-cli"},
+            "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
+            "transaction": {"turn_key": "sha256:" + "a" * 64},
+            "route": {"selected_todo": {"todo_id": "todo_1"}},
+        },
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        strategy_config={"mode": "auto", "enabled": True},
+    )
+    resume_produced = resume_reg.producer()
+    resume_contract = resume_produced["context_fields"]["context_strategy_contract"]
+    assert resume_contract["observed_context_telemetry"]["last_context_input_tokens"] == 244_476
+    assert resume_contract["observed_context_telemetry"]["native_compaction_count"] == 1
+    assert resume_contract["observed_context_telemetry"]["rollout_oversized"] is True
+    assert resume_contract["handoff_receipt"] is None
+    instruction = resume_produced["instructions"][0]
+    assert "observed_context_telemetry" in instruction
+    assert "native_compaction_count >= 2" in instruction
+    assert "KeepRaw" in instruction
+
+    # Step 2: Once the agent proposes EpochReset, Core uses streamed last_context_input_tokens
+    # (244,476) as the conservative baseline lower bound, preserves source_telemetry in the
+    # receipt, and clears stale latest_context_telemetry so the upcoming fresh session never
+    # receives the retired session's compaction/oversized cue (preventing double EpochReset).
+    plan = {
+        "host": {"kind": "codex-cli"},
+        "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
         "transaction": {"turn_key": "sha256:" + "a" * 64},
         "route": {"selected_todo": {"todo_id": "todo_1"}},
     }
@@ -1695,8 +1747,13 @@ def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
     assert receipt["core_adoption"]["metrics"]["baseline_history_tokens"] == 244_476, receipt
     assert receipt["core_adoption"]["adopted_operator"] == "EpochReset", receipt
 
-    # Next turn's context_strategy_contract exposes the observed public-safe context telemetry
-    # AND validates the ledger-backed EpochReset handoff even though the rollout is oversized.
+    state_after_reset = read_context_strategy_state(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope="agent",
+    )
+    assert "latest_context_telemetry" not in state_after_reset
+
+    # Next turn's context_strategy_contract delivers the ledger-backed EpochReset handoff
+    # and omits retired-session observed_context_telemetry so the fresh session starts clean.
     turn_reg = context_strategy_turn_registration(
         {
             "host": {"kind": "codex-cli"},
@@ -1711,15 +1768,26 @@ def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
     )
     produced = turn_reg.producer()
     contract = produced["context_fields"]["context_strategy_contract"]
-    assert contract["observed_context_telemetry"]["last_context_input_tokens"] == 244_476
-    assert contract["observed_context_telemetry"]["native_compaction_count"] == 1
-    assert contract["observed_context_telemetry"]["rollout_oversized"] is True
+    assert "observed_context_telemetry" not in contract
     assert contract["handoff_receipt"] is not None
     assert contract["handoff_receipt"]["adopted_operator"] == "EpochReset"
-    instruction = produced["instructions"][0]
-    assert "observed_context_telemetry" in instruction
-    assert "native_compaction_count >= 2" in instruction
-    assert "KeepRaw" in instruction
+
+    # Defense-in-depth: even if a legacy persisted state file still has stale latest_context_telemetry
+    # alongside a staged EpochReset pending_handoff, the fresh turn omits observed_context_telemetry.
+    scope_key = turn_hooks._scope_key(goal_id, agent_id, "agent", "")
+    persisted = dict(state_after_reset)
+    persisted["latest_context_telemetry"] = {
+        "last_context_input_tokens": 244_476,
+        "native_compaction_count": 2,
+        "rollout_oversized": True,
+    }
+    turn_hooks._save_context_strategy_state(
+        runtime_root, goal_id=goal_id, scope_key=scope_key, state=persisted,
+    )
+    legacy_produced = turn_reg.producer()
+    legacy_contract = legacy_produced["context_fields"]["context_strategy_contract"]
+    assert "observed_context_telemetry" not in legacy_contract
+    assert legacy_contract["handoff_receipt"]["adopted_operator"] == "EpochReset"
 
     # Negative bound: oversized rollout with only cumulative provider_input_tokens (no positive
     # last_context_input_tokens) must NOT inflate baseline_history_tokens from cumulative totals.

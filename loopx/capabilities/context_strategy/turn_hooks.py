@@ -816,7 +816,16 @@ def context_strategy_turn_registration(
                         pending = None
 
         public_handoff = _public_safe_handoff_view(pending)
-        latest_telemetry = _as_dict(state.get("latest_context_telemetry")) or None
+        delivering_fresh_epoch_reset = (
+            public_handoff is not None
+            and _as_dict(pending).get("adopted_operator") == "EpochReset"
+            and _as_dict(pending).get("status") == "staged_for_next_turn"
+        )
+        latest_telemetry = (
+            None
+            if delivering_fresh_epoch_reset
+            else (_as_dict(state.get("latest_context_telemetry")) or None)
+        )
         contract = {
             "schema_version": CONTEXT_STRATEGY_CONTRACT_SCHEMA,
             "mode": "auto",
@@ -1191,6 +1200,9 @@ def evaluate_and_commit_turn_context_strategy(
                 "status": "staged_for_next_turn",
                 "staged_provenance": staged_provenance,
             }
+            # Retire prior-session telemetry immediately so the upcoming fresh epoch turn
+            # never receives stale compaction/oversized-rollout cues from the retired session.
+            state.pop("latest_context_telemetry", None)
         elif adopted_op == "FoldToReceipt" and handoff_receipt is not None:
             state["pending_handoff"] = {
                 **handoff_receipt,
@@ -1199,7 +1211,7 @@ def evaluate_and_commit_turn_context_strategy(
             }
 
         rollout_telemetry = _as_dict(io_telemetry.get("codex_rollout"))
-        if rollout_telemetry and (
+        if adopted_op != "EpochReset" and rollout_telemetry and (
             rollout_telemetry.get("last_context_input_tokens") is not None
             or rollout_telemetry.get("provider_input_tokens") is not None
         ):
