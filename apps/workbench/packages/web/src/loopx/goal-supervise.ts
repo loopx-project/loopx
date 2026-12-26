@@ -22,13 +22,12 @@ export function isNormalizedUserGateClass(taskClass: string | null | undefined):
   return taskClass?.trim().toLowerCase() === 'user_gate';
 }
 
-export function supervisePlanSignature(plan: CoreTodoSupervisePlan): string {
-  return [
-    plan.goalId,
-    String(plan.openCount),
-    plan.directResolveIds.join(','),
-    plan.agentSuperviseIds.join(','),
-  ].join('|');
+export function supervisePlanSignature(
+  plan: CoreTodoSupervisePlan,
+  agentIds: readonly string[] = plan.agentSuperviseIds,
+): string {
+  const ordered = [...new Set(agentIds)].sort();
+  return [plan.goalId, ordered.join(',')].join('|');
 }
 
 function compactTitle(title: string): string {

@@ -549,8 +549,12 @@ test('fetchGoalSupervisePlan fails closed on malformed or non-JSON HTTP 200 resp
     () => responseJson({ ok: true, plan: { items: [], open_count: -1 } }),
     () => responseJson({ ok: true, plan: { items: [] } }),
     () => responseJson({ ok: true, plan: { goal_id: 'other-goal', open_count: 0, direct_resolve_ids: [], agent_supervise_ids: [], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [] } }),
+    () => responseJson({ ok: true, goal_id: 'other-goal', plan: { open_count: 0, direct_resolve_ids: [], agent_supervise_ids: [], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [] } }),
+    () => responseJson({ ok: true, goal_id: 'other-goal', plan: { goal_id: 'goal-alpha', open_count: 0, direct_resolve_ids: [], agent_supervise_ids: [], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [] } }),
     () => responseJson({ ok: true, plan: { goal_id: 'goal-alpha', open_count: 1, direct_resolve_ids: ['u-1'], agent_supervise_ids: [], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [{ lane: 'direct_typed_resolve', eligible: true, blocking_downstream: false }] } }),
     () => responseJson({ ok: true, plan: { goal_id: 'goal-alpha', open_count: 1, direct_resolve_ids: [], agent_supervise_ids: ['u-1'], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [{ todo_id: 'u-1', lane: 'unknown_lane', eligible: true, blocking_downstream: false }] } }),
+    () => responseJson({ ok: true, plan: { goal_id: 'goal-alpha', open_count: 1, direct_resolve_ids: [], agent_supervise_ids: ['u-1'], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [{ todo_id: 'u-1', lane: 'agent_supervise', eligible: false, blocking_downstream: false }] } }),
+    () => responseJson({ ok: true, plan: { goal_id: 'goal-alpha', open_count: 1, direct_resolve_ids: [], agent_supervise_ids: [], hard_gate_hold_ids: ['u-1'], deferred_or_blocked_ids: [], items: [{ todo_id: 'u-1', lane: 'hard_gate_hold', eligible: true, blocking_downstream: false }] } }),
     () => responseJson({ ok: true, plan: { goal_id: 'goal-alpha', open_count: 1, direct_resolve_ids: ['u-1'], agent_supervise_ids: [], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [null] } }),
     () => responseJson({ ok: true, plan: { goal_id: 'goal-alpha', open_count: 1, direct_resolve_ids: ['u-1'], agent_supervise_ids: [], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [{ todo_id: 'u-1', lane: 'direct_typed_resolve', blocking_downstream: false }] } }),
     () => responseJson({ ok: true, plan: { goal_id: 'goal-alpha', open_count: 1, direct_resolve_ids: ['u-1'], agent_supervise_ids: [], hard_gate_hold_ids: [], deferred_or_blocked_ids: [], items: [{ todo_id: 'u-1', lane: 'direct_typed_resolve', eligible: true, blocking_downstream: false, supervise_recommendation: { action: 'merge', reversible: true, summary: 'bad' } }] } }),
@@ -662,7 +666,6 @@ test('fetchGoalSupervisePlan and GoalTodoDock surface truncated total metadata a
       { todo_id: 'u-2', role: 'user', title: 'Item 2', status: 'open', task_class: 'user_action' },
     ],
     source_open_count: 520,
-    source_total_count: 520,
     source_truncated: true,
   });
   globalThis.fetch = (async () => responseJson({
@@ -787,5 +790,103 @@ test('GoalTodoDock blocks duplicate supervise instructions while activeTurn is t
   const reEnabledBtn = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' });
   assert.equal(reEnabledBtn.props.disabled, false);
   assert.equal(reEnabledBtn.props['data-supervise-state'], 'ready');
+  act(() => renderer.unmount());
+});
+
+test('GoalTodoDock keeps mixed direct+agent plan queued after POST clears direct_resolve_ids and stays retryable on failure', async () => {
+  let todos: Record<string, unknown>[] = [
+    {
+      todo_id: 'u-direct',
+      role: 'user',
+      title: 'Close stale check',
+      status: 'open',
+      task_class: 'user_action',
+      bound_agent: 'codex',
+      supervise_recommendation: {
+        schema_version: 'todo_supervise_recommendation_v0',
+        action: 'complete',
+        reversible: true,
+        summary: 'Already verified',
+      },
+    },
+    { todo_id: 'u-auto', role: 'user', title: 'Review draft', status: 'open', task_class: 'user_action' },
+  ];
+  let failSend = false;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      // Simulate Core completing u-direct so refreshed GET changes openCount (2 -> 1) and clears directResolveIds.
+      todos = [todos[1]!];
+      return responseJson({
+        ok: true,
+        goal_id: 'goal-alpha',
+        executed: true,
+        completed_todo_ids: ['u-direct'],
+        unblocked_todo_ids: [],
+        failed_todos: [],
+        agent_supervise_ids: ['u-auto'],
+        hard_gate_hold_ids: [],
+        deferred_or_blocked_ids: [],
+      });
+    }
+    return responseJson(coreEnvelope(todos));
+  }) as typeof fetch;
+
+  const sent: string[] = [];
+  const renderer = renderDock({
+    attentionOpenCount: 2,
+    canReply: true,
+    onAutoSupervise: async (instruction) => {
+      if (failSend) throw new Error('send failed');
+      sent.push(instruction);
+    },
+  });
+  await flush();
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+  assert.equal(sent.length, 1);
+
+  // Even though openCount changed (2 -> 1) and direct_resolve_ids cleared, same agent_supervise_ids stays queued!
+  const queuedBtn = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' });
+  assert.equal(queuedBtn.props.disabled, true);
+  assert.equal(queuedBtn.props['data-supervise-state'], 'queued');
+  await act(async () => {
+    queuedBtn.props.onClick();
+    await tick();
+  });
+  assert.equal(sent.length, 1);
+
+  // Adding a new agent-supervised todo changes the signature and re-enables; rejected send stays retryable.
+  todos = [
+    ...todos,
+    { todo_id: 'u-auto-2', role: 'user', title: 'New follow-up', status: 'open', task_class: 'user_action' },
+  ];
+  failSend = true;
+  act(() => {
+    renderer.update(React.createElement(GoalTodoDock, {
+      goalId: 'goal-alpha',
+      token: 'secret-token-value',
+      hostId: 'host-1',
+      attentionOpenCount: 2,
+      canReply: true,
+      refreshKey: 1,
+      onOpenTasks: () => {},
+      onAutoSupervise: async (instruction) => {
+        if (failSend) throw new Error('send failed');
+        sent.push(instruction);
+      },
+    }));
+  });
+  await flush();
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+  const retryBtn = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' });
+  assert.equal(retryBtn.props.disabled, false);
+  assert.equal(retryBtn.props['data-supervise-state'], 'ready');
   act(() => renderer.unmount());
 });

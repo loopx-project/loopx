@@ -184,7 +184,7 @@ export function GoalTodoDock({
   const canSupervise = canDirect || canAgentSupervise;
   const actionableCount = (canDirect ? directResolveIds.length : 0) + (canAgentSupervise ? agentSuperviseIds.length : 0);
   const busy = busyTodoId !== null || supervising;
-  const planSignature = plan ? supervisePlanSignature(plan) : null;
+  const planSignature = plan && canAgentSupervise ? supervisePlanSignature(plan, agentSuperviseIds) : null;
   const alreadySent = Boolean(canAgentSupervise && planSignature && sentSignature === planSignature);
   const superviseBlocked = busy || activeTurn || alreadySent;
   const superviseState = supervising
@@ -319,9 +319,10 @@ export function GoalTodoDock({
       if (canAgentSupervise && onAutoSupervise && remainingIds.length > 0) {
         const instruction = buildAutoSuperviseInstruction(plan, locale(), remainingIds);
         if (instruction) {
+          const sentSig = supervisePlanSignature(plan, remainingIds);
           await onAutoSupervise(instruction);
           if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
-          setSentSignature(planSignature);
+          setSentSignature(sentSig);
           setExpanded(false);
           setNotice(
             directDoneCount > 0

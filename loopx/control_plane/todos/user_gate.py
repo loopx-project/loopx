@@ -18,12 +18,6 @@ USER_GATE_ACTION_KIND_HINTS = (
     "leaderboard",
     "submission",
     "public_claim",
-    "merge",
-    "publish",
-    "release",
-    "deploy",
-    "send",
-    "delete",
 )
 
 
@@ -37,9 +31,9 @@ def open_todo_count(summary: dict[str, Any] | None) -> int:
 
 
 def is_user_gate_todo_item(item: dict[str, Any]) -> bool:
-    explicit_task_class = str(item.get("task_class") or "").strip().lower()
-    if explicit_task_class == TODO_TASK_CLASS_USER_GATE:
-        return True
+    explicit_task_class = str(item.get("task_class") or "").strip()
+    if explicit_task_class:
+        return todo_item_task_class(item) == TODO_TASK_CLASS_USER_GATE
     if todo_item_task_class(item) == TODO_TASK_CLASS_USER_GATE:
         return True
     action_kind = str(item.get("action_kind") or "").strip().lower()

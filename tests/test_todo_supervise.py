@@ -207,14 +207,69 @@ def test_cli_and_chat_http_todo_supervise(tmp_path: Path, monkeypatch, capsys) -
     "action_kind",
     [
         "merge_pr",
+        "merged_branch",
         "publish_release",
+        "published",
         "release_tag",
+        "released",
         "deploy_prod",
+        "deployed",
         "send_message",
+        "sent_email",
         "delete_data",
+        "deleted_ref",
+        "gated_work",
+        "approved_change",
+        "public_claim",
+        "public-claim",
     ],
 )
-def test_user_gate_holds_irreversible_action_kinds_even_with_user_action_class(action_kind: str) -> None:
+def test_supervise_holds_irreversible_action_kinds_without_polluting_user_gate_parity(action_kind: str) -> None:
+    from loopx.control_plane.todos.supervise import is_supervise_hard_gate_todo_item
+    from loopx.control_plane.todos.user_gate import is_user_gate_todo_item
+
+    item = {
+        "todo_id": f"todo_{action_kind.replace('-', '_')}",
+        "role": "user",
+        "status": "open",
+        "task_class": "user_action",
+        "action_kind": action_kind,
+        "supervise_recommendation": {
+            "schema_version": "todo_supervise_recommendation_v0",
+            "action": "complete",
+            "reversible": True,
+            "summary": "Must still be held",
+        },
+    }
+    assert is_supervise_hard_gate_todo_item(item) is True
+    # Shared user_gate.py stays in exact parity with quota_selection.ts / agent_scope_policy.ts:
+    # explicit task_class="user_action" wins there.
+    assert is_user_gate_todo_item(item) is False
+    plan = effect_runtime.effect_runtime_result(
+        "todo.supervise.plan",
+        {"goal_id": "goal-gate-check", "todos": [item]},
+    )
+    assert plan["hard_gate_hold_ids"] == [item["todo_id"]]
+    assert plan["direct_resolve_ids"] == []
+    assert plan["agent_supervise_ids"] == []
+
+
+@pytest.mark.parametrize(
+    "action_kind",
+    [
+        "investigate",
+        "delegate",
+        "mitigate",
+        "aggregate",
+        "emerge",
+        "ascend",
+        "descend",
+        "reminder",
+        "review_periodic_report",
+    ],
+)
+def test_supervise_does_not_false_positive_on_benign_action_kind_substrings(action_kind: str) -> None:
+    from loopx.control_plane.todos.supervise import is_supervise_hard_gate_todo_item
     from loopx.control_plane.todos.user_gate import is_user_gate_todo_item
 
     item = {
@@ -227,71 +282,138 @@ def test_user_gate_holds_irreversible_action_kinds_even_with_user_action_class(a
             "schema_version": "todo_supervise_recommendation_v0",
             "action": "complete",
             "reversible": True,
-            "summary": "Must still be held",
+            "summary": "Safe reversible completion",
         },
     }
-    assert is_user_gate_todo_item(item) is True
+    assert is_supervise_hard_gate_todo_item(item) is False
+    assert is_user_gate_todo_item(item) is False
     plan = effect_runtime.effect_runtime_result(
         "todo.supervise.plan",
-        {"goal_id": "goal-gate-check", "todos": [item]},
+        {"goal_id": "goal-benign-check", "todos": [item]},
     )
-    assert plan["hard_gate_hold_ids"] == [item["todo_id"]]
-    assert plan["direct_resolve_ids"] == []
-    assert plan["agent_supervise_ids"] == []
+    assert plan["hard_gate_hold_ids"] == []
+    assert plan["direct_resolve_ids"] == [item["todo_id"]]
 
 
-def test_user_gate_preserves_benign_user_actions_and_holds_explicit_user_gate() -> None:
+def test_user_gate_holds_explicit_user_gate_and_untyped_gate_hint() -> None:
     from loopx.control_plane.todos.user_gate import is_user_gate_todo_item
 
-    assert is_user_gate_todo_item({"task_class": "user_action", "action_kind": "reminder"}) is False
-    assert is_user_gate_todo_item({"task_class": "user_action", "action_kind": "review_periodic_report"}) is False
+    assert is_user_gate_todo_item({"task_class": "user_gate", "action_kind": "reminder"}) is True
     assert is_user_gate_todo_item({"task_class": " USER_GATE ", "action_kind": "reminder"}) is True
+    assert is_user_gate_todo_item({"action_kind": "credential_setup"}) is True
+    assert is_user_gate_todo_item({"task_class": "user_action", "action_kind": "review_release"}) is False
 
 
-def test_plan_goal_todo_supervise_preserves_truncated_source_totals(tmp_path: Path, monkeypatch) -> None:
+def test_plan_goal_todo_supervise_fallback_preserves_safety_fields_and_active_counts(tmp_path: Path, monkeypatch) -> None:
     from loopx.control_plane.todos import supervise as supervise_mod
 
-    capped_user_items = [
-        {
-            "todo_id": f"todo_u_{i}",
-            "role": "user",
-            "status": "open",
-            "title": f"User item {i}",
-            "task_class": "user_action",
-        }
-        for i in range(500)
-    ]
-    fake_snapshot = {
-        "todos": capped_user_items,
-        "user_todos": {
-            "total_count": 535,
-            "open_count": 518,
-            "deferred_count": 2,
-            "done_count": 17,
-            "items": capped_user_items,
-            "payload_compaction": {
-                "compacted_lanes": {
-                    "items": {"shown": 500, "total": 535},
-                },
-            },
-        },
-        "agent_todos": {"items": []},
-    }
-    monkeypatch.setattr(
-        supervise_mod,
-        "resolve_todo_read_source",
-        lambda **_kwargs: ({"agents": ["agent-a"]}, None, tmp_path / "state.md", tmp_path, tmp_path / "reg.json"),
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    goal_id = "goal-a"
+    registry, runtime, _state = promoted_create_fixture(
+        tmp_path, provider="sqlite", handoff_mode="hard_lease", registered_agents=["agent-a"],
     )
-    monkeypatch.setattr(supervise_mod, "read_canonical_todos_if_promoted", lambda **_kwargs: None)
-    monkeypatch.setattr(supervise_mod, "list_goal_todos", lambda **_kwargs: fake_snapshot)
+    try:
+        def _row(**fields):
+            status = fields.get("status", "open")
+            return {
+                "schema_version": "todo_item_v0",
+                "role": "user",
+                "archive_state": "active",
+                "source_section": "User Todo / Owner Review Reading Queue",
+                "status": status,
+                "done": status == "done",
+                "task_class": "user_action",
+                **fields,
+            }
 
-    result = supervise_mod.plan_goal_todo_supervise(
-        registry_path=tmp_path / "reg.json",
-        goal_id="goal-paged",
-        runtime_root_arg=str(tmp_path),
-    )
-    plan = result["plan"]
-    assert len(plan["items"]) == 500
-    assert plan["open_count"] == 520
-    assert plan["total"] == 535
-    assert plan["truncated"] is True
+        todos: list[dict] = []
+        for idx in range(505):
+            todos.append(_row(
+                todo_id=f"todo_done_{idx}",
+                status="done",
+                text=f"Completed item {idx}",
+            ))
+        for idx in range(46):
+            todos.append(_row(
+                todo_id=f"todo_open_{idx}",
+                text=f"Open item {idx}",
+            ))
+        todos.extend([
+            _row(
+                todo_id="todo_scope_prod",
+                text="Confirm production rollout scope",
+                decision_scope={"kind": "production", "granularity": "goal", "scope_key": "prod"},
+            ),
+            _row(
+                todo_id="todo_direct_rec",
+                text="Close verified stale wording",
+                supervise_recommendation={
+                    "schema_version": "todo_supervise_recommendation_v0",
+                    "action": "complete",
+                    "reversible": True,
+                    "summary": "Already verified",
+                },
+            ),
+            _row(
+                todo_id="todo_merge_action",
+                text="Handle PR merge",
+                action_kind="merge_pr",
+                supervise_recommendation={
+                    "schema_version": "todo_supervise_recommendation_v0",
+                    "action": "complete",
+                    "reversible": True,
+                    "summary": "Must stay held",
+                },
+            ),
+            _row(
+                todo_id="todo_investigate_action",
+                text="Investigate flaky log",
+                action_kind="investigate",
+                supervise_recommendation={
+                    "schema_version": "todo_supervise_recommendation_v0",
+                    "action": "complete",
+                    "reversible": True,
+                    "summary": "Reversible check complete",
+                },
+            ),
+            _row(
+                todo_id="todo_superseded_row",
+                text="Replaced item",
+                superseded_by="todo_open_0",
+            ),
+        ])
+        advance_canonical_fixture_authority(
+            runtime,
+            goal_id,
+            build_todo_runtime_shadow_projection(
+                goal_id=goal_id,
+                todos=todos,
+                handoff_mode="hard_lease",
+            ),
+            operation_id="seed-fallback-safety-fields",
+        )
+
+        # Force the real list_goal_todos(..., limit=None, full_text=True, ...) fallback path
+        # without mocking list_goal_todos itself.
+        monkeypatch.setattr(supervise_mod, "read_canonical_todos_if_promoted", lambda **_kwargs: None)
+
+        result = supervise_mod.plan_goal_todo_supervise(
+            registry_path=registry,
+            goal_id=goal_id,
+            runtime_root_arg=str(runtime),
+        )
+        plan = result["plan"]
+        assert plan["open_count"] == 50
+        assert plan["total"] == 50
+        assert plan["truncated"] is False
+        assert len(plan["items"]) == 50
+        assert "todo_scope_prod" in plan["hard_gate_hold_ids"]
+        assert "todo_merge_action" in plan["hard_gate_hold_ids"]
+        assert "todo_direct_rec" in plan["direct_resolve_ids"]
+        assert "todo_investigate_action" in plan["direct_resolve_ids"]
+        assert all(item["todo_id"] != "todo_superseded_row" for item in plan["items"])
+    finally:
+        scoped_dir = effect_runtime._runtime_dir()
+        if any(scoped_dir.glob("runtime-*.json")):
+            effect_runtime.restart_effect_runtime(wait_for_exit=True)
+        effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)

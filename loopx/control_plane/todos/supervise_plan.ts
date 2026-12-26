@@ -39,8 +39,6 @@ export const AUTO_SUPERVISE_ALLOWED_DECISION_SCOPE_KINDS: ReadonlySet<string> = 
 
 /**
  * Mirrors Core `USER_GATE_ACTION_KIND_HINTS` in `loopx/control_plane/todos/user_gate.py`.
- * Always checked against the typed `action_kind` field whenever present, even when
- * `task_class: "user_action"` is explicit.
  */
 export const USER_GATE_ACTION_KIND_HINTS: readonly string[] = [
   "approval",
@@ -54,6 +52,14 @@ export const USER_GATE_ACTION_KIND_HINTS: readonly string[] = [
   "leaderboard",
   "submission",
   "public_claim",
+];
+
+/**
+ * Additional irreversible action kinds held exclusively by Goal todo supervision
+ * (even when `task_class: "user_action"` is explicit). Does not alter shared
+ * `user_gate.py` / `quota_selection.ts` / `agent_scope_policy.ts` classification.
+ */
+export const SUPERVISE_IRREVERSIBLE_ACTION_KIND_HINTS: readonly string[] = [
   "merge",
   "publish",
   "release",
@@ -61,6 +67,41 @@ export const USER_GATE_ACTION_KIND_HINTS: readonly string[] = [
   "send",
   "delete",
 ];
+
+/**
+ * Token/delimiter-boundary pattern covering `USER_GATE_ACTION_KIND_HINTS`,
+ * `SUPERVISE_IRREVERSIBLE_ACTION_KIND_HINTS`, compound tokens (e.g. `public_claim`),
+ * and common inflections (`approved`, `gated`, `merged`, `published`, `released`,
+ * `deployed`, `sent`, `deleted`). Prevents false positives on unrelated words such
+ * as `investigate`, `delegate`, `mitigate`, `aggregate`, `emerge`, `ascend`, `descend`.
+ */
+const SUPERVISE_HARD_GATE_ACTION_KIND_RE = new RegExp(
+  "(?:^|[^a-z0-9])(?:" + [
+    "approv(?:al|als|e|ed|es|ing)",
+    "boundar(?:y|ies)",
+    "gat(?:e|ed|es|ing)",
+    "blockers?",
+    "credentials?",
+    "private",
+    "production",
+    "leaderboards?",
+    "submissions?",
+    "public[_-]claim(?:s|ed)?",
+    "merg(?:e|ed|es|ing)",
+    "publish(?:ed|es|ing)?",
+    "releas(?:e|ed|es|ing)",
+    "deploy(?:ed|s|ing|ments?)?",
+    "(?:send(?:s|ing)?|sent)",
+    "delet(?:e|ed|es|ing|ions?)",
+  ].join("|") + ")(?:$|[^a-z0-9])",
+  "u",
+);
+
+export function matchesSuperviseHardGateActionKind(actionKind: string): boolean {
+  const normalized = actionKind.trim().toLowerCase();
+  if (!normalized) return false;
+  return SUPERVISE_HARD_GATE_ACTION_KIND_RE.test(normalized);
+}
 
 const RECOMMENDATION_FIELDS = new Set([
   "schema_version",
@@ -289,8 +330,8 @@ function isHardGateHold(todo: JsonObject): boolean {
     }
   }
 
-  const actionKind = asString(todo.action_kind).toLowerCase();
-  if (actionKind && USER_GATE_ACTION_KIND_HINTS.some(hint => actionKind.includes(hint))) {
+  const actionKind = asString(todo.action_kind);
+  if (actionKind && matchesSuperviseHardGateActionKind(actionKind)) {
     return true;
   }
   return false;
@@ -432,17 +473,6 @@ export function evaluateTodoSupervisionPlan(params: JsonObject): TodoSupervisePl
     }
     sourceOpenCount = params.source_open_count;
   }
-  let sourceTotalCount: number | null = null;
-  if (params.source_total_count !== undefined && params.source_total_count !== null) {
-    if (
-      typeof params.source_total_count !== "number"
-      || !Number.isSafeInteger(params.source_total_count)
-      || params.source_total_count < 0
-    ) {
-      fail("source_total_count must be a non-negative integer");
-    }
-    sourceTotalCount = params.source_total_count;
-  }
   let sourceTruncated = false;
   if (params.source_truncated !== undefined && params.source_truncated !== null) {
     if (typeof params.source_truncated !== "boolean") {
@@ -450,8 +480,9 @@ export function evaluateTodoSupervisionPlan(params: JsonObject): TodoSupervisePl
     }
     sourceTruncated = params.source_truncated;
   }
+  // Active-only counts computed strictly after done/archived/superseded filtering.
   const openCount = Math.max(items.length, sourceOpenCount ?? items.length);
-  const total = Math.max(openCount, sourceTotalCount ?? openCount);
+  const total = openCount;
   const truncated = sourceTruncated || openCount > items.length;
   const directResolveIds = items.filter(i => i.lane === "direct_typed_resolve").map(i => i.todo_id);
   const agentSuperviseIds = items.filter(i => i.lane === "agent_supervise").map(i => i.todo_id);

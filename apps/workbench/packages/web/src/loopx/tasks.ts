@@ -501,11 +501,26 @@ function parseCoreSupervisePlan(raw: unknown, fallbackGoalId: string): CoreTodoS
     throw new Error('Core todo supervise plan payload is missing a plan object');
   }
   const p = rawPlan;
+  if (envelope.goal_id !== undefined && (typeof envelope.goal_id !== 'string' || !envelope.goal_id.trim())) {
+    throw new Error('Core todo supervise plan envelope has an invalid goal_id');
+  }
   if (p.goal_id !== undefined && (typeof p.goal_id !== 'string' || !p.goal_id.trim())) {
     throw new Error('Core todo supervise plan payload has an invalid goal_id');
   }
-  if (typeof p.goal_id === 'string' && p.goal_id.trim() !== fallbackGoalId) {
-    throw new Error(`Core todo supervise plan payload goal_id (${p.goal_id}) does not match ${fallbackGoalId}`);
+  if (
+    typeof p.goal_id === 'string'
+    && typeof envelope.goal_id === 'string'
+    && p.goal_id.trim() !== envelope.goal_id.trim()
+  ) {
+    throw new Error('Core todo supervise plan envelope goal_id disagrees with plan goal_id');
+  }
+  const resolvedPlanGoalId = typeof p.goal_id === 'string'
+    ? p.goal_id.trim()
+    : typeof envelope.goal_id === 'string'
+      ? envelope.goal_id.trim()
+      : undefined;
+  if (resolvedPlanGoalId !== undefined && resolvedPlanGoalId !== fallbackGoalId) {
+    throw new Error(`Core todo supervise plan payload goal_id (${resolvedPlanGoalId}) does not match ${fallbackGoalId}`);
   }
   if (!Array.isArray(p.items)) {
     throw new Error('Core todo supervise plan payload is missing an items array');
@@ -542,6 +557,10 @@ function parseCoreSupervisePlan(raw: unknown, fallbackGoalId: string): CoreTodoS
     }
     if (typeof entry.eligible !== 'boolean') {
       throw new Error(`Core todo supervise plan items[${i}].eligible must be a boolean`);
+    }
+    const expectedEligible = rawLane === 'direct_typed_resolve' || rawLane === 'agent_supervise';
+    if (entry.eligible !== expectedEligible) {
+      throw new Error(`Core todo supervise plan items[${i}].eligible (${String(entry.eligible)}) disagrees with lane ${rawLane}`);
     }
     if (typeof entry.blocking_downstream !== 'boolean') {
       throw new Error(`Core todo supervise plan items[${i}].blocking_downstream must be a boolean`);
@@ -581,7 +600,7 @@ function parseCoreSupervisePlan(raw: unknown, fallbackGoalId: string): CoreTodoS
   const truncated = p.truncated === true || p.open_count > items.length;
   return {
     schemaVersion: str(p.schema_version) ?? 'todo_supervise_plan_v0',
-    goalId: str(p.goal_id) ?? str(envelope.goal_id) ?? fallbackGoalId,
+    goalId: resolvedPlanGoalId ?? fallbackGoalId,
     openCount: p.open_count,
     total,
     truncated,

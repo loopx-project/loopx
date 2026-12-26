@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   evaluateTodoSupervisionPlan,
+  matchesSuperviseHardGateActionKind,
   normalizeTodoSuperviseRecommendation,
   TODO_SUPERVISE_PLAN_SCHEMA_VERSION,
   TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
@@ -330,62 +331,135 @@ test("evaluateTodoSupervisionPlan rejects invalid request shapes", () => {
   assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "", todos: [] }));
   assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: "nope" }));
   assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: [], source_open_count: -1 }));
-  assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: [], source_total_count: "5" }));
   assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: [], source_truncated: "yes" }));
 });
 
-test("evaluateTodoSupervisionPlan holds explicit user_action todos with irreversible action_kind hints", () => {
+test("evaluateTodoSupervisionPlan holds explicit user_action todos with irreversible action_kind tokens without substring false positives", () => {
   const irreversibleKinds = [
     "merge_pr",
+    "merged_branch",
     "publish_release",
+    "published",
     "release_tag",
+    "released",
     "deploy_prod",
+    "deployed_app",
     "send_notification",
+    "sent_email",
     "delete_records",
+    "deleted_branch",
+    "credential_setup",
+    "gated_work",
+    "approved_deploy",
+    "public_claim",
+    "public-claim",
   ];
-  const todos = irreversibleKinds.map((actionKind, idx) => ({
-    todo_id: `todo_irrev_${idx}`,
-    role: "user",
-    status: "open",
-    priority: "P1",
-    title: `Routine step ${idx}`,
-    task_class: "user_action",
-    action_kind: actionKind,
-    supervise_recommendation: {
-      schema_version: TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
-      action: "complete",
-      reversible: true,
-      summary: "Attempted auto-complete must be held",
-    },
-  }));
+  const benignLookalikes = [
+    "investigate",
+    "delegate",
+    "mitigate",
+    "aggregate",
+    "emerge",
+    "ascend",
+    "descend",
+    "reminder",
+    "review_periodic_report",
+  ];
+  for (const kind of irreversibleKinds) {
+    assert.equal(matchesSuperviseHardGateActionKind(kind), true, `Expected hold for ${kind}`);
+  }
+  for (const kind of benignLookalikes) {
+    assert.equal(matchesSuperviseHardGateActionKind(kind), false, `Unexpected hold for ${kind}`);
+  }
+
+  const todos = [
+    ...irreversibleKinds.map((actionKind, idx) => ({
+      todo_id: `todo_irrev_${idx}`,
+      role: "user",
+      status: "open",
+      priority: "P1",
+      title: `Routine step ${idx}`,
+      task_class: "user_action",
+      action_kind: actionKind,
+      supervise_recommendation: {
+        schema_version: TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
+        action: "complete",
+        reversible: true,
+        summary: "Attempted auto-complete must be held",
+      },
+    })),
+    ...benignLookalikes.map((actionKind, idx) => ({
+      todo_id: `todo_benign_${idx}`,
+      role: "user",
+      status: "open",
+      priority: "P2",
+      title: `Benign step ${idx}`,
+      task_class: "user_action",
+      action_kind: actionKind,
+      supervise_recommendation: {
+        schema_version: TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
+        action: "complete",
+        reversible: true,
+        summary: "Safe reversible completion",
+      },
+    })),
+  ];
   const plan = evaluateTodoSupervisionPlan({ goal_id: "goal-irrev", todos });
-  assert.deepEqual(plan.direct_resolve_ids, []);
-  assert.deepEqual(plan.agent_supervise_ids, []);
-  assert.deepEqual(plan.deferred_or_blocked_ids, []);
   assert.deepEqual(
     plan.hard_gate_hold_ids,
     irreversibleKinds.map((_, idx) => `todo_irrev_${idx}`),
   );
-  assert.equal(plan.items.every(item => item.lane === "hard_gate_hold" && !item.eligible), true);
-  assert.equal(plan.total, irreversibleKinds.length);
+  assert.deepEqual(
+    plan.direct_resolve_ids,
+    benignLookalikes.map((_, idx) => `todo_benign_${idx}`),
+  );
+  assert.deepEqual(plan.agent_supervise_ids, []);
+  assert.deepEqual(plan.deferred_or_blocked_ids, []);
+  assert.equal(plan.items.filter(item => item.lane === "hard_gate_hold").every(item => !item.eligible), true);
+  assert.equal(plan.total, irreversibleKinds.length + benignLookalikes.length);
   assert.equal(plan.truncated, false);
 });
 
-test("evaluateTodoSupervisionPlan preserves source total and truncated counts when list is capped", () => {
-  const plan = evaluateTodoSupervisionPlan({
+test("evaluateTodoSupervisionPlan keeps active-only open_count/total/truncated and excludes done rows", () => {
+  const pagedPlan = evaluateTodoSupervisionPlan({
     goal_id: "goal-paged",
     todos: [
       { todo_id: "todo_1", role: "user", status: "open", title: "Item 1", task_class: "user_action" },
       { todo_id: "todo_2", role: "user", status: "open", title: "Item 2", task_class: "user_action" },
     ],
     source_open_count: 520,
-    source_total_count: 535,
     source_truncated: true,
   });
-  assert.equal(plan.items.length, 2);
-  assert.equal(plan.open_count, 520);
-  assert.equal(plan.total, 535);
-  assert.equal(plan.truncated, true);
+  assert.equal(pagedPlan.items.length, 2);
+  assert.equal(pagedPlan.open_count, 520);
+  assert.equal(pagedPlan.total, 520);
+  assert.equal(pagedPlan.truncated, true);
+
+  const manyDoneTodos = [
+    ...Array.from({ length: 505 }, (_, i) => ({
+      todo_id: `todo_done_${i}`,
+      role: "user",
+      status: "done",
+      done: true,
+      title: `Completed ${i}`,
+      task_class: "user_action",
+    })),
+    ...Array.from({ length: 50 }, (_, i) => ({
+      todo_id: `todo_open_${i}`,
+      role: "user",
+      status: "open",
+      title: `Open ${i}`,
+      task_class: "user_action",
+    })),
+  ];
+  const activeOnlyPlan = evaluateTodoSupervisionPlan({
+    goal_id: "goal-many-done",
+    todos: manyDoneTodos,
+  });
+  assert.equal(activeOnlyPlan.items.length, 50);
+  assert.equal(activeOnlyPlan.open_count, 50);
+  assert.equal(activeOnlyPlan.total, 50);
+  assert.equal(activeOnlyPlan.truncated, false);
 });
 
 test("structureCanonicalTodo deletes malformed, blank, and null supervise_recommendation values", () => {
