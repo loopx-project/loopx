@@ -74,6 +74,49 @@ def _upgrade_battlelines_to_rubric_v1(payload: dict[str, object]) -> None:
         row.setdefault("kv_cache_or_control_tax_regression", False)
 
 
+def _valid_release_guardrails(horizon: dict[str, object]) -> dict[str, object]:
+    guard = horizon["minor_release_guardrails"]
+    return {
+        "unresolved_p0_count": 0,
+        "unresolved_core_p1_count": 0,
+        "checks": {
+            gid: {"met": True, "evidence_ref": f"proof:{gid}:verified"}
+            for gid in guard["non_offsettable_guardrails"]
+        },
+    }
+
+
+def _equip_v25_candidate_fields(
+    payload: dict[str, object],
+    horizon: dict[str, object],
+    *,
+    include_score_exception: bool = True,
+) -> None:
+    for row in payload["battlelines"]:
+        dims = row["dimensions"]
+        if float(dims["C"]) > 15.0 and row.get("paired_public_evidence") is True:
+            ev: dict[str, object] = {
+                "baseline_ref": "baseline:v2.4.5-matched",
+                "treatment_ref": f"candidate:paired-{row['id']}",
+                "metric": "complete_cost_and_outcome_delta",
+                "delta_summary": "+3.2% verified paired gain",
+                "artifact_ref": f"docs/product/releases/evaluations/paired-{row['id']}.md",
+            }
+            if row["id"] == "7.2":
+                ev["quiescent_tau_b"] = True
+                ev["stop_hook_isolated"] = True
+                ev["benchmark_ids"] = ["lhtb-v1", "deepswe-v1"]
+            row["paired_evidence"] = ev
+    payload["release_guardrails"] = _valid_release_guardrails(horizon)
+    if include_score_exception:
+        payload["admission_exception"] = {
+            "approved_by_owner": True,
+            "reason": "Synthetic orthogonal fixture reusing v2.4.0 baseline scores.",
+            "remediation_ref": "docs/product/release-readiness.md",
+            "expires_at_version": "2.7.0",
+        }
+
+
 def _recompute_scales(
     payload: dict[str, object],
     horizon: dict[str, object],
@@ -378,6 +421,7 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     v250["semver"] = {"major": 2, "minor": 5, "patch": 0}
     v250["source"] = dict(candidate_source)
     v250["battlelines"][0]["dimensions"]["A"] = 22
+    _equip_v25_candidate_fields(v250, horizon, include_score_exception=True)
     _recompute_scales(v250, horizon, candidate_major=2)
     assert v250["b_scale"]["battleline_count"] == 31
     v250["a_scale"]["delta_from_prior"] = round(
@@ -619,6 +663,7 @@ def test_rubric_v1_enforces_stale_rubric_dual_stack_ci_and_kv_regression_caps(
             row["dimensions"]["B"] = 16
         if row["id"] == "2.1":
             row["dimensions"]["C"] = 12
+    _equip_v25_candidate_fields(clamped_v250, horizon, include_score_exception=True)
     _recompute_scales(clamped_v250, horizon, candidate_major=2)
     clamped_v250["a_scale"]["delta_from_prior"] = round(
         float(clamped_v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]),
@@ -671,6 +716,7 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
     target_gen3 = next(g for g in horizon["generations"] if g["major"] == 3)
     v300["battlelines"] = copy.deepcopy(target_gen3["target_battlelines"])
     v300["qualification_evidence"]["claims_net_benchmark_uplift"] = True
+    _equip_v25_candidate_fields(v300, horizon, include_score_exception=False)
     _recompute_scales(v300, horizon, candidate_major=3)
     v300["a_scale"]["delta_from_prior"] = round(
         float(v300["a_scale"]["score"]) - float(v240["a_scale"]["score"]), 1
@@ -1197,6 +1243,7 @@ def test_migrated_series_require_archived_assessments_while_native_v1_stays_exem
         "version_tag": "v2.5.0",
     }
     native_v250["source"] = dict(candidate_source)
+    _equip_v25_candidate_fields(native_v250, horizon, include_score_exception=True)
     native_v250["a_scale"]["delta_from_prior"] = 0.0
     assert (
         validate_evaluation_document(
@@ -1282,6 +1329,7 @@ def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) 
         if row["id"] == "8.2":
             row["dual_stack_or_ci_over_budget"] = False
             row["dimensions"]["B"] = 21  # > 16
+    _equip_v25_candidate_fields(candidate, horizon_v2, include_score_exception=True)
     _recompute_scales(candidate, horizon_v2, candidate_major=2)
     candidate["a_scale"]["delta_from_prior"] = round(
         float(candidate["a_scale"]["score"]) - float(v240["a_scale"]["score"]), 1
@@ -1557,3 +1605,336 @@ def test_held_out_verify_tree_attestation_enforces_canonical_bare_sha256(
         )
         assert ok is False, f"expected {field}={invalid!r} to be rejected"
         assert f"held_out_verify_tree_attestation_invalid_{field}" in bad_issues
+
+
+def test_rolling_main_context_auto_validation_catches_math_caps_paired_and_refs(
+    tmp_path: Path,
+) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    horizon = _load_json(dest / "horizon.json")
+    current = _load_json(dest / "current.json")
+
+    # 1. Clean audited current.json passes automatic rolling_main_context validation
+    assert (
+        validate_evaluation_document(
+            current,
+            horizon=horizon,
+            expected_version="2.4.0",
+            evaluations_dir=dest,
+        )
+        == []
+    )
+
+    # 2. Tampering rolling_main_context catches arithmetic drift, boolean-only C>15,
+    #    placeholder paired_evidence, 7.2 non-claim violation, bad SHA, and local paths
+    broken = copy.deepcopy(current)
+    broken["rolling_main_context"]["base_main_commit"] = "not-a-sha"
+    cal = broken["rolling_main_context"]["rubric_v1_calibration"]
+    cal["a_scale"] = 99.9
+    cal["delta_vs_v240"] = 47.6
+    for row in cal["battlelines"]:
+        if row["id"] == "1.1":
+            row["paired_public_evidence"] = True
+            row["dimensions"]["C"] = 18
+            row["score"] = sum(row["dimensions"].values())
+        if row["id"] == "1.2":
+            row["paired_public_evidence"] = True
+            row["dimensions"]["C"] = 17
+            row["score"] = sum(row["dimensions"].values())
+            row["paired_evidence"] = {
+                "baseline_ref": "v2.4.5",
+                "treatment_ref": "v2.4.5",
+                "metric": "m",
+                "delta_summary": "+1",
+                "artifact_ref": "v2.4.5",
+            }
+        if row["id"] == "7.2":
+            row["paired_public_evidence"] = True
+            row["dimensions"]["C"] = 16
+            row["score"] = sum(row["dimensions"].values())
+        if row["id"] == "1.3":
+            row["evidence_refs"] = ["/" + "Users/private/secret.log"]
+    (dest / "current.json").write_text(json.dumps(broken, indent=2), encoding="utf-8")
+
+    tree = validate_evaluation_ledger_tree(dest)
+    assert tree["ready"] is False
+    issues = tree["issues_by_file"]["current.json"]
+    assert "rolling_main_context:invalid_base_main_commit" in issues
+    assert any(i.startswith("rolling_main_context:a_scale_weighted_total_mismatch:") for i in issues)
+    assert "rolling_main_context:missing_verifiable_paired_evidence:1.1" in issues
+    assert "rolling_main_context:invalid_verifiable_paired_evidence:1.2" in issues
+    assert "rolling_main_context:benchmark_uplift_claim_inconsistent:7.2" in issues
+    assert "rolling_main_context:invalid_evidence_refs:1.3" in issues
+
+
+def _build_passing_v250_candidate(
+    horizon: dict[str, object],
+    v240: dict[str, object],
+    candidate_source: dict[str, object],
+) -> dict[str, object]:
+    """Construct a v2.5.0 candidate that genuinely clears 59/68, D1-D6>=65, D7>=60, and all 8 guardrails."""
+    target_gen3 = next(g for g in horizon["generations"] if g["major"] == 3)
+    v250 = copy.deepcopy(v240)
+    v250.pop("archived_assessments", None)
+    v250["rubric_version"] = "rubric_v1"
+    v250["generation_status"] = "candidate"
+    v250["semver"] = {"major": 2, "minor": 5, "patch": 0}
+    v250["source"] = dict(candidate_source)
+    v250["qualification_evidence"]["claims_net_benchmark_uplift"] = True
+    v250["battlelines"] = copy.deepcopy(target_gen3["target_battlelines"])
+    _equip_v25_candidate_fields(v250, horizon, include_score_exception=False)
+    _recompute_scales(v250, horizon, candidate_major=2)
+    v250["a_scale"]["delta_from_prior"] = round(
+        float(v250["a_scale"]["score"]) - float(v240["a_scale"]["score"]), 1
+    )
+    return v250
+
+
+def test_formal_policy_and_score_waiver_boundaries(tmp_path: Path) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    policy_path = dest / "horizon.json"
+    horizon = _load_json(policy_path)
+    v240 = _load_json(dest / "history" / "v2.4.0.json")
+    repo = tmp_path / "candidate"
+    source = _init_candidate_repo(repo, "2.5.0")
+    manifest = _valid_manifest_for_source(source)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    candidate_path = dest / "history" / "v2.5.0.json"
+
+    def check(doc, expected_issue=None):
+        candidate_path.write_text(json.dumps(doc), encoding="utf-8")
+        rc, payload = _run_release_qualification_cli(
+            manifest_path=manifest_path, repo=repo, evaluations_dir=dest,
+            prior_stable_version="2.4.5",
+        )
+        assert rc == int(expected_issue is not None), payload
+        assert payload["ready_for_release"] is (expected_issue is None)
+        if expected_issue:
+            assert expected_issue in payload["evaluation_gate"]["issues"]
+
+    candidate = _build_passing_v250_candidate(horizon, v240, source)
+    candidate["release_guardrails"]["unresolved_p0_count"] = 1
+    missing = copy.deepcopy(horizon)
+    missing.pop("minor_release_guardrails")
+    policy_path.write_text(json.dumps(missing), encoding="utf-8")
+    assert validate_evaluation_document(v240, horizon=missing, expected_version="2.4.0") == []
+    check(candidate, "missing_minor_release_guardrails")
+    candidate["release_guardrails"]["unresolved_p0_count"] = 0
+    check(candidate, "missing_minor_release_guardrails")
+    delayed = copy.deepcopy(horizon)
+    delayed["minor_release_guardrails"]["effective_from_series"] = "2.6.0"
+    policy_path.write_text(json.dumps(delayed), encoding="utf-8")
+    check(candidate, "inactive_minor_release_guardrails")
+    partial = copy.deepcopy(horizon)
+    omitted = "zero_authority_bypass_and_cross_session_leak"
+    partial["minor_release_guardrails"]["non_offsettable_guardrails"].remove(omitted)
+    policy_path.write_text(json.dumps(partial), encoding="utf-8")
+    check(candidate, f"incomplete_minor_release_guardrails:{omitted}")
+    policy_path.write_text(json.dumps(horizon), encoding="utf-8")
+    check(candidate)
+    diagnostic = build_exact_release_commit_qualification(
+        manifest, observed_source=source, evaluations_dir=dest, repo_root=repo,
+        prior_stable_version="2.4.5", diagnostic_only=True,
+    )
+    assert diagnostic["evaluation_gate"]["ready"] is True
+    assert diagnostic["ready_for_release"] is False
+    assert diagnostic["decision"] == "diagnostic_only_not_for_release"
+
+    low = copy.deepcopy(v240)
+    low.pop("archived_assessments", None)
+    low.update(generation_status="candidate", semver=candidate["semver"], source=source)
+    low["a_scale"]["delta_from_prior"] = 0.0
+    _equip_v25_candidate_fields(low, horizon)
+    check(low)
+    for expiry in ("2.4.5", "2.5.0", "invalid"):
+        low["admission_exception"]["expires_at_version"] = expiry
+        check(low, "invalid_admission_exception")
+    low["admission_exception"]["expires_at_version"] = "2.10.0"
+    check(low)
+    low["release_guardrails"]["unresolved_p0_count"] = 1
+    check(low, "unresolved_p0_blocker")
+
+
+def test_v250_formal_release_mandatory_gate_cli_and_non_offsettable_guardrails(
+    tmp_path: Path,
+) -> None:
+    dest = _copy_ledger_subset(tmp_path)
+    horizon = _load_json(dest / "horizon.json")
+    v240 = _load_json(dest / "history" / "v2.4.0.json")
+
+    repo = tmp_path / "repo-v250"
+    source = _init_candidate_repo(repo, "2.5.0")
+    manifest = _valid_manifest_for_source(source)
+    manifest_path = tmp_path / "manifest-250.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # 1. Omitting --evaluations-dir on v2.5.0 Minor FAILS CLOSED (cannot silently pass!)
+    omitted_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "canary",
+            "release-qualification",
+            "--manifest-json",
+            str(manifest_path),
+            "--repo-root",
+            str(repo),
+        ],
+        cwd=str(REPO_ROOT),
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert omitted_proc.returncode == 1
+    omitted_payload = json.loads(omitted_proc.stdout)
+    assert omitted_payload["ready_for_release"] is False
+    assert omitted_payload["decision"] == "hold_evaluation_gate_failed"
+    assert "missing_evaluations_dir_for_formal_release" in omitted_payload["evaluation_gate"]["issues"]
+    assert "missing_prior_stable_version_for_formal_release" in omitted_payload["evaluation_gate"]["issues"]
+
+    # 2. --diagnostic-only preserves non-release inspection without certifying release readiness
+    diag_receipt = build_exact_release_commit_qualification(
+        manifest,
+        observed_source=source,
+        diagnostic_only=True,
+    )
+    assert diag_receipt["diagnostic_only"] is True
+    assert diag_receipt["ready_for_release"] is False
+    assert diag_receipt["decision"] == "diagnostic_only_not_for_release"
+
+    # 3. Supplying --evaluations-dir WITHOUT --prior-stable-version on v2.5.0 FAILS CLOSED
+    v250 = _build_passing_v250_candidate(horizon, v240, source)
+    v250_path = dest / "history" / "v2.5.0.json"
+    v250_path.write_text(json.dumps(v250, indent=2), encoding="utf-8")
+    no_prior = build_exact_release_commit_qualification(
+        manifest,
+        observed_source=source,
+        evaluations_dir=dest,
+        prior_stable_version=None,
+        repo_root=repo,
+    )
+    assert no_prior["ready_for_release"] is False
+    assert "missing_prior_stable_version_for_formal_release" in no_prior["evaluation_gate"]["issues"]
+
+    # 4. Complete passing v2.5.0 candidate passes CLI end-to-end, AND v2.5.1 patch inherits v2.5.0
+    rc_ok, payload_ok = _run_release_qualification_cli(
+        manifest_path=manifest_path,
+        repo=repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.4.5",
+    )
+    assert rc_ok == 0, payload_ok
+    assert payload_ok["ready_for_release"] is True
+    assert payload_ok["decision"] == "ready_for_owner_release"
+
+    patch_repo = tmp_path / "repo-v251"
+    patch_source = _init_candidate_repo(patch_repo, "2.5.1")
+    patch_manifest = tmp_path / "manifest-251.json"
+    patch_manifest.write_text(
+        json.dumps(_valid_manifest_for_source(patch_source), indent=2), encoding="utf-8"
+    )
+    rc_patch, payload_patch = _run_release_qualification_cli(
+        manifest_path=patch_manifest,
+        repo=patch_repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.5.0",
+    )
+    assert rc_patch == 0, payload_patch
+    assert payload_patch["ready_for_release"] is True
+    assert payload_patch["evaluation_gate"]["inherited_from"] == "v2.5.0"
+
+    # 5. Forged git_tree / wrong version fails closed
+    forged = copy.deepcopy(v250)
+    forged["source"]["git_tree"] = "0" * 40
+    v250_path.write_text(json.dumps(forged, indent=2), encoding="utf-8")
+    rc_forged, payload_forged = _run_release_qualification_cli(
+        manifest_path=manifest_path,
+        repo=repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.4.5",
+    )
+    assert rc_forged == 1
+    assert "candidate_source_mismatch:git_tree" in payload_forged["evaluation_gate"]["issues"]
+
+    # 6. Score below 59/68 or D2<65 or D7<60 fails closed without owner-approved admission_exception
+    low_score = copy.deepcopy(v240)
+    low_score.pop("archived_assessments", None)
+    low_score["generation_status"] = "candidate"
+    low_score["semver"] = {"major": 2, "minor": 5, "patch": 0}
+    low_score["source"] = dict(source)
+    _equip_v25_candidate_fields(low_score, horizon, include_score_exception=False)
+    low_score["a_scale"]["delta_from_prior"] = 0.0
+    v250_path.write_text(json.dumps(low_score, indent=2), encoding="utf-8")
+    rc_low, payload_low = _run_release_qualification_cli(
+        manifest_path=manifest_path,
+        repo=repo,
+        evaluations_dir=dest,
+        prior_stable_version="2.4.5",
+    )
+    assert rc_low == 1
+    low_issues = payload_low["evaluation_gate"]["issues"]
+    assert any(i.startswith("a_scale_below_admission_floor:") for i in low_issues)
+    assert any(i.startswith("b_scale_below_admission_floor:") for i in low_issues)
+    assert "domain_b_below_admission_floor:D2:min_65.0" in low_issues
+    assert "domain_b_below_admission_floor:D7:min_60.0" in low_issues
+
+    # 7. NON-OFFSETTABLE GUARDRAILS: High scores (76.1/80.8) + admission_exception STILL FAIL CLOSED
+    #    on unresolved P0, unresolved core P1, unmet guardrail, or missing guardrail evidence!
+    for label, mutator, expected_issue in (
+        (
+            "unresolved_p0",
+            lambda doc: doc["release_guardrails"].__setitem__("unresolved_p0_count", 1),
+            "unresolved_p0_blocker",
+        ),
+        (
+            "unresolved_core_p1",
+            lambda doc: doc["release_guardrails"].__setitem__("unresolved_core_p1_count", 1),
+            "unresolved_core_p1_blocker",
+        ),
+        (
+            "unmet_workbench_packaged",
+            lambda doc: doc["release_guardrails"]["checks"]["independent_workbench_packaged_verification"].__setitem__("met", False),
+            "release_guardrail_unmet:independent_workbench_packaged_verification",
+        ),
+        (
+            "missing_upgrade_evidence",
+            lambda doc: doc["release_guardrails"]["checks"]["upgrade_rollback_and_consecutive_upgrade_from_v245"].__setitem__("evidence_ref", ""),
+            "release_guardrail_missing_evidence:upgrade_rollback_and_consecutive_upgrade_from_v245",
+        ),
+        (
+            "boolean_only_paired_bypass",
+            lambda doc: doc["battlelines"][0].pop("paired_evidence", None),
+            "missing_verifiable_paired_evidence:1.1",
+        ),
+        (
+            "benchmark_72_missing_tau_b",
+            lambda doc: next(r for r in doc["battlelines"] if r["id"] == "7.2")["paired_evidence"].__setitem__("quiescent_tau_b", False),
+            "invalid_verifiable_paired_evidence:7.2",
+        ),
+    ):
+        bad_doc = copy.deepcopy(v250)
+        bad_doc["admission_exception"] = {
+            "approved_by_owner": True,
+            "reason": "Score exception must never waive safety/journey guardrails.",
+            "remediation_ref": "docs/product/release-readiness.md",
+            "expires_at_version": "2.6.0",
+        }
+        mutator(bad_doc)
+        v250_path.write_text(json.dumps(bad_doc, indent=2), encoding="utf-8")
+        rc_bad, payload_bad = _run_release_qualification_cli(
+            manifest_path=manifest_path,
+            repo=repo,
+            evaluations_dir=dest,
+            prior_stable_version="2.4.5",
+        )
+        assert rc_bad == 1, f"expected {label} to fail closed"
+        assert payload_bad["ready_for_release"] is False
+        assert expected_issue in payload_bad["evaluation_gate"]["issues"], (
+            label,
+            payload_bad["evaluation_gate"]["issues"],
+        )

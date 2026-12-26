@@ -72,6 +72,8 @@ import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
+import type { Api } from '../api';
+import { TurnGitChangesCard, type OpenGitRequest } from './TurnGitChangesCard';
 
 export const ORIGINAL_POLL_BASE_MS = 10_000;
 export const ORIGINAL_POLL_MAX_MS = 60_000;
@@ -493,7 +495,8 @@ type ReceiverAccess = NoteAccess & {
 
 type ManagedHeaderAccess = {
   headerSlot?: HTMLElement | null;
-
+  api?: Api;
+  onOpenGit?: (opts?: OpenGitRequest) => void;
 };
 
 const isLinked = (access?: ReceiverAccess) => Boolean(access?.readOnly || access?.operatorLinkId);
@@ -587,7 +590,7 @@ function OriginalMessageActions({
 }
 
 function AgentConversations({
-  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, roots, onOpenFile, onAskGoalSteward,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -1853,6 +1856,9 @@ function AgentConversations({
             ? <EntityMarkdown className="markdown original-answer" text={assistantText} />
           : message.waitReason ? <TurnPause reason={message.waitReason} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
+        {message.role === 'agent' && message.gitChanges && (
+          <TurnGitChangesCard api={api} goalId={goalId} changes={message.gitChanges} onOpenGit={onOpenGit} />
+        )}
         {hasAssistantActions ? (
           <OriginalMessageActions
             text={assistantText}
@@ -1901,7 +1907,7 @@ function AgentConversations({
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean;
   roots?: readonly string[];
@@ -1913,13 +1919,13 @@ export function LaunchedConversation({ binding, token, active, onOpened, headerS
   if (!agentId || isLinked(access) && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   threadId?: string;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
@@ -1948,12 +1954,12 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, roots, onOpenFile, onAskGoalSteward }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void>; onAskGoalSteward?: (text: string) => void } & ManagedHeaderAccess) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, api, onOpenGit, roots, onOpenFile, onAskGoalSteward }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void>; onAskGoalSteward?: (text: string) => void } & ManagedHeaderAccess) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
   const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
@@ -2245,7 +2251,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
 }

@@ -958,6 +958,9 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
     excl_w_wake, _ = _check_held(wait_turn, owner_wake=True)
     assert excl_w_wake == set()
 
+    wait_turn["response"]["native_loopx"]["turn_start_capability_hook_dispatch"] = {"uncertain_local_effects": True}
+    assert _check_held(wait_turn, owner_wake=True)[0] == {"todo_coarse"}
+
     quota_turn = _make_choice_turn("failed", "host_failure", error_code="quota_exhausted")
     excl_q_wake, _ = _check_held(quota_turn, owner_wake=True)
     assert excl_q_wake == {"todo_coarse"}
@@ -1133,7 +1136,7 @@ def test_phase5b_closed_task_window_accepts_user_action_required_stop(monkeypatc
     step = resolve_validated_progress_continuation_step(
         prior_executions=[exec_1, exec_2],
         lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id},
-        on_stop=lambda r: stopped_receipts.append(r),
+        on_stop=lambda r, retry: stopped_receipts.append(r),
         stop_observation=proof_2,
         closed_windows={turn_key_1: proof_1},
     )

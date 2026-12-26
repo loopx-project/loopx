@@ -19,6 +19,8 @@ from loopx.canary.maintainability_ratchet import (
     module_metric_baseline,
     module_metrics,
     render_control_plane_maintainability_report,
+    tracked_control_plane_typescript_paths,
+    tracked_python_paths,
 )
 
 
@@ -959,3 +961,311 @@ def test_collect_ratchet_slack_reports_stale_line_and_facade_ceilings(
 
     with pytest.raises(ValueError, match="min_line_slack"):
         collect_ratchet_slack(repo, min_line_slack=0, baseline_path=baseline_path)
+
+
+def test_tracked_control_plane_typescript_paths_excludes_generated_and_outside(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    control_plane = repo / "loopx" / "control_plane"
+    nested = control_plane / "sub"
+    workbench = repo / "loopx" / "workbench"
+    nested.mkdir(parents=True)
+    workbench.mkdir(parents=True)
+
+    root_ts = control_plane / "root.ts"
+    nested_ts = nested / "nested.ts"
+    generated_ts = nested / "schema.generated.ts"
+    untracked_ts = nested / "untracked.ts"
+    outside_ts = workbench / "outside.ts"
+    python_mod = control_plane / "mod.py"
+
+    for path in (root_ts, nested_ts, generated_ts, untracked_ts, outside_ts):
+        path.write_text("export const value = 1;\n", encoding="utf-8")
+    python_mod.write_text("VALUE = 1\n", encoding="utf-8")
+
+    _git(repo, ["init", "-q"])
+    _git(
+        repo,
+        [
+            "add",
+            "loopx/control_plane/root.ts",
+            "loopx/control_plane/sub/nested.ts",
+            "loopx/control_plane/sub/schema.generated.ts",
+            "loopx/workbench/outside.ts",
+            "loopx/control_plane/mod.py",
+        ],
+    )
+    _git(repo, ["commit", "-q", "-m", "base"])
+
+    assert tracked_control_plane_typescript_paths(repo) == {root_ts, nested_ts}
+    assert tracked_python_paths(repo) == {python_mod}
+
+
+def test_typescript_module_metrics_and_scan_skip_python_ast_parse(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    import ast
+
+    repo = tmp_path / "repo"
+    pkg = repo / "loopx"
+    control_plane = pkg / "control_plane"
+    control_plane.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (control_plane / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "quota.py").write_text("", encoding="utf-8")
+    (pkg / "status.py").write_text("", encoding="utf-8")
+    ts_mod = control_plane / "typed.ts"
+    ts_mod.write_text(
+        "// Any café\n"
+        "export interface AnyPayload { [key: string]: unknown; }\n"
+        "export const dictAny = 'dict[str, Any]';\n",
+        encoding="utf-8",
+    )
+    _git(repo, ["init", "-q"])
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "base"])
+
+    real_parse = ast.parse
+
+    def guarded_parse(
+        source: str,
+        filename: str = "<unknown>",
+        *args: object,
+        **kwargs: object,
+    ) -> ast.Module:
+        assert not str(filename).endswith(".ts"), f"ast.parse called on {filename}"
+        return real_parse(source, filename=filename, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ast, "parse", guarded_parse)  # type: ignore[attr-defined]
+
+    assert module_metrics(ts_mod) == {
+        "lines": 3,
+        "any_count": 0,
+        "dict_any_count": 0,
+    }
+    report = build_control_plane_maintainability_report(repo, reviewed_exceptions={})
+    assert report["ok"] is True
+
+
+def test_typescript_module_metric_ratchet_detects_oversized_and_excludes_generated(
+    tmp_path: Path,
+) -> None:
+    control_plane = tmp_path / "loopx" / "control_plane"
+    workbench = tmp_path / "loopx" / "workbench"
+    control_plane.mkdir(parents=True)
+    workbench.mkdir(parents=True)
+
+    ts_module = control_plane / "sample.ts"
+    generated_ts = control_plane / "schema.generated.ts"
+    outside_ts = workbench / "outside.ts"
+
+    ts_module.write_text("\n".join(["// padding"] * 2000) + "\n", encoding="utf-8")
+    generated_ts.write_text("\n".join(["// generated"] * 2500) + "\n", encoding="utf-8")
+    outside_ts.write_text("\n".join(["// outside"] * 2500) + "\n", encoding="utf-8")
+    tracked_paths = {ts_module, generated_ts, outside_ts}
+
+    assert collect_module_metric_findings(tmp_path, tracked_paths=tracked_paths) == []
+    assert collect_module_metric_findings(tmp_path) == []
+
+    ts_module.write_text("\n".join(["// padding"] * 2001) + "\n", encoding="utf-8")
+    findings = collect_module_metric_findings(tmp_path, tracked_paths=tracked_paths)
+
+    assert len(findings) == 1
+    assert findings[0]["category"] == "module_metric_budget"
+    assert findings[0]["path"] == "loopx/control_plane/sample.ts"
+    assert findings[0]["metrics"] == {
+        "lines": 2001,
+        "any_count": 0,
+        "dict_any_count": 0,
+    }
+    assert findings[0]["regressions"] == {"lines": 2001}
+
+
+def test_typescript_module_metric_ratchet_rejects_growth_above_checked_in_baseline(
+    tmp_path: Path,
+) -> None:
+    ts_module = tmp_path / "loopx" / "control_plane" / "pinned.ts"
+    ts_module.parent.mkdir(parents=True)
+    ts_module.write_text("\n".join(["// line"] * 2100) + "\n", encoding="utf-8")
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(
+        json.dumps(
+            {
+                "schema_version": MODULE_METRIC_BASELINE_SCHEMA_VERSION,
+                "default_limits": {
+                    "lines": 2000,
+                    "any_count": 300,
+                    "dict_any_count": 300,
+                },
+                "module_metric_ceilings": {
+                    "loopx/control_plane/pinned.ts": {"lines": 2100},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert (
+        collect_module_metric_findings(
+            tmp_path,
+            tracked_paths={ts_module},
+            baseline_path=baseline_path,
+        )
+        == []
+    )
+
+    ts_module.write_text("\n".join(["// line"] * 2101) + "\n", encoding="utf-8")
+    findings = collect_module_metric_findings(
+        tmp_path,
+        tracked_paths={ts_module},
+        baseline_path=baseline_path,
+    )
+    assert len(findings) == 1
+    assert findings[0]["path"] == "loopx/control_plane/pinned.ts"
+    assert findings[0]["regressions"] == {"lines": 2101}
+
+
+def test_typescript_diff_scoped_ceiling_violations_and_premerge_colocation(
+    tmp_path: Path,
+) -> None:
+    from loopx.canary.premerge import _module_ceiling_colocation_check
+
+    repo = tmp_path / "repo"
+    (repo / "loopx" / "canary").mkdir(parents=True)
+    (repo / "loopx" / "control_plane").mkdir(parents=True)
+    (repo / "loopx" / "workbench").mkdir(parents=True)
+
+    pinned = repo / "loopx" / "control_plane" / "pinned.ts"
+    sub_limit = repo / "loopx" / "control_plane" / "sub_limit.ts"
+    generated = repo / "loopx" / "control_plane" / "schema.generated.ts"
+    outside = repo / "loopx" / "workbench" / "outside.ts"
+
+    for path in (pinned, sub_limit, generated, outside):
+        path.write_text("\n".join(["// x"] * 5) + "\n", encoding="utf-8")
+    _write_baseline(
+        repo,
+        {"loopx/control_plane/pinned.ts": {"lines": 10}},
+    )
+    _git(repo, ["init", "-q"])
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "base"])
+
+    pinned.write_text("\n".join(["// x"] * 11) + "\n", encoding="utf-8")
+    sub_limit.write_text("\n".join(["// x"] * 2001) + "\n", encoding="utf-8")
+    generated.write_text("\n".join(["// x"] * 2500) + "\n", encoding="utf-8")
+    outside.write_text("\n".join(["// x"] * 2500) + "\n", encoding="utf-8")
+
+    changed = [
+        "loopx/control_plane/pinned.ts",
+        "loopx/control_plane/sub_limit.ts",
+        "loopx/control_plane/schema.generated.ts",
+        "loopx/workbench/outside.ts",
+    ]
+    violations = diff_scoped_module_ceiling_violations(repo, changed, base_ref="HEAD")
+    assert [item["path"] for item in violations] == [
+        "loopx/control_plane/pinned.ts",
+        "loopx/control_plane/sub_limit.ts",
+    ]
+
+    check = _module_ceiling_colocation_check(
+        changed_files=changed,
+        base_ref="HEAD",
+        execute=True,
+        repo_root=repo,
+    )
+    assert check is not None
+    assert check["ok"] is False
+    assert check["status"] == "failed"
+    assert len(check["detail"]) == 2
+    assert all("loopx/canary/module_metric_baseline.json" in line for line in check["detail"])
+
+    assert (
+        _module_ceiling_colocation_check(
+            changed_files=[
+                "loopx/control_plane/schema.generated.ts",
+                "loopx/workbench/outside.ts",
+            ],
+            base_ref="HEAD",
+            execute=True,
+            repo_root=repo,
+        )
+        is None
+    )
+
+    _write_baseline(
+        repo,
+        {
+            "loopx/control_plane/pinned.ts": {"lines": 11},
+            "loopx/control_plane/sub_limit.ts": {"lines": 2001},
+        },
+    )
+    assert diff_scoped_module_ceiling_violations(repo, changed, base_ref="HEAD") == []
+    settled_check = _module_ceiling_colocation_check(
+        changed_files=changed,
+        base_ref="HEAD",
+        execute=True,
+        repo_root=repo,
+    )
+    assert settled_check is not None
+    assert settled_check["ok"] is True
+
+
+def test_collect_ratchet_slack_reports_typescript_baseline_slack(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "loopx" / "canary").mkdir(parents=True)
+    control_plane = repo / "loopx" / "control_plane"
+    control_plane.mkdir(parents=True)
+    (control_plane / "shrunk.ts").write_text(
+        "\n".join(["export const x = 1;"] * 40) + "\n",
+        encoding="utf-8",
+    )
+    (control_plane / "tight.ts").write_text(
+        "\n".join(["export const x = 1;"] * 40) + "\n",
+        encoding="utf-8",
+    )
+    _write_baseline(
+        repo,
+        {
+            "loopx/control_plane/shrunk.ts": {"lines": 200},
+            "loopx/control_plane/tight.ts": {"lines": 55},
+        },
+    )
+    _git(repo, ["init", "-q"])
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "base"])
+
+    baseline_path = repo / "loopx" / "canary" / "module_metric_baseline.json"
+    expected = [
+        {
+            "category": "module_metric_baseline_slack",
+            "path": "loopx/control_plane/shrunk.ts",
+            "metric": "lines",
+            "actual": 40,
+            "ceiling": 200,
+            "slack": 160,
+        }
+    ]
+
+    assert (
+        collect_ratchet_slack(
+            repo,
+            min_line_slack=100,
+            baseline_path=baseline_path,
+            reviewed_exceptions={},
+        )
+        == expected
+    )
+    assert (
+        collect_ratchet_slack(
+            repo,
+            min_line_slack=100,
+            baseline_path=baseline_path,
+            reviewed_exceptions={},
+            tracked_paths=tracked_control_plane_typescript_paths(repo),
+        )
+        == expected
+    )

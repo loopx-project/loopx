@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..control_plane.goals.activation import GoalActivationState, goal_activation_state
 from ..control_plane.goals.activation_service import set_goal_activation_state
 from ..control_plane.goals.deletion_service import (
@@ -78,32 +77,6 @@ class ChatGoalLifecycleActionMixin:
                 "source_identity": source_identity,
             },
         }
-
-    def _normalize_goal_lifecycle(
-        self, parameters: dict[str, Any]
-    ) -> dict[str, Any]:
-        from .actions import _opaque, _text
-
-        values = self._allowed_parameters(
-            parameters,
-            allowed={"goal_id", "operation", "reason", "expected_state_fingerprint"},
-        )
-        goal_id = _opaque(values.get("goal_id"), field="goal_id")
-        self._goal(goal_id)
-        operation = str(values.get("operation") or "").strip().lower()
-        if operation not in {"stop", "resume", "delete"}:
-            raise ValueError("goal.lifecycle operation must be stop, resume, or delete")
-        if operation == "delete" and goal_activation_state(self._goal(goal_id)) is not GoalActivationState.STOPPED:
-            raise ValueError("stop the Goal before deleting it")
-        result = {"goal_id": goal_id, "operation": operation}
-        if values.get("reason"):
-            result["reason"] = _text(values["reason"], field="reason", limit=600)
-        if "expected_state_fingerprint" in values:
-            fingerprint = values["expected_state_fingerprint"]
-            if operation != "stop" or not isinstance(fingerprint, str) or not BARE_SHA256_PATTERN.fullmatch(fingerprint):
-                raise ValueError("expected_state_fingerprint must be a SHA-256 digest for Goal Stop")
-            result["expected_state_fingerprint"] = fingerprint
-        return result
 
     def _apply_goal_delete(
         self,

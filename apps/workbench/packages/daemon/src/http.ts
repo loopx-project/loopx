@@ -2512,14 +2512,22 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, { url: `/api/threads/${threadId}/download?${query}`, name: file.name, size: file.size, mimeType: file.mimeType });
       }
 
-      // Git is scoped to the authenticated thread's current checkout. Heavy details are separate reads.
+      // Git is scoped to the authenticated thread's current checkout (or an authorized sibling worktree).
       if (sub === 'git' && !parts[5]) {
         const action = parts[4];
-        if (method === 'GET' && action === 'status') return sendJson(res, 200, await manager.git.status(threadId));
-        if (method === 'GET' && action === 'log') return sendJson(res, 200, await manager.git.log(threadId, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0)));
-        if (method === 'GET' && action === 'commit') return sendJson(res, 200, await manager.git.commitFiles(threadId, url.searchParams.get('commit') ?? ''));
-        if (method === 'GET' && action === 'diff') return sendJson(res, 200, await manager.git.diff(threadId, url.searchParams.get('path'), url.searchParams.get('staged') === '1', url.searchParams.get('commit')));
-        if (method === 'POST' && (action === 'fetch' || action === 'pull')) return sendJson(res, 200, await manager.git.operate(threadId, action));
+        const worktree = url.searchParams.get('worktree');
+        if (method === 'GET' && action === 'worktrees') return sendJson(res, 200, { worktrees: await manager.git.worktrees(threadId) });
+        if (method === 'GET' && action === 'status') return sendJson(res, 200, await manager.git.status(threadId, worktree));
+        if (method === 'GET' && action === 'branch-diff') return sendJson(res, 200, await manager.git.branchDiff(threadId, worktree, url.searchParams.get('base')));
+        if (method === 'GET' && action === 'log') return sendJson(res, 200, await manager.git.log(threadId, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0), worktree));
+        if (method === 'GET' && action === 'commit') return sendJson(res, 200, await manager.git.commitFiles(threadId, url.searchParams.get('commit') ?? '', worktree));
+        if (method === 'GET' && action === 'diff') return sendJson(res, 200, await manager.git.diff(threadId, url.searchParams.get('path'), url.searchParams.get('staged') === '1', url.searchParams.get('commit'), {
+          worktree,
+          base: url.searchParams.get('base'),
+          fromRef: url.searchParams.get('from'),
+          toRef: url.searchParams.get('to'),
+        }));
+        if (method === 'POST' && (action === 'fetch' || action === 'pull')) return sendJson(res, 200, await manager.git.operate(threadId, action, worktree));
       }
 
       // GET /api/threads/:id/roots: the folders the file browser can stand on, for the root switcher

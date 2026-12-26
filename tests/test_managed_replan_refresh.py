@@ -672,13 +672,15 @@ def test_automatic_review_refreshes_changed_evidence_once(
     from loopx.capabilities.native_chat import managed_route
 
     captured = {}
-    qualify = managed_route.reviewed_work
+    from loopx.control_plane.turn_driver import loop_controller
+
+    qualify = loop_controller.reviewed_work
 
     def inspect(execution, writeback, **binding):
         captured.update(execution=execution, writeback=writeback, **binding)
         return qualify(**captured)
 
-    monkeypatch.setattr(managed_route, "reviewed_work", inspect)
+    monkeypatch.setattr(loop_controller, "reviewed_work", inspect)
     expected = set(calls[1]["review"]["current_agent_overdue_ready_deferred_todo_ids"])
     assert managed_route._reviewed_work(runtime, actor, reviewed) == expected
     assert not managed_route._reviewed_work(runtime, actor, done)
@@ -794,6 +796,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     steward, tmp_path, monkeypatch, provider, legacy, interrupt,
 ):
     """Keep the Todo across periodic replans and wait on gaps after a cold restart."""
+    from loopx.capabilities.native_chat.steward_commands import native_goal_source
     from loopx.capabilities.native_chat import managed_route
 
     from test_managed_progress_recovery import _managed_progress, _repair_failed_turn
@@ -942,7 +945,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
             assert failure["result_kind"] == ("writeback_failed" if legacy else "quota_spend_failed"), failure
         assert not managed_route._reviewed_work(runtime, actor, replanned)
         saved = capture.read_bytes()
-        registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+        registry, root = native_goal_source(runtime, actor["goal_id"])
         if interrupt in ("index", "native-index"):
             with monkeypatch.context() as patch:
                 repaired = _resume_index_conflict(
@@ -993,7 +996,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         failed = last["response"]["native_loopx"]
         assert failed["agent_selection"]["todo_id"] == task and failed["result_kind"] == "quota_spend_failed"
         saved = capture.read_bytes()
-        registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+        registry, root = native_goal_source(runtime, actor["goal_id"])
         _repair_failed_turn(registry, root, last["loopx_request"], failed)
         assert managed_progress.settle_idle_progress(service, actor)
         assert capture.read_bytes() == saved
@@ -1027,7 +1030,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     # settlements intact, including the second periodic replan.
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 
-    _, root = managed_route.native_goal_source(runtime, actor["goal_id"])
+    _, root = native_goal_source(runtime, actor["goal_id"])
     key = ninth["response"]["native_loopx"]["receipt"]["turn_key"]
     journal = turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key)
     assert journal.is_file()

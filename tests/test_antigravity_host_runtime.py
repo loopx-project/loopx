@@ -963,3 +963,191 @@ def test_confirmed_unsent_rollback_fenced_by_unique_wake_reservation_id(tmp_path
     assert saved["last_wake_reason"] == "ls_restarted_since_last_turn"
     assert saved["last_woken_ls_pid"] == 202
     assert saved["last_woken_ls_start_epoch"] == last_mod + 500.0
+
+
+def test_cli_daemon_discovery_matches_owning_conversation_and_rejects_unsafe_files(tmp_path):
+    cli_home = tmp_path / "agy-cli"
+    daemon_dir = cli_home / "daemon"
+    daemon_dir.mkdir(parents=True)
+
+    external = tmp_path / "external.json"
+    external.write_text(
+        json.dumps({"pid": 3003, "httpPort": 53003, "csrfToken": "sym-tok", "subclientType": "cli"}),
+        encoding="utf-8",
+    )
+    (daemon_dir / "cli_symlink.json").symlink_to(external)
+    (daemon_dir / "cli_dead.json").write_text(
+        json.dumps({"pid": 99999, "httpPort": 59999, "csrfToken": "dead-tok", "subclientType": "cli"}),
+        encoding="utf-8",
+    )
+    (daemon_dir / "cli_non_cli.json").write_text(
+        json.dumps({"pid": 3004, "httpPort": 53004, "csrfToken": "hub-tok", "subclientType": "desktop"}),
+        encoding="utf-8",
+    )
+    (daemon_dir / "cli_shell.json").write_text(
+        json.dumps({"pid": 4001, "httpPort": 54001, "csrfToken": "shell-tok", "subclientType": "cli"}),
+        encoding="utf-8",
+    )
+    (daemon_dir / "cli_pid_zero.json").write_text(
+        json.dumps({"pid": 0, "httpPort": 54000, "csrfToken": "zero-tok", "subclientType": "cli"}),
+        encoding="utf-8",
+    )
+    tui_meta = daemon_dir / "cli_51001.json"
+    tui_meta.write_text(
+        json.dumps({"pid": 3001, "httpPort": 51001, "csrfToken": "tui-tok", "subclientType": "cli"}),
+        encoding="utf-8",
+    )
+    server_meta = daemon_dir / "cli_51002.json"
+    server_meta.write_text(
+        json.dumps({"pid": 3002, "httpPort": 51002, "csrfToken": "srv-tok", "subclientType": "cli"}),
+        encoding="utf-8",
+    )
+    # Give the TUI a newer mtime so we prove `server run` is still probed first.
+    os.utime(server_meta, (1_700_000_000, 1_700_000_000))
+    os.utime(tui_meta, (1_700_000_100, 1_700_000_100))
+
+    ps_stdout = "\n".join([
+        "0 /opt/bin/agy server run",
+        "3001 agy --conversation=other-conv",
+        "3002 /opt/bin/agy --log-file=/tmp/cli-server.log server run",
+        "3003 /opt/bin/agy server run",
+        "3004 /opt/bin/agy server run",
+        "4001 /bin/zsh -c agy server run",
+    ])
+    probed_ports: list[str] = []
+
+    def fake_rpc(base_url, token, method, payload, *, timeout=15.0):
+        assert method == "GetAllCascadeTrajectories"
+        probed_ports.append(base_url)
+        if base_url.endswith(":51002"):
+            assert token == "srv-tok"
+            return {"trajectorySummaries": {"target-conv": {"status": "CASCADE_RUN_STATUS_IDLE"}}}
+        if base_url.endswith(":51001"):
+            assert token == "tui-tok"
+            return {"trajectorySummaries": {"other-conv": {"status": "CASCADE_RUN_STATUS_IDLE"}}}
+        raise AssertionError(f"unexpected endpoint probe: {base_url}")
+
+    env = {"AGY_CLI_HOME": str(cli_home)}
+    found = runtime.discover_antigravity_cli_endpoint(
+        "target-conv",
+        env=env,
+        rpc_post_fn=fake_rpc,
+        run_command_fn=lambda cmd, timeout: ps_stdout,
+        getuid_fn=lambda: 501,
+    )
+    assert found == {
+        "url": "http://127.0.0.1:51002",
+        "csrf_token": "srv-tok",
+        "pid": 3002,
+        "source": "cli_daemon_discovery",
+    }
+    assert probed_ports == ["http://127.0.0.1:51002"]
+
+    # Non-owning conversation must never fall back to the TUI or another daemon.
+    probed_ports.clear()
+    missing = runtime.discover_antigravity_cli_endpoint(
+        "missing-conv",
+        env=env,
+        rpc_post_fn=fake_rpc,
+        run_command_fn=lambda cmd, timeout: ps_stdout,
+        getuid_fn=lambda: 501,
+    )
+    assert missing is None
+    assert probed_ports == ["http://127.0.0.1:51002", "http://127.0.0.1:51001"]
+
+    # Explicit ANTIGRAVITY_LS_URL pin, incomplete env, or non-loopback LS address fails closed.
+    probed_ports.clear()
+    assert runtime.discover_antigravity_cli_endpoint(
+        "target-conv",
+        env={**env, "ANTIGRAVITY_LS_URL": "http://127.0.0.1:1"},
+        rpc_post_fn=fake_rpc,
+        run_command_fn=lambda cmd, timeout: ps_stdout,
+        getuid_fn=lambda: 501,
+    ) is None
+    assert runtime.discover_antigravity_cli_endpoint(
+        "target-conv",
+        env={**env, "ANTIGRAVITY_CSRF_TOKEN": "only-token"},
+        rpc_post_fn=fake_rpc,
+        run_command_fn=lambda cmd, timeout: ps_stdout,
+        getuid_fn=lambda: 501,
+    ) is None
+    assert runtime.discover_antigravity_cli_endpoint(
+        "target-conv",
+        env={
+            **env,
+            "ANTIGRAVITY_LS_ADDRESS": "https://example.com:443",
+            "ANTIGRAVITY_CSRF_TOKEN": "tok",
+        },
+        rpc_post_fn=fake_rpc,
+        run_command_fn=lambda cmd, timeout: ps_stdout,
+        getuid_fn=lambda: 501,
+    ) is None
+    assert probed_ports == []
+
+    # Stale inherited loopback ANTIGRAVITY_LS_ADDRESS still falls back to live CLI discovery.
+    stale_found = runtime.discover_antigravity_cli_endpoint(
+        "target-conv",
+        env={
+            **env,
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+            "ANTIGRAVITY_CSRF_TOKEN": "stale-tok",
+        },
+        rpc_post_fn=fake_rpc,
+        run_command_fn=lambda cmd, timeout: ps_stdout,
+        getuid_fn=lambda: 501,
+    )
+    assert stale_found == found
+    assert probed_ports == ["http://127.0.0.1:51002"]
+
+
+def test_heartbeat_tick_and_native_input_fall_back_to_cli_daemon_discovery(tmp_path, monkeypatch):
+    args = bound(tmp_path)
+    seen: list[tuple[str, float | None]] = []
+
+    def fake_cli_discover(conversation_id: str, *, deadline: float | None = None):
+        seen.append((conversation_id, deadline))
+        return {
+            "url": "http://127.0.0.1:65174",
+            "csrf_token": "cli-tok",
+            "pid": 74737,
+            "source": "cli_daemon_discovery",
+        }
+
+    monkeypatch.setattr(runtime, "_discover_endpoint", lambda: None)
+    monkeypatch.setattr(runtime, "discover_antigravity_language_server", lambda **_kw: None)
+    monkeypatch.setattr(runtime, "discover_antigravity_cli_endpoint", fake_cli_discover)
+    monkeypatch.setattr(
+        runtime,
+        "_probe_cascade_summary",
+        lambda url, tok, cid: ("CASCADE_RUN_STATUS_RUNNING", 1_800_000_000.0)
+        if (url, tok, cid) == ("http://127.0.0.1:65174", "cli-tok", "native-chat")
+        else None,
+    )
+    # Without conversation_id, CLI fallback is not invoked (preserves Namespace() callers).
+    assert runtime.heartbeat_tick(Namespace())["reason"] == "language_server_unavailable"
+    assert seen == []
+
+    tick = runtime.heartbeat_tick(args)
+    assert tick == {
+        "ok": True,
+        "action": "skipped",
+        "reason": "not_idle",
+        "status": "CASCADE_RUN_STATUS_RUNNING",
+    }
+    assert seen == [("native-chat", None)]
+
+    seen.clear()
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_LS_URL", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.setattr(
+        runtime,
+        "_rpc_post",
+        lambda url, tok, method, payload, *, timeout=15.0: {
+            "numTotalSteps": 0,
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "trajectory": {"cascadeId": "native-chat"},
+        },
+    )
+    assert runtime._native_input(args, "hello", deadline=1234.0) is None
+    assert seen == [("native-chat", 1234.0)]
