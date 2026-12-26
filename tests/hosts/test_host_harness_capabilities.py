@@ -281,6 +281,12 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     ] == ["codex-app-server", "dsh"]
     assert host_supports_capability("dsh", "native_context_budget") is False
     assert host_supports_capability("dsh", "managed_thread_resume") is False
+    assert host_supports_capability("oar", "epoch_reset") is True
+    assert host_supports_capability("oar", "managed_thread_resume") is True
+    assert host_supports_capability("oar", "local_file_pointer_read") is True
+    assert host_supports_capability("oar", "session_identity_binding") is True
+    assert host_supports_capability("oar", "delta_captured_file") is True
+    assert host_supports_capability("oar", "in_tree_span_fold") is False
     assert host_supports_capability("agy", "quiet_turn") is False
     assert [entry.host_id for entry in list_host_capabilities()] == [
         "agy",

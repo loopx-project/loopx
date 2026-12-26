@@ -541,13 +541,19 @@ export const OAR_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "oar",
     integration_tier: "boundary_cli",
     adapter_module: "loopx.control_plane.turn_driver.oar_turn_host",
-    supported_capabilities: ["session_identity_binding"],
+    supported_capabilities: [
+      "epoch_reset",
+      "managed_thread_resume",
+      "local_file_pointer_read",
+      "session_identity_binding",
+      "delta_captured_file",
+    ],
     hook_events: [],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
     native_scheduler_primitive: false,
     description:
-      "Open Agent Runtime boundary CLI Turn host with lineage-bound local sessions and LoopX-owned Goal admission.",
+      "Open Agent Runtime boundary CLI Turn host with lineage-bound local sessions, managed resume, EpochReset candidate binding, delta captured-file delivery, usage readback, and LoopX-owned Goal admission.",
   });
 
 export const TRAE_APP_HOST_CAPABILITIES: HostHarnessCapabilities =
