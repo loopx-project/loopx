@@ -281,7 +281,7 @@ def initial_executor_worktree(controller: Any, scope: Mapping[str, Any], executo
     from uuid import uuid4
 
     from ...agent_registry import load_goal_from_registry
-    from .steward_commands import native_goal_source
+    from .project_context import native_goal_source
     from .managed_goal_continuation import _should_run_guard, workspace_repair_decision
     from .steward_managed_mode import ManagedSessionTurn, _registered_goal_identity, registered_managed_session_identity
 

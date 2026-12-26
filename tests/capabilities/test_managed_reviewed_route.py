@@ -83,6 +83,14 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     stop = save(choice_operation(changed), {"result_kind": "user_action_required", "status": "stopped"},
                 selected=task, choices=changed)
     assert current() == changed
+
+    # Another retry in the same slot cannot stand in for the indexed attempt.
+    stale = managed_history(store, sid, initial)
+    last = stale.last[task, initial[task]]
+    stale.last[task, initial[task]] = {**last, "client": last["client"] + ".precommit-retry"}
+    seen.clear()
+    assert routes.persisted_revisions(store, None, actor, initial, index=stale) == {other: initial[other]}
+    assert not seen
     middle = store._turn_path(sid, "t3")
     prior = middle.read_bytes()
     broken = json.loads(prior)
