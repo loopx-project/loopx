@@ -1,8 +1,8 @@
 # RFC: Mechanism Convergence and the Experience Reuse Loop (v0)
 
-- **RFC status:** Accepted (effective upon merge; a discussion proposal before merge)
+- **RFC status:** Accepted (Phase 1 structural convergence closed on `main`)
 - **Supersedes / closes:** none
-- **Delivery maturity:** Partial upon merge: ordinary-execution linkage in the existing source reader; method benefit and the remaining target architecture are unqualified.
+- **Delivery maturity:** Phase 1 structural convergence closed on `main` (C1/C4/C9 Turn unification, TypeScript stateless read/heartbeat/session-binding ownership, and steward optional follow-up `#11625`); active Goal Frontier and verification tracks continue under [goal-frontier-evidence-and-vision-v0](goal-frontier-evidence-and-vision-v0.md) (`#11976`) and [verify-tree-v0](verify-tree-v0.md); unactivated forecast calibration and policy learning deferred to future focused RFCs.
 - **Authors / owners:** LoopX maintainers; source facts have code references, while the target architecture and trade-offs are AI-assisted proposals pending maintainer review and confirmation.
 - **Created / last normative revision:** 2026-11-14 / 2026-12-12
 - **Implementation baseline:** `8d7d234c6f55fa45fa5db0ad5a156dcaaf726d32`; references to `main` in section 4 mean this revision.

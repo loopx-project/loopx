@@ -15,7 +15,7 @@
 
 [English](STATUS.md) 与本文互为语义镜像。
 
-## 已接受 (64)
+## 已接受 (63)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
@@ -48,7 +48,6 @@
 | [DSH / Pi：L1 观察与 Managed Runtime 选型](harness-selection-dsh-pi-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：长程 Agent 分层步幅控制 v0](hierarchical-agent-stride-control-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: 参考 billion-context 的可回读历史工作集与上下文策略插件化（v0）](history-working-set-context-policy-v0.zh-CN.md) | 已接受 | 无 | — |
-| [RFC：人工注意力反馈的离线评测 v0](human-attention-feedback-evaluation-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Human Attention Wishlist v0](human-attention-wishlist-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：用户确认的垂域操作（v0）](human-confirmed-domain-operations-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：智能化审阅与动态展示面 v0](intelligent-review-presentation-surfaces-v0.zh-CN.md) | 已接受 | 无 | — |
@@ -91,8 +90,9 @@
 | [RFC：个人事项持续跟进（v0）](personal-follow-through-v0.zh-CN.md) | 已被替代 | 无; superseded by [Capable Agent Manager and Semantic Work Handoff](capable-manager-semantic-handoff-v0.md) | [1 条](ledger/personal-follow-through-v0/) |
 | [RFC：面向单一工作台收敛的 L0 会话与额度底座（v0）](session-and-quota-fabric-v0.zh-CN.md) | 已被替代 | 无; superseded by [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) — P0-1 Single-Workbench Convergence | — |
 
-## 已退役（Retired 或 Rejected） (1)
+## 已退役（Retired 或 Rejected） (2)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
+| [RFC：人工注意力反馈的离线评测 v0](human-attention-feedback-evaluation-v0.zh-CN.md) | 已退役 | 无 | — |
 | [RFC：上下文压缩时的稀疏工作记忆（v0）](sparse-compaction-working-memory-v0.zh-CN.md) | 已退役 | 无 | [2 条](ledger/sparse-compaction-working-memory-v0/) |

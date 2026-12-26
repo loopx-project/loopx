@@ -2,7 +2,7 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** 无
-- **交付成熟度：** Core peer mailbox 存储已随 [#9880](https://github.com/loopx-project/loopx/pull/9880) 合入。同机 peer 回程路由的原子提交已随 [#9911](https://github.com/loopx-project/loopx/pull/9911) 合入。读取回执索引和团队负载优化分别跟进。
+- **交付成熟度：** 已实现（`v0` 已在 `main` 收口：默认 SQLite peer mailbox [#9880](https://github.com/loopx-project/loopx/pull/9880)（`peer-mailbox-v1/messages.sqlite3`）、同机原子回程路由 [#9911](https://github.com/loopx-project/loopx/pull/9911) 及恢复/路由修复 `#9991`、`#10426`、`#10432`、`#10466` 均已合入；可选 WAL 并发资格、历史全量迁移、准入限流与多运行时扩容延后至后续独立提案）。
 - **语言镜像：** 本文与 [English](sqlite-collaboration-mailbox-v0.md) 互为语义镜像。
 
 设计状态见文档开头。已交付行为和待验证项目记录在实现范围与验收章节。
