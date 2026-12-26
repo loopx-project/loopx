@@ -803,6 +803,12 @@ test("rejects duplicate registered_capabilities observations and dispatches mani
     { manifest },
   )) as Record<string, unknown>;
   assert.deepEqual(rpcValidated, directValidated);
+  const rpcBareValidated = (await dispatchEffectRuntimeMethod(
+    handlers,
+    "domain_pack.manifest.validate",
+    manifest as unknown as Record<string, unknown>,
+  )) as Record<string, unknown>;
+  assert.deepEqual(rpcBareValidated, directValidated);
 
   const qualifyParams = {
     manifest,

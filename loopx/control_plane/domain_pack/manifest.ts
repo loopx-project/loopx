@@ -1813,9 +1813,8 @@ export function qualifyDomainPackExecution(
 export function validateDomainPackManifestFromRuntime(
   params: JsonObject,
 ): JsonObject {
-  return validateDomainPackManifest(
-    params.manifest,
-  ) as unknown as JsonObject;
+  const raw = Object.hasOwn(params, "manifest") ? params.manifest : params;
+  return validateDomainPackManifest(raw) as unknown as JsonObject;
 }
 
 export function qualifyDomainPackExecutionFromRuntime(
