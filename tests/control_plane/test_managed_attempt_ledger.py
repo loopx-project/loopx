@@ -1209,6 +1209,15 @@ def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.Monke
     repeated_failed.store.load_turn.return_value = untyped_turn
     assert _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid) is True
 
+    log_path.write_text('{"message":"stream idle timeout"}\n', encoding="utf-8")
+    assert not _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid)
+    log_path.write_text('{"error":"stream idle timeout"}\n', encoding="utf-8")
+
+    # A missing intermediate result cannot prove consecutive failures.
+    repeated_failed.store.messages.return_value.insert(1, {"turn_id": "missing"})
+    repeated_failed.store.load_turn.side_effect = [untyped_turn, FileNotFoundError(), untyped_turn]
+    assert not _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid)
+
     # Medium thread (>= max_bytes // 3) with 1 timeout/untyped failure -> rotate!
     log_path.write_text("y" * 400, encoding="utf-8")
     assert _should_rotate_bloated_agy_oar_thread(single_failed, session=session, selected_agent="agy-cli", native_resume=tid) is True

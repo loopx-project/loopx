@@ -742,6 +742,14 @@ def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
 
     # Drop live adapter and restore: _ensure_adapter triggers oar_bloat_rotated -> Core auto_rotation cutover.
     runtime.adapters.pop(sid).close_session()
+    original_open = client.open_session
+    for stale in (None, before["upstream_thread_id"], before["upstream_context_history"][-1]["thread_id"]):
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "open_session", lambda *a, **kw: {**original_open(*a, **kw), "native_session_id": stale})
+            with pytest.raises(CodexChatAgentError):
+                runtime._ensure_adapter(before, work_dir=worktree, objective="Continue work")
+        assert sid not in runtime.adapters
+        assert store.load_session(sid)["upstream_thread_id"] == before["upstream_thread_id"]
     rotated_adapter = runtime._ensure_adapter(before, work_dir=worktree, objective="Continue work")
     after = store.load_session(sid)
     assert after["upstream_thread_id"] == rotated_adapter.upstream_thread_id

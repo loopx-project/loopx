@@ -1763,6 +1763,18 @@ test("same-executor in-place cutover supports auto_rotation without unbound repl
   assert.deepEqual(projectReplanSemantics({operation, event: "pending", ledger: {...ledger, ...explicitCutover}}).review,
     {agent_id: "review-a", frontier_revision: explicitPending.frontier_revision});
 
+  // Rotation during an outstanding handoff must still accept the original review trigger.
+  const next = {...receiver, native_session_id: "thread-new-002"};
+  const rotating = {...ledger, ...explicitCutover};
+  const rotated = {...rotating, ...projectReplanSemantics({operation, event: "cutover", ledger: rotating,
+    receiver: next, source_executor: receiver.executor_id, auto_rotation: true}).changes as JsonObject};
+  assert.deepEqual(rotated.pending_cutover, {...explicitPending, native_session_id: next.native_session_id});
+  const observe = {operation, event: "observe", ledger: rotated, turn_committed: true,
+    triggers: [{kind: "executor_handoff_replan_required", frontier_revision: explicitPending.frontier_revision}]};
+  assert.deepEqual(projectReplanSemantics({...observe, receiver}).changes, {});
+  assert.deepEqual(projectReplanSemantics({...observe, receiver: next, triggers: []}).changes, {});
+  assert.equal((projectReplanSemantics({...observe, receiver: next}).changes as JsonObject).pending_cutover, null);
+
   // Cross-executor cutover remains fail-closed even if auto_rotation is passed.
   const crossReceiver = {executor_id: "codex-app-server", host: "codex-app-server", runtime_id: null,
     native_session_id: "codex-001", bound_at: "2026-12-26T01:05:00Z"};

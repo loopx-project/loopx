@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
 from dataclasses import dataclass, field
+import json
 import math
 import os
 from pathlib import Path
@@ -236,42 +237,32 @@ def _is_terminal_managed_timeout_or_untyped(
     return False
 
 
-def _recent_consecutive_managed_timeout_failures(controller: Any, session: Mapping[str, Any]) -> int:
-    sid = str(session.get("session_id") or "")
-    consecutive = 0
-    if sid:
-        from .store import TERMINAL_TURN_STATES
+def _recent_managed_failures(controller: Any, sid: str, required: int) -> bool:
+    from .store import TERMINAL_TURN_STATES
 
-        store = controller.store
-        seen: set[str] = set()
-        try:
-            messages = store.messages(sid)
-        except Exception:
-            messages = []
-        for row in reversed(messages):
+    store = controller.store
+    seen: set[str] = set()
+    try:
+        for row in reversed(store.messages(sid)):
             tid = row.get("turn_id") if isinstance(row, Mapping) else None
             if not isinstance(tid, str) or not tid or tid in seen:
                 continue
             seen.add(tid)
             if len(seen) > 16:
                 break
-            try:
-                turn = store.load_turn(sid, tid)
-            except Exception:
-                continue
-            if not isinstance(turn, Mapping) or turn.get("origin") != "native_loopx":
-                continue
-            if turn.get("status") not in TERMINAL_TURN_STATES:
-                continue
-            if _is_terminal_managed_timeout_or_untyped(controller, store, sid, turn):
-                consecutive += 1
-            else:
+            turn = store.load_turn(sid, tid)
+            if not isinstance(turn, Mapping):
                 break
-    if consecutive == 0 and session.get("last_error_code") in {
-        "idle_timeout", "upstream_stream_timeout", "executor_timeout",
-    }:
-        return 1
-    return consecutive
+            if turn.get("origin") != "native_loopx" or turn.get("status") not in TERMINAL_TURN_STATES:
+                continue
+            if not _is_terminal_managed_timeout_or_untyped(controller, store, sid, turn):
+                break
+            required -= 1
+            if not required:
+                return True
+    except (OSError, KeyError, ValueError):
+        pass  # Gaps cannot establish consecutive failures.
+    return False
 
 
 def should_rotate_bloated_agy_oar_thread(
@@ -298,23 +289,27 @@ def should_rotate_bloated_agy_oar_thread(
         size = 0
     if size >= max_bytes:
         return True
-    consecutive_failures = _recent_consecutive_managed_timeout_failures(controller, session)
-    if consecutive_failures <= 0:
+    if not size:
         return False
-    if size >= max(1, max_bytes // 3):
+    short = size < max(1, max_bytes // 3)
+    if not _recent_managed_failures(controller, str(session.get("session_id") or ""), 2 if short else 1):
+        return False
+    if not short:
         return True
-    # Short threads (< max_bytes // 3, default 4 MiB) must not rotate on a single
-    # transient stream idle timeout; require >= 2 consecutive timeout failures plus
-    # stream timeout markers in the transcript tail.
-    if size > 0 and consecutive_failures >= 2:
-        try:
-            with transcript.open("rb") as fh:
-                fh.seek(max(0, size - 4096))
-                tail = fh.read().decode("utf-8", errors="replace").lower()
-            if any(marker in tail for marker in _AGY_STREAM_TIMEOUT_MARKERS):
-                return True
-        except OSError:
-            pass
+    # A short thread needs corroboration from a provider error, never quoted message text.
+    try:
+        with transcript.open("rb") as fh:
+            fh.seek(max(0, size - 4096))
+            for line in fh.read(4096).splitlines():
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                error = event.get("error") if isinstance(event, dict) else None
+                if isinstance(error, str) and any(marker in error.lower() for marker in _AGY_STREAM_TIMEOUT_MARKERS):
+                    return True
+    except OSError:
+        pass
     return False
 
 

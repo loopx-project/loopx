@@ -363,9 +363,6 @@ def prepare_core_executor_cutover(
     )
 
 
-_prepare_core_executor_cutover = prepare_core_executor_cutover
-
-
 def previous_context(
     store: Any, session: dict[str, Any], adapter: Any, message: str, *,
     lane: str = "chat", runtime_root: Path | None = None,
