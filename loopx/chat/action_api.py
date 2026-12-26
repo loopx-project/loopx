@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 from ..control_plane.collaboration.action_store import ActionConflictError
 from ..control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+from ..control_plane.runtime.effect_client_errors import EffectRuntimeNodeProbeError
 from . import redact_local_paths
 from .action_normalization import WorkspaceNotGranted
 from .actions import ProtectedActionGate
@@ -55,6 +56,13 @@ class ChatActionRequestMixin:
             return
         except WorkspaceNotGranted as exc:
             self._send_error(str(exc), status=400, error_code="workspace_not_granted")
+            return
+        except EffectRuntimeNodeProbeError as exc:
+            self._send_error(
+                str(exc),
+                status=503,
+                error_code="effect_runtime_unavailable",
+            )
             return
         except (KeyError, ValueError) as exc:
             self._send_error(str(exc), status=400, error_code="invalid_action_preview")

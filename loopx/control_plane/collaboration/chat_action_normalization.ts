@@ -31,7 +31,6 @@ import {
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import {
   TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
-  UNSUPPORTED_TODO_RESUME_CONDITION_MESSAGE,
   normalizeTodoResumeWhen,
 } from "../todos/resume_condition.ts";
 import { normalizeAgentOperationExecutor } from "../work_items/operation_agent_handoff.ts";
@@ -59,7 +58,26 @@ const CADENCE_UNIT_MAP: Readonly<Record<string, string>> = {
   d: "d",
 };
 
-const TODO_UPDATE_OPERATIONS: ReadonlySet<string> = new Set([
+export const BUILT_IN_CHAT_ACTION_KINDS = [
+  "goal.acceptance.check",
+  "operation.execute",
+  "todo.create",
+  "todo.update",
+  "run.correct",
+  "goal.create",
+  "goal.update",
+  "goal.lifecycle",
+  "agent.bind",
+  "heartbeat.bind",
+  "team.plan",
+  "monitor.create",
+  "monitor.update",
+  "pr.merge",
+  "gate.resolve",
+] as const;
+export type BuiltInChatActionKind = (typeof BUILT_IN_CHAT_ACTION_KINDS)[number];
+
+export const TODO_UPDATE_OPERATION_VALUES = [
   "edit",
   "reassign",
   "block",
@@ -68,50 +86,55 @@ const TODO_UPDATE_OPERATIONS: ReadonlySet<string> = new Set([
   "supersede",
   "successor",
   "archive",
-]);
+] as const;
+export type TodoUpdateOperation = (typeof TODO_UPDATE_OPERATION_VALUES)[number];
+const TODO_UPDATE_OPERATIONS: ReadonlySet<string> = new Set(TODO_UPDATE_OPERATION_VALUES);
 
-const TODO_UPDATE_STATUSES: ReadonlySet<string> = new Set([
-  "open",
-  "blocked",
-  "deferred",
-]);
+export const TODO_UPDATE_STATUS_VALUES = ["open", "blocked", "deferred"] as const;
+export type TodoUpdateStatus = (typeof TODO_UPDATE_STATUS_VALUES)[number];
+const TODO_UPDATE_STATUSES: ReadonlySet<string> = new Set(TODO_UPDATE_STATUS_VALUES);
 
-const TODO_UPDATE_ROLES: ReadonlySet<string> = new Set(["agent", "user"]);
+export const TODO_UPDATE_ROLE_VALUES = ["agent", "user"] as const;
+export type TodoUpdateRole = (typeof TODO_UPDATE_ROLE_VALUES)[number];
+const TODO_UPDATE_ROLES: ReadonlySet<string> = new Set(TODO_UPDATE_ROLE_VALUES);
 
-const GOAL_LIFECYCLE_OPERATIONS: ReadonlySet<string> = new Set([
-  "stop",
-  "resume",
-  "delete",
-]);
+export const GOAL_LIFECYCLE_OPERATION_VALUES = ["stop", "resume", "delete"] as const;
+export type GoalLifecycleOperation = (typeof GOAL_LIFECYCLE_OPERATION_VALUES)[number];
+const GOAL_LIFECYCLE_OPERATIONS: ReadonlySet<string> = new Set(GOAL_LIFECYCLE_OPERATION_VALUES);
 
-const HEARTBEAT_OPERATIONS: ReadonlySet<string> = new Set([
+export const HEARTBEAT_OPERATION_VALUES = [
   "bind",
   "edit",
   "pause",
   "resume",
   "stop",
-]);
+] as const;
+export type HeartbeatOperation = (typeof HEARTBEAT_OPERATION_VALUES)[number];
+const HEARTBEAT_OPERATIONS: ReadonlySet<string> = new Set(HEARTBEAT_OPERATION_VALUES);
 
-const MONITOR_UPDATE_OPERATIONS: ReadonlySet<string> = new Set([
+export const MONITOR_UPDATE_OPERATION_VALUES = [
   "pause",
   "resume",
   "stop",
   "run_now",
   "edit",
-]);
+] as const;
+export type MonitorUpdateOperation = (typeof MONITOR_UPDATE_OPERATION_VALUES)[number];
+const MONITOR_UPDATE_OPERATIONS: ReadonlySet<string> = new Set(MONITOR_UPDATE_OPERATION_VALUES);
 
-const PR_MERGE_METHODS: ReadonlySet<string> = new Set([
-  "squash",
-  "merge",
-  "rebase",
-]);
+export const PR_MERGE_METHOD_VALUES = ["squash", "merge", "rebase"] as const;
+export type PrMergeMethod = (typeof PR_MERGE_METHOD_VALUES)[number];
+const PR_MERGE_METHODS: ReadonlySet<string> = new Set(PR_MERGE_METHOD_VALUES);
 
-const GATE_DECISIONS: ReadonlySet<string> = new Set([
-  "approve",
-  "reject",
-  "cancel",
-  "defer",
-]);
+export const GATE_DECISION_VALUES = ["approve", "reject", "cancel", "defer"] as const;
+export type GateDecision = (typeof GATE_DECISION_VALUES)[number];
+const GATE_DECISIONS: ReadonlySet<string> = new Set(GATE_DECISION_VALUES);
+
+const RESUME_WHEN_UNSUPPORTED_MESSAGE =
+  "resume_when must use a supported condition: todo_done:<todo_id>, " +
+  "monitor_changed:<monitor_todo_id>[@<scope>], pr_merged:[owner/repo]#<number>, " +
+  "capacity_available:<capability>, or " +
+  "resume_at:<timezone-aware-rfc3339-timestamp>";
 
 const SEVEN_DAYS_MICROS = 7n * 24n * 60n * 60n * 1_000_000n;
 
@@ -219,10 +242,28 @@ function pythonTruthy(value: unknown): boolean {
   return Boolean(value);
 }
 
+function pythonRepr(value: unknown): string {
+  if (value === null || value === undefined) return "None";
+  if (value === true) return "True";
+  if (value === false) return "False";
+  if (typeof value === "string") {
+    const escaped = value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    return `'${escaped}'`;
+  }
+  if (typeof value === "number") return String(value);
+  if (Array.isArray(value)) return `[${value.map(pythonRepr).join(", ")}]`;
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    return `{${entries.map(([k, v]) => `${pythonRepr(k)}: ${pythonRepr(v)}`).join(", ")}}`;
+  }
+  return String(value);
+}
+
 function pythonStrOrEmpty(value: unknown): string {
   if (!pythonTruthy(value)) return "";
   if (typeof value === "string") return value;
   if (value === true) return "True";
+  if (Array.isArray(value) || typeof value === "object") return pythonRepr(value);
   return String(value);
 }
 
@@ -231,7 +272,20 @@ function pythonStr(value: unknown): string {
   if (value === true) return "True";
   if (value === false) return "False";
   if (typeof value === "string") return value;
+  if (Array.isArray(value) || typeof value === "object") return pythonRepr(value);
   return String(value);
+}
+
+function rethrowDelegatedRejection<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof EffectRuntimeRequestError) {
+      const code = err.code === "invalid_request" ? "delegated_request_rejected" : err.code;
+      throw new EffectRuntimeRequestError(err.message, code, err.details, err.reason);
+    }
+    throw err;
+  }
 }
 
 function fail(message: string): never {
@@ -289,7 +343,7 @@ function normalizeCadence(value: unknown): string {
 
 function parseTimestampMicros(value: unknown): bigint | null {
   if (typeof value !== "string") return null;
-  const trimmed = stripPythonWhitespace(value);
+  const trimmed = stripPythonWhitespace(value).replace(/(\d{2}:\d{2}:\d{2})\.(?=$|[zZ+-])/, "$1");
   if (!trimmed) return null;
   return parseTodoTimestampMicros(trimmed);
 }
@@ -352,7 +406,7 @@ function requireSupportedResumeWhen(raw: string): string {
     resume_when: raw,
   });
   if (normalized === null) {
-    fail(UNSUPPORTED_TODO_RESUME_CONDITION_MESSAGE);
+    fail(RESUME_WHEN_UNSUPPORTED_MESSAGE);
   }
   return normalized;
 }
@@ -944,7 +998,10 @@ function normalizeGoalCreate(
     Object.hasOwn(values, "start_execution") ||
     Object.hasOwn(values, "managed_agent_id")
   ) {
-    Object.assign(result, normalizeGoalCreationExecution(values));
+    Object.assign(
+      result,
+      rethrowDelegatedRejection(() => normalizeGoalCreationExecution(values)),
+    );
   }
   if (result.open_session === false && result.start_execution === true) {
     fail("start_execution cannot be combined with open_session=false");
@@ -1355,7 +1412,9 @@ function normalizeMonitorCreate(
     if (jsonObject(values.signal_scope) === null) {
       fail("signal_scope must be an object");
     }
-    result.signal_scope = normalizeStewardSignalMonitorScope(values.signal_scope);
+    result.signal_scope = rethrowDelegatedRejection(() =>
+      normalizeStewardSignalMonitorScope(values.signal_scope),
+    );
   }
   if (pythonTruthy(values.task_repository)) {
     result.task_repository = normalizeTaskRepository(values.task_repository);
@@ -1412,7 +1471,9 @@ function normalizeMonitorUpdate(
     if (jsonObject(values.signal_scope) === null) {
       fail("signal_scope must be an object");
     }
-    result.signal_scope = normalizeStewardSignalMonitorScope(values.signal_scope);
+    result.signal_scope = rethrowDelegatedRejection(() =>
+      normalizeStewardSignalMonitorScope(values.signal_scope),
+    );
   }
   let postHostChecks: JsonObject | undefined;
   if (pythonTruthy(values.endpoint_id)) {

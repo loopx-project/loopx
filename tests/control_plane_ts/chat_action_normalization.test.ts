@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { canonicalAuthoritySha256 } from "../../loopx/control_plane/coordination/authority_store_codec.ts";
-import { normalizeChatAction } from "../../loopx/control_plane/collaboration/chat_action_normalization.ts";
+import {
+  BUILT_IN_CHAT_ACTION_KINDS,
+  normalizeChatAction,
+} from "../../loopx/control_plane/collaboration/chat_action_normalization.ts";
 import {
   MONITOR_SEMANTIC_CONFIG_FIELDS,
   monitorSemanticConfigDigest,
@@ -932,4 +935,147 @@ test("P1 #4: integral floats rejected for int fields and monitor digest preserve
       { tokenMap: bigNumTokens },
     ),
   );
+});
+
+// =========================================================================
+// GLM review P1 / P2 regression tests
+// =========================================================================
+
+test("P2 #3/#4/#5: action kinds, trailing-dot timestamp, resume_when message, delegated error code, DEL/NaN/4301-digit digest, compact verdicts", () => {
+  assert.equal(BUILT_IN_CHAT_ACTION_KINDS.length, 15);
+
+  // Trailing-dot ISO timestamp (2026-12-26T12:00:00.Z)
+  const mon = normalizeChatAction({
+    action_kind: "monitor.create",
+    parameters: {
+      goal_id: "g1",
+      agent_id: "a1",
+      target: "Watch PR",
+      target_key: "pr-1",
+      cadence: "1h",
+      timezone: "UTC",
+      stop_condition: "2026-12-26T12:00:00.Z",
+    },
+    host_facts: {},
+  });
+  assert.equal(mon.outcome, "normalized");
+  assert.equal(mon.parameters.stop_condition, "2026-12-26T12:00:00Z");
+
+  // Unsupported resume_when matches origin/main message
+  assertRejectsRequest(
+    () =>
+      normalizeChatAction({
+        action_kind: "todo.update",
+        parameters: { goal_id: "g1", todo_id: "t1", operation: "defer", resume_when: "invalid_cond" },
+        host_facts: {},
+      }),
+    /^resume_when must use a supported condition:/,
+  );
+
+  // Delegated rejections preserve distinct code so Python re-raises EffectRuntimeRejected
+  assert.throws(
+    () =>
+      normalizeChatAction({
+        action_kind: "goal.create",
+        parameters: { goal_id: "new-g", title: "Bad perm", permission: "invalid" },
+        host_facts: { goal_id_exists: false },
+      }),
+    (err: unknown) =>
+      err instanceof EffectRuntimeRequestError && err.code === "delegated_request_rejected",
+  );
+  assert.throws(
+    () =>
+      normalizeChatAction({
+        action_kind: "monitor.create",
+        parameters: {
+          goal_id: "g1",
+          agent_id: "a1",
+          target: "Watch",
+          target_key: "k1",
+          cadence: "1h",
+          timezone: "UTC",
+          signal_scope: { schema_version: "bad" },
+        },
+        host_facts: {},
+      }),
+    (err: unknown) =>
+      err instanceof EffectRuntimeRequestError && err.code === "delegated_request_rejected",
+  );
+
+  // Non-string dict text matches Python str({'a': 1})
+  const dictText = normalizeChatAction({
+    action_kind: "todo.create",
+    parameters: { goal_id: "g1", text: { a: 1 } },
+    host_facts: {},
+  });
+  assert.equal(dictText.outcome, "normalized");
+  assert.equal(dictText.parameters.text, "{'a': 1}");
+
+  // DEL (\x7f), NaN/Infinity sentinel, Unicode digits, 4301-digit string
+  assert.equal(
+    monitorSemanticConfigDigest({ text: "a\x7fb" }),
+    monitorSemanticConfigDigest({ text: "a\x7fb" }),
+  );
+  assert.equal(
+    monitorSemanticConfigDigest({ material_change_generation: "٢" }),
+    monitorSemanticConfigDigest({ material_change_generation: 2 }),
+  );
+  const longDigits = "9".repeat(4301);
+  assert.equal(
+    monitorSemanticConfigDigest({ material_change_generation: longDigits }),
+    monitorSemanticConfigDigest({ material_change_generation: longDigits }),
+  );
+  const nanDigest = monitorSemanticConfigDigest(
+    {
+      material_change_generation: { __loopx_non_finite__: "NaN" },
+      priority: { __loopx_non_finite__: "Infinity" },
+    },
+    {
+      nonFinitePaths: new Set([
+        JSON.stringify(["material_change_generation"]),
+        JSON.stringify(["priority"]),
+      ]),
+    },
+  );
+  assert.match(nanDigest, /^[0-9a-f]{64}$/);
+  // Without an entry in nonFinitePaths, the exact same object hashes as a literal dict, NOT bare NaN!
+  const literalDictDigest = monitorSemanticConfigDigest({
+    material_change_generation: { __loopx_non_finite__: "NaN" },
+    priority: { __loopx_non_finite__: "Infinity" },
+  });
+  assert.notEqual(nanDigest, literalDictDigest);
+  const viaHandlerLiteral = projectProposalFreshness({
+    mode: "monitor_digest",
+    todo: { material_change_generation: { __loopx_non_finite__: "NaN" } },
+  });
+  const viaHandlerNonFinite = projectProposalFreshness({
+    mode: "monitor_digest",
+    todo: { material_change_generation: { __loopx_non_finite__: "NaN" } },
+    non_finite_floats: [[["todo", "material_change_generation"], "NaN"]],
+  });
+  assert.notEqual(viaHandlerLiteral.digest, viaHandlerNonFinite.digest);
+
+  // Compact verdict mode
+  const compactOut = projectProposalFreshness({
+    compact: true,
+    proposals: [
+      {
+        proposal_id: "p1",
+        status: "preview_ready",
+        action_kind: "todo.create",
+        context: { expires_at: "2020-01-01T00:00:00Z" },
+      },
+      {
+        proposal_id: "p2",
+        status: "preview_ready",
+        action_kind: "todo.create",
+        context: { expires_at: "2099-01-01T00:00:00Z" },
+      },
+    ],
+    now_iso: "2026-12-26T01:30:00Z",
+  });
+  const verdicts = compactOut.verdicts as Record<string, unknown>[];
+  assert.equal(verdicts.length, 2);
+  assert.equal(verdicts[0].status, "stale");
+  assert.equal(verdicts[1].unchanged, true);
 });

@@ -369,6 +369,45 @@ class ChatActionNormalizationMixin:
 
         return facts, goal
 
+    @staticmethod
+    def _restore_exact_python_values(
+        action_kind: str,
+        raw_parameters: Mapping[str, Any],
+        normalized: dict[str, Any],
+    ) -> None:
+        """Restore exact Python float/int/opaque JSON values lost across JS JSON round-trip."""
+        if action_kind == "operation.execute" and isinstance(raw_parameters.get("payload"), Mapping):
+            normalized["payload"] = dict(raw_parameters["payload"])
+        elif action_kind == "goal.acceptance.check" and isinstance(raw_parameters.get("document"), Mapping):
+            normalized["document"] = dict(raw_parameters["document"])
+        elif action_kind == "pr.merge":
+            if "pr_number" in normalized and "pr_number" in raw_parameters:
+                normalized["pr_number"] = raw_parameters["pr_number"]
+            if "approval_review" in normalized and isinstance(raw_parameters.get("approval_review"), Mapping):
+                normalized["approval_review"] = dict(raw_parameters["approval_review"])
+        elif action_kind == "todo.update":
+            for key in ("task_lease_expected_version", "priority"):
+                if key in normalized and key in raw_parameters:
+                    normalized[key] = raw_parameters[key]
+        elif action_kind == "todo.create":
+            if "priority" in normalized and "priority" in raw_parameters:
+                normalized["priority"] = raw_parameters["priority"]
+        elif action_kind == "goal.create":
+            if "native_token_budget" in normalized and "native_token_budget" in raw_parameters:
+                normalized["native_token_budget"] = raw_parameters["native_token_budget"]
+        elif action_kind == "team.plan":
+            raw_plan = raw_parameters.get("plan")
+            norm_plan = normalized.get("plan")
+            if (
+                isinstance(raw_plan, Mapping)
+                and isinstance(norm_plan, Mapping)
+                and isinstance(raw_plan.get("quota_envelope"), Mapping)
+            ):
+                normalized["plan"] = {
+                    **dict(norm_plan),
+                    "quota_envelope": dict(raw_plan["quota_envelope"]),
+                }
+
     def _normalize(
         self, action_kind: str, parameters: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -397,6 +436,8 @@ class ChatActionNormalizationMixin:
         try:
             outcome = effect_runtime_result("chat.action.normalize", request_payload)
         except EffectRuntimeRejected as exc:
+            if exc.diagnostic_code == "delegated_request_rejected":
+                raise EffectRuntimeRejected(str(exc), diagnostic_code="invalid_request") from exc
             if exc.diagnostic_code and exc.diagnostic_code != "invalid_request":
                 raise
             raise ValueError(str(exc)) from exc
@@ -411,6 +452,7 @@ class ChatActionNormalizationMixin:
             raise WorkspaceNotGranted(str(outcome["message"]))
 
         normalized = dict(outcome["parameters"])  # type: ignore[arg-type]
+        self._restore_exact_python_values(action_kind, params_dict, normalized)
         post_checks = outcome.get("post_host_checks")
         if isinstance(post_checks, Mapping):
             resolve_ep = post_checks.get("resolve_endpoint_agent")
