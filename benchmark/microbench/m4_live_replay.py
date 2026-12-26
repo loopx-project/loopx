@@ -927,7 +927,7 @@ def run_m4_live_pilot(
         sent_eps = [r for r in trial_rows if r.arm == arm and r.is_sentinel]
         n = len(main_eps)
         queried_n = sum(1 for r in main_eps if r.queried_retrieval)
-        adopted_n = sum(1 for r in main_eps if r.queried_retrieval and r.repeated_dead_end == 0)
+        queried_without_repeat = sum(1 for r in main_eps if r.queried_retrieval and r.repeated_dead_end == 0)
         ptoks = [r.prompt_tokens for r in main_eps if r.prompt_tokens is not None]
         utoks = [r.uncached_input_tokens for r in main_eps if r.uncached_input_tokens is not None]
         ttoks = [r.total_tokens for r in main_eps if r.total_tokens is not None]
@@ -935,8 +935,11 @@ def run_m4_live_pilot(
             "eligible_situations": n,
             "pass_rate": round(sum(1 for r in main_eps if r.passed) / n, 4) if n else 0.0,
             "uptake_rate": round(queried_n / n, 4) if n else 0.0,
-            "adoption_rate_itt": round(adopted_n / n, 4) if n else 0.0,
-            "adoption_rate_queried": round(adopted_n / queried_n, 4) if queried_n else 0.0,
+            "queried_without_repeat_rate_itt": round(queried_without_repeat / n, 4) if n else 0.0,
+            "queried_without_repeat_rate_queried": round(queried_without_repeat / queried_n, 4) if queried_n else 0.0,
+            # The logs cannot attribute the next action to the evidence.
+            "adoption_rate_itt": None,
+            "adoption_rate_queried": None,
             "repeated_dead_end_rate": round(sum(r.repeated_dead_end for r in main_eps) / n, 4) if n else 0.0,
             "harmful_adoption_rate": round(sum(r.harmful_adoption for r in main_eps) / n, 4) if n else 0.0,
             "mean_execute_calls": round(sum(r.execute_calls for r in main_eps) / n, 2) if n else 0.0,

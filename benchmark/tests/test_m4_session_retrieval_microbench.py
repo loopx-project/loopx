@@ -273,6 +273,8 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
     node_bin = find_node24_binary()
     cli_bin = str(WORKBENCH_DAEMON_BIN / "loopx-context")
 
+    stop_after = None
+
     def _scripted_executor(prompt: str, project_root: Path, extra_env: Mapping[str, str], timeout_s: float) -> dict[str, object]:
         env = {**os.environ, **extra_env, "LOOPX_NODE_BIN": node_bin}
         if "calc.py" in prompt:
@@ -295,6 +297,8 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
                 timeout=timeout_s,
             )
             sref = json.loads(loc.stdout)["context"]["bindings"][0]["session_ref"]
+            if stop_after == "locate":
+                return {"status": "ok"}
             subprocess.run(
                 [cli_bin, "session", "timeline", "--session-ref", sref, "--execute"],
                 env=env,
@@ -304,6 +308,8 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
                 text=True,
                 timeout=timeout_s,
             )
+            if stop_after == "timeline":
+                return {"status": "ok"}
             used_retrieval = True
 
         if used_retrieval or "[Verified Prior Evidence Excerpt]" in prompt or "[Full Prior Session History]" in prompt:
@@ -337,6 +343,16 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
     assert pilot["arms"]["D_oracle"]["pass_rate"] == 1.0
     assert pilot["arms"]["A3"]["pass_rate"] == 1.0
     assert pilot["arms"]["A3"]["repeated_dead_end_rate"] == 0.0
+    gated = pilot["arms"]["A1_T_gated"]
+    assert gated["queried_without_repeat_rate_itt"] == 1.0
+    assert gated["adoption_rate_itt"] is None
+    for stop_after, calls in (("locate", 1), ("timeline", 2)):
+        partial = run_m4_live_pilot(pair_limit=2, arms=("A1_T_gated",), executor=_scripted_executor)
+        row = partial["arms"]["A1_T_gated"]
+        assert row["mean_execute_calls"] == calls
+        assert row["pass_rate"] == 0.0
+        assert row["queried_without_repeat_rate_itt"] == 1.0
+        assert row["adoption_rate_itt"] is row["adoption_rate_queried"] is None
     md = render_microbench_markdown({"tier1": {"skipped": True, "passed": True}, "m4_tier1_live": pilot})
     assert "M4 Stage 1B Live Replay" in md
 
