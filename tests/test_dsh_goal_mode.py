@@ -472,6 +472,66 @@ def test_parse_model_json_tolerates_prose_and_fences() -> None:
     assert turn_host_adapter.parse_model_json("no json at all") is None
 
 
+def test_parse_model_json_ignores_incidental_prose_json_and_picks_last_turn_result() -> None:
+    # Markdown answer containing an incidental inline JSON snippet must NOT be
+    # misclassified as a malformed Turn result (unsupported_host_result_kind).
+    steered_markdown = (
+        "已完成排查与修复：\n"
+        "- `personal-bots-builder` 卡在 `{\"todo_id\":\"todo_d758d77aec774f739c61f977\"}` 的旧选择记录。\n"
+        "- 服务状态确认：\n```json\n{\"status\": \"ok\", \"pid\": 90083}\n```\n"
+    )
+    assert turn_host_adapter.parse_model_json(steered_markdown) is None
+    built = turn_host_adapter.build_result(_signed_request(), turn_host_adapter.parse_model_json(steered_markdown))
+    assert built["classification"] == "no_typed_host_result"
+
+    # Inline backtick-quoted Turn-result examples inside prose must also stay prose.
+    inline_example = '根因是旧逻辑把 `{"result_kind": "wait"}` 当成了完整结果，已修复。'
+    assert turn_host_adapter.parse_model_json(inline_example) is None
+
+    # Prose containing an earlier incidental object BEFORE the real Turn result
+    # must extract the real Turn result instead of failing across both objects.
+    prose_with_prefix = (
+        'Verified server payload {"status": "ok"} first.\n\n'
+        '{"result_kind": "validated_progress", "summary": "all checks passed"}'
+    )
+    assert turn_host_adapter.parse_model_json(prose_with_prefix) == {
+        "result_kind": "validated_progress",
+        "summary": "all checks passed",
+    }
+
+    # Fenced Turn result after prose with minor trailing comma still repairs cleanly.
+    fenced_after_prose = (
+        'Summary complete.\n```json\n{"result_kind": "wait", "summary": "blocked",}\n```'
+    )
+    assert turn_host_adapter.parse_model_json(fenced_after_prose) == {
+        "result_kind": "wait",
+        "summary": "blocked",
+    }
+
+    # Whole-message JSON without result_kind stays diagnosable as unsupported_host_result_kind.
+    whole_missing_kind = turn_host_adapter.parse_model_json('{"summary": "forgot result_kind"}')
+    assert whole_missing_kind == {"summary": "forgot result_kind"}
+    assert (
+        turn_host_adapter.build_result(_signed_request(), whole_missing_kind)["classification"]
+        == "unsupported_host_result_kind"
+    )
+
+
+def test_parse_model_json_collapses_only_identical_whole_turn_echoes() -> None:
+    parse = turn_host_adapter.parse_model_json
+    result = {"result_kind": "validated_progress", "summary": 'same }{ "quoted"', "work_evidence": ["one"]}
+    raw = json.dumps(result)
+    assert parse(raw * 2) == result
+    assert parse(raw + "\r\n " + raw + "\t" + raw) == result
+    for other in (
+        raw[:-1], raw + " trailing", json.dumps({**result, "result_kind": "wait"}),
+        json.dumps({**result, "work_evidence": ["two"]}), json.dumps(result, indent=2),
+    ):
+        assert parse(raw + other) is None
+    assert parse('{"summary":"incidental"}' * 2) is None
+    assert parse((raw[:-1] + ",}") * 2) is None
+
+
 def test_parse_model_json_repairs_minor_delimiters_and_preserves_strings() -> None:
     complex_payload = {
         "result_kind": "validated_completion",
@@ -926,6 +986,37 @@ def _turn_plan(request: dict) -> dict:
         "transaction": {"turn_key": request["turn_key"]},
         "turn_envelope": request["turn_envelope"],
     }
+
+
+def test_ordinary_result_omits_placeholders_without_losing_delivery_or_evidence() -> None:
+    request = _signed_request(execution_profile={"work_kind": "engineering_change"})
+    authority = turn_host_adapter.extract_turn_authority(request)
+    prompt = turn_host_adapter.render_prompt(authority)
+    assert "omit path_delta_mode and agent_vision_json" in prompt
+    assert "omit progress_observation_json" in prompt
+    assert "empty agent_vision_json" not in prompt and "Else leave empty" not in prompt
+    assert "create_successor" not in prompt
+    ordinary = {
+        "result_kind": "validated_progress", "summary": "Updated both adapters.",
+        "next_action": "Check the packaged build.", "vision_unchanged_reason": "Same adapters.",
+        "delivery_batch_scale": "multi_surface", "delivery_outcome": "primary_goal_outcome",
+        "work_evidence": ["Both adapters changed."], "validation_evidence": ["Both fixtures passed."],
+    }
+
+    def validate(**changes):
+        result = turn_host_adapter.build_result(request, {**ordinary, **changes})
+        return validate_loopx_turn_host_result(_turn_plan(request), result)
+
+    compact = validate()
+    assert compact["ok"] and compact == validate(
+        path_delta_mode="unchanged", agent_vision_json="", progress_observation_json="",
+    )
+    normalized = compact["result"]
+    assert normalized["path_delta_mode"] == "unchanged"
+    for key in ("delivery_batch_scale", "delivery_outcome", "work_evidence", "validation_evidence"):
+        assert normalized[key] == ordinary[key]
+    assert not validate(path_delta_mode="material_replan")["ok"]
+    assert not validate(delivery_outcome="outcome_gap")["ok"]
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   normalizeStewardSignalMonitorScope,
   observeStewardSignalMonitor,
-} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+} from "../../loopx/control_plane/collaboration/steward_signal_monitor.ts";
 
 function makeApprovedPr(
   number: number,

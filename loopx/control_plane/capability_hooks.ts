@@ -666,10 +666,21 @@ export function turnStartHookMutation(result: JsonObject, localOnly = false): bo
 }
 
 /** A caller with independent proof of no task writes may account for the
- * aggregate write bit with a complete, purely local observation. */
-export function repeatableTurnStart(result: JsonObject, allowObservation = false): boolean {
+ * aggregate write bit with a complete, purely local observation (or a
+ * host-invoked unbound selection that only reserved local cadence state). */
+export function repeatableTurnStart(
+  result: JsonObject,
+  allowObservation = false,
+  allowCadenceReservation = false,
+): boolean {
   const mutation = turnStartHookMutation(result, true);
-  if (mutation === null || (allowObservation && mutation !== jsonObject(result.effects)?.state_written)) return false;
+  const written = jsonObject(result.effects)?.state_written;
+  if (
+    mutation === null
+    || (allowObservation && mutation !== written && !(allowCadenceReservation && mutation === false && written === true))
+  ) {
+    return false;
+  }
   const dispatch = jsonObject(result.turn_start_capability_hook_dispatch);
   if (!dispatch) return true;
   if (!Array.isArray(dispatch.failures) || dispatch.failures.length || !Array.isArray(dispatch.results)
@@ -680,9 +691,14 @@ export function repeatableTurnStart(result: JsonObject, allowObservation = false
     const row = jsonObject(raw);
     if (row?.local_private_state_mutated === false) return true;
     const readback = jsonObject(row?.readback);
-    return row?.schema_version === TURN_START_HOOK_RESULT_SCHEMA_VERSION && row.phase === "turn_start"
-      && row.status === "observed" && row.error_code == null && row.has_error !== true
-      && readback?.ok === true && readback.state_written === true && readback.todo_write_performed === false;
+    if (row?.schema_version !== TURN_START_HOOK_RESULT_SCHEMA_VERSION || row.phase !== "turn_start"
+        || readback?.ok !== true || readback.state_written !== true || readback.todo_write_performed !== false)
+      return false;
+    // Incomplete evidence can still have a complete write receipt. Re-run
+    // the observation on fresh admission without treating it as task progress.
+    if (row.status === "partial")
+      return readback.degraded === true && row.agent_read_required === false && row.has_error === true;
+    return row.status === "observed" && row.error_code == null && row.has_error !== true;
   });
 }
 

@@ -15,11 +15,6 @@ from ...control_plane.runtime.effect_client_errors import (
     EffectRuntimeResponseAmbiguous,
     EffectRuntimeTransientIOError,
 )
-from ...control_plane.turn_driver.host_candidate import (
-    append_bounded_ellipsis as append_bounded_ellipsis,
-    split_bounded_evidence_items as split_bounded_evidence_items,
-    split_evidence_text_chunks as split_evidence_text_chunks,
-)
 from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
@@ -43,6 +38,7 @@ _WORKER_EXITED_ERROR = (
 )
 _POST_CONTEXT_WATCH_ERRORS = frozenset({
     "steward monitor external signal source temporarily unavailable",
+    "the selected App identity could not be verified",
     # Allow correlation of an old failed recovery carrier. Core still checks
     # the original journal, lease and native receipts before any observation.
     "the native steward operation was not committed: monitor_poll_admission_rejected: "
@@ -457,13 +453,6 @@ def as_optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def as_str_list(value: object) -> list[str]:
-    """Extract string items from a sequence/list."""
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-        return []
-    return [item for item in value if isinstance(item, str)]
-
-
 def as_int(value: object, default: int = 0) -> int:
     """Return value when it is a non-bool int, otherwise default."""
     return value if isinstance(value, int) and not isinstance(value, bool) else default
@@ -656,13 +645,10 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
 
 
 def normalize_steward_advancement_kernel_candidate(candidate: Mapping[str, object]) -> dict[str, object]:
-    """Keep Steward advancement evidence within kernel per-item and total limits."""
+    """Normalize the Steward scale after shared candidate preparation."""
     normalized = dict(candidate)
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
-    for field in ("work_evidence", "validation_evidence"):
-        if field in normalized:
-            normalized[field] = split_bounded_evidence_items(normalized[field], field=field)
     return normalized
 
 

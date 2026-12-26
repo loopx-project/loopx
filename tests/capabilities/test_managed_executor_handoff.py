@@ -743,6 +743,39 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_retry as retry
+
+    store, *_ = steward
+    sid, _, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
+    assert post()[0] == 200
+    agent = store.load_session(sid)["managed_agent_id"]
+    store.update_session(sid, continue_goal=True)
+    for index, (status, stopped) in enumerate([
+        ("interrupted", True), ("failed", True), ("failed", False), ("interrupted", False),
+    ]):
+        op = "advancement." + str(index) * 40
+        request = service._request(sid, agent, op, todo)
+        turn = store.accept_managed_turn(
+            sid, client_turn_id="managed." + op, message="advance", display_message="Advance",
+            origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
+        ).turn
+        tid = turn["turn_id"]
+        store.update_turn(sid, tid, status="starting")
+        if stopped:
+            # A crash after recording Stop can still leave a server_restarted terminal.
+            assert store.begin_turn_interrupt(sid, tid, expected_statuses={"starting"})
+        store.update_turn(sid, tid, status=status, error_code="server_restarted" if status == "failed" else None,
+                          completed_at="2026-01-15T10:00:00Z")
+        store.append_event(sid, tid, kind="turn." + status, payload={})
+        store.update_session(sid, status="ready", active_turn_id=None)
+        prior = store.turn_for_client(sid, "managed." + op)
+        probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
+        assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
+        assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch, provider):
     """After handoff, a retry of a selection must honor the same reset as the first attempt."""
     from dataclasses import replace
@@ -1200,3 +1233,53 @@ def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch,
         runtime, saved, selected_agent=saved["agent_id"], native_resume=saved["upstream_thread_id"],
         accepted_turn_id=None, reason="not_listed",
     )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_path, monkeypatch, provider):
+    from datetime import datetime, timezone
+
+    from loopx.capabilities.native_chat import managed_retry as retry
+    from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
+
+    store, runtime, *_ = steward
+    sid, _, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
+    assert post()[0] == 200
+    agent = store.load_session(sid)["managed_agent_id"]
+    store.update_session(sid, continue_goal=True)
+    choices = {todo: "advancement." + "a" * 40, "todo_other": "advancement." + "b" * 40}
+    slot = retry.choice_operation(choices)
+    request = {**service._request(sid, agent, slot, None), "advancement_choices": choices}
+    actor = request["actor"]
+    turn = store.accept_managed_turn(
+        sid, client_turn_id="managed." + slot, message="advance", display_message="Advance",
+        origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
+    ).turn
+    completed = datetime(2026, 1, 15, 10, tzinfo=timezone.utc)
+    effects = dict(host_invoked=False, state_written=False, quota_spent=False, scheduler_acknowledged=False)
+    native = dict(ok=False, schema_version="loopx_turn_execution_v0", mode="run_once",
+                  effects=effects, effects_scope="current_invocation")
+    store.update_session(sid, status="ready", active_turn_id=None)
+
+    def offer(**changes):
+        store.update_turn(sid, turn["turn_id"], status="completed", completed_at=completed.isoformat(),
+                          started_at="2026-01-15T09:59:40Z", response={"native_loopx": {**native, **changes}})
+        return _next_advancement(
+            store, actor, base=slot, todo_ids=set(choices), choices=choices, controller=runtime,
+            decision_for=lambda *_: None, recover=retry.recovery_probe(service, actor, choices=choices),
+            quota_recover=retry.quota_recovery_probe(service, actor, choices=choices),
+        )
+
+    due_ms = int(completed.timestamp() + 60) * 1000
+    monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
+    assert offer() is None
+    assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
+    monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
+    assert offer() == offer() == slot + ".precommit-retry"
+    for flag in effects:
+        assert offer(effects={**effects, flag: True}) is None
+    assert offer(effects_scope=None) is None
+    assert offer(receipt={}) is None
+    assert offer(replayed=True) is None
+    assert offer(agent_selection={"host_invoked": True, "todo_id": todo}) is None
+    assert offer(turn_start_capability_hook_dispatch={}) is None
