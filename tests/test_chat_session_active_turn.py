@@ -908,8 +908,9 @@ def test_concurrent_queued_turn_creation_is_atomic(tmp_path: Path) -> None:
     assert len(results) == 1
     assert len(errors) == 1
     assert errors == ["session_queue_full"]
+    assert store.messages(session_id) == []
     assert [
-        item["text"] for item in store.messages(session_id) if item["role"] == "user"
+        item["message"] for item in store.queued_turns(session_id)
     ][-2:] == [f"prefill message {SESSION_QUEUE_MAX_PENDING - 2}", f"message from {results[0][0]}"]
     current = store.load_session(session_id)
     assert current is not None
@@ -925,8 +926,9 @@ def test_concurrent_queued_turn_creation_is_idempotent(tmp_path: Path) -> None:
     assert not errors and len(results) == 2
     assert {created for _, _, created in results} == {True, False}
     assert len({turn_id for _, turn_id, _ in results}) == 1
+    assert store.messages(session_id) == []
     assert [
-        item["text"] for item in store.messages(session_id) if item["role"] == "user"
+        item["message"] for item in store.queued_turns(session_id)
     ] == ["same message"]
     current = store.load_session(session_id)
     assert current is not None

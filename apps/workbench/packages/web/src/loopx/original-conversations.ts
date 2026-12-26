@@ -1,4 +1,4 @@
-import { handoffDestinations, permissionRequest, knownPermission, modelValue, preparedContinuationState, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { handoffDestinations, permissionRequest, knownPermission, modelValue, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 export type { HandoffDestination } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import {
   buildManagerTurnEventsPath,
@@ -1080,12 +1080,6 @@ export async function startManagedSession(params: {
 export async function verifyManagedLaunch(
   created: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, activated = false,
 ): Promise<string> {
-  return (await verifyManagedBinding(created, unrestricted, token, signal, activated)).updatedAt;
-}
-
-async function verifyManagedBinding(
-  created: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, activated: boolean,
-) {
   const { goalId, agentId, sessionId, updatedAt } = created;
   if (!updatedAt?.trim() || created.status !== 'ready' || created.activeTurnId) throw new ManagedDirectoryChanged();
   const endpoint = loopxApiPath(base);
@@ -1101,7 +1095,7 @@ async function verifyManagedBinding(
     || (unrestricted ? current.unrestricted?.confirmed !== true : !!current.unrestricted)) {
     throw new ManagedDirectoryChanged();
   }
-  return { current, updatedAt };
+  return updatedAt;
 }
 
 /** Confirm the exact receiver even when the first write's reply was lost.
@@ -1136,37 +1130,6 @@ async function nativeControl(target: OriginalConversation, token: string | undef
   const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn?${new URLSearchParams({ agent_id: target.agentId })}`;
   const res = await get(path, token, signal);
   return matchesContinuation(res, target) && typeof res.available === 'boolean' ? res : null;
-}
-
-// A conflict alone cannot diagnose a missing checkout. Only offer the separate Core
-// check for an unchanged, paused member. Core decides whether a checkout is needed.
-export async function canPrepareHandoffTree(source: OriginalConversation, token: string, signal: AbortSignal) {
-  if (!managedHandoffSource(source) || source.continueGoal || source.requiredMode !== 'workspace_write') return false;
-  const control = await nativeControl(source, token, signal);
-  signal.throwIfAborted();
-  if (getLoopxHostId() || control?.available !== true || control.continue_goal !== false
-    || control.can_prepare_continuation !== true || !Array.isArray(control.registered_agents)
-    || !control.registered_agents.every(id => typeof id === 'string' && id.trim())
-    || !control.registered_agents.includes(source.agentId) || new Set(control.registered_agents).size < 2) return false;
-  const { current } = await verifyManagedBinding(source, false, token, signal, false);
-  return !getLoopxHostId() && current.requiredMode === source.requiredMode;
-}
-
-export async function prepareHandoffTree(source: OriginalConversation, token: string, signal: AbortSignal) {
-  if (!(await canPrepareHandoffTree(source, token, signal)) || getLoopxHostId()) throw new ManagedDirectoryChanged();
-  signal.throwIfAborted();
-  const response = await fetch(`${base}/${encodeURIComponent(source.sessionId)}/native-turn`, {
-    method: 'POST', signal, redirect: 'error',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ agent_id: source.agentId, prepare_continuation: true }),
-  });
-  if (!response.ok) throw new OriginalConversationReadError(response.status);
-  const result: unknown = await response.json();
-  if (!object(result) || result.ok !== true || result.session_id !== source.sessionId
-    || result.managed_agent_id !== source.agentId || result.can_guard_launch !== true
-    || !object(result.continuation) || !preparedContinuationState(result.continuation.state)
-    || result.continuation.independent_worktree !== true
-    || !(await canPrepareHandoffTree(source, token, signal))) throw new ManagedDirectoryChanged();
 }
 
 /** Inspect governed `loopx turn` availability and continuation settings for one Core session. */

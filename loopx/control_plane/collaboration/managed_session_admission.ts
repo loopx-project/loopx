@@ -174,15 +174,17 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         throw new EffectRuntimeRequestError("only the unchanged handoff receiver may reconnect");
       }
     }
-    const checkout = source.managed_worktree == null
-      ? goal.registered_agents.length === 1 && source.managed_worktree_registration == null
+    // Handoff changes the executor. Only task admission can require a new checkout.
+    const workspaceIntact = source.managed_worktree === undefined
+      ? source.managed_worktree_registration === undefined && source.managed_worktree_source === undefined
+        && source.managed_worktree_home === undefined
       : typeof source.managed_worktree === "string" && hasWorktreeRegistration(source);
     if (move.goal_id !== goal.goal_id || move.goal_instance_id !== (goal.goal_instance_id ?? null)
         || move.managed_agent_id !== identity.managed_agent_id
         || typeof move.session_id !== "string" || !/^[a-f0-9]{32}$/.test(move.session_id)
         || source.session_id !== move.session_id || source.status !== "ready" || source.active_turn_id != null
         || typeof move.if_session_updated_at !== "string" || !move.if_session_updated_at
-        || source.updated_at !== move.if_session_updated_at || !checkout || source.parked_native_working != null
+        || source.updated_at !== move.if_session_updated_at || !workspaceIntact || source.parked_native_working != null
         || (host !== "codex-app-server" && host !== "oar")
         || source.upstream_mode !== (host === "oar" ? "default" : "chat")
         || move.from_executor !== source.agent_id

@@ -181,6 +181,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             origin: str | None = None,
             message_id: str | None = None,
             goal_draft: dict[str, object] | None = None,
+            queue_input_revision: int | None = None,
         ) -> dict[str, object]: ...
 
         def release_active_turn(
@@ -242,6 +243,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         strict: bool = False,
         include_reserved: bool = False,
         capacity_at: str | None = None,
+        include_recovery: bool = False,
     ) -> list[dict[str, object]]:
         return _queued_turns(
             self,
@@ -249,7 +251,12 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             strict=strict,
             include_reserved=include_reserved,
             capacity_at=capacity_at,
+            include_recovery=include_recovery,
         )
+
+    def has_queued_claim_work(self, session_id: str) -> bool:
+        """True when a Turn is claimable or carries a ``_queue_mutation`` to recover/quarantine."""
+        return bool(self.queued_turns(session_id, include_recovery=True))
 
     def queue_steering_lock(self, session_id: str, turn_id: str) -> AbstractContextManager[object]:
         """Use the same Session->Turn fences as automatic queue consumption."""
@@ -348,9 +355,15 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             lock_fn=exclusive_file_lock,
         )
 
-    def _recover_queued_turn_input(self, session_id: str, turn: Mapping[str, object]) -> None:
+    def _recover_queued_turn_input(
+        self,
+        session_id: str,
+        turn: Mapping[str, object],
+        *,
+        append_message: bool = True,
+    ) -> None:
         """Finish interrupted input IO under the caller's Session fence."""
-        _recover_queued_turn_input(self, session_id, turn)
+        _recover_queued_turn_input(self, session_id, turn, append_message=append_message)
 
     def _fail_unrecoverable_queued_turn(
         self,

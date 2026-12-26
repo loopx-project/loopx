@@ -349,23 +349,6 @@ def rotated_thread_history_changes(session: Mapping[str, Any], new_thread: str) 
     }
 
 
-def _should_rotate_oar_resume_thread(
-    exc: BaseException, *, session: Mapping[str, Any], work_dir: Path,
-) -> bool:
-    """Legacy worktree relocation only. Typed resume refusals have their own proof."""
-    from ..hosts.oar_client import OarHostError
-
-    cause = exc.__cause__
-    if not isinstance(cause, OarHostError) or cause.code != "oar_resume_cwd_mismatch":
-        return False
-    registered = session.get("managed_workspace_path")
-    try:
-        return bool(session.get("managed_worktree") and isinstance(registered, str) and registered
-                    and Path(registered).resolve() != work_dir.resolve())
-    except OSError:
-        return False
-
-
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
     raise ManagedSessionConflict("Could not verify existing conversations. Refresh before retrying.") from error
 
@@ -1597,7 +1580,6 @@ class ChatSessionLifecycleMixin:
                         "isolated_answer_review": answer_fallback})
             from .oar_chat_adapter import OarChatAdapter, should_rotate_bloated_agy_oar_thread
 
-            oar_worktree_rotated = False
             oar_bloat_rotated = bool(
                 resume_unrestricted_oar
                 and should_rotate_bloated_agy_oar_thread(
@@ -1652,19 +1634,14 @@ class ChatSessionLifecycleMixin:
                     )
 
                 recovered_empty_oar_resume = is_resume_cwd and unprompted()
-                oar_worktree_rotated = bool(
-                    resume_unrestricted_oar and native_resume and resume_cwd_reason is None
-                    and _should_rotate_oar_resume_thread(exc, session=session, work_dir=work_dir)
-                )
-                if not (recovered_empty_oar_resume or oar_worktree_rotated):
+                if not recovered_empty_oar_resume:
                     raise
                 adapter = start_adapter(None)
-                if recovered_empty_oar_resume:
-                    # Require a fresh provider ID, then check for activity during the handshake.
-                    confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
-                    if not _fresh_oar_thread(session, confirmed) or not unprompted():
-                        adapter.close_session()
-                        raise
+                # Require a fresh provider ID, then check for activity during the handshake.
+                confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
+                if not _fresh_oar_thread(session, confirmed) or not unprompted():
+                    adapter.close_session()
+                    raise
             try:
                 # Recovery reads back the provider-restored configuration.
                 # Only an explicit selection pins the provider across restarts.
@@ -1674,10 +1651,9 @@ class ChatSessionLifecycleMixin:
                         and model_allocation.get("configured_model")):
                     expected_model = (agent_config or {}).get("model") or model_allocation["model"]
                 expected_effort = session.get("requested_agent_reasoning_effort") if verify_selection else None
-                # Check the ID returned by the handshake. Recovery and relocation
-                # can explicitly start a fresh thread above.
+                # Directory uncertainty never authorizes a different thread.
                 if (native_resume and (resume_unrestricted_oar or refresh_oar_model)
-                        and not recovered_empty_oar_resume and not oar_worktree_rotated and not oar_bloat_rotated
+                        and not recovered_empty_oar_resume and not oar_bloat_rotated
                         and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
                     raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
                                               error_code="unsupported_configuration", gate=None)
@@ -1728,7 +1704,7 @@ class ChatSessionLifecycleMixin:
                 history_restore.check()
             rotated_changes: dict[str, Any] = {}
             rotation_cutover: AbstractContextManager[Any] = nullcontext(None)
-            if (oar_worktree_rotated or oar_bloat_rotated) and manager_runtime is None:
+            if oar_bloat_rotated and manager_runtime is None:
                 confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
                 if not confirmed or not _fresh_oar_thread(session, confirmed):
                     raise CodexChatAgentError("Expected a fresh provider thread.", error_code="resume_failed", gate=None)

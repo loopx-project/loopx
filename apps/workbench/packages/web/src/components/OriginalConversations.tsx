@@ -4,7 +4,7 @@ import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Api, type ObservedHostSubagent } from '../api';
+import { Api } from '../api';
 import { formatDateTime, t } from '../i18n';
 import {
   OriginalConversationReadError,
@@ -71,11 +71,12 @@ import { cadenceLabel } from './AgentHandoffDialog';
 import { clockLabel, splitNotes, splitUserQuote } from '../timeline';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
-import { StewardWorkSteps, type ManagedSubagentStepContext } from './StewardWorkSteps';
+import { ManagedSubagentsNotice, StewardWorkSteps, type ManagedSubagentStepContext } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import { TurnGitChangesCard, type OpenGitRequest } from './TurnGitChangesCard';
 import type { DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
 import { isAsyncSubagentManagedSession, isSubagentSpawnStep } from '../loopx/managed-subagents';
+import { useManagedSubagentRead } from '../loopx/use-goal-subagents';
 
 export const ORIGINAL_POLL_BASE_MS = 10_000;
 export const ORIGINAL_POLL_MAX_MS = 60_000;
@@ -713,16 +714,6 @@ function AgentConversations({
   const onSubagentStepDetected = useCallback(() => {
     if (subagentSessionId) setStoredSubagentSession(subagentSessionId);
   }, [subagentSessionId]);
-  const [observedSubagentsState, setObservedSubagentsState] = useState<{ api: Api; sessionId: string; rows: ObservedHostSubagent[] } | null>(null);
-  const managedSubagentRows = useMemo(
-    () => (subagentApi && subagentSessionId
-      && observedSubagentsState?.api === subagentApi
-      && observedSubagentsState.sessionId === subagentSessionId
-      ? observedSubagentsState.rows
-      : undefined),
-    [subagentApi, subagentSessionId, observedSubagentsState],
-  );
-  const lastAnyRunningRef = useRef(false);
   const shouldObserveSubagents = Boolean(
     active
     && subagentApi
@@ -731,58 +722,20 @@ function AgentConversations({
     && isAsyncManaged
     && (Boolean(activeTurnId) || hasLiveSubagentStep || storedSubagentDetected),
   );
-  useEffect(() => {
-    if (!shouldObserveSubagents || !subagentApi || !subagentSessionId) {
-      lastAnyRunningRef.current = false;
-      return;
-    }
-    const owner = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let pending = false;
-    let failures = 0;
-    const poll = async () => {
-      if (owner.signal.aborted || pending) return;
-      if (typeof document !== 'undefined' && document.hidden) return;
-      clearTimeout(timer);
-      pending = true;
-      let anyRunning = lastAnyRunningRef.current;
-      try {
-        const result = await subagentApi.managedSessionSubagents([subagentSessionId], owner.signal);
-        if (owner.signal.aborted) return;
-        const rows = result.bySession[subagentSessionId] ?? [];
-        failures = 0;
-        anyRunning = rows.some(row => row.status === 'running');
-        lastAnyRunningRef.current = anyRunning;
-        setObservedSubagentsState({ api: subagentApi, sessionId: subagentSessionId, rows });
-      } catch {
-        // Keep last honest observation; transient failures retry with capped backoff instead of stopping live polling.
-        failures += 1;
-      } finally {
-        pending = false;
-      }
-      if (owner.signal.aborted) return;
-      if (activeTurnRef.current || anyRunning) {
-        const delayMs = failures === 0 ? 4_000 : failures === 1 ? 8_000 : 15_000;
-        timer = setTimeout(() => { void poll(); }, delayMs);
-      }
-    };
-    const onVisible = () => {
-      if (!owner.signal.aborted && typeof document !== 'undefined' && !document.hidden) {
-        void poll();
-      }
-    };
-    void poll();
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisible);
-    }
-    return () => {
-      clearTimeout(timer);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisible);
-      }
-      owner.abort();
-    };
-  }, [shouldObserveSubagents, subagentApi, subagentSessionId, activeTurnId, hasLiveSubagentStep, storedSubagentDetected]);
+  const subagentIds = useMemo(
+    () => (subagentSessionId ? [subagentSessionId] : []),
+    [subagentSessionId],
+  );
+  const managedSubagentsState = useManagedSubagentRead(
+    subagentApi,
+    subagentIds,
+    Boolean(activeTurnId),
+    shouldObserveSubagents,
+    4_000,
+  );
+  const managedSubagentRows = subagentSessionId
+    ? managedSubagentsState.data?.bySession[subagentSessionId]
+    : undefined;
   const subagentContext = useMemo<ManagedSubagentStepContext | undefined>(() => {
     if (!subagentSessionId || !isAsyncManaged) return undefined;
     return {
@@ -1856,6 +1809,13 @@ function AgentConversations({
       ? <p role="status" className="goal-empty">{t('loopx.original.stoppedDirectory')}</p>
       : <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
     {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
+    {shouldObserveSubagents && (managedSubagentsState.status === 'error' || managedSubagentsState.status === 'incomplete') && (
+      <ManagedSubagentsNotice
+        status={managedSubagentsState.status}
+        exhausted={managedSubagentsState.exhausted}
+        onRetry={managedSubagentsState.retry}
+      />
+    )}
     {launchError && view.kind !== 'history' && <p role="alert" className="goal-failure">{launchError}</p>}
     {view.kind === 'list' && (view.rows.length ? <ul className="goal-files-list">{view.rows.map(row =>
       <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>

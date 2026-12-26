@@ -23,20 +23,6 @@ TERMINAL_CACHE_MAX_ROWS = 4096
 TERMINAL_CACHE_MAX_ENCODED_BYTES = 2 * 1024 * 1024
 
 
-def _preserve_native_preparation(turn: dict[str, Any]) -> bool:
-    """Unstarted native failures need their original event sequence for recovery."""
-    if turn.get("delta_count"):
-        return False
-    req = turn.get("loopx_request")
-    if (turn.get("status") == "failed" and turn.get("origin") == "native_loopx"
-            and turn.get("response") is None and not turn.get("upstream_turn_id")
-            and isinstance(req, dict) and req.get("work_kind") == "monitor"):
-        return True
-    native = turn["response"].get("native_loopx") if isinstance(turn.get("response"), dict) else None
-    return (isinstance(native, dict) and native.get("ok") is False
-            and (not turn.get("upstream_turn_id") or native.get("error_code") == "input_too_large"))
-
-
 def _compacted_rows(rows: EventRows, replay_only: set[str], terminal: set[str]) -> EventRows:
     raw = chat_store_transact(
         Path("."), "event.compact_rows",

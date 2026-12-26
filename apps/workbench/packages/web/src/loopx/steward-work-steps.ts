@@ -418,7 +418,7 @@ function formatToolStep(
     const fallback = t('loopx.workSteps.untitled');
     return { title: fallback, groupKey: `tool:${fallback}`, mergeable: true, activityKind: 'tool' };
   }
-  if (opts?.keepSubagentStepsSeparate && isSubagentSpawnTool(toolName)) {
+  if (opts?.keepSubagentStepsSeparate && isSubagentSpawnTool(rawTitle)) {
     return {
       title: t('loopx.workSteps.actionToolCall', toolName),
       groupKey: `subagent:${toolName.toLowerCase()}`,

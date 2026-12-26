@@ -138,18 +138,21 @@ def _reviewed_targets(store: Any, controller: Any, actor: dict[str, Any],
 
 def reviewed_after_wait(
     store: Any, controller: Any, actor: dict[str, Any], index: ManagedHistory | None,
-    turn: Mapping[str, Any], todo: str,
+    turn: Mapping[str, Any], todo: str, *, following: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Only consult the latest review. Never scan past a superseding plan."""
+    """Use only the latest review in this gap. Never borrow authority from a later slot."""
     if not index or not index.replans:
         return False
-    review = index.replans[-1]
     try:
+        end = parse_timestamp(following["created_at"]) if following is not None else None
+        if following is not None and not end:
+            return False
+        review = next((r for r in reversed(index.replans) if not end or r["start"] < end), None)
         ended = parse_timestamp(turn.get("completed_at"))
-        if not ended or review["start"] <= ended:
+        if not review or not ended or review["start"] <= ended:
             return False
         plan = _reviewed_targets(store, controller, actor, review, todo)
-        return plan is not None and todo in plan[0]
+        return plan is not None and todo in plan[0] and (not end or plan[1] < end)
     except (KeyError, OSError, RuntimeError, ValueError, TypeError):
         return False
 

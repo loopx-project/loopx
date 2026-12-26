@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { registerHooks } from 'node:module';
 import * as React from 'react';
 import { createElement } from 'react';
@@ -8,13 +8,18 @@ import type { Api, ObservedHostSubagent, SubagentHistoryResponse } from '../src/
 import type { DispatchedAgentEntry } from '../src/loopx/goal-dispatch-activity.js';
 import {
   buildManagedSubagentEntries,
+  hostSubagentDedupeKey,
   isAsyncSubagentManagedSession,
   isSubagentSpawnStep,
+  managedSubagentRetryDelayMs,
   matchSubagentSteps,
+  MAX_MANAGED_SUBAGENT_RETRIES,
+  mergeHostSubagentsByGoal,
   parseSubagentStepDetail,
   resolveInlineSubagentStatus,
   stepToolName,
 } from '../src/loopx/managed-subagents.js';
+import { useManagedSessionSubagents } from '../src/loopx/use-goal-subagents.js';
 import type { ManagerWorkStep } from '../src/loopx/manager-steps.js';
 import { groupStewardWorkSteps } from '../src/loopx/steward-work-steps.js';
 
@@ -27,7 +32,7 @@ registerHooks({
   },
 });
 
-const { StewardWorkSteps } = await import('../src/components/StewardWorkSteps.js');
+const { ManagedSubagentsNotice, StewardWorkSteps } = await import('../src/components/StewardWorkSteps.js');
 const { SubagentPeek } = await import('../src/components/SubagentPeek.js');
 
 const goalId = 'goal-managed-agy-ui';
@@ -168,9 +173,13 @@ test('isSubagentSpawnStep and stepToolName normalize namespaced tool names', () 
   assert.equal(stepToolName('default_api:invoke_subagent'), 'invoke_subagent');
   assert.equal(stepToolName('ns/spawn_agent'), 'spawn_agent');
   assert.equal(stepToolName('agy · default_api:spawnAgent'), 'spawnAgent');
+  assert.equal(stepToolName('agy · invoke_subagent'), 'invoke_subagent');
+  assert.equal(stepToolName('ns/ctx · invoke_subagent'), 'invoke_subagent');
   assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'default_api:invoke_subagent' }), true);
   assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'ns/spawn_agent' }), true);
   assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'ns/default_api:spawnAgent' }), true);
+  assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'agy · invoke_subagent' }), true);
+  assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'invoke_subagent · status' }), false);
   assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'default_api:read_file' }), false);
 });
 
@@ -202,6 +211,13 @@ test('groupStewardWorkSteps keeps consecutive invoke_subagent calls merged by de
   assert.equal(groupStewardWorkSteps(steps, false, undefined, { keepSubagentStepsSeparate: false }).length, 1);
   // Inline subagent card context keeps consecutive spawn steps unmerged.
   assert.equal(groupStewardWorkSteps(steps, false, undefined, { keepSubagentStepsSeparate: true }).length, 2);
+  // Trailing-separator titles (e.g. "invoke_subagent/") match isSubagentSpawnStep === false and stay mergeable.
+  const trailingSep: ManagerWorkStep[] = [
+    { id: 't1', kind: 'tool', state: 'completed', title: 'invoke_subagent/' },
+    { id: 't2', kind: 'tool', state: 'completed', title: 'invoke_subagent/' },
+  ];
+  assert.equal(isSubagentSpawnStep(trailingSep[0]!), false);
+  assert.equal(groupStewardWorkSteps(trailingSep, false, undefined, { keepSubagentStepsSeparate: true }).length, 1);
 });
 
 test('buildManagedSubagentEntries groups observed rows by goalId with managed_session target', () => {
@@ -361,5 +377,215 @@ test('SubagentPeek uses managedSessionSubagentHistory when target.source === man
   assert.equal(threadCalls, 0);
   const renderedText = textOf(view.toJSON());
   assert.ok(renderedText.includes('All checks passed.'));
+  await act(async () => { view.unmount(); });
+}));
+
+test('mergeHostSubagentsByGoal deduplicates using conversationId, callId/agentId, and id fallbacks', () => {
+  const base = (overrides: Partial<DispatchedAgentEntry>): DispatchedAgentEntry => ({
+    id: 'entry-default',
+    goalId,
+    agentId: '',
+    displayName: 'Worker',
+    role: 'Worker',
+    hostSurface: null,
+    source: 'host_subagent',
+    state: 'running',
+    active: true,
+    live: true,
+    summary: null,
+    updatedAt: null,
+    conversationId: null,
+    requestId: null,
+    target: { kind: 'host_subagent', threadId: 't1', conversationId: null },
+    ...overrides,
+  });
+
+  assert.equal(hostSubagentDedupeKey(base({ conversationId: childA, agentId: 'call-1', id: 'id-1' })), `conv:${childA}`);
+  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, agentId: 'call-1', id: 'id-1' })), 'call:t1:call-1');
+  // Empty callId string must fall through to agentId (not stop at "").
+  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, callId: '   ', agentId: 'call-fallback', id: 'id-1' } as Partial<DispatchedAgentEntry>)), 'call:t1:call-fallback');
+  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, agentId: '', id: '  id-1  ' })), 'id:t1:id-1');
+
+  const threadMap = new Map<string, DispatchedAgentEntry[]>([
+    [goalId, [
+      base({ id: 'thread-conv', conversationId: childA, agentId: 'call-conv-thread', parentSessionId: 'sess-1' }),
+      base({ id: 'thread-call', conversationId: null, agentId: 'agy-step-1-0', parentSessionId: 'sess-1' }),
+      base({ id: 'thread-upgrade', conversationId: null, agentId: 'call-upgrade', parentSessionId: 'sess-2' }),
+      base({ id: 'thread-empty-1', conversationId: null, agentId: '', parentSessionId: 'sess-1' }),
+    ]],
+  ]);
+  const managedMap = new Map<string, DispatchedAgentEntry[]>([
+    [goalId, [
+      base({ id: 'managed-conv-dup', conversationId: childA, agentId: 'call-conv-managed', parentSessionId: 'sess-1' }),
+      // Same callId in same parentSessionId dedupes.
+      base({ id: 'managed-call-dup', conversationId: null, agentId: 'agy-step-1-0', parentSessionId: 'sess-1' }),
+      // Same callId in a DIFFERENT parentSessionId MUST NOT collide.
+      base({ id: 'managed-call-other-session', conversationId: null, agentId: 'agy-step-1-0', parentSessionId: 'sess-other' }),
+      // Cross-representation: same parent + callId now carrying conversationId upgrades and dedupes.
+      base({ id: 'managed-upgrade-conv', conversationId: childB, agentId: 'call-upgrade', parentSessionId: 'sess-2' }),
+      base({ id: 'thread-empty-1', conversationId: null, agentId: '', parentSessionId: 'sess-1' }),
+      base({ id: 'managed-empty-distinct', conversationId: null, agentId: '', parentSessionId: 'sess-1' }),
+      // Identical empty-agent id in a different parent session must not collide.
+      base({ id: 'thread-empty-1', conversationId: null, agentId: '', parentSessionId: 'sess-other' }),
+    ]],
+  ]);
+
+  const merged = mergeHostSubagentsByGoal(threadMap, managedMap).get(goalId) ?? [];
+  assert.deepEqual(
+    merged.map(row => [row.id, row.parentSessionId ?? null, row.conversationId]),
+    [
+      ['thread-conv', 'sess-1', childA],
+      ['thread-call', 'sess-1', null],
+      ['managed-upgrade-conv', 'sess-2', childB],
+      ['thread-empty-1', 'sess-1', null],
+      ['managed-call-other-session', 'sess-other', null],
+      ['managed-empty-distinct', 'sess-1', null],
+      ['thread-empty-1', 'sess-other', null],
+    ],
+  );
+
+  // Multi-receiver Codex spawns sharing callId with distinct conversationIds MUST both survive.
+  const multiReceiver = mergeHostSubagentsByGoal(
+    new Map([[goalId, [
+      base({ id: 'multi-1', conversationId: childA, agentId: 'call-multi', parentSessionId: 'sess-m' }),
+    ]]]),
+    new Map([[goalId, [
+      base({ id: 'multi-2', conversationId: childB, agentId: 'call-multi', parentSessionId: 'sess-m' }),
+      // conv:-first followed by call:-only-second dedupes cleanly, keeping conv:.
+      base({ id: 'multi-call-only', conversationId: null, agentId: 'call-multi', parentSessionId: 'sess-m' }),
+    ]]]),
+  ).get(goalId) ?? [];
+  assert.deepEqual(
+    multiReceiver.map(row => [row.id, row.conversationId]),
+    [
+      ['multi-1', childA],
+      ['multi-2', childB],
+    ],
+  );
+});
+
+test('useManagedSessionSubagents retries settled sessions with bounded backoff on errors and incomplete scans', async (ctx: TestContext) => {
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevDoc = globalThis.document;
+  Object.assign(globalThis, { document: Object.assign(new EventTarget(), { hidden: false }) });
+  ctx.after(() => {
+    if (prevDoc) globalThis.document = prevDoc;
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+
+  assert.equal(managedSubagentRetryDelayMs(1), 3_000);
+  assert.equal(managedSubagentRetryDelayMs(2), 6_000);
+  assert.equal(managedSubagentRetryDelayMs(3), 12_000);
+  assert.equal(managedSubagentRetryDelayMs(4), 24_000);
+  assert.equal(managedSubagentRetryDelayMs(5), 30_000);
+
+  let mode: 'fail' | 'incomplete' | 'ok' = 'fail';
+  let calls = 0;
+  const mockApi = {
+    demo: false,
+    managedSessionSubagents: async () => {
+      calls++;
+      if (mode === 'fail') throw new Error('503 unavailable');
+      if (mode === 'incomplete') {
+        return {
+          bySession: { [sessionId]: [{ callId: 'c1', conversationId: childA, role: 'Partial Worker', status: 'completed' as const }] },
+          observedSessionIds: [sessionId],
+          sessionMeta: { [sessionId]: { goalId, managedAgentId: 'agy-cli' } },
+          complete: false,
+        };
+      }
+      return {
+        bySession: { [sessionId]: [{ callId: 'c1', conversationId: childA, role: 'Recovered Worker', status: 'completed' as const }] },
+        observedSessionIds: [sessionId],
+        sessionMeta: { [sessionId]: { goalId, managedAgentId: 'agy-cli' } },
+        complete: true,
+      };
+    },
+  } as unknown as Api;
+
+  let latest!: ReturnType<typeof useManagedSessionSubagents>;
+  const sessions = [{ sessionId, goalId, agentId: 'agy-cli', instance: null, updatedAt: null, activeTurnId: null }];
+  function Harness() {
+    latest = useManagedSessionSubagents(mockApi, sessions);
+    return null;
+  }
+
+  let view!: ReactTestRenderer;
+  await act(async () => { view = TestRenderer.create(createElement(Harness)); });
+  assert.equal(calls, 1);
+  assert.equal(latest.status, 'error');
+  assert.equal(latest.exhausted, false);
+
+  // Settled session MUST retry with exponential backoff (3s -> 6s -> 12s).
+  await act(async () => { ctx.mock.timers.tick(2_999); });
+  assert.equal(calls, 1);
+  await act(async () => { ctx.mock.timers.tick(1); });
+  assert.equal(calls, 2);
+  assert.equal(latest.exhausted, false);
+
+  await act(async () => { ctx.mock.timers.tick(5_999); });
+  assert.equal(calls, 2);
+  await act(async () => { ctx.mock.timers.tick(1); });
+  assert.equal(calls, 3);
+  assert.equal(latest.exhausted, false);
+
+  await act(async () => { ctx.mock.timers.tick(11_999); });
+  assert.equal(calls, 3);
+  await act(async () => { ctx.mock.timers.tick(1); });
+  assert.equal(calls, MAX_MANAGED_SUBAGENT_RETRIES);
+  assert.equal(latest.status, 'error');
+  assert.equal(latest.exhausted, true);
+
+  // Auto-retries stop once exhausted on a settled session.
+  await act(async () => { ctx.mock.timers.tick(60_000); });
+  assert.equal(calls, MAX_MANAGED_SUBAGENT_RETRIES);
+
+  // Manual retry resets backoff and handles incomplete scan honestly (preserves partial rows & retries).
+  mode = 'incomplete';
+  await act(async () => { latest.retry(); });
+  assert.equal(calls, 5);
+  assert.equal(latest.status, 'incomplete');
+  assert.equal(latest.exhausted, false);
+  assert.equal(latest.data?.bySession[sessionId]?.[0]?.role, 'Partial Worker');
+
+  // Next scheduled retry on incomplete settled session recovers cleanly.
+  mode = 'ok';
+  await act(async () => { ctx.mock.timers.tick(3_000); });
+  assert.equal(calls, 6);
+  assert.equal(latest.status, 'ok');
+  assert.equal(latest.exhausted, false);
+  assert.equal(latest.data?.bySession[sessionId]?.[0]?.role, 'Recovered Worker');
+
+  await act(async () => { view.unmount(); });
+});
+
+test('ManagedSubagentsNotice renders honest status copy and triggers retry', withDomEnv(async () => {
+  let retried = 0;
+  let view!: ReactTestRenderer;
+  await act(async () => {
+    view = TestRenderer.create(createElement(ManagedSubagentsNotice, {
+      status: 'error',
+      exhausted: true,
+      onRetry: () => { retried++; },
+    }));
+  });
+  const notice = view.root.find(node => node.type === 'div' && node.props['data-managed-subagents-notice'] === 'true');
+  assert.equal(notice.props.role, 'alert');
+  assert.equal(notice.props['data-subagents-notice-status'], 'error');
+  assert.equal(notice.props['data-subagents-notice-exhausted'], 'true');
+  const retryBtn = notice.find(node => node.type === 'button');
+  await act(async () => { retryBtn.props.onClick(); });
+  assert.equal(retried, 1);
+
+  await act(async () => {
+    view.update(createElement(ManagedSubagentsNotice, {
+      status: 'incomplete',
+      exhausted: false,
+      onRetry: () => { retried++; },
+    }));
+  });
+  const incomplete = view.root.find(node => node.type === 'div' && node.props['data-managed-subagents-notice'] === 'true');
+  assert.equal(incomplete.props.role, 'status');
+  assert.equal(incomplete.props['data-subagents-notice-status'], 'incomplete');
   await act(async () => { view.unmount(); });
 }));

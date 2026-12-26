@@ -106,7 +106,7 @@ function progressHistory(params: JsonObject): JsonObject {
     const interrupted = !has(run, "receipt");
     const blockedNoSpend = (run.result_kind === "replan_required" || run.result_kind === "validated_progress")
       && run.quota_slot_spend_count === 0;
-    if (interrupted || blockedNoSpend || run.result_kind === "validation_failed") {
+    if (interrupted || blockedNoSpend || run.result_kind === "validation_failed" || run.result_kind === "host_failure") {
       // One fresh reconciliation per rejection streak. A second malformed
       // response without intervening work must not fund an endless chain.
       if (run.result_kind === "validation_failed" && index > 0)
@@ -944,7 +944,9 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
 // A recovered writeback must still explain the original interrupted invocation.
 function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
-  if (run.result_kind === "validation_failed") {
+  const reviewed = run.result_kind === "host_failure" && proof.automatic === true && proof.reviewed_todo === todo
+    && object(run.host_failure).kind === "unknown" && run.error_code == null;
+  if (run.result_kind === "validation_failed" || reviewed) {
     const binding = unspentBinding(run, proof);
     return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
       && binding?.binding_kind === "todo" && binding.todo_id === todo
@@ -976,12 +978,12 @@ function isSelectionFailureCandidate(result: JsonObject): boolean {
 // The work host may already have acted. Only a fresh bound Turn can inspect
 // that work. Neither the original selection nor its rejected reply is replayed.
 function selectedUnspentFailure(result: JsonObject, proof: JsonObject): boolean {
-  return stoppedBeforeWriteback(result, proof) && unspentWorkerFailure(result, proof);
+  return isSelectionFailureCandidate(result) && stoppedBeforeWriteback(result, proof) && unspentWorkerFailure(result, proof);
 }
 
 function unspentWorkerFailure(result: JsonObject, proof: JsonObject): boolean {
   const host = object(result.host), failure = object(result.host_failure);
-  if (!isSelectionFailureCandidate(result) || proof.journal_host !== host.kind || !text(host.kind)
+  if (proof.journal_host !== host.kind || !text(host.kind)
       || host.executable !== "built-in" || !unspentFirstFailure(result, proof)) return false;
   if (result.result_kind === "validation_failed") {
     return result.error_code == null && !has(result, "host_failure")

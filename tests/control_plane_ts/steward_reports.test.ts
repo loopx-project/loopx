@@ -23,6 +23,12 @@ test("an executor handoff keeps the same registered conversation and requires th
       if_session_updated_at: session.updated_at};
     const request = {...input, session, handoff};
     assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
+    // An idle receiver needs a registered directory, even before the first delivery.
+    const {managed_worktree, managed_worktree_registration, ...idle} = session;
+    assert.deepEqual(admitManagedSessionIdentity({...request, session: idle}), {...identity, executor: to});
+    for (const partial of [{managed_worktree}, {managed_worktree_registration}, {managed_worktree_source: "a".repeat(64)}]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, session: {...idle, ...partial}}));
+    }
     if (to === "codex") {
       assert.deepEqual(
         admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "read_only", confirm_unrestricted: false}}),

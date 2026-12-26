@@ -16,15 +16,16 @@ from tests.test_native_steward_private import finish, steward as steward
 from tests.test_native_steward_turn_host import cli
 
 
-def _source(steward, tmp_path, monkeypatch, provider):
+def _source(steward, tmp_path, monkeypatch, provider, *, delivery=True):
     service, row, agent, todo, _, _ = _peer_checkout(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid = row["session_id"]
-    cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
-        "--priority", "P0", "--task-class", "advancement_task", "--text", "Verify the independent workspace.",
-        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
-        "--execute")
-    service.prepare_continuation(sid, agent_id=agent)
+    if delivery:
+        cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+            "--priority", "P0", "--task-class", "advancement_task", "--text", "Verify the independent workspace.",
+            "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
+            "--execute")
+        service.prepare_continuation(sid, agent_id=agent)
     _install_fake_cli(tmp_path, "agy", monkeypatch)
     client = _FakeOarClient()
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: client)
@@ -52,6 +53,40 @@ def _source(steward, tmp_path, monkeypatch, provider):
         result, = responses
         return result
     return sid, client, post, service, todo
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    sid, client, post, service, _ = _source(steward, tmp_path, monkeypatch, provider, delivery=False)
+    before = store.load_session(sid)
+    history = store.messages(sid)
+    assert not before.get("managed_worktree")
+    assert post(if_session_updated_at="stale")[0] == 409
+    assert post(confirm_unrestricted=False)[0] == 409
+    assert not client.opens
+    status, result = post()
+    assert status == 200, result
+    saved = store.load_session(sid)
+    assert saved["managed_agent_id"] == before["managed_agent_id"]
+    assert saved["upstream_context_history"][-1]["thread_id"] == before["upstream_thread_id"]
+    assert saved["upstream_thread_id"] != before["upstream_thread_id"]
+    assert client.opens[0]["cwd"] == saved["managed_workspace_path"] == before["managed_workspace_path"]
+    assert not client.prompts and store.messages(sid) == history
+    assert not saved.get("managed_worktree") and not saved.get("continue_goal")
+    assert not (runtime.codex_home / "worktrees").exists()
+
+    agent = saved["managed_agent_id"]
+    cli(runtime, "todo", "add", "--goal-id", saved["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--text", "Update the repository.",
+        "--action-kind", "implement", "--task-domain", "code", "--execute")
+    service.prepare_continuation(sid, agent_id=agent)
+    prepared = store.load_session(sid)
+    checkout = observed_worktree(store, prepared)
+    assert checkout and checkout != Path(saved["managed_workspace_path"])
+    assert (checkout / "managed-source.txt").read_text() == "ready"
+    assert prepared["upstream_thread_id"] == saved["upstream_thread_id"]
+    assert not client.prompts and store.messages(sid) == history
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1083,6 +1118,7 @@ def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_me
     ("not_listed", "current-output"),
     ("not_listed", "completed"),
     ("other_cwd", "empty"),
+    (None, "completed"),
     ("cwd_unreported", "empty"),
     ("listing_unavailable", "empty"),
 ])

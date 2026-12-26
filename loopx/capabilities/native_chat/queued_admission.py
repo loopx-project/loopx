@@ -292,13 +292,36 @@ def record_steering_delivery(
         payload["landed"] = landed
     if delivery_mode is not None:
         payload["delivery_mode"] = delivery_mode
-    if queued_turn_id is None:
-        message_id = steering_message_id(ingress_id)
+    from ...control_plane.effect_runtime import effect_runtime_result
+
+    message_id = steering_message_id(ingress_id)
+    existing_headers: list[dict[str, object]] = []
+    if queued_turn_id is not None:
+        payload["queued_turn_id"] = queued_turn_id
+        existing_headers = [
+            {
+                "turn_id": row.get("turn_id"),
+                "role": row.get("role"),
+                "message_id": row.get("message_id"),
+            }
+            for row in store.messages(session_id, strict=True)
+            if row.get("turn_id") == queued_turn_id
+        ]
+    transcript_plan = effect_runtime_result(
+        "chat.queue.steer_transcript",
+        {
+            "queued_turn_id": queued_turn_id,
+            "steering_message_id": message_id,
+            "messages": existing_headers,
+        },
+    )
+    if not isinstance(transcript_plan, Mapping):
+        raise ValueError("chat queue steer transcript result must be an object")
+    if transcript_plan.get("include_message_id") is True:
         payload["message_id"] = message_id
+    if transcript_plan.get("append_message") is True:
         store.append_message(session_id, role="user", text=message, turn_id=turn_id, origin=origin,
                              message_id=message_id, attachments=attachments)
-    else:
-        payload["queued_turn_id"] = queued_turn_id
     if not any(event.get("kind") == "turn.steered" and event.get("payload") == payload
                for event in store.events_after(session_id, turn_id, None)):
         store.append_event(session_id, turn_id, kind="turn.steered", payload=payload)
@@ -416,8 +439,8 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
     }
     landed: str | None = None
     delivery_mode: str | None = None
-    try:
-        with effect_runtime_request_scope():
+    with effect_runtime_request_scope():
+        try:
             decision = effect_runtime_result("chat.queue.steering_readback", facts)
             if decision["action"] == "confirmed":
                 fresh = controller.store.load_session(session_id)
@@ -480,12 +503,12 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
                     return None
             else:
                 return None
-    except (OSError, RuntimeError, ValueError, KeyError):
-        return None
-    record_steering_delivery(controller.store, session_id=session["session_id"],
-        turn_id=turn["turn_id"], ingress_id=receipt["client_ingress_id"], message=receipt["message"],
-        queued_turn_id=capture.get("queued_turn_id"), origin=capture.get("origin"),
-        landed=landed, delivery_mode=delivery_mode, attachments=attachments)
+        except (OSError, RuntimeError, ValueError, KeyError):
+            return None
+        record_steering_delivery(controller.store, session_id=session["session_id"],
+            turn_id=turn["turn_id"], ingress_id=receipt["client_ingress_id"], message=receipt["message"],
+            queued_turn_id=capture.get("queued_turn_id"), origin=capture.get("origin"),
+            landed=landed, delivery_mode=delivery_mode, attachments=attachments)
     return turn
 
 
