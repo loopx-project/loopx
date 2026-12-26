@@ -75,17 +75,35 @@ METADATA_READER_FUNCTIONS = {
 }
 
 
+def _is_named_or_lazy_call(node: ast.AST, target: str) -> bool:
+    """Return True for direct or lazy-wrapper calls to ``target``."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == target:
+        return True
+    if isinstance(func, ast.Attribute) and func.attr == target:
+        return True
+    if isinstance(func, ast.Call) and isinstance(func.func, ast.Name):
+        # Detect lazy import wrappers such as ``_lazy(target)(...)``,
+        # ``_resolve(target)(...)``, and ``getattr(mod, target)(...)``.
+        if func.func.id in {"_lazy", "_resolve"} and func.args:
+            first = func.args[0]
+            if isinstance(first, ast.Constant) and first.value == target:
+                return True
+        if func.func.id == "getattr" and len(func.args) >= 2:
+            attr = func.args[1]
+            if isinstance(attr, ast.Constant) and attr.value == target:
+                return True
+    return False
+
+
 def _assert_direct_loader_functions(tree: ast.Module, expected: set[str]) -> None:
     loader_functions = {
         node.name
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
-        and any(
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "load_project_registry"
-            for call in ast.walk(node)
-        )
+        and any(_is_named_or_lazy_call(call, "load_project_registry") for call in ast.walk(node))
     }
     assert loader_functions == expected
 
@@ -122,12 +140,7 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
         if source.isascii() and "load_project_registry" not in source:
             continue
         tree = parse_python_cached(path)
-        if any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "load_project_registry"
-            for node in ast.walk(tree)
-        ):
+        if any(_is_named_or_lazy_call(node, "load_project_registry") for node in ast.walk(tree)):
             callers.add(path.relative_to(REPO_ROOT).as_posix())
 
     assert callers == DIRECT_LOADER_ALLOWLIST
@@ -184,8 +197,11 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
         if relative == "loopx/control_plane/goals/source_session_recreation.py":
             _assert_recreation_reader_is_location_only(tree)
     for relative in callers - source_session_owners - metadata_readers.keys():
-        source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        assert "require_runtime_compatible_project_registry(" in source, relative
+        tree = parse_python_cached(REPO_ROOT / relative)
+        assert any(
+            _is_named_or_lazy_call(node, "require_runtime_compatible_project_registry")
+            for node in ast.walk(tree)
+        ), relative
     attached_owner = (REPO_ROOT / "loopx/attached_session.py").read_text(
         encoding="utf-8"
     )
@@ -199,6 +215,24 @@ def test_metadata_exception_rejects_another_direct_loader(relative: str) -> None
     tree = ast.parse(source + "\n\ndef execute_goal(registry_path):\n    return load_project_registry(registry_path)\n")
     with pytest.raises(AssertionError):
         _assert_direct_loader_functions(tree, METADATA_READER_FUNCTIONS[relative])
+
+
+@pytest.mark.parametrize(
+    "call_expr",
+    [
+        '_lazy("load_project_registry")(registry_path)',
+        '_resolve("load_project_registry")(registry_path)',
+        'getattr(mod, "load_project_registry")(registry_path)',
+    ],
+)
+def test_metadata_exception_rejects_lazy_loader_bypass(call_expr: str) -> None:
+    relative = "loopx/presentation/request_control_api.py"
+    source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+    tree = ast.parse(
+        source + f"\n\ndef execute_goal(registry_path):\n    return {call_expr}\n"
+    )
+    with pytest.raises(AssertionError):
+        _assert_direct_loader_functions(tree, {"_request_control_source"})
 
 
 @pytest.mark.parametrize("reader_name", ["_canonical_runtime_root", "_canonical_writer_guard_path"])
