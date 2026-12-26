@@ -621,3 +621,38 @@ def test_event_compaction_preserves_unstarted_failed_monitor_turn_phases() -> No
     assert _preserve_native_preparation({**failed_monitor, "delta_count": 1}) is False
     assert _preserve_native_preparation({**failed_monitor, "upstream_turn_id": "up-1"}) is False
     assert _preserve_native_preparation({**failed_monitor, "loopx_request": {"work_kind": "native_turn"}}) is False
+
+
+def test_ts_effect_lock_blocks_python_execution_and_recovery(tmp_path: Path) -> None:
+    """A live TS `.ts-effect.lock` must block Python `_run_turn` and `recover_exited_turn`."""
+    from types import SimpleNamespace
+
+    from loopx.file_lock import LockAcquisitionPolicy, exclusive_mutation_file_lock
+
+    store = ChatSessionStore(tmp_path)
+    sid, tid = session_and_turn(store)
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    lock_path = store.turn_execution_lock_path(sid, tid)
+    try:
+        with exclusive_mutation_file_lock(
+            lock_path,
+            policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+            timeout_seconds=0.0,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ):
+            before = store.load_turn(sid, tid)
+            assert before is not None and before["status"] == "queued"
+            # Both execution and recovery must yield immediately without mutating turn state.
+            runtime._run_turn(
+                session_id=sid,
+                turn_id=tid,
+                message="blocked by ts lock",
+                attachments=[],
+                adapter=SimpleNamespace(healthcheck=lambda: True),  # type: ignore[arg-type]
+            )
+            runtime.recover_exited_turn(sid, tid)
+            after = store.load_turn(sid, tid)
+            assert after is not None and after["status"] == "queued"
+    finally:
+        runtime.close()

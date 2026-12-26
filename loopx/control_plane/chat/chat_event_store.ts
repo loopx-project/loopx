@@ -15,6 +15,7 @@ import {
   assertContainedNonSymlink,
   atomicWriteChatJson,
   chatStorePaths,
+  collectOutputNumberTokens,
   eventPath,
   fileRevisionToJson,
   formatFileRevision,
@@ -589,4 +590,215 @@ export async function compactRowsHandler(params: JsonObject): Promise<JsonObject
     ? new Set(params.terminal.map(String))
     : TERMINAL_EVENT_KINDS;
   return { rows: compactedEventRows(rows, replayOnly, terminal) };
+}
+
+function stripAppendId(row: JsonObject): JsonObject {
+  if (!Object.hasOwn(row, "_append_id")) return row;
+  const copy: JsonObject = { ...row };
+  delete copy._append_id;
+  return copy;
+}
+
+function rowSequenceBigInt(row: JsonObject, numbers?: WeakMap<object, Map<string, string>>): bigint {
+  const token = numbers?.get(row)?.get("sequence");
+  if (token !== undefined && /^[+-]?\d+$/.test(token)) {
+    return BigInt(token);
+  }
+  const seq = Number(row.sequence ?? 0);
+  return Number.isFinite(seq) ? BigInt(Math.trunc(seq)) : 0n;
+}
+
+function parseAfterSequence(afterEventId: string | number | null | undefined): bigint {
+  if (afterEventId === null || afterEventId === undefined) return 0n;
+  if (typeof afterEventId === "number") {
+    return Number.isFinite(afterEventId) ? BigInt(Math.trunc(afterEventId)) : 0n;
+  }
+  const text = String(afterEventId).trim();
+  if (!/^[+-]?\d+$/.test(text)) return 0n;
+  try {
+    return BigInt(text);
+  } catch {
+    return 0n;
+  }
+}
+
+/**
+ * Read the event suffix strictly after ``afterEventId``.
+ *
+ * Matches ``loopx/chat/event_cache.py:events_after`` 1:1, including compacted
+ * terminal replay recovery when ``awaitingTerminal`` is true or the cursor is
+ * beyond the last compacted sequence.
+ */
+export async function eventsAfter(
+  paths: ChatStorePaths,
+  sessionId: string,
+  turnId: string,
+  afterEventId: string | number | null | undefined,
+  options: {
+    terminalKind?: string | null;
+    awaitingTerminal?: boolean;
+    heldLocks?: readonly unknown[];
+  } = {},
+): Promise<JsonObject[]> {
+  const { events } = await eventsAfterWithNumbers(
+    paths,
+    sessionId,
+    turnId,
+    afterEventId,
+    options,
+  );
+  return events;
+}
+
+async function eventsAfterWithNumbers(
+  paths: ChatStorePaths,
+  sessionId: string,
+  turnId: string,
+  afterEventId: string | number | null | undefined,
+  options: {
+    terminalKind?: string | null;
+    awaitingTerminal?: boolean;
+    heldLocks?: readonly unknown[];
+  } = {},
+): Promise<{ events: JsonObject[]; numbers: WeakMap<object, Map<string, string>> }> {
+  const evPath = eventPath(paths, sessionId, turnId);
+  await assertContainedNonSymlink(paths, evPath);
+  const after = parseAfterSequence(afterEventId);
+  const terminalKind =
+    typeof options.terminalKind === "string" ? options.terminalKind : null;
+  const awaitingTerminal = options.awaitingTerminal === true;
+  const heldLocks = parseHeldLocks(options.heldLocks);
+
+  const { rows, numbers } = await withChatLocks(
+    paths,
+    [evPath],
+    async () =>
+      await readJsonlParsed(evPath, {
+        raiseOnError: false,
+        paths,
+      }),
+    { heldLocks },
+  );
+
+  // bisect_right on sequence (arbitrary-precision BigInt)
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (rowSequenceBigInt(rows[mid]!, numbers) <= after) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const start = lo;
+
+  let recovered: JsonObject | null = null;
+  if (
+    rows.length > 0 &&
+    after > 0n &&
+    terminalKind !== null &&
+    TERMINAL_EVENT_KINDS.has(terminalKind) &&
+    (awaitingTerminal || after > rowSequenceBigInt(rows[rows.length - 1]!, numbers))
+  ) {
+    let idx = -1;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const kind = rows[i]!.kind;
+      if (typeof kind === "string" && TERMINAL_EVENT_KINDS.has(kind)) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx >= 0 && idx < start) {
+      const end = rows[idx]!;
+      const endSeq = rowSequenceBigInt(end, numbers);
+      if (
+        end.kind === terminalKind &&
+        end.event_id === endSeq.toString() &&
+        isRecord(end.payload)
+      ) {
+        const copy = { ...end, replay_after: String(afterEventId) };
+        const endTokens = numbers.get(end);
+        if (endTokens) numbers.set(copy, new Map(endTokens));
+        recovered = copy;
+      }
+    }
+  }
+
+  const result = recovered !== null ? [recovered] : rows.slice(start);
+  const events = result.map((row) => {
+    const stripped = stripAppendId(row);
+    if (stripped !== row) {
+      const rowTokens = numbers.get(row);
+      if (rowTokens) numbers.set(stripped, new Map(rowTokens));
+    }
+    return stripped;
+  });
+  return { events, numbers };
+}
+
+/**
+ * Read complete strict recovery evidence for one Turn's event journal.
+ *
+ * Matches ``loopx/chat/event_cache.py:recovery_events`` 1:1.
+ */
+export async function recoveryEvents(
+  paths: ChatStorePaths,
+  sessionId: string,
+  turnId: string,
+  compactionRevision?: readonly (bigint | number)[] | null,
+): Promise<JsonObject[]> {
+  const evPath = eventPath(paths, sessionId, turnId);
+  try {
+    await assertContainedNonSymlink(paths, evPath);
+    return await withChatLocks(paths, [evPath], async () => {
+      const rev = await readEventRevision(evPath);
+      if (!rev) return [];
+      if (compactionRevision !== null && compactionRevision !== undefined) {
+        if (
+          !Array.isArray(compactionRevision) ||
+          compactionRevision.length !== 3 ||
+          [0, 1, 2].some((i) => BigInt(compactionRevision[i]!) !== rev[i])
+        ) {
+          return [];
+        }
+      }
+      const { rows } = await readJsonlParsed(evPath, {
+        raiseOnError: true,
+        strict: true,
+        paths,
+      });
+      return rows;
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function eventsAfterHandler(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(String(params.runtime_root));
+  const sessionId = String(params.session_id);
+  const turnId = String(params.turn_id);
+  const afterEventId =
+    params.after_event_id === null || params.after_event_id === undefined
+      ? null
+      : typeof params.after_event_id === "number" || typeof params.after_event_id === "string"
+        ? params.after_event_id
+        : String(params.after_event_id);
+  const { events, numbers } = await eventsAfterWithNumbers(
+    paths,
+    sessionId,
+    turnId,
+    afterEventId,
+    {
+      terminalKind: typeof params.terminal_kind === "string" ? params.terminal_kind : null,
+      awaitingTerminal: params.awaiting_terminal === true,
+      heldLocks: Array.isArray(params.held_locks) ? params.held_locks : undefined,
+    },
+  );
+  const out: JsonObject = { events };
+  return {
+    ...out,
+    source_number_tokens: collectOutputNumberTokens(out, numbers),
+  };
 }
