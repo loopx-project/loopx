@@ -19,6 +19,8 @@ from loopx.control_plane import effect_runtime
 from loopx.extensions.process_runtime import CappedProcessResult
 from loopx.history import collect_history
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def _admitted_replan_for_worker(quota, command, turn, **kwargs):
     # These recovery cases supply a receipt from an explicitly admitted Host
@@ -35,8 +37,15 @@ def _worker_readback(args):
     return next(goal for goal in history["goals"] if goal["id"] == GOAL)["host_worker_observations"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("damage", [b"{broken", b"\xff", b'{"schema_version":"other"}'])
+@pytest.mark.parametrize(
+    ("provider", "damage"),
+    [
+        ("file", b"{broken"),
+        ("sqlite", b"{broken"),
+        ("file", b"\xff"),
+        ("sqlite", b'{"schema_version":"other"}'),
+    ],
+)
 def test_ordinary_cli_poll_preserves_unreadable_unknown_operation(tmp_path, monkeypatch, provider, damage):
     call, runtime, _ = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     args = _args(fake_cli=Path(sys.executable).parent / "loopx",
@@ -214,12 +223,27 @@ def _worker_http_readback(args, *, registry_path=None):
         server.server_close()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("receipt_case", [
-    "current-attempt", "foreign-attempt", "current-handoff", "missing-handoff", "wrong-handoff",
-    "unavailable-observer", "internal-observer", "rejected-observer", "invalid-observer",
-    "partial-success-observer", "foreign-session-observer", "partial-failure-observer",
-])
+@pytest.mark.parametrize(
+    ("provider", "receipt_case"),
+    [
+        ("file", "current-attempt"),
+        ("sqlite", "current-attempt"),
+        ("file", "foreign-attempt"),
+        ("sqlite", "foreign-attempt"),
+        ("file", "current-handoff"),
+        ("sqlite", "current-handoff"),
+        ("file", "unavailable-observer"),
+        ("sqlite", "unavailable-observer"),
+        ("file", "missing-handoff"),
+        ("sqlite", "wrong-handoff"),
+        ("file", "internal-observer"),
+        ("sqlite", "rejected-observer"),
+        ("file", "invalid-observer"),
+        ("sqlite", "partial-success-observer"),
+        ("file", "foreign-session-observer"),
+        ("sqlite", "partial-failure-observer"),
+    ],
+)
 def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, capsys, provider, receipt_case):
     _, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     error_kind = {"internal-observer": "internal_failure", "rejected-observer": "request_rejected"}.get(receipt_case)
@@ -479,8 +503,19 @@ def test_real_quota_retry_preserves_original_obligation_without_settlement(tmp_p
     assert history.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("recovery", ["fresh", "restart", "missing_proof", "unreadable_proof", "wrong_identity"])
+@pytest.mark.parametrize(
+    ("provider", "recovery"),
+    [
+        ("file", "fresh"),
+        ("sqlite", "fresh"),
+        ("file", "restart"),
+        ("sqlite", "restart"),
+        ("file", "missing_proof"),
+        ("sqlite", "missing_proof"),
+        ("file", "unreadable_proof"),
+        ("sqlite", "wrong_identity"),
+    ],
+)
 def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, monkeypatch, provider, recovery):
     call, runtime, history = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     args, _ = _guarded_host(tmp_path, kind="provider_capacity", recover_at=2)

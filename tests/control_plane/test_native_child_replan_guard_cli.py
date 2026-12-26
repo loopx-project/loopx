@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import loopx
 
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 from test_replan_successor_durable_ack import history
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -24,11 +24,7 @@ TURN = "turn-native-replan"
 TODO = "todo_source_validation"
 ROOT = Path(loopx.__file__).resolve().parents[1]
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "native-child-rep-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, todo_bound: bool):

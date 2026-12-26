@@ -26,7 +26,6 @@ from loopx.control_plane.turn_driver.executor import (
 )
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     read_fixture_todos,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
@@ -35,11 +34,7 @@ from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _bind_selected_replan_guard, _run_cli, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-envelope-cap-facts-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize(

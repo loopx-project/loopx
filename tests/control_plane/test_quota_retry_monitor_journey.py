@@ -8,10 +8,11 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 import test_quota_settlement_cli as cli
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
     read_fixture_todos,
 )
 
@@ -25,7 +26,6 @@ from loopx.control_plane.coordination.runtime_shadow import (
 def test_retry_monitor_guard_and_replay_keep_receipt_and_work_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, scenario: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path)
     configuration = json.loads(registry.read_text())
     configuration["goals"][0]["status"] = "active"

@@ -20,11 +20,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
 )
 from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
@@ -116,7 +117,6 @@ class _Turns:
     """Plan through the real CLI and send the captured request through the OAR host."""
 
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
         fixture = _fixture_module()
         project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=6)
         state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"

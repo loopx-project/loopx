@@ -7,7 +7,6 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID, GOAL_ID, _add_monitor, _write_fixture,
 )
@@ -20,11 +19,7 @@ from loopx.control_plane.testing.quota_fixtures import (
     quota_status_payload, quota_todo_item, quota_todo_summary,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="settled-monitor-user-gate-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def test_incomplete_frontier_cannot_erase_settled_monitor_receipt():

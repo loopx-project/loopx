@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 from tests.control_plane.canonical_authority_fixture import (
-    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _hash, _root, _write, register_ingress
@@ -23,12 +22,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     ReturnService, drain, project_chat_session_snapshot, recover_source_chat_provenance,
 )
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "peer-source-store-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def source_request(tmp_path, monkeypatch, *, provider="file", colocated=False):

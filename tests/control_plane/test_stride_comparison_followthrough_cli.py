@@ -12,15 +12,10 @@ import sys
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 import research_comparison_fixture as actor
 import test_quota_settlement_cli as fixture
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="stride-comparison-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

@@ -11,7 +11,6 @@ import pytest
 from tests.control_plane.canonical_authority_fixture import (
     empty_todo_display,
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.scheduler import monitor_todo
@@ -24,11 +23,7 @@ from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID, GOAL_ID, _add_monitor, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="quota-monitor-clock-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
 

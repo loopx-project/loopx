@@ -182,3 +182,44 @@ def test_canonical_worker_timeout_returns_while_descendant_holds_output(tmp_path
         assert original.stderr is not None and original.stderr.closed
     finally:
         worker.close()
+
+
+def test_share_module_sqlite_runtime_reuses_and_retires_on_module_teardown(
+    tmp_path, tmp_path_factory, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from canonical_authority_fixture import share_module_sqlite_runtime_for_request
+    from loopx.control_plane.effect_runtime import (
+        _pid_is_alive,
+        _runtime_dir,
+        _serving_runtime_identity,
+        effect_runtime_result,
+        restart_effect_runtime,
+    )
+
+    finalizers = []
+    module_node = SimpleNamespace(name="test_shared_module_fixture.py", stash={}, addfinalizer=finalizers.append)
+    fake_request = SimpleNamespace(
+        node=SimpleNamespace(getparent=lambda cls: module_node),
+        getfixturevalue=lambda name: tmp_path_factory if name == "tmp_path_factory" else None,
+    )
+    try:
+        root_a, shared_a = share_module_sqlite_runtime_for_request(
+            tmp_path / "case-a", fake_request, monkeypatch, prefix="shared-test"
+        )
+        pid_a = effect_runtime_result("runtime.ping", {})["pid"]
+        root_b, shared_b = share_module_sqlite_runtime_for_request(
+            tmp_path / "case-b", fake_request, monkeypatch, prefix="shared-test"
+        )
+        pid_b = effect_runtime_result("runtime.ping", {})["pid"]
+        assert shared_a and shared_b
+        assert root_a == root_b == _runtime_dir().parent
+        assert pid_a == pid_b
+        assert len(finalizers) == 1
+        for finalize in reversed(finalizers):
+            finalize()
+        assert _serving_runtime_identity() is None
+        assert not _pid_is_alive(pid_a)
+    finally:
+        restart_effect_runtime()

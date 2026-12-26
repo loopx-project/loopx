@@ -7,7 +7,6 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
@@ -875,12 +874,7 @@ def test_canonical_update_revision_conflict_is_typed_without_actor_mutation(
     assert rejected.value.payload["failure_kind"] == "decision_rejection"
     assert _canonical_snapshot(registry, state) == before
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "todo-mutation-authority-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

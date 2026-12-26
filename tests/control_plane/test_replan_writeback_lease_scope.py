@@ -6,7 +6,6 @@ import hashlib
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.goals.activation import build_goal_activation
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, SELECTED_REPLAN_TODO_ID,
@@ -15,11 +14,7 @@ from test_quota_settlement_cli import (
     _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "replan-writeback-lease-scope"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

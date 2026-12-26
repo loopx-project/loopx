@@ -7,31 +7,38 @@ import sys
 import pytest
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
 from tests.control_plane.test_turn_host_decision_capture import _fixture_module
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("candidate_fields,error", [
-    ({"next_action": "Review the evidence. " * 65 + "Stop before publication; approval is still required."},
-     "next_action exceeds 1200 characters"),
-    ({"next_action": {"action": "Continue", "constraint": "Stop before publication."}},
-     "next_action must be a string"),
-    ({"next_action": False}, "next_action must be a string"),
-    ({"delivery_batch_scale": "single_segment"}, "legacy alias 'single_segment' is read-only"),
-    ({"delivery_outcome": False}, "delivery_outcome must be one of"),
-    ({"delivery_outcome": "surface_only"}, "cannot settle a Turn"),
-    ({"delivery_outcome": "outcome_gap"}, "blocked"),
-    ({"progress_observation_json": False}, "progress_observation_json must be a JSON string"),
-    ({"progress_observation_json": "x" * 4097}, "progress_observation_json exceeds"),
-    ({"progress_observation_json": "{"}, "invalid progress observation"),
-    ({"progress_observation_json": '{"result_class":"advanced"}'}, "requires at least one stable"),
-], ids=["overlimit", "object", "false", "legacy-scale", "invalid-outcome", "surface-only", "untyped-gap",
-        "observation-type", "observation-size", "observation-json", "observation-unattributed"])
+
+@pytest.mark.parametrize(
+    ("provider", "candidate_fields", "error"),
+    [
+        # Dual-provider full E2E boundaries (zero-write refusal, resume refusal, fresh commit, replay idempotence).
+        pytest.param("file", {"next_action": "Review the evidence. " * 65 + "Stop before publication; approval is still required."},
+                     "next_action exceeds 1200 characters", id="overlimit-file"),
+        pytest.param("sqlite", {"next_action": "Review the evidence. " * 65 + "Stop before publication; approval is still required."},
+                     "next_action exceeds 1200 characters", id="overlimit-sqlite"),
+        pytest.param("file", {"delivery_outcome": "outcome_gap"}, "blocked", id="untyped-gap-file"),
+        pytest.param("sqlite", {"delivery_outcome": "outcome_gap"}, "blocked", id="untyped-gap-sqlite"),
+        # Pre-writeback schema rejections fail at host_result_contract before storage mutation.
+        pytest.param("file", {"next_action": {"action": "Continue", "constraint": "Stop before publication."}},
+                     "next_action must be a string", id="object-file"),
+        pytest.param("sqlite", {"next_action": False}, "next_action must be a string", id="false-sqlite"),
+        pytest.param("file", {"delivery_batch_scale": "single_segment"}, "legacy alias 'single_segment' is read-only", id="legacy-scale-file"),
+        pytest.param("sqlite", {"delivery_outcome": False}, "delivery_outcome must be one of", id="invalid-outcome-sqlite"),
+        pytest.param("file", {"delivery_outcome": "surface_only"}, "cannot settle a Turn", id="surface-only-file"),
+        pytest.param("sqlite", {"progress_observation_json": False}, "progress_observation_json must be a JSON string", id="observation-type-sqlite"),
+        pytest.param("file", {"progress_observation_json": "x" * 4097}, "progress_observation_json exceeds", id="observation-size-file"),
+        pytest.param("sqlite", {"progress_observation_json": "{"}, "invalid progress observation", id="observation-json-sqlite"),
+        pytest.param("file", {"progress_observation_json": '{"result_class":"advanced"}'}, "requires at least one stable", id="observation-unattributed-file"),
+    ],
+)
 def test_native_turn_rejects_invalid_candidate_before_writeback(
-    tmp_path, monkeypatch, provider, candidate_fields, error,
+    tmp_path, provider, candidate_fields, error,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     f = _fixture_module()
     project, runtime, workspace, registry = f._write_fixture(tmp_path, turn_count=2)
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]

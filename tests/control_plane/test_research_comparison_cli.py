@@ -15,7 +15,8 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 import test_quota_settlement_cli as fixture
 from test_external_scheduler_worker import _args, worker
 
@@ -81,7 +82,6 @@ with Path("oracle-executions.jsonl").open("a") as stream:
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("relation", ["interaction", "additive"])
 def test_measured_comparison_generates_and_adopts_a_program_with_original_acceptance(tmp_path, monkeypatch, provider, relation):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setenv("PYTHONPATH", str(fixture.REPO_ROOT))
     project, runtime, registry = fixture._write_fixture(tmp_path)

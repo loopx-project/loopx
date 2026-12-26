@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
+from canonical_authority_fixture import initialize_canonical_authority, read_fixture_todos
 from loopx.cli import main as cli_main
 from test_quota_settlement_cli import (
     AGENT_ID, ALTERNATIVE_TODO_ID, GOAL_ID, TODO_ID,
@@ -30,8 +32,6 @@ def test_pending_causal_wait_settles_once_and_releases_independent_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     provider: str, kind: str, defer: bool, cycle: bool, target_status: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
 
     def cli(*args: str, cwd: Path = project) -> tuple[int, dict]:

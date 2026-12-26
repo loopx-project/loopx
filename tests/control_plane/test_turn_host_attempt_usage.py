@@ -7,7 +7,8 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 from loopx import release_manifest
 from loopx.cli import main as cli_main
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
@@ -18,7 +19,6 @@ from tests.test_loopx_turn_driver import _write_live_fixture
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_native_host_usage_preserves_attempt_and_validation_lineage(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     binary, log = _fake_codex(tmp_path)
     home = tmp_path / "codex-home"
@@ -98,7 +98,6 @@ def test_native_host_usage_preserves_attempt_and_validation_lineage(tmp_path, mo
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_host_attempt_runtime_survives_retries_from_different_releases(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     binary, log = _fake_codex(tmp_path)
     home = tmp_path / "codex-home"

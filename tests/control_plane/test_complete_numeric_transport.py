@@ -7,15 +7,10 @@ import pytest
 
 from loopx.control_plane.quota import turn_envelope as turn
 from loopx.control_plane.turn_driver.host_candidate import complete_host_input
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_complete_turn_decision import _complete_digest
 from tests.control_plane.test_replan_host_context_projection import _quota_payload
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="complete-num-tx-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _json(value):

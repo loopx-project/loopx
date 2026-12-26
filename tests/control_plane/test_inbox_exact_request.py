@@ -7,15 +7,11 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import promoted_create_fixture
 from loopx.control_plane.collaboration.inbox import _root, acknowledge
 from loopx.control_plane.collaboration.peers import read_inbox, request, return_result
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="inbox-exact-req-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

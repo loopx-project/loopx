@@ -29,7 +29,6 @@ from loopx.file_lock import exclusive_file_lock, lock_holder_path
 from canonical_authority_fixture import (
     advance_canonical_fixture_authority,
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     read_fixture_todos,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -38,11 +37,7 @@ from loopx.control_plane.coordination.legacy_writer_fence import legacy_coordina
 NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
 GOAL = "test-goal"
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="agent-lifecycle-state-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def build_projection(monkeypatch, *, age=None, binding=False, status="open",

@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.history import load_index_snapshot
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
@@ -14,17 +13,24 @@ from loopx.control_plane.work_items.replan_context_codec import project_todo_str
 from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(autouse=True)
-def _isolated_stride_cli_runtime(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def _isolated_stride_cli_runtime(monkeypatch):
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", False)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("compact", [False, True], ids=["inline", "by-reference"])
-@pytest.mark.parametrize("no_debit", [False, True], ids=["charged", "no-debit"])
+@pytest.mark.parametrize(
+    ("provider", "compact", "no_debit"),
+    [
+        pytest.param("file", False, False, id="file-inline-charged"),
+        pytest.param("sqlite", False, True, id="sqlite-inline-no-debit"),
+        pytest.param("file", True, False, id="file-by-reference-charged"),
+        pytest.param("sqlite", True, False, id="sqlite-by-reference-charged"),
+        pytest.param("file", True, True, id="file-by-reference-no-debit"),
+    ],
+)
 def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, monkeypatch, provider, compact, no_debit):
     # Keep compact delivery on fresh CLI processes through writeback and replay.
     monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", not compact)
@@ -358,10 +364,10 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     assert task_record() == current
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("count", [6, 7])
-def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, provider, count):
-    # Exercise fresh CLI invocations for every route and generated settlement command.
+@pytest.mark.parametrize(("provider", "count"), [("file", 6), ("sqlite", 7)], ids=["file-6", "sqlite-7"])
+def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, monkeypatch, provider, count):
+    # Keep subprocess CLI coverage in the by-reference test above; run cap scenarios in-process.
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", True)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 20

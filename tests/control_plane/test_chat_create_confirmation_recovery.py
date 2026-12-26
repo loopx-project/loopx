@@ -10,7 +10,7 @@ from threading import Event, Thread
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import promoted_create_fixture
 from loopx.capabilities.native_chat import steward_monitor, steward_monitor_scope
 from loopx.chat import apply_todo_review_preview, build_todo_review_preview, todo_action_create, todo_creation
 from loopx.chat.todo_source import ChatTodoSourceChanged
@@ -20,12 +20,7 @@ from loopx.control_plane.coordination.local_authority import read_canonical_todo
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "chat-create-confirmation-recovery-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])
