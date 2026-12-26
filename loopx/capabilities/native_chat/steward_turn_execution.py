@@ -1243,27 +1243,41 @@ def execute_steward_turn(
                 )
 
         def invoke_turn(turn_args: object, *, primary: bool = False) -> dict[str, object]:
+            from ...control_plane.turn_driver.managed_operator_policy import managed_session_stride_scope
+
             captured: dict[str, object] = {}
-            handle_turn_command(
-                cast(Any, turn_args),
-                registry_path=registry_path,
-                runtime_root_arg=str(runtime_root),
-                output_format=lambda *_a, **_kw: "json",
-                print_payload=lambda value, *_a: captured.update(as_mapping(value)),
-                native_host_runner=run,
-                native_session_binding_resolver=session_binding,
-                native_host_usage_readback=usage_readback,
-                native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
-                **(
-                    {
-                        "native_task_selector": task_selector,
-                        "native_execution_preparer": prepare_native_task if not report_work else None,
-                        "native_completion_lease_resolver": completion_lease_resolver,
-                        "native_task_validator": task_validator,
-                    }
-                    if primary else {}
-                ),
+            op_ctx = getattr(turn_args, "managed_operator_turn_context", None)
+            op_stride = op_ctx.get("stride") if isinstance(op_ctx, Mapping) else None
+            stride_scope = (
+                managed_session_stride_scope(
+                    goal_id=str(actor["goal_id"]),
+                    agent_id=str(actor["agent_id"]),
+                    stride=op_stride,
+                )
+                if isinstance(op_stride, Mapping) and op_stride.get("explicit") is True
+                else nullcontext()
             )
+            with stride_scope:
+                handle_turn_command(
+                    cast(Any, turn_args),
+                    registry_path=registry_path,
+                    runtime_root_arg=str(runtime_root),
+                    output_format=lambda *_a, **_kw: "json",
+                    print_payload=lambda value, *_a: captured.update(as_mapping(value)),
+                    native_host_runner=run,
+                    native_session_binding_resolver=session_binding,
+                    native_host_usage_readback=usage_readback,
+                    native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
+                    **(
+                        {
+                            "native_task_selector": task_selector,
+                            "native_execution_preparer": prepare_native_task if not report_work else None,
+                            "native_completion_lease_resolver": completion_lease_resolver,
+                            "native_task_validator": task_validator,
+                        }
+                        if primary else {}
+                    ),
+                )
             return captured
 
         task_validator: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]] | None = None
@@ -1349,9 +1363,45 @@ def execute_steward_turn(
                 local_reader=local_reader,
             )
 
+        adopted_managed_ops: dict[str, object] | None = None
+
         def run_primary_turn() -> None:
+            nonlocal adopted_managed_ops
             result.clear()
+            if managed_turn is not None:
+                from ..managed_operator_config import adopt_session_managed_operators_for_turn
+
+                perm_mode = (
+                    "read_only"
+                    if admitted.get("creation_read_only") is True or admitted.get("observation_only") is True
+                    else "unrestricted_explicit"
+                    if isinstance(adapter, OarChatAdapter) and adapter.permission_mode == "unrestricted_explicit"
+                    else "workspace_write"
+                )
+                adopted_managed_ops = adopt_session_managed_operators_for_turn(
+                    store=host.store,
+                    registry_path=registry_path,
+                    runtime_root=Path(runtime_root),
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    turn_instance_id=str(request["turn_instance_id"]),
+                    workspace_path=Path(str(admitted["workspace_path"])),
+                    permission_mode=perm_mode,
+                    local_reader=local_reader,
+                    retry_or_repair=bool(request.get("resume_turn_key")),
+                    adapter=adapter,
+                )
+                if adopted_managed_ops is not None:
+                    args.fold_mode = adopted_managed_ops["fold_mode"]
+                    args.semantic_unit_fold_json = adopted_managed_ops["semantic_unit_fold_json"]
+                    args.research_mode = adopted_managed_ops["research_mode"]
+                    args.research_mode_json = adopted_managed_ops["research_mode_json"]
+                    args.managed_turn_memory_enabled = adopted_managed_ops["turn_memory_enabled"]
+                    args.managed_operator_turn_context = adopted_managed_ops
             result.update(invoke_turn(args, primary=True))
+            if adopted_managed_ops is not None:
+                result["managed_operators"] = adopted_managed_ops["effective"]
+                result["launch_fingerprint"] = adopted_managed_ops["launch_fingerprint"]
 
         run_primary_turn()
         if (
@@ -1416,6 +1466,17 @@ def execute_steward_turn(
             (result.get("resume_turn_key"), result.get("result_kind")), ("", False))
         if read_only:
             result["task_read_only"] = True
+    if managed_turn is not None:
+        from ..managed_operator_config import record_session_managed_turn_outcome
+
+        record_session_managed_turn_outcome(
+            store=host.store,
+            registry_path=registry_path,
+            session_id=session_id,
+            turn_id=turn_id,
+            turn_instance_id=str(request["turn_instance_id"]),
+            result=result,
+        )
     if managed_native and result.get("status") == "committed":
         from .managed_handoff import delivered_context
 

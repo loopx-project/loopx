@@ -176,3 +176,87 @@ class ChatModelSettingsRequestMixin:
         if permission is not None:
             public["managed_permission"] = permission
         self._send_json({"ok": True, "session": public})
+
+    def _parse_workbench_operator_capabilities(self, body: dict[str, object] | None = None) -> dict[str, object] | None:
+        import json
+
+        raw_body_caps = None
+        if isinstance(body, dict):
+            raw_body_caps = body.get("daemon_capabilities") or body.get("daemonCapabilities")
+        if isinstance(raw_body_caps, dict):
+            return dict(raw_body_caps)
+        header_val = self.headers.get("X-LoopX-Workbench-Operator-Capabilities")
+        if isinstance(header_val, str) and header_val.strip():
+            try:
+                parsed = json.loads(header_val)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                raise ValueError("invalid X-LoopX-Workbench-Operator-Capabilities header") from None
+        return None
+
+    def _dispatch_session_managed_operators(self, parts: list[str], *, apply: bool) -> bool:
+        if len(parts) != 5 or parts[:3] != ["api", "chat", "sessions"]:
+            return False
+        action = parts[4]
+        if action not in ("managed-operators", "launch-fingerprint"):
+            return False
+        if action == "launch-fingerprint" and apply:
+            self._send_error("launch-fingerprint is read-only", status=405)
+            return True
+        session_id = parts[3]
+        from ..managed_operator_config import (
+            configure_session_managed_operators,
+            inspect_session_launch_fingerprint,
+            inspect_session_managed_operators,
+        )
+
+        runtime_root = getattr(
+            self.server.runtime_controller,
+            "coordination_runtime_root",
+            self.server.runtime_root,
+        )
+        try:
+            if apply:
+                body = self._read_json()
+                daemon_caps = self._parse_workbench_operator_capabilities(body)
+                payload = configure_session_managed_operators(
+                    store=self.server.chat_store,
+                    registry_path=self.server.registry_path,
+                    runtime_root=Path(runtime_root) if runtime_root is not None else None,
+                    session_id=session_id,
+                    body=body,
+                    daemon_capabilities=daemon_caps,
+                )
+            elif action == "launch-fingerprint":
+                daemon_caps = self._parse_workbench_operator_capabilities()
+                payload = inspect_session_launch_fingerprint(
+                    store=self.server.chat_store,
+                    registry_path=self.server.registry_path,
+                    runtime_root=Path(runtime_root) if runtime_root is not None else None,
+                    session_id=session_id,
+                    daemon_capabilities=daemon_caps,
+                )
+            else:
+                daemon_caps = self._parse_workbench_operator_capabilities()
+                payload = inspect_session_managed_operators(
+                    store=self.server.chat_store,
+                    registry_path=self.server.registry_path,
+                    runtime_root=Path(runtime_root) if runtime_root is not None else None,
+                    session_id=session_id,
+                    daemon_capabilities=daemon_caps,
+                )
+        except KeyError:
+            self._send_error("chat session was not found", status=404)
+            return True
+        except RuntimeError as exc:
+            self._send_error(str(exc), status=409, error_code="managed_session_unavailable")
+            return True
+        except (TypeError, ValueError) as exc:
+            self._send_error(str(exc), status=400)
+            return True
+        except OSError:
+            self._send_error("Managed operator settings are temporarily unavailable.", status=503)
+            return True
+        self._send_json(payload)
+        return True

@@ -35,6 +35,8 @@ def resolve_turn_execution_config_for_goal(
     epoch_prefetch: Mapping[str, Any] | None = None,
     cli_research_mode: bool | None = None,
     cli_research_mode_json: Mapping[str, Any] | None = None,
+    managed_operators: Mapping[str, Any] | None = None,
+    ratchet_allowed: bool | None = None,
     registry_path: Path | None = None,
     goal_id: str | None = None,
     goal_policy: Mapping[str, Any] | None = None,
@@ -49,7 +51,13 @@ def resolve_turn_execution_config_for_goal(
         effective_policy
         and any(
             key in effective_policy
-            for key in ("turn_execution", "fold_mode", "semantic_unit_fold", "research_mode")
+            for key in (
+                "turn_execution",
+                "fold_mode",
+                "semantic_unit_fold",
+                "research_mode",
+                "managed_operators",
+            )
         )
     )
     if (
@@ -58,6 +66,7 @@ def resolve_turn_execution_config_for_goal(
         and epoch_prefetch is None
         and cli_research_mode is None
         and cli_research_mode_json is None
+        and managed_operators is None
         and not has_policy_config
     ):
         return {
@@ -113,6 +122,28 @@ def resolve_turn_execution_config_for_goal(
         params["cli_research_mode"] = bool(cli_research_mode)
     if cli_research_mode_json is not None:
         params["cli_research_mode_json"] = dict(cli_research_mode_json)
+    if managed_operators is not None:
+        params["managed_operators"] = dict(managed_operators)
+    explicit_research_requested = bool(
+        cli_research_mode is True
+        or (isinstance(cli_research_mode_json, Mapping) and len(cli_research_mode_json) > 0)
+        or (
+            effective_policy
+            and (
+                effective_policy.get("research_mode")
+                or (
+                    isinstance(effective_policy.get("turn_execution"), Mapping)
+                    and effective_policy["turn_execution"].get("research_mode")
+                )
+            )
+        )
+    )
+    if ratchet_allowed is not None:
+        params["ratchet_allowed"] = bool(ratchet_allowed)
+    elif not explicit_research_requested:
+        from .deep_research.catalog_entry import research_workflows_installed
+
+        params["ratchet_allowed"] = bool(research_workflows_installed())
     if effective_policy:
         params["goal_policy"] = effective_policy
     try:

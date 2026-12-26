@@ -1427,7 +1427,7 @@ class ChatRequestHandler(
         if len(parts) == 3 and parts[:2] == ["api", "actions"]:
             return self._action_snapshot(parts[2])
         with effect_runtime_request_scope():
-            if self._dispatch_chat_queue(path, apply=False):
+            if self._dispatch_chat_queue(path, apply=False) or self._dispatch_session_managed_operators(parts, apply=False):
                 return
             if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
                 return self._managed_native_turn(parts[3])
@@ -1466,7 +1466,7 @@ class ChatRequestHandler(
             return self._project_collaboration(apply=True)
         if len(parts) == 5 and parts[:3] == ["api", "chat", "report-reviews"] and parts[4] == "feedback":
             return self._send_report_feedback(parts[3])
-        if self._dispatch_chat_queue(path, apply=True):
+        if self._dispatch_chat_queue(path, apply=True) or self._dispatch_session_managed_operators(parts, apply=True):
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
             return self._project_collaboration(parts[3], apply=True)

@@ -871,10 +871,30 @@ class ManagedSessionTurn:
         if session.get("managed_agent_id"):
             from .steward_reports import ManagedSessionReports
             from .session_calendar_tasks import SessionCalendarTasks
+            from ..managed_operator_config import inspect_session_managed_operators
+            from .steward_commands import native_goal_source
             result["report"] = ManagedSessionReports(self.controller).health(session_id)
             task = SessionCalendarTasks(self.controller).health(session_id)
             if task.get("configured"):
                 result["scheduled_task"] = task
+            try:
+                reg_path, rt_root = native_goal_source(self.controller, str(session.get("goal_id") or ""))
+                op_view = inspect_session_managed_operators(
+                    store=self.store,
+                    registry_path=reg_path,
+                    runtime_root=Path(rt_root),
+                    session_id=session_id,
+                    include_catalog=False,
+                )
+                result["managed_operators"] = {
+                    "state": op_view["state"],
+                    "configured": op_view["configured"],
+                    "pending_next_turn": op_view["pending_next_turn"],
+                    "effective": op_view["effective"],
+                }
+                result["launch_fingerprint"] = op_view["launch_fingerprint"]
+            except (KeyError, OSError, ValueError, RuntimeError):
+                pass
         if include_calendar_task_sources:
             if agent_id is not None and agent_id != session.get("managed_agent_id"):
                 raise ValueError("select the original registered Agent for calendar Task sources")

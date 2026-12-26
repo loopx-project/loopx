@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { projectManagedOperatorPublicSessionSummary } from "../turn_driver/managed_operator_config.ts";
 import {
   projectConversationIdentity,
   resolveConversationScope,
@@ -635,13 +636,36 @@ function buildPublicSessionSync(
   return out;
 }
 
+async function readManagedOperatorPublicSummary(
+  paths: ChatStorePaths,
+  sid: string,
+  payload: JsonObject,
+): Promise<JsonObject | null> {
+  if (!sid || payload.session_mode !== CHAT_SESSION_MODE_MANAGED || payload.managed_agent_id == null) {
+    return null;
+  }
+  const sidecarPath = join(sessionDir(paths, sid), "managed_operators.json");
+  try {
+    const st = await lstat(sidecarPath);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return projectManagedOperatorPublicSessionSummary(JSON.parse(await readFile(sidecarPath, "utf8")), payload);
+  } catch {
+    return null;
+  }
+}
+
 async function buildPublicSession(
   paths: ChatStorePaths,
   payload: JsonObject,
 ): Promise<JsonObject> {
   const sid = String(payload.session_id ?? "");
   const rev = sid ? await readEventRevision(messagesPath(paths, sid)) : null;
-  return buildPublicSessionSync(payload, rev);
+  const out = buildPublicSessionSync(payload, rev);
+  const managedOps = await readManagedOperatorPublicSummary(paths, sid, payload);
+  if (managedOps !== null) {
+    out.managed_operators = managedOps;
+  }
+  return out;
 }
 
 async function ensureChatDirs(paths: ChatStorePaths): Promise<void> {
