@@ -158,67 +158,12 @@ def steer_queued_web_turn(controller: "ChatRuntimeController", *, session_id: st
             expected_turn_id=expected_turn_id, client_ingress_id=client_ingress_id, admitted_steward=session)
 
 
-def _validate_managed_owner_instruction_steering(
-    session_id: str, session: Mapping[str, Any], turn: Mapping[str, Any],
-) -> None:
-    """Re-verify the exact managed Session/actor/permission binding before steering."""
-    from .steward_managed_mode import managed_session_host_for_session
-
-    request = turn.get("loopx_request")
-    client_turn_id = turn.get("client_turn_id")
-    if (
-        session.get("session_mode") != "managed_runtime"
-        or turn.get("origin") != "web"
-        or not isinstance(client_turn_id, str)
-        or not client_turn_id.startswith("managed.input.")
-        or not isinstance(request, Mapping)
-    ):
-        raise RuntimeError("queue_steering_source_unavailable")
-    op_id = client_turn_id[len("managed.input."):]
-    actor = request.get("actor")
-    expected_host = managed_session_host_for_session(session)
-    raw_mode = session.get("managed_permission_mode")
-    expected_mode = (
-        "unrestricted_explicit"
-        if expected_host == "oar"
-        else ("workspace_write" if raw_mode is None else raw_mode)
-    )
-    session_agent_id = session.get("agent_id")
-    session_goal_id = session.get("goal_id")
-    session_managed_agent_id = session.get("managed_agent_id")
-    if (
-        not op_id
-        or not isinstance(session_agent_id, str)
-        or not session_agent_id.strip()
-        or not isinstance(session_goal_id, str)
-        or not session_goal_id.strip()
-        or not isinstance(session_managed_agent_id, str)
-        or not session_managed_agent_id.strip()
-        or not isinstance(actor, Mapping)
-        or request.get("operation") != "native_turn"
-        or request.get("work_kind") != "owner_instruction"
-        or request.get("host") != expected_host
-        or request.get("turn_instance_id") != f"managed-session.{op_id}"
-        or request.get("todo_id") is not None
-        or request.get("validation_command") is not None
-        or request.get("executor_id") != session_agent_id
-        or request.get("permission_mode") != expected_mode
-        or expected_mode not in {"workspace_write", "unrestricted_explicit"}
-        or actor.get("schema_version") != "loopx_managed_session_actor_v0"
-        or actor.get("goal_id") != session_goal_id
-        or actor.get("goal_instance_id") != session.get("goal_instance_id")
-        or actor.get("session_id") != session_id
-        or actor.get("agent_id") != session_managed_agent_id
-    ):
-        raise RuntimeError("queue_steering_source_unavailable")
-
-
 def steer_queued_turn(
     controller: "ChatRuntimeController", *, session_id: str, queued_turn_id: str, expected_turn_id: str,
     client_ingress_id: str, admitted_steward: dict[str, Any] | None = None, local_web: bool = False,
 ) -> dict[str, Any]:
     from ...chat.attachments import steering_images, supports_steering_images
-    from ...control_plane.chat_turn_acceptance import _is_owner_instruction, plan_queued_chat_steering
+    from ...control_plane.chat_turn_acceptance import plan_queued_chat_steering
 
     ingress_id = "queue-steer-" + hashlib.sha256(
         json.dumps([session_id, queued_turn_id, client_ingress_id]).encode()
@@ -251,8 +196,6 @@ def steer_queued_turn(
         decision = plan("prepare")
         if decision["action"] in {"dispatch", "unresolved"}:
             if decision["action"] == "dispatch":
-                if turn.get("loopx_execution") is True and _is_owner_instruction(turn):
-                    _validate_managed_owner_instruction_steering(session_id, session, turn)
                 turn = controller.store.write_queue_steering(session_id, turn, decision)
             try:
                 if admitted_steward is not None:

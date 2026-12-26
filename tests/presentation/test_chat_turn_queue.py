@@ -643,6 +643,7 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         "agent_id": "codex",
         "executor_endpoint_id": "codex",
         "adapter_kind": "codex_app_server",
+        "upstream_mode": "chat",
         "managed_permission_mode": "workspace_write",
     }
     managed_session.pop("project_context", None)
@@ -655,7 +656,7 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
             "goal_instance_id": "inst-1",
             "session_id": sid,
             "agent_id": "writer",
-            "workspace_path": "/tmp/ws",
+            "workspace_path": workspace,
         }
         actor.update(overrides.pop("actor_overrides", {}))
         req = {
@@ -702,12 +703,15 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
 
     # Drifted owner_instruction bindings must be rejected on steer.
     drift_cases = [
+        ("drift-ws", "managed.input.drift-ws", owner_req("drift-ws", actor_overrides={"workspace_path": "/tmp/ws"})),
         ("drift-inst", "managed.input.drift-inst", owner_req("drift-inst", actor_overrides={"goal_instance_id": "inst-old"})),
         ("drift-goal", "managed.input.drift-goal", owner_req("drift-goal", actor_overrides={"goal_id": "goal-other"})),
         ("drift-agent", "managed.input.drift-agent", owner_req("drift-agent", actor_overrides={"agent_id": "other-agent"})),
         ("drift-sess", "managed.input.drift-sess", owner_req("drift-sess", actor_overrides={"session_id": "other-session"})),
         ("drift-exec", "managed.input.drift-exec", owner_req("drift-exec", executor_id="claude-code")),
         ("drift-perm", "managed.input.drift-perm", owner_req("drift-perm", permission_mode="unrestricted_explicit")),
+        ("drift-extra-req", "managed.input.drift-extra-req", owner_req("drift-extra-req", extra_key="unexpected")),
+        ("drift-extra-actor", "managed.input.drift-extra-actor", owner_req("drift-extra-actor", actor_overrides={"extra": "x"})),
         ("bad-cid", "plain.input.bad-cid", owner_req("bad-cid")),
     ]
     drifted_turns = []
@@ -716,6 +720,16 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
             sid, client_turn_id=client_id, origin="web", message=f"Drifted {label}", managed_instruction=drifted_req,
         )
         drifted_turns.append((label, drifted))
+    collab_null_turn, _ = store.create_queued_turn(
+        sid, client_turn_id="managed.input.collab-null", origin="web",
+        message="Drifted collab null", managed_instruction=owner_req("collab-null"),
+    )
+    _atomic_write_json(
+        store._turn_path(sid, collab_null_turn["turn_id"]),
+        {**collab_null_turn, "collaboration_request": None},
+        preserve_mode=True,
+    )
+    drifted_turns.append(("drift-collab-null", collab_null_turn))
 
     # Non-owner loopx_execution items must remain non-mutable and non-steerable.
     turn_advance, _ = store.create_queued_turn(sid, client_turn_id="auto-advance", origin="web", message="Auto advance.")
@@ -800,8 +814,9 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
     assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
 
     # Already-delivered steering replays idempotently even after session binding drifts,
-    # while missing required session identity fields fail closed on new dispatch validation.
-    from loopx.capabilities.native_chat.queued_admission import _validate_managed_owner_instruction_steering
+    # while session binding drifts (loopx_tools, loopx_mode, upstream_mode, missing identities)
+    # fail closed in canonical TS plan_queued_chat_steering.
+    from loopx.control_plane import chat_turn_acceptance as cta_mod
     saved_session = store.load_session(sid)
     _atomic_write_json(
         store._session_path(sid),
@@ -814,22 +829,29 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
     assert code == 200 and replayed_steer["status"] == "delivered"
     _atomic_write_json(store._session_path(sid), saved_session, preserve_mode=True)
 
-    for missing_key, req_key, actor_key in (
-        ("agent_id", "executor_id", None),
-        ("goal_id", None, "goal_id"),
-        ("managed_agent_id", None, "agent_id"),
+    active_turn_obj = store.load_turn(sid, active)
+    base_turn = store.load_turn(sid, turn_edit["turn_id"])
+    for label, session_patch in (
+        ("loopx_tools", {"loopx_tools": True}),
+        ("loopx_mode", {"loopx_mode": {"enabled": True}}),
+        ("upstream_mode", {"upstream_mode": "goal"}),
+        ("missing_agent", {"agent_id": None}),
+        ("missing_goal", {"goal_id": None}),
+        ("missing_managed_agent", {"managed_agent_id": None}),
     ):
-        bad_session = {**saved_session, missing_key: None}
-        bad_req = {**req_edit}
-        if req_key is not None:
-            bad_req[req_key] = None
-        if actor_key is not None:
-            bad_req["actor"] = {**req_edit["actor"], actor_key: None}
-        bad_turn = {**store.load_turn(sid, turn_edit["turn_id"]), "loopx_request": bad_req}
-        with pytest.raises(RuntimeError, match="queue_steering_source_unavailable"):
-            _validate_managed_owner_instruction_steering(sid, bad_session, bad_turn)
+        plan = cta_mod.plan_queued_chat_steering(
+            {**saved_session, **session_patch},
+            base_turn,
+            active_turn_obj,
+            None,
+            ingress_id=f"ing-{label}",
+            operation_id=f"op-{label}",
+            target=active,
+            phase="prepare",
+        )
+        assert plan == {"action": "reject", "error_code": "queue_steering_source_unavailable"}, label
 
-    # Strict Python facade decode rejects empty, duplicate, and non-subset queue selection outputs.
+    # Strict Python facade decode rejects empty, duplicate, non-list, non-string, and non-subset outputs.
     from loopx.chat import ingress_queue as iq_mod
     for bad_payload in (
         {"turns": [{"turn_id": "t1"}], "input_mutation_allowed_ids": [""]},
@@ -841,6 +863,22 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
             patch.setattr(iq_mod, "chat_store_transact", lambda *_a, _p=bad_payload, **_kw: _p)
             with pytest.raises(ValueError, match="chat queue selection result has invalid"):
                 iq_mod.queued_turns_with_mutation_allowed(store, sid)
+
+    for bad_select in (
+        "not-a-mapping",
+        {"turn_ids": "t1", "input_mutation_allowed_ids": []},
+        {"turn_ids": [""], "input_mutation_allowed_ids": []},
+        {"turn_ids": ["t1", "t1"], "input_mutation_allowed_ids": []},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": "t1"},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": [123]},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": [""]},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": ["t1", "t1"]},
+        {"turn_ids": ["t1"], "input_mutation_allowed_ids": ["other"]},
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(cta_mod, "effect_runtime_result", lambda *_a, _p=bad_select, **_kw: _p)
+            with pytest.raises(ValueError, match="chat queue selection result has invalid"):
+                cta_mod.select_queued_chat_turns((), None)
 
     # Closed session reports input_mutation_allowed: False from the TS queue selector.
     orig_status = store.load_session(sid)["status"]

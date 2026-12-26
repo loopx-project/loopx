@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence, Sized
+from collections.abc import Callable, Collection, Mapping, Sequence, Sized
 from dataclasses import dataclass
 import hashlib
 import json
@@ -254,6 +254,36 @@ def _required_bool(payload: object, field: str) -> bool:
     return value
 
 
+_MANAGED_STEER_SESSION_FIELDS = (
+    "session_id", "channel_id", "goal_id", "goal_instance_id", "managed_agent_id",
+    "managed_workspace_path", "managed_worktree", "agent_id", "executor_endpoint_id",
+    "adapter_kind", "session_mode", "upstream_mode", "managed_permission_mode",
+    "loopx_tools", "loopx_mode", "project_context", "steward_context",
+)
+_MANAGED_STEER_TURN_FIELDS = ("session_id", "client_turn_id", "loopx_request", "collaboration_request")
+
+
+def _decode_nonempty_unique_ids(value: object, *, field: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"chat queue selection result has invalid {field}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item or item in seen:
+            raise ValueError(f"chat queue selection result has invalid {field}")
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def decode_input_mutation_allowed_ids(raw_allowed: object, turn_ids: Collection[str]) -> set[str]:
+    """Decode strict non-empty unique allowed IDs bounded to turn_ids."""
+    allowed = set(_decode_nonempty_unique_ids(raw_allowed, field="input_mutation_allowed_ids"))
+    if not allowed.issubset(turn_ids):
+        raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
+    return allowed
+
+
 def select_queued_chat_turns(
     turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
     include_reserved: bool = False, capacity_at: str | None = None,
@@ -267,22 +297,10 @@ def select_queued_chat_turns(
         "session_status": session_status,
         "turns": [{**_queued_turn_base(t), "expires_at": t.get("expires_at")} for t in turns],
     })
-    if not isinstance(raw_result, Mapping) or not isinstance(raw_ids := raw_result.get("turn_ids"), list):
+    if not isinstance(raw_result, Mapping):
         raise ValueError("chat queue selection result has invalid turn_ids")
-    raw_allowed = raw_result.get("input_mutation_allowed_ids")
-    if not isinstance(raw_allowed, list):
-        raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
-    turn_ids: list[str] = []
-    for item in raw_ids:
-        if not isinstance(item, str):
-            raise ValueError("chat queue selection result has invalid turn_ids")
-        turn_ids.append(item)
-    allowed_ids: set[str] = set()
-    for item in raw_allowed:
-        if not isinstance(item, str):
-            raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
-        allowed_ids.add(item)
-    return turn_ids, allowed_ids
+    turn_ids = _decode_nonempty_unique_ids(raw_result.get("turn_ids"), field="turn_ids")
+    return turn_ids, decode_input_mutation_allowed_ids(raw_result.get("input_mutation_allowed_ids"), set(turn_ids))
 
 
 def queued_chat_turn_ids(
@@ -322,6 +340,9 @@ def plan_queued_chat_steering(
     session_payload = _session_projection(session) or {}
     session_payload["web_origin_only"] = web_origin_only
     turn_payload = _queued_turn_base(turn)
+    if turn.get("loopx_execution") is True and _is_owner_instruction(turn):
+        session_payload.update({k: session[k] for k in _MANAGED_STEER_SESSION_FIELDS if k in session})
+        turn_payload.update({k: turn[k] for k in _MANAGED_STEER_TURN_FIELDS if k in turn})
     turn_payload["attachment_count"] = sum(
         _steering_attachment_count(turn.get(field)) for field in ("attachments", "uploads")
     )

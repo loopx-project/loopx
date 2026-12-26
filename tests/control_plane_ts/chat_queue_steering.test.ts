@@ -114,10 +114,53 @@ test("input changes require the exact unclaimed web input revision, without nati
 
 test("managed owner_instruction web turns allow edit, cancel, and steer while other loopx_execution turns stay blocked", () => {
   const f = facts();
-  const ownerTurn = {...f.turn, origin: "web", loopx_execution: true, is_owner_instruction: true};
+  const sid = "0123456789abcdef0123456789abcdef";
+  const workspace = "/tmp/loopx-goal-ws";
+  const ownerSession = {
+    ...f.session,
+    session_id: sid,
+    session_mode: "managed_runtime",
+    goal_id: "goal-a",
+    goal_instance_id: "inst-1",
+    managed_agent_id: "writer",
+    channel_id: "agent.writer",
+    managed_workspace_path: workspace,
+    agent_id: "codex",
+    executor_endpoint_id: "codex",
+    adapter_kind: "codex_app_server",
+    upstream_mode: "chat",
+    managed_permission_mode: "workspace_write",
+  };
+  const ownerRequest = {
+    operation: "native_turn",
+    host: "codex-app-server",
+    work_kind: "owner_instruction",
+    turn_instance_id: "managed-session.op-1",
+    todo_id: null,
+    validation_command: null,
+    executor_id: "codex",
+    permission_mode: "workspace_write",
+    actor: {
+      schema_version: "loopx_managed_session_actor_v0",
+      goal_id: "goal-a",
+      goal_instance_id: "inst-1",
+      agent_id: "writer",
+      session_id: sid,
+      workspace_path: workspace,
+    },
+  };
+  const ownerTurn = {
+    ...f.turn,
+    session_id: sid,
+    client_turn_id: "managed.input.op-1",
+    origin: "web",
+    loopx_execution: true,
+    is_owner_instruction: true,
+    loopx_request: ownerRequest,
+  };
   const advanceTurn = {...f.turn, turn_id: "advance", origin: "web", loopx_execution: true, is_owner_instruction: false};
   const scheduledTurn = {...f.turn, turn_id: "scheduled", origin: "web", loopx_execution: true};
-  const externalOwnerTurn = {...f.turn, turn_id: "ext-owner", origin: "external", loopx_execution: true, is_owner_instruction: true};
+  const externalOwnerTurn = {...ownerTurn, turn_id: "ext-owner", origin: "external"};
   const collabOwnerTurn = {...ownerTurn, turn_id: "collab-owner", has_collaboration_request: true};
   const targetOwnerTurn = {...ownerTurn, turn_id: "target-owner", has_external_agent_target: true};
   const acceptedOwnerTurn = {...ownerTurn, turn_id: "accepted-owner", has_acceptance: true};
@@ -130,14 +173,88 @@ test("managed owner_instruction web turns allow edit, cancel, and steer while ot
   assert.deepEqual(selected.input_mutation_allowed_ids, ["queued"]);
 
   assert.equal(planQueuedChatMutation({
-    ...f, turn: ownerTurn,
+    ...f, session: ownerSession, turn: ownerTurn,
     request: {action: "edit", expected_revision: 0, operation_id: "owner-edit", message: "Updated instruction"},
   }).action, "apply");
   assert.equal(planQueuedChatMutation({
-    ...f, turn: ownerTurn,
+    ...f, session: ownerSession, turn: ownerTurn,
     request: {action: "cancel", expected_revision: 0, operation_id: "owner-cancel"},
   }).action, "apply");
-  assert.equal(planQueuedChatSteering({...f, turn: ownerTurn}).action, "dispatch");
+  assert.equal(planQueuedChatReorder({
+    session: ownerSession,
+    turns: [ownerTurn, {...f.turn, turn_id: "plain-web"}],
+    request: {turn_ids: ["plain-web", "queued"]},
+  }).action, "apply");
+  assert.equal(planQueuedChatReorder({
+    session: ownerSession,
+    turns: [advanceTurn, {...f.turn, turn_id: "plain-web"}],
+    request: {turn_ids: ["plain-web", "advance"]},
+  }).error_code, "queue_mutation_source_unavailable");
+  assert.equal(planQueuedChatSteering({...f, session: ownerSession, turn: ownerTurn}).action, "dispatch");
+
+  // OAR managed owner_instruction uses upstream_mode=default and unrestricted_explicit.
+  const oarSession = {
+    ...ownerSession,
+    agent_id: "agy-cli",
+    executor_endpoint_id: "agy-cli",
+    adapter_kind: "oar_runtime",
+    upstream_mode: "default",
+    managed_permission_mode: "unrestricted_explicit",
+  };
+  const oarTurn = {
+    ...ownerTurn,
+    loopx_request: {
+      ...ownerRequest,
+      host: "oar",
+      executor_id: "agy-cli",
+      permission_mode: "unrestricted_explicit",
+    },
+  };
+  assert.equal(planQueuedChatSteering({...f, session: oarSession, turn: oarTurn}).action, "dispatch");
+  assert.deepEqual(
+    planQueuedChatSteering({...f, session: {...oarSession, upstream_mode: "chat"}, turn: oarTurn}),
+    {action: "reject", error_code: "queue_steering_source_unavailable"},
+  );
+
+  // Canonical admission binding drifts fail closed on steer dispatch.
+  assert.deepEqual(
+    planQueuedChatSteering({...f, session: f.session, turn: ownerTurn}),
+    {action: "reject", error_code: "queue_steering_source_unavailable"},
+  );
+  for (const [label, sessionPatch, turnPatch] of [
+    ["workspace-drift", {}, {loopx_request: {...ownerRequest, actor: {...ownerRequest.actor, workspace_path: "/tmp/other"}}}],
+    ["workspace-non-canonical", {managed_workspace_path: "/tmp/loopx-goal-ws/."}, {loopx_request: {...ownerRequest, actor: {...ownerRequest.actor, workspace_path: "/tmp/loopx-goal-ws/."}}}],
+    ["workspace-root", {managed_workspace_path: "/"}, {loopx_request: {...ownerRequest, actor: {...ownerRequest.actor, workspace_path: "/"}}}],
+    ["worktree-drift", {managed_worktree: "/tmp/wt-other"}, {}],
+    ["worktree-null", {managed_worktree: null}, {}],
+    ["loopx-tools-enabled", {loopx_tools: true}, {}],
+    ["loopx-mode-enabled", {loopx_mode: {enabled: true}}, {}],
+    ["upstream-mode-goal", {upstream_mode: "goal"}, {}],
+    ["upstream-mode-default-on-codex", {upstream_mode: "default"}, {}],
+    ["request-extra-key", {}, {loopx_request: {...ownerRequest, extra_key: "unexpected"}}],
+    ["actor-extra-key", {}, {loopx_request: {...ownerRequest, actor: {...ownerRequest.actor, extra_key: "unexpected"}}}],
+    ["collaboration-request-object", {}, {collaboration_request: {id: "collab-1"}}],
+    ["collaboration-request-null", {}, {collaboration_request: null}],
+    ["client-turn-id-mismatch", {}, {client_turn_id: "managed.input.other"}],
+    ["turn-session-id-mismatch", {}, {session_id: "fedcba9876543210fedcba9876543210"}],
+    ["channel-id-drift", {channel_id: "agent.other"}, {}],
+    ["goal-instance-drift", {goal_instance_id: "inst-2"}, {}],
+    ["permission-mode-drift", {managed_permission_mode: "unrestricted_explicit"}, {}],
+    ["permission-mode-null", {managed_permission_mode: null}, {}],
+    ["missing-loopx-request", {}, {loopx_request: undefined}],
+    ["project-context-set", {project_context: {kind: "project_workspace"}}, {}],
+    ["steward-context-set", {steward_context: {kind: "bound_steward"}}, {}],
+  ] as Array<[string, Record<string, unknown>, Record<string, unknown>]>) {
+    assert.deepEqual(
+      planQueuedChatSteering({
+        ...f,
+        session: {...ownerSession, ...sessionPatch},
+        turn: {...ownerTurn, ...turnPatch},
+      }),
+      {action: "reject", error_code: "queue_steering_source_unavailable"},
+      label,
+    );
+  }
 
   for (const blocked of [advanceTurn, scheduledTurn, externalOwnerTurn]) {
     assert.deepEqual(
@@ -155,7 +272,7 @@ test("managed owner_instruction web turns allow edit, cancel, and steer while ot
       {action: "reject", error_code: "queue_mutation_source_unavailable"},
     );
     assert.deepEqual(
-      planQueuedChatSteering({...f, turn: blocked}),
+      planQueuedChatSteering({...f, session: ownerSession, turn: blocked}),
       {action: "reject", error_code: "queue_steering_source_unavailable"},
     );
   }

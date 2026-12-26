@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import cast
 
+from ..control_plane.chat_turn_acceptance import decode_input_mutation_allowed_ids
 from .attachments import normalize_chat_attachments, validate_chat_turn_envelope
 from .ingress_common import IngressStoreHostProtocol, LockFileFn, as_dict, chat_store_transact, store_cache_dropper
 
@@ -53,14 +54,7 @@ def queued_turns_with_mutation_allowed(
             raise ValueError("chat queue selection result has invalid turns")
         turn_ids.add(tid)
         turns.append(row)
-    raw_allowed = payload.get("input_mutation_allowed_ids")
-    if not isinstance(raw_allowed, list):
-        raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
-    allowed_ids: set[str] = set()
-    for item in raw_allowed:
-        if not isinstance(item, str) or not item or item in allowed_ids or item not in turn_ids:
-            raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
-        allowed_ids.add(item)
+    allowed_ids = decode_input_mutation_allowed_ids(payload.get("input_mutation_allowed_ids"), turn_ids)
     return turns, allowed_ids
 
 

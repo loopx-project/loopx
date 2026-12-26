@@ -707,6 +707,117 @@ function requireAdvancementChoices(request: JsonObject, session: JsonObject, tur
   }
 }
 
+const MANAGED_ACTOR_FIELDS = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
+const MANAGED_BASE_FIELDS = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind"];
+const OWNER_INSTRUCTION_FIELDS = [...MANAGED_BASE_FIELDS, "executor_id", "permission_mode"];
+const GOAL_INSTANCE_ID_RE = /^[A-Za-z0-9._-]{1,160}$/;
+const MANAGED_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+const HEX_ID_32_RE = /^[a-f0-9]{32}$/;
+const MANAGED_SESSION_INSTANCE_RE = /^managed-session\.[A-Za-z0-9._:-]{1,120}$/;
+
+function isValidManagedActor(
+  actor: JsonObject,
+  goalId: unknown,
+  goalInstanceId: unknown,
+  sessionId: unknown,
+  delivery: unknown,
+): boolean {
+  return !Object.keys(actor).some(key => !MANAGED_ACTOR_FIELDS.includes(key))
+    && actor.schema_version === "loopx_managed_session_actor_v0"
+    && actor.goal_id === goalId
+    && actor.goal_instance_id === goalInstanceId
+    && actor.workspace_path === delivery
+    && actor.session_id === sessionId
+    && typeof actor.agent_id === "string" && MANAGED_AGENT_ID_RE.test(actor.agent_id)
+    && typeof actor.session_id === "string" && HEX_ID_32_RE.test(actor.session_id);
+}
+
+function validateManagedOwnerInstructionRequest(
+  session: JsonObject,
+  request: JsonObject,
+  expectedHost: string,
+  delivery: unknown,
+): {mode: string; instance: string; delivery: string} | null {
+  const mode = expectedHost === "oar" ? "unrestricted_explicit" :
+    session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+  const instance = request.turn_instance_id;
+  const paths = typeof delivery === "string" && posix.isAbsolute(delivery) ? posix : win32;
+  if (request.operation !== "native_turn" || request.work_kind !== "owner_instruction"
+      || request.host !== expectedHost || request.executor_id !== session.agent_id
+      || request.permission_mode !== mode || (mode !== "workspace_write" && mode !== "unrestricted_explicit")
+      || request.todo_id !== null || request.validation_command !== null
+      || Object.keys(request).some(key => !OWNER_INSTRUCTION_FIELDS.includes(key))
+      || typeof instance !== "string" || !MANAGED_SESSION_INSTANCE_RE.test(instance)
+      || session.upstream_mode !== (expectedHost === "oar" ? "default" : "chat")
+      || session.loopx_tools === true || jsonObject(session.loopx_mode)?.enabled === true
+      || typeof delivery !== "string" || !paths.isAbsolute(delivery)
+      || paths.resolve(delivery) !== delivery || delivery === paths.parse(delivery).root) {
+    return null;
+  }
+  return {mode, instance, delivery};
+}
+
+function isValidManagedOwnerInstructionTurnBinding(
+  session: JsonObject,
+  turn: JsonObject,
+  request: JsonObject,
+  instance: string,
+): boolean {
+  return turn.origin === "web"
+    && turn.session_id === session.session_id
+    && turn.loopx_execution === true
+    && turn.client_turn_id === "managed.input." + instance.slice("managed-session.".length)
+    && turn.collaboration_request === undefined
+    && JSON.stringify(turn.loopx_request) === JSON.stringify(request);
+}
+
+/** Shared canonical binding check for steering a queued managed owner_instruction. */
+export function isManagedOwnerInstructionSteeringAllowed(session: JsonObject, turn: JsonObject): boolean {
+  const expectedHost = managedSessionHostForSession(session);
+  if (expectedHost === null) return false;
+  if (resolveConversationScope(session).kind !== "owner_goal"
+      || session.project_context != null || session.steward_context != null
+      || session.session_mode !== "managed_runtime" || session.upstream_mode === "goal"
+      || session.status === "closed") {
+    return false;
+  }
+  if (typeof session.goal_id !== "string" || typeof session.managed_agent_id !== "string"
+      || (session.goal_instance_id != null && (typeof session.goal_instance_id !== "string"
+        || !GOAL_INSTANCE_ID_RE.test(session.goal_instance_id)))) {
+    return false;
+  }
+  let identity: JsonObject;
+  try {
+    identity = goalAgentConversationIdentity({
+      goal_id: session.goal_id,
+      managed_agent_id: session.managed_agent_id,
+    });
+  } catch {
+    return false;
+  }
+  if (session.channel_id !== identity.channel_id || session.managed_agent_id !== identity.managed_agent_id) {
+    return false;
+  }
+  const workspace = session.managed_workspace_path;
+  if (typeof workspace !== "string" || !workspace) return false;
+  const checkout = session.managed_worktree;
+  if (checkout !== undefined && (typeof checkout !== "string" || checkout === workspace
+      || !(posix.isAbsolute(checkout) || win32.isAbsolute(checkout)))) {
+    return false;
+  }
+  const delivery = checkout ?? workspace;
+  const request = jsonObject(turn.loopx_request);
+  const actor = jsonObject(request?.actor);
+  if (!request || !actor) return false;
+  if (!isValidManagedActor(actor, session.goal_id, session.goal_instance_id ?? null, session.session_id, delivery)
+      || actor.agent_id !== session.managed_agent_id) {
+    return false;
+  }
+  const validated = validateManagedOwnerInstructionRequest(session, request, expectedHost, delivery);
+  if (validated === null) return false;
+  return isValidManagedOwnerInstructionTurnBinding(session, turn, request, validated.instance);
+}
+
 /** Local owner Sessions reuse the same governed Turn host. Registration is a
  * selection, not a grant: the native Turn owner still admits the actual work.
  * A bound steward keeps its stricter provider/source admission below.
@@ -754,44 +865,25 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   // when starting independent work after the checkout disappeared.
   const delivery = absent && !(returning && actor.workspace_path === checkout)
     ? goal.workspace_path : checkout ?? goal.workspace_path;
-  const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
-  if (Object.keys(actor).some(key => !fields.includes(key))
-      || actor.schema_version !== "loopx_managed_session_actor_v0"
-      || actor.goal_id !== goal.goal_id || actor.goal_instance_id !== goal.goal_instance_id
-      || actor.workspace_path !== delivery
-      || actor.session_id !== session.session_id
-      || typeof actor.agent_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(actor.agent_id)
-      || typeof actor.session_id !== "string" || !/^[a-f0-9]{32}$/.test(actor.session_id)) {
+  const fields = MANAGED_ACTOR_FIELDS;
+  if (!isValidManagedActor(actor, goal.goal_id, goal.goal_instance_id, session.session_id, delivery)) {
     throw new EffectRuntimeRequestError("the native Turn must retain its original managed Session and Goal lifetime");
   }
-  const baseFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind"];
+  const baseFields = MANAGED_BASE_FIELDS;
   if (request.work_kind === "owner_instruction") {
     // A local operator can direct the active Loop. This grants no scheduler,
     // Todo, validation, delegation, or settlement authority.
-    const mode = expectedHost === "oar" ? "unrestricted_explicit" :
-      session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
-    const instance = request.turn_instance_id;
-    const instructionFields = [...baseFields, "executor_id", "permission_mode"];
-    const paths = typeof delivery === "string" && posix.isAbsolute(delivery) ? posix : win32;
-    if (request.operation !== "native_turn" || request.host !== expectedHost || request.executor_id !== session.agent_id
-        || request.permission_mode !== mode || (mode !== "workspace_write" && mode !== "unrestricted_explicit")
-        || request.todo_id !== null || request.validation_command !== null
-        || Object.keys(request).some(key => !instructionFields.includes(key))
-        || typeof instance !== "string" || !/^managed-session\.[A-Za-z0-9._:-]{1,120}$/.test(instance)
-        || session.upstream_mode !== (expectedHost === "oar" ? "default" : "chat")
-        || session.loopx_tools === true || jsonObject(session.loopx_mode)?.enabled === true
-        || typeof delivery !== "string" || !paths.isAbsolute(delivery)
-        || paths.resolve(delivery) !== delivery || delivery === paths.parse(delivery).root || restoring
-        || (turn && (turn.origin !== "web" || turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
-          || turn.loopx_execution !== true || !["starting", "running"].includes(String(turn.status))
-          || turn.client_turn_id !== "managed.input." + instance.slice("managed-session.".length)
-          || turn.collaboration_request !== undefined || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))) {
+    const validated = validateManagedOwnerInstructionRequest(session, request, expectedHost, delivery);
+    if (validated === null || restoring
+        || (turn && (!isValidManagedOwnerInstructionTurnBinding(session, turn, request, validated.instance)
+          || turn.turn_id !== session.active_turn_id || !["starting", "running"].includes(String(turn.status))))) {
       throw new EffectRuntimeRequestError("the original managed instruction or its permission is no longer current");
     }
-    const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: delivery,
-      sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(delivery, mode === "unrestricted_explicit", false);
+    const {mode, delivery: normalizedDelivery} = validated;
+    const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: normalizedDelivery,
+      sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(normalizedDelivery, mode === "unrestricted_explicit", false);
     // The exact owner input is dispatched directly, without manager framing.
-    return {actor, workspace_path: delivery, instruction_policy: policy, defer_manager_status: true};
+    return {actor, workspace_path: normalizedDelivery, instruction_policy: policy, defer_manager_status: true};
   }
   const observationOnly = request.work_kind === "monitor";
   const reportWork = request.work_kind === "report";

@@ -1,3 +1,4 @@
+import {isManagedOwnerInstructionSteeringAllowed} from "../collaboration/managed_session_admission.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
@@ -158,7 +159,8 @@ export function planQueuedChatSteering(input: JsonObject): QueueSteeringPlan {
     return reject("queue_turn_already_started");
   }
   if (!["web", "external"].includes(String(turn.origin)) || !isStrictFalseOrUndefined(turn.has_collaboration_request) ||
-      !isStrictFalseOrUndefined(turn.has_external_agent_target) || isBlockedLoopxExecution(turn)) {
+      !isStrictFalseOrUndefined(turn.has_external_agent_target) || isBlockedLoopxExecution(turn) ||
+      (turn.loopx_execution === true && !isManagedOwnerInstructionSteeringAllowed(session, turn))) {
     return reject("queue_steering_source_unavailable");
   }
   if (session.active_turn_id !== target || !["starting", "running"].includes(String(input.active_status))) {
