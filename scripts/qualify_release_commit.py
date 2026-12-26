@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -426,6 +427,38 @@ def _isolated_env(
     return env
 
 
+_SIG_DFL_EXEC_TRAMPOLINE = (
+    "import os, signal, sys; "
+    "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+    "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])"
+)
+
+
+def _command_with_default_sigint(
+    cmd: Sequence[str],
+    *,
+    sigint_handler: Any | None = None,
+    os_name: str | None = None,
+) -> list[str]:
+    """Restore SIGINT=SIG_DFL in POSIX Python children when launched under SIG_IGN.
+
+    Background shells commonly ignore SIGINT, which child processes inherit across
+    exec and which causes SIGINT-sensitive tests to hang until timeout. Using an
+    inline exec trampoline avoids preexec_fn inside ThreadPoolExecutor and leaves
+    interactive runs completely unchanged.
+    """
+    argv = [str(part) for part in cmd]
+    if not argv:
+        return argv
+    effective_os = os.name if os_name is None else os_name
+    if effective_os != "posix":
+        return argv
+    handler = signal.getsignal(signal.SIGINT) if sigint_handler is None else sigint_handler
+    if handler != signal.SIG_IGN:
+        return argv
+    return [argv[0], "-c", _SIG_DFL_EXEC_TRAMPOLINE, *argv[1:]]
+
+
 def _split_inputs(
     repo_root: Path, durations_path: Path | None, *, store_durations: bool,
 ) -> tuple[str, bytes | None]:
@@ -676,7 +709,8 @@ def run_preflight(
         try:
             with (output_dir / "preflight.log").open("w", encoding="utf-8") as stream:
                 result = subprocess.run(
-                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                    _command_with_default_sigint(cmd),
+                    cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
                 )
         finally:
             attempt.shutdown(runtime_stopper)
@@ -773,7 +807,8 @@ def _run_shard(
         try:
             with (output_dir / f"{name}.log").open("w", encoding="utf-8") as stream:
                 result = subprocess.run(
-                    cmd, cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
+                    _command_with_default_sigint(cmd),
+                    cwd=repo_root, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False
                 )
             wall_seconds = time.perf_counter() - start
             completed_at_unix = time.time()

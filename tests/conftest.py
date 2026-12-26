@@ -155,6 +155,15 @@ def tmp_path(request, case_mktemp):
     return case_mktemp(name)
 
 
+@pytest.fixture(scope="module")
+def shared_module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Opt-in disposable SQLite Effect runtime shared across one test module."""
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    with managed_module_sqlite_runtime(tmp_path_factory, "shared-module-sqlite-runtime") as runtime_tmp:
+        yield runtime_tmp
+
+
 @pytest.fixture
 def installed_oar_manifest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Give a synthetic Doctor installation its package discovery input."""

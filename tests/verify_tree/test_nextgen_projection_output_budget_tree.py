@@ -4,7 +4,7 @@ Exercises external caller-visible CLI contracts ONLY via subprocess invocations 
 `LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.entrypoint"]`),
 inspecting public JSON/Markdown stdout envelopes, exit codes, and durable filesystem state.
 
-Covers five high-signal black-box contract nodes:
+Covers six high-signal black-box contract nodes:
 - VT-PROJ-BUDGET-01: `start-goal` compact projection lifecycle (fresh & connected Goal,
   compact vs `--include-command-pack-detail` cold path, explicit `--capability-route`
   without text-guessed routing, JSON & Markdown envelopes, and zero side effects on
@@ -24,6 +24,9 @@ Covers five high-signal black-box contract nodes:
   lifecycle (matching `status`/`quota` basis, explicit/recommended retirement after later
   observations, stale basis fail-closed conflict without mutating `runs/index.jsonl`, and
   refreshed basis acceptance) plus read-only `quota status`/`quota plan` projections.
+- VT-PROJ-BUDGET-06: Large historical run-log scaling ceiling across File and SQLite:
+  multi-megabyte run history keeps black-box `status` and `quota should-run` responses
+  strictly bounded, read-only, free of bulk historical echoes, and parity-identical.
 
 Zero internal `loopx.*` imports, zero `tests.*` imports, and zero monkeypatches so the
 exact suite can run unchanged against a next-gen rewrite (TypeScript, Rust, or Go).
@@ -1173,6 +1176,141 @@ def test_vt_proj_budget_05_quota_next_action_basis_and_vision_budget_parity(
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_file = pool.submit(_run_provider_basis_parity, "file")
         f_sqlite = pool.submit(_run_provider_basis_parity, "sqlite")
+        observed["file"] = f_file.result()
+        observed["sqlite"] = f_sqlite.result()
+
+    assert observed["file"] == observed["sqlite"], observed
+
+
+def test_vt_proj_budget_06_large_run_history_keeps_status_and_quota_bounded(
+    tmp_path: Path,
+) -> None:
+    """VT-PROJ-BUDGET-06: Multi-megabyte run history keeps black-box status and quota projections bounded on File and SQLite."""
+    goal_id = "vt-proj-06-goal"
+    agent_id = "worker-a"
+    bulk_marker = "hist-bulk-padding-"
+    history_entries = 1200
+    padding = "x" * 4096
+
+    def _run_large_history_contract(provider: str) -> dict[str, Any]:
+        root = tmp_path / provider
+        project_dir, home_dir, _registry_path, runtime_root, base_args = _bootstrap_goal(
+            root,
+            goal_id=goal_id,
+            agents=(agent_id,),
+            provider=provider,
+        )
+        added = _add_todo(
+            base_args=base_args,
+            goal_id=goal_id,
+            role="agent",
+            text="Verify bounded status and quota projection under large run history.",
+            priority="P1",
+            extra_args=("--claimed-by", agent_id),
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert added["ok"] is True, added
+
+        rc_seed, seed_payload, proc_seed = _run_json(
+            *base_args,
+            "refresh-state",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--no-global-sync",
+            "--suppress-external-sinks",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_seed == 0, (rc_seed, seed_payload, proc_seed.stderr)
+
+        index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+        existing_lines = [
+            line for line in index_path.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        assert existing_lines, "expected refresh-state to emit canonical run index entry"
+        template_entry = json.loads(existing_lines[-1])
+        synthetic_lines = [
+            json.dumps(
+                {
+                    **template_entry,
+                    "run_id": f"hist-run-{idx:05d}",
+                    "generated_at": (
+                        f"2026-01-{(idx // 60) + 1:02d}T"
+                        f"{(idx // 3) % 24:02d}:{(idx % 60):02d}:00Z"
+                    ),
+                    "summary": f"{bulk_marker}{idx:05d}:{padding}",
+                    "work_evidence": [f"{bulk_marker}work-{idx:05d}:{padding[:512]}"],
+                    "validation_evidence": [f"{bulk_marker}val-{idx:05d}:{padding[:512]}"],
+                },
+                separators=(",", ":"),
+            )
+            for idx in range(history_entries)
+        ]
+        index_path.write_text(
+            "\n".join([*synthetic_lines, *existing_lines]) + "\n",
+            encoding="utf-8",
+        )
+        before_bytes = index_path.read_bytes()
+        assert len(before_bytes) > 5 * 1024 * 1024, len(before_bytes)
+
+        rc_status, status_payload, proc_status = _run_json(
+            *base_args,
+            "status",
+            "--include-task-graph",
+            "--limit",
+            "1",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_status == 0, (rc_status, status_payload, proc_status.stderr)
+        status_bytes = len(proc_status.stdout.encode("utf-8"))
+        assert status_bytes < 256 * 1024, status_bytes
+        assert bulk_marker not in proc_status.stdout
+
+        rc_quota, quota_payload, proc_quota = _run_json(
+            *base_args,
+            "quota",
+            "should-run",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--codex-app",
+            "--context-delivery",
+            "off",
+            "--limit",
+            "1",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_quota == 0, (rc_quota, quota_payload, proc_quota.stderr)
+        quota_bytes = len(proc_quota.stdout.encode("utf-8"))
+        assert quota_bytes < 256 * 1024, quota_bytes
+        assert bulk_marker not in proc_quota.stdout
+        assert quota_payload["effective_action"] == "normal_run", quota_payload
+        assert quota_payload["selected_todo"]["todo_id"] == added["todo_id"]
+        assert index_path.read_bytes() == before_bytes
+
+        item = next(
+            row for row in status_payload["attention_queue"]["items"]
+            if row["goal_id"] == goal_id
+        )
+        return {
+            "status_bounded": status_bytes < 256 * 1024,
+            "quota_bounded": quota_bytes < 256 * 1024,
+            "effective_action": quota_payload["effective_action"],
+            "selected_todo_matched": quota_payload["selected_todo"]["todo_id"] == added["todo_id"],
+            "attention_goal_id": item["goal_id"],
+            "index_unchanged": True,
+        }
+
+    observed: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_file = pool.submit(_run_large_history_contract, "file")
+        f_sqlite = pool.submit(_run_large_history_contract, "sqlite")
         observed["file"] = f_file.result()
         observed["sqlite"] = f_sqlite.result()
 
