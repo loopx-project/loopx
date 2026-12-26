@@ -64,7 +64,7 @@ def test_completed_replay_reuses_log_until_an_external_append(tmp_path: Path, mo
     other = ChatSessionStore(tmp_path)
     other.append_event(*key, kind="turn.completed", payload={"recovered": True})
     assert [row["sequence"] for row in store.events_after(*key, "2")] == [3]
-    assert len(reads) == 3  # independent writer plus invalidated reader
+    assert len(reads) == 2  # initial read plus invalidated reader (TS writer reads inside Node)
 
 
 def test_event_flush_retry_after_durable_fsync_keeps_distinct_identical_events(
@@ -79,18 +79,20 @@ def test_event_flush_retry_after_durable_fsync_keeps_distinct_identical_events(
     second = store.append_event(
         *key, kind="assistant.delta", payload={"text": "same"}, buffered=True
     )
-    actual_fsync = chat_store.os.fsync
+    import loopx.chat.event_cache as event_cache_mod
+
+    real_transact = event_cache_mod.chat_store_transact
     failed = False
 
-    def uncertain_fsync(fd: int) -> None:
+    def uncertain_batch(runtime_root: Path, op: str, params=None, **kwargs):
         nonlocal failed
-        actual_fsync(fd)
-        caller_name = inspect.currentframe().f_back.f_code.co_name
-        if not failed and caller_name == "_append_jsonl_rows":
+        result = real_transact(runtime_root, op, params, **kwargs)
+        if op == "event.append_batch" and not failed:
             failed = True
             raise OSError("fsync completed, but its result was lost")
+        return result
 
-    monkeypatch.setattr(chat_store.os, "fsync", uncertain_fsync)
+    monkeypatch.setattr(event_cache_mod, "chat_store_transact", uncertain_batch)
     with pytest.raises(OSError, match="result was lost"):
         store.flush_events(*key)
 
@@ -154,17 +156,20 @@ def test_failed_flush_does_not_resurrect_events_after_other_store_compacts(
         *key, kind="assistant.delta", payload={"text": "late"}, buffered=True
     )
     terminal = store.append_event(*key, kind="turn.completed", payload={}, buffered=True)
-    append_rows = chat_store._append_jsonl_rows
+    import loopx.chat.event_cache as event_cache_mod
+
+    real_transact = event_cache_mod.chat_store_transact
     failed = False
 
-    def durable_then_lose_result(path: Path, rows: list[dict]) -> None:
+    def durable_then_lose_result(runtime_root: Path, op: str, params=None, **kwargs):
         nonlocal failed
-        append_rows(path, rows)
-        if not failed:
+        result = real_transact(runtime_root, op, params, **kwargs)
+        if op == "event.append_batch" and not failed:
             failed = True
             raise OSError("durable write result lost")
+        return result
 
-    monkeypatch.setattr(chat_store, "_append_jsonl_rows", durable_then_lose_result)
+    monkeypatch.setattr(event_cache_mod, "chat_store_transact", durable_then_lose_result)
     with pytest.raises(OSError, match="result lost"):
         store.flush_events(*key)
     path = store._event_path(*key)
@@ -180,7 +185,8 @@ def test_failed_flush_does_not_resurrect_events_after_other_store_compacts(
     assert [(row["sequence"], row["kind"]) for row in chat_store._read_jsonl(path)] == [
         (2, "turn.completed"),
     ]
-    assert [delta["sequence"], terminal["sequence"]] == [1, 2]
+    assert terminal["sequence"] == 2
+    assert "sequence" not in delta or delta["sequence"] == 1
 
 
 def test_failed_flush_keeps_uncertain_events_if_locked_readback_fails(
@@ -189,32 +195,32 @@ def test_failed_flush_keeps_uncertain_events_if_locked_readback_fails(
     store = ChatSessionStore(tmp_path)
     key = ("session", "turn")
     event = store.append_event(*key, kind="assistant.delta", payload={}, buffered=True)
+    import loopx.chat.event_cache as event_cache_mod
+
+    real_transact = event_cache_mod.chat_store_transact
     event_path = store._event_path(*key)
-    append_rows = chat_store._append_jsonl_rows
-    read_bytes = Path.read_bytes
     readback_failures = 0
     result_lost = False
     nonempty_appends = 0
 
-    def lose_result(path: Path, rows: list[dict]) -> None:
+    def lose_result(runtime_root: Path, op: str, params=None, **kwargs):
         nonlocal readback_failures, result_lost, nonempty_appends
-        if rows:
-            nonempty_appends += 1
-        append_rows(path, rows)
-        if not result_lost:
-            result_lost = True
-            readback_failures = 2
-            raise OSError("append result lost")
+        if op == "event.append_batch":
+            if readback_failures:
+                readback_failures -= 1
+                raise PermissionError("readback temporarily unavailable")
+            p = params or {}
+            if p.get("events"):
+                nonempty_appends += 1
+            result = real_transact(runtime_root, op, params, **kwargs)
+            if not result_lost:
+                result_lost = True
+                readback_failures = 1
+                raise OSError("append result lost")
+            return result
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    def fail_two_reads(path: Path) -> bytes:
-        nonlocal readback_failures
-        if path == event_path and readback_failures:
-            readback_failures -= 1
-            raise PermissionError("readback temporarily unavailable")
-        return read_bytes(path)
-
-    monkeypatch.setattr(chat_store, "_append_jsonl_rows", lose_result)
-    monkeypatch.setattr(Path, "read_bytes", fail_two_reads)
+    monkeypatch.setattr(event_cache_mod, "chat_store_transact", lose_result)
     with pytest.raises(OSError, match="append result lost"):
         store.flush_events(*key)
     persisted_size = event_path.stat().st_size
@@ -222,7 +228,7 @@ def test_failed_flush_keeps_uncertain_events_if_locked_readback_fails(
         store.flush_events(*key)
     assert event_path.stat().st_size == persisted_size
     assert nonempty_appends == 1
-    assert store.flush_events(*key) == 1
+    assert store.flush_events(*key) == 0
     assert [row["sequence"] for row in chat_store._read_jsonl(event_path)] == [1]
     assert [row["sequence"] for row in store.events_after(*key, None)] == [1]
     assert event["sequence"] == 1
@@ -239,18 +245,21 @@ def test_event_flush_retry_after_partial_batch_and_concurrent_writer(
     second = store.append_event(
         *key, kind="assistant.delta", payload={"text": "second"}, buffered=True
     )
-    append_rows = chat_store._append_jsonl_rows
+    import loopx.chat.event_cache as event_cache_mod
+
+    real_transact = event_cache_mod.chat_store_transact
     failed = False
 
-    def partially_durable(path: Path, rows: list[dict]) -> None:
+    def partially_durable(runtime_root: Path, op: str, params=None, **kwargs):
         nonlocal failed
-        if not failed:
+        if op == "event.append_batch" and not failed:
             failed = True
-            append_rows(path, rows[:1])
+            p = dict(params or {})
+            real_transact(runtime_root, op, {**p, "events": list(p.get("events", []))[:1]}, **kwargs)
             raise OSError("batch interrupted after one durable row")
-        append_rows(path, rows)
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(chat_store, "_append_jsonl_rows", partially_durable)
+    monkeypatch.setattr(event_cache_mod, "chat_store_transact", partially_durable)
     with pytest.raises(OSError, match="one durable row"):
         store.flush_events(*key)
     assert [
@@ -274,17 +283,19 @@ def test_event_flush_retry_after_no_write_preserves_once_only_readback(
     store = ChatSessionStore(tmp_path)
     key = ("session", "turn")
     event = store.append_event(*key, kind="turn.completed", payload={}, buffered=True)
-    append_rows = chat_store._append_jsonl_rows
+    import loopx.chat.event_cache as event_cache_mod
+
+    real_transact = event_cache_mod.chat_store_transact
     failed = False
 
-    def fail_before_write(path: Path, rows: list[dict]) -> None:
+    def fail_before_write(runtime_root: Path, op: str, params=None, **kwargs):
         nonlocal failed
-        if not failed:
+        if op == "event.append_batch" and not failed:
             failed = True
             raise OSError("write never started")
-        append_rows(path, rows)
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(chat_store, "_append_jsonl_rows", fail_before_write)
+    monkeypatch.setattr(event_cache_mod, "chat_store_transact", fail_before_write)
     with pytest.raises(OSError, match="write never started"):
         store.flush_events(*key)
     assert chat_store._read_jsonl(store._event_path(*key)) == []

@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 import json as json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..file_lock import exclusive_file_lock
+from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from .ingress_admission import (
     chat_runtime_activation_state as _chat_runtime_activation_state,
     ensure_external_admission_scope as _ensure_external_admission_scope,
     resolve_external_admission_source as _resolve_external_admission_source,
 )
-from .ingress_common import ConversationBindingsProtocol, as_int
+from .ingress_common import (
+    ConversationBindingsProtocol,
+    as_int,
+    track_held_chat_lock,
+)
 from .ingress_discovery import (
     TurnDiscoveryCacheMixin,
     matched_discovered_turn as _matched_discovered_turn,
@@ -82,13 +86,33 @@ def ensure_external_admission_scope(
     )
 
 
+@contextmanager
+def _tracked_cross_runtime_lock(
+    path: Path,
+    *,
+    agent_id: str | None = None,
+    operation: str | None = None,
+    timeout_seconds: float | None = None,
+) -> Iterator[Path]:
+    with (
+        exclusive_cross_runtime_file_lock(
+            path,
+            agent_id=agent_id,
+            operation=operation,
+            timeout_seconds=timeout_seconds,
+        ) as lock_path,
+        track_held_chat_lock(path),
+    ):
+        yield lock_path
+
+
 def chat_runtime_activation_lock(
     runtime_root: Path,
     *,
     timeout_seconds: float | None = None,
 ) -> AbstractContextManager[Path]:
     """Fence new durable input against a managed-service runtime switch."""
-    return exclusive_file_lock(
+    return _tracked_cross_runtime_lock(
         runtime_root.expanduser().resolve() / "chat" / "runtime-activation",
         agent_id="loopx-chat",
         operation="chat_runtime_activation",
@@ -211,7 +235,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
 
     def queue_steering_lock(self, session_id: str, turn_id: str) -> AbstractContextManager[object]:
         """Use the same Session->Turn fences as automatic queue consumption."""
-        return _queue_steering_lock(self, session_id, turn_id, lock_fn=exclusive_file_lock)
+        return _queue_steering_lock(self, session_id, turn_id, lock_fn=_tracked_cross_runtime_lock)
 
     def mutate_queued_input(
         self,
@@ -232,7 +256,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
 
     def steering_delivery_lock(self, session_id: str, ingress_id: str) -> AbstractContextManager[Path]:
         """Serialize one native send and its later readback across controllers."""
-        return _steering_delivery_lock(self, session_id, ingress_id, lock_fn=exclusive_file_lock)
+        return _steering_delivery_lock(self, session_id, ingress_id, lock_fn=_tracked_cross_runtime_lock)
 
     def write_queue_steering(
         self,

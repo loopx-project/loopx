@@ -757,6 +757,7 @@ export function createEffectRuntimeHandlers(
     ["chat.turn.recovery_allowed", lazyHandler(() => import("./turn_driver/chat_turn_acceptance.ts"), ({mayRecoverChatTurn}) => mayRecoverChatTurn)],
     ["chat.proposal.project_freshness", lazyHandler(() => import("./collaboration/chat_proposal_freshness.ts"), ({projectProposalFreshness}) => projectProposalFreshness)],
     ["chat.action.normalize", lazyHandler(() => import("./collaboration/chat_action_normalization.ts"), ({normalizeChatAction}) => normalizeChatAction)],
+    ["chat.store.transact", lazyHandler(() => import("./chat/chat_store_handler.ts"), ({transactChatStore}) => transactChatStore)],
     ["collaboration.delegation.observe", lazyHandler(() => import("./collaboration/delegation.ts"), ({transitionDelegationObservation}) => transitionDelegationObservation)],
     ["collaboration.delegation.observe_wake", lazyHandler(() => import("./collaboration/delegation.ts"), ({decideDelegationWakeObservation}) => decideDelegationWakeObservation)],
     ["collaboration.delegation.recover_validated_settlement", lazyHandler(() => import("./collaboration/delegation.ts"), ({recoverValidatedDelegationSettlement}) => recoverValidatedDelegationSettlement)],

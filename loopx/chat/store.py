@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -45,6 +45,7 @@ from .ingress_common import (
     QueuedTurnAttachmentRecoveryError,
     attached_live_steering_unavailable as attached_live_steering_unavailable,
     session_live_steering_supported as session_live_steering_supported,
+    track_held_chat_lock,
 )
 from .ingress_discovery import admission_turn_rows
 from .ingress_queue import settle_expired_queued_turns
@@ -61,7 +62,12 @@ from ..control_plane.collaboration.source_chat_observation import (
     _read_json as _read_json,
 )
 from ..control_plane.runtime.time import chronology_key
-from ..file_lock import exclusive_file_lock, try_exclusive_file_lock, write_json_atomic
+from ..file_lock import (
+    exclusive_cross_runtime_file_lock,
+    exclusive_file_lock,
+    try_exclusive_file_lock,
+    write_json_atomic,
+)
 
 
 CHAT_STORE_SCHEMA_VERSION = "loopx_chat_store_v1"
@@ -281,7 +287,11 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
     @contextmanager
     def _locked_session_path(self, session_id: str, operation: str) -> Iterator[Path]:
         path = self._session_path(session_id)
-        with self._session_lock(session_id), exclusive_file_lock(path, agent_id="loopx-chat", operation=operation):
+        with (
+            self._session_lock(session_id),
+            exclusive_cross_runtime_file_lock(path, agent_id="loopx-chat", operation=operation),
+            track_held_chat_lock(path),
+        ):
             yield path
 
     def _session_maintenance_lock(self, session_id: str) -> threading.Lock:
@@ -293,8 +303,10 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
     def locked_session_maintenance(self, session_id: str, operation: str) -> Iterator[Path]:
         """Serialize session archival rotation and startup event compaction in O(1) FDs."""
         path = self._session_dir(session_id) / ".maintenance"
-        with self._session_maintenance_lock(session_id), exclusive_file_lock(
-            path, agent_id="loopx-chat", operation=operation
+        with (
+            self._session_maintenance_lock(session_id),
+            exclusive_cross_runtime_file_lock(path, agent_id="loopx-chat", operation=operation),
+            track_held_chat_lock(path),
         ):
             yield path
 
@@ -304,7 +316,10 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
     @contextmanager
     def _locked_turn_path(self, session_id: str, turn_id: str, operation: str) -> Iterator[Path]:
         path = self._turn_path(session_id, turn_id)
-        with exclusive_file_lock(path, agent_id="loopx-chat", operation=operation):
+        with (
+            exclusive_cross_runtime_file_lock(path, agent_id="loopx-chat", operation=operation),
+            track_held_chat_lock(path),
+        ):
             yield path
 
     def turn_execution_lock_path(self, session_id: str, turn_id: str) -> Path:
@@ -949,7 +964,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
                if return_dispatch_provider and origin == "manager_followup" and role == "agent" else {}),
             "created_at": utc_now(),
         }
-        with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):
+        with exclusive_cross_runtime_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):
             if message_id:
                 check_anchor = origin == "manager_followup" and return_source_message_id is not None
                 rows = _read_jsonl(path, strict=check_anchor, raise_on_error=check_anchor)

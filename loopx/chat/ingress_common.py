@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
@@ -411,3 +412,155 @@ class IngressStoreHostProtocol(Protocol):
     ) -> bool: ...
 
     def flush_events(self, session_id: str, turn_id: str) -> int: ...
+
+
+_HELD_CHAT_LOCKS = threading.local()
+
+
+_CHAT_ERROR_TYPES: dict[str, type[Exception]] = {
+    "chat_key_error": KeyError,
+    "chat_value_error": ValueError,
+    "chat_runtime_error": RuntimeError,
+    "chat_os_error": OSError,
+    "chat_attachment_recovery_error": QueuedTurnAttachmentRecoveryError,
+    "chat_turn_acceptance_read_error": ChatTurnAcceptanceReadError,
+}
+
+
+def _restore_source_number_tokens(root: dict[str, object], tokens: object) -> None:
+    """Restore exact Python int/float values rounded by JS JSON.stringify on RPC return."""
+    if not isinstance(tokens, list):
+        return
+    for entry in tokens:
+        if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], list) and entry[0] and isinstance(entry[1], str)):
+            continue
+        path, token = entry[0], entry[1]
+        cur: object = root
+        for seg in path[:-1]:
+            cur = (cur.get(seg) if isinstance(cur, dict) and isinstance(seg, str)
+                   else cur[seg] if isinstance(cur, list) and type(seg) is int and 0 <= seg < len(cur)
+                   else None)
+            if cur is None:
+                break
+        if cur is None:
+            continue
+        try:
+            val: int | float = float(token) if any(c in token for c in ".eE") else int(token)
+        except ValueError:
+            continue
+        leaf = path[-1]
+        if isinstance(cur, dict) and isinstance(leaf, str) and leaf in cur:
+            cur[leaf] = val
+        elif isinstance(cur, list) and type(leaf) is int and 0 <= leaf < len(cur):
+            cur[leaf] = val
+
+
+@contextmanager
+def track_held_chat_lock(path: Path) -> Iterator[None]:
+    """Bind the exact acquired cross-runtime lock token to this thread."""
+    from ..file_lock import cross_runtime_lock_witness
+
+    resolved = str(path.resolve())
+    token = str(cross_runtime_lock_witness(path).get("token") or "")
+    held: dict[str, list[str]] = getattr(_HELD_CHAT_LOCKS, "tokens", None) or {}
+    _HELD_CHAT_LOCKS.tokens = held
+    held.setdefault(resolved, []).append(token)
+    try:
+        yield
+    finally:
+        if (stack := held.get(resolved)) is not None:
+            stack.pop()
+            if not stack:
+                held.pop(resolved, None)
+
+
+def current_held_lock_witnesses(paths: Sequence[Path]) -> list[dict[str, object]]:
+    """Return lock handoff witnesses ONLY when this thread holds the live token."""
+    from ..file_lock import cross_runtime_lock_witness
+
+    held: dict[str, list[str]] | None = getattr(_HELD_CHAT_LOCKS, "tokens", None)
+    if not held:
+        return []
+    out: list[dict[str, object]] = []
+    for path in paths:
+        if stack := held.get(str(path.resolve())):
+            live = cross_runtime_lock_witness(path)
+            if live.get("token") != stack[-1]:
+                raise RuntimeError("held cross-runtime lock token changed unexpectedly")
+            out.append(live)
+    return out
+
+
+def _raise_chat_store_error(exc: Exception, *, on_error_path: Callable[[Path], None] | None = None) -> None:
+    from ..chat import ChatMessagePayloadConflictError
+    from ..control_plane.runtime.effect_client_errors import EffectRuntimeRejected, EffectRuntimeRemoteError
+
+    if not isinstance(exc, EffectRuntimeRemoteError):
+        raise exc
+    code, message = exc.diagnostic_code, str(exc)
+    details = exc.details if isinstance(exc, EffectRuntimeRejected) else ()
+    if code == "chat_os_error" and on_error_path is not None and details and details[0]:
+        on_error_path(Path(details[0]))
+    if (err_cls := _CHAT_ERROR_TYPES.get(code)) is not None:
+        raise err_cls(message) from exc
+    if code == "chat_message_conflict":
+        msg_id, _, field = (details[0] if details else "").partition(":")
+        raise ChatMessagePayloadConflictError(msg_id, field) from exc
+    if code in {"chat_session_busy", "chat_session_conflict"}:
+        from .store import ChatSessionBusyError, ChatSessionConflictError
+
+        raise (ChatSessionBusyError if code == "chat_session_busy" else ChatSessionConflictError)(message) from exc
+    raise exc
+
+
+def chat_store_transact(
+    runtime_root: Path,
+    op: str,
+    params: Mapping[str, object] | None = None,
+    *,
+    held_lock_paths: Sequence[Path] = (),
+    number_source: object = None,
+    drop_cache: Callable[[tuple[str, str]], None] | None = None,
+    on_error_path: Callable[[Path], None] | None = None,
+) -> dict[str, object]:
+    """Dispatch one atomic disk transaction to the TypeScript Chat store owner."""
+    from ..control_plane.effect_runtime import effect_runtime_result
+    from ..control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
+    from ..control_plane.runtime.tcp_pool import source_number_tokens
+
+    payload: dict[str, object] = {
+        "op": op,
+        "runtime_root": str(runtime_root.expanduser().resolve()),
+        **(dict(params) if params is not None else {}),
+    }
+    witnesses = current_held_lock_witnesses(held_lock_paths)
+    if witnesses:
+        payload["held_locks"] = witnesses
+    if number_source is not None:
+        tokens = source_number_tokens(number_source)
+        if tokens:
+            payload["source_number_tokens"] = tokens
+    try:
+        raw: object = effect_runtime_result("chat.store.transact", payload)
+    except EffectRuntimeRemoteError as exc:
+        _raise_chat_store_error(exc, on_error_path=on_error_path)
+        raise
+    result = as_dict(raw)
+    _restore_source_number_tokens(result, result.pop("source_number_tokens", None))
+    if drop_cache is not None:
+        single = result.get("dropped_event_key")
+        if isinstance(single, list) and len(single) == 2:
+            drop_cache((str(single[0]), str(single[1])))
+        multiple = result.get("dropped_keys")
+        if isinstance(multiple, list):
+            for entry in multiple:
+                if isinstance(entry, list) and len(entry) == 2:
+                    drop_cache((str(entry[0]), str(entry[1])))
+    return result
+
+
+def store_cache_dropper(host: object) -> Callable[[tuple[str, str]], None] | None:
+    """Return the store event-cache drop callback when present."""
+    cache = getattr(host, "_event_cache", None)
+    drop = getattr(cache, "drop", None)
+    return cast(Callable[[tuple[str, str]], None], drop) if callable(drop) else None
