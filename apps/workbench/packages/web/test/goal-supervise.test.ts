@@ -9,6 +9,7 @@ import { evaluateTodoSupervisionPlan } from '../../../../../loopx/control_plane/
 import { GoalTodoDock } from '../src/components/GoalTodoDock';
 import { setLocale } from '../src/i18n';
 import { buildAutoSuperviseInstruction } from '../src/loopx/goal-supervise';
+import { LoopxStatusError } from '../src/loopx/status';
 import {
   executeGoalSuperviseCore,
   fetchGoalSupervisePlan,
@@ -537,6 +538,103 @@ test('executeGoalSuperviseCore preserves HTTP 409 partial-failure receipt and th
 
   globalThis.fetch = (async () => responseJson({ error: 'not found' }, 404)) as typeof fetch;
   await assert.rejects(() => executeGoalSuperviseCore('tok', 'goal-alpha'), (err: unknown) => err instanceof TodoApiError && err.status === 404);
+});
+
+test('fetchGoalSupervisePlan fails closed on malformed or non-JSON HTTP 200 responses and GoalTodoDock surfaces loadError', async () => {
+  const malformedResponses: Array<() => Response> = [
+    () => responseJson({}),
+    () => responseJson({ ok: true }),
+    () => responseJson({ ok: true, plan: null }),
+    () => responseJson({ ok: true, plan: { items: 'not-an-array', open_count: 0 } }),
+    () => responseJson({ ok: true, plan: { items: [], open_count: -1 } }),
+    () => responseJson({ ok: true, plan: { items: [] } }),
+    () => new Response('<html>bad proxy</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+  ];
+
+  for (const makeResp of malformedResponses) {
+    globalThis.fetch = (async () => makeResp()) as typeof fetch;
+    await assert.rejects(
+      () => fetchGoalSupervisePlan('tok', 'goal-alpha', undefined, 'host-1'),
+      (err: unknown) => err instanceof LoopxStatusError && err.kind === 'bad-data',
+    );
+  }
+
+  // GoalTodoDock surfaces loadError even if attentionOpenCount drops to 0.
+  globalThis.fetch = (async () => responseJson({ ok: true })) as typeof fetch;
+  const renderer = renderDock({ attentionOpenCount: 1, canReply: true });
+  await flush();
+  const feedback1 = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-feedback' });
+  assert.equal(feedback1.props.role, 'alert');
+
+  act(() => {
+    renderer.update(React.createElement(GoalTodoDock, {
+      goalId: 'goal-alpha',
+      token: 'secret-token-value',
+      hostId: 'host-1',
+      attentionOpenCount: 0,
+      canReply: true,
+      onOpenTasks: () => {},
+    }));
+  });
+  await flush();
+  const quietBar = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' });
+  assert.ok(quietBar, 'Active loadError must stay visible when attentionOpenCount is 0');
+  assert.ok(textOf(quietBar).includes('missing an items array'));
+  act(() => renderer.unmount());
+});
+
+test('GoalTodoDock shows superviseAborted (never "0 failed") when follow-up onAutoSupervise aborts after direct resolve succeeds', async () => {
+  const todos = [
+    {
+      todo_id: 'u-direct',
+      role: 'user',
+      title: 'Close stale check',
+      status: 'open',
+      task_class: 'user_action',
+      bound_agent: 'codex',
+      supervise_recommendation: {
+        schema_version: 'todo_supervise_recommendation_v0',
+        action: 'complete',
+        reversible: true,
+        summary: 'Already verified',
+      },
+    },
+    { todo_id: 'u-auto', role: 'user', title: 'Review draft', status: 'open', task_class: 'user_action' },
+  ];
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      return responseJson({
+        ok: true,
+        goal_id: 'goal-alpha',
+        executed: true,
+        completed_todo_ids: ['u-direct'],
+        unblocked_todo_ids: [],
+        failed_todos: [],
+        agent_supervise_ids: ['u-auto'],
+        hard_gate_hold_ids: [],
+        deferred_or_blocked_ids: [],
+      });
+    }
+    return responseJson(coreEnvelope(todos));
+  }) as typeof fetch;
+
+  const renderer = renderDock({
+    attentionOpenCount: 2,
+    canReply: true,
+    onAutoSupervise: async () => {
+      throw new DOMException('Aborted', 'AbortError');
+    },
+  });
+  await flush();
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' }).props.onClick();
+    await tick();
+  });
+  await flush();
+  const feedback = textOf(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-feedback' }));
+  assert.ok(feedback.includes('请求已中断'), `Expected superviseAborted copy, got: ${feedback}`);
+  assert.ok(!feedback.includes('0 项未完成'), `Must not report 0 failed, got: ${feedback}`);
+  act(() => renderer.unmount());
 });
 
 test('App.tsx wires topbar detail badge with >0 visibility guard and 9+ cap', () => {

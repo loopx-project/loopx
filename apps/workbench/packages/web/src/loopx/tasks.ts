@@ -424,9 +424,22 @@ const CORE_SUPERVISE_LANES = new Set<CoreTodoSuperviseLane>([
 ]);
 
 function parseCoreSupervisePlan(raw: unknown, fallbackGoalId: string): CoreTodoSupervisePlan {
-  const envelope = rec(raw);
-  const p = rec(envelope.plan ?? raw);
-  const itemsRaw = Array.isArray(p.items) ? p.items : [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Core todo supervise plan response must be a JSON object');
+  }
+  const envelope = raw as Raw;
+  const rawPlan = Object.hasOwn(envelope, 'plan') ? envelope.plan : envelope;
+  if (!rawPlan || typeof rawPlan !== 'object' || Array.isArray(rawPlan)) {
+    throw new Error('Core todo supervise plan payload is missing a plan object');
+  }
+  const p = rawPlan as Raw;
+  if (!Array.isArray(p.items)) {
+    throw new Error('Core todo supervise plan payload is missing an items array');
+  }
+  if (typeof p.open_count !== 'number' || !Number.isInteger(p.open_count) || p.open_count < 0) {
+    throw new Error('Core todo supervise plan payload is missing a valid open_count');
+  }
+  const itemsRaw = p.items;
   const items: CoreTodoSupervisePlanItem[] = [];
   for (const entry of itemsRaw) {
     const item = rec(entry);
@@ -465,7 +478,7 @@ function parseCoreSupervisePlan(raw: unknown, fallbackGoalId: string): CoreTodoS
   return {
     schemaVersion: str(p.schema_version) ?? 'todo_supervise_plan_v0',
     goalId: str(p.goal_id) ?? str(envelope.goal_id) ?? fallbackGoalId,
-    openCount: int(p.open_count) ?? items.length,
+    openCount: p.open_count,
     blockingCount: int(p.blocking_count) ?? items.filter(i => i.blocking).length,
     directResolveIds: strList(p.direct_resolve_ids),
     agentSuperviseIds: strList(p.agent_supervise_ids),
@@ -486,17 +499,27 @@ export async function fetchGoalSupervisePlan(
   if (token) headers.Authorization = `Bearer ${token}`;
   const path = `/api/loopx/api/chat/goals/${encodeURIComponent(goalId)}/todo-supervise`;
   const res = await fetch(loopxApiPath(path, hostId), { method: 'GET', signal, headers });
-  const json = await res.json().catch(() => null);
   if (res.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (res.status === 502) {
+    const json = await res.json().catch(() => null);
     const msg = json && typeof json === 'object' && 'error' in json ? String((json as { error: unknown }).error) : 'the LoopX core service is down';
     throw new LoopxStatusError('unavailable', msg);
   }
   if (!res.ok) {
+    const json = await res.json().catch(() => null);
     const obj = rec(json);
     const code = str(obj.error_code) ?? `http_${res.status}`;
     const message = str(obj.error) ?? `HTTP ${res.status}`;
     throw new TodoApiError(res.status, code, message);
+  }
+  let json: unknown;
+  try {
+    json = await res.json();
+  } catch (error) {
+    throw new LoopxStatusError(
+      'bad-data',
+      error instanceof Error && error.message.trim() ? error.message.trim() : 'invalid JSON in todo supervise plan response',
+    );
   }
   try {
     return parseCoreSupervisePlan(json, goalId);

@@ -94,15 +94,14 @@ export function GoalTodoDock({
     setLocalRefresh(0);
   }, [scopeIdentity]);
 
-  // Clear stale plan and sticky error state once Core confirms 0 open items while collapsed.
+  // Clear stale plan once Core confirms 0 open items while collapsed, without wiping an active loadError.
   useEffect(() => {
-    if (attentionOpenCount === 0 && !expanded && localRefresh === 0 && refreshKey === 0) {
+    if (attentionOpenCount === 0 && !expanded && localRefresh === 0 && refreshKey === 0 && !loadError) {
       hasLoadedRef.current = false;
       setPlan(null);
-      setLoadError(null);
       setLoading(false);
     }
-  }, [attentionOpenCount, expanded, localRefresh, refreshKey]);
+  }, [attentionOpenCount, expanded, localRefresh, refreshKey, loadError]);
 
   // Fetch the Goal-scoped Core supervision plan only when needed (never full status.json, never on quiet 0-todo Goals).
   const shouldFetch = Boolean(goalId) && (attentionOpenCount > 0 || expanded || localRefresh > 0 || refreshKey > 0);
@@ -326,9 +325,10 @@ export function GoalTodoDock({
       }
       if (isAbort) {
         if (postedDirect) {
+          const failedRemaining = Math.max(0, directResolveIds.length - directDoneCount);
           setActionError(
-            directDoneCount > 0
-              ? t('loopx.todoDock.superviseDirectPartial', directDoneCount, Math.max(0, directResolveIds.length - directDoneCount))
+            directDoneCount > 0 && failedRemaining > 0
+              ? t('loopx.todoDock.superviseDirectPartial', directDoneCount, failedRemaining)
               : t('loopx.todoDock.superviseAborted'),
           );
         }

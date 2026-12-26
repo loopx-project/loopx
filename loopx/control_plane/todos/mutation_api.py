@@ -59,7 +59,6 @@ def add_goal_todo(
     explore_result_node_refs: list[str] | None = None,
     decision_scope: Any = None,
     required_decision_scopes: Any = None,
-    supervise_recommendation: Any = None,
     claimed_by: str | None = None,
     bound_agent: str | None = None,
     goal_bound: bool = False,
