@@ -360,3 +360,39 @@ def test_domain_pack_catalog_uses_persistent_effect_runtime_without_cold_subproc
         match="domain_pack.standard_packs.list",
     ):
         catalog_adapter.list_standard_loop_packs()
+
+
+def test_domain_pack_cli_runs_without_registry_when_both_default_registries_exist(
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".loopx").mkdir(parents=True)
+    (fake_home / ".loopx" / "registry.json").write_text("{}", encoding="utf-8")
+    (fake_home / ".codex" / "loopx").mkdir(parents=True)
+    (fake_home / ".codex" / "loopx" / "registry.json").write_text("{}", encoding="utf-8")
+
+    res = _run_loopx(
+        "domain-pack",
+        "list",
+        "--format",
+        "json",
+        env_override={"HOME": str(fake_home)},
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is True
+    assert payload["pack_count"] == 3
+
+    cli_res = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "domain-pack", "list", "--format", "json"],
+        cwd=str(tmp_path),
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "HOME": str(fake_home)},
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert cli_res.returncode == 0, cli_res.stderr
+    cli_payload = json.loads(cli_res.stdout)
+    assert cli_payload["ok"] is True
+    assert cli_payload["pack_count"] == 3

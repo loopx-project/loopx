@@ -32,6 +32,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "commands",
         "demo",
         "doctor",
+        "domain-pack",
         "dsh-launch",
         "first-run-report",
         "usage-ping",
