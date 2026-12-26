@@ -45,7 +45,7 @@ def test_11955_microeval_file_and_sqlite_baseline_invariants_pass() -> None:
     summary = report["summary"]
     assert summary["failed_count"] == 0, report
     assert summary["total_count"] == 19
-    assert summary["passed_count"] >= 11
+    assert summary["passed_count"] >= 16
     assert summary["total_mis_interruptions"] == 0
     assert summary["total_unchanged_poll_quota_spend"] == 0
     assert summary["replay_idempotency_passed"] is True
@@ -76,9 +76,17 @@ def test_11955_microeval_file_and_sqlite_baseline_invariants_pass() -> None:
             row = by_id[f"{provider}_{suffix}"]
             assert row["status"] == "passed", row
             assert row["baseline_required"] is True
-    sibling_row = by_id["ts_fourth_sibling_reconsideration_after_retention"]
-    assert sibling_row["status"] == "passed", sibling_row
-    assert sibling_row["baseline_required"] is True
+    for landed_id in (
+        "ts_fourth_sibling_reconsideration_after_retention",
+        "ts_restricted_p0_monitor_preemption_skip",
+        "sqlite_multi_agent_lane_history_isolation",
+        "ts_periodic_review_bound_todo_evidence",
+        "ts_stale_peer_watch_and_watch_only_head_preservation",
+        "sqlite_monitor_successor_route_conflict_rejection",
+    ):
+        row = by_id[landed_id]
+        assert row["status"] == "passed", row
+        assert row["baseline_required"] is True
 
     # Public-safe output invariant: never leak local absolute paths or file URLs.
     raw = proc.stdout
@@ -117,6 +125,7 @@ def test_11955_microeval_file_only_selection_excludes_sqlite_execution_and_rows(
     assert report["backends_verified"] == ["file"]
     assert report["summary"]["failed_count"] == 0, report
     assert report["summary"]["total_count"] == 12
+    assert report["summary"]["passed_count"] >= 9
     assert all(row["backend"] != "sqlite" for row in report["scenarios"]), report["scenarios"]
     scenario_ids = {row["scenario_id"] for row in report["scenarios"]}
     assert "sqlite_multi_agent_lane_history_isolation" not in scenario_ids
