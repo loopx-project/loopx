@@ -145,10 +145,14 @@ def _default_revision(project: Path) -> str:
     return revision
 
 
-def _add_checkout(project: Path, target: Path, branch: str, *, retained: str | None = None) -> str:
+def _add_checkout(
+    project: Path, target: Path, branch: str, *, retained: str | None = None, empty_original: bool = False,
+) -> str:
     options = [str(target), branch] if retained else ["--no-track", "-b", branch, str(target), _default_revision(project)]
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if target.resolve() != target or os.path.lexists(target):
+    if target.resolve() != target or (os.path.lexists(target) and not (
+        retained and empty_original and target.is_dir() and not any(target.iterdir())
+    )):
         raise ValueError("the managed worktree directory changed")
     try:
         subprocess.run(
@@ -247,14 +251,18 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
             matches = _legacy_branch_matches(service, request, project, ref, tip)
         if not matches:
             raise ValueError("the managed worktree branch has no matching original source")
-        # The original path can be recreated by the host after Git cleanup.
-        # Keep its contents intact. Only one fixed sibling inside this Session
-        # is available, and only for a previously pinned branch.
+        # The host may recreate an empty directory after cleanup. Restore in
+        # place so a thread pinned to this cwd can resume. Never move its files.
+        empty_original = False
         if os.path.lexists(target):
-            if target.name != project.name or row.get("managed_worktree_source") != source:
+            if row.get("managed_worktree_source") != source or not target.is_dir() or target.resolve() != target:
                 raise ValueError("the original managed worktree path is occupied")
-            target = target.with_name(target.name + ".recovered")
-        registration = _add_checkout(project, target, branch, retained=tip)
+            empty_original = not any(target.iterdir())
+            if not empty_original:
+                if target.name != project.name:
+                    raise ValueError("the recovery worktree path is occupied")
+                target = target.with_name(target.name + ".recovered")
+        registration = _add_checkout(project, target, branch, retained=tip, empty_original=empty_original)
         if service.admit(request, repair=evidence).get("restore_worktree") is not True:
             raise ValueError("the managed Session changed during worktree recovery")
         if (_registration(project, target, branch) != registration
@@ -281,7 +289,7 @@ def initial_executor_worktree(controller: Any, scope: Mapping[str, Any], executo
     from uuid import uuid4
 
     from ...agent_registry import load_goal_from_registry
-    from .steward_commands import native_goal_source
+    from .project_context import native_goal_source
     from .managed_goal_continuation import _should_run_guard, workspace_repair_decision
     from .steward_managed_mode import ManagedSessionTurn, _registered_goal_identity, registered_managed_session_identity
 

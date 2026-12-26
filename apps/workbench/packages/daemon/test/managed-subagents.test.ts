@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { clearAgySubagentObserverCache } from '../src/adapters/agy-subagents.js';
+import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { clearCodexSubagentObserverCache } from '../src/adapters/codex-subagents.js';
 import {
   daemonSubagentAdapterId,
   isValidManagedSubagentId,
@@ -606,6 +608,9 @@ test('normalizeSubagentToolName matches namespaced spawn tool variants consisten
     ['ns/spawn_agent', 'spawn_agent', true],
     ['ns/default_api:spawnAgent', 'spawnagent', true],
     ['agy · default_api:invoke_subagent', 'invoke_subagent', true],
+    ['agy · invoke_subagent', 'invoke_subagent', true],
+    ['ns/ctx · invoke_subagent', 'invoke_subagent', true],
+    ['invoke_subagent · status', 'status', false],
     ['default_api:ns/invoke_subagent', 'invoke_subagent', true],
     ['invoke_subagent/', '', false],
     ['default_api:read_file', 'read_file', false],
@@ -614,5 +619,474 @@ test('normalizeSubagentToolName matches namespaced spawn tool variants consisten
   for (const [input, normalized, isSpawn] of cases) {
     assert.equal(normalizeSubagentToolName(input), normalized, input);
     assert.equal(isSubagentSpawnTool(input), isSpawn, input);
+  }
+});
+
+test('managed-sessions list() fails closed with 502/503 on Core failure instead of stale complete cache or 200 empty', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-managed-core-fail-'));
+  const dataDir = join(root, 'data');
+  const workdir = join(root, 'workspace');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  let mode: 'fail502' | 'fail503' | 'ok' | 'partial' = 'fail502';
+  let calls = 0;
+  const coreServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/attached-sessions') {
+      calls++;
+      if (mode === 'fail502') {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'core down' }));
+        return;
+      }
+      if (mode === 'fail503') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'core busy' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        bindings: [],
+        managed_upstream_complete: mode === 'ok',
+        managed_upstream_sessions: [{
+          session_id: parentUpstreamId,
+          core_session_id: coreSessionId,
+          goal_id: 'goal-managed-agy',
+          managed_agent_id: 'agy-cli',
+          executor_endpoint_id: 'agy-cli',
+          adapter_kind: 'oar_runtime',
+        }],
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const coreUrl = new URL(await listen(coreServer));
+  const store = new Store(dataDir);
+  const workdirs = new Workdirs([workdir], join(dataDir, 'workdirs.json'), join(dataDir, 'scratch'));
+  const adapters = new Map([['agy', new AgyAdapter(['agy'], { LOOPX_WORKBENCH_AGY_HOME: join(root, 'agy-empty') })]]);
+  const loopx = new LoopxService({ dataDir, adapters, dirs: workdirs, core: coreUrl });
+  const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(dataDir));
+  loopx.attach(manager);
+  const token = 'synthetic-token-core-fail';
+  const httpServer = createHttpServer({
+    manager,
+    token,
+    linkTokens: new LinkTokens(dataDir),
+    loopx,
+    coreUrl,
+    webDir: null,
+    version: 'test',
+  });
+  const baseUrl = await listen(httpServer);
+  const authHeaders = { Authorization: `Bearer ${token}` };
+
+  // Also test short cacheTtlMs directly on ManagedSessionSubagents for expired cache + Core failure.
+  const { ManagedSessionSubagents } = await import('../src/adapters/loopx/managed-subagents.js');
+  const shortBridge = new ManagedSessionSubagents({
+    core: coreUrl,
+    adapters,
+    cacheTtlMs: 25,
+    fallbackCwd: () => workdir,
+  });
+
+  try {
+    // 1. Cold start + Core failure MUST return 502 (never 200 empty).
+    const coldRes = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/subagents?sessionIds=${encodeURIComponent(coreSessionId)}`,
+      { headers: authHeaders },
+    );
+    assert.equal(coldRes.status, 502);
+
+    const coldAll = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents`, { headers: authHeaders });
+    assert.equal(coldAll.status, 502);
+
+    // 2. Core 503 propagates as 503.
+    mode = 'fail503';
+    const busyRes = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents`, { headers: authHeaders });
+    assert.equal(busyRes.status, 503);
+
+    // 3. Populate cache, verify repeated polls within TTL reuse cache (no linear Core scans).
+    mode = 'ok';
+    const callsBefore = calls;
+    const warm1 = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents?sessionIds=${encodeURIComponent(coreSessionId)}`, { headers: authHeaders });
+    const warm2 = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents?sessionIds=${encodeURIComponent(coreSessionId)}`, { headers: authHeaders });
+    const warm3 = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents?sessionIds=${encodeURIComponent(coreSessionId)}`, { headers: authHeaders });
+    assert.equal(warm1.status, 200);
+    assert.equal(warm2.status, 200);
+    assert.equal(warm3.status, 200);
+    assert.equal(calls - callsBefore, 1);
+    const warmBody = await warm1.json() as { complete?: boolean };
+    assert.equal(warmBody.complete, true);
+
+    // 4. Stale cache + Core failure MUST throw 502/503 (never return stale cache with complete: true).
+    const seeded = await shortBridge.list([coreSessionId]);
+    assert.equal(seeded.complete, true);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    mode = 'fail502';
+    await assert.rejects(
+      () => shortBridge.list([coreSessionId]),
+      (err: unknown) => (err as { status?: number })?.status === 502,
+    );
+
+    // 5. Partial scan containing requested session returns complete: false (honest degradation).
+    mode = 'partial';
+    const partialRes = await shortBridge.list([coreSessionId]);
+    assert.equal(partialRes.complete, false);
+    assert.equal(partialRes.sessionMeta[coreSessionId]?.goalId, 'goal-managed-agy');
+  } finally {
+    await closeServer(httpServer);
+    await closeServer(coreServer);
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('managed-sessions Codex sibling HOME history reads events while keeping foreign id 404', async () => {
+  clearCodexSubagentObserverCache();
+  const root = mkdtempSync(join(tmpdir(), 'loopx-managed-codex-sibling-'));
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const workdir = join(root, 'workspace');
+  const primarySessions = join(home, '.codex', 'sessions');
+  const siblingSessions = join(home, '.codex-other', 'sessions');
+  mkdirSync(primarySessions, { recursive: true });
+  mkdirSync(siblingSessions, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  const codexParentId = 'codex-parent-sibling-0001';
+  const codexChildId = 'codex-child-sibling-0002';
+  const codexForeignId = 'codex-foreign-sibling-0003';
+  const codexCoreId = 'sess_managed_codex_0001';
+
+  writeRecords(join(siblingSessions, `rollout-2026-12-20T08-00-00-${codexParentId}.jsonl`), [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: codexParentId, cwd: workdir } },
+    {
+      timestamp: stamp(1),
+      type: 'response_item',
+      payload: {
+        type: 'collab_tool_call',
+        tool: 'spawn_agent',
+        callId: 'call-codex-child-1',
+        sender_thread_id: codexParentId,
+        receiver_thread_ids: [codexChildId],
+        role: 'Sibling Worker',
+        agent_type: 'default',
+        phase: 'completed',
+      },
+    },
+  ]);
+
+  writeRecords(join(siblingSessions, `rollout-2026-12-20T08-00-02-${codexChildId}.jsonl`), [
+    { timestamp: stamp(2), type: 'session_meta', payload: { id: codexChildId, cwd: workdir } },
+    { timestamp: stamp(3), type: 'event_msg', payload: { type: 'user_message', message: 'Check sibling rollout' } },
+    { timestamp: stamp(4), type: 'event_msg', payload: { type: 'agent_message', message: 'Sibling history loaded.' } },
+    { timestamp: stamp(5), type: 'event_msg', payload: { type: 'task_complete' } },
+  ]);
+
+  writeRecords(join(siblingSessions, `rollout-2026-12-20T08-00-02-${codexForeignId}.jsonl`), [
+    { timestamp: stamp(2), type: 'session_meta', payload: { id: codexForeignId, cwd: workdir } },
+    { timestamp: stamp(3), type: 'event_msg', payload: { type: 'agent_message', message: 'FOREIGN_CODEX_SECRET' } },
+  ]);
+
+  const coreServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/attached-sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        bindings: [],
+        managed_upstream_complete: true,
+        managed_upstream_sessions: [{
+          session_id: codexParentId,
+          core_session_id: codexCoreId,
+          goal_id: 'goal-managed-codex',
+          managed_agent_id: 'codex-cli',
+          executor_endpoint_id: 'codex-cli',
+          adapter_kind: 'oar_runtime',
+        }],
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevLoopxCodexHomes = process.env.LOOPX_CODEX_HOMES;
+  delete process.env.CODEX_HOME;
+  delete process.env.LOOPX_CODEX_HOMES;
+
+  const coreUrl = new URL(await listen(coreServer));
+  const store = new Store(dataDir);
+  const workdirs = new Workdirs([workdir], join(dataDir, 'workdirs.json'), join(dataDir, 'scratch'));
+  const adapters = new Map([['codex', new CodexAppServerAdapter(['codex'], { HOME: home })]]);
+  const loopx = new LoopxService({ dataDir, adapters, dirs: workdirs, core: coreUrl });
+  const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(dataDir));
+  loopx.attach(manager);
+  const token = 'synthetic-token-codex-sibling';
+  const httpServer = createHttpServer({
+    manager,
+    token,
+    linkTokens: new LinkTokens(dataDir),
+    loopx,
+    coreUrl,
+    webDir: null,
+    version: 'test',
+  });
+  const baseUrl = await listen(httpServer);
+  const authHeaders = { Authorization: `Bearer ${token}` };
+
+  try {
+    const histRes = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/${encodeURIComponent(codexCoreId)}/subagents/${encodeURIComponent(codexChildId)}/history`,
+      { headers: authHeaders },
+    );
+    assert.equal(histRes.status, 200);
+    const histJson = await histRes.json() as { events: Array<{ type: string; data: Record<string, unknown> }>; unavailable?: string };
+    assert.equal(histJson.unavailable, undefined);
+    assert.ok(histJson.events.some(ev => ev.type === 'message.delta' && String(ev.data.text).includes('Sibling history loaded.')));
+
+    const foreignRes = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/${encodeURIComponent(codexCoreId)}/subagents/${encodeURIComponent(codexForeignId)}/history`,
+      { headers: authHeaders },
+    );
+    assert.equal(foreignRes.status, 404);
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevLoopxCodexHomes === undefined) delete process.env.LOOPX_CODEX_HOMES;
+    else process.env.LOOPX_CODEX_HOMES = prevLoopxCodexHomes;
+    clearCodexSubagentObserverCache();
+    await closeServer(httpServer);
+    await closeServer(coreServer);
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('managed-sessions list() refreshes warm cache for newly attached session and negative-caches absent IDs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-managed-cache-miss-'));
+  const dataDir = join(root, 'data');
+  const workdir = join(root, 'workspace');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  const newlyAttachedId = 'sess_managed_new_0003';
+  const ghostId = 'sess_managed_ghost_0004';
+  const rows: Array<Record<string, unknown>> = [{
+    session_id: parentUpstreamId,
+    core_session_id: coreSessionId,
+    goal_id: 'goal-managed-agy',
+    managed_agent_id: 'agy-cli',
+    executor_endpoint_id: 'agy-cli',
+    adapter_kind: 'oar_runtime',
+  }];
+  let calls = 0;
+  let coreStatus: 200 | 503 = 200;
+  const coreServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/attached-sessions') {
+      calls++;
+      if (coreStatus === 503) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'core busy' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        bindings: [],
+        managed_upstream_complete: true,
+        managed_upstream_sessions: rows,
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const coreUrl = new URL(await listen(coreServer));
+  const adapters = new Map([['agy', new AgyAdapter(['agy'], { LOOPX_WORKBENCH_AGY_HOME: join(root, 'agy-empty') })]]);
+  const { ManagedSessionSubagents } = await import('../src/adapters/loopx/managed-subagents.js');
+  const bridge = new ManagedSessionSubagents({
+    core: coreUrl,
+    adapters,
+    cacheTtlMs: 15_000,
+    fallbackCwd: () => workdir,
+  });
+
+  try {
+    // 1. Warm cache with coreSessionId.
+    const initial = await bridge.list([coreSessionId]);
+    assert.equal(calls, 1);
+    assert.equal(initial.sessionMeta[coreSessionId]?.goalId, 'goal-managed-agy');
+
+    // 2. Attach S_new after warm cache; requesting S_new forces refresh and discovers it immediately.
+    rows.push({
+      session_id: '88888888-8888-4888-8888-888888888808',
+      core_session_id: newlyAttachedId,
+      goal_id: 'goal-managed-new',
+      managed_agent_id: 'agy-cli',
+      executor_endpoint_id: 'agy-cli',
+      adapter_kind: 'oar_runtime',
+    });
+    const refreshed = await bridge.list([newlyAttachedId]);
+    assert.equal(calls, 2);
+    assert.equal(refreshed.sessionMeta[newlyAttachedId]?.goalId, 'goal-managed-new');
+
+    // 3. Truly nonexistent ghostId triggers one refresh, gets recorded in checkedMissing,
+    //    and subsequent polls within TTL do NOT thrash Core.
+    const miss1 = await bridge.list([ghostId]);
+    assert.equal(calls, 3);
+    assert.equal(miss1.sessionMeta[ghostId], undefined);
+
+    const miss2 = await bridge.list([ghostId]);
+    const miss3 = await bridge.list([ghostId, newlyAttachedId]);
+    assert.equal(calls, 3);
+    assert.equal(miss2.sessionMeta[ghostId], undefined);
+    assert.equal(miss3.sessionMeta[newlyAttachedId]?.goalId, 'goal-managed-new');
+
+    // 3b. Alternating missing IDs keep per-ID expiry instead of wiping each other on refresh.
+    const ghostA = 'sess_managed_ghost_aaa1';
+    const ghostB = 'sess_managed_ghost_bbb2';
+    const callsBeforeAlt = calls;
+    await bridge.list([ghostA]);
+    await bridge.list([ghostB]);
+    assert.equal(calls - callsBeforeAlt, 2);
+    await bridge.list([ghostA]);
+    await bridge.list([ghostB]);
+    await bridge.list([ghostA, ghostB]);
+    assert.equal(calls - callsBeforeAlt, 2);
+
+    // 4. history() maps Core 503 to 503 with loopx_core_unavailable code (aligned with list()).
+    coreStatus = 503;
+    await assert.rejects(
+      () => bridge.history('sess_unknown_503_check', childConvId),
+      (err: unknown) => {
+        const httpErr = err as { status?: number; details?: { code?: string } };
+        return httpErr?.status === 503 && httpErr.details?.code === 'loopx_core_unavailable';
+      },
+    );
+
+    // 4b. history() on a cold complete miss does only 1 fetch (no redundant double-fetch).
+    coreStatus = 200;
+    const coldBridge = new ManagedSessionSubagents({
+      core: coreUrl,
+      adapters,
+      cacheTtlMs: 15_000,
+      fallbackCwd: () => workdir,
+    });
+    const callsBeforeColdMiss = calls;
+    await assert.rejects(
+      () => coldBridge.history('sess_unknown_cold_miss', childConvId),
+      (err: unknown) => (err as { status?: number })?.status === 404,
+    );
+    assert.equal(calls - callsBeforeColdMiss, 1);
+  } finally {
+    await closeServer(coreServer);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('managed-sessions Codex history pins owning parent configDir so primary mismatch cannot mask sibling rollout or bleed across homes', async () => {
+  clearCodexSubagentObserverCache();
+  const root = mkdtempSync(join(tmpdir(), 'loopx-managed-codex-pin-'));
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const workdir = join(root, 'workspace');
+  const primarySessions = join(home, '.codex', 'sessions');
+  const siblingSessions = join(home, '.codex-other', 'sessions');
+  mkdirSync(primarySessions, { recursive: true });
+  mkdirSync(siblingSessions, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  const codexParentId = 'codex-parent-pinned-0001';
+  const codexChildId = 'codex-child-pinned-0002';
+  const codexBleedId = 'codex-child-bleed-0003';
+  const codexCoreId = 'sess_managed_codex_pin_1';
+
+  // Mismatched/corrupt rollout in primary ~/.codex for codexChildId.
+  writeRecords(join(primarySessions, `rollout-2026-12-20T08-00-02-${codexChildId}.jsonl`), [
+    { timestamp: stamp(2), type: 'session_meta', payload: { id: 'wrong-session-id', cwd: workdir } },
+    { timestamp: stamp(3), type: 'event_msg', payload: { type: 'agent_message', message: 'PRIMARY_MISMATCH' } },
+  ]);
+  // Unrelated rollout in primary ~/.codex that must NOT bleed when missing in sibling.
+  writeRecords(join(primarySessions, `rollout-2026-12-20T08-00-02-${codexBleedId}.jsonl`), [
+    { timestamp: stamp(2), type: 'session_meta', payload: { id: codexBleedId, cwd: workdir } },
+    { timestamp: stamp(3), type: 'event_msg', payload: { type: 'agent_message', message: 'UNRELATED_PRIMARY_DATA' } },
+  ]);
+
+  // Valid parent + child rollouts live in sibling ~/.codex-other.
+  writeRecords(join(siblingSessions, `rollout-2026-12-20T08-00-00-${codexParentId}.jsonl`), [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: codexParentId, cwd: workdir } },
+    {
+      timestamp: stamp(1),
+      type: 'response_item',
+      payload: {
+        type: 'collab_tool_call',
+        tool: 'spawn_agent',
+        callId: 'call-pinned-child',
+        sender_thread_id: codexParentId,
+        receiver_thread_ids: [codexChildId, codexBleedId],
+        role: 'Pinned Worker',
+        agent_type: 'default',
+        phase: 'completed',
+      },
+    },
+  ]);
+  writeRecords(join(siblingSessions, `rollout-2026-12-20T08-00-02-${codexChildId}.jsonl`), [
+    { timestamp: stamp(2), type: 'session_meta', payload: { id: codexChildId, cwd: workdir } },
+    { timestamp: stamp(3), type: 'event_msg', payload: { type: 'agent_message', message: 'Pinned sibling rollout won.' } },
+    { timestamp: stamp(4), type: 'event_msg', payload: { type: 'task_complete' } },
+  ]);
+
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevLoopxCodexHomes = process.env.LOOPX_CODEX_HOMES;
+  delete process.env.CODEX_HOME;
+  delete process.env.LOOPX_CODEX_HOMES;
+
+  const coreServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/attached-sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        bindings: [],
+        managed_upstream_complete: true,
+        managed_upstream_sessions: [{
+          session_id: codexParentId,
+          core_session_id: codexCoreId,
+          goal_id: 'goal-managed-codex',
+          managed_agent_id: 'codex-cli',
+          executor_endpoint_id: 'codex-cli',
+          adapter_kind: 'oar_runtime',
+        }],
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const coreUrl = new URL(await listen(coreServer));
+  const adapters = new Map([['codex', new CodexAppServerAdapter(['codex'], { HOME: home })]]);
+  const { ManagedSessionSubagents } = await import('../src/adapters/loopx/managed-subagents.js');
+  const bridge = new ManagedSessionSubagents({ core: coreUrl, adapters, fallbackCwd: () => workdir });
+
+  try {
+    const ok = await bridge.history(codexCoreId, codexChildId);
+    assert.equal(ok.unavailable, undefined);
+    assert.ok(ok.events.some(ev => String((ev as { data?: { text?: string } }).data?.text ?? '').includes('Pinned sibling rollout won.')));
+
+    const noBleed = await bridge.history(codexCoreId, codexBleedId);
+    assert.equal(noBleed.unavailable, 'transcript_not_found');
+    assert.equal(noBleed.events.length, 0);
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevLoopxCodexHomes === undefined) delete process.env.LOOPX_CODEX_HOMES;
+    else process.env.LOOPX_CODEX_HOMES = prevLoopxCodexHomes;
+    clearCodexSubagentObserverCache();
+    await closeServer(coreServer);
+    rmSync(root, { recursive: true, force: true });
   }
 });

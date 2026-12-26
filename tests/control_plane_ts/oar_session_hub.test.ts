@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { ResumeCwdError } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
@@ -312,6 +313,49 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
     assert.equal(normalized.reason, reason);
     assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
   }
+  const withPaths = normalizeOarError(Object.assign(new Error("cwd mismatch"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "other_cwd",
+    savedCwd: "/workspace/original",
+    requestedCwd: "/workspace/worktree",
+  }));
+  assert.equal(withPaths.code, "oar_resume_cwd_mismatch");
+  assert.equal(withPaths.saved_cwd, "/workspace/original");
+  assert.equal(withPaths.requested_cwd, "/workspace/worktree");
+  assert.equal(effectRuntimeErrorPayload(withPaths).saved_cwd, "/workspace/original");
+  assert.equal(effectRuntimeErrorPayload(withPaths).requested_cwd, "/workspace/worktree");
+  for (const savedCwd of ["/workspace/original ", "/workspace/original\n"]) {
+    const error = Object.assign(new Error("cwd"), { name: "ResumeCwdError", reason: "other_cwd", savedCwd });
+    assert.notEqual(effectRuntimeErrorPayload(normalizeOarError(error)).saved_cwd, "/workspace/original");
+  }
+  const native = new ResumeCwdError("cwd", {
+    sessionId: "thread", reason: "other_cwd", savedCwd: "/workspace", requestedCwd: "/checkout",
+  });
+  for (const open of [
+    { resume: "other", cwd: "/checkout" }, { resume: "thread", cwd: "/other" },
+    { resume: "thread", cwd: "/checkout", fork: {} }, { cwd: "/checkout" },
+  ]) {
+    const refused = normalizeOarError(native, open);
+    assert.equal(refused.code, "oar_resume_cwd_unverified");
+    assert.equal(refused.saved_cwd, undefined);
+  }
+  const conflictingPaths = normalizeOarError(Object.assign(new Error("cwd conflict"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "other_cwd",
+    savedCwd: "/workspace/a",
+    details: { saved_cwd: "/workspace/b" },
+  }));
+  assert.equal(conflictingPaths.saved_cwd, undefined);
+  assert.equal(effectRuntimeErrorPayload(conflictingPaths).saved_cwd, undefined);
+  const nonOtherCwdDropsSaved = normalizeOarError(Object.assign(new Error("not listed"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "not_listed",
+    savedCwd: "/workspace/ignored",
+  }));
+  assert.equal(nonOtherCwdDropsSaved.saved_cwd, undefined);
   const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
     name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
   }));
@@ -527,7 +571,8 @@ if (!process.argv.includes("acp")) {
   process.exit(0);
 }
 const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
-const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const lists = readFileSync(log, "utf8").split("session/list").length - 1;
+const { first, next, last, directory } = JSON.parse(readFileSync("scenario", "utf8"));
 const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
 const configOptions = [first, next, last][attempts];
 for await (const line of createInterface({input: process.stdin})) {
@@ -536,7 +581,11 @@ for await (const line of createInterface({input: process.stdin})) {
   appendFileSync(log, method + "\\n");
   let result;
   if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
-  else if (method === "session/list") result = {sessions:[{sessionId, cwd:process.cwd()}]};
+  else if (method === "session/list") {
+    const cwd = directory === "other" ? process.cwd() + "/other"
+      : directory === "transient" && !lists ? null : process.cwd();
+    result = directory === "unavailable" ? {} : {sessions:directory === "absent" ? [] : [{sessionId, cwd}]};
+  }
   else if (params.sessionId !== sessionId) process.exit(2);
   else if (method === "session/resume") result = {sessionId, configOptions};
   else if (method === "session/prompt") result = {stopReason:"end_turn"};
@@ -579,6 +628,26 @@ for await (const line of createInterface({input: process.stdin})) {
     }
     const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
     assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
+  }
+  const retry = { ...request, model: undefined, effort: undefined };
+  for (const directory of ["transient", "unavailable", "other", "absent"]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ directory, first: live }));
+    if (directory === "transient") {
+      const opened = await hub.openSession(retry);
+      assert.equal(opened.native_session_id, resume);
+      await hub.sendPrompt({ sessionKey: "pin", input: "work" });
+      await hub.closeSession("pin");
+    } else {
+      const reason = directory === "other" ? "other_cwd"
+        : directory === "absent" ? "not_listed" : "listing_unavailable";
+      await assert.rejects(hub.openSession(retry), directory === "other"
+        ? { reason, saved_cwd: cwd + "/other", requested_cwd: cwd } : { reason });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize");
+    assert.deepEqual(calls, directory === "transient"
+      ? ["session/list", "session/list", "session/resume", "session/prompt"]
+      : directory === "unavailable" ? ["session/list", "session/list"] : ["session/list"], directory);
   }
 });
 

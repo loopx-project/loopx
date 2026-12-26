@@ -1067,7 +1067,8 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[len(saved):].splitlines()) == 1
 
 
-@pytest.mark.parametrize("provider,review", [("file", False), ("sqlite", True)])
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("review", [False, True])
 def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, monkeypatch, provider, review):
     import subprocess
     import sys
@@ -1079,6 +1080,16 @@ def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, mo
         "--text", "Check the remaining readiness source.", "--claimed-by", agent, "--action-kind", "validate",
         "--validation-command-json", json.dumps([sys.executable, "-c",
         "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]), "--execute")["todo_id"]
+    # Preclaim before preview. The actual launch still needs its own current proof.
+    cli(runtime, "todo", "claim", "--goal-id", owner["goal_id"], "--todo-id", task,
+        "--agent-id", agent, "--claimed-by", agent)
+    preview = continuation._bound_continuation_decision(
+        runtime, actor=owner, session=store.load_session(sid), todo_id=task,
+        turn_instance_id="preview", allowed_reply_routes=[])
+    assert preview and preview["effective_action"] == "normal_run"
+    assert preview["normal_delivery_allowed"]
+    assert preview["execution_preparation"]["state"] == "ready"
+    assert preview["execution_preparation"]["todo_id"] == task
     before = capture.stat().st_size
     finalize = steward_turn_execution._finalize_candidate_and_build_result
 
@@ -1091,6 +1102,7 @@ def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, mo
         route = opening["detail_ref"]["replan_action_packet"]["writeback"]
         packet = json.loads(subprocess.check_output(shlex.split(route), text=True))
         offer = packet["writeback_contract"]["periodic_review"]
+        assert offer["options"] == [True, False]
         result = json.loads(kwargs["response"]["message"])
         vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
             "vision_patch": {"acceptance_summary": "Check the remaining readiness signals."},
@@ -1105,7 +1117,8 @@ def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, mo
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(result)}})
 
     monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
-    pending, _ = service.submit(sid, agent_id=agent, operation_id="selected", todo_id=task)
+    pending, created = service.submit(sid, agent_id=agent, operation_id="selected", todo_id=task)
+    assert created
     done = finish(runtime, pending)
     native = done["response"]["native_loopx"]
     assert native["result_kind"] == "validated_progress" and native["status"] == "committed", native
@@ -1116,3 +1129,7 @@ def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, mo
     work, = [row for row in map(json.loads, index.read_text().splitlines())
              if row.get("todo_id") == task and row.get("autonomous_replan_ack")]
     assert work["autonomous_replan_ack"]["semantic_delta"]["periodic_review"]["review"] is review
+    assert native["receipt"]["lineage"]["todo_id"] == task
+    replay, created = service.submit(sid, agent_id=agent, operation_id="selected", todo_id=task)
+    assert not created and replay["turn_id"] == pending["turn_id"]
+    assert sum(json.loads(row)["method"] == "turn/start" for row in capture.read_bytes()[before:].splitlines()) == 1

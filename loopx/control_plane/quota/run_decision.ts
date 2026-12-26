@@ -1,7 +1,7 @@
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
-import {newDelegationReview} from "../work_items/replan_semantics.ts";
+import {newDelegationReview, onlyPeriodic} from "../work_items/replan_semantics.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {boundVisionBaselineAdmission} from "./vision_baseline_admission.ts";
 
@@ -226,10 +226,13 @@ function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boole
       || candidate.task_class !== "advancement_task" || candidate.status !== "open"
       || typeof candidate.todo_id !== "string" || !candidate.todo_id.trim()
       || typeof work.replan_obligation_id !== "string" || !work.replan_obligation_id.trim()
-      || !Array.isArray(work.triggers) || work.triggers.length !== 1
-      || work.triggers[0] !== "periodic_review_due") return false;
+      || !onlyPeriodic(work)) return false;
+  // The host supplies the scope of its validator, never a routing decision.
+  // Whole-result validators cannot independently check a combined response.
+  const compatible = work.native_validation_scope == null ||
+    (work.native_validation_scope === "selected_todo" && work.completion_validation_required === true);
   if (work.bound === null) {
-    return work.requires_separate_replan !== true
+    return compatible
       && !facts.replan_execution_pending && work.requested === candidate.todo_id
       && work.binding === null && work.phase === null && work.receipt_action === null;
   }
@@ -238,7 +241,7 @@ function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boole
   const admitted = work.receipt_delivery === true && !facts.replan_execution_pending;
   // Direct Turn launch rechecks a frozen delivery grant without a CLI claim phase.
   if (work.receipt_action === "turn_run_once") {
-    return work.binding === null && work.requires_separate_replan !== true && admitted;
+    return work.binding === null && compatible && admitted;
   }
   // A normal admission awaiting its projected claim must re-enter preparation.
   // Neither a planning-only receipt nor the claim itself grants execution.

@@ -1743,19 +1743,24 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         if gate:
             payload["gate"] = gate
         self.store.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
-        self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
+        # The attempt ledger needs resume_failed. Only the recovery card
+        # consumes the more specific, structured directory diagnosis.
+        from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES
+
+        cause = gate.get("error_code") if gate and error_code == "resume_failed" else None
+        self.store.append_message(
+            session_id, role="error", text=message, turn_id=turn_id,
+            **({"error_code": cause} if isinstance(cause, str) and cause in RESUME_CWD_ERROR_CODES else {}),
+        )
         self.store.release_active_turn(session_id, turn_id, last_activity_at=completed, last_error_code=error_code)
-        session = self.store.load_session(session_id) or {}
-        if session.get("continue_goal") is True:
+        self._cleanup_managed_mention(self.store.load_session(session_id), failed)
+
+    def _cleanup_managed_mention(self, session: Mapping[str, object] | None, turn: Mapping[str, object]) -> None:
+        if session and session.get("continue_goal") is True:
             try:
-                from ..extensions.lark.managed_inbox_steering import (
-                    cleanup_failed_managed_inbox_mention_turn,
-                )
-                cleanup_failed_managed_inbox_mention_turn(
-                    self,
-                    session=session,
-                    turn=failed,
-                )
+                from ..extensions.lark.managed_inbox_steering import cleanup_failed_managed_inbox_mention_turn
+
+                cleanup_failed_managed_inbox_mention_turn(self, session=session, turn=turn)
             except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
                 pass
 
@@ -1923,18 +1928,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             with self.lock:
                 self.session_queue_wakeups.add(session_id)
             self.turn_release_wakeup.notify()
-        if session and session.get("continue_goal") is True:
-            try:
-                from ..extensions.lark.managed_inbox_steering import (
-                    cleanup_failed_managed_inbox_mention_turn,
-                )
-                cleanup_failed_managed_inbox_mention_turn(
-                    self,
-                    session=session,
-                    turn=updated,
-                )
-            except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
-                pass
+        self._cleanup_managed_mention(session, updated)
         return updated
 
     def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float | None = None) -> dict[str, Any]:

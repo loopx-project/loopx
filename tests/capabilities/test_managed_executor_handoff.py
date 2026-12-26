@@ -16,15 +16,16 @@ from tests.test_native_steward_private import finish, steward as steward
 from tests.test_native_steward_turn_host import cli
 
 
-def _source(steward, tmp_path, monkeypatch, provider):
+def _source(steward, tmp_path, monkeypatch, provider, *, delivery=True):
     service, row, agent, todo, _, _ = _peer_checkout(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid = row["session_id"]
-    cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
-        "--priority", "P0", "--task-class", "advancement_task", "--text", "Verify the independent workspace.",
-        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
-        "--execute")
-    service.prepare_continuation(sid, agent_id=agent)
+    if delivery:
+        cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+            "--priority", "P0", "--task-class", "advancement_task", "--text", "Verify the independent workspace.",
+            "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
+            "--execute")
+        service.prepare_continuation(sid, agent_id=agent)
     _install_fake_cli(tmp_path, "agy", monkeypatch)
     client = _FakeOarClient()
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: client)
@@ -52,6 +53,81 @@ def _source(steward, tmp_path, monkeypatch, provider):
         result, = responses
         return result
     return sid, client, post, service, todo
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypatch, provider, in_place):
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider, delivery=False)
+    before = store.load_session(sid)
+    history = store.messages(sid)
+    assert not before.get("managed_worktree")
+    assert post(if_session_updated_at="stale")[0] == 409
+    assert post(confirm_unrestricted=False)[0] == 409
+    assert not client.opens
+    status, result = post()
+    assert status == 200, result
+    saved = store.load_session(sid)
+    assert saved["managed_agent_id"] == before["managed_agent_id"]
+    assert saved["upstream_context_history"][-1]["thread_id"] == before["upstream_thread_id"]
+    assert saved["upstream_thread_id"] != before["upstream_thread_id"]
+    assert client.opens[0]["cwd"] == saved["managed_workspace_path"] == before["managed_workspace_path"]
+    assert not client.prompts and store.messages(sid) == history
+    assert not saved.get("managed_worktree") and not saved.get("continue_goal")
+    assert not (runtime.codex_home / "worktrees").exists()
+
+    if in_place:
+        store.update_session(sid, status="resume_failed", last_error_code="resume_failed")
+        assert post(from_executor="agy-cli")[0] == 200
+        saved = store.load_session(sid)
+        assert saved["upstream_context_history"][-1]["agent_id"] == saved["agent_id"]
+
+    agent = saved["managed_agent_id"]
+    cli(runtime, "todo", "add", "--goal-id", saved["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--text", "Update the repository.",
+        "--action-kind", "implement", "--task-domain", "code", "--execute")
+    service.prepare_continuation(sid, agent_id=agent)
+    prepared = store.load_session(sid)
+    checkout = observed_worktree(store, prepared)
+    assert checkout and checkout != Path(saved["managed_workspace_path"])
+    assert (checkout / "managed-source.txt").read_text() == "ready"
+    assert prepared["upstream_thread_id"] == saved["upstream_thread_id"]
+    assert not client.prompts and store.messages(sid) == history
+
+    # The provider pins resume to the original directory. Exercise first
+    # dispatch, including a cold adapter, not just checkout preparation.
+    from loopx.hosts.oar_client import OarHostError
+
+    if provider == "sqlite":
+        runtime.adapters.pop(sid).close_session()
+    original_open = client.open_session
+    attempts = []
+
+    def directory_bound(params, **kwargs):
+        assert params["cwd"] == str(checkout)
+        attempts.append(params.get("resume"))
+        if params.get("resume"):
+            raise OarHostError("oar_resume_cwd_mismatch", "different directory", reason="other_cwd",
+                               saved_cwd=saved["managed_workspace_path"], requested_cwd=params["cwd"])
+        return original_open(params, **kwargs)
+
+    monkeypatch.setattr(client, "open_session", directory_bound)
+    client.responses[:] = [json.dumps({"todo_id": todo}), json.dumps({
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Checked the source.", "next_action": "Validate the source.",
+    })]
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="first-after-handoff")
+    assert created
+    result = finish(runtime, accepted)
+    assert result["status"] == "completed" and result["response"]["native_loopx"]["effects"]["host_invoked"]
+    resumed = store.load_session(sid)
+    assert attempts == [saved["upstream_thread_id"], None]
+    assert resumed["managed_agent_id"] == agent and resumed["upstream_context_history"] == saved["upstream_context_history"]
+    assert resumed["upstream_thread_id"] != saved["upstream_thread_id"]
+    assert len(client.prompts) == 2  # one selection, one execution
+    replay, created = service.submit(sid, agent_id=agent, operation_id="first-after-handoff")
+    assert not created and replay["turn_id"] == accepted["turn_id"] and len(client.prompts) == 2
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -232,7 +308,9 @@ def test_reconnect_only_the_unchanged_handoff_without_replaying_work(steward, tm
     assert not client.live_sessions and sid not in runtime.adapters
     assert post(**retry)[0] == 409
     assert len(client.opens) == 5 and not client.prompts
-    assert store.queued_turns(sid)[0]["message"] == "Wait for me."
+    queued, = store.queued_turns(sid)
+    assert queued["message"] == "Wait for me." and store.messages(sid) == transcript
+    assert store.claim_next_queued_turn(sid)["turn_id"] == queued["turn_id"]
     *earlier, pending = store.messages(sid)
     assert earlier == transcript and pending["text"] == "Wait for me."
     assert store.load_session(sid)["upstream_thread_id"] == moved["upstream_thread_id"]
@@ -920,6 +998,62 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_automatic_opening_failure_rechecks_once_in_original_session(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.steward_monitor_pump import (
+        clear_steward_monitor_check_hints, pump_managed_session_monitors,
+    )
+    from loopx.chat import coordination
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+
+    store, runtime, *_ = steward
+    sid, _, _, service, _ = _source(steward, tmp_path, monkeypatch, provider)
+    agent = store.load_session(sid)["managed_agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(True)
+        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
+    monkeypatch.setattr(coordination, "prepare_turn_context", unavailable)
+    first, = pump_managed_session_monitors(runtime)
+    finish(runtime, first)
+    prior = store.load_turn(sid, first["turn_id"])
+    assert prior["error_code"] == "runtime_error" and prior["started_at"] and len(calls) == 1
+    request = prior["loopx_request"]
+    op = prior["client_turn_id"].removeprefix("managed.")
+    check = managed_retry.recovery_probe(service, request["actor"], choices=request["advancement_choices"])
+    monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
+    assert check(op, prior)
+    for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
+                   {"first_event_at": prior["started_at"]}, {"response": {}}, {"execution_dispatch": "committed"}):
+        assert not check(op, {**prior, **change})
+    events = store.recovery_events(sid, prior["turn_id"])
+    for damaged in (
+        [events[0], {**events[1], "sequence": 3, "event_id": "3"}],
+        [events[0], {**events[1], "step_outcomes": []}],
+        *([events[0], {"kind": kind}, events[-1]] for kind in ("turn.interrupt_requested", "agent.phase", "turn.started")),
+    ):
+        with monkeypatch.context() as corrupt:
+            corrupt.setattr(store, "recovery_events", lambda *a, **k: damaged)
+            assert not check(op, prior)
+    for journal in ("unknown", "zero_write"):
+        with monkeypatch.context() as uncertain:
+            uncertain.setattr(managed_retry, "_inspect_turn_native_journals", lambda *a, **k: journal)
+            assert not check(op, prior)
+    clear_steward_monitor_check_hints(runtime, sid)
+    second, = pump_managed_session_monitors(runtime)
+    finish(runtime, second)
+    retried = store.load_turn(sid, second["turn_id"])
+    assert retried["client_turn_id"] == prior["client_turn_id"] + ".admission-retry"
+    assert retried["loopx_request"] == {**request, "turn_instance_id": request["turn_instance_id"] + ".admission-retry"}
+    clear_steward_monitor_check_hints(runtime, sid)
+    assert not pump_managed_session_monitors(runtime)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.native_chat import managed_retry as retry
 
@@ -1083,6 +1217,13 @@ def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_me
     ("not_listed", "current-output"),
     ("not_listed", "completed"),
     ("other_cwd", "empty"),
+    ("other_cwd", "wrong-target"),
+    ("other_cwd", "wrong-source"),
+    ("other_cwd", "completed"),
+    ("other_cwd", "current-output"),
+    ("not_listed", "same-empty"),
+    ("not_listed", "same-completed"),
+    (None, "completed"),
     ("cwd_unreported", "empty"),
     ("listing_unavailable", "empty"),
 ])
@@ -1104,6 +1245,12 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
     assert len(history) == 1 and history[0]["thread_id"] != current and history[0]["handoff_at"]
     runtime.adapters.pop(sid).close_session()
 
+    if activity.startswith("same-"):
+        assert post(from_executor="agy-cli")[0] == 200
+        moved = store.load_session(sid)
+        current, history = moved["upstream_thread_id"], moved["upstream_context_history"]
+        runtime.adapters.pop(sid).close_session()
+        activity = activity.removeprefix("same-")
     if activity == "completed":
         ran, _ = store.create_queued_turn(sid, client_turn_id="current-gen-turn-1", message="hi")
         store.update_turn(sid, ran["turn_id"], status="completed", completed_at=ran["created_at"],
@@ -1121,8 +1268,14 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
     def refuse_resume(params, **kwargs):
         attempts.append(params.get("resume"))
         if params.get("resume"):
+            paths = {}
+            if reason == "other_cwd" and activity != "empty":
+                paths = {
+                    "saved_cwd": str(tmp_path) if activity == "wrong-source" else moved["managed_workspace_path"],
+                    "requested_cwd": str(tmp_path) if activity == "wrong-target" else params["cwd"],
+                }
             raise OarHostError("oar_resume_cwd_mismatch", "resume refused",
-                               failure_kind="session_missing", reason=reason)
+                               failure_kind="session_missing", reason=reason, **paths)
         return original_open(params, **kwargs)
 
     monkeypatch.setattr(client, "open_session", refuse_resume)
@@ -1136,7 +1289,15 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
     if reason != "not_listed" or activity != "empty":
         with pytest.raises(CodexChatAgentError, match="Handoff") as failed:
             resume()
+        expected_code = (
+            "oar_resume_cwd_unlisted"
+            if reason == "not_listed"
+            else "oar_resume_cwd_unverified"
+            if reason in {"listing_unavailable", "cwd_unreported"}
+            else "oar_resume_cwd_mismatch"
+        )
         assert failed.value.error_code == "resume_failed"
+        assert failed.value.gate and failed.value.gate["error_code"] == expected_code
         assert attempts == [current] and not client.prompts
         assert store.load_session(sid)["upstream_thread_id"] == current
     else:
@@ -1460,3 +1621,34 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
     assert offer(replayed=True) is None
     assert offer(agent_selection={"host_invoked": True, "todo_id": todo}) is None
     assert offer(turn_start_capability_hook_dispatch={}) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_handoff_recovers_idle_resume_failed_session_and_restores_ready_status(
+    steward, tmp_path, monkeypatch, provider,
+):
+    store, runtime, *_ = steward
+    sid, _, post, _, _ = _source(steward, tmp_path, monkeypatch, provider)
+    assert post()[0] == 200
+    before = store.load_session(sid)
+    assert before["agent_id"] == "agy-cli"
+
+    # Simulate an idle resume_failed session caused by OAR resume-cwd mismatch.
+    store.update_session(
+        sid, status="resume_failed", active_turn_id=None, last_error_code="oar_resume_cwd_mismatch",
+    )
+    failed = store.load_session(sid)
+    assert failed["status"] == "resume_failed" and failed["last_error_code"] == "oar_resume_cwd_mismatch"
+
+    # In-place same-executor handoff recovers the session cleanly back to ready.
+    status, reply = post(
+        from_executor="agy-cli", executor="agy-cli",
+        if_permission_mode="unrestricted_explicit", confirm_unrestricted=True,
+        if_session_updated_at=failed["updated_at"],
+    )
+    assert status == 200, reply
+    recovered = store.load_session(sid)
+    assert recovered["status"] == "ready"
+    assert recovered["last_error_code"] is None
+    assert recovered["upstream_thread_id"] != before["upstream_thread_id"]
+    assert recovered["upstream_context_history"][-1]["thread_id"] == before["upstream_thread_id"]
