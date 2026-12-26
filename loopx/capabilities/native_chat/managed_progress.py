@@ -540,23 +540,25 @@ def settle_displaced_progress(
     service: Any, actor: dict[str, Any], revisions: Mapping[str, str], history: list[dict[str, Any]],
 ) -> bool:
     """Only consider interrupted automatic steps on this runnable revision, newest first."""
-    from .managed_retry import advancement_operation
+    from .managed_retry import advancement_operation, selected_choice_attempt
     from .steward_followup_reconcile import has_steward_delivery_output
 
-    pending = dict(revisions)
     for i, turn in enumerate(history):
         if turn.get("_automatic_continuation") is not True or has_steward_delivery_output(turn):
             break
+        if not i or not (failure := _failure(turn)):
+            continue
         request = turn["loopx_request"]
         todo = request.get("todo_id")
-        # No earlier step may advance past a newer direct request on that
-        # Todo. A selection needs its own receipt check in managed admission.
-        base = pending.pop(todo, None) if isinstance(todo, str) else None
-        if not i or not base or not _failure(turn):
+        if "advancement_choices" in request:
+            if not selected_choice_attempt(turn, failure, revisions):
+                continue
+        elif not isinstance(todo, str) or not (base := revisions.get(todo)) or not advancement_operation(
+            turn.get("client_turn_id"), base,
+        ):
             continue
-        if advancement_operation(turn.get("client_turn_id"), base):
-            if _settle(service, actor, turn, history[:i]):
-                return True
+        if _settle(service, actor, turn, history[:i]):
+            return True
     return False
 
 

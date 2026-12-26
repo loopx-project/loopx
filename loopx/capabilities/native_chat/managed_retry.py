@@ -1683,6 +1683,22 @@ def superseded_stop(
     return owner_wake or (newer is not None and (end := parse_timestamp(stopped)) is not None and end < newer)
 
 
+def selected_choice_attempt(
+    turn: Mapping[str, Any], execution: Mapping[str, Any], revisions: Mapping[str, str],
+) -> tuple[str, str, dict[str, str]] | None:
+    """Locate a selected revision. Admission still verifies ownership and receipts."""
+    choices = turn["loopx_request"].get("advancement_choices")
+    selection = execution.get("agent_selection")
+    if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        return None
+    tid = selection.get("todo_id")
+    if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
+            or not all(isinstance(item, str) for item in choices.values())):
+        return None
+    operation = advancement_operation(turn.get("client_turn_id"), choice_operation(choices))
+    return (tid, operation, choices) if operation else None
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, index: ManagedHistory | None = None,
@@ -1699,17 +1715,12 @@ def held_choice_ids(
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:
             continue
-        choices, selection = request.get("advancement_choices"), execution.get("agent_selection")
-        if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        selected = selected_choice_attempt(turn, execution, revisions)
+        if not selected:
             continue
-        tid = selection.get("todo_id")
-        if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
-                or not all(isinstance(item, str) for item in choices.values())):
-            continue
-        base = choice_operation(choices)
+        tid, operation, choices = selected
         owner = retained_choice_owner(store, session, actor, turn)
-        operation = advancement_operation(turn.get("client_turn_id"), base)
-        if not operation or not _owned_execution(owner, turn, operation, choices):
+        if not _owned_execution(owner, turn, operation, choices):
             continue
         if superseded_stop(execution, owner_wake, index, turn.get("completed_at")):
             continue
