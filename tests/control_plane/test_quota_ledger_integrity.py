@@ -835,6 +835,38 @@ def test_unparseable_void_timestamp_is_unreadable_instead_of_ignored(
     assert ledger["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
 
 
+@pytest.mark.parametrize(
+    "generated_at",
+    [None, "", "not-a-timestamp", "2026-03-01T24:00:00Z"],
+)
+def test_unparseable_zero_slot_timestamp_stays_a_legal_zero(
+    tmp_path: Path, generated_at: str | None,
+) -> None:
+    """A readable zero spend does not become unreadable just because its stamp is bad."""
+
+    artifact = tmp_path / "runs" / "zero.json"
+    _write_artifact(artifact, _spend_event(NOW - timedelta(minutes=10), slots=0))
+    row = _spend_row(artifact, generated_at=NOW - timedelta(minutes=10), slots=0)
+    if generated_at is None:
+        row.pop("generated_at")
+    else:
+        row["generated_at"] = generated_at
+
+    observation, reason = quota_slot_observation(row)
+    assert observation is None
+    assert reason is None
+
+    ledger = _ledger(tmp_path, [row])
+    assert ledger["spent_slots"] == 0
+    assert ledger.get("unreadable_event_count", 0) == 0
+
+    status = quota_status(
+        {**_goal(), "quota": {**_goal()["quota"], **ledger}},
+        waiting_on="codex",
+    )
+    assert status["state"] == "eligible"
+
+
 def test_unparseable_non_quota_timestamp_still_does_not_block_the_ledger(
     tmp_path: Path,
 ) -> None:

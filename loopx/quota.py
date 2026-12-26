@@ -407,7 +407,7 @@ def goal_quota_with_spend_ledger(
         elif run_goal_ref is not None:
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
-        unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons)
+        unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
         if generated_at is None or generated_at < window_start or generated_at > current_time:
             continue
         contribution, unreadable_reason = quota_slot_observation(

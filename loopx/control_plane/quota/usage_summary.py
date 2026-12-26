@@ -206,7 +206,12 @@ def build_usage_summary(
         generated_at = parse_timestamp(run.get("generated_at"))
         goal_id = str(run.get("goal_id") or "unknown-goal")
         if generated_at is None:
-            unreadable = note_unparseable_quota_stamp(run, generated_at)
+            unreadable = note_unparseable_quota_stamp(
+                run,
+                generated_at,
+                runs_dir=_usage_runs_dir(runtime_root, str(run.get("goal_id") or "")),
+                goal_id=str(run.get("goal_id") or "") or None,
+            )
             if unreadable:
                 goal = goals.setdefault(goal_id, blank_usage_goal(goal_id))
                 for window in ("7d", "24h"):

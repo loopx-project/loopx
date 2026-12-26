@@ -778,11 +778,16 @@ def note_unparseable_quota_stamp(
     run: Mapping[str, Any],
     generated_at: object,
     unreadable_reasons: set[str] | None = None,
+    *,
+    runs_dir: Path | None = None,
+    goal_id: str | None = None,
 ) -> int:
     """Count a quota receipt whose window stamp cannot be parsed.
 
-    The rolling ledger cannot place that debit inside or outside the window.
-    Skipping it would hide a spend and hand the Goal back quota it already used.
+    The rolling ledger cannot place a non-zero debit inside or outside the
+    window. Skipping it would hide a spend and hand the Goal back quota it
+    already used. A readable receipt that spends zero slots stays a legal
+    zero: window placement cannot change remaining quota.
     """
 
     if generated_at is not None:
@@ -792,8 +797,16 @@ def note_unparseable_quota_stamp(
         QUOTA_SLOT_VOIDED_CLASSIFICATION,
     }:
         return 0
+    observation_run = run if isinstance(run, dict) else dict(run)
+    contribution, reason = quota_slot_observation(
+        observation_run,
+        runs_dir=runs_dir,
+        goal_id=goal_id,
+    )
+    if reason is None and contribution is None:
+        return 0
     if unreadable_reasons is not None:
-        unreadable_reasons.add(QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
+        unreadable_reasons.add(reason or QUOTA_EVENT_UNREADABLE_EVENT_INVALID)
     return 1
 
 

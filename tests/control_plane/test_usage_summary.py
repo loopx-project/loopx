@@ -824,6 +824,33 @@ def test_unparseable_quota_timestamp_is_reported_unreadable_not_zero_spend() -> 
     assert summary["totals"]["quota_spend_slots_24h"] == ledger["spent_slots"] == 0
 
 
+def test_unparseable_zero_slot_timestamp_stays_a_legal_zero_in_usage_summary() -> None:
+    """Usage windows must keep an explicit zero spend legal when its stamp is bad."""
+
+    from loopx.control_plane.runtime.time import parse_timestamp
+
+    now = datetime.now(timezone.utc)
+    spent = _slot_run(
+        "g1",
+        generated_at=now - timedelta(hours=1),
+        classification="quota_slot_spent",
+        slots=0,
+    )
+    spent["generated_at"] = "not-a-timestamp"
+    spent["quota_event"]["run_generated_at"] = (now - timedelta(hours=1)).isoformat()
+    summary = build_usage_summary(
+        {"runs": [spent]},
+        parse_timestamp=parse_timestamp,
+        now=now,
+    )
+    ledger = goal_quota_with_spend_ledger({"id": "g1"}, [spent], now=now)
+
+    assert ledger.get("unreadable_event_count", 0) == 0
+    assert summary["totals"].get("unreadable_event_count_24h", 0) == 0
+    assert summary["totals"].get("unreadable_event_count_7d", 0) == 0
+    assert summary["totals"]["quota_spend_slots_24h"] == ledger["spent_slots"] == 0
+
+
 def test_ingest_usage_into_run_record_fails_closed_on_negative() -> None:
     record: dict[str, Any] = {"generated_at": "2026-08-26T00:00:00+00:00"}
     with pytest.raises(UsageRowError, match="non-negative"):
