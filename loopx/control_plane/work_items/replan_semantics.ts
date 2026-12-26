@@ -71,8 +71,9 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   const pending = object(ledger.pending_cutover);
   const acknowledged = Array.isArray(ledger.acknowledged_revisions) ? ledger.acknowledged_revisions : [];
   const revision = readHandoffReviewFrontierRevision(EXECUTOR_HANDOFF_REPLAN_KIND, pending.frontier_revision);
+  const reviewDue = pending.replan_required === true && revision && !acknowledged.includes(revision);
   if (request.event === "pending") {
-    return {review: pending.replan_required === true && revision && !acknowledged.includes(revision)
+    return {review: reviewDue
       ? {agent_id: ledger.agent_id, frontier_revision: revision} : null};
   }
 
@@ -83,7 +84,8 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
   const changes: JsonObject = {};
   if (request.event === "observe") {
     // A late result may neither rebind the receiver nor retire a later review.
-    if (current && current.executor_id !== target) return {changes};
+    if (current && (current.executor_id !== target ||
+        (session && current.native_session_id && session !== current.native_session_id))) return {changes};
     if (!current) changes.active_executor = receiver;
     const committed = request.turn_committed === true;
     if ((request.work_attempted === true || committed) && ledger.has_prior_work !== true) {
@@ -102,7 +104,10 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
 
   // A bounded history can establish prior work, never erase a durable positive.
   const priorWork = ledger.has_prior_work === true || request.prior_work === true;
-  if (request.event === "ensure") {
+  const rotation = request.event === "cutover" && request.auto_rotation === true &&
+    request.source_executor === target && (!current || current.executor_id === target) && request.explicit_replan !== true;
+  // Reopening a thread during a handoff must preserve the trigger already admitted for this Turn.
+  if (request.event === "ensure" || (rotation && reviewDue && pending.to_executor === target)) {
     if (!current?.executor_id) return {changes: {active_executor: receiver, has_prior_work: priorWork}};
     if (current.executor_id === target) {
       if (session && session !== current.native_session_id) {
@@ -128,7 +133,8 @@ function projectExecutorHandoff(request: JsonObject): JsonObject {
       frontier_revision: createHash("sha256").update(pythonJson(key)).digest("hex"),
       from_executor: from, to_executor: target, cutover_at: at, native_session_id: session,
       prior_transcript_path: request.prior_transcript_path ?? pending.prior_transcript_path ?? null,
-      orientation_acknowledged: false, replan_required: request.explicit_replan === true || priorWork,
+      orientation_acknowledged: false,
+      replan_required: request.explicit_replan === true || (!rotation && priorWork),
     },
   }};
 }

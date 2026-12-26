@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopx"
-version = "2.4.6"
+version = "2.4.8"
 description = "Open, local-first stateful control plane for long-running AI coding agents across Codex, Claude Code, Gemini, DeepSeek, and custom runtimes (requires Node.js 24.21.0+)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -120,7 +120,7 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "loopx" = ["web/chat/*.html", "web/chat/*.json", "web/chat/assets/*", "web/chat/manifest.webmanifest", "web/chat/pwa/*"]
 "loopx.cli_commands" = ["public_default_contract.json"]
 "loopx.control_plane" = [
-  "*.json", "*.ts", "hosts/*.ts", "presentation/*.ts", "measure-worker.cjs",
+  "*.json", "*.ts", "chat/*.ts", "hosts/*.ts", "presentation/*.ts", "measure-worker.cjs",
   "meter_assets/LICENSE", "meter_assets/data/Unicode-LICENSE.txt", "meter_assets/cjs/package.json",
   "meter_assets/cjs/*.js", "meter_assets/cjs/*/*.js", "meter_assets/cjs/_virtual/_rolldown/*.js",
 ]

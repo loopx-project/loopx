@@ -31,7 +31,9 @@ from .ingress_queue import (
     mutate_queued_input as _mutate_queued_input,
     queue_steering_lock as _queue_steering_lock,
     queued_turns as _queued_turns,
+    queued_turns_with_mutation_allowed as _queued_turns_with_mutation_allowed,
     recover_queued_turn_input as _recover_queued_turn_input,
+    reorder_queued_turns as _reorder_queued_turns,
     write_queue_steering as _write_queue_steering,
 )
 from .ingress_receipts import (
@@ -217,6 +219,22 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     def runtime_activation_lock(self) -> AbstractContextManager[Path]:
         return chat_runtime_activation_lock(self.root.parent)
 
+    def queued_turns_with_mutation_allowed(
+        self,
+        session_id: str,
+        *,
+        strict: bool = False,
+        include_reserved: bool = False,
+        capacity_at: str | None = None,
+    ) -> tuple[list[dict[str, object]], set[str]]:
+        return _queued_turns_with_mutation_allowed(
+            self,
+            session_id,
+            strict=strict,
+            include_reserved=include_reserved,
+            capacity_at=capacity_at,
+        )
+
     def queued_turns(
         self,
         session_id: str,
@@ -245,6 +263,14 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     ) -> dict[str, object]:
         """Execute the TS owner's recoverable input plan under the consumer fences."""
         return _mutate_queued_input(self, session_id, turn_id, request, lock_fn=exclusive_file_lock)
+
+    def reorder_queued_turns(
+        self,
+        session_id: str,
+        request: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Persist an explicit queue order under the Session fence."""
+        return _reorder_queued_turns(self, session_id, request, lock_fn=exclusive_file_lock)
 
     def steering_receipt(self, session_id: str, ingress_id: str) -> dict[str, object] | None:
         """A corrupt receipt cannot be treated as absence and resent."""

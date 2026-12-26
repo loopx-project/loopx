@@ -1170,9 +1170,6 @@ def execute_steward_turn(
         argv += ["--manual-interval-bypass-reason", "operator_manual_advance"]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
-    # Chat validates read-only governance separately from Todo delivery.
-    # Ask Quota for that route before claiming work or binding a receipt.
-    args.requires_separate_replan = True
     if isinstance(adapter, OarChatAdapter):
         args.oar_runtime = adapter.runtime_id
     if managed_native:
@@ -1208,6 +1205,7 @@ def execute_steward_turn(
         ) as entered_report_lease,
     ):
         report_lease = as_optional_dict(entered_report_lease)
+        args.requires_separate_replan = True
         if not report_work and request.get("todo_id") and not request.get("resume_turn_key"):
             from .steward_commands import native_command
 
@@ -1218,6 +1216,10 @@ def execute_steward_turn(
                 )
             )
             if selected.get("matched") is True:
+                # Only a selected task with a declared validator can carry both results.
+                # Core still rechecks the private declaration before host execution.
+                if managed_native and as_mapping(selected.get("todo")).get("completion_validation_required") is True:
+                    args.requires_separate_replan = False
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
 

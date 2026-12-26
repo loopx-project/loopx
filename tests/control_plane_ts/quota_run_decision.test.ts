@@ -41,6 +41,27 @@ test("periodic replan work resumes only for the same receipt obligation", () => 
   }
 });
 
+test("direct Turn launch needs the current open task and its explicit delivery grant", () => {
+  const work = {
+    bound: "chosen", phase: "open", binding: null,
+    candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
+    lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
+    receipt_action: "turn_run_once", receipt_delivery: true, replan_obligation_id: "current",
+    receipt_replan_obligation_id: "current", lease_required: true, claim_epoch: 1,
+  };
+  const launch = (patch: JsonObject, pending = false) => resolveQuotaRunDecision({...fixture.base_facts,
+    replan_required: true, replan_applies: true, replan_execution_pending: pending,
+    periodic_replan_work: {...work, ...patch}});
+  assert.equal(launch({}).normal_delivery_allowed, true);
+  for (const patch of [{receipt_delivery: null}, {receipt_delivery: false}, {receipt_delivery: "true"},
+    {receipt_replan_obligation_id: "earlier"}, {bound: "other"}, {phase: "settlement_pending"},
+    {requires_separate_replan: true}, {binding: "heartbeat_receipt"}, {receipt_action: "normal_run"},
+    {triggers: ["periodic_review_due", "stagnation"]}]) {
+    assert.equal(launch(patch).normal_delivery_allowed, false, JSON.stringify(patch));
+  }
+  assert.equal(launch({}, true).normal_delivery_allowed, false);
+});
+
 test("malformed admission facts cannot manufacture a runnable decision", () => {
   for (const patch of [{normal_delivery_allowed: "true"}, {replan_applies: null},
     {workspace_guard: "not a guard"}, {quota_focus_wait: 1}, {reason: null},

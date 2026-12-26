@@ -23,6 +23,7 @@ import { DialogSurface } from './Dialog';
 import { VideoPreview } from './VideoPreview';
 import { isPlayable, isSupportedVideo, MAX_UPLOADS, MAX_VIDEOS, prepareFile, prepareVideo, type PreparedVideo } from '../videos';
 import { SplitSendButton, useTurnSendMode } from './SplitSendButton';
+import { applyQueueOrder, useQueueDragReorder } from './queue-reorder';
 import {
   IconArchive,
   IconAgents,
@@ -36,6 +37,7 @@ import {
   IconEdit,
   IconFolder,
   IconFork,
+  IconGrip,
   IconHand,
   IconHelp,
   IconImport,
@@ -437,6 +439,8 @@ interface Props {
   onEditQueued: (id: string) => Promise<{ text: string; images: OutgoingImage[]; videos?: PreparedVideo[] | Promise<PreparedVideo[]>; mentions?: AgentMention[] }>;
   /** Interrupt the running turn and send this waiting message next. */
   onSendQueuedNow: (id: string) => void;
+  /** Reorder waiting messages in the queue. */
+  onReorderQueued?: (ids: string[]) => Promise<void> | void;
   /** Text to put back in the box, such as messages that were waiting when the user pressed stop. */
   discussion?: { prefix: string; consumed: () => void };
   restore: { text: string; nonce: number; mentions?: AgentMention[] } | null;
@@ -531,6 +535,7 @@ export function Composer({
   onRemoveQueued,
   onEditQueued,
   onSendQueuedNow,
+  onReorderQueued,
   restore,
   discussion,
   note,
@@ -571,6 +576,15 @@ export function Composer({
   // Waiting messages being taken back into the box, hidden before the thread list catches up.
   const [taking, setTaking] = useState<string[]>([]);
   const queued = useMemo(() => taking.length ? queuedProp.filter(q => !taking.includes(q.id)) : queuedProp, [queuedProp, taking]);
+  const queueDrag = useQueueDragReorder({
+    ids: queued.map((q) => q.id),
+    enabled: Boolean(onReorderQueued && queued.length > 1),
+    onReorder: onReorderQueued,
+  });
+  const orderedQueued = useMemo(
+    () => applyQueueOrder(queued, (q) => q.id, queueDrag.pendingOrder),
+    [queued, queueDrag.pendingOrder],
+  );
   // Several waiting rows can take over the space reserved for the conversation on any viewport.
   // They start as one summary row; a failed message keeps the list open because its recovery is urgent.
   const [queueOpen, setQueueOpen] = useState(false);
@@ -1930,19 +1944,39 @@ export function Composer({
               {compactQueue && (
                 <button type="button" className="queue-summary" aria-expanded={queueOpen} onClick={() => setQueueOpen((open) => !open)}>
                   <span className="queue-summary-count">{t('composer.queueCount', queued.length)}</span>
-                  {!queueOpen && queued[0] && (
-                    <span className="queue-text queue-summary-preview" title={queuedPreview(queued[0])}>
-                      {queuedPreview(queued[0])}
+                  {!queueOpen && orderedQueued[0] && (
+                    <span className="queue-text queue-summary-preview" title={queuedPreview(orderedQueued[0])}>
+                      {queuedPreview(orderedQueued[0])}
                     </span>
                   )}
                   <IconChevron size={14} open={queueOpen} />
                 </button>
               )}
-              {(!compactQueue || queueOpen) && queued.map((q) => {
+              {(!compactQueue || queueOpen) && orderedQueued.map((q, index) => {
                 const error = q.recovered ? t('composer.queueRecovered') : q.error && t('composer.queueFailed', q.error);
+                const isDragging = queueDrag.draggingId === q.id;
+                const dropBefore = queueDrag.dropTarget?.beforeId === q.id;
+                const dropAfter = queueDrag.dropTarget !== null && queueDrag.dropTarget.beforeId === null && index === orderedQueued.length - 1;
                 return (
-                <div key={q.id} className="queue-entry">
+                <div
+                  key={q.id}
+                  data-queue-drag-id={q.id}
+                  className={`queue-entry${isDragging ? ' dragging' : ''}${dropBefore ? ' drop-before' : ''}${dropAfter ? ' drop-after' : ''}`}
+                >
                 <div className="queue-item">
+                  {onReorderQueued && orderedQueued.length > 1 && (
+                    <button
+                      type="button"
+                      className="queue-grip"
+                      data-queue-grip={q.id}
+                      aria-label={t('composer.dragQueued')}
+                      title={t('composer.dragQueued')}
+                      onPointerDown={(e) => queueDrag.startDrag(e, q.id)}
+                      onKeyDown={(e) => queueDrag.onKeyDown(e, q.id)}
+                    >
+                      <IconGrip size={14} />
+                    </button>
+                  )}
                   <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.recovered ? 'composer.queueReview' : q.error ? 'composer.notSent' : 'composer.queue')}</span>
                   <span className={`queue-text${q.channel?.parts ? ' parts' : ''}`} title={q.childTaskReport ? childTaskReportSummary(q.childTaskReport) : referencePreview(q.text)}>
                     {q.childTaskReport

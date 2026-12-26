@@ -13,26 +13,13 @@
  * (POSIX) or ``<turn>.execution.lock.holder`` (Windows), so dead-PID crash
  * recovery works symmetrically across Python and TypeScript workers.
  */
-import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { constants, readFileSync, realpathSync } from "node:fs";
-import { lstat, open, readFile } from "node:fs/promises";
-import { hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
-
+import { randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import {
-  acquireFileMutationLock,
-  releaseFileMutationLock,
-  type FileMutationLock,
-} from "../effect_runtime_io.ts";
 import type { OarSessionHub, OpenOarSessionParams } from "../oar/session_hub.ts";
 import type { ScriptedTurnSpec } from "../oar/scripted_test_runtime.ts";
-import {
-  mayContinueChatTurn,
-  mayRecoverChatTurn,
-} from "../turn_driver/chat_turn_acceptance.ts";
+import { mayContinueChatTurn, mayRecoverChatTurn } from "../turn_driver/chat_turn_acceptance.ts";
 import {
   OarActivitySteps,
   VisibleResponseStreamFilter,
@@ -59,25 +46,44 @@ import {
   QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
   QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
   TERMINAL_TURN_STATES,
-  assertContainedNonSymlink,
   chatStorePaths,
-  dirOpaqueId,
   isRecord,
   jsonDeepEqualWithNumbers,
-  nodeErrCode,
-  sessionDir,
   throwChatKeyError,
   utcNowIso,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
+import { beginTurnInterrupt, finalizeManagedTurnCompletion, loadTurn, updateTurn } from "./chat_turn_store.ts";
 import {
-  beginTurnInterrupt,
-  finalizeManagedTurnCompletion,
-  loadTurn,
-  updateTurn,
-} from "./chat_turn_store.ts";
+  TsChatOarRuntimeError,
+  readChatExecutionOwner,
+  processIsAlive,
+  executionLockPath,
+  inspectExecutionLockLiveness,
+  tryAcquireExecutionLock,
+} from "./chat_execution_lock.ts";
+export {
+  LOCK_HOLDER_SCHEMA_VERSION,
+  type ExecutionLockLivenessState,
+  type ExecutionLockLiveness,
+  type ExecutionLockHandle,
+  TsChatOarRuntimeError,
+  lockHolderHostLabel,
+  lockHolderMachineId,
+  lockHolderMatchesLocalMachine,
+  processIsAlive,
+  executionLockPath,
+  computeLockId,
+  inspectExecutionLockLiveness,
+  tryAcquireExecutionLock,
+} from "./chat_execution_lock.ts";
+import {
+  DEFAULT_EVENT_FLUSH_INTERVAL_MS,
+  DEFAULT_METADATA_CHECKPOINT_INTERVAL_MS,
+  TurnEventBuffer,
+} from "./chat_turn_buffer.ts";
+export { type TurnEventBufferOptions, TurnEventBuffer } from "./chat_turn_buffer.ts";
 
-export const LOCK_HOLDER_SCHEMA_VERSION = "file_lock_holder_v0";
 export const SERVER_RESTARTED_MESSAGE =
   "LoopX Chat restarted before this turn finished. " +
   "Your conversation is saved; this turn was not retried automatically. " +
@@ -93,60 +99,13 @@ export const BEFORE_DISPATCH_MESSAGE =
 const INTERRUPTED_MESSAGE = "已中断。你可以在当前会话继续发送消息。";
 const UNCONFIRMED_INTERRUPT_MESSAGE =
   "停止尚未确认；当前会话仍保留执行屏障，请重试停止。";
-
-const SAFE_LABEL_RE = /[^A-Za-z0-9._:@-]+/g;
 const OAR_TERMINAL_SESSION_REJECTIONS = new Set([
   "oar_session_not_found",
   "oar_session_closed",
   "oar_session_unavailable",
   "session_not_found",
 ]);
-const DEFAULT_EVENT_FLUSH_INTERVAL_MS = 50;
-const DEFAULT_METADATA_CHECKPOINT_INTERVAL_MS = 500;
 const DEFAULT_INTERRUPT_TIMEOUT_MS = 5000;
-const HOLDER_RECORD_FIELDS = new Set([
-  "schema_version",
-  "lock_id",
-  "policy",
-  "host",
-  "machine_id",
-  "pid",
-  "agent_id",
-  "operation",
-  "acquired_at",
-  "released_at",
-]);
-
-export type ExecutionLockLivenessState =
-  | "live"
-  | "released"
-  | "dead"
-  | "foreign_host"
-  | "unreadable"
-  | "absent";
-
-export interface ExecutionLockLiveness {
-  readonly state: ExecutionLockLivenessState;
-  readonly record: JsonObject;
-}
-
-export interface ExecutionLockHandle {
-  readonly lockPath: string;
-  readonly holderPath: string;
-  release(): Promise<void>;
-}
-
-export class TsChatOarRuntimeError extends Error {
-  readonly errorCode: string;
-  readonly gate: JsonObject | null;
-
-  constructor(message: string, errorCode: string, gate: JsonObject | null = null) {
-    super(message);
-    this.name = "TsChatOarRuntimeError";
-    this.errorCode = errorCode;
-    this.gate = gate;
-  }
-}
 
 function hostToolGate(summary: string, nextAction: string): JsonObject {
   return {
@@ -167,547 +126,6 @@ function errorCodeOf(error: unknown): string {
 function errorMessageOf(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error ?? "unknown error");
-}
-
-function safeLabel(value: unknown, fallback: string): string {
-  const compact = String(value ?? "")
-    .trim()
-    .replace(SAFE_LABEL_RE, "_")
-    .replace(/^[._-]+|[._-]+$/g, "");
-  return compact.slice(0, 128) || fallback;
-}
-
-let cachedMachineId: string | null | undefined;
-
-export function lockHolderHostLabel(): string {
-  return safeLabel(hostname(), "unknown");
-}
-
-export function lockHolderMachineId(): string | null {
-  if (cachedMachineId !== undefined) return cachedMachineId;
-  let raw = "";
-  if (process.platform === "darwin") {
-    try {
-      const stdout = execFileSync("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
-        encoding: "utf8",
-        timeout: 2000,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      const match = /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(stdout);
-      if (match && match[1]) raw = match[1].trim();
-    } catch {
-      raw = "";
-    }
-  } else if (process.platform === "win32") {
-    try {
-      const stdout = execFileSync(
-        "reg",
-        ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
-        { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] },
-      );
-      const match = /MachineGuid\s+REG_SZ\s+(\S+)/i.exec(stdout);
-      if (match && match[1]) raw = match[1].trim();
-    } catch {
-      raw = "";
-    }
-  } else {
-    for (const candidate of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
-      try {
-        const text = readFileSync(candidate, "utf8").trim();
-        if (text) {
-          raw = text;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-  }
-  cachedMachineId = raw
-    ? createHash("sha256")
-        .update(`loopx-lock-machine-v1:${raw}`, "utf8")
-        .digest("hex")
-        .slice(0, 24)
-    : null;
-  return cachedMachineId;
-}
-
-export function lockHolderMatchesLocalMachine(record: JsonObject): boolean {
-  const recordMid = record.machine_id;
-  if (typeof recordMid === "string" && recordMid) {
-    const localMid = lockHolderMachineId();
-    return Boolean(localMid && recordMid === localMid);
-  }
-  return record.host === lockHolderHostLabel();
-}
-
-export function processIsAlive(pid: unknown): boolean {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > 0xffffffff) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    const code = nodeErrCode(error);
-    if (code === "EPERM") return true;
-    return false;
-  }
-}
-
-export function executionLockPath(
-  paths: ChatStorePaths,
-  sessionId: string,
-  turnId: string,
-): string {
-  return join(
-    sessionDir(paths, sessionId),
-    "turns",
-    `${dirOpaqueId(turnId, "turn_id")}.execution`,
-  );
-}
-
-function executionHolderPath(targetPath: string): string {
-  const baseLock = `${targetPath}.lock`;
-  return process.platform === "win32" ? `${baseLock}.holder` : baseLock;
-}
-
-function resolveStrictFalse(targetPath: string): string {
-  const full = resolve(targetPath);
-  const missing: string[] = [];
-  let cursor = full;
-  while (true) {
-    try {
-      const real = realpathSync(cursor);
-      return missing.length > 0 ? join(real, ...missing.reverse()) : real;
-    } catch {
-      const parent = dirname(cursor);
-      if (parent === cursor) return full;
-      missing.push(cursor.slice(parent.length + (parent.endsWith("/") || parent.endsWith("\\") ? 0 : 1)));
-      cursor = parent;
-    }
-  }
-}
-
-export function computeLockId(targetPath: string): string {
-  let address = resolveStrictFalse(targetPath);
-  if (process.platform === "win32") {
-    if (address.startsWith("\\\\?\\UNC\\")) {
-      address = `\\\\${address.slice(8)}`;
-    } else if (address.startsWith("\\\\?\\")) {
-      address = address.slice(4);
-    }
-  }
-  return createHash("sha256").update(address, "utf8").digest("hex").slice(0, 16);
-}
-
-async function writeHolderRecordInPlace(
-  holderPath: string,
-  record: JsonObject,
-  paths?: ChatStorePaths,
-): Promise<void> {
-  if (paths) {
-    await assertContainedNonSymlink(paths, holderPath);
-  }
-  const flags =
-    constants.O_CREAT |
-    constants.O_RDWR |
-    (constants.O_NOFOLLOW ?? 0);
-  const handle = await open(holderPath, flags, 0o600);
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) {
-      throw new TsChatOarRuntimeError(
-        "Execution lock holder path must be a regular file",
-        "lock_holder_invalid",
-      );
-    }
-    const encoded = Buffer.from(`${JSON.stringify(record)}\n`, "utf8");
-    await handle.truncate(0);
-    let offset = 0;
-    while (offset < encoded.length) {
-      const { bytesWritten } = await handle.write(
-        encoded,
-        offset,
-        encoded.length - offset,
-        offset,
-      );
-      if (bytesWritten <= 0) {
-        throw new Error("short write updating execution lock holder");
-      }
-      offset += bytesWritten;
-    }
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
-function filterHolderRecord(payload: unknown): JsonObject {
-  if (!isRecord(payload)) return {};
-  const filtered: JsonObject = {};
-  for (const key of HOLDER_RECORD_FIELDS) {
-    if (Object.hasOwn(payload, key)) {
-      filtered[key] = payload[key];
-    }
-  }
-  return filtered;
-}
-
-async function readHolderRecord(targetPath: string): Promise<{
-  record: JsonObject;
-  unreadable: boolean;
-}> {
-  const candidates =
-    process.platform === "win32"
-      ? [executionHolderPath(targetPath), `${targetPath}.lock.holder.json`]
-      : [executionHolderPath(targetPath)];
-  const records: JsonObject[] = [];
-  let unreadable = false;
-  for (const candidate of candidates) {
-    let text: string;
-    try {
-      const info = await lstat(candidate);
-      if (info.isSymbolicLink() || !info.isFile()) {
-        unreadable = true;
-        continue;
-      }
-      text = await readFile(candidate, "utf8");
-    } catch (error) {
-      if (nodeErrCode(error) === "ENOENT") continue;
-      unreadable = true;
-      continue;
-    }
-    try {
-      const parsed = filterHolderRecord(JSON.parse(text));
-      if (Object.keys(parsed).length > 0) {
-        records.push(parsed);
-      } else {
-        unreadable = true;
-      }
-    } catch {
-      unreadable = true;
-    }
-  }
-  if (records.length === 0) return { record: {}, unreadable };
-  records.sort((a, b) => String(a.acquired_at ?? "").localeCompare(String(b.acquired_at ?? "")));
-  return { record: records[records.length - 1]!, unreadable };
-}
-
-/**
- * Classify the last holder of one ``.execution`` lock without mutating it.
- */
-export async function inspectExecutionLockLiveness(
-  targetPath: string,
-): Promise<ExecutionLockLiveness> {
-  const { record, unreadable } = await readHolderRecord(targetPath);
-  if (Object.keys(record).length === 0) {
-    return { state: unreadable ? "unreadable" : "absent", record: {} };
-  }
-  if (
-    typeof record.pid !== "number" ||
-    !Number.isInteger(record.pid) ||
-    record.pid <= 0
-  ) {
-    return { state: "unreadable", record };
-  }
-  if (typeof record.released_at === "string" && record.released_at) {
-    return { state: "released", record };
-  }
-  if (!lockHolderMatchesLocalMachine(record)) {
-    return { state: "foreign_host", record };
-  }
-  return {
-    state: processIsAlive(record.pid) ? "live" : "dead",
-    record,
-  };
-}
-
-/**
- * Acquire a single-flight cross-runtime execution lock.
- *
- * Returns ``null`` when another live TS/Python holder owns the lock, or when
- * the holder record is unreadable or belongs to a foreign host. Writes the
- * holder JSON in-place (never ``rename()``) to preserve POSIX ``flock`` inodes.
- */
-export async function tryAcquireExecutionLock(
-  targetPath: string,
-  options: {
-    agentId?: string;
-    operation?: string;
-    preserveHolder?: boolean;
-    paths?: ChatStorePaths;
-  } = {},
-): Promise<ExecutionLockHandle | null> {
-  const holderPath = executionHolderPath(targetPath);
-  if (options.paths) {
-    try {
-      await assertContainedNonSymlink(options.paths, holderPath);
-    } catch {
-      return null;
-    }
-  }
-  let mutationLock: FileMutationLock;
-  try {
-    mutationLock = await acquireFileMutationLock(targetPath, process.pid, 0);
-  } catch {
-    return null;
-  }
-  const preserveHolder = options.preserveHolder === true;
-  let released = false;
-  let record: JsonObject | null = null;
-  try {
-    const existing = await inspectExecutionLockLiveness(targetPath);
-    if (
-      !preserveHolder &&
-      (existing.state === "live" ||
-        existing.state === "foreign_host" ||
-        existing.state === "unreadable")
-    ) {
-      await releaseFileMutationLock(targetPath, mutationLock.token, null, true).catch(() => {});
-      return null;
-    }
-    if (!preserveHolder) {
-      const machineId = lockHolderMachineId();
-      record = {
-        schema_version: LOCK_HOLDER_SCHEMA_VERSION,
-        lock_id: computeLockId(targetPath),
-        policy: "single_flight",
-        host: lockHolderHostLabel(),
-        ...(machineId ? { machine_id: machineId } : {}),
-        pid: process.pid,
-        agent_id: safeLabel(options.agentId ?? "loopx-chat", "unknown"),
-        operation: safeLabel(options.operation ?? "execute_chat_turn", "single_flight"),
-        acquired_at: utcNowIso(),
-      };
-      await writeHolderRecordInPlace(holderPath, record, options.paths);
-    }
-  } catch {
-    await releaseFileMutationLock(targetPath, mutationLock.token, null, true).catch(() => {});
-    return null;
-  }
-
-  return {
-    lockPath: mutationLock.lockPath,
-    holderPath,
-    async release(): Promise<void> {
-      if (released) return;
-      released = true;
-      try {
-        if (!preserveHolder && record !== null) {
-          await writeHolderRecordInPlace(
-            holderPath,
-            { ...record, released_at: utcNowIso() },
-            options.paths,
-          ).catch(() => {});
-        }
-      } finally {
-        await releaseFileMutationLock(targetPath, mutationLock.token, null, true).catch(() => {});
-      }
-    },
-  };
-}
-
-interface PendingBufferedEvent {
-  readonly event: JsonObject;
-  readonly appendId: string;
-}
-
-export interface TurnEventBufferOptions {
-  readonly runtimeRoot: string;
-  readonly sessionId: string;
-  readonly turnId: string;
-  readonly eventFlushIntervalMs?: number;
-  readonly metadataCheckpointIntervalMs?: number;
-  readonly clock?: () => number;
-}
-
-/**
- * Buffer live Turn events in memory and flush them in ordered batches.
- *
- * Matches ``loopx/chat/runtime.py:_TurnEventBuffer``:
- * - Serializes flushes per ``(sessionId, turnId)`` and preserves unsent rows on error.
- * - Checkpoints ``last_activity_at``, ``first_event_at``, ``delta_count``, ``status``,
- *   and ``upstream_turn_id`` on the configured cadence, forcing on ``turn.started`` and ``close()``.
- * - On ``ENOSPC`` during non-forced checkpoints, flushes the primary event journal
- *   and keeps ``metadataDirty`` set rather than abandoning a live turn.
- */
-export class TurnEventBuffer {
-  private readonly runtimeRoot: string;
-  private readonly sessionId: string;
-  private readonly turnId: string;
-  private readonly eventFlushIntervalMs: number;
-  private readonly metadataCheckpointIntervalMs: number;
-  private readonly clock: () => number;
-
-  private pending: PendingBufferedEvent[] = [];
-  private flushChain: Promise<void> = Promise.resolve();
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private closed = false;
-  private closePromise: Promise<void> | null = null;
-  private metadataDirty = false;
-  private lastCheckpointAtMs: number;
-  private progress: JsonObject;
-
-  private constructor(options: TurnEventBufferOptions, initialTurn: JsonObject | null) {
-    this.runtimeRoot = options.runtimeRoot;
-    this.sessionId = options.sessionId;
-    this.turnId = options.turnId;
-    this.eventFlushIntervalMs =
-      options.eventFlushIntervalMs ?? DEFAULT_EVENT_FLUSH_INTERVAL_MS;
-    this.metadataCheckpointIntervalMs =
-      options.metadataCheckpointIntervalMs ?? DEFAULT_METADATA_CHECKPOINT_INTERVAL_MS;
-    this.clock = options.clock ?? (() => Date.now());
-    this.lastCheckpointAtMs = this.clock();
-    this.progress = {
-      last_activity_at:
-        typeof initialTurn?.last_activity_at === "string"
-          ? initialTurn.last_activity_at
-          : utcNowIso(),
-      first_event_at:
-        typeof initialTurn?.first_event_at === "string"
-          ? initialTurn.first_event_at
-          : null,
-      delta_count:
-        typeof initialTurn?.delta_count === "number" &&
-        Number.isInteger(initialTurn.delta_count)
-          ? initialTurn.delta_count
-          : 0,
-    };
-    this.timer = setInterval(() => {
-      void this.flush().catch(() => {});
-    }, this.eventFlushIntervalMs);
-    this.timer.unref?.();
-  }
-
-  static async create(options: TurnEventBufferOptions): Promise<TurnEventBuffer> {
-    const loaded = await loadTurn({
-      runtime_root: options.runtimeRoot,
-      session_id: options.sessionId,
-      turn_id: options.turnId,
-    }).catch(() => ({ turn: null }));
-    const turn = isRecord(loaded.turn) ? loaded.turn : null;
-    return new TurnEventBuffer(options, turn);
-  }
-
-  async emit(kind: string, payload: JsonObject): Promise<void> {
-    if (this.closed) return;
-    const nowIso = utcNowIso();
-    this.progress.last_activity_at = nowIso;
-    if (!this.progress.first_event_at) {
-      this.progress.first_event_at = nowIso;
-    }
-    if (kind === "answer.delta" || kind === "assistant.delta") {
-      this.progress.delta_count = Number(this.progress.delta_count ?? 0) + 1;
-    }
-    if (kind === "turn.started") {
-      this.progress.status = "running";
-      this.progress.upstream_turn_id = payload.upstream_turn_id ?? null;
-    }
-    this.metadataDirty = true;
-    const event: JsonObject = {
-      schema_version: CHAT_EVENT_SCHEMA_VERSION,
-      kind,
-      created_at: nowIso,
-      payload,
-    };
-    this.pending.push({ event, appendId: randomUUID().replaceAll("-", "") });
-    await this.checkpoint(kind === "turn.started" || kind === "native_goal.status");
-  }
-
-  flush(): Promise<number> {
-    let flushedCount = 0;
-    const next = this.flushChain.then(async () => {
-      while (this.pending.length > 0) {
-        const batch = this.pending.splice(0, this.pending.length);
-        const wire = batch.map(({ event, appendId }) => ({
-          ...event,
-          _append_id: appendId,
-        }));
-        try {
-          const res = await appendEventsBatch({
-            runtime_root: this.runtimeRoot,
-            session_id: this.sessionId,
-            turn_id: this.turnId,
-            events: wire,
-          });
-          const committed = Array.isArray(res.events) ? res.events : [];
-          const byId = new Map<string, JsonObject>();
-          for (const row of committed) {
-            if (isRecord(row) && typeof row._append_id === "string") {
-              byId.set(row._append_id, row);
-            }
-          }
-          for (const item of batch) {
-            const committedRow = byId.get(item.appendId);
-            if (committedRow) {
-              item.event.event_id = committedRow.event_id;
-              item.event.sequence = committedRow.sequence;
-            }
-          }
-          flushedCount +=
-            typeof res.appended_count === "number" ? res.appended_count : batch.length;
-        } catch (error) {
-          this.pending = [...batch, ...this.pending];
-          throw error;
-        }
-      }
-    });
-    this.flushChain = next.catch(() => {});
-    return next.then(() => flushedCount);
-  }
-
-  async checkpoint(force = false): Promise<void> {
-    if (!this.metadataDirty) return;
-    const now = this.clock();
-    if (!force && now - this.lastCheckpointAtMs < this.metadataCheckpointIntervalMs) {
-      return;
-    }
-    const changes: JsonObject = { ...this.progress };
-    if (!changes.first_event_at) {
-      delete changes.first_event_at;
-    }
-    const expectedStatuses = Object.hasOwn(changes, "status")
-      ? ["starting", "running"]
-      : undefined;
-    try {
-      await updateTurn({
-        runtime_root: this.runtimeRoot,
-        session_id: this.sessionId,
-        turn_id: this.turnId,
-        ...(expectedStatuses ? { expected_statuses: expectedStatuses } : {}),
-        changes,
-      });
-      await updateSession({
-        runtime_root: this.runtimeRoot,
-        session_id: this.sessionId,
-        changes: { last_activity_at: String(changes.last_activity_at) },
-      });
-    } catch (error) {
-      if (force || nodeErrCode(error) !== "ENOSPC") {
-        throw error;
-      }
-      await this.flush();
-      this.lastCheckpointAtMs = now;
-      return;
-    }
-    this.metadataDirty = false;
-    this.lastCheckpointAtMs = now;
-  }
-
-  close(): Promise<void> {
-    if (this.closePromise !== null) return this.closePromise;
-    this.closed = true;
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    this.closePromise = (async () => {
-      await this.flush();
-      await this.checkpoint(true);
-    })();
-    return this.closePromise;
-  }
 }
 
 export interface BoundOarSession {
@@ -2000,21 +1418,8 @@ export class TsChatOarRuntime {
 
   async recoverExitedTurn(sessionId: string, turnId: string): Promise<void> {
     const lockPath = executionLockPath(this.paths, sessionId, turnId);
-    const { state: observedState, record: observed } =
-      await inspectExecutionLockLiveness(lockPath);
-    if (
-      (observedState !== "dead" &&
-        observedState !== "live" &&
-        observedState !== "released") ||
-      !lockHolderMatchesLocalMachine(observed) ||
-      typeof observed.pid !== "number" ||
-      !Number.isInteger(observed.pid) ||
-      observed.pid <= 0 ||
-      observed.lock_id !== computeLockId(lockPath) ||
-      observed.agent_id !== "loopx-chat" ||
-      observed.operation !== "execute_chat_turn" ||
-      observed.policy !== "single_flight"
-    ) {
+    const observed = await readChatExecutionOwner(lockPath);
+    if (!observed) {
       const session = await this.loadSessionRecord(sessionId);
       const turn = await this.loadTurnRecord(sessionId, turnId);
       if (
@@ -2042,15 +1447,9 @@ export class TsChatOarRuntime {
     });
     if (!lock) return;
     try {
-      const { state: currentState, record: current } =
-        await inspectExecutionLockLiveness(lockPath);
-      if (
-        (currentState !== "dead" && currentState !== "released" && currentState !== "live") ||
-        !lockHolderMatchesLocalMachine(current) ||
-        !jsonDeepEqualWithNumbers(current, undefined, observed, undefined)
-      ) {
-        return;
-      }
+      const owner = await readChatExecutionOwner(lockPath);
+      if (!owner || !jsonDeepEqualWithNumbers(owner.record, undefined, observed.record, undefined)) return;
+      const {state: currentState, record: current} = owner;
       const session = await this.loadSessionRecord(sessionId);
       const turn = await this.loadTurnRecord(sessionId, turnId);
       if (!session || !turn) return;
@@ -2140,8 +1539,8 @@ export class TsChatOarRuntime {
       if (!sessionId || !activeTurnId) continue;
       try {
         const lockPath = executionLockPath(this.paths, sessionId, activeTurnId);
-        const { state, record } = await inspectExecutionLockLiveness(lockPath);
-        if (state !== "dead" || !lockHolderMatchesLocalMachine(record)) continue;
+        const { state } = await inspectExecutionLockLiveness(lockPath);
+        if (state !== "dead") continue;
         await this.recoverExitedTurn(sessionId, activeTurnId);
         const refreshed = await this.loadSessionRecord(sessionId);
         if (refreshed && !refreshed.active_turn_id) {

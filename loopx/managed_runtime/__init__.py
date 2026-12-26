@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from ..capabilities.native_chat.managed_handoff import (
     delivered_context as delivered_context,
+    prepare_core_executor_cutover as prepare_core_executor_cutover,
     previous_context as previous_context,
 )
 from ..capabilities.native_chat.managed_worktree import (
@@ -60,6 +61,7 @@ __all__ = [
     "observed_worktree",
     "poll_continuation_only",
     "poll_retiring_inbox",
+    "prepare_core_executor_cutover",
     "prepare_managed_session_route",
     "previous_context",
     "prioritize_deferred",
