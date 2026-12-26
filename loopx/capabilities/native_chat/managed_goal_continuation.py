@@ -541,12 +541,9 @@ def _next_advancement(
                 due_ms = quota_cooldown_due_ms(latest)
                 if controller is not None and due_ms is not None and due_ms > time.time_ns() // 1_000_000:
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
-        if (latest is not None and quota_recover is not None
-                and (latest_op != operation or not choices
-                     or latest.get("error_code") == "server_restarted"
-                     or latest.get("status") == "interrupted"
-                     or (_completed_native_execution(latest) or {}).get("error_code") == "lock_acquire_timeout")):
-            quota_retry = None if past else quota_recover(operation, latest_op, latest)
+        # Core checks the original attempt, including a choice that failed before selection.
+        if latest is not None and quota_recover is not None and not past:
+            quota_retry = quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
                     return None
