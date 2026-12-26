@@ -322,7 +322,7 @@ def test_dsh_oar_rejects_unsupported_cordis_instead_of_dropping_it(tmp_path, mon
 
 @pytest.mark.parametrize("hard_limit", [0.5, 60])
 def test_acp_timeout_reports_the_stream_deadline_without_a_second_abort(tmp_path, hard_limit):
-    client = ResultClient(OarHostError("oar_prompt_timeout", "idle", failure_kind="executor_timeout"))
+    client = ResultClient(OarHostError("oar_idle_timeout", "OAR prompt stopped producing activity", failure_kind="executor_timeout"))
     adapter = acp.ACPStdioAdapter(process=None, messages=queue.Queue(), session_id="fixture-native",
                                  work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
                                  _oar_client=client, _oar_session_key="fixture-handle",
@@ -334,6 +334,22 @@ def test_acp_timeout_reports_the_stream_deadline_without_a_second_abort(tmp_path
     assert 0 < client.prompt_timeout_ms <= hard_limit * 1000
     assert client.idle_timeout == 0.25
     assert client.aborted == []
+
+    # Non-idle oar_prompt_timeout before hard_limit must not be mislabeled as idle_timeout.
+    prompt_timeout_client = ResultClient(
+        OarHostError("oar_prompt_timeout", "OAR prompt connection timed out", failure_kind="executor_timeout")
+    )
+    prompt_timeout_adapter = acp.ACPStdioAdapter(
+        process=None, messages=queue.Queue(), session_id="fixture-native",
+        work_dir=tmp_path, agent_work_dir=tmp_path, agent_capabilities={},
+        _oar_client=prompt_timeout_client, _oar_session_key="fixture-handle",
+        idle_timeout_sec=0.25, hard_timeout_sec=hard_limit,
+    )
+    with pytest.raises(CodexChatTimeoutError) as prompt_caught:
+        prompt_timeout_adapter.start_turn("Status", lambda *_args: None)
+    assert prompt_caught.value.error_code == "executor_timeout"
+    assert "stopped producing activity" not in str(prompt_caught.value)
+    assert prompt_timeout_client.aborted == []
 
 
 def test_dsh_chat_keeps_visible_history_when_its_first_dispatch_expires(tmp_path, monkeypatch):

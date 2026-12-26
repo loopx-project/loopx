@@ -43,6 +43,22 @@ from .context_usage import context_usage_from_oar_result
 EventSink = Callable[[str, dict[str, Any]], None]
 
 
+def classify_oar_timeout(
+    exc: OarHostError,
+    *,
+    label: str,
+    hard_expired: bool,
+) -> tuple[str, str]:
+    """Classify an OAR timeout without misreporting non-idle timeouts as idle stalls."""
+    if exc.code == "oar_idle_timeout":
+        return "idle_timeout", f"{label} turn stopped producing activity."
+    if hard_expired:
+        return "hard_timeout", f"{label} turn reached its hard time limit."
+    detail = str(exc).strip()
+    summary = f"{label} turn timed out: {detail}" if detail else f"{label} turn timed out."
+    return "executor_timeout", summary
+
+
 def _oar_chat_error(
     label: str,
     summary: str,
@@ -810,11 +826,10 @@ class OarChatAdapter:
                 # Cancellation/terminal state is confirmed; keep the persistent
                 # OAR session healthy for subsequent turns.
                 hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
-                error_code = "hard_timeout" if hard_expired else "idle_timeout"
-                summary = (
-                    f"{self.display_name} turn reached its hard time limit."
-                    if hard_expired
-                    else f"{self.display_name} turn stopped producing activity."
+                error_code, summary = classify_oar_timeout(
+                    exc,
+                    label=self.display_name,
+                    hard_expired=hard_expired,
                 )
                 raise CodexChatTimeoutError(
                     summary,

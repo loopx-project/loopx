@@ -605,12 +605,15 @@ class ACPStdioAdapter:
             )
             deadline.remaining()
         except OarHostError as exc:
-            if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
+            if exc.code in {"oar_prompt_timeout", "oar_idle_timeout"} or exc.failure_kind == "executor_timeout":
+                from .oar_chat_adapter import classify_oar_timeout
+
                 # The streaming client has already handled cancellation for this turn.
                 hard_expired = (exc.code != "oar_idle_timeout" and deadline.expires_at is not None
                                 and time.monotonic() >= deadline.expires_at)
-                error_code = "hard_timeout" if hard_expired else "idle_timeout"
-                summary = "ACP Chat turn reached its hard time limit." if hard_expired else "ACP Chat turn stopped producing activity."
+                error_code, summary = classify_oar_timeout(
+                    exc, label="ACP Chat", hard_expired=hard_expired,
+                )
                 raise CodexChatTimeoutError(
                     summary, error_code=error_code,
                     gate=_host_tool_gate(summary, "Interrupt the turn or retry in the same session."),

@@ -2875,3 +2875,90 @@ test("OarSessionHub passes native maxTokens to dsh and maps maxTokens refusal to
     await errorHub.disposeAll();
   }
 });
+
+test("OarSessionHub emits turn_heartbeat only while a tool call or task is in-flight, never during pure model silence", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "loopx-oar-heartbeat-"));
+  const runtime = scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      if (turn.input === "slow-tool") {
+        await turn.tool("bash", "sleep", async () => {
+          await sleep(110);
+          return "ok";
+        });
+        await sleep(70);
+        turn.say("tool-done");
+      } else if (turn.input === "slow-task") {
+        const bg = turn.task({ taskType: "agent", description: "subagent" });
+        await sleep(110);
+        bg.end("completed", { summary: "done" });
+        await sleep(70);
+        turn.say("task-done");
+      } else {
+        await sleep(110);
+        turn.say("quiet-done");
+      }
+    },
+  });
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => runtime as never,
+    toolHeartbeatIntervalMs: 25,
+  });
+  try {
+    await hub.openSession({
+      sessionKey: "hb-key",
+      runtimeId: "scripted",
+      cwd,
+      permissionMode: "unrestricted_explicit",
+    });
+
+    const toolEvents: Record<string, unknown>[] = [];
+    await hub.sendPrompt(
+      { sessionKey: "hb-key", input: "slow-tool" },
+      (ev) => {
+        toolEvents.push(ev);
+      },
+    );
+    const heartbeats = toolEvents.filter((ev) => ev.kind === "turn_heartbeat");
+    assert.ok(heartbeats.length >= 2, `expected >=2 heartbeats while tool ran, got ${heartbeats.length}`);
+    assert.equal(heartbeats[0]?.active_tool_calls, 1);
+    const endedIdx = toolEvents.findIndex((ev) => ev.kind === "tool_call_ended");
+    assert.ok(endedIdx >= 0);
+    const afterEndHeartbeats = toolEvents.slice(endedIdx + 1).filter((ev) => ev.kind === "turn_heartbeat");
+    assert.equal(afterEndHeartbeats.length, 0, "heartbeats must stop once tool_call_ended fires");
+
+    const taskEvents: Record<string, unknown>[] = [];
+    await hub.sendPrompt(
+      { sessionKey: "hb-key", input: "slow-task" },
+      (ev) => {
+        taskEvents.push(ev);
+      },
+    );
+    const taskHeartbeats = taskEvents.filter((ev) => ev.kind === "turn_heartbeat");
+    assert.ok(taskHeartbeats.length >= 2, `expected >=2 heartbeats while task ran, got ${taskHeartbeats.length}`);
+    assert.equal(taskHeartbeats[0]?.active_native_children, 1);
+    const taskEndedIdx = taskEvents.findIndex((ev) => ev.kind === "task_ended");
+    assert.ok(taskEndedIdx >= 0);
+    assert.equal(
+      taskEvents.slice(taskEndedIdx + 1).filter((ev) => ev.kind === "turn_heartbeat").length,
+      0,
+      "heartbeats must stop once task_ended fires",
+    );
+
+    const silentEvents: Record<string, unknown>[] = [];
+    await hub.sendPrompt(
+      { sessionKey: "hb-key", input: "pure-silence" },
+      (ev) => {
+        silentEvents.push(ev);
+      },
+    );
+    assert.equal(
+      silentEvents.filter((ev) => ev.kind === "turn_heartbeat").length,
+      0,
+      "pure model silence without active tools must not emit heartbeats",
+    );
+  } finally {
+    await hub.disposeAll();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
