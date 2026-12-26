@@ -96,7 +96,13 @@ def _process_managed_session(
         return
     service = ManagedSessionTurn(controller)
     from ..capabilities.native_chat.managed_worktree import admit_idle_request
-    request = admit_idle_request(service, session_id, str(managed_agent_id))
+    try:
+        request = admit_idle_request(service, session_id, str(managed_agent_id))
+    except ChatTurnPreconditionFailed:
+        if not continuation_only:
+            cache.pop(key, None)
+        cache.pop(deferred, None)
+        return
     wctx = _WitnessCtx(controller, cache, failures, witnesses, now_mono, [session_id], session_goal_id)
     report_config = {} if continuation_only else native_goal_periodic_report_config(controller, session_goal_id)
     route_ref = "managed-session:" + session_id
