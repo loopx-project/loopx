@@ -386,16 +386,16 @@ def test_only_matching_failed_preparations_can_yield_to_later_settled_work(tmp_p
 
     assert lookup() == progress
     assert lookup(last=first) is None
-    for patch in ({"first_event_at": first["created_at"]}, {"upstream_turn_id": "started"}, {"delta_count": 1},
+    for override in ({"first_event_at": first["created_at"]}, {"upstream_turn_id": "started"}, {"delta_count": 1},
                   {"status": "interrupted"}, {"client_turn_id": "managed.different"}, {"session_id": "foreign"},
                   {"response": {}}, {"_automatic_continuation": False}, {"completed_at": None},
                   {"error_code": "runtime_error", "error": "the original portfolio changed beyond the prepared steward creation"}):
-        assert lookup(start={**first, **patch}) is None
-        assert lookup(last={**retry, **patch}) is None
-    for patch in ({"actor": {**owner, "goal_instance_id": "other"}}, {"host": "another"}, {"todo_id": "other"},
+        assert lookup(start={**first, **override}) is None
+        assert lookup(last={**retry, **override}) is None
+    for override in ({"actor": {**owner, "goal_instance_id": "other"}}, {"host": "another"}, {"todo_id": "other"},
                   {"advancement_choices": {}}, {"creation_request": {}}, {"registered_watch": {}}):
         def changed(turn):
-            return {**turn, "loopx_request": {**turn["loopx_request"], **patch}}
+            return {**turn, "loopx_request": {**turn["loopx_request"], **override}}
 
         assert lookup(changed(first), changed(retry)) is None
         assert lookup(first, changed(retry)) is None
