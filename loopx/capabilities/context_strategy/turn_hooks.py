@@ -53,7 +53,7 @@ from ...control_plane.turn_driver.epoch_prefetch import (
 from ...control_plane.turn_driver.post_settlement import PostSettlementHookRegistration
 from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sqlite_db
 from ...file_lock import exclusive_file_lock
-from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY, builtin_native_session_file
+from ...hosts.capabilities import builtin_native_session_file, get_host_capabilities
 
 CONTEXT_STRATEGY_CAPABILITY_ID = "context-strategy"
 CONTEXT_STRATEGY_STATE_SCHEMA = "loopx_context_strategy_state_v0"
@@ -78,17 +78,6 @@ def _stable_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _ensure_builtin_host_descriptors_loaded(host_id: str) -> None:
-    normalized = host_id.strip()
-    if normalized.startswith("codex"):
-        from ...hosts import codex_capabilities as _codex_caps  # noqa: F401
-    elif normalized == "dsh":
-        try:
-            from ...hosts import dsh_capabilities as _dsh_caps  # noqa: F401
-        except ImportError:
-            pass
-
-
 def resolve_host_supported_capabilities(
     host_id: str,
     *,
@@ -98,8 +87,10 @@ def resolve_host_supported_capabilities(
     if override is not None:
         return tuple(str(flag).strip() for flag in override if str(flag).strip())
     normalized = (host_id or "").strip() or "generic-cli"
-    _ensure_builtin_host_descriptors_loaded(normalized)
-    descriptor = DEFAULT_HOST_CAPABILITIES_REGISTRY.get(normalized)
+    try:
+        descriptor = get_host_capabilities(normalized)
+    except ValueError:
+        descriptor = None
     if descriptor is not None:
         return tuple(descriptor.supported_capabilities)
     if normalized == "generic-cli":
@@ -270,7 +261,9 @@ def _find_codex_rollout_metrics(
         rollout_path, raw_bytes, expected_session_id=session_id,
     ) or {}
     counted = count_verifiable_tokens(
-        raw_bytes.decode("utf-8"), encoding_name=DEFAULT_TOKENIZER_ENCODING,
+        raw_bytes.decode("utf-8"),
+        encoding_name=DEFAULT_TOKENIZER_ENCODING,
+        allow_fold_fallback=True,
     ) if estimate_tokens else None
     return {
         "rollout_path": str(rollout_path),
@@ -868,7 +861,10 @@ def _append_epoch_ledger_and_measure_baseline(
 
     ledger_text = combined.decode("utf-8", errors="replace")
     counted_ledger = count_verifiable_tokens(
-        ledger_text, encoding_name=DEFAULT_TOKENIZER_ENCODING, token_counter=token_counter,
+        ledger_text,
+        encoding_name=DEFAULT_TOKENIZER_ENCODING,
+        allow_fold_fallback=True,
+        token_counter=token_counter,
     )
     ledger_tokens = counted_ledger[0] if counted_ledger is not None else None
 
@@ -896,7 +892,10 @@ def _append_epoch_ledger_and_measure_baseline(
             }
         )
         counted_parent = count_verifiable_tokens(
-            plan_text, encoding_name=DEFAULT_TOKENIZER_ENCODING, token_counter=token_counter,
+            plan_text,
+            encoding_name=DEFAULT_TOKENIZER_ENCODING,
+            allow_fold_fallback=True,
+            token_counter=token_counter,
         )
         parent_prefix_tokens = counted_parent[0] if counted_parent is not None else 0
 
@@ -1079,6 +1078,7 @@ def evaluate_and_commit_turn_context_strategy(
         counted_rep = count_verifiable_tokens(
             _stable_json(preview_handoff),
             encoding_name=DEFAULT_TOKENIZER_ENCODING,
+            allow_fold_fallback=True,
             token_counter=token_counter,
         )
         replacement_tokens = counted_rep[0] if counted_rep is not None else None
