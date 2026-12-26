@@ -255,7 +255,14 @@ def verify_held_frontier_bypass(
 def should_wake_managed_continuation(
     turn: Mapping[str, Any], *, store: object = None, recovered: Mapping[str, object] | None = None,
 ) -> bool:
-    """A fresh settlement can request one earlier admission check, never another budget."""
+    """A fresh result can request one earlier admission check, never another budget."""
+    request = turn.get("loopx_request")
+    if isinstance(request, Mapping):
+        kind = request.get("work_kind")
+        if kind == "owner_instruction":
+            return recovered is None and turn.get("status") == "completed"
+        if kind != "native_turn":
+            return False
     result = recovered if recovered is not None else _completed_native_execution(turn)
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
