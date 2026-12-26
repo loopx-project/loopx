@@ -22,11 +22,24 @@ test("an executor handoff keeps the same registered conversation and requires th
       if_permission_mode: to === "codex" ? "workspace_write" : "unrestricted_explicit",
       if_session_updated_at: session.updated_at};
     const request = {...input, session, handoff};
-    if (from === to) {
-      assert.throws(() => admitManagedSessionIdentity(request));
-      continue;
-    }
     assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
+    // An idle receiver needs a registered directory, even before the first delivery.
+    const {managed_worktree, managed_worktree_registration, ...idle} = session;
+    assert.deepEqual(admitManagedSessionIdentity({...request, session: idle}), {...identity, executor: to});
+    for (const partial of [{managed_worktree}, {managed_worktree_registration}, {managed_worktree_source: "a".repeat(64)}]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, session: {...idle, ...partial}}));
+    }
+    assert.deepEqual(
+      admitManagedSessionIdentity({...request, session: {...session, status: "resume_failed"}}),
+      {...identity, executor: to},
+    );
+    if (from === "codex" && to === "codex") {
+      assert.throws(() => admitManagedSessionIdentity({
+        ...request,
+        session: {...session, status: "resume_failed"},
+        handoff: {...handoff, permission_only: true},
+      }));
+    }
     if (to === "codex") {
       assert.deepEqual(
         admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "read_only", confirm_unrestricted: false}}),
@@ -37,7 +50,8 @@ test("an executor handoff keeps the same registered conversation and requires th
         {...identity, executor: "codex"},
       );
     }
-    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
+    const wrongFrom = from === "codex" ? "pi" : "codex";
+    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: wrongFrom},
       {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"},
       {if_permission_mode: "unknown"}, {if_permission_mode: undefined},
       ...(to === "codex"

@@ -42,7 +42,7 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
+    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, reviewed_worker,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
@@ -255,7 +255,14 @@ def verify_held_frontier_bypass(
 def should_wake_managed_continuation(
     turn: Mapping[str, Any], *, store: object = None, recovered: Mapping[str, object] | None = None,
 ) -> bool:
-    """A fresh settlement can request one earlier admission check, never another budget."""
+    """A fresh result can request one earlier admission check, never another budget."""
+    request = turn.get("loopx_request")
+    if isinstance(request, Mapping):
+        kind = request.get("work_kind")
+        if kind == "owner_instruction":
+            return recovered is None and turn.get("status") == "completed"
+        if kind != "native_turn":
+            return False
     result = recovered if recovered is not None else _completed_native_execution(turn)
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
@@ -336,6 +343,7 @@ def _bound_continuation_decision(
         **({"goal_ref": capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=goal_id)}
            if include_goal_ref else {}),
         requested_action_todo_id=todo_id,
+        native_validation_scope="selected_todo",
         turn_instance_id=turn_instance_id,
         workspace_path=workspace_path,
         scheduler_execution_context=scheduler_execution_context_for_turn(
@@ -584,7 +592,7 @@ def _next_advancement(
             from .managed_progress import recovered_bound_repair
             result = recovered_bound_repair(controller, turn)
         slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
-        substituted = False
+        substituted = reviewed = False
         if choices and controller is not None and (
             result is None or (max_turns is None and result.get("result_kind") == "repair_required")
         ):
@@ -592,12 +600,17 @@ def _next_advancement(
             if later:
                 result, substituted = later, True
         elif result is None and len(todo_ids) == 1:
-            result = progress_after_failed_start(store, actor, next(iter(todo_ids)), slot, first, turn, following)
+            tid = next(iter(todo_ids))
+            result = progress_after_failed_start(store, actor, tid, slot, first, turn, following)
             substituted = True
+            if result is None and original is None and controller is not None and max_turns is None and not choices:
+                original = reviewed_worker(store, controller, actor, tid, slot, first, turn, following, index)
+                if original:
+                    turn, reviewed = first, True
         # Carry an unsettled bound attempt in its own slot. Its journal
         # and a fresh wake must both qualify before we can offer more work.
         unsettled = (result is None and original is not None
-                     and ("status" not in original or original.get("result_kind") == "validation_failed")
+                     and (reviewed or "status" not in original or original.get("result_kind") == "validation_failed")
                      and not choices and max_turns is None and controller is not None and len(todo_ids) == 1)
         if unsettled:
             result, substituted = original, False
@@ -636,7 +649,11 @@ def _next_advancement(
             owner = retained_choice_owner(store, session, actor, turn)
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
                 latest = i == len(attempts) - 1
-                observation = task_stop_observation(controller, session, owner, turn, result, latest=latest)
+                observation = task_stop_observation(
+                    controller, session, owner, turn, result, latest=latest, following=None if latest else following,
+                )
+                if reviewed and observation:
+                    observation["reviewed_todo"] = tid
                 if unsettled and observation and (observation["turn_key"] in keys
                         or observation["identity"].get("effect_id") in effects):
                     return None
@@ -966,6 +983,21 @@ def advance_idle_session(
                 **_inbox_binding_drift_facts(guard),
             )
             return None
+        # Quota may have removed a settled task before ranking the remaining
+        # offers. Rebuild the offer once after retirement, never bypass admission.
+        execution_holds: set[str] = set()
+        all_todos = None
+        if action in ("normal_run", "monitor_due") or (guard.get("agent_todo_summary") or {}).get("all_advancement_held"):
+            from .managed_progress import release_settled_holds
+
+            all_todos = native_agent_todos(service.controller, actor, execution_holds)
+            if execution_holds and release_settled_holds(service, actor, execution_holds):
+                actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
+                action = guard.get("effective_action")
+                cadence = guard.get("automation_cadence_readback") or {}
+                if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+                    return None
+                all_todos = None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
                 return material_review(guard)
@@ -1030,8 +1062,9 @@ def advance_idle_session(
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    execution_holds: set[str] = set()
-    all_todos = native_agent_todos(service.controller, actor, execution_holds)
+    if all_todos is None:
+        execution_holds.clear()
+        all_todos = native_agent_todos(service.controller, actor, execution_holds)
     candidates = _candidates(all_todos, agent, guard)
     if selected.get("task_class") == "continuous_monitor":
         from .managed_watch import observation_window, watch_source

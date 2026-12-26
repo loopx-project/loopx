@@ -550,8 +550,8 @@ export function projectInteractionExecution(value: unknown): InteractionExecutio
     const packet = requireJsonObject(request.selection_packet, "selection packet");
     if (!actionSelectionNeedsRecovery(packet, {must_attempt: mustAttempt, delivery_allowed: deliveryAllowed})) {
       decision.primary_action = mode === "autonomous_replan" && action === EffectiveAction.NORMAL_RUN && deliveryAllowed
-        ? "Review current evidence before work. If retaining this Todo, execute and validate it now. "
-          + "Settle once with the required stride decision, evidence and actual delivery classification."
+        ? "Use the writeback contract to decide whether to reassess. If retaining this Todo, execute and validate it now. "
+          + "Settle once with the decision, evidence and actual delivery classification."
         : selectPrimaryActionInstruction(request.primary_action_facts, mode);
     }
   }

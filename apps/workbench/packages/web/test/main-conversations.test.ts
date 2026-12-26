@@ -23,6 +23,7 @@ const { t } = await import('../src/i18n/index.js');
 const { LoopInlineTaskCards } = await import('../src/components/LoopInlineTaskCards.js');
 const {
   classifyLoopTask,
+  isTaskSupervisable,
   cleanCardDisplayText,
   cleanReadableSummary,
   stripInlineMarkdown,
@@ -252,6 +253,12 @@ test('classifyLoopTask maps real backend states accurately without fabricating u
   };
 
   assert.equal(classifyLoopTask(waitingTask, ctx).stateKey, 'waiting');
+  const interrupted = makeTask({ id: 't-unconfirmed', title: 'Interrupted', threadId: null, status: 'dispatch_unconfirmed' });
+  const item = classifyLoopTask(interrupted, ctx);
+  assert.equal(item.stateKey, 'dispatch_unconfirmed');
+  assert.equal(item.bucket, 'in_progress');
+  assert.equal(item.isWaiting, false);
+  assert.equal(isTaskSupervisable(interrupted), false);
   assert.equal(classifyLoopTask(runningTask, ctx).stateKey, 'running');
   assert.equal(classifyLoopTask(queuedTask, ctx).stateKey, 'queued_workspace');
   assert.equal(classifyLoopTask(reviewingTask, ctx).stateKey, 'reviewing');

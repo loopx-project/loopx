@@ -101,6 +101,8 @@ class ChatQueueRequestMixin:
             return False
         if len(parts) == 5 and not apply:
             self._session_queue(parts[3])
+        elif len(parts) == 6 and parts[5] == "reorder" and apply:
+            self._reorder_queued_turns(parts[3])
         elif len(parts) == 7 and parts[6] == "input" and apply:
             self._mutate_queued_turn(parts[3], parts[5])
         elif len(parts) == 7 and parts[6] == "steer" and apply:
@@ -120,8 +122,13 @@ class ChatQueueRequestMixin:
             else:
                 self._session_context(session)
             mutable_source = unbound_input_source_denial(session) is None
+            queued, mutation_allowed_ids = store.queued_turns_with_mutation_allowed(
+                session_id, strict=True, include_reserved=True
+            )
+            if not mutable_source:
+                mutation_allowed_ids = set()
             rows: list[dict[str, Any]] = []
-            for turn in store.queued_turns(session_id, strict=True, include_reserved=True):
+            for turn in queued:
                 # Reuse history's exact admission/source checks before truncating;
                 # a preview cannot decode a partial context envelope.
                 original = {"role": "user", "origin": turn.get("origin"),
@@ -137,7 +144,7 @@ class ChatQueueRequestMixin:
                     "attachment_count": len(turn.get("attachments") or []),
                     "steering": turn.get("_queue_steering"),
                     "input_revision": turn.get("input_revision", 0),
-                    "input_mutation_allowed": mutable_source and turn.get("origin") == "web",
+                    "input_mutation_allowed": turn["turn_id"] in mutation_allowed_ids,
                     "mutation": turn.get("_queue_mutation"),
                 })
             self._send_json({"ok": True, "schema_version": CHAT_STORE_SCHEMA_VERSION,
@@ -167,6 +174,21 @@ class ChatQueueRequestMixin:
             self._send_error(str(exc), status=409, error_code=str(exc))
         except OSError:
             self._send_error("Queue change is unconfirmed; retry the original operation", status=503)
+
+    def _reorder_queued_turns(self, session_id: str) -> None:
+        try:
+            controller = self.server.runtime_controller
+            controller._require_steering_session(session_id)
+            result = controller.store.reorder_queued_turns(session_id, self._read_json())
+            self._send_json({"ok": True, **result})
+        except KeyError:
+            self._send_error("chat session was not found", status=404)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400)
+        except RuntimeError as exc:
+            self._send_error(str(exc), status=409, error_code=str(exc))
+        except OSError:
+            self._send_error("Queue order change is unconfirmed; retry the operation", status=503)
 
     def _steer_queued_turn(self, session_id: str, queued_turn_id: str) -> None:
         try:
