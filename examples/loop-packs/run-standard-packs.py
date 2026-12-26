@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import inspect
 import json
 import os
 from pathlib import Path
@@ -189,10 +190,21 @@ def verify_manifest_file(
             }
 
     # Never forward arbitrary os.environ secrets or self-certify manifest capabilities.
+    extra_kwargs: dict[str, Any] = {}
+    if "registered_capabilities" in inspect.signature(qualify_domain_pack_execution).parameters:
+        from loopx.capabilities import catalog as capability_catalog
+
+        obs_helper = getattr(
+            capability_catalog, "domain_pack_capability_observations", None
+        )
+        if callable(obs_helper):
+            extra_kwargs["registered_capabilities"] = obs_helper()
+
     if live_byoc:
         qualification = qualify_domain_pack_execution(
             raw_manifest,
             mounted_verify_tree_packs=[],
+            **extra_kwargs,
         )
     else:
         qualification = qualify_domain_pack_execution(
@@ -204,6 +216,7 @@ def verify_manifest_file(
                 "telemetry_suppressed": True,
             },
             mounted_verify_tree_packs=[],
+            **extra_kwargs,
         )
     if not qualification.get("qualified"):
         return {

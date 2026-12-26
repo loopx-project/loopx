@@ -344,3 +344,62 @@ def test_standard_loop_pack_runner_does_not_forward_env_secrets_or_self_certify_
     assert captured
     assert "env" not in captured[-1]
     assert "available_capabilities" not in captured[-1]
+
+
+def test_standard_loop_pack_runner_forwards_capability_registry_observations_when_supported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    from loopx.capabilities import catalog as capability_catalog
+
+    spec = importlib.util.spec_from_file_location("run_standard_packs_reg_mod", RUNNER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    observed_kwargs: list[dict[str, object]] = []
+    sample_obs = [
+        {
+            "capability_id": "change-quality-qualification",
+            "origin": "builtin",
+            "installed": True,
+            "enabled": True,
+            "ready": True,
+            "requires_network": False,
+        }
+    ]
+    monkeypatch.setattr(
+        capability_catalog,
+        "domain_pack_capability_observations",
+        lambda: sample_obs,
+        raising=False,
+    )
+
+    def _qualify_with_registry(
+        manifest: object,
+        *,
+        env: object = None,
+        byoc_guard: object = None,
+        mounted_verify_tree_packs: object = None,
+        registered_capabilities: object = None,
+    ) -> dict[str, object]:
+        observed_kwargs.append(
+            {
+                "env": env,
+                "byoc_guard": byoc_guard,
+                "mounted_verify_tree_packs": mounted_verify_tree_packs,
+                "registered_capabilities": registered_capabilities,
+            }
+        )
+        return {"qualified": True, "receipt_digest": "a" * 64}
+
+    monkeypatch.setattr(mod, "qualify_domain_pack_execution", _qualify_with_registry)
+    res = mod.verify_manifest_file(
+        PACKS_ROOT / "issue-fix" / "manifest.json",
+        slug="issue-fix",
+        live_byoc=False,
+    )
+    assert res["ok"] is True
+    assert observed_kwargs
+    assert observed_kwargs[-1]["registered_capabilities"] == sample_obs

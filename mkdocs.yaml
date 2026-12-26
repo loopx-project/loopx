@@ -100,6 +100,7 @@ nav:
       - Installation: guides/installing-loopx.md
       - Personal Workspace Guide: guides/personal-workspace-user-guide.md
       - Newcomer Command Path: guides/newcomer-command-path.md
+      - Standard Loop Packs: guides/standard-loop-packs.md
       - Managed Turn with Codex CLI: product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md
       - Long-Running Coding Agents: guides/long-running-coding-agents.md
       - Minimal Custom Runtime Example: guides/minimal-custom-runtime-example.md
