@@ -105,6 +105,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   const scroll = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const reorderRefreshSeqRef = useRef(0);
   const displayEvents = useMemo(() => mergeOptimisticEvents(events, optimistic.turns, threadId), [events, optimistic.turns, threadId]);
   const timeline = useMemo(() => buildTimeline(displayEvents), [displayEvents]);
   const waiting = useMemo(() => timeline.items.flatMap((item): SheetTarget[] =>
@@ -471,7 +472,14 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         return { ...taken, videos: await restoreVideos(api, threadId!, taken.videos) };
       }}
       onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)}
-      onReorderQueued={ids => threadId ? api.reorderQueued(threadId, ids).then(() => api.thread(threadId).then(t => setThread(cur => cur?.id === threadId ? t : cur)).catch(() => undefined)).catch(e => { report(e); throw e; }) : undefined} />
+      onReorderQueued={threadId ? ids => {
+        const seq = ++reorderRefreshSeqRef.current;
+        return api.reorderQueued(threadId, ids)
+          .then(() => api.thread(threadId).then(t => {
+            if (reorderRefreshSeqRef.current === seq) setThread(cur => cur?.id === threadId ? t : cur);
+          }).catch(() => undefined))
+          .catch(e => { report(e); throw e; });
+      } : undefined} />
   </div>;
 
   return <div className={`chat-home${drawer ? ' drawer-open' : ''}${drawer && wide ? ' side-by-side' : ''}`} ref={root}>

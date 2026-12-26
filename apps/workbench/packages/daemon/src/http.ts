@@ -2463,7 +2463,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       // POST /api/threads/:id/queue/reorder: reorder messages waiting behind the running turn
       if (method === 'POST' && sub === 'queue' && parts[4] === 'reorder' && !parts[5]) {
         const body = await readJson(req);
-        manager.reorderQueued(threadId, body.ids);
+        const ids = body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as Record<string, unknown>).ids
+          : undefined;
+        manager.reorderQueued(threadId, ids);
         res.writeHead(204).end();
         return;
       }

@@ -308,9 +308,28 @@ test('reordering queued messages updates live queue, survives restart, and rejec
   h.manager.reorderQueued(h.id, [second, third, first]);
   assert.deepEqual(h.view().queued.map(q => q.id), [second, third, first, fourth]);
 
-  // Invalid / duplicate / missing ids fail closed.
+  // Invalid / duplicate / whitespace-padded / missing ids fail closed.
   assert.throws(() => h.manager.reorderQueued(h.id, [second, second]), /unique/);
+  assert.throws(() => h.manager.reorderQueued(h.id, [` ${second}`]), /unique/);
   assert.throws(() => h.manager.reorderQueued(h.id, ['missing-id', second]), /no longer queued/);
+
+  // HTTP route rejects JSON null and padded ids with 400 (never 500).
+  const srv = createHttpServer({ manager: h.manager, token: 'tok', webDir: null, version: 'test' });
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => srv.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const nullResp = await fetch(`${baseUrl}/api/threads/${h.id}/queue/reorder`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+    body: 'null',
+  });
+  assert.equal(nullResp.status, 400);
+  const padResp = await fetch(`${baseUrl}/api/threads/${h.id}/queue/reorder`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: [`${second} `] }),
+  });
+  assert.equal(padResp.status, 400);
 
   // Restart recovery preserves the reordered sequence.
   await h.restart();

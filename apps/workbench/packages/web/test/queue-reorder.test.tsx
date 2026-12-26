@@ -194,18 +194,22 @@ test('in-flight overlay uses displayed order for subsequent drop/step and ignore
       await act(async () => {
         renderer.root.findAllByProps({ className: 'queue-grip' })[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
       });
-      assert.deepEqual(submitted[0], ['q2', 'q1', 'q3']);
+      assert.deepEqual(submitted, [['q2', 'q1', 'q3']]);
       assert.deepEqual(dragIds(renderer), ['q2', 'q1', 'q3']);
 
-      // Second step moves index 1 (now q1) down below q3 -> must submit [q2, q3, q1] against displayed order.
+      // Second step moves index 1 (now q1) down below q3 -> serialized behind request 1, overlay updates immediately.
       await act(async () => {
         renderer.root.findAllByProps({ className: 'queue-grip' })[1]!.props.onKeyDown({ key: 'ArrowDown', preventDefault() {} });
       });
-      assert.deepEqual(submitted[1], ['q2', 'q3', 'q1']);
+      assert.deepEqual(submitted, [['q2', 'q1', 'q3']]);
       assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
 
-      // Resolving the older commit #1 must NOT clear commit #2's overlay.
+      // Resolving commit #1 dispatches the queued latest order and must NOT clear the overlay yet.
       await act(async () => { resolvers[0]!(); });
+      assert.deepEqual(submitted, [
+        ['q2', 'q1', 'q3'],
+        ['q2', 'q3', 'q1'],
+      ]);
       assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
 
       // Resolving commit #2 after server updates clears pendingOrder cleanly.
@@ -337,34 +341,42 @@ test('rapid consecutive keydowns in the same tick step against the latest optimi
         });
       });
       await act(async () => { renderer.root.findByProps({ className: 'queue-summary' }).props.onClick(); });
-      const firstGrip = renderer.root.findAllByProps({ className: 'queue-grip' })[0]!;
+      const grips = renderer.root.findAllByProps({ className: 'queue-grip' });
+      const firstGrip = grips[0]!;
+      const thirdGrip = grips[2]!;
 
-      // Fire two consecutive ArrowDown keydowns on q1 before any re-render.
+      // Fire three consecutive keydowns while commit #1 has not settled:
+      // q1 down -> [q2, q1, q3] (dispatched)
+      // q1 down -> [q2, q3, q1] (queued)
+      // q3 up   -> [q3, q2, q1] (coalesces over [q2, q3, q1])
       await act(async () => {
         firstGrip.props.onKeyDown({ key: 'ArrowDown', altKey: true, preventDefault() {} });
         firstGrip.props.onKeyDown({ key: 'ArrowDown', altKey: true, preventDefault() {} });
+        thirdGrip.props.onKeyDown({ key: 'ArrowUp', altKey: true, preventDefault() {} });
+        await Promise.resolve();
+      });
+      assert.deepEqual(submitted, [['q2', 'q1', 'q3']]);
+      assert.deepEqual(dragIds(renderer), ['q3', 'q2', 'q1']);
+
+      // Resolving the first commit dispatches only the latest coalesced order [q3, q2, q1].
+      await act(async () => {
+        resolvers[0]!();
+        await Promise.resolve();
         await Promise.resolve();
       });
       assert.deepEqual(submitted, [
         ['q2', 'q1', 'q3'],
-        ['q2', 'q3', 'q1'],
+        ['q3', 'q2', 'q1'],
       ]);
-      assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
-
-      // Resolving the first commit must not clear the second commit's overlay.
-      await act(async () => {
-        resolvers[0]!();
-        await Promise.resolve();
-      });
-      assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
+      assert.deepEqual(dragIds(renderer), ['q3', 'q2', 'q1']);
 
       // Commit the server update and resolve the second commit.
       await act(async () => {
-        renderer.update(createElement(Composer, composerProps([q2, q3, q1], handler)));
+        renderer.update(createElement(Composer, composerProps([q3, q2, q1], handler)));
         resolvers[1]!();
         await Promise.resolve();
       });
-      assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
+      assert.deepEqual(dragIds(renderer), ['q3', 'q2', 'q1']);
     } finally {
       await act(async () => renderer?.unmount());
     }

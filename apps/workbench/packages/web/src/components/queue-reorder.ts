@@ -68,6 +68,8 @@ export function useQueueDragReorder({
   const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const commitSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const queuedNextRef = useRef<string[] | null>(null);
   const displayedIds = useMemo(
     () => applyQueueOrder(ids, (id) => id, pendingOrder),
     [ids, pendingOrder],
@@ -77,17 +79,39 @@ export function useQueueDragReorder({
 
   useEffect(() => () => { cleanupRef.current?.(); }, []);
 
+  const dispatchNext = (nextIds: string[], seq: number) => {
+    const { enabled: canMove, onReorder: handler } = latestRef.current;
+    if (!canMove || !handler) {
+      queuedNextRef.current = null;
+      inFlightRef.current = false;
+      if (commitSeqRef.current === seq) setPendingOrder(null);
+      return;
+    }
+    inFlightRef.current = true;
+    const finish = () => {
+      const queued = queuedNextRef.current;
+      queuedNextRef.current = null;
+      if (queued) {
+        dispatchNext(queued, commitSeqRef.current);
+        return;
+      }
+      inFlightRef.current = false;
+      if (commitSeqRef.current === seq) setPendingOrder(null);
+    };
+    void Promise.resolve().then(() => handler(nextIds)).then(finish, finish);
+  };
+
   const commit = (nextIds: string[] | null) => {
     const { enabled: canMove, onReorder: handler } = latestRef.current;
     if (!nextIds || !canMove || !handler) return;
     const seq = ++commitSeqRef.current;
     latestRef.current = { ...latestRef.current, ids: nextIds };
     setPendingOrder(nextIds);
-    void Promise.resolve().then(() => handler(nextIds)).then(() => {
-      if (commitSeqRef.current === seq) setPendingOrder(null);
-    }).catch(() => {
-      if (commitSeqRef.current === seq) setPendingOrder(null);
-    });
+    if (inFlightRef.current) {
+      queuedNextRef.current = nextIds;
+      return;
+    }
+    dispatchNext(nextIds, seq);
   };
 
   const startDrag = (event: ReactPointerEvent<HTMLButtonElement>, id: string) => {

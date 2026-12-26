@@ -339,6 +339,48 @@ test("queued chat reorder validates membership, preserves concurrent arrivals, a
     }),
     {action: "apply", turn_ids: ["q-2", "q-1", "lark-3"]},
   );
+  // Omitting a protected head turn (origIndex < maxRequestedIndex) must NOT push it behind requested turns.
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{turn_id: "lark-1", status: "queued", origin: "lark", reservation: null, mutation: null}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_source_unavailable"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], reservation: held}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_steering_in_progress"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], mutation: {operation_id: "op", action: "edit", expected_revision: 0, input_revision: 1, message: "x"}}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_in_progress"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], has_acceptance: true}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_source_unavailable"},
+  );
+  // Displaced non-web head with pending steering reports queue_steering_in_progress.
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{turn_id: "lark-1", status: "queued", origin: "lark", reservation: held, mutation: null}, turns[1]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_steering_in_progress"},
+  );
   assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: []}}));
   assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: ["q-1", "q-1"]}}));
 });

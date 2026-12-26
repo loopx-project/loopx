@@ -4253,7 +4253,7 @@ export class ThreadManager {
     const seen = new Set<string>();
     const requested: string[] = [];
     for (const raw of ids) {
-      if (typeof raw !== 'string' || !raw.trim() || seen.has(raw)) {
+      if (typeof raw !== 'string' || !raw.trim() || raw !== raw.trim() || seen.has(raw)) {
         throw new HttpError(400, 'ids must contain unique non-empty strings');
       }
       seen.add(raw);

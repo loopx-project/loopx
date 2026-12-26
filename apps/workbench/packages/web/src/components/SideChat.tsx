@@ -98,6 +98,7 @@ export function SideChat({
   const optimistic = useOptimisticTurns();
   const [restore, setRestore] = useState<{ text: string; nonce: number } | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const reorderRefreshSeqRef = useRef(0);
   const stick = useRef(true);
   // Where a fork's inherited history ends: the panel shows only what is asked here. Written before
   // the first question is sent, so no event of ours can land below it and be hidden as inherited.
@@ -447,7 +448,14 @@ export function SideChat({
             return { ...taken, videos: await restoreVideos(api, threadId, taken.videos) };
           }}
           onSendQueuedNow={(id) => threadId && api.sendQueuedNow(threadId, id).catch(onError)}
-          onReorderQueued={(ids) => threadId ? api.reorderQueued(threadId, ids).then(() => api.thread(threadId).then(t => setThread(cur => cur?.id === threadId ? t : cur)).catch(() => undefined)).catch((e) => { onError(e); throw e; }) : undefined}
+          onReorderQueued={threadId ? (ids) => {
+            const seq = ++reorderRefreshSeqRef.current;
+            return api.reorderQueued(threadId, ids)
+              .then(() => api.thread(threadId).then((t) => {
+                if (reorderRefreshSeqRef.current === seq) setThread((cur) => cur?.id === threadId ? t : cur);
+              }).catch(() => undefined))
+              .catch((e) => { onError(e); throw e; });
+          } : undefined}
           restore={restore}
           referenceSource={{ api, cwd: thread?.cwd ?? cwd, threadId: threadId ?? undefined }}
           note={sideImageQuotes.note}

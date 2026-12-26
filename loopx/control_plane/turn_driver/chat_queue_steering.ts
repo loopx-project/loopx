@@ -316,17 +316,32 @@ export function planQueuedChatReorder(input: JsonObject): JsonObject {
   if (session.status === "closed") return reject("session_closed");
   const currentTurns = input.turns.map(value => requireJsonObject(value, "queued turn"));
   const byId = new Map<string, JsonObject>();
-  for (const turn of currentTurns) {
-    byId.set(requireNonEmptyString(turn.turn_id, "turn.turn_id"), turn);
+  const origIndex = new Map<string, number>();
+  for (let idx = 0; idx < currentTurns.length; idx += 1) {
+    const turn = currentTurns[idx];
+    const id = requireNonEmptyString(turn.turn_id, "turn.turn_id");
+    byId.set(id, turn);
+    origIndex.set(id, idx);
   }
+  let maxRequestedIndex = -1;
   for (const id of requestedIds) {
     const turn = byId.get(id);
     if (!turn || turn.status !== "queued" || session.active_turn_id === id) {
       return reject("queue_turn_already_started");
     }
+    const idx = origIndex.get(id)!;
+    if (idx > maxRequestedIndex) maxRequestedIndex = idx;
     if (!isMutableWebTurn(turn)) return reject("queue_mutation_source_unavailable");
     if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
     if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
+  }
+  for (let idx = 0; idx < maxRequestedIndex; idx += 1) {
+    const turn = currentTurns[idx];
+    const id = String(turn.turn_id);
+    if (seen.has(id)) continue;
+    if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
+    if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
+    if (!isMutableWebTurn(turn)) return reject("queue_mutation_source_unavailable");
   }
   const trailing = currentTurns
     .map(turn => String(turn.turn_id))

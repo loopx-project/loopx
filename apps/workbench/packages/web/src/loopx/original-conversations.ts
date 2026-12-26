@@ -1583,7 +1583,12 @@ export async function reorderOriginalQueuedTurns(
   }
   const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/reorder`;
   const payload = await postQueueAction(target, token, path, { turn_ids: [...turnIds] }, signal);
-  if (!Array.isArray(payload.turn_ids) || payload.turn_ids.some((id) => typeof id !== 'string' || !id.trim())) {
+  if (
+    payload.session_id !== target.sessionId ||
+    !Array.isArray(payload.turn_ids) ||
+    payload.turn_ids.length === 0 ||
+    payload.turn_ids.some((id) => typeof id !== 'string' || !id.trim())
+  ) {
     throw new Error('Unconfirmed queue reorder receipt');
   }
   return payload.turn_ids as string[];

@@ -184,6 +184,13 @@ test('reorderOriginalQueuedTurns posts turn_ids and queue-reorder helpers move s
   assert.deepEqual(ordered, ['q-2', 'q-1']);
   assert.deepEqual(posts[0], { url: `${queuePath}/reorder`, body: { turn_ids: ['q-2', 'q-1'] } });
 
+  ctx.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ ok: true, session_id: 'other-session', turn_ids: ['q-2', 'q-1'] }));
+  await assert.rejects(reorderOriginalQueuedTurns(target, 'tok', ['q-2', 'q-1'], signal), /session identity mismatch/);
+  ctx.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ ok: true, session_id: target.sessionId, turn_ids: [] }));
+  await assert.rejects(reorderOriginalQueuedTurns(target, 'tok', ['q-2', 'q-1'], signal), /Unconfirmed/);
+
   assert.deepEqual(reorderQueueIds(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b']);
   assert.deepEqual(reorderQueueIds(['a', 'b', 'c'], 'a', null), ['b', 'c', 'a']);
   assert.equal(reorderQueueIds(['a', 'b', 'c'], 'a', 'b'), null);

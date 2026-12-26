@@ -166,6 +166,7 @@ function validateReorderRequest(raw: unknown): string[] {
     if (
       typeof item !== "string" ||
       !item.trim() ||
+      item !== item.trim() ||
       item.length > 160 ||
       seen.has(item)
     ) {

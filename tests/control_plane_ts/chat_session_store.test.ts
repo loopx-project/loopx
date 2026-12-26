@@ -1215,8 +1215,8 @@ test("queue.reorder persists FIFO order, preserves concurrent non-web tail, and 
       /queue_mutation_source_unavailable/,
     );
 
-    // Turns with _acceptance or pending mutation/reservation are surfaced via
-    // includeReserved: true and rejected with their specific 409 error codes.
+    // Omitting a protected head turn (pending _acceptance / _queue_mutation / _queue_steering)
+    // must NOT push it behind a later requested web turn.
     const paths = chatStorePaths(root);
     const t2Path = turnPath(paths, "sess-reorder", id2);
     const t2Raw = JSON.parse(await readFile(t2Path, "utf8")) as Record<string, unknown>;
@@ -1228,6 +1228,16 @@ test("queue.reorder persists FIFO order, preserves concurrent non-web tail, and 
           runtime_root: root,
           session_id: "sess-reorder",
           request: { turn_ids: [id2, id3] },
+        }),
+      /queue_mutation_source_unavailable/,
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id3] },
         }),
       /queue_mutation_source_unavailable/,
     );
@@ -1249,7 +1259,75 @@ test("queue.reorder persists FIFO order, preserves concurrent non-web tail, and 
         }),
       /queue_mutation_in_progress/,
     );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id3] },
+        }),
+      /queue_mutation_in_progress/,
+    );
+    await writeFile(
+      t2Path,
+      JSON.stringify({
+        ...t2Raw,
+        _queue_steering: {
+          schema_version: "loopx_chat_queue_steering_v1",
+          status: "pending",
+          client_ingress_id: "ing-1",
+          target_turn_id: activeId,
+          operation_id: "op-steer",
+        },
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id3] },
+        }),
+      /queue_steering_in_progress/,
+    );
     await writeFile(t2Path, JSON.stringify(t2Raw), "utf8");
+
+    // Reordering a web turn past an omitted non-web head turn must be rejected too.
+    const headLarkOrder = [larkId, id2, id3, id1];
+    const sPath = sessionPath(paths, "sess-reorder");
+    const sessBeforeHead = JSON.parse(await readFile(sPath, "utf8")) as Record<string, unknown>;
+    await writeFile(sPath, JSON.stringify({ ...sessBeforeHead, queue_order: headLarkOrder }), "utf8");
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id2] },
+        }),
+      /queue_mutation_source_unavailable/,
+    );
+    // Restore original order and verify exact numeric tokens (>53-bit int & float) survive queue.reorder.
+    const bigIntToken = "9007199254740993";
+    const floatToken = "1.0";
+    const sessBaseJson = JSON.stringify({ ...sessBeforeHead, queue_order: [id2, id3, id1, larkId] });
+    await writeFile(
+      sPath,
+      `${sessBaseJson.slice(0, -1)},"big_id":${bigIntToken},"ratio":${floatToken}}\n`,
+      "utf8",
+    );
+    await transactChatStore({
+      op: "queue.reorder",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      request: { turn_ids: [id2, id3, id1] },
+    });
+    const rawAfterReorder = await readFile(sPath, "utf8");
+    assert.match(rawAfterReorder, new RegExp(`"big_id":\\s*${bigIntToken}(?:,|})`));
+    assert.match(rawAfterReorder, /"ratio":\s*1\.0(?:,|})/);
 
     // Invalid requests map to chat value errors (HTTP 400).
     await assert.rejects(
@@ -1285,6 +1363,19 @@ test("queue.reorder persists FIFO order, preserves concurrent non-web tail, and 
           runtime_root: root,
           session_id: "sess-reorder",
           request: { turn_ids: ["   "] },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "chat_value_error",
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [` ${id1}`] },
         }),
       (err: unknown) =>
         err instanceof Error &&
