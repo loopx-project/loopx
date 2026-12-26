@@ -67,13 +67,16 @@ export function selectQueuedChatTurns(input: JsonObject): JsonObject {
     const turn = requireJsonObject(value, "queue turn");
     const held = reservation(turn.reservation);
     const editing = mutation(turn.mutation);
-    if (input.capacity_at && held?.status !== "pending" && !editing && typeof turn.expires_at === "string" &&
+    const reserved = held?.status === "pending" || editing !== null;
+    if (input.capacity_at && !reserved && typeof turn.expires_at === "string" &&
         Date.parse(turn.expires_at) <= Date.parse(String(input.capacity_at))) continue;
     if (turn.status === "queued" && turn.turn_id !== input.active_turn_id &&
-        (input.include_reserved === true || (held?.status !== "pending" && !editing))) {
+        (input.include_reserved === true || !reserved)) {
       const turnId = requireNonEmptyString(turn.turn_id, "turn.turn_id");
       ids.push(turnId);
-      if (!sessionClosed && isQueuedInputMutationSourceAllowed(turn)) inputMutationAllowedIds.push(turnId);
+      if (!sessionClosed && !reserved && isQueuedInputMutationSourceAllowed(turn)) {
+        inputMutationAllowedIds.push(turnId);
+      }
     }
   }
   return {turn_ids: ids, input_mutation_allowed_ids: inputMutationAllowedIds};

@@ -130,6 +130,8 @@ def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopenin
     reopened = ChatSessionStore(store.root.parent)
     assert reopened.queued_turns(sid) == []
     assert reopened.queued_turns(sid, include_reserved=True)[0]["_queue_mutation"]["operation_id"] == "input-1"
+    partial_row = request(f"/api/chat/sessions/{sid}/queue")[1]["turns"][0]
+    assert partial_row["turn_id"] == queued and partial_row["input_mutation_allowed"] is False
     assert request(path, queue_input_body(operation="replacement"))[1]["error_code"] == "queue_mutation_in_progress"
     assert request(f"/api/chat/sessions/{sid}/queue/{queued}/steer", {
         "target_turn_id": active, "client_ingress_id": "do-not-send"})[1]["error_code"] == "queue_mutation_in_progress"
@@ -407,7 +409,9 @@ def test_unknown_native_delivery_stays_reserved_across_reload_retry_and_queue_cl
         client_ingress_id="release-active", message="Complete this check.")
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     assert fresh.claim_next_queued_turn(sid) is None
-    assert request(f"/api/chat/sessions/{sid}/queue")[1]["turns"][0]["steering"]["status"] == "pending"
+    pending_row = request(f"/api/chat/sessions/{sid}/queue")[1]["turns"][0]
+    assert pending_row["steering"]["status"] == "pending"
+    assert pending_row["input_mutation_allowed"] is False
 
 
 def _lost_steering_ack(runtime, evidence):

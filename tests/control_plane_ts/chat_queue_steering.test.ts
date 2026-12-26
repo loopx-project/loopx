@@ -166,6 +166,39 @@ test("managed owner_instruction web turns allow edit, cancel, and steer while ot
     {turn_ids: ["queued"], input_mutation_allowed_ids: []},
   );
 
+  // Reserved rows (pending steering or unfinished input mutation) stay visible when
+  // include_reserved is true, but are excluded from input_mutation_allowed_ids to match
+  // planQueuedChatMutation; a released (failed) steering reservation remains mutable.
+  const pendingMutation = {action: "edit", expected_revision: 0, operation_id: "edit-pending", input_revision: 1, message: "Pending"};
+  const failedReservation = {...held, status: "failed", error_code: "live_steering_turn_mismatch"};
+  for (const base of [
+    {...f.turn, origin: "web"},
+    ownerTurn,
+  ]) {
+    const withPendingSteer = {...base, turn_id: "pending-steer", reservation: held};
+    const withPendingMutation = {...base, turn_id: "pending-mut", mutation: pendingMutation};
+    const withFailedSteer = {...base, turn_id: "failed-steer", reservation: failedReservation};
+    assert.deepEqual(
+      selectQueuedChatTurns({
+        turns: [withPendingSteer, withPendingMutation, withFailedSteer],
+        include_reserved: true,
+      }),
+      {
+        turn_ids: ["pending-steer", "pending-mut", "failed-steer"],
+        input_mutation_allowed_ids: ["failed-steer"],
+      },
+    );
+    assert.deepEqual(
+      selectQueuedChatTurns({
+        turns: [withPendingSteer, withPendingMutation, withFailedSteer],
+      }),
+      {
+        turn_ids: ["failed-steer"],
+        input_mutation_allowed_ids: ["failed-steer"],
+      },
+    );
+  }
+
   // Strict boolean fail-closed: malformed non-boolean flags are never treated as false/allowed.
   for (const bad of ["true", 1, null, {}]) {
     for (const patch of [
