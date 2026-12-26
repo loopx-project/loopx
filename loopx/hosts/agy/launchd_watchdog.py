@@ -293,15 +293,16 @@ def _reload_launchd_agent(label: str, plist_path: Path) -> tuple[bool, str | Non
 
 
 def _write_plist_atomic(plist_path: Path, payload: dict[str, object]) -> None:
-    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    from ..hosts_regular_file_io import atomic_write_regular_bytes
+
     Path(str(payload["StandardOutPath"])).parent.mkdir(parents=True, exist_ok=True)
-    temporary = plist_path.with_suffix(".tmp")
-    with temporary.open("wb") as stream:
-        temporary.chmod(0o644)
-        stream.write(plistlib.dumps(payload))
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(plist_path)
+    atomic_write_regular_bytes(
+        plist_path,
+        plistlib.dumps(payload),
+        mode=0o644,
+        reject_existing_symlink=True,
+        fsync_directory=True,
+    )
 
 
 def install_launchd(args: argparse.Namespace) -> dict[str, object]:
