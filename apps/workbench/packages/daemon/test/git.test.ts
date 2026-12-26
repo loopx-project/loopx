@@ -296,6 +296,74 @@ test('Goal-scoped Git HTTP endpoints list worktrees, branch diffs, and range dif
   }
 });
 
+test('Goal-scoped Git refuses workspace_not_allowed instead of falling back to a stale local binding', async () => {
+  const h = setup();
+  const outside = mkdtempSync(join(tmpdir(), 'loopx-goal-outside-'));
+  const data = join(h.dir, 'data');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(h.repo, 'base.txt'), 'base\n');
+  commit(h.repo, 'initial');
+
+  const registryPath = join(h.dir, 'registry.json');
+  writeFileSync(registryPath, '{}');
+  const fakeCli = join(h.dir, 'fake-loopx.mjs');
+  writeFileSync(
+    fakeCli,
+    `process.stdout.write(${JSON.stringify(JSON.stringify({ ok: true, goals: [{ id: 'goal-outside', repo: outside, activation_state: 'active' }] }))});\n`,
+  );
+  const dirs = new Workdirs([h.dir], join(data, 'workdirs.json'), join(data, 'scratch'));
+  const store = new Store(data);
+  const adapter = new PiRpcAdapter([process.execPath, fileURLToPath(new URL('fixtures/fake-pi.mjs', import.meta.url))]);
+  const loopx = new LoopxService({
+    dataDir: data,
+    dirs,
+    cli: { command: [process.execPath, fakeCli], registry: registryPath },
+  });
+  // Seed a stale local binding pointing inside allowedWorkdirs for both goals.
+  loopx.bindings.set('stale-outside', {
+    goalId: 'goal-outside',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: h.repo,
+    permission: 'read_only',
+  });
+  loopx.bindings.set('valid-missing', {
+    goalId: 'goal-missing',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: h.repo,
+    permission: 'read_only',
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), dirs, new AttachmentStore(data), loopx);
+  loopx.attach(manager);
+  const server = createHttpServer({ manager, loopx, token: 'goal-git-token', webDir: null, version: 'test' });
+  try {
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as AddressInfo).port;
+    const req = (goalId: string) =>
+      fetch(`http://127.0.0.1:${port}/api/loopx/goals/${goalId}/git/worktrees`, {
+        headers: { Authorization: 'Bearer goal-git-token' },
+      });
+
+    const denied = await req('goal-outside');
+    assert.equal(denied.status, 400);
+    assert.equal((await denied.json() as { code?: string }).code, 'workspace_not_allowed');
+
+    const fallback = await req('goal-missing');
+    assert.equal(fallback.status, 200);
+    const body = await fallback.json() as { worktrees: Array<{ relPath: string }> };
+    assert.equal(body.worktrees.length, 1);
+  } finally {
+    await manager.shutdown();
+    await new Promise<void>(r => server.close(() => r()));
+    store.close();
+    rmSync(outside, { recursive: true, force: true });
+    h.cleanup();
+  }
+});
+
 test('outside-checkout linked worktree resolves by unique basename and rejects ambiguous duplicates', async () => {
   const h = setup();
   try {

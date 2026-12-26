@@ -1330,7 +1330,15 @@ export class LoopxService implements LoopxHooks {
     try {
       return await this.resolveGoalWorkspace(goalId, [], { requireActive: false });
     } catch (err) {
-      // Fall back to a verified local bound conversation workspace if the Goal is locally bound.
+      // Only fall back to a verified local binding when the Goal workspace is missing/unknown;
+      // never swallow permission or allowlist denials (e.g. workspace_not_allowed or 403).
+      if (
+        !(err instanceof HttpError) ||
+        err.status === 403 ||
+        err.details?.code !== 'goal_root_unknown'
+      ) {
+        throw err;
+      }
       const fallback = this.bindings.joinDefaults(goalId)?.workspace;
       if (fallback) {
         try {

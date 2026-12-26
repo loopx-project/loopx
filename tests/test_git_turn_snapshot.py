@@ -178,3 +178,77 @@ def test_runtime_native_turn_branch_does_not_hit_unbound_git_baseline(tmp_path: 
         assert not any(e.get("kind") == "git.changes" for e in events)
     finally:
         runtime.close()
+
+
+def test_runtime_ignores_empty_git_changes_dict(tmp_path: Path, monkeypatch) -> None:
+    """Empty {} from chat.turn.git_changes must not attach git_changes or emit git.changes."""
+    from types import SimpleNamespace
+
+    import loopx.control_plane.effect_runtime as effect_runtime
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+
+    class _NoopAdapter:
+        upstream_thread_id = "empty-git-thread"
+
+        def __init__(self, checkout: Path) -> None:
+            self.session = SimpleNamespace(work_dir=checkout)
+
+        def healthcheck(self) -> bool:
+            return True
+
+        def start_turn(self, message: str, event_sink) -> dict[str, object]:
+            del message
+            event_sink("turn.started", {"upstream_turn_id": "empty-git-turn"})
+            return {"message": "Done with empty dict."}
+
+        def close_session(self) -> None:
+            pass
+
+    store = ChatSessionStore(tmp_path / "chat-store")
+    session_id = store.create_session(
+        goal_id="goal-empty-git",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="empty-git-thread",
+        upstream_mode="managed",
+    )["session_id"]
+    turn, _ = store.create_turn(
+        session_id,
+        client_turn_id="empty-git-turn",
+        message="check empty dict",
+        origin="web",
+    )
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    adapter = _NoopAdapter(tmp_path)
+    monkeypatch.delenv("LOOPX_DISABLE_GIT_TURN_SNAPSHOT", raising=False)
+    monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **k: adapter)
+    orig_effect = effect_runtime.effect_runtime_result
+
+    def fake_effect(method: str, params: dict, *args, **kwargs):
+        if method == "chat.turn.git_baseline":
+            return {"baseline": {"work_dir": str(tmp_path)}}
+        if method == "chat.turn.git_changes":
+            return {"git_changes": {}}
+        return orig_effect(method, params, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_effect)
+    runtime.adapters[session_id] = adapter  # type: ignore[assignment]
+    try:
+        runtime._run_turn(
+            session_id=session_id,
+            turn_id=turn["turn_id"],
+            message="check empty dict",
+            attachments=[],
+            adapter=adapter,  # type: ignore[arg-type]
+            loopx_execution=False,
+        )
+        saved = store.load_turn(session_id, turn["turn_id"])
+        assert saved is not None and saved["status"] == "completed", saved
+        agent_messages = [m for m in store.messages(session_id) if m["role"] == "agent"]
+        assert len(agent_messages) == 1
+        assert "git_changes" not in agent_messages[0]
+        events = store.events_after(session_id, turn["turn_id"], None)
+        assert not any(e.get("kind") == "git.changes" for e in events)
+    finally:
+        runtime.close()

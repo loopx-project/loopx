@@ -1473,7 +1473,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
                     snap = effect_runtime_result("chat.turn.git_changes", {"baseline": git_baseline})
                     git_changes = snap.get("git_changes") if isinstance(snap, dict) else None
-                    if isinstance(git_changes, dict):
+                    if isinstance(git_changes, dict) and git_changes:
                         response = {**response, "git_changes": git_changes}
                         self.store.append_event(
                             session_id,

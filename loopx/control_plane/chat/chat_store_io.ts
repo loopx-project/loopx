@@ -90,6 +90,7 @@ const MESSAGE_PAYLOAD_FIELDS = [
   "attachments",
   "uploads",
   "goal_draft",
+  "git_changes",
 ] as const;
 
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -1195,6 +1196,19 @@ export function requireMatchingMessageReplay(
     if (field === "attachments" || field === "uploads") {
       existingValue = existingValue === null || existingValue === undefined ? [] : existingValue;
       candidateValue = candidateValue === null || candidateValue === undefined ? [] : candidateValue;
+    } else if (field === "git_changes") {
+      existingValue =
+        existingValue === null ||
+        existingValue === undefined ||
+        (isRecord(existingValue) && Object.keys(existingValue).length === 0)
+          ? null
+          : existingValue;
+      candidateValue =
+        candidateValue === null ||
+        candidateValue === undefined ||
+        (isRecord(candidateValue) && Object.keys(candidateValue).length === 0)
+          ? null
+          : candidateValue;
     }
     if (!jsonDeepEqualWithNumbers(existingValue, existingNumbers, candidateValue, candidateNumbers)) {
       throwChatMessageConflictError(asString(candidate.message_id), field);
