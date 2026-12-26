@@ -711,7 +711,8 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
                 enrolled["managed_worktree_registration"], source=enrolled["managed_worktree_source"], restored=True)
         fallback = checkout.with_name(checkout.name + ".recovered")
         fallback.symlink_to(checkout, target_is_directory=True)
-        pump_managed_session_monitors(runtime)
+        with pytest.raises(ValueError, match="worktree"):
+            restore_missing_worktree(service, enrolled)
         assert fallback.is_symlink() and store.load_session(sid) == enrolled
         fallback.unlink()
 
