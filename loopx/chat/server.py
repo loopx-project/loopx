@@ -1544,24 +1544,54 @@ class ChatRequestHandler(
             return self._interrupt_turn(parts[3], parts[5])
         self._send_error("unknown path", status=404)
 
-    def _has_subagent_owner(self) -> bool:
-        return is_loopback_host(str(self.server.server_address[0])) and self.headers.get("X-LoopX-Local-Owner") == "1"
+    def _verify_subagent_capability(self, parent_session_id: str, *, required: bool) -> tuple[bool, Any | None]:
+        """Verify HMAC-signed X-LoopX-Subagent-Token; never trust static X-LoopX-Local-Owner."""
+        from .async_subagent import (
+            SUBAGENT_TOKEN_HEADER,
+            AsyncSubagentError,
+            verify_subagent_capability_token,
+        )
 
-    def _require_subagent_owner(self) -> bool:
-        if not self._has_subagent_owner():
-            self._send_error("Owner access required.", status=403, error_code="owner_required")
-            return False
-        return True
+        tokens = self.headers.get_all(SUBAGENT_TOKEN_HEADER, [])
+        if not tokens:
+            if required:
+                self._send_error(
+                    "Subagent capability token required.",
+                    status=403,
+                    error_code="subagent_capability_required",
+                )
+                return False, None
+            return True, None
+        if len(tokens) != 1 or not is_loopback_host(str(self.server.server_address[0])):
+            self._send_error(
+                "Invalid subagent capability token.",
+                status=403,
+                error_code="invalid_subagent_capability",
+            )
+            return False, None
+        try:
+            capability = verify_subagent_capability_token(
+                store_root=self.server.runtime_controller.store.root,
+                token=tokens[0],
+                expected_parent_session_id=parent_session_id,
+            )
+            return True, capability
+        except AsyncSubagentError as exc:
+            self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
+            return False, None
 
     def _handle_list_async_subagents(self, parent_session_id: str) -> None:
         from .async_subagent import AsyncSubagentError, list_async_subagents
 
+        ok, capability = self._verify_subagent_capability(parent_session_id, required=False)
+        if not ok:
+            return
         try:
             with effect_runtime_request_scope():
                 payload = list_async_subagents(
                     self.server.runtime_controller,
                     parent_session_id,
-                    allow_settle=self._has_subagent_owner(),
+                    allow_settle=capability is not None,
                 )
             self._send_json(payload)
         except AsyncSubagentError as exc:
@@ -1584,7 +1614,8 @@ class ChatRequestHandler(
     def _handle_spawn_async_subagent(self, parent_session_id: str) -> None:
         from .async_subagent import AsyncSubagentError, spawn_async_subagent
 
-        if not self._require_subagent_owner():
+        ok, capability = self._verify_subagent_capability(parent_session_id, required=True)
+        if not ok or capability is None:
             return
         try:
             body = self._read_json()
@@ -1597,7 +1628,8 @@ class ChatRequestHandler(
         try:
             payload = spawn_async_subagent(
                 self.server.runtime_controller,
-                parent_session_id=parent_session_id,
+                parent_session_id=capability.parent_session_id,
+                capability=capability,
                 role=body.get("role") if isinstance(body.get("role"), str) else "",
                 prompt=body.get("prompt") if isinstance(body.get("prompt"), str) else "",
                 agent_id=body.get("agent_id") if isinstance(body.get("agent_id"), str) else None,
@@ -1615,10 +1647,15 @@ class ChatRequestHandler(
     def _handle_cancel_async_subagent(self, parent_session_id: str, child_session_id: str) -> None:
         from .async_subagent import AsyncSubagentError, cancel_async_subagent
 
-        if not self._require_subagent_owner():
+        ok, capability = self._verify_subagent_capability(parent_session_id, required=True)
+        if not ok or capability is None:
             return
         try:
-            payload = cancel_async_subagent(self.server.runtime_controller, parent_session_id, child_session_id)
+            payload = cancel_async_subagent(
+                self.server.runtime_controller,
+                capability.parent_session_id,
+                child_session_id,
+            )
             self._send_json(payload)
         except AsyncSubagentError as exc:
             self._send_error(str(exc), status=exc.status_code, error_code=exc.error_code)
@@ -1771,6 +1808,8 @@ def serve_chat(
     if is_loopback_host(bound_host) and bound_port > 0:
         host_token = f"[{bound_host}]" if ":" in bound_host else bound_host
         server.runtime_controller.local_chat_url = f"http://{host_token}:{bound_port}"
+        from .async_subagent import _load_or_create_subagent_secret
+        _load_or_create_subagent_secret(server.chat_store.root)
     server.request_inventory_scope_resolver = bound_steward_inventory_scope(
         server.runtime_controller, manager_scope_resolver=manager_scope)
     from ..capabilities.native_chat.transports import install_conversation_transports

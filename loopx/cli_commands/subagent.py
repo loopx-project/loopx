@@ -14,7 +14,7 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
-    """Fail closed on 30x redirects so X-LoopX-Local-Owner never leaves loopback."""
+    """Fail closed on 30x redirects so X-LoopX-Subagent-Token never leaves loopback."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         raise ValueError(f"Refusing HTTP redirect ({code}) from LoopX Core.")
@@ -48,13 +48,20 @@ def _resolve_parent_session(raw_parent: str | None) -> str:
     return parent
 
 
+def _resolve_subagent_token(*, required: bool) -> str | None:
+    token = (os.environ.get("LOOPX_SUBAGENT_TOKEN") or "").strip()
+    if required and not token:
+        raise ValueError("Set LOOPX_SUBAGENT_TOKEN (issued to this parent session by LoopX Core).")
+    return token or None
+
+
 def _request_json(
     base_url: str,
     method: str,
     path: str,
     *,
     body: dict[str, Any] | None = None,
-    send_owner_header: bool = False,
+    capability_token: str | None = None,
     timeout: float = 30.0,
 ) -> tuple[int, dict[str, Any]]:
     headers = {"Accept": "application/json"}
@@ -62,8 +69,8 @@ def _request_json(
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    if send_owner_header:
-        headers["X-LoopX-Local-Owner"] = "1"
+    if capability_token:
+        headers["X-LoopX-Subagent-Token"] = capability_token
     req = Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     opener = build_opener(_NoRedirectHandler())
     try:
@@ -170,6 +177,7 @@ def handle_subagent_command(
     try:
         base_url = _validated_loopback_base_url(getattr(args, "chat_url", None))
         parent_session_id = _resolve_parent_session(getattr(args, "parent_session", None))
+        capability_token = _resolve_subagent_token(required=action in {"spawn", "cancel"})
     except ValueError as exc:
         err = {"ok": False, "error": str(exc)}
         if output_format == "json":
@@ -198,10 +206,15 @@ def handle_subagent_command(
             "POST",
             f"/api/chat/sessions/{parent_q}/subagents",
             body=body,
-            send_owner_header=True,
+            capability_token=capability_token,
         )
     elif action == "list":
-        status, payload = _request_json(base_url, "GET", f"/api/chat/sessions/{parent_q}/subagents")
+        status, payload = _request_json(
+            base_url,
+            "GET",
+            f"/api/chat/sessions/{parent_q}/subagents",
+            capability_token=capability_token,
+        )
     elif action == "read":
         child_q = quote(str(args.child_session_id), safe="")
         status, payload = _request_json(base_url, "GET", f"/api/chat/sessions/{parent_q}/subagents/{child_q}")
@@ -212,7 +225,7 @@ def handle_subagent_command(
             "POST",
             f"/api/chat/sessions/{parent_q}/subagents/{child_q}/cancel",
             body={},
-            send_owner_header=True,
+            capability_token=capability_token,
         )
     else:
         return 2

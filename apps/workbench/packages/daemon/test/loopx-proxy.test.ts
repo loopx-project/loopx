@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
@@ -274,15 +275,27 @@ test('async subagent reads forward openly while spawn and cancel require local o
   const rootDir = mkdtempSync(join(tmpdir(), 'lx-subagent-allow-'));
   const allowedDir = join(rootDir, 'repo');
   const outsideDir = mkdtempSync(join(tmpdir(), 'lx-subagent-outside-'));
+  const runtimeDir = mkdtempSync(join(tmpdir(), 'lx-subagent-rt-'));
+  const secretHex = 'ab'.repeat(32);
+  const secretPath = join(runtimeDir, 'chat', '.async-subagent-secret');
   mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(join(runtimeDir, 'chat'), { recursive: true, mode: 0o700 });
+  writeFileSync(secretPath, `${secretHex}\n`, { mode: 0o600 });
+  chmodSync(secretPath, 0o600);
   t.after(() => {
     rmSync(rootDir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
+    rmSync(runtimeDir, { recursive: true, force: true });
   });
 
-  const seen: Array<{ method?: string; url?: string; owner?: string }> = [];
+  const seen: Array<{ method?: string; url?: string; owner?: string; token?: string }> = [];
   const core = createServer((req, res) => {
-    seen.push({ method: req.method, url: req.url, owner: req.headers['x-loopx-local-owner'] as string | undefined });
+    seen.push({
+      method: req.method,
+      url: req.url,
+      owner: req.headers['x-loopx-local-owner'] as string | undefined,
+      token: req.headers['x-loopx-subagent-token'] as string | undefined,
+    });
     req.resume();
     req.on('end', () => {
       res.writeHead(req.method === 'POST' && req.url?.endsWith('/subagents') ? 201 : 200, { 'Content-Type': 'application/json' });
@@ -296,26 +309,39 @@ test('async subagent reads forward openly while spawn and cancel require local o
 
   let localOwner = false;
   let target = loopbackCore;
+  let activeRuntimeRoot: string | undefined = runtimeDir;
   const front = createServer((req, res) => {
     const mapped = corePath(req.url ?? '');
     if (!mapped) { res.writeHead(404); res.end(); return; }
-    void proxyToCore(req, res, mapped, '', target, { localOwner, allowedWorkdirs: [realpathSync(rootDir)] });
+    void proxyToCore(req, res, mapped, '', target, {
+      localOwner,
+      allowedWorkdirs: [realpathSync(rootDir)],
+      runtimeRoot: activeRuntimeRoot,
+    });
   });
   await new Promise<void>((r) => front.listen(0, '127.0.0.1', r));
   t.after(() => front.close());
   const base = `http://127.0.0.1:${(front.address() as AddressInfo).port}`;
 
-  // Reads forward cleanly without owner header.
-  assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`)).status, 200);
+  // Reads forward cleanly without owner header and strip spoofed subagent token.
+  assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`, {
+    headers: { 'x-loopx-subagent-token': 'spoofed.token' },
+  })).status, 200);
   assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1`)).status, 200);
   assert.equal(seen[0]!.owner, undefined);
+  assert.equal(seen[0]!.token, undefined);
   assert.equal(seen[1]!.owner, undefined);
+  assert.equal(seen[1]!.token, undefined);
 
-  // Non-owner mutations fail closed with 403 even if caller spoofs X-LoopX-Local-Owner.
+  // Non-owner mutations fail closed with 403 even if caller spoofs X-LoopX-Local-Owner or X-LoopX-Subagent-Token.
   for (const path of ['/api/loopx/api/chat/sessions/p1/subagents', '/api/loopx/api/chat/sessions/p1/subagents/c1/cancel']) {
     const denied = await fetch(`${base}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-loopx-local-owner': '1' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-loopx-local-owner': '1',
+        'x-loopx-subagent-token': 'spoofed.token',
+      },
       body: '{}',
     });
     assert.equal(denied.status, 403);
@@ -334,8 +360,28 @@ test('async subagent reads forward openly while spawn and cancel require local o
   assert.equal(remoteDenied.status, 403);
   assert.equal((await remoteDenied.json()).code, 'owner_required');
 
-  // Local owner on loopback Core forwards with x-loopx-local-owner: 1 and enforces allowedWorkdirs.
+  // Missing secret or unsafe secret permissions fail closed without sending x-loopx-local-owner.
   target = loopbackCore;
+  activeRuntimeRoot = join(runtimeDir, 'missing');
+  const missingSecretDenied = await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(missingSecretDenied.status, 403);
+  assert.equal((await missingSecretDenied.json()).code, 'owner_required');
+  activeRuntimeRoot = runtimeDir;
+  chmodSync(secretPath, 0o644);
+  const unsafeModeDenied = await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(unsafeModeDenied.status, 403);
+  chmodSync(secretPath, 0o600);
+  assert.equal(seen.length, 2);
+
+  // Local owner on loopback Core signs a short-lived owner x-loopx-subagent-token, does NOT send x-loopx-local-owner, and enforces allowedWorkdirs.
   const escapeRes = await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -354,6 +400,21 @@ test('async subagent reads forward openly while spawn and cancel require local o
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
   })).status, 200);
-  assert.equal(seen[2]!.owner, '1');
-  assert.equal(seen[3]!.owner, '1');
+  for (const idx of [2, 3]) {
+    assert.equal(seen[idx]!.owner, undefined);
+    const tok = seen[idx]!.token;
+    assert.ok(tok);
+    const [payloadB64, sigB64] = tok.split('.');
+    const expectedSig = createHmac('sha256', Buffer.from(secretHex, 'hex'))
+      .update(payloadB64!, 'ascii')
+      .digest('base64')
+      .replaceAll('+', '-')
+      .replaceAll('/', '_')
+      .replace(/=+$/, '');
+    assert.equal(sigB64, expectedSig);
+    const decoded = JSON.parse(Buffer.from(payloadB64!, 'base64url').toString('utf8'));
+    assert.equal(decoded.scope, 'owner');
+    assert.equal(decoded.sid, 'p1');
+    assert.ok(decoded.exp > decoded.iat && decoded.exp - decoded.iat <= 60);
+  }
 });

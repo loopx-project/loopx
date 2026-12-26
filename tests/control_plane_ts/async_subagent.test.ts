@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { transactChatStore } from "../../loopx/control_plane/chat/chat_store_handler.ts";
 import {
   ASYNC_SUBAGENT_LIST_SCHEMA_VERSION,
   ASYNC_SUBAGENT_MAX_ACTIVE_CHILDREN,
@@ -7,11 +11,15 @@ import {
   ASYNC_SUBAGENT_MAX_GLOBAL_ACTIVE_CHILDREN,
   ASYNC_SUBAGENT_MAX_LIST_ITEMS,
   ASYNC_SUBAGENT_MAX_MESSAGE_CHARS,
+  ASYNC_SUBAGENT_META_SCHEMA_VERSION,
   ASYNC_SUBAGENT_SPAWN_PLAN_SCHEMA_VERSION,
   evaluateAsyncSubagentCallbackPlan,
   evaluateAsyncSubagentSpawnPlan,
   projectAsyncSubagentList,
+  projectPublicAsyncSubagentMeta,
+  validateAsyncSubagentMeta,
 } from "../../loopx/control_plane/collaboration/async_subagent.ts";
+import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 
 test("spawn plan creates cross-model child metadata and inherits defaults", () => {
@@ -275,4 +283,247 @@ test("list projection filters by parent, sorts active first, and caps at 32 item
   assert.equal(result.subagents[0]?.child_session_id, "child-3");
   assert.equal(result.subagents[0]?.status, "running");
   assert.equal(result.subagents[1]?.child_session_id, "child-39");
+});
+
+test("public meta projection allowlists safe fields and drops internal metadata", () => {
+  const projected = projectPublicAsyncSubagentMeta({
+    schema_version: ASYNC_SUBAGENT_META_SCHEMA_VERSION,
+    parent_session_id: "secret-parent",
+    parent_turn_id: "secret-parent-turn",
+    role: "Reviewer",
+    depth: 1,
+    permission_mode: "unrestricted_explicit",
+    callback_mode: "auto_wake",
+    callback_state: "delivered",
+    callback_reason: null,
+    callback_turn_id: "cb-turn-1",
+    delivered_at: "2026-12-26T00:00:00Z",
+    workspace_path: "/private/repo/path",
+    requested_agent_id: "claude",
+    callback_summary: "sensitive summary text",
+    callback_summary_turn_id: "t-1",
+    callback_revision: 3,
+    settled_callback_turn_ids: ["t-1"],
+    extra_secret: "nope",
+  });
+  assert.deepEqual(projected, {
+    schema_version: ASYNC_SUBAGENT_META_SCHEMA_VERSION,
+    role: "Reviewer",
+    depth: 1,
+    callback_mode: "auto_wake",
+    callback_state: "delivered",
+    callback_reason: null,
+    callback_turn_id: "cb-turn-1",
+    delivered_at: "2026-12-26T00:00:00Z",
+  });
+  assert.equal(projectPublicAsyncSubagentMeta(null), null);
+});
+
+test("validateAsyncSubagentMeta enforces closed schema and multi-turn callback plan respects turn_already_settled", () => {
+  const valid = validateAsyncSubagentMeta({
+    schema_version: ASYNC_SUBAGENT_META_SCHEMA_VERSION,
+    parent_session_id: "parent-1",
+    parent_turn_id: null,
+    role: "Checker",
+    depth: 1,
+    permission_mode: "read_only",
+    callback_mode: "auto_wake",
+    callback_state: "pending",
+    callback_reason: null,
+    callback_turn_id: null,
+    delivered_at: null,
+    workspace_path: "/tmp/repo",
+    requested_agent_id: "codex",
+    callback_revision: 0,
+    settled_callback_turn_ids: [],
+  });
+  assert.equal(valid.role, "Checker");
+
+  assert.throws(
+    () =>
+      validateAsyncSubagentMeta({
+        ...valid,
+        unexpected_key: "boom",
+      }),
+    /unsupported async_subagent fields/,
+  );
+  assert.throws(
+    () =>
+      validateAsyncSubagentMeta({
+        ...valid,
+        workspace_path: "relative/path",
+      }),
+    /absolute path/,
+  );
+  assert.throws(
+    () =>
+      validateAsyncSubagentMeta({
+        ...valid,
+        depth: ASYNC_SUBAGENT_MAX_DEPTH + 1,
+      }),
+    /depth/,
+  );
+
+  const nextTurn = evaluateAsyncSubagentCallbackPlan({
+    child_session_id: "child-1",
+    child_turn_id: "turn-2",
+    parent_session_id: "parent-1",
+    role: "Checker",
+    agent_id: "codex",
+    child_status: "completed",
+    child_summary: "turn 2 ok",
+    parent_status: "idle",
+    existing_callback_state: "delivered",
+    turn_already_settled: false,
+  });
+  assert.equal(nextTurn.action, "deliver");
+
+  const dupTurn = evaluateAsyncSubagentCallbackPlan({
+    child_session_id: "child-1",
+    child_turn_id: "turn-2",
+    parent_session_id: "parent-1",
+    role: "Checker",
+    agent_id: "codex",
+    child_status: "completed",
+    child_summary: "turn 2 ok",
+    parent_status: "idle",
+    existing_callback_state: "delivered",
+    turn_already_settled: true,
+  });
+  assert.deepEqual(dupTurn, { action: "noop_already_settled", callback_state: "delivered" });
+});
+
+test("chat store isolates async_subagent creation, strips public projection, and enforces callback CAS", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-subagent-store-"));
+  try {
+    const meta = {
+      schema_version: ASYNC_SUBAGENT_META_SCHEMA_VERSION,
+      parent_session_id: "parent-1",
+      parent_turn_id: null,
+      role: "Auditor",
+      depth: 1,
+      permission_mode: "read_only",
+      callback_mode: "auto_wake",
+      callback_state: "pending",
+      callback_reason: null,
+      callback_turn_id: null,
+      delivered_at: null,
+      workspace_path: "/tmp/private-ws",
+      requested_agent_id: "codex",
+      callback_summary: "internal summary",
+    };
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "session.create",
+          runtime_root: root,
+          session_id: "child-generic",
+          goal_id: "g-1",
+          agent_id: "codex",
+          adapter_kind: "codex_app_server",
+          upstream_thread_id: "t-1",
+          channel_id: "subagent.child-generic",
+          async_subagent: meta,
+        }),
+      /internal async subagent spawn/,
+    );
+
+    const createdRes = await transactChatStore({
+      op: "session.create_async_subagent",
+      runtime_root: root,
+      session_id: "child-ok",
+      goal_id: "g-1",
+      agent_id: "codex",
+      adapter_kind: "codex_app_server",
+      upstream_thread_id: "t-ok",
+      channel_id: "subagent.child-ok",
+      async_subagent: meta,
+    });
+    const created = createdRes.session as JsonObject;
+    assert.equal(created.session_id, "child-ok");
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "session.update",
+          runtime_root: root,
+          session_id: "child-ok",
+          changes: { async_subagent: meta },
+        }),
+      /unsupported chat session fields/,
+    );
+
+    const pub = (
+      await transactChatStore({
+        op: "session.public",
+        runtime_root: root,
+        session: created,
+      })
+    ).session as JsonObject;
+    const pubSub = pub.async_subagent as JsonObject;
+    assert.equal(pubSub.role, "Auditor");
+    assert.equal("workspace_path" in pubSub, false);
+    assert.equal("callback_summary" in pubSub, false);
+    assert.equal("parent_session_id" in pubSub, false);
+    assert.equal("permission_mode" in pubSub, false);
+    assert.equal("requested_agent_id" in pubSub, false);
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "session.update_async_subagent_callback",
+          runtime_root: root,
+          session_id: "child-ok",
+          changes: { role: "Hijacked" },
+        }),
+      /unsupported async_subagent callback fields/,
+    );
+
+    const updatedRes = await transactChatStore({
+      op: "session.update_async_subagent_callback",
+      runtime_root: root,
+      session_id: "child-ok",
+      expected_callback_state: "pending",
+      expected_callback_revision: 0,
+      add_settled_turn_id: "turn-1",
+      changes: {
+        callback_state: "delivered",
+        callback_turn_id: "cb-1",
+        delivered_at: "2026-12-26T00:00:00Z",
+      },
+    });
+    const updatedMeta = (updatedRes.session as JsonObject).async_subagent as JsonObject;
+    assert.equal(updatedMeta.callback_revision, 1);
+    assert.equal(updatedMeta.callback_state, "delivered");
+    assert.deepEqual(updatedMeta.settled_callback_turn_ids, ["turn-1"]);
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "session.update_async_subagent_callback",
+          runtime_root: root,
+          session_id: "child-ok",
+          expected_callback_state: "delivered",
+          expected_callback_revision: 0,
+          changes: { callback_summary: "stale" },
+        }),
+      /callback_revision changed/,
+    );
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "session.update_async_subagent_callback",
+          runtime_root: root,
+          session_id: "child-ok",
+          expected_callback_state: "delivered",
+          expected_callback_revision: 1,
+          changes: { callback_state: "pending" },
+        }),
+      /cannot transition/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

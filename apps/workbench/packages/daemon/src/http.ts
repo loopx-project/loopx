@@ -746,6 +746,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         localOwner: authCtx.isPermanentToken && !trusted,
         stewardOperator: (authCtx.isPermanentToken || authCtx.linkScope === 'operator') && !trusted,
         allowedWorkdirs,
+        runtimeRoot: deps.loopx?.runtimeRoot,
         onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
         observeGoalTitles: deps.loopx?.observeGoalTitles.bind(deps.loopx),
       };

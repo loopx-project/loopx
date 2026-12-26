@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
@@ -20,6 +21,9 @@ export const ASYNC_SUBAGENT_MAX_MODEL_LENGTH = 120;
 export const ASYNC_SUBAGENT_MAX_EFFORT_LENGTH = 40;
 export const ASYNC_SUBAGENT_MAX_MESSAGE_CHARS = 4_000;
 export const ASYNC_SUBAGENT_MAX_LIST_ITEMS = 32;
+export const ASYNC_SUBAGENT_MAX_WORKSPACE_PATH_LENGTH = 4_096;
+export const ASYNC_SUBAGENT_MAX_DELIVERED_AT_LENGTH = 64;
+export const ASYNC_SUBAGENT_MAX_SETTLED_TURNS = 64;
 
 export const ASYNC_SUBAGENT_SUPPORTED_AGENTS = [
   "agy-cli",
@@ -72,13 +76,58 @@ export const ASYNC_SUBAGENT_CALLBACK_SKIP_REASONS = [
 export type AsyncSubagentCallbackSkipReason =
   (typeof ASYNC_SUBAGENT_CALLBACK_SKIP_REASONS)[number];
 
+export const ASYNC_SUBAGENT_META_ALLOWED_KEYS = [
+  "schema_version",
+  "parent_session_id",
+  "parent_turn_id",
+  "role",
+  "depth",
+  "permission_mode",
+  "callback_mode",
+  "callback_state",
+  "callback_reason",
+  "callback_turn_id",
+  "delivered_at",
+  "workspace_path",
+  "requested_agent_id",
+  "callback_summary",
+  "callback_summary_turn_id",
+  "callback_revision",
+  "settled_callback_turn_ids",
+] as const;
+
+export const ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEYS = [
+  "callback_state",
+  "callback_reason",
+  "callback_turn_id",
+  "delivered_at",
+  "callback_summary",
+  "callback_summary_turn_id",
+] as const;
+
+export const ASYNC_SUBAGENT_PUBLIC_META_KEYS = [
+  "schema_version",
+  "role",
+  "depth",
+  "callback_mode",
+  "callback_state",
+  "callback_reason",
+  "callback_turn_id",
+  "delivered_at",
+] as const;
+
 const OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SUPPORTED_AGENT_SET = new Set<string>(ASYNC_SUBAGENT_SUPPORTED_AGENTS);
 const PERMISSION_MODE_SET = new Set<string>(ASYNC_SUBAGENT_PERMISSION_MODES);
 const CALLBACK_MODE_SET = new Set<string>(ASYNC_SUBAGENT_CALLBACK_MODES);
 const CALLBACK_STATE_SET = new Set<string>(ASYNC_SUBAGENT_CALLBACK_STATES);
+const CALLBACK_SKIP_REASON_SET = new Set<string>(ASYNC_SUBAGENT_CALLBACK_SKIP_REASONS);
 const PARENT_STATUS_SET = new Set<string>(ASYNC_SUBAGENT_PARENT_STATUSES);
+const META_ALLOWED_KEY_SET = new Set<string>(ASYNC_SUBAGENT_META_ALLOWED_KEYS);
+export const ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEY_SET = new Set<string>(
+  ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEYS,
+);
 
 function requireOpaqueId(value: unknown, label: string): string {
   const text = requireNonEmptyString(value, label);
@@ -183,9 +232,245 @@ export interface AsyncSubagentMeta {
   permission_mode: AsyncSubagentPermissionMode;
   callback_mode: AsyncSubagentCallbackMode;
   callback_state: AsyncSubagentCallbackState;
-  callback_reason: string | null;
+  callback_reason: AsyncSubagentCallbackSkipReason | null;
   callback_turn_id: string | null;
   delivered_at: string | null;
+  workspace_path?: string;
+  requested_agent_id?: AsyncSubagentSupportedAgent;
+  callback_summary?: string;
+  callback_summary_turn_id?: string | null;
+  callback_revision?: number;
+  settled_callback_turn_ids?: string[];
+}
+
+export function validateAsyncSubagentMeta(raw: unknown): AsyncSubagentMeta {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new EffectRuntimeRequestError("async_subagent must be an object", "invalid_request");
+  }
+  const obj = raw as Record<string, unknown>;
+  const unknownKeys = Object.keys(obj)
+    .filter((key) => !META_ALLOWED_KEY_SET.has(key))
+    .sort();
+  if (unknownKeys.length > 0) {
+    throw new EffectRuntimeRequestError(
+      `unsupported async_subagent fields: [${unknownKeys.join(", ")}]`,
+      "invalid_request",
+    );
+  }
+  if (obj.schema_version !== ASYNC_SUBAGENT_META_SCHEMA_VERSION) {
+    throw new EffectRuntimeRequestError(
+      `async_subagent.schema_version must be ${ASYNC_SUBAGENT_META_SCHEMA_VERSION}`,
+      "invalid_request",
+    );
+  }
+  const parentSessionId = requireOpaqueId(obj.parent_session_id, "async_subagent.parent_session_id");
+  const parentTurnId =
+    obj.parent_turn_id === undefined || obj.parent_turn_id === null
+      ? null
+      : requireOpaqueId(obj.parent_turn_id, "async_subagent.parent_turn_id");
+  const roleRaw = requireNonEmptyString(obj.role, "async_subagent.role").trim();
+  if (roleRaw.length > ASYNC_SUBAGENT_MAX_ROLE_LENGTH || CONTROL_CHAR_RE.test(roleRaw)) {
+    throw new EffectRuntimeRequestError(
+      `async_subagent.role must be 1..${ASYNC_SUBAGENT_MAX_ROLE_LENGTH} printable characters`,
+      "invalid_role",
+    );
+  }
+  if (
+    typeof obj.depth !== "number" ||
+    !Number.isInteger(obj.depth) ||
+    obj.depth < 1 ||
+    obj.depth > ASYNC_SUBAGENT_MAX_DEPTH
+  ) {
+    throw new EffectRuntimeRequestError(
+      `async_subagent.depth must be an integer between 1 and ${ASYNC_SUBAGENT_MAX_DEPTH}`,
+      "invalid_request",
+    );
+  }
+  let permissionMode: AsyncSubagentPermissionMode = "read_only";
+  if (obj.permission_mode !== undefined) {
+    if (typeof obj.permission_mode !== "string" || !PERMISSION_MODE_SET.has(obj.permission_mode)) {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.permission_mode is invalid",
+        "invalid_permission_mode",
+      );
+    }
+    permissionMode = obj.permission_mode as AsyncSubagentPermissionMode;
+  }
+  if (typeof obj.callback_mode !== "string" || !CALLBACK_MODE_SET.has(obj.callback_mode)) {
+    throw new EffectRuntimeRequestError(
+      "async_subagent.callback_mode must be auto_wake or passive",
+      "invalid_callback_mode",
+    );
+  }
+  if (typeof obj.callback_state !== "string" || !CALLBACK_STATE_SET.has(obj.callback_state)) {
+    throw new EffectRuntimeRequestError(
+      "async_subagent.callback_state must be pending, delivered, or skipped",
+      "invalid_callback_state",
+    );
+  }
+  let callbackReason: AsyncSubagentCallbackSkipReason | null = null;
+  if (obj.callback_reason !== undefined && obj.callback_reason !== null) {
+    if (typeof obj.callback_reason !== "string" || !CALLBACK_SKIP_REASON_SET.has(obj.callback_reason)) {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.callback_reason is invalid",
+        "invalid_request",
+      );
+    }
+    callbackReason = obj.callback_reason as AsyncSubagentCallbackSkipReason;
+  }
+  const callbackTurnId =
+    obj.callback_turn_id === undefined || obj.callback_turn_id === null
+      ? null
+      : requireOpaqueId(obj.callback_turn_id, "async_subagent.callback_turn_id");
+  let deliveredAt: string | null = null;
+  if (obj.delivered_at !== undefined && obj.delivered_at !== null) {
+    if (
+      typeof obj.delivered_at !== "string" ||
+      !obj.delivered_at.trim() ||
+      obj.delivered_at.length > ASYNC_SUBAGENT_MAX_DELIVERED_AT_LENGTH ||
+      CONTROL_CHAR_RE.test(obj.delivered_at)
+    ) {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.delivered_at must be a bounded printable string or null",
+        "invalid_request",
+      );
+    }
+    deliveredAt = obj.delivered_at.trim();
+  }
+  const out: AsyncSubagentMeta = {
+    schema_version: ASYNC_SUBAGENT_META_SCHEMA_VERSION,
+    parent_session_id: parentSessionId,
+    parent_turn_id: parentTurnId,
+    role: roleRaw,
+    depth: obj.depth,
+    permission_mode: permissionMode,
+    callback_mode: obj.callback_mode as AsyncSubagentCallbackMode,
+    callback_state: obj.callback_state as AsyncSubagentCallbackState,
+    callback_reason: callbackReason,
+    callback_turn_id: callbackTurnId,
+    delivered_at: deliveredAt,
+  };
+  if (obj.workspace_path !== undefined) {
+    if (
+      typeof obj.workspace_path !== "string" ||
+      !obj.workspace_path.trim() ||
+      obj.workspace_path.length > ASYNC_SUBAGENT_MAX_WORKSPACE_PATH_LENGTH ||
+      obj.workspace_path.includes("\x00") ||
+      !isAbsolute(obj.workspace_path.trim())
+    ) {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.workspace_path must be a bounded absolute path",
+        "invalid_workspace_path",
+      );
+    }
+    out.workspace_path = obj.workspace_path.trim();
+  }
+  if (obj.requested_agent_id !== undefined) {
+    if (typeof obj.requested_agent_id !== "string" || !SUPPORTED_AGENT_SET.has(obj.requested_agent_id)) {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.requested_agent_id is unsupported",
+        "unsupported_agent",
+      );
+    }
+    out.requested_agent_id = obj.requested_agent_id as AsyncSubagentSupportedAgent;
+  }
+  if (obj.callback_summary !== undefined) {
+    if (
+      typeof obj.callback_summary !== "string" ||
+      obj.callback_summary.includes("\x00") ||
+      obj.callback_summary.length > ASYNC_SUBAGENT_MAX_MESSAGE_CHARS
+    ) {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.callback_summary must be a bounded string without NUL bytes",
+        "invalid_request",
+      );
+    }
+    out.callback_summary = obj.callback_summary;
+  }
+  if (obj.callback_summary_turn_id !== undefined) {
+    out.callback_summary_turn_id =
+      obj.callback_summary_turn_id === null
+        ? null
+        : requireOpaqueId(obj.callback_summary_turn_id, "async_subagent.callback_summary_turn_id");
+  }
+  if (obj.callback_revision !== undefined) {
+    if (typeof obj.callback_revision !== "number" || !Number.isSafeInteger(obj.callback_revision) || obj.callback_revision < 0) {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.callback_revision must be a non-negative integer",
+        "invalid_request",
+      );
+    }
+    out.callback_revision = obj.callback_revision;
+  }
+  if (obj.settled_callback_turn_ids !== undefined) {
+    if (
+      !Array.isArray(obj.settled_callback_turn_ids) ||
+      obj.settled_callback_turn_ids.length > ASYNC_SUBAGENT_MAX_SETTLED_TURNS
+    ) {
+      throw new EffectRuntimeRequestError(
+        `async_subagent.settled_callback_turn_ids must be an array of at most ${ASYNC_SUBAGENT_MAX_SETTLED_TURNS} IDs`,
+        "invalid_request",
+      );
+    }
+    const seen = new Set<string>();
+    const settled: string[] = [];
+    for (const entry of obj.settled_callback_turn_ids) {
+      const id = requireOpaqueId(entry, "async_subagent.settled_callback_turn_ids[]");
+      if (!seen.has(id)) {
+        seen.add(id);
+        settled.push(id);
+      }
+    }
+    out.settled_callback_turn_ids = settled;
+  }
+  return out;
+}
+
+/** Strict allowlist projection for public session responses (no internal paths, summaries, parent/agent/permission internals). */
+export function projectPublicAsyncSubagentMeta(raw: unknown): JsonObject | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const role =
+    typeof obj.role === "string" && obj.role.trim()
+      ? sanitizeLineText(obj.role, ASYNC_SUBAGENT_MAX_ROLE_LENGTH)
+      : "Subagent";
+  const depth =
+    typeof obj.depth === "number" && Number.isInteger(obj.depth) && obj.depth >= 1
+      ? Math.min(obj.depth, ASYNC_SUBAGENT_MAX_DEPTH)
+      : 1;
+  const callbackMode: AsyncSubagentCallbackMode =
+    obj.callback_mode === "passive" ? "passive" : "auto_wake";
+  const callbackState: AsyncSubagentCallbackState =
+    obj.callback_state === "delivered" || obj.callback_state === "skipped"
+      ? obj.callback_state
+      : "pending";
+  const callbackReason: AsyncSubagentCallbackSkipReason | null =
+    typeof obj.callback_reason === "string" && CALLBACK_SKIP_REASON_SET.has(obj.callback_reason)
+      ? (obj.callback_reason as AsyncSubagentCallbackSkipReason)
+      : null;
+  const callbackTurnId =
+    typeof obj.callback_turn_id === "string" && OPAQUE_ID_RE.test(obj.callback_turn_id.trim())
+      ? obj.callback_turn_id.trim()
+      : null;
+  const deliveredAt =
+    typeof obj.delivered_at === "string" &&
+    obj.delivered_at.trim() &&
+    obj.delivered_at.length <= ASYNC_SUBAGENT_MAX_DELIVERED_AT_LENGTH &&
+    !CONTROL_CHAR_RE.test(obj.delivered_at)
+      ? obj.delivered_at.trim()
+      : null;
+  return {
+    schema_version: ASYNC_SUBAGENT_META_SCHEMA_VERSION,
+    role,
+    depth,
+    callback_mode: callbackMode,
+    callback_state: callbackState,
+    callback_reason: callbackReason,
+    callback_turn_id: callbackTurnId,
+    delivered_at: deliveredAt,
+  };
 }
 
 export interface AsyncSubagentSpawnPlan {
@@ -331,6 +616,8 @@ export function evaluateAsyncSubagentSpawnPlan(params: JsonObject): AsyncSubagen
       callback_reason: null,
       callback_turn_id: null,
       delivered_at: null,
+      callback_revision: 0,
+      settled_callback_turn_ids: [],
     },
   };
 }
@@ -368,7 +655,15 @@ export function evaluateAsyncSubagentCallbackPlan(params: JsonObject): AsyncSuba
       "invalid_callback_state",
     );
   }
-  if (existingStateRaw === "delivered" || existingStateRaw === "skipped") {
+  const hasPerTurnFlag = typeof input.turn_already_settled === "boolean";
+  if (hasPerTurnFlag) {
+    if (input.turn_already_settled === true) {
+      return {
+        action: "noop_already_settled",
+        callback_state: existingStateRaw === "skipped" ? "skipped" : "delivered",
+      };
+    }
+  } else if (existingStateRaw === "delivered" || existingStateRaw === "skipped") {
     return { action: "noop_already_settled", callback_state: existingStateRaw };
   }
 

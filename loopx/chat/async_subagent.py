@@ -9,11 +9,20 @@ turn dispatch, and fail-open callback delivery / restart recovery.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import base64
+from dataclasses import dataclass
+import hashlib
+import hmac
+import json
 import logging
+import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import threading
-from typing import Any
+import time
+from typing import Any, Literal
 
 from ..control_plane.effect_runtime import (
     EffectRuntimeRejected,
@@ -22,18 +31,282 @@ from ..control_plane.effect_runtime import (
 from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
 from .store import (
     CHAT_SESSION_MODE_MANAGED,
+    ChatSessionConflictError,
     TERMINAL_TURN_STATES,
     utc_now,
 )
 
 LOGGER = logging.getLogger(__name__)
 
+SUBAGENT_TOKEN_HEADER = "X-LoopX-Subagent-Token"
+SUBAGENT_SECRET_FILENAME = ".async-subagent-secret"
+SUBAGENT_OWNER_TOKEN_MAX_TTL_SEC = 300
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _OPAQUE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
+_SECRET_FILE_LOCK = threading.Lock()
 
 _SPAWN_GLOBAL_LOCK = threading.Lock()
 _SPAWN_PARENT_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 _CALLBACK_LOCKS_GUARD = threading.Lock()
 _CALLBACK_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+
+
+@dataclass(frozen=True)
+class SubagentCapability:
+    """Verified HMAC-signed capability authorizing async subagent operations for one parent session."""
+
+    scope: Literal["session", "owner"]
+    parent_session_id: str
+    goal_id: str | None
+    workspace_root: Path | None
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    if not text or not _B64URL_RE.match(text):
+        raise AsyncSubagentError(
+            "Invalid subagent capability token encoding.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    padding = "=" * (-len(text) % 4)
+    try:
+        return base64.urlsafe_b64decode((text + padding).encode("ascii"))
+    except ValueError as exc:
+        raise AsyncSubagentError(
+            "Invalid subagent capability token encoding.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        ) from exc
+
+
+def _load_or_create_subagent_secret(store_root: Path) -> bytes:
+    """Load or atomically initialize the per-runtime 0600 HMAC secret for subagent capabilities."""
+    root = store_root.expanduser().resolve()
+    secret_path = root / SUBAGENT_SECRET_FILENAME
+    with _SECRET_FILE_LOCK:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            fd = os.open(secret_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            pass
+        else:
+            secret_hex = secrets.token_hex(32)
+            try:
+                os.write(fd, f"{secret_hex}\n".encode("ascii"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return bytes.fromhex(secret_hex)
+        try:
+            fd = os.open(secret_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            raise AsyncSubagentError(
+                "Subagent capability secret is unavailable.",
+                status_code=500,
+                error_code="subagent_auth_unavailable",
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise AsyncSubagentError(
+                    "Subagent capability secret permissions are unsafe.",
+                    status_code=500,
+                    error_code="subagent_auth_unavailable",
+                )
+            raw = os.read(fd, 128).decode("ascii", errors="strict").strip().lower()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise AsyncSubagentError(
+                "Subagent capability secret is unreadable.",
+                status_code=500,
+                error_code="subagent_auth_unavailable",
+            ) from exc
+        finally:
+            os.close(fd)
+        if not _HEX_64_RE.match(raw):
+            raise AsyncSubagentError(
+                "Subagent capability secret is corrupted.",
+                status_code=500,
+                error_code="subagent_auth_unavailable",
+            )
+        return bytes.fromhex(raw)
+
+
+def issue_subagent_capability_token(
+    *,
+    store_root: Path,
+    parent_session_id: str,
+    goal_id: str | None,
+    workspace_root: Path | str | None,
+    scope: Literal["session", "owner"] = "session",
+    ttl_sec: int | None = None,
+) -> str:
+    """Mint an HMAC-SHA256 capability token bound to one parent session and optional workspace root."""
+    parent_sid = _require_opaque_session_id(parent_session_id, field="parent_session_id")
+    if scope not in {"session", "owner"}:
+        raise AsyncSubagentError("Unsupported capability scope.", status_code=400, error_code="invalid_request")
+    ws_str: str | None = None
+    if scope == "session":
+        if workspace_root is None or not str(workspace_root).strip():
+            raise AsyncSubagentError(
+                "Session capability requires an authorized workspace root.",
+                status_code=400,
+                error_code="invalid_workspace_path",
+            )
+        ws_str = str(Path(workspace_root).expanduser().resolve())
+    elif workspace_root is not None and str(workspace_root).strip():
+        ws_str = str(Path(workspace_root).expanduser().resolve())
+    now = int(time.time())
+    payload: dict[str, Any] = {
+        "gid": goal_id if isinstance(goal_id, str) and goal_id.strip() else None,
+        "iat": now,
+        "scope": scope,
+        "sid": parent_sid,
+        "v": 1,
+        "ws": ws_str,
+    }
+    if scope == "owner":
+        effective_ttl = 60 if ttl_sec is None else int(ttl_sec)
+        if effective_ttl <= 0 or effective_ttl > SUBAGENT_OWNER_TOKEN_MAX_TTL_SEC:
+            raise AsyncSubagentError("Owner capability TTL out of range.", status_code=400, error_code="invalid_request")
+        payload["exp"] = now + effective_ttl
+    elif ttl_sec is not None:
+        if ttl_sec <= 0:
+            raise AsyncSubagentError("Capability TTL must be positive.", status_code=400, error_code="invalid_request")
+        payload["exp"] = now + int(ttl_sec)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload_b64 = _b64url_encode(canonical)
+    secret = _load_or_create_subagent_secret(store_root)
+    sig_b64 = _b64url_encode(hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest())
+    return f"{payload_b64}.{sig_b64}"
+
+
+def verify_subagent_capability_token(
+    *,
+    store_root: Path,
+    token: str | None,
+    expected_parent_session_id: str,
+) -> SubagentCapability:
+    """Strictly verify an HMAC-signed capability token against the target parent session."""
+    if not isinstance(token, str) or not token.strip():
+        raise AsyncSubagentError(
+            "Subagent capability token required.",
+            status_code=403,
+            error_code="subagent_capability_required",
+        )
+    raw = token.strip()
+    if len(raw) > 4096 or raw.count(".") != 1:
+        raise AsyncSubagentError(
+            "Invalid subagent capability token.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    payload_b64, sig_b64 = raw.split(".", 1)
+    if not _B64URL_RE.match(payload_b64) or not _B64URL_RE.match(sig_b64):
+        raise AsyncSubagentError(
+            "Invalid subagent capability token.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    secret = _load_or_create_subagent_secret(store_root)
+    expected_sig_b64 = _b64url_encode(hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig_b64, expected_sig_b64):
+        raise AsyncSubagentError(
+            "Invalid subagent capability token signature.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    try:
+        decoded = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AsyncSubagentError(
+            "Invalid subagent capability token payload.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        ) from exc
+    if not isinstance(decoded, Mapping) or decoded.get("v") != 1:
+        raise AsyncSubagentError(
+            "Unsupported subagent capability token version.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    scope = decoded.get("scope")
+    if scope not in {"session", "owner"}:
+        raise AsyncSubagentError(
+            "Invalid subagent capability token scope.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    sid = decoded.get("sid")
+    if not isinstance(sid, str) or not _OPAQUE_SESSION_ID_RE.match(sid) or sid in {".", ".."}:
+        raise AsyncSubagentError(
+            "Invalid subagent capability token session.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    if not hmac.compare_digest(sid, expected_parent_session_id):
+        raise AsyncSubagentError(
+            "Subagent capability token is not bound to this parent session.",
+            status_code=403,
+            error_code="capability_session_mismatch",
+        )
+    now = int(time.time())
+    iat = decoded.get("iat")
+    if type(iat) is not int or iat < 0 or iat > now + 60:
+        raise AsyncSubagentError(
+            "Invalid subagent capability token timestamp.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    exp = decoded.get("exp")
+    if scope == "owner":
+        if type(exp) is not int or exp <= iat or exp - iat > SUBAGENT_OWNER_TOKEN_MAX_TTL_SEC or exp < now:
+            raise AsyncSubagentError(
+                "Owner subagent capability token is expired or invalid.",
+                status_code=403,
+                error_code="invalid_subagent_capability",
+            )
+    elif exp is not None and (type(exp) is not int or exp < now):
+        raise AsyncSubagentError(
+            "Subagent capability token is expired.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    goal_id = decoded.get("gid")
+    if goal_id is not None and not isinstance(goal_id, str):
+        raise AsyncSubagentError(
+            "Invalid subagent capability token goal.",
+            status_code=403,
+            error_code="invalid_subagent_capability",
+        )
+    ws_raw = decoded.get("ws")
+    workspace_root: Path | None = None
+    if scope == "session":
+        if not isinstance(ws_raw, str) or not ws_raw.strip() or "\x00" in ws_raw or not Path(ws_raw).is_absolute():
+            raise AsyncSubagentError(
+                "Session capability token lacks a valid workspace root.",
+                status_code=403,
+                error_code="invalid_subagent_capability",
+            )
+        workspace_root = Path(ws_raw).expanduser().resolve()
+    elif ws_raw is not None:
+        if not isinstance(ws_raw, str) or not ws_raw.strip() or "\x00" in ws_raw or not Path(ws_raw).is_absolute():
+            raise AsyncSubagentError(
+                "Owner capability token has an invalid workspace root.",
+                status_code=403,
+                error_code="invalid_subagent_capability",
+            )
+        workspace_root = Path(ws_raw).expanduser().resolve()
+    return SubagentCapability(
+        scope=scope,
+        parent_session_id=sid,
+        goal_id=goal_id,
+        workspace_root=workspace_root,
+    )
 
 
 def is_async_subagent_session(session: Mapping[str, Any] | None) -> bool:
@@ -250,6 +523,52 @@ def _latest_turn_for_session(store: Any, session: Mapping[str, Any]) -> dict[str
     return best
 
 
+def _terminal_turns_for_session(store: Any, session: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return all terminal turns for a session in deterministic chronological order."""
+    session_id = str(session.get("session_id") or "")
+    if not session_id:
+        return []
+    turns_dir = store._session_dir(session_id) / "turns"
+    if not turns_dir.is_dir():
+        return []
+    found: list[tuple[tuple[str, str], dict[str, Any]]] = []
+    for path in turns_dir.glob("*.json"):
+        try:
+            turn = store.load_turn(session_id, path.stem)
+        except (OSError, ValueError, KeyError):
+            continue
+        if not isinstance(turn, dict):
+            continue
+        if turn.get("status") not in TERMINAL_TURN_STATES:
+            continue
+        turn_id = str(turn.get("turn_id") or path.stem)
+        key = (
+            str(turn.get("completed_at") or turn.get("last_activity_at") or turn.get("created_at") or ""),
+            turn_id,
+        )
+        found.append((key, turn))
+    found.sort(key=lambda item: item[0])
+    return [turn for _, turn in found]
+
+
+def _turn_is_already_settled(meta: Mapping[str, Any], turn_id: str) -> bool:
+    raw_settled = meta.get("settled_callback_turn_ids")
+    if isinstance(raw_settled, list):
+        return turn_id in raw_settled
+    return meta.get("callback_state") in {"delivered", "skipped"}
+
+
+def _unsettled_terminal_turns(store: Any, session: Mapping[str, Any]) -> list[dict[str, Any]]:
+    meta = session.get("async_subagent")
+    if not isinstance(meta, Mapping):
+        return []
+    return [
+        turn
+        for turn in _terminal_turns_for_session(store, session)
+        if (tid := str(turn.get("turn_id") or "")) and not _turn_is_already_settled(meta, tid)
+    ]
+
+
 def _extract_turn_summary(
     store: Any,
     session_id: str,
@@ -259,8 +578,11 @@ def _extract_turn_summary(
 ) -> str:
     # Prefer durable turn snapshot fields so retries across restarts produce the
     # exact same callback payload (avoiding require_matching_replay conflicts).
+    turn_id = str(turn.get("turn_id") or "") if isinstance(turn, Mapping) else ""
     if isinstance(meta, Mapping) and isinstance(meta.get("callback_summary"), str):
-        return str(meta["callback_summary"])
+        summary_turn_id = meta.get("callback_summary_turn_id")
+        if summary_turn_id is None or (turn_id and summary_turn_id == turn_id):
+            return str(meta["callback_summary"])
     if isinstance(turn, Mapping):
         response = turn.get("response")
         if isinstance(response, Mapping) and isinstance(response.get("message"), str) and response["message"].strip():
@@ -271,7 +593,6 @@ def _extract_turn_summary(
         messages = store.messages(session_id)
     except (OSError, ValueError, KeyError):
         return ""
-    turn_id = str(turn.get("turn_id") or "") if isinstance(turn, Mapping) else ""
     for msg in reversed(messages):
         if turn_id and msg.get("turn_id") not in (None, turn_id):
             continue
@@ -318,10 +639,54 @@ def _parent_status_for_callback(store: Any, parent: Mapping[str, Any] | None) ->
     return "idle"
 
 
+def _resolve_authorized_workspace_root(
+    controller: Any,
+    parent: Mapping[str, Any],
+    capability: SubagentCapability,
+) -> Path:
+    if capability.scope == "session" and capability.workspace_root is not None:
+        return capability.workspace_root.expanduser().resolve()
+    if capability.workspace_root is not None:
+        return capability.workspace_root.expanduser().resolve()
+    parent_cwd, _ = _resolve_parent_wake_context(controller, parent)
+    return parent_cwd.expanduser().resolve()
+
+
+def _validate_contained_workspace(raw_workspace: str | None, auth_root: Path) -> Path:
+    resolved_root = auth_root.expanduser().resolve()
+    if not raw_workspace:
+        if not resolved_root.is_dir():
+            raise AsyncSubagentError(
+                f"Workspace directory does not exist: {resolved_root}",
+                status_code=400,
+                error_code="invalid_workspace_path",
+            )
+        return resolved_root
+    if "\x00" in raw_workspace:
+        raise AsyncSubagentError("workspace_path contains invalid bytes.", status_code=400, error_code="invalid_workspace_path")
+    resolved_cwd = Path(raw_workspace).expanduser().resolve()
+    if not resolved_cwd.is_dir():
+        raise AsyncSubagentError(
+            f"Workspace directory does not exist: {resolved_cwd}",
+            status_code=400,
+            error_code="invalid_workspace_path",
+        )
+    try:
+        resolved_cwd.relative_to(resolved_root)
+    except ValueError as exc:
+        raise AsyncSubagentError(
+            "workspace_path must stay within the authorized parent workspace root.",
+            status_code=403,
+            error_code="workspace_outside_parent",
+        ) from exc
+    return resolved_cwd
+
+
 def spawn_async_subagent(
     controller: Any,
     *,
     parent_session_id: str,
+    capability: SubagentCapability,
     role: str,
     prompt: str,
     agent_id: str | None = None,
@@ -332,6 +697,13 @@ def spawn_async_subagent(
 ) -> dict[str, Any]:
     """Create an independent child ChatSession and dispatch its Turn without blocking."""
     parent_sid = _require_opaque_session_id(parent_session_id, field="parent_session_id")
+    if not hmac.compare_digest(capability.parent_session_id, parent_sid):
+        raise AsyncSubagentError(
+            "Subagent capability token is not bound to this parent session.",
+            status_code=403,
+            error_code="capability_session_mismatch",
+        )
+    parent_sid = capability.parent_session_id
 
     # Serialize count -> plan -> create_session -> create_queued_turn under both
     # a per-parent lock and the global spawn lock, while keeping worker dispatch
@@ -344,6 +716,12 @@ def spawn_async_subagent(
                 raise AsyncSubagentError("Parent chat session was not found.", status_code=404, error_code="parent_not_found")
             if parent.get("status") == "closed":
                 raise AsyncSubagentError("Parent chat session is closed.", status_code=409, error_code="parent_closed")
+            if capability.scope == "session" and capability.goal_id != parent.get("goal_id"):
+                raise AsyncSubagentError(
+                    "Subagent capability token goal does not match parent session.",
+                    status_code=403,
+                    error_code="capability_goal_mismatch",
+                )
 
             parent_meta = parent.get("async_subagent") if isinstance(parent.get("async_subagent"), Mapping) else {}
             parent_depth = parent_meta.get("depth", 0)
@@ -381,17 +759,11 @@ def spawn_async_subagent(
                     error_code=exc.diagnostic_code,
                 ) from exc
 
-            resolved_cwd = (
-                Path(str(plan["workspace_path"])).expanduser().resolve()
-                if plan.get("workspace_path")
-                else _resolve_session_workspace(parent)
+            auth_root = _resolve_authorized_workspace_root(controller, parent, capability)
+            resolved_cwd = _validate_contained_workspace(
+                str(plan["workspace_path"]) if plan.get("workspace_path") else None,
+                auth_root,
             )
-            if not resolved_cwd.is_dir():
-                raise AsyncSubagentError(
-                    f"Workspace directory does not exist: {resolved_cwd}",
-                    status_code=400,
-                    error_code="invalid_workspace_path",
-                )
 
             runtime_agent_id, adapter_kind = _runtime_endpoint_for_agent(str(plan["agent_id"]))
             effective_permission = str(plan.get("permission_mode") or "read_only")
@@ -408,8 +780,10 @@ def spawn_async_subagent(
                 "workspace_path": str(resolved_cwd),
                 "requested_agent_id": str(plan["agent_id"]),
                 "permission_mode": effective_permission,
+                "callback_revision": 0,
+                "settled_callback_turn_ids": [],
             }
-            child_session = controller.store.create_session(
+            child_session = controller.store.create_async_subagent_session(
                 session_id=child_id,
                 goal_id=parent.get("goal_id"),
                 agent_id=runtime_agent_id,
@@ -453,31 +827,45 @@ def spawn_async_subagent(
     }
 
 
-def _persist_callback_meta(
+def _callback_revision(meta: Mapping[str, Any]) -> int:
+    rev = meta.get("callback_revision", 0)
+    return rev if type(rev) is int and rev >= 0 else 0
+
+
+def _persist_callback_meta_cas(
     store: Any,
     child_session_id: str,
     *,
+    expected_callback_state: str,
+    expected_callback_revision: int,
+    add_settled_turn_id: str | None = None,
     callback_state: str | None = None,
     callback_reason: str | None = None,
     callback_turn_id: str | None = None,
     delivered_at: str | None = None,
     callback_summary: str | None = None,
-) -> None:
-    session = store.load_session(child_session_id)
-    if session is None:
-        return
-    meta = dict(session.get("async_subagent") or {})
+    callback_summary_turn_id: str | None = None,
+) -> dict[str, Any]:
+    changes: dict[str, Any] = {}
     if callback_state is not None:
-        meta["callback_state"] = callback_state
+        changes["callback_state"] = callback_state
     if callback_reason is not None:
-        meta["callback_reason"] = callback_reason
+        changes["callback_reason"] = callback_reason
     if callback_turn_id is not None:
-        meta["callback_turn_id"] = callback_turn_id
+        changes["callback_turn_id"] = callback_turn_id
     if delivered_at is not None:
-        meta["delivered_at"] = delivered_at
+        changes["delivered_at"] = delivered_at
     if callback_summary is not None:
-        meta["callback_summary"] = callback_summary
-    store.update_session(child_session_id, async_subagent=meta)
+        changes["callback_summary"] = callback_summary
+    if callback_summary_turn_id is not None:
+        changes["callback_summary_turn_id"] = callback_summary_turn_id
+    return store.update_async_subagent_callback(
+        child_session_id,
+        expected_callback_state=expected_callback_state,
+        expected_callback_revision=expected_callback_revision,
+        add_settled_turn_id=add_settled_turn_id,
+        **changes,
+    )
 
 
 def settle_async_subagent_callback(
@@ -487,85 +875,125 @@ def settle_async_subagent_callback(
 ) -> dict[str, Any] | None:
     """Idempotently deliver or skip a child's terminal callback to its parent session.
 
+    Uses store-level CAS (`expected_callback_state` + `expected_callback_revision`)
+    so concurrent callbacks or cancellations cannot overwrite each other.
     Always fail-open: callback glitches must never corrupt child turn completion.
     """
     settled_terminal = False
     lock = _acquire_callback_lock(child_session_id)
     try:
         store = controller.store
-        child = store.load_session(child_session_id)
-        if child is None:
-            return None
-        if not is_async_subagent_session(child):
-            return None
-        meta = child["async_subagent"]
-        turn = store.load_turn(child_session_id, child_turn_id)
-        if turn is None or turn.get("status") not in TERMINAL_TURN_STATES:
-            return None
+        for _attempt in range(3):
+            child = store.load_session(child_session_id)
+            if child is None:
+                return None
+            if not is_async_subagent_session(child):
+                return None
+            meta = child["async_subagent"]
+            current_state = str(meta.get("callback_state") or "pending")
+            current_revision = _callback_revision(meta)
+            turn = store.load_turn(child_session_id, child_turn_id)
+            if turn is None or turn.get("status") not in TERMINAL_TURN_STATES:
+                return None
 
-        parent_session_id = str(meta.get("parent_session_id") or "")
-        if not parent_session_id:
-            return None
-        parent = store.load_session(parent_session_id)
-        parent_status = _parent_status_for_callback(store, parent)
-        summary = _extract_turn_summary(store, child_session_id, turn, meta=meta)
-        model = child.get("agent_model_id") or child.get("requested_agent_model_id")
-        plan = effect_runtime_result(
-            "async_subagent.callback.plan",
-            {
-                "child_session_id": child_session_id,
-                "child_turn_id": child_turn_id,
-                "parent_session_id": parent_session_id,
-                "role": meta.get("role") or "Subagent",
-                "agent_id": meta.get("requested_agent_id") or child.get("agent_id") or "unknown",
-                "model": model,
-                "child_status": str(turn.get("status")),
-                "child_summary": summary,
-                "error_code": turn.get("error_code"),
-                "parent_status": parent_status,
-                "callback_mode": meta.get("callback_mode") or "auto_wake",
-                "existing_callback_state": meta.get("callback_state") or "pending",
-            },
-        )
-        action = plan.get("action")
-        if action == "noop_already_settled":
-            settled_terminal = True
+            parent_session_id = str(meta.get("parent_session_id") or "")
+            if not parent_session_id:
+                return None
+            parent = store.load_session(parent_session_id)
+            parent_status = _parent_status_for_callback(store, parent)
+            turn_already_settled = _turn_is_already_settled(meta, child_turn_id)
+            summary = _extract_turn_summary(store, child_session_id, turn, meta=meta)
+            model = child.get("agent_model_id") or child.get("requested_agent_model_id")
+            plan = effect_runtime_result(
+                "async_subagent.callback.plan",
+                {
+                    "child_session_id": child_session_id,
+                    "child_turn_id": child_turn_id,
+                    "parent_session_id": parent_session_id,
+                    "role": meta.get("role") or "Subagent",
+                    "agent_id": meta.get("requested_agent_id") or child.get("agent_id") or "unknown",
+                    "model": model,
+                    "child_status": str(turn.get("status")),
+                    "child_summary": summary,
+                    "error_code": turn.get("error_code"),
+                    "parent_status": parent_status,
+                    "callback_mode": meta.get("callback_mode") or "auto_wake",
+                    "existing_callback_state": current_state,
+                    "turn_already_settled": turn_already_settled,
+                },
+            )
+            action = plan.get("action")
+            if action == "noop_already_settled":
+                settled_terminal = True
+                return plan
+            if action == "skip":
+                next_state = current_state if current_state == "delivered" else "skipped"
+                try:
+                    _persist_callback_meta_cas(
+                        store,
+                        child_session_id,
+                        expected_callback_state=current_state,
+                        expected_callback_revision=current_revision,
+                        add_settled_turn_id=child_turn_id,
+                        callback_state=next_state,
+                        callback_reason=str(plan.get("reason") or ""),
+                    )
+                except ChatSessionConflictError:
+                    continue
+                settled_terminal = True
+                return plan
+            if action == "deliver":
+                has_matching_summary = (
+                    isinstance(meta.get("callback_summary"), str)
+                    and meta.get("callback_summary_turn_id") == child_turn_id
+                )
+                if not has_matching_summary:
+                    try:
+                        updated = _persist_callback_meta_cas(
+                            store,
+                            child_session_id,
+                            expected_callback_state=current_state,
+                            expected_callback_revision=current_revision,
+                            callback_summary=summary,
+                            callback_summary_turn_id=child_turn_id,
+                        )
+                    except ChatSessionConflictError:
+                        continue
+                    updated_meta = updated.get("async_subagent")
+                    if isinstance(updated_meta, Mapping):
+                        current_state = str(updated_meta.get("callback_state") or current_state)
+                        current_revision = _callback_revision(updated_meta)
+                callback_turn, _ = store.create_queued_turn(
+                    parent_session_id,
+                    client_turn_id=str(plan["client_ingress_id"]),
+                    message=str(plan["message"]),
+                    origin="subagent_callback",
+                )
+                try:
+                    _persist_callback_meta_cas(
+                        store,
+                        child_session_id,
+                        expected_callback_state=current_state,
+                        expected_callback_revision=current_revision,
+                        add_settled_turn_id=child_turn_id,
+                        callback_state="delivered",
+                        callback_turn_id=str(callback_turn["turn_id"]),
+                        delivered_at=utc_now(),
+                        callback_summary=summary,
+                        callback_summary_turn_id=child_turn_id,
+                    )
+                except ChatSessionConflictError:
+                    continue
+                parent_cwd, parent_objective = _resolve_parent_wake_context(controller, parent)
+                controller.resume_session_queue(
+                    session_id=parent_session_id,
+                    work_dir=parent_cwd,
+                    objective=parent_objective,
+                )
+                settled_terminal = True
+                return {**plan, "callback_turn_id": str(callback_turn["turn_id"])}
             return plan
-        if action == "skip":
-            _persist_callback_meta(
-                store,
-                child_session_id,
-                callback_state="skipped",
-                callback_reason=str(plan.get("reason") or ""),
-            )
-            settled_terminal = True
-            return plan
-        if action == "deliver":
-            if "callback_summary" not in meta:
-                _persist_callback_meta(store, child_session_id, callback_summary=summary)
-            callback_turn, _ = store.create_queued_turn(
-                parent_session_id,
-                client_turn_id=str(plan["client_ingress_id"]),
-                message=str(plan["message"]),
-                origin="subagent_callback",
-            )
-            _persist_callback_meta(
-                store,
-                child_session_id,
-                callback_state="delivered",
-                callback_turn_id=str(callback_turn["turn_id"]),
-                delivered_at=utc_now(),
-                callback_summary=summary,
-            )
-            parent_cwd, parent_objective = _resolve_parent_wake_context(controller, parent)
-            controller.resume_session_queue(
-                session_id=parent_session_id,
-                work_dir=parent_cwd,
-                objective=parent_objective,
-            )
-            settled_terminal = True
-            return {**plan, "callback_turn_id": str(callback_turn["turn_id"])}
-        return plan
+        return None
     except Exception:  # noqa: BLE001 - fail-open so child terminal state stays intact.
         LOGGER.warning(
             "Async subagent callback settlement failed for child=%s turn=%s",
@@ -579,26 +1007,21 @@ def settle_async_subagent_callback(
 
 
 def recover_pending_async_subagent_callbacks(controller: Any) -> int:
-    """Deliver any pending callbacks whose child session already reached a terminal turn."""
+    """Deliver all unsettled terminal-turn callbacks across all async subagent sessions."""
     settled = 0
     for _, row in controller.store.iter_session_metadata():
         if not is_async_subagent_session(row):
             continue
-        meta = row["async_subagent"]
-        if meta.get("callback_state") != "pending":
-            continue
         child_session_id = str(row.get("session_id") or "")
         if not child_session_id:
             continue
-        latest_turn = _latest_turn_for_session(controller.store, row)
-        if latest_turn is None or latest_turn.get("status") not in TERMINAL_TURN_STATES:
-            continue
-        child_turn_id = str(latest_turn.get("turn_id") or "")
-        if not child_turn_id:
-            continue
-        result = settle_async_subagent_callback(controller, child_session_id, child_turn_id)
-        if isinstance(result, Mapping) and result.get("action") in {"deliver", "skip"}:
-            settled += 1
+        for terminal_turn in _unsettled_terminal_turns(controller.store, row):
+            child_turn_id = str(terminal_turn.get("turn_id") or "")
+            if not child_turn_id:
+                continue
+            result = settle_async_subagent_callback(controller, child_session_id, child_turn_id)
+            if isinstance(result, Mapping) and result.get("action") in {"deliver", "skip"}:
+                settled += 1
     return settled
 
 
@@ -654,10 +1077,13 @@ def list_async_subagents(
         # Only owner-authenticated callers may opportunistically settle a
         # terminal child whose callback is still pending.
         child_id = str(row.get("session_id") or "")
-        if allow_settle and meta.get("callback_state") == "pending" and child_id:
-            latest = _latest_turn_for_session(controller.store, row)
-            if latest is not None and latest.get("status") in TERMINAL_TURN_STATES:
-                settle_async_subagent_callback(controller, child_id, str(latest["turn_id"]))
+        if allow_settle and child_id:
+            unsettled = _unsettled_terminal_turns(controller.store, row)
+            if unsettled:
+                for terminal_turn in unsettled:
+                    tid = str(terminal_turn.get("turn_id") or "")
+                    if tid:
+                        settle_async_subagent_callback(controller, child_id, tid)
                 refreshed = controller.store.load_session(child_id)
                 if refreshed is not None:
                     row = refreshed

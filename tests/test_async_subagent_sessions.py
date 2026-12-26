@@ -11,14 +11,18 @@ from urllib.request import Request, urlopen
 import pytest
 
 from loopx.chat.async_subagent import (
+    SUBAGENT_SECRET_FILENAME,
+    SUBAGENT_TOKEN_HEADER,
     is_async_subagent_session,
+    issue_subagent_capability_token,
     recover_pending_async_subagent_callbacks,
     settle_async_subagent_callback,
+    verify_subagent_capability_token,
 )
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.session_open import session_context
-from loopx.chat.store import CHAT_SESSION_MODE_MANAGED, ChatSessionStore
+from loopx.chat.store import CHAT_SESSION_MODE_MANAGED, ChatSessionConflictError, ChatSessionStore
 from loopx.cli_commands.subagent import _NoRedirectHandler, _validated_loopback_base_url
 
 
@@ -78,6 +82,26 @@ def _wait_until(predicate, *, timeout: float = 10.0) -> None:
             return
         time.sleep(0.02)
     raise AssertionError("Timed out waiting for condition")
+
+
+def _token_headers(
+    store: ChatSessionStore,
+    parent_session_id: str,
+    *,
+    goal_id: str | None = "goal-demo",
+    workspace_root: Path,
+    scope: str = "session",
+    ttl_sec: int | None = None,
+) -> dict[str, str]:
+    token = issue_subagent_capability_token(
+        store_root=store.root,
+        parent_session_id=parent_session_id,
+        goal_id=goal_id,
+        workspace_root=workspace_root,
+        scope=scope,  # type: ignore[arg-type]
+        ttl_sec=ttl_sec,
+    )
+    return {SUBAGENT_TOKEN_HEADER: token}
 
 
 def _make_harness(tmp_path: Path, adapter_handler):
@@ -155,8 +179,10 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
         other_parent = store.update_session(other_parent["session_id"], manager_runtime_profile="trusted_owner")
         parent_id = parent["session_id"]
         other_id = other_parent["session_id"]
+        parent_headers = _token_headers(store, parent_id, workspace_root=tmp_path)
+        other_headers = _token_headers(store, other_id, workspace_root=tmp_path)
 
-        # Security: missing owner header -> 403; read_only: true -> 403.
+        # Security (P1): missing token -> 403; forged static X-LoopX-Local-Owner: 1 -> 403; read_only: true -> 403.
         status, denied = _http_json(
             base_url,
             "POST",
@@ -164,19 +190,90 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
             body={"role": "Reviewer", "prompt": "SLOW_CHILD"},
         )
         assert status == 403
-        assert denied["error_code"] == "owner_required"
+        assert denied["error_code"] == "subagent_capability_required"
+
+        status, forged_denied = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            body={"role": "Reviewer", "prompt": "SLOW_CHILD"},
+            headers={"X-LoopX-Local-Owner": "1"},
+        )
+        assert status == 403
+        assert forged_denied["error_code"] == "subagent_capability_required"
+
+        # Secret file created with strict 0600 permissions.
+        secret_path = store.root / SUBAGENT_SECRET_FILENAME
+        assert secret_path.is_file()
+        assert (secret_path.stat().st_mode & 0o777) == 0o600
+
+        # Cross-session token rejected.
+        status, wrong_sid = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            body={"role": "Reviewer", "prompt": "SLOW_CHILD"},
+            headers=other_headers,
+        )
+        assert status == 403
+        assert wrong_sid["error_code"] == "capability_session_mismatch"
+
+        # Tampered token rejected.
+        raw_tok = parent_headers[SUBAGENT_TOKEN_HEADER]
+        bad_tok = raw_tok[:-1] + ("A" if raw_tok[-1] != "A" else "B")
+        status, bad_sig = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            body={"role": "Reviewer", "prompt": "SLOW_CHILD"},
+            headers={SUBAGENT_TOKEN_HEADER: bad_tok},
+        )
+        assert status == 403
+        assert bad_sig["error_code"] == "invalid_subagent_capability"
+
+        # Goal mismatch token rejected.
+        status, bad_goal = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            body={"role": "Reviewer", "prompt": "SLOW_CHILD"},
+            headers=_token_headers(store, parent_id, goal_id="goal-other", workspace_root=tmp_path),
+        )
+        assert status == 403
+        assert bad_goal["error_code"] == "capability_goal_mismatch"
+
+        # Workspace containment: outside dir, sibling prefix dir, and symlink escape -> 403.
+        outside_dir = tmp_path.parent / f"{tmp_path.name}_outside"
+        outside_dir.mkdir(exist_ok=True)
+        try:
+            escape_link = tmp_path / "escape_link"
+            escape_link.symlink_to(outside_dir)
+            for escaped in (outside_dir, escape_link):
+                ws_status, ws_denied = _http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chat/sessions/{parent_id}/subagents",
+                    body={"role": "Escape", "prompt": "SLOW_CHILD", "workspace_path": str(escaped)},
+                    headers=parent_headers,
+                )
+                assert ws_status == 403, (escaped, ws_status, ws_denied)
+                assert ws_denied["error_code"] == "workspace_outside_parent"
+        finally:
+            outside_dir.rmdir() if outside_dir.exists() and not any(outside_dir.iterdir()) else None
 
         status, ro_denied = _http_json(
             base_url,
             "POST",
             f"/api/chat/sessions/{parent_id}/subagents",
             body={"role": "Reviewer", "prompt": "SLOW_CHILD", "read_only": True},
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=parent_headers,
         )
         assert status == 403
         assert ro_denied["error_code"] == "read_only_forbidden"
 
         # Spawn child — returns immediately while child is still blocked on release_child!
+        allowed_subdir = tmp_path / "sub_ws"
+        allowed_subdir.mkdir()
         started_at = time.monotonic()
         status, spawned = _http_json(
             base_url,
@@ -187,15 +284,36 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
                 "prompt": "SLOW_CHILD",
                 "agent_id": "codex",
                 "model": "o3",
-                "workspace_path": str(tmp_path),
+                "workspace_path": str(allowed_subdir),
             },
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=parent_headers,
         )
         elapsed = time.monotonic() - started_at
         assert status == 201
         assert elapsed < 2.0
         child_id = spawned["child_session_id"]
         assert child_started.wait(timeout=5)
+
+        # Child's own token cannot spawn under or cancel parent!
+        child_headers = _token_headers(store, child_id, workspace_root=allowed_subdir)
+        st_child_spawn, child_spawn_denied = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            body={"role": "Hijack", "prompt": "SLOW_CHILD"},
+            headers=child_headers,
+        )
+        assert st_child_spawn == 403
+        assert child_spawn_denied["error_code"] == "capability_session_mismatch"
+        st_child_cancel, child_cancel_denied = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{parent_id}/subagents/{child_id}/cancel",
+            body={},
+            headers=child_headers,
+        )
+        assert st_child_cancel == 403
+        assert child_cancel_denied["error_code"] == "capability_session_mismatch"
 
         # User chats freely in parent WHILE child is STILL running!
         parent_turn, _ = controller.submit_turn(
@@ -211,7 +329,8 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
         assert finished_parent_turn["status"] == "completed"
         assert any("User follow-up while child runs" in m for m in parent_received)
 
-        # Cross-parent isolation: GET and cancel under another parent return 404.
+        # Cross-parent isolation: GET returns 404; cancel with parent token on other parent returns 403,
+        # and cancel with other parent's token on other parent returns 404.
         cross_status, _ = _http_json(
             base_url, "GET", f"/api/chat/sessions/{other_id}/subagents/{child_id}"
         )
@@ -221,7 +340,7 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
             "POST",
             f"/api/chat/sessions/{other_id}/subagents/{child_id}/cancel",
             body={},
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=other_headers,
         )
         assert cross_cancel == 404
 
@@ -259,7 +378,7 @@ def test_async_subagent_nonblocking_parent_callback_and_security(tmp_path: Path)
             "POST",
             f"/api/chat/sessions/{parent_id}/subagents",
             body={"role": "Queued Child", "prompt": "SLOW_CHILD", "workspace_path": str(tmp_path)},
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=parent_headers,
         )
         assert status2 == 201
         child2_id = spawned2["child_session_id"]
@@ -317,6 +436,7 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
         )
         parent = store.update_session(parent["session_id"], manager_runtime_profile="trusted_owner")
         parent_id = parent["session_id"]
+        parent_headers = _token_headers(store, parent_id, workspace_root=tmp_path)
 
         # Cancel stops a running child cleanly.
         status, spawned = _http_json(
@@ -324,25 +444,58 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
             "POST",
             f"/api/chat/sessions/{parent_id}/subagents",
             body={"role": "Long Runner", "prompt": "HANG", "workspace_path": str(tmp_path)},
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=parent_headers,
         )
         assert status == 201
         child_id = spawned["child_session_id"]
         assert started.wait(timeout=5)
 
-        cancel_status, cancelled = _http_json(
+        # Forged static header cannot cancel.
+        forged_cancel, forged_body = _http_json(
             base_url,
             "POST",
             f"/api/chat/sessions/{parent_id}/subagents/{child_id}/cancel",
             body={},
             headers={"X-LoopX-Local-Owner": "1"},
         )
+        assert forged_cancel == 403
+        assert forged_body["error_code"] == "subagent_capability_required"
+
+        cancel_status, cancelled = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{parent_id}/subagents/{child_id}/cancel",
+            body={},
+            headers=parent_headers,
+        )
         assert cancel_status == 200
         assert cancelled["subagent"]["status"] == "cancelled"
         assert stopped.wait(timeout=5)
 
+        # Generic session.create and session.update must reject async_subagent (P2 #2).
+        with pytest.raises(ValueError, match="internal async subagent spawn"):
+            store.create_session(
+                session_id="sneaky-sub",
+                goal_id="goal-demo",
+                agent_id="codex",
+                adapter_kind="codex_app_server",
+                upstream_thread_id="sneaky-thread",
+                channel_id="subagent.sneaky-sub",
+                async_subagent={
+                    "schema_version": "loopx_async_subagent_meta_v0",
+                    "parent_session_id": parent_id,
+                    "parent_turn_id": None,
+                    "role": "Sneaky",
+                    "depth": 1,
+                    "callback_mode": "auto_wake",
+                    "callback_state": "pending",
+                },
+            )
+        with pytest.raises(ValueError, match="unsupported chat session fields"):
+            store.update_session(child_id, async_subagent={"role": "Tampered"})
+
         # Restart recovery: simulate a terminal child whose callback_state stayed "pending".
-        orphan_child = store.create_session(
+        orphan_child = store.create_async_subagent_session(
             session_id="orphan-child-1",
             goal_id="goal-demo",
             agent_id="codex",
@@ -384,6 +537,85 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
         recovered_meta = (store.load_session("orphan-child-1") or {})["async_subagent"]
         assert recovered_meta["callback_state"] == "delivered"
         assert recovered_meta["callback_turn_id"]
+        assert orphan_turn["turn_id"] in recovered_meta["settled_callback_turn_ids"]
+        assert recovered_meta["callback_revision"] >= 1
+
+        # P2 #4 CAS: stale expected_callback_revision fails with ChatSessionConflictError.
+        with pytest.raises(ChatSessionConflictError):
+            store.update_async_subagent_callback(
+                "orphan-child-1",
+                expected_callback_state="delivered",
+                expected_callback_revision=0,
+                callback_summary="stale overwrite",
+            )
+
+        # P2 #4 multi-turn recovery: earlier terminal turn MUST recover even while a newer turn is still running.
+        multi_child = store.create_async_subagent_session(
+            session_id="multi-turn-child-1",
+            goal_id="goal-demo",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="multi-thread",
+            channel_id="subagent.multi-turn-child-1",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+            async_subagent={
+                "schema_version": "loopx_async_subagent_meta_v0",
+                "parent_session_id": parent_id,
+                "parent_turn_id": None,
+                "role": "Multi-Turn Child",
+                "depth": 1,
+                "callback_mode": "auto_wake",
+                "callback_state": "pending",
+                "callback_reason": None,
+                "callback_turn_id": None,
+                "delivered_at": None,
+                "workspace_path": str(tmp_path),
+            },
+        )
+        t1, _ = store.create_queued_turn(
+            multi_child["session_id"],
+            client_turn_id="multi_t1",
+            message="first",
+            origin="subagent_spawn",
+        )
+        store.update_turn(
+            multi_child["session_id"],
+            t1["turn_id"],
+            expected_statuses={"queued"},
+            status="completing",
+            response={"message": "FIRST_DONE"},
+        )
+        store.finalize_managed_turn_completion(multi_child["session_id"], t1["turn_id"])
+        # Start a newer non-terminal turn (becomes latest turn!).
+        t2, _ = store.create_queued_turn(
+            multi_child["session_id"],
+            client_turn_id="multi_t2",
+            message="second",
+            origin="subagent_spawn",
+        )
+        store.update_turn(
+            multi_child["session_id"],
+            t2["turn_id"],
+            expected_statuses={"queued"},
+            status="running",
+        )
+        store.update_session(multi_child["session_id"], active_turn_id=t2["turn_id"])
+        assert recover_pending_async_subagent_callbacks(controller) == 1
+        meta_after_t1 = (store.load_session("multi-turn-child-1") or {})["async_subagent"]
+        assert meta_after_t1["settled_callback_turn_ids"] == [t1["turn_id"]]
+        # Now finish t2 without direct callback -> recovery must also deliver t2!
+        store.update_turn(
+            multi_child["session_id"],
+            t2["turn_id"],
+            expected_statuses={"running"},
+            status="completing",
+            response={"message": "SECOND_DONE"},
+        )
+        store.finalize_managed_turn_completion(multi_child["session_id"], t2["turn_id"])
+        assert recover_pending_async_subagent_callbacks(controller) == 1
+        assert recover_pending_async_subagent_callbacks(controller) == 0
+        meta_after_t2 = (store.load_session("multi-turn-child-1") or {})["async_subagent"]
+        assert set(meta_after_t2["settled_callback_turn_ids"]) == {t1["turn_id"], t2["turn_id"]}
 
         # CLI loopback guard rejects non-loopback URLs, paths, queries, fragments, @, and redirects.
         with pytest.raises(ValueError, match="loopback"):
@@ -447,12 +679,13 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     monkeypatch.setenv("LOOPX_HUB_TOKEN", "hub-secret-do-not-leak")
     monkeypatch.setenv("LOOPX_WORKBENCH_SECRET", "wb-secret-do-not-leak")
     monkeypatch.setenv("LOOPX_SESSION_TOKEN", "loopx-secret-do-not-leak")
+    monkeypatch.setenv("LOOPX_SUBAGENT_TOKEN", "poisoned-parent-token")
     monkeypatch.setattr(OarChatAdapter, "start", classmethod(lambda cls, **kw: _StubOarAdapter(**kw)))
 
     store = ChatSessionStore(tmp_path / "rt-open", compact_on_init=False, startup_maintenance=False)
     controller = ChatRuntimeController(store=store, codex_bin="codex")
     controller.local_chat_url = "http://127.0.0.1:19999"
-    child = store.create_session(
+    child = store.create_async_subagent_session(
         session_id="child-cold-1",
         goal_id="goal-demo",
         agent_id="agy-cli",
@@ -496,6 +729,14 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     env = call["client_environment"]
     assert env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
     assert env["LOOPX_PARENT_SESSION_ID"] == "child-cold-1"
+    assert env["LOOPX_SUBAGENT_TOKEN"] != "poisoned-parent-token"
+    cap = verify_subagent_capability_token(
+        store_root=store.root,
+        token=env["LOOPX_SUBAGENT_TOKEN"],
+        expected_parent_session_id="child-cold-1",
+    )
+    assert cap.scope == "session"
+    assert cap.workspace_root == tmp_path.resolve()
     assert env["HTTPS_PROXY"] == "http://proxy.internal:8080"
     assert env["NO_PROXY"] == "127.0.0.1,localhost"
     assert env["NODE_EXTRA_CA_CERTS"] == "/etc/ssl/corp-ca.pem"
@@ -612,25 +853,32 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     assert "CUSTOM_TOOL_VAR" not in claude_env
     assert "LOOPX_HUB_TOKEN" not in claude_env
 
-    # Round 2 P1-1: other OAR subagent runtimes (e.g. opencode) retain own env & proxy, strip LoopX hub secrets
-    controller._start_adapter(
-        agent_id="opencode",
-        work_dir=tmp_path,
-        goal_id="goal-demo",
-        objective="OpenCode check",
-        managed_read_default=True,
-        oar_permission_mode="unrestricted_explicit",
-        session_id="opencode-session-1",
-        is_async_subagent=True,
-    )
-    oc_env = captured_oar_calls[-1]["client_environment"]
-    assert oc_env["OPENCODE_CUSTOM_FLAG"] == "enabled"
-    assert oc_env["HTTPS_PROXY"] == "http://proxy.internal:8080"
-    assert oc_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
-    assert oc_env["LOOPX_PARENT_SESSION_ID"] == "opencode-session-1"
-    assert "LOOPX_HUB_TOKEN" not in oc_env
-    assert "LOOPX_WORKBENCH_SECRET" not in oc_env
-    assert "LOOPX_SESSION_TOKEN" not in oc_env
+    # P2 #3: other / unknown OAR subagent runtimes (e.g. opencode, pi) fail closed to minimal safe base env.
+    for unknown_agent in ("opencode", "pi"):
+        controller._start_adapter(
+            agent_id=unknown_agent,
+            work_dir=tmp_path,
+            goal_id="goal-demo",
+            objective="Unknown runtime check",
+            managed_read_default=True,
+            oar_permission_mode="unrestricted_explicit",
+            session_id=f"{unknown_agent}-session-1",
+            is_async_subagent=True,
+        )
+        unk_env = captured_oar_calls[-1]["client_environment"]
+        assert unk_env["HTTPS_PROXY"] == "http://proxy.internal:8080"
+        assert unk_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
+        assert unk_env["LOOPX_PARENT_SESSION_ID"] == f"{unknown_agent}-session-1"
+        assert unk_env["LOOPX_SUBAGENT_TOKEN"] != "poisoned-parent-token"
+        assert "OPENCODE_CUSTOM_FLAG" not in unk_env
+        assert "OPENAI_API_KEY" not in unk_env
+        assert "ANTHROPIC_API_KEY" not in unk_env
+        assert "GITHUB_TOKEN" not in unk_env
+        assert "SSH_AUTH_SOCK" not in unk_env
+        assert "CUSTOM_TOOL_VAR" not in unk_env
+        assert "LOOPX_HUB_TOKEN" not in unk_env
+        assert "LOOPX_WORKBENCH_SECRET" not in unk_env
+        assert "LOOPX_SESSION_TOKEN" not in unk_env
     controller.close()
 
     # P1-2 (read-only parent cannot escalate), P1-4 (no scripted), P1-5 (concurrency cap), P1-6 (invalid ID -> 400)
@@ -674,12 +922,14 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
             assert body["error_code"] == "invalid_id"
 
         # P1-4: scripted rejected with 400
+        ro_headers = _token_headers(store2, ro_parent["session_id"], workspace_root=tmp_path)
+        rw_headers = _token_headers(store2, unrestricted_parent["session_id"], workspace_root=tmp_path)
         st, body = _http_json(
             base_url,
             "POST",
             f"/api/chat/sessions/{unrestricted_parent['session_id']}/subagents",
             body={"role": "Bad", "prompt": "hi", "agent_id": "scripted", "workspace_path": str(tmp_path)},
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=rw_headers,
         )
         assert st == 400
         assert body["error_code"] == "unsupported_agent"
@@ -690,7 +940,7 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
             "POST",
             f"/api/chat/sessions/{ro_parent['session_id']}/subagents",
             body={"role": "Escalate", "prompt": "hi", "agent_id": "agy-cli", "workspace_path": str(tmp_path)},
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=ro_headers,
         )
         assert st == 403
         assert body["error_code"] == "permission_escalation_denied"
@@ -707,7 +957,7 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
                 "POST",
                 f"/api/chat/sessions/{unrestricted_parent['session_id']}/subagents",
                 body={"role": f"Worker {idx}", "prompt": "WAIT", "workspace_path": str(tmp_path)},
-                headers={"X-LoopX-Local-Owner": "1"},
+                headers=rw_headers,
             )
             with results_lock:
                 results.append(st_i)
@@ -797,7 +1047,7 @@ def test_async_subagent_get_list_readonly_and_session_context_reuse(tmp_path: Pa
         )
         parent_id = parent["session_id"]
 
-        child = store.create_session(
+        child = store.create_async_subagent_session(
             session_id="pending-cb-child",
             goal_id="goal-demo",
             agent_id="codex",
@@ -844,8 +1094,13 @@ def test_async_subagent_get_list_readonly_and_session_context_reuse(tmp_path: Pa
 
         controller.resume_session_queue = recording_resume  # type: ignore[method-assign]
 
-        # P1 #2: GET WITHOUT X-LoopX-Local-Owner is strictly read-only!
-        st_ro, body_ro = _http_json(base_url, "GET", f"/api/chat/sessions/{parent_id}/subagents")
+        # P1 #2: GET WITHOUT token (or with forged X-LoopX-Local-Owner) is strictly read-only!
+        st_ro, body_ro = _http_json(
+            base_url,
+            "GET",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            headers={"X-LoopX-Local-Owner": "1"},
+        )
         assert st_ro == 200
         assert body_ro["subagents"][0]["callback_state"] == "pending"
         assert (store.load_session("pending-cb-child") or {})["async_subagent"]["callback_state"] == "pending"
@@ -855,12 +1110,22 @@ def test_async_subagent_get_list_readonly_and_session_context_reuse(tmp_path: Pa
         assert adapter_calls == []
         assert wake_calls == []
 
-        # P1 #2: GET WITH X-LoopX-Local-Owner settles cleanly and wakes parent via session_context (P2 #1)!
+        # Wrong-session token on GET is rejected with 403 (does not settle or leak).
+        st_wrong_get, body_wrong_get = _http_json(
+            base_url,
+            "GET",
+            f"/api/chat/sessions/{parent_id}/subagents",
+            headers=_token_headers(store, "other-session-xyz", workspace_root=goal_ws),
+        )
+        assert st_wrong_get == 403
+        assert body_wrong_get["error_code"] == "capability_session_mismatch"
+
+        # P1 #2: GET WITH valid parent-bound capability token settles cleanly and wakes parent via session_context!
         st_owner, body_owner = _http_json(
             base_url,
             "GET",
             f"/api/chat/sessions/{parent_id}/subagents",
-            headers={"X-LoopX-Local-Owner": "1"},
+            headers=_token_headers(store, parent_id, workspace_root=goal_ws),
         )
         assert st_owner == 200
         assert body_owner["subagents"][0]["callback_state"] == "delivered"

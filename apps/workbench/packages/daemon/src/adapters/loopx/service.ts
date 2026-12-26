@@ -248,6 +248,8 @@ export class LoopxService implements LoopxHooks {
 
   get coreEndpoint(): URL { return this.core; }
 
+  get runtimeRoot(): string | undefined { return this.cli.runtimeRoot; }
+
   // Only requests overlapping a rename need a fence. Never cache directory
   // data or let one Goal's rename discard updates to other Goals.
   private readonly pendingTitleReads = new Set<Set<string>>();

@@ -2,11 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import {
+  ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEY_SET,
+  ASYNC_SUBAGENT_MAX_SETTLED_TURNS,
+  projectPublicAsyncSubagentMeta,
+  validateAsyncSubagentMeta,
+} from "../collaboration/async_subagent.ts";
+import {
   projectConversationIdentity,
   resolveConversationScope,
   stewardConversationIdentity,
 } from "../collaboration/conversation_scope.ts";
 import type { JsonObject } from "../effect_program.ts";
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import type { SourceNumbers } from "../runtime_decode.ts";
 import { coerceContextUsage, projectContextUsage } from "./chat_context_usage.ts";
 import { settleExpiredQueuedTurnsUnlocked } from "./chat_ingress_queue_store.ts";
@@ -129,7 +136,6 @@ const ALLOWED_SESSION_UPDATE_FIELDS = new Set([
   "continue_goal",
   "continuation_reply_route",
   "continuation_reply_routes",
-  "async_subagent",
 ]);
 const MANAGER_ALLOCATION_FIELDS = [
   "schema_version",
@@ -611,8 +617,9 @@ function buildPublicSessionSync(
   out.project_ref = isRecord(payload.project_context)
     ? (payload.project_context.project_ref ?? null)
     : null;
-  if (isRecord(payload.async_subagent)) {
-    out.async_subagent = { ...payload.async_subagent };
+  const publicSubagent = projectPublicAsyncSubagentMeta(payload.async_subagent);
+  if (publicSubagent !== null) {
+    out.async_subagent = publicSubagent;
   }
   out.manager_runtime =
     channel.startsWith("manager") && payload.manager_runtime_profile
@@ -664,7 +671,35 @@ async function fsyncDirectory(dirPath: string): Promise<void> {
   }
 }
 
+function validateAsyncSubagentOrThrow(raw: unknown): JsonObject {
+  try {
+    return validateAsyncSubagentMeta(raw) as unknown as JsonObject;
+  } catch (error) {
+    if (error instanceof EffectRuntimeRequestError) {
+      throwChatValueError(error.message);
+    }
+    throw error;
+  }
+}
+
 export async function createSession(params: JsonObject): Promise<JsonObject> {
+  if (params.async_subagent !== null && params.async_subagent !== undefined) {
+    throwChatValueError("async_subagent metadata can only be created via internal async subagent spawn");
+  }
+  return await createSessionInternal(params, { allowAsyncSubagent: false });
+}
+
+export async function createAsyncSubagentSession(params: JsonObject): Promise<JsonObject> {
+  if (params.async_subagent === null || params.async_subagent === undefined) {
+    throwChatValueError("async_subagent metadata is required");
+  }
+  return await createSessionInternal(params, { allowAsyncSubagent: true });
+}
+
+async function createSessionInternal(
+  params: JsonObject,
+  { allowAsyncSubagent }: { allowAsyncSubagent: boolean },
+): Promise<JsonObject> {
   const paths = chatStorePaths(String(params.runtime_root));
   const inputNumbers = applySourceNumberTokens(params, params.source_number_tokens);
   await ensureChatDirs(paths);
@@ -704,13 +739,22 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
     ? params.steward_context
     : null;
   let asyncSubagent: JsonObject | null = null;
-  if (params.async_subagent !== null && params.async_subagent !== undefined) {
-    if (!isRecord(params.async_subagent)) {
-      throwChatValueError("async_subagent must be an object");
+  if (allowAsyncSubagent) {
+    const validated = validateAsyncSubagentOrThrow(params.async_subagent);
+    asyncSubagent = {
+      ...validated,
+      callback_revision:
+        typeof validated.callback_revision === "number" ? validated.callback_revision : 0,
+      settled_callback_turn_ids: Array.isArray(validated.settled_callback_turn_ids)
+        ? [...validated.settled_callback_turn_ids]
+        : [],
+    };
+    if (normalizedMode !== CHAT_SESSION_MODE_MANAGED) {
+      throwChatValueError("async subagent sessions require managed_runtime mode");
     }
-    asyncSubagent = { ...params.async_subagent };
-    const metaTokens = inputNumbers.get(params.async_subagent);
-    if (metaTokens) inputNumbers.set(asyncSubagent, new Map(metaTokens));
+    if (params.channel_id !== `subagent.${token}`) {
+      throwChatValueError("async subagent sessions require channel_id matching subagent.<session_id>");
+    }
   }
   const rawGoalId = params.goal_id ?? null;
   const rawGoalInstanceId = params.goal_instance_id ?? null;
@@ -912,6 +956,111 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
   };
 }
 
+export async function updateAsyncSubagentCallback(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(String(params.runtime_root));
+  const sessionId = dirOpaqueId(params.session_id, "session_id");
+  const sPath = sessionPath(paths, sessionId);
+  const rawChanges = params.changes ?? {};
+  if (!isRecord(rawChanges)) {
+    throwChatValueError("changes must be an object");
+  }
+  const disallowed = Object.keys(rawChanges)
+    .filter((k) => !ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEY_SET.has(k))
+    .sort();
+  if (disallowed.length > 0) {
+    throwChatValueError(`unsupported async_subagent callback fields: [${disallowed.join(", ")}]`);
+  }
+  const expectedStateRaw = params.expected_callback_state;
+  let expectedStates: Set<string> | null = null;
+  if (expectedStateRaw !== undefined && expectedStateRaw !== null) {
+    if (typeof expectedStateRaw === "string") {
+      expectedStates = new Set([expectedStateRaw]);
+    } else if (Array.isArray(expectedStateRaw) && expectedStateRaw.every((v) => typeof v === "string")) {
+      expectedStates = new Set(expectedStateRaw as string[]);
+    } else {
+      throwChatValueError("expected_callback_state must be a string or list of strings");
+    }
+  }
+  const expectedRevision =
+    params.expected_callback_revision === undefined || params.expected_callback_revision === null
+      ? null
+      : params.expected_callback_revision;
+  if (
+    expectedRevision !== null &&
+    (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+  ) {
+    throwChatValueError("expected_callback_revision must be a non-negative integer");
+  }
+  const addSettledTurnId =
+    params.add_settled_turn_id === undefined || params.add_settled_turn_id === null
+      ? null
+      : opaqueId(params.add_settled_turn_id, "add_settled_turn_id");
+
+  return await withChatLocks(paths, [sPath], async () => {
+    const parsed = await loadSessionParsed(sPath, paths);
+    if (parsed === null) throwChatKeyError("chat session was not found");
+    const payload = parsed.value;
+    if (!isRecord(payload.async_subagent)) {
+      throwChatValueError("session is not an async subagent session");
+    }
+    const currentMeta = payload.async_subagent;
+    const currentState =
+      typeof currentMeta.callback_state === "string" ? currentMeta.callback_state : "pending";
+    const currentRevision =
+      typeof currentMeta.callback_revision === "number" &&
+      Number.isSafeInteger(currentMeta.callback_revision) &&
+      currentMeta.callback_revision >= 0
+        ? currentMeta.callback_revision
+        : 0;
+    if (expectedStates !== null && !expectedStates.has(currentState)) {
+      throwChatConflictError(`async_subagent callback_state changed (${currentState})`);
+    }
+    if (expectedRevision !== null && currentRevision !== expectedRevision) {
+      throwChatConflictError(`async_subagent callback_revision changed (${currentRevision})`);
+    }
+    const nextState =
+      typeof rawChanges.callback_state === "string" ? rawChanges.callback_state : currentState;
+    if (
+      (currentState === "delivered" || currentState === "skipped") &&
+      nextState !== currentState
+    ) {
+      throwChatConflictError(
+        `async_subagent callback_state cannot transition from ${currentState} to ${nextState}`,
+      );
+    }
+    const existingSettled = Array.isArray(currentMeta.settled_callback_turn_ids)
+      ? currentMeta.settled_callback_turn_ids.filter((v): v is string => typeof v === "string")
+      : [];
+    const nextSettled = [...existingSettled];
+    if (addSettledTurnId !== null && !nextSettled.includes(addSettledTurnId)) {
+      nextSettled.push(addSettledTurnId);
+    }
+    const boundedSettled =
+      nextSettled.length > ASYNC_SUBAGENT_MAX_SETTLED_TURNS
+        ? nextSettled.slice(nextSettled.length - ASYNC_SUBAGENT_MAX_SETTLED_TURNS)
+        : nextSettled;
+    const merged: JsonObject = {
+      ...currentMeta,
+      ...rawChanges,
+      callback_revision: currentRevision + 1,
+      settled_callback_turn_ids: boundedSettled,
+    };
+    const validated = validateAsyncSubagentOrThrow(merged);
+    payload.async_subagent = validated;
+    payload.updated_at = utcNowIso();
+    await atomicWriteChatJson(sPath, payload, {
+      preserveMode: true,
+      numbers: parsed.numbers,
+      paths,
+    });
+    const out: JsonObject = { session: payload };
+    return {
+      ...out,
+      source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
+    };
+  });
+}
+
 export async function loadSession(params: JsonObject): Promise<JsonObject> {
   const paths = chatStorePaths(String(params.runtime_root));
   const sessionId = String(params.session_id);
@@ -1048,16 +1197,6 @@ export async function updateSession(params: JsonObject): Promise<JsonObject> {
     if (unknown.length > 0) {
       const formatted = unknown.map((k) => `'${k}'`).join(", ");
       throwChatValueError(`unsupported chat session fields: [${formatted}]`);
-    }
-    if (Object.hasOwn(changes, "async_subagent")) {
-      const meta = changes.async_subagent;
-      if (!isRecord(meta)) {
-        throwChatValueError("async_subagent must be an object");
-      }
-      const cloned = { ...meta };
-      const metaTokens = changeNumbers.get(meta);
-      if (metaTokens) changeNumbers.set(cloned, new Map(metaTokens));
-      changes.async_subagent = cloned;
     }
     if (
       Object.hasOwn(changes, "continue_goal") &&

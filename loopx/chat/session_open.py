@@ -726,6 +726,8 @@ class ChatSessionLifecycleMixin:
         is_async_subagent: bool = False,
     ) -> ChatRuntimeAdapter:
         def _managed_client_env() -> dict[str, str] | None:
+            from .async_subagent import issue_subagent_capability_token
+
             chat_url = getattr(self, "local_chat_url", None)
             has_chat_context = isinstance(chat_url, str) and bool(chat_url.strip()) and bool(session_id)
             if not is_async_subagent:
@@ -734,17 +736,22 @@ class ChatSessionLifecycleMixin:
                 from ..hosts.oar_client import _client_environment as _base_oar_client_environment
 
                 env = _base_oar_client_environment()
+                env.pop("LOOPX_SUBAGENT_TOKEN", None)
                 env["LOOPX_CHAT_URL"] = chat_url.strip()
                 env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
+                env["LOOPX_SUBAGENT_TOKEN"] = issue_subagent_capability_token(
+                    store_root=self.store.root,
+                    parent_session_id=str(session_id),
+                    goal_id=goal_id,
+                    workspace_root=work_dir,
+                )
                 return env
             # For async subagent sessions only, OAR's `oarProcessEnvironment`
-            # replaces `process.env` with `clientEnvironment`, so tailor the
-            # forwarded environment by runtime:
-            # - Common base includes proxy and CA bundle variables so devbox /
-            #   corporate proxies keep working.
-            # - `agy-cli` (known to log env state) receives only the non-secret base.
+            # replaces `process.env` with `clientEnvironment`, so fail closed
+            # to a minimal safe allowlist:
+            # - Common base includes locale/temp/proxy/CA variables (no secrets, no LOOPX_*).
             # - `claude-code` receives base + Anthropic/Claude/Bedrock/Vertex keys.
-            # - Other OAR runtimes retain host env minus LoopX/Workbench hub secrets.
+            # - `agy-cli` and any unknown runtime receive ONLY the minimal safe base.
             base_keys = (
                 "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM",
                 "TMPDIR", "TMP", "TEMP", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "NO_COLOR",
@@ -759,14 +766,9 @@ class ChatSessionLifecycleMixin:
                 "GOOGLE_CLOUD_PROJECT", "CLOUD_ML_REGION",
             )
             claude_prefixes = ("ANTHROPIC_", "CLAUDE_", "VERTEX_")
-            hub_secret_prefixes = ("LOOPX_HUB_", "LOOPX_WORKBENCH_", "LOOPX_AUTH_", "LOOPX_DAEMON_")
 
             env: dict[str, str] = {}
-            if agent_id == "agy-cli":
-                for key, value in os.environ.items():
-                    if key in base_keys or key.startswith(base_prefixes):
-                        env[key] = value
-            elif agent_id == "claude-code":
+            if agent_id == "claude-code":
                 for key, value in os.environ.items():
                     if (
                         key in base_keys
@@ -777,16 +779,18 @@ class ChatSessionLifecycleMixin:
                         env[key] = value
             else:
                 for key, value in os.environ.items():
-                    upper = key.upper()
-                    if upper.startswith(hub_secret_prefixes):
-                        continue
-                    if upper.startswith("LOOPX_") and ("TOKEN" in upper or "SECRET" in upper):
-                        continue
-                    env[key] = value
+                    if key in base_keys or key.startswith(base_prefixes):
+                        env[key] = value
 
             if has_chat_context:
                 env["LOOPX_CHAT_URL"] = chat_url.strip()
                 env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
+                env["LOOPX_SUBAGENT_TOKEN"] = issue_subagent_capability_token(
+                    store_root=self.store.root,
+                    parent_session_id=str(session_id),
+                    goal_id=goal_id,
+                    workspace_root=work_dir,
+                )
             return env
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
