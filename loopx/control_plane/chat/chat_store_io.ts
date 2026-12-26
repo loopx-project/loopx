@@ -21,7 +21,7 @@ import {
   rm,
   type FileHandle,
 } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
@@ -56,6 +56,9 @@ export const MAX_COMPACTED_STEP_OUTCOMES = 80;
 export const QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid";
 export const QUEUED_TURN_ATTACHMENTS_INVALID_ERROR =
   "queued Turn attachments must be null or a list of objects";
+export const QUEUED_TURN_MUTATION_INVALID_CODE = "queued_turn_mutation_invalid";
+export const QUEUED_TURN_MUTATION_INVALID_ERROR =
+  "queued Turn mutation receipt is invalid";
 
 export const TERMINAL_EVENT_BY_TURN_STATE: Readonly<Record<string, string>> = {
   completed: "turn.completed",
@@ -82,7 +85,7 @@ export const REPLAY_ONLY_EVENT_KINDS = new Set([
 
 const OPAQUE_ID_PATTERN = /^[A-Za-z0-9._-]{1,160}$/;
 
-const MESSAGE_PAYLOAD_FIELDS = [
+export const MESSAGE_PAYLOAD_FIELDS = [
   "role",
   "text",
   "turn_id",
@@ -90,6 +93,7 @@ const MESSAGE_PAYLOAD_FIELDS = [
   "attachments",
   "uploads",
   "goal_draft",
+  "git_changes",
 ] as const;
 
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -104,6 +108,9 @@ export const CHAT_ERROR_CODES = {
   messageConflict: "chat_message_conflict",
   busy: "chat_session_busy",
   conflict: "chat_session_conflict",
+  turnReplayConflict: "chat_turn_replay_conflict",
+  turnPreconditionFailed: "chat_turn_precondition_failed",
+  fileExists: "chat_file_exists",
 } as const;
 
 export function throwChatKeyError(message: string): never {
@@ -140,6 +147,18 @@ export function throwChatMessageConflictError(messageId: string, field: string):
 
 export function throwChatConflictError(message: string): never {
   throw new EffectRuntimeConflictError(message, CHAT_ERROR_CODES.conflict);
+}
+
+export function throwChatTurnReplayConflictError(message: string): never {
+  throw new EffectRuntimeRequestError(message, CHAT_ERROR_CODES.turnReplayConflict);
+}
+
+export function throwChatTurnPreconditionFailedError(message: string): never {
+  throw new EffectRuntimeRequestError(message, CHAT_ERROR_CODES.turnPreconditionFailed);
+}
+
+export function throwChatFileExistsError(message: string): never {
+  throw new EffectRuntimeRequestError(message, CHAT_ERROR_CODES.fileExists);
 }
 
 export function isRecord(value: unknown): value is JsonObject {
@@ -1180,6 +1199,19 @@ export function requireMatchingMessageReplay(
     if (field === "attachments" || field === "uploads") {
       existingValue = existingValue === null || existingValue === undefined ? [] : existingValue;
       candidateValue = candidateValue === null || candidateValue === undefined ? [] : candidateValue;
+    } else if (field === "git_changes") {
+      existingValue =
+        existingValue === null ||
+        existingValue === undefined ||
+        (isRecord(existingValue) && Object.keys(existingValue).length === 0)
+          ? null
+          : existingValue;
+      candidateValue =
+        candidateValue === null ||
+        candidateValue === undefined ||
+        (isRecord(candidateValue) && Object.keys(candidateValue).length === 0)
+          ? null
+          : candidateValue;
     }
     if (!jsonDeepEqualWithNumbers(existingValue, existingNumbers, candidateValue, candidateNumbers)) {
       throwChatMessageConflictError(asString(candidate.message_id), field);
@@ -1221,7 +1253,10 @@ export function resolveAttachedCompletionReplay(
 
 export function validateRecoverableAttachments(value: unknown): JsonObject[] | null {
   if (value === null || value === undefined) return null;
-  if (Array.isArray(value) && value.every((item) => isRecord(item))) {
+  if (
+    Array.isArray(value) &&
+    value.every((item) => isRecord(item) && Object.keys(item).length > 0)
+  ) {
     return value;
   }
   throwChatAttachmentRecoveryError();
@@ -1297,6 +1332,78 @@ export async function appendEventsUnderLock(
   return toAppend;
 }
 
+export function compareUnicodeCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+export function formatPythonJsonFloat(n: number): string {
+  if (!Number.isFinite(n)) throwChatValueError("non-finite JSON number");
+  if (Object.is(n, -0)) return "-0.0";
+  if (n === 0) return "0.0";
+  const sign = n < 0 ? "-" : "";
+  const [mantissa, expPart] = Math.abs(n).toExponential().split("e");
+  const e = Number(expPart);
+  const digits = mantissa.replace(".", "");
+  if (e < -4 || e >= 16) {
+    const expSign = e < 0 ? "-" : "+";
+    return `${sign}${mantissa}e${expSign}${String(Math.abs(e)).padStart(2, "0")}`;
+  }
+  if (e >= digits.length - 1) {
+    return `${sign}${digits}${"0".repeat(e - (digits.length - 1))}.0`;
+  }
+  if (e >= 0) {
+    return `${sign}${digits.slice(0, e + 1)}.${digits.slice(e + 1)}`;
+  }
+  return `${sign}0.${"0".repeat(-e - 1)}${digits}`;
+}
+
+export function canonicalJsonWithNumbers(value: unknown, numbers?: SourceNumbers): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throwChatValueError("non-finite JSON number");
+    if (Object.is(value, -0) || !Number.isInteger(value)) {
+      return formatPythonJsonFloat(value);
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    const map = numbers?.get(value);
+    const parts = value.map((item, idx) => {
+      const tok = map?.get(String(idx));
+      return tok !== undefined ? tok : canonicalJsonWithNumbers(item, numbers);
+    });
+    return `[${parts.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const rec = value as JsonObject;
+    const map = numbers?.get(rec);
+    const keys = Object.keys(rec)
+      .filter((k) => rec[k] !== undefined)
+      .sort(compareUnicodeCodePoints);
+    const parts = keys.map((k) => {
+      const tok = map?.get(k);
+      return `${JSON.stringify(k)}:${tok !== undefined ? tok : canonicalJsonWithNumbers(rec[k], numbers)}`;
+    });
+    return `{${parts.join(",")}}`;
+  }
+  throwChatValueError("unsupported JSON value");
+}
+
+export function sha256Digest(raw: string): string {
+  return `sha256:${createHash("sha256").update(raw, "utf8").digest("hex")}`;
+}
+
 export async function appendMessageUnderLock(
   paths: ChatStorePaths,
   sessionId: string,
@@ -1309,9 +1416,13 @@ export async function appendMessageUnderLock(
     origin?: string | null;
     messageId?: string | null;
     goalDraft?: JsonObject | null;
+    gitChanges?: JsonObject | null;
+    returnDispatchProvider?: string | null;
+    queueInputRevision?: number | null;
+    errorCode?: string | null;
   },
   numbers?: SourceNumbers,
-): Promise<JsonObject> {
+): Promise<{ row: JsonObject; numbers: SourceNumbers; replayed: boolean }> {
   const mPath = messagesPath(paths, sessionId);
   const payload: JsonObject = {
     schema_version: CHAT_MESSAGE_SCHEMA_VERSION,
@@ -1323,19 +1434,33 @@ export async function appendMessageUnderLock(
     ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     ...(input.uploads && input.uploads.length > 0 ? { uploads: input.uploads } : {}),
     ...(input.goalDraft && input.role === "agent" ? { goal_draft: input.goalDraft } : {}),
+    ...(input.gitChanges && Object.keys(input.gitChanges).length > 0 && input.role === "agent"
+      ? { git_changes: input.gitChanges }
+      : {}),
+    ...(typeof input.queueInputRevision === "number" &&
+    Number.isSafeInteger(input.queueInputRevision) &&
+    input.queueInputRevision > 0
+      ? { queue_input_revision: input.queueInputRevision }
+      : {}),
+    ...(input.returnDispatchProvider && input.origin === "manager_followup" && input.role === "agent"
+      ? { return_dispatch_provider: opaqueId(input.returnDispatchProvider, "return_dispatch_provider") }
+      : {}),
+    ...(input.errorCode && input.role === "error"
+      ? { error_code: opaqueId(input.errorCode, "error_code") }
+      : {}),
     created_at: utcNowIso(),
   };
   if (input.messageId) {
-    const { rows } = await readJsonlParsed(mPath, { strict: false, raiseOnError: false, paths });
-    for (const existing of rows) {
+    const parsed = await readJsonlParsed(mPath, { strict: false, raiseOnError: false, paths });
+    for (const existing of parsed.rows) {
       if (existing.message_id === payload.message_id) {
-        requireMatchingMessageReplay(existing, payload);
-        return existing;
+        requireMatchingMessageReplay(existing, payload, parsed.numbers, numbers);
+        return { row: existing, numbers: parsed.numbers, replayed: true };
       }
     }
   }
   await appendJsonlRows(mPath, [payload], numbers, paths);
-  return payload;
+  return { row: payload, numbers: numbers ?? new WeakMap(), replayed: false };
 }
 
 export function loadSessionFromPath(path: string, paths: ChatStorePaths): Promise<JsonObject | null> {

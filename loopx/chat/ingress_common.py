@@ -170,7 +170,7 @@ def validate_recoverable_attachments(value: object) -> list[dict[str, object]] |
     """Return valid recoverable attachments or raise ``QueuedTurnAttachmentRecoveryError``."""
     if value is None:
         return None
-    if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+    if isinstance(value, list) and all(isinstance(item, dict) and bool(item) for item in value):
         return cast(list[dict[str, object]], value)
     raise QueuedTurnAttachmentRecoveryError(QUEUED_TURN_ATTACHMENTS_INVALID_ERROR)
 
@@ -353,7 +353,13 @@ class IngressStoreHostProtocol(Protocol):
 
     def _strict_ingress_receipt(self, session_id: str, ingress_id: str) -> dict[str, object] | None: ...
 
-    def _recover_queued_turn_input(self, session_id: str, turn: Mapping[str, object]) -> None: ...
+    def _recover_queued_turn_input(
+        self,
+        session_id: str,
+        turn: Mapping[str, object],
+        *,
+        append_message: bool = True,
+    ) -> None: ...
 
     def runtime_activation_lock(self) -> AbstractContextManager[Path]: ...
 
@@ -400,6 +406,7 @@ class IngressStoreHostProtocol(Protocol):
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, object] | None = None,
+        queue_input_revision: int | None = None,
     ) -> dict[str, object]: ...
 
     def release_active_turn(
@@ -422,8 +429,10 @@ _CHAT_ERROR_TYPES: dict[str, type[Exception]] = {
     "chat_value_error": ValueError,
     "chat_runtime_error": RuntimeError,
     "chat_os_error": OSError,
+    "chat_file_exists": FileExistsError,
     "chat_attachment_recovery_error": QueuedTurnAttachmentRecoveryError,
     "chat_turn_acceptance_read_error": ChatTurnAcceptanceReadError,
+    "chat_turn_precondition_failed": ChatTurnPreconditionFailed,
 }
 
 
@@ -506,6 +515,10 @@ def _raise_chat_store_error(exc: Exception, *, on_error_path: Callable[[Path], N
     if code == "chat_message_conflict":
         msg_id, _, field = (details[0] if details else "").partition(":")
         raise ChatMessagePayloadConflictError(msg_id, field) from exc
+    if code == "chat_turn_replay_conflict":
+        from ..control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError
+
+        raise ManagedTurnReplayConflictError(message) from exc
     if code in {"chat_session_busy", "chat_session_conflict"}:
         from .store import ChatSessionBusyError, ChatSessionConflictError
 

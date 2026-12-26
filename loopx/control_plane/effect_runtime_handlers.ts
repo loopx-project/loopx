@@ -411,6 +411,7 @@ export function createEffectRuntimeHandlers(
     ["goal.amendment_proposal.journal", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readGoalAmendmentProposalJournalRuntime}) => readGoalAmendmentProposalJournalRuntime)],
     ["goal.source_session.bind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionBind}) => decideProjectSessionBind)],
     ["goal.source_session.unbind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionUnbind}) => decideProjectSessionUnbind)],
+    ["goal.thread_binding.route.decide", lazyHandler(() => import("./goals/thread_binding_route.ts"), ({decideThreadBindingRoute}) => decideThreadBindingRoute)],
     ["goal.source_session.recreate.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideGoalRecreation}) => decideGoalRecreation)],
     ["goal.source_session.turn_effect.admit", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideSourceTurnEffectAdmission}) => decideSourceTurnEffectAdmission)],
     ["goal.source_session.turn_effect.resolve_absent", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideSourceTurnEffectAbsentResolution}) => decideSourceTurnEffectAbsentResolution)],
@@ -750,7 +751,10 @@ export function createEffectRuntimeHandlers(
     ["collaboration.source.configure_evidence_scope", lazyHandler(() => import("./collaboration/source_grants.ts"), ({configureSourceEvidenceScope}) => configureSourceEvidenceScope)],
     ["collaboration.conversation.reply_context", lazyHandler(() => import("./collaboration/conversation_reply_context.ts"), ({projectConversationReplyContext}) => projectConversationReplyContext)],
     ["chat.turn.accept", lazyHandler(() => import("./turn_driver/chat_turn_acceptance.ts"), ({planChatTurnAcceptance}) => planChatTurnAcceptance)],
+    ["chat.history.order_legacy_queued", lazyHandler(() => import("../capabilities/manager_context/chat_history_projection.ts"), ({orderLegacyQueuedMessages}) => orderLegacyQueuedMessages)],
+    ["chat.history.pending_queued_user", lazyHandler(() => import("../capabilities/manager_context/chat_history_projection.ts"), ({projectPendingQueuedUserMessage}) => projectPendingQueuedUserMessage)],
     ["chat.queue.select", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({selectQueuedChatTurns}) => selectQueuedChatTurns)],
+    ["chat.queue.steer_transcript", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planQueuedChatSteerTranscript}) => planQueuedChatSteerTranscript)],
     ["chat.queue.mention", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planNativeMentionIngress}) => planNativeMentionIngress)],
     ["chat.queue.steering_readback", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planChatSteeringReadback}) => planChatSteeringReadback)],
     ["chat.queue.steer", lazyHandler(() => import("./turn_driver/chat_queue_steering.ts"), ({planQueuedChatSteering}) => planQueuedChatSteering)],
@@ -760,6 +764,8 @@ export function createEffectRuntimeHandlers(
     ["chat.proposal.project_freshness", lazyHandler(() => import("./collaboration/chat_proposal_freshness.ts"), ({projectProposalFreshness}) => projectProposalFreshness)],
     ["chat.action.normalize", lazyHandler(() => import("./collaboration/chat_action_normalization.ts"), ({normalizeChatAction}) => normalizeChatAction)],
     ["chat.store.transact", lazyHandler(() => import("./chat/chat_store_handler.ts"), ({transactChatStore}) => transactChatStore)],
+    ["chat.turn.git_baseline", lazyHandler(() => import("./turn_driver/git_turn_snapshot.ts"), ({captureGitTurnBaseline}) => captureGitTurnBaseline)],
+    ["chat.turn.git_changes", lazyHandler(() => import("./turn_driver/git_turn_snapshot.ts"), ({computeGitTurnChanges}) => computeGitTurnChanges)],
     ["collaboration.delegation.observe", lazyHandler(() => import("./collaboration/delegation.ts"), ({transitionDelegationObservation}) => transitionDelegationObservation)],
     ["collaboration.delegation.observe_wake", lazyHandler(() => import("./collaboration/delegation.ts"), ({decideDelegationWakeObservation}) => decideDelegationWakeObservation)],
     ["collaboration.delegation.recover_validated_settlement", lazyHandler(() => import("./collaboration/delegation.ts"), ({recoverValidatedDelegationSettlement}) => recoverValidatedDelegationSettlement)],
@@ -1031,6 +1037,10 @@ export function createEffectRuntimeHandlers(
     [
       "heartbeat.task_body.evaluate",
       lazyHandler(() => import("./heartbeat/task_body_policy.ts"), ({evaluateHeartbeatTaskBody}) => evaluateHeartbeatTaskBody),
+    ],
+    [
+      "todo.supervise.plan",
+      lazyHandler(() => import("./todos/supervise_plan.ts"), ({evaluateTodoSupervisionPlan}) => evaluateTodoSupervisionPlan),
     ],
   ]);
 }

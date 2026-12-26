@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { type AgentInfo, type Api, type ChangedFile, type Coordination, type OutputFile, type ThreadStats } from '../api';
+import { type AgentInfo, type Api, type ChangedFile, type Coordination, type GitBranchDiff, type OutputFile, type ThreadStats } from '../api';
+import type { OpenGitRequest } from './TurnGitChangesCard';
 import { deliveredPreview, progressState } from '../timeline';
 import { relativePath } from '../paths';
 import { t } from '../i18n';
@@ -69,6 +70,8 @@ type OverviewProps = {
   loadFile: (path: string) => Promise<Blob>;
   onOpenMember: (memberId?: string) => void;
   onOpenDiff: (file: ChangedFile) => void;
+  onOpenGit?: (opts?: OpenGitRequest) => void;
+  gitFallback?: boolean;
   onOpenFile: (path: string) => Promise<void>;
   onPreview: (path: string) => void;
   onOpenPicture?: (path: string, name: string) => void;
@@ -87,9 +90,19 @@ type Layout = { height: number; sections: Section[]; counts: Partial<Record<Sect
 
 /** Preview counts are chosen once per opening; refreshes keep the same slots and footer. */
 export function ThreadOverview(props: OverviewProps) {
-  const { api, threadId, updatedAt, active, team, agents, plan, roots, loadFile, onOpenMember, onOpenDiff, onOpenFile, onPreview, onOpenPicture, onOpenTrace, onClose, onViewAll, onLoadingChange, persistent = false, detail, goal, goalExpanded = false } = props;
+  const { api, threadId, updatedAt, active, team, agents, plan, roots, loadFile, onOpenMember, onOpenDiff, onOpenGit, gitFallback = false, onOpenFile, onPreview, onOpenPicture, onOpenTrace, onClose, onViewAll, onLoadingChange, persistent = false, detail, goal, goalExpanded = false } = props;
   const reading = useOverviewReading(api, threadId, updatedAt, active);
   const { outputs, stats, loading, failed } = reading;
+  const [gitBranch, setGitBranch] = useState<GitBranchDiff | null>(null);
+  const needsGitFallback = gitFallback && !api.demo && Boolean(outputs && outputs.changes.files.length === 0) && typeof api.gitBranchDiff === 'function';
+  useEffect(() => {
+    if (!needsGitFallback) { setGitBranch(null); return; }
+    const ac = new AbortController();
+    api.gitBranchDiff(threadId, undefined, ac.signal)
+      .then(value => { if (!ac.signal.aborted) setGitBranch(value.files.length ? value : null); })
+      .catch(() => { if (!ac.signal.aborted) setGitBranch(null); });
+    return () => ac.abort();
+  }, [api, threadId, updatedAt, needsGitFallback]);
   const ready = Boolean(outputs || failed);
   const root = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -106,9 +119,16 @@ export function ThreadOverview(props: OverviewProps) {
   const pictures = outputs?.images ?? [];
   const gonePictures = outputs ? missingImages(outputs.images) : [];
   const changes = outputs?.changes;
+  const usingGitFallback = Boolean((!changes || changes.files.length === 0) && gitBranch?.files.length);
   const files = outputs?.files ?? [];
   const progress = plan ? planProgress(plan) : null;
-  const counts: Record<Section, number> = { agents: members.length, plan: plan?.entries.length ?? 0, changes: changes?.files.length ?? 0, images: pictures.length, files: files.length };
+  const counts: Record<Section, number> = {
+    agents: members.length,
+    plan: plan?.entries.length ?? 0,
+    changes: usingGitFallback ? gitBranch!.files.length : changes?.files.length ?? 0,
+    images: pictures.length,
+    files: files.length,
+  };
   const available = (Object.keys(counts) as Section[]).filter(id => counts[id] > 0);
   const sections = detail ? detail === 'all' ? available : [detail] : layout?.sections ?? available;
   const slots = (id: Section) => detail ? counts[id] : Math.min(limit, layout?.counts[id] ?? counts[id]);
@@ -193,11 +213,19 @@ export function ThreadOverview(props: OverviewProps) {
       summary = progress ? `${progress.completed}/${progress.total}` : '0';
       rows = <>{plan && <div className="overview-plan"><PlanList item={{ ...plan, entries: selected }} /></div>}{pad(id, selected.length)}</>;
     } else if (id === 'changes') {
-      const selected = take(id, detail ? (changes?.files ?? []).filter(file => matches(rel(file.path))) : changes?.files ?? []);
-      matched = selected.length;
-      summary = changes ? <><span>{changes.total}</span><span className="overview-dot" aria-hidden="true">·</span><Nums added={changes.added} removed={changes.removed} /></> : '0';
-      rows = <>{selected.map(file => <FileLine key={file.path} path={rel(file.path)} full={file.path} missing={file.missing} tag={file.created && !file.missing ? t('overview.created') : undefined}
-        trailing={<Nums added={file.added} removed={file.removed} />} onOpen={action(() => onOpenDiff(file))} preview={previewable(file) ? action(() => onPreview(file.path)) : undefined} />)}{pad(id, selected.length)}</>;
+      if (usingGitFallback && gitBranch) {
+        const selected = take(id, detail ? gitBranch.files.filter(file => matches(file.path)) : gitBranch.files);
+        matched = selected.length;
+        summary = <><span>{gitBranch.files.length}</span><span className="overview-dot" aria-hidden="true">·</span><Nums added={gitBranch.added} removed={gitBranch.removed} /></>;
+        rows = <>{selected.map(file => <FileLine key={file.path} path={file.path} full={file.path} tag={file.status === 'A' || file.status === '?' ? t('overview.created') : undefined}
+          trailing={<Nums added={file.added} removed={file.removed} />} onOpen={action(() => onOpenGit?.({ tab: 'branch' }))} />)}{pad(id, selected.length)}</>;
+      } else {
+        const selected = take(id, detail ? (changes?.files ?? []).filter(file => matches(rel(file.path))) : changes?.files ?? []);
+        matched = selected.length;
+        summary = changes ? <><span>{changes.total}</span><span className="overview-dot" aria-hidden="true">·</span><Nums added={changes.added} removed={changes.removed} /></> : '0';
+        rows = <>{selected.map(file => <FileLine key={file.path} path={rel(file.path)} full={file.path} missing={file.missing} tag={file.created && !file.missing ? t('overview.created') : undefined}
+          trailing={<Nums added={file.added} removed={file.removed} />} onOpen={action(() => onOpenDiff(file))} preview={previewable(file) ? action(() => onPreview(file.path)) : undefined} />)}{pad(id, selected.length)}</>;
+      }
     } else if (id === 'images') {
       const selected = take(id, detail ? pictures.filter(file => matches(rel(file.path))) : pictures);
       matched = selected.length;

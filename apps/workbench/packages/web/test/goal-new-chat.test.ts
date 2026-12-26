@@ -7,7 +7,7 @@ import { GoalConversationsList } from '../src/components/GoalConversationsList';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { registerHooks } from 'node:module';
 import { t } from '../src/i18n';
-import { joinGoalConversation } from '../src/loopx/join';
+import { canRetryCoreBinding, coreBindingNoticeMessage, joinGoalConversation, rebindGoalConversation } from '../src/loopx/join';
 import { RenameGoalDialog } from '../src/components/RenameGoalDialog';
 import { useGoalDialogs, useLoopxStatus } from '../src/loopx/use-status';
 import type { LoopxGoal, LoopxStatus } from '../src/loopx/status';
@@ -387,6 +387,35 @@ test('join accepts typed Core results only for the returned Workbench thread and
   for (coreBinding of [null, 'recorded', { ...binding, status: 'other' }, { ...binding, status: 'recorded', threadId: 'other' }]) {
     assert.equal(await read(), null);
   }
+});
+
+test('coreBindingNoticeMessage maps typed Core error reasons and rebindGoalConversation calls /api/loopx/launch/rebind', async context => {
+  assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'agent_not_registered', reason: 'agent_not_registered' }), t('loopx.newChat.notRegistered'));
+  assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'goal_not_found' }), t('loopx.newChat.reason.goalNotFound'));
+  assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'source_registry_goal_missing' }), t('loopx.newChat.reason.sourceRegistryMissing'));
+  assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'global_registry_write_denied' }), t('loopx.newChat.reason.writeDenied'));
+  assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'thread_agent_binding_conflict' }), t('loopx.newChat.reason.conflict'));
+  assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'bind_timeout' }), t('loopx.newChat.reason.timeout'));
+  assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'bind_failed' }), t('loopx.newChat.unavailable'));
+  assert.equal(canRetryCoreBinding({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'recorded' }), false);
+  assert.equal(canRetryCoreBinding({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'thread_agent_binding_conflict' }), false);
+  assert.equal(canRetryCoreBinding({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'goal_not_found' }), true);
+
+  let calledUrl = '';
+  let calledBody = '';
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calledUrl = url;
+    calledBody = String(init.body ?? '');
+    return Response.json({
+      threadId: 't1',
+      goalId: 'g',
+      coreBinding: { threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'recorded' },
+    });
+  });
+  const result = await rebindGoalConversation('tok', 't1');
+  assert.equal(calledUrl, '/api/loopx/launch/rebind');
+  assert.deepEqual(JSON.parse(calledBody), { threadId: 't1' });
+  assert.deepEqual(result, { threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'recorded' });
 });
 
 test('a directory outage pauses the editor and preserves a successful join for readback only', async context => {

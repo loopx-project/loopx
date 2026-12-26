@@ -5,6 +5,7 @@ import {
   appendEventsBatch,
   compactCompletedEvents,
   compactRowsHandler,
+  eventsAfterHandler,
   listCompletingTurns,
 } from "./chat_event_store.ts";
 import {
@@ -14,6 +15,7 @@ import {
   mutateQueuedInput,
   queuedTurns,
   recoverQueuedTurnInput,
+  reorderQueuedTurns,
   settleExpiredQueuedTurns,
   writeQueueSteering,
 } from "./chat_ingress_queue_store.ts";
@@ -34,14 +36,69 @@ import {
   retainNativeResult,
   updateTurn,
 } from "./chat_turn_store.ts";
+import {
+  acceptManagedTurn,
+  appendMessage,
+  bindManagedWorktree,
+  claimNextQueuedTurn,
+  closeSessionIfIdle,
+  createSession,
+  handoffCheck,
+  handoffCommit,
+  invalidateSessionCaches,
+  iterSessionMetadata,
+  listSessions,
+  loadSession,
+  loadUnconsumedInitialInput,
+  markInitialInputConsumed,
+  prepareManagedSessionResume,
+  preparedManagedTurnRequest,
+  publicSession,
+  readHistoryMessage,
+  readMessages,
+  recordContextUsage,
+  releaseActiveTurn,
+  reserveLoopxOutcomeRequest,
+  restoreManagedSessionIfIdle,
+  sessionCandidates,
+  sessionSnapshot,
+  updateSession,
+} from "./chat_session_store.ts";
 import { throwChatValueError } from "./chat_store_io.ts";
 
 type ChatStoreOp = (params: JsonObject) => Promise<JsonObject>;
 
 const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
+  "session.create": createSession,
+  "session.load": loadSession,
+  "session.update": updateSession,
+  "session.reserve_outcome_request": reserveLoopxOutcomeRequest,
+  "session.bind_managed_worktree": bindManagedWorktree,
+  "session.prepare_resume": prepareManagedSessionResume,
+  "session.restore_if_idle": restoreManagedSessionIfIdle,
+  "session.record_context_usage": recordContextUsage,
+  "session.release_active_turn": releaseActiveTurn,
+  "session.candidates": sessionCandidates,
+  "session.list": listSessions,
+  "session.iter_metadata": iterSessionMetadata,
+  "session.public": publicSession,
+  "session.snapshot": sessionSnapshot,
+  "session.append_message": appendMessage,
+  "session.messages": readMessages,
+  "session.read_history_message": readHistoryMessage,
+  "session.invalidate_caches": invalidateSessionCaches,
+  "session.prepared_turn_request": preparedManagedTurnRequest,
+  "session.accept_managed_turn": acceptManagedTurn,
+  "session.claim_next_queued_turn": claimNextQueuedTurn,
+  "session.close_if_idle": closeSessionIfIdle,
+  "session.handoff_check": handoffCheck,
+  "session.handoff_commit": handoffCommit,
+  "session.load_initial_input": loadUnconsumedInitialInput,
+  "session.consume_initial_input": markInitialInputConsumed,
   "queue.list": queuedTurns,
   "queue.create": createQueuedTurn,
   "queue.mutate": mutateQueuedInput,
+  "queue.reorder": reorderQueuedTurns,
   "queue.write_steering": writeQueueSteering,
   "queue.complete_recovered_terminalization": completeRecoveredTerminalization,
   "queue.recover_input": recoverQueuedTurnInput,
@@ -64,10 +121,18 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
   "event.append_batch": appendEventsBatch,
   "event.compact_completed": compactCompletedEvents,
   "event.compact_rows": compactRowsHandler,
+  "event.events_after": eventsAfterHandler,
   "event.list_completing": listCompletingTurns,
 };
 
 const OPS_WITHOUT_SESSION_ID = new Set([
+  "session.create",
+  "session.bind_managed_worktree",
+  "session.handoff_check",
+  "session.candidates",
+  "session.list",
+  "session.iter_metadata",
+  "session.public",
   "event.compact_completed",
   "event.compact_rows",
   "event.list_completing",
@@ -75,6 +140,9 @@ const OPS_WITHOUT_SESSION_ID = new Set([
 ]);
 
 const OPS_WITH_TURN_ID = new Set([
+  "session.reserve_outcome_request",
+  "session.release_active_turn",
+  "session.consume_initial_input",
   "queue.mutate",
   "queue.complete_recovered_terminalization",
   "queue.fail_unrecoverable",
@@ -87,6 +155,7 @@ const OPS_WITH_TURN_ID = new Set([
   "turn.complete_attached",
   "event.append_completed_response",
   "event.append_batch",
+  "event.events_after",
 ]);
 
 export async function transactChatStore(rawParams: JsonObject): Promise<JsonObject> {
