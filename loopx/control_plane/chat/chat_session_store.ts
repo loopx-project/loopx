@@ -996,69 +996,97 @@ export async function updateAsyncSubagentCallback(params: JsonObject): Promise<J
       ? null
       : opaqueId(params.add_settled_turn_id, "add_settled_turn_id");
 
-  return await withChatLocks(paths, [sPath], async () => {
-    const parsed = await loadSessionParsed(sPath, paths);
-    if (parsed === null) throwChatKeyError("chat session was not found");
-    const payload = parsed.value;
-    if (!isRecord(payload.async_subagent)) {
-      throwChatValueError("session is not an async subagent session");
-    }
-    const currentMeta = payload.async_subagent;
-    const currentState =
-      typeof currentMeta.callback_state === "string" ? currentMeta.callback_state : "pending";
-    const currentRevision =
-      typeof currentMeta.callback_revision === "number" &&
-      Number.isSafeInteger(currentMeta.callback_revision) &&
-      currentMeta.callback_revision >= 0
-        ? currentMeta.callback_revision
-        : 0;
-    if (expectedStates !== null && !expectedStates.has(currentState)) {
-      throwChatConflictError(`async_subagent callback_state changed (${currentState})`);
-    }
-    if (expectedRevision !== null && currentRevision !== expectedRevision) {
-      throwChatConflictError(`async_subagent callback_revision changed (${currentRevision})`);
-    }
-    const nextState =
-      typeof rawChanges.callback_state === "string" ? rawChanges.callback_state : currentState;
-    if (
-      (currentState === "delivered" || currentState === "skipped") &&
-      nextState !== currentState
-    ) {
-      throwChatConflictError(
-        `async_subagent callback_state cannot transition from ${currentState} to ${nextState}`,
-      );
-    }
-    const existingSettled = Array.isArray(currentMeta.settled_callback_turn_ids)
-      ? currentMeta.settled_callback_turn_ids.filter((v): v is string => typeof v === "string")
-      : [];
-    const nextSettled = [...existingSettled];
-    if (addSettledTurnId !== null && !nextSettled.includes(addSettledTurnId)) {
-      nextSettled.push(addSettledTurnId);
-    }
-    const boundedSettled =
-      nextSettled.length > ASYNC_SUBAGENT_MAX_SETTLED_TURNS
-        ? nextSettled.slice(nextSettled.length - ASYNC_SUBAGENT_MAX_SETTLED_TURNS)
-        : nextSettled;
-    const merged: JsonObject = {
-      ...currentMeta,
-      ...rawChanges,
-      callback_revision: currentRevision + 1,
-      settled_callback_turn_ids: boundedSettled,
-    };
-    const validated = validateAsyncSubagentOrThrow(merged);
-    payload.async_subagent = validated;
-    payload.updated_at = utcNowIso();
-    await atomicWriteChatJson(sPath, payload, {
-      preserveMode: true,
-      numbers: parsed.numbers,
-      paths,
-    });
-    const out: JsonObject = { session: payload };
-    return {
-      ...out,
-      source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
-    };
-  });
+  const heldLocks = parseHeldLocks(params.held_locks);
+  return await withChatLocks(
+    paths,
+    [sPath],
+    async () => {
+      const parsed = await loadSessionParsed(sPath, paths);
+      if (parsed === null) throwChatKeyError("chat session was not found");
+      const payload = parsed.value;
+      if (!isRecord(payload.async_subagent)) {
+        throwChatValueError("session is not an async subagent session");
+      }
+      const currentMeta = payload.async_subagent;
+      const currentState =
+        typeof currentMeta.callback_state === "string" ? currentMeta.callback_state : "pending";
+      const currentRevision =
+        typeof currentMeta.callback_revision === "number" &&
+        Number.isSafeInteger(currentMeta.callback_revision) &&
+        currentMeta.callback_revision >= 0
+          ? currentMeta.callback_revision
+          : 0;
+      if (expectedStates !== null && !expectedStates.has(currentState)) {
+        throwChatConflictError(`async_subagent callback_state changed (${currentState})`);
+      }
+      if (expectedRevision !== null && currentRevision !== expectedRevision) {
+        throwChatConflictError(`async_subagent callback_revision changed (${currentRevision})`);
+      }
+      const nextState =
+        typeof rawChanges.callback_state === "string" ? rawChanges.callback_state : currentState;
+      if (
+        (currentState === "delivered" || currentState === "skipped") &&
+        nextState !== currentState
+      ) {
+        throwChatConflictError(
+          `async_subagent callback_state cannot transition from ${currentState} to ${nextState}`,
+        );
+      }
+      const existingSettled = Array.isArray(currentMeta.settled_callback_turn_ids)
+        ? currentMeta.settled_callback_turn_ids.filter((v): v is string => typeof v === "string")
+        : [];
+      const nextSettled = [...existingSettled];
+      if (addSettledTurnId !== null && !nextSettled.includes(addSettledTurnId)) {
+        nextSettled.push(addSettledTurnId);
+      }
+      let nextWatermark: string | null =
+        typeof currentMeta.settled_callback_watermark === "string"
+          ? currentMeta.settled_callback_watermark
+          : null;
+      if (nextSettled.length > ASYNC_SUBAGENT_MAX_SETTLED_TURNS) {
+        const overflow = nextSettled.splice(0, nextSettled.length - ASYNC_SUBAGENT_MAX_SETTLED_TURNS);
+        for (const evictedId of overflow) {
+          const evictedParsed = await loadTurnFromPath(turnPath(paths, sessionId, evictedId), paths);
+          if (evictedParsed === null) continue;
+          const evictedTurn = evictedParsed.value;
+          const evictedTs = String(
+            evictedTurn.completed_at ?? evictedTurn.last_activity_at ?? evictedTurn.created_at ?? "",
+          );
+          if (nextWatermark === null) {
+            nextWatermark = `${evictedTs}|${evictedId}`;
+          } else {
+            const sepIdx = nextWatermark.lastIndexOf("|");
+            const wmTs = sepIdx >= 0 ? nextWatermark.slice(0, sepIdx) : "";
+            const wmId = sepIdx >= 0 ? nextWatermark.slice(sepIdx + 1) : nextWatermark;
+            if (evictedTs > wmTs || (evictedTs === wmTs && evictedId > wmId)) {
+              nextWatermark = `${evictedTs}|${evictedId}`;
+            }
+          }
+        }
+      }
+      const merged: JsonObject = {
+        ...currentMeta,
+        ...rawChanges,
+        callback_revision: currentRevision + 1,
+        settled_callback_turn_ids: nextSettled,
+        ...(nextWatermark !== null ? { settled_callback_watermark: nextWatermark } : {}),
+      };
+      const validated = validateAsyncSubagentOrThrow(merged);
+      payload.async_subagent = validated;
+      payload.updated_at = utcNowIso();
+      await atomicWriteChatJson(sPath, payload, {
+        preserveMode: true,
+        numbers: parsed.numbers,
+        paths,
+      });
+      const out: JsonObject = { session: payload };
+      return {
+        ...out,
+        source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
+      };
+    },
+    { heldLocks },
+  );
 }
 
 export async function loadSession(params: JsonObject): Promise<JsonObject> {

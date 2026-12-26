@@ -617,6 +617,124 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
         meta_after_t2 = (store.load_session("multi-turn-child-1") or {})["async_subagent"]
         assert set(meta_after_t2["settled_callback_turn_ids"]) == {t1["turn_id"], t2["turn_id"]}
 
+        # P1 #4: owner token (ws=None) for a parent with NO resolvable workspace fails closed with 403.
+        no_ws_parent = store.create_session(
+            goal_id="goal-unregistered-no-ws",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="no-ws-thread",
+            channel_id="goal.goal-unregistered-no-ws",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+        )
+        no_ws_owner_token = issue_subagent_capability_token(
+            store_root=store.root,
+            parent_session_id=no_ws_parent["session_id"],
+            goal_id=None,
+            workspace_root=None,
+            scope="owner",
+        )
+        st_no_ws, body_no_ws = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{no_ws_parent['session_id']}/subagents",
+            body={"role": "No WS", "prompt": "SLOW_CHILD"},
+            headers={SUBAGENT_TOKEN_HEADER: no_ws_owner_token},
+        )
+        assert st_no_ws == 403
+        assert body_no_ws["error_code"] == "workspace_authorization_unavailable"
+
+        # P2 #1: atomic .async-subagent-secret publish leaves no leftover .tmp files.
+        assert list(store.root.glob(f"{SUBAGENT_SECRET_FILENAME}.*.tmp")) == []
+
+        # P1 #1: >4,000-char response containing NUL byte sanitizes, persists, and delivers cleanly.
+        huge_child = store.create_async_subagent_session(
+            session_id="huge-summary-child",
+            goal_id="goal-demo",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="huge-thread",
+            channel_id="subagent.huge-summary-child",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+            async_subagent={
+                "schema_version": "loopx_async_subagent_meta_v0",
+                "parent_session_id": parent_id,
+                "parent_turn_id": None,
+                "role": "Verbose Child",
+                "depth": 1,
+                "callback_mode": "auto_wake",
+                "callback_state": "pending",
+                "callback_reason": None,
+                "callback_turn_id": None,
+                "delivered_at": None,
+                "workspace_path": str(tmp_path),
+            },
+        )
+        huge_turn, _ = store.create_queued_turn(
+            huge_child["session_id"],
+            client_turn_id="huge-t1",
+            message="write essay",
+            origin="subagent_spawn",
+        )
+        store.update_turn(
+            huge_child["session_id"],
+            huge_turn["turn_id"],
+            expected_statuses={"queued"},
+            status="completing",
+            response={"message": ("A" * 2500) + "\x00" + ("B" * 2500)},
+        )
+        store.finalize_managed_turn_completion(huge_child["session_id"], huge_turn["turn_id"])
+        huge_plan = settle_async_subagent_callback(controller, "huge-summary-child", huge_turn["turn_id"])
+        assert huge_plan is not None and huge_plan["action"] == "deliver"
+        huge_meta = (store.load_session("huge-summary-child") or {})["async_subagent"]
+        assert huge_meta["callback_state"] == "delivered"
+        assert "\x00" not in huge_meta["callback_summary"]
+        assert len(huge_meta["callback_summary"]) <= 4000
+
+        # P2 #3: >64 settled turns advance watermark and do NOT churn on recovery.
+        churn_child = store.create_async_subagent_session(
+            session_id="churn-child-1",
+            goal_id="goal-demo",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="churn-thread",
+            channel_id="subagent.churn-child-1",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+            async_subagent={
+                "schema_version": "loopx_async_subagent_meta_v0",
+                "parent_session_id": parent_id,
+                "parent_turn_id": None,
+                "role": "High Turn Child",
+                "depth": 1,
+                "callback_mode": "auto_wake",
+                "callback_state": "pending",
+                "callback_reason": None,
+                "callback_turn_id": None,
+                "delivered_at": None,
+                "workspace_path": str(tmp_path),
+            },
+        )
+        for i in range(66):
+            ti, _ = store.create_queued_turn(
+                churn_child["session_id"],
+                client_turn_id=f"churn-t-{i:03d}",
+                message=f"step {i}",
+                origin="subagent_spawn",
+            )
+            store.update_turn(
+                churn_child["session_id"],
+                ti["turn_id"],
+                expected_statuses={"queued"},
+                status="completing",
+                response={"message": f"done {i}"},
+            )
+            store.finalize_managed_turn_completion(churn_child["session_id"], ti["turn_id"])
+            res_i = settle_async_subagent_callback(controller, "churn-child-1", ti["turn_id"])
+            assert res_i is not None and res_i["action"] == "deliver"
+        churn_meta = (store.load_session("churn-child-1") or {})["async_subagent"]
+        assert len(churn_meta["settled_callback_turn_ids"]) == 64
+        assert isinstance(churn_meta.get("settled_callback_watermark"), str)
+        assert recover_pending_async_subagent_callbacks(controller) == 0
+
         # CLI loopback guard rejects non-loopback URLs, paths, queries, fragments, @, and redirects.
         with pytest.raises(ValueError, match="loopback"):
             _validated_loopback_base_url("https://example.com")
@@ -879,6 +997,71 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         assert "LOOPX_HUB_TOKEN" not in unk_env
         assert "LOOPX_WORKBENCH_SECRET" not in unk_env
         assert "LOOPX_SESSION_TOKEN" not in unk_env
+
+    # P1 #3: fresh open_session pre-allocates session_id and injects LOOPX_SUBAGENT_TOKEN on first launch.
+    from loopx.hosts.oar_client import _client_environment as _oar_client_env
+
+    stripped_env = _oar_client_env({"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "stale-host-token"})
+    assert "LOOPX_SUBAGENT_TOKEN" not in stripped_env
+
+    monkeypatch.setattr(
+        controller,
+        "capabilities",
+        lambda: [
+            {
+                "agent_id": "agy-cli",
+                "adapter_kind": "oar_runtime",
+                "source": "builtin_oar",
+                "available": True,
+                "managed_unrestricted_available": True,
+                "read_only_enforced": False,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        _session_open_mod,
+        "prepare_managed_session_route",
+        lambda _ctrl, *, goal_id, executor, workspace, managed_agent_id, channel_id, **_kw: {
+            "goal_id": goal_id,
+            "agent_id": executor,
+            "managed_agent_id": managed_agent_id,
+            "managed_workspace_path": str(workspace.resolve()),
+            "goal_instance_id": "gi-fresh-1",
+            "channel_id": channel_id,
+            "session_mode": CHAT_SESSION_MODE_MANAGED,
+        },
+    )
+    opened, resumed = controller.open_session(
+        goal_id="goal-demo",
+        agent_id="agy-cli",
+        work_dir=tmp_path,
+        objective="Fresh launch check",
+        mode="new",
+        channel_id="agent.fresh-parent",
+        managed_agent_id="fresh-parent",
+    )
+    assert resumed is False
+    fresh_env = captured_oar_calls[-1]["client_environment"]
+    assert fresh_env["LOOPX_PARENT_SESSION_ID"] == opened["session_id"]
+    fresh_cap = verify_subagent_capability_token(
+        store_root=store.root,
+        token=fresh_env["LOOPX_SUBAGENT_TOKEN"],
+        expected_parent_session_id=opened["session_id"],
+    )
+    assert fresh_cap.scope == "session"
+    assert fresh_cap.workspace_root == tmp_path.resolve()
+
+    # P2 #4: repr(OarChatAdapter) must never leak client_environment secrets.
+    adapter_instance = OarChatAdapter(
+        runtime_id="agy-cli",
+        display_name="AGY",
+        work_dir=tmp_path,
+        session_id="s-repr",
+        client_environment={"LOOPX_SUBAGENT_TOKEN": "top-secret-repr-token"},
+    )
+    rendered = repr(adapter_instance)
+    assert "top-secret-repr-token" not in rendered
+    assert "LOOPX_SUBAGENT_TOKEN" not in rendered
     controller.close()
 
     # P1-2 (read-only parent cannot escalate), P1-4 (no scripted), P1-5 (concurrency cap), P1-6 (invalid ID -> 400)

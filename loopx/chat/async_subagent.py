@@ -90,18 +90,38 @@ def _load_or_create_subagent_secret(store_root: Path) -> bytes:
     secret_path = root / SUBAGENT_SECRET_FILENAME
     with _SECRET_FILE_LOCK:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            fd = os.open(secret_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        except FileExistsError:
-            pass
-        else:
+        if not secret_path.exists() and not secret_path.is_symlink():
             secret_hex = secrets.token_hex(32)
+            tmp_path = root / f"{SUBAGENT_SECRET_FILENAME}.{secrets.token_hex(8)}.tmp"
+            tmp_fd = os.open(
+                tmp_path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
             try:
-                os.write(fd, f"{secret_hex}\n".encode("ascii"))
-                os.fsync(fd)
+                try:
+                    os.write(tmp_fd, f"{secret_hex}\n".encode("ascii"))
+                    os.fsync(tmp_fd)
+                finally:
+                    os.close(tmp_fd)
+                try:
+                    os.link(tmp_path, secret_path)
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        dir_fd = os.open(root, os.O_RDONLY)
+                        try:
+                            os.fsync(dir_fd)
+                        finally:
+                            os.close(dir_fd)
+                    except OSError:
+                        pass
             finally:
-                os.close(fd)
-            return bytes.fromhex(secret_hex)
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         try:
             fd = os.open(secret_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except OSError as exc:
@@ -551,10 +571,28 @@ def _terminal_turns_for_session(store: Any, session: Mapping[str, Any]) -> list[
     return [turn for _, turn in found]
 
 
-def _turn_is_already_settled(meta: Mapping[str, Any], turn_id: str) -> bool:
+def _turn_sort_key(turn: Mapping[str, Any] | None, turn_id: str) -> tuple[str, str]:
+    if not isinstance(turn, Mapping):
+        return ("", turn_id)
+    ts = str(turn.get("completed_at") or turn.get("last_activity_at") or turn.get("created_at") or "")
+    return (ts, turn_id)
+
+
+def _turn_is_already_settled(
+    meta: Mapping[str, Any],
+    turn_id: str,
+    turn: Mapping[str, Any] | None = None,
+) -> bool:
     raw_settled = meta.get("settled_callback_turn_ids")
+    if isinstance(raw_settled, list) and turn_id in raw_settled:
+        return True
+    watermark = meta.get("settled_callback_watermark")
+    if isinstance(watermark, str) and "|" in watermark:
+        wm_ts, wm_id = watermark.rsplit("|", 1)
+        if _turn_sort_key(turn, turn_id) <= (wm_ts, wm_id):
+            return True
     if isinstance(raw_settled, list):
-        return turn_id in raw_settled
+        return False
     return meta.get("callback_state") in {"delivered", "skipped"}
 
 
@@ -565,7 +603,7 @@ def _unsettled_terminal_turns(store: Any, session: Mapping[str, Any]) -> list[di
     return [
         turn
         for turn in _terminal_turns_for_session(store, session)
-        if (tid := str(turn.get("turn_id") or "")) and not _turn_is_already_settled(meta, tid)
+        if (tid := str(turn.get("turn_id") or "")) and not _turn_is_already_settled(meta, tid, turn)
     ]
 
 
@@ -639,17 +677,57 @@ def _parent_status_for_callback(store: Any, parent: Mapping[str, Any] | None) ->
     return "idle"
 
 
+def _resolve_explicit_session_workspace(controller: Any, parent: Mapping[str, Any]) -> Path | None:
+    """Resolve an explicit parent workspace without ever falling back to Path.cwd()."""
+    for candidate in (
+        parent.get("managed_workspace_path"),
+        (parent.get("async_subagent") or {}).get("workspace_path")
+        if is_async_subagent_session(parent)
+        else None,
+        (parent.get("project_context") or {}).get("workspace_path")
+        if isinstance(parent.get("project_context"), Mapping)
+        else None,
+        parent.get("cwd"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return Path(candidate.strip()).expanduser().resolve()
+
+    from .session_open import session_context
+
+    registry_path = getattr(controller, "registry_path", None)
+    if parent.get("goal_id") and registry_path is not None and Path(registry_path).is_file():
+        def _goal_context(goal_id: str) -> dict[str, object]:
+            from .server import _goal_public_context, _load_registry_and_goal
+
+            return _goal_public_context(*_load_registry_and_goal(Path(registry_path), goal_id))
+
+        try:
+            ctx = session_context(controller, dict(parent), _goal_context)
+            project = ctx.get("project")
+            if isinstance(project, Path):
+                return project.expanduser().resolve()
+            if isinstance(project, str) and project.strip():
+                return Path(project.strip()).expanduser().resolve()
+        except Exception:  # noqa: BLE001 - fail closed below when goal workspace cannot be resolved.
+            return None
+    return None
+
+
 def _resolve_authorized_workspace_root(
     controller: Any,
     parent: Mapping[str, Any],
     capability: SubagentCapability,
 ) -> Path:
-    if capability.scope == "session" and capability.workspace_root is not None:
-        return capability.workspace_root.expanduser().resolve()
     if capability.workspace_root is not None:
         return capability.workspace_root.expanduser().resolve()
-    parent_cwd, _ = _resolve_parent_wake_context(controller, parent)
-    return parent_cwd.expanduser().resolve()
+    explicit = _resolve_explicit_session_workspace(controller, parent)
+    if explicit is None:
+        raise AsyncSubagentError(
+            "Cannot authorize workspace root for parent session.",
+            status_code=403,
+            error_code="workspace_authorization_unavailable",
+        )
+    return explicit
 
 
 def _validate_contained_workspace(raw_workspace: str | None, auth_root: Path) -> Path:
@@ -901,7 +979,7 @@ def settle_async_subagent_callback(
                 return None
             parent = store.load_session(parent_session_id)
             parent_status = _parent_status_for_callback(store, parent)
-            turn_already_settled = _turn_is_already_settled(meta, child_turn_id)
+            turn_already_settled = _turn_is_already_settled(meta, child_turn_id, turn)
             summary = _extract_turn_summary(store, child_session_id, turn, meta=meta)
             model = child.get("agent_model_id") or child.get("requested_agent_model_id")
             plan = effect_runtime_result(
@@ -943,8 +1021,10 @@ def settle_async_subagent_callback(
                 settled_terminal = True
                 return plan
             if action == "deliver":
+                sanitized_summary = str(plan.get("callback_summary") or "")
                 has_matching_summary = (
                     isinstance(meta.get("callback_summary"), str)
+                    and meta.get("callback_summary") == sanitized_summary
                     and meta.get("callback_summary_turn_id") == child_turn_id
                 )
                 if not has_matching_summary:
@@ -954,7 +1034,7 @@ def settle_async_subagent_callback(
                             child_session_id,
                             expected_callback_state=current_state,
                             expected_callback_revision=current_revision,
-                            callback_summary=summary,
+                            callback_summary=sanitized_summary,
                             callback_summary_turn_id=child_turn_id,
                         )
                     except ChatSessionConflictError:
@@ -979,7 +1059,7 @@ def settle_async_subagent_callback(
                         callback_state="delivered",
                         callback_turn_id=str(callback_turn["turn_id"]),
                         delivered_at=utc_now(),
-                        callback_summary=summary,
+                        callback_summary=sanitized_summary,
                         callback_summary_turn_id=child_turn_id,
                     )
                 except ChatSessionConflictError:

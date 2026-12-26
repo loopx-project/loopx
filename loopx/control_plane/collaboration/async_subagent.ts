@@ -94,6 +94,7 @@ export const ASYNC_SUBAGENT_META_ALLOWED_KEYS = [
   "callback_summary_turn_id",
   "callback_revision",
   "settled_callback_turn_ids",
+  "settled_callback_watermark",
 ] as const;
 
 export const ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEYS = [
@@ -241,6 +242,7 @@ export interface AsyncSubagentMeta {
   callback_summary_turn_id?: string | null;
   callback_revision?: number;
   settled_callback_turn_ids?: string[];
+  settled_callback_watermark?: string | null;
 }
 
 export function validateAsyncSubagentMeta(raw: unknown): AsyncSubagentMeta {
@@ -422,6 +424,31 @@ export function validateAsyncSubagentMeta(raw: unknown): AsyncSubagentMeta {
       }
     }
     out.settled_callback_turn_ids = settled;
+  }
+  if (obj.settled_callback_watermark !== undefined) {
+    if (obj.settled_callback_watermark === null) {
+      out.settled_callback_watermark = null;
+    } else if (
+      typeof obj.settled_callback_watermark === "string" &&
+      obj.settled_callback_watermark.length <= 256 &&
+      !CONTROL_CHAR_RE.test(obj.settled_callback_watermark) &&
+      obj.settled_callback_watermark.includes("|")
+    ) {
+      const sepIdx = obj.settled_callback_watermark.lastIndexOf("|");
+      const wmTurnId = obj.settled_callback_watermark.slice(sepIdx + 1);
+      if (!OPAQUE_ID_RE.test(wmTurnId)) {
+        throw new EffectRuntimeRequestError(
+          "async_subagent.settled_callback_watermark has an invalid turn id",
+          "invalid_request",
+        );
+      }
+      out.settled_callback_watermark = obj.settled_callback_watermark;
+    } else {
+      throw new EffectRuntimeRequestError(
+        "async_subagent.settled_callback_watermark must be '<timestamp>|<turn_id>' or null",
+        "invalid_request",
+      );
+    }
   }
   return out;
 }
@@ -636,6 +663,7 @@ export type AsyncSubagentCallbackPlan =
       callback_id: string;
       client_ingress_id: string;
       delivery_mode: "enqueue" | "start_immediately";
+      callback_summary: string;
       message: string;
     };
 
@@ -729,6 +757,7 @@ export function evaluateAsyncSubagentCallbackPlan(params: JsonObject): AsyncSuba
     callback_id: callbackId,
     client_ingress_id: callbackId,
     delivery_mode: parentStatus === "busy" ? "enqueue" : "start_immediately",
+    callback_summary: summary,
     message,
   };
 }

@@ -324,7 +324,7 @@ class OarChatAdapter:
     hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
-    client_environment: Mapping[str, str] | None = None
+    client_environment: Mapping[str, str] | None = field(default=None, repr=False)
     # A requested resume id alone does not attest the native thread on a new connection.
     confirmed_native_id: str | None = field(default=None, init=False, repr=False)
     _oar_session_key: str | None = field(default=None, init=False, repr=False)

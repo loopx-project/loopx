@@ -25,6 +25,7 @@ from hashlib import sha256
 from pathlib import Path
 import os
 import threading
+import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from ..attached_session import (
@@ -1212,7 +1213,10 @@ class ChatSessionLifecycleMixin:
                 if initial_checkout:
                     session_id, adapter_dir, registration, branch_source = initial_checkout
                     initial_worktree = (adapter_dir, registration, branch_source)
+            if session_id is None:
+                session_id = uuid.uuid4().hex
             adapter = launch.open(self,
+                session_id=session_id,
                 work_dir=adapter_dir,
                 goal_id=agent_goal_id or goal_id,
                 objective=objective,

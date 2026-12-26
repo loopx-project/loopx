@@ -250,6 +250,8 @@ export class LoopxService implements LoopxHooks {
 
   get runtimeRoot(): string | undefined { return this.cli.runtimeRoot; }
 
+  get registryPath(): string | undefined { return this.cli.registry; }
+
   // Only requests overlapping a rename need a fence. Never cache directory
   // data or let one Goal's rename discard updates to other Goals.
   private readonly pendingTitleReads = new Set<Set<string>>();

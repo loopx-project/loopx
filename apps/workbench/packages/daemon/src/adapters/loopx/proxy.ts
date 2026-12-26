@@ -1,7 +1,8 @@
 import { createHash, createHmac } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
-import { isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import { isWithinWorkdirs } from '../../workdirs.js';
 
 /**
@@ -123,14 +124,26 @@ function b64urlEncode(data: Buffer): string {
   return data.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 
-/** Sign a short-lived owner capability token bound to one parent session using Core's 0600 runtime secret. */
-function signOwnerSubagentToken(parentSessionId: string, options?: ProxyToCoreOptions): string | null {
-  const runtimeRoot = (
-    options?.runtimeRoot
-    ?? process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT
+/** Resolve Core's runtime root consistently with Core and LoopXService, never falling back when explicitly supplied. */
+function resolveSubagentRuntimeRoot(options?: ProxyToCoreOptions): string {
+  if (options?.runtimeRoot !== undefined) {
+    return options.runtimeRoot.trim();
+  }
+  const envRoot = (
+    process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT
     ?? process.env.LOOCHAT_LOOPX_RUNTIME_ROOT
+    ?? process.env.LOOPX_RUNTIME_ROOT
     ?? ''
   ).trim();
+  if (envRoot) return envRoot;
+  const registry = (options?.registryPath ?? process.env.LOOPX_REGISTRY ?? '').trim();
+  if (registry) return dirname(registry);
+  return join(homedir(), '.loopx');
+}
+
+/** Sign a short-lived owner capability token bound to one parent session using Core's 0600 runtime secret. */
+function signOwnerSubagentToken(parentSessionId: string, options?: ProxyToCoreOptions): string | null {
+  const runtimeRoot = resolveSubagentRuntimeRoot(options);
   if (!runtimeRoot) return null;
   const secretPath = join(runtimeRoot, 'chat', SUBAGENT_SECRET_FILENAME);
   let fd: number;
@@ -167,6 +180,8 @@ export interface ProxyToCoreOptions {
   allowedWorkdirs?: readonly string[];
   /** Shared LoopX runtime root used to sign short-lived owner subagent capability tokens. */
   runtimeRoot?: string;
+  /** Optional LoopX registry path used to derive the runtime root when unset. */
+  registryPath?: string;
   onDirectory?: (payload: unknown) => void;
   onGoalTitle?: (goalId: string, title: string) => void;
   observeGoalTitles?: (res: ServerResponse) => (titles: Map<string, string>) => void;

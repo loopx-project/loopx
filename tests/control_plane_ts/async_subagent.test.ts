@@ -19,6 +19,7 @@ import {
   projectPublicAsyncSubagentMeta,
   validateAsyncSubagentMeta,
 } from "../../loopx/control_plane/collaboration/async_subagent.ts";
+import { isStrippedOarSecretKey } from "../../loopx/control_plane/oar/runtime_loader.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 
@@ -371,12 +372,34 @@ test("validateAsyncSubagentMeta enforces closed schema and multi-turn callback p
     role: "Checker",
     agent_id: "codex",
     child_status: "completed",
-    child_summary: "turn 2 ok",
+    child_summary: `${"Z".repeat(5_000)}\x00tail`,
     parent_status: "idle",
     existing_callback_state: "delivered",
     turn_already_settled: false,
   });
   assert.equal(nextTurn.action, "deliver");
+  if (nextTurn.action === "deliver") {
+    assert.ok(!nextTurn.callback_summary.includes("\x00"));
+    assert.ok(nextTurn.callback_summary.length <= ASYNC_SUBAGENT_MAX_MESSAGE_CHARS);
+  }
+  assert.equal(isStrippedOarSecretKey("LOOPX_SUBAGENT_TOKEN"), true);
+
+  assert.throws(
+    () =>
+      validateAsyncSubagentMeta({
+        ...valid,
+        settled_callback_watermark: "no-separator",
+      }),
+    /settled_callback_watermark/,
+  );
+  assert.equal(
+    "settled_callback_watermark" in
+      (projectPublicAsyncSubagentMeta({
+        ...valid,
+        settled_callback_watermark: "2026-12-26T00:00:00Z|turn-1",
+      }) as JsonObject),
+    false,
+  );
 
   const dupTurn = evaluateAsyncSubagentCallbackPlan({
     child_session_id: "child-1",
@@ -523,6 +546,48 @@ test("chat store isolates async_subagent creation, strips public projection, and
         }),
       /cannot transition/,
     );
+
+    // P2 #3: >64 settled turns advance settled_callback_watermark monotonically.
+    let currentRev = 1;
+    for (let i = 2; i <= 66; i++) {
+      const turnId = `turn-${String(i).padStart(3, "0")}`;
+      const res = await transactChatStore({
+        op: "queue.create",
+        runtime_root: root,
+        session_id: "child-ok",
+        client_turn_id: `ct-${turnId}`,
+        message: `msg ${i}`,
+        origin: "subagent_spawn",
+      });
+      const realTurnId = (res.turn as JsonObject).turn_id as string;
+      await transactChatStore({
+        op: "turn.update",
+        runtime_root: root,
+        session_id: "child-ok",
+        turn_id: realTurnId,
+        expected_statuses: ["queued"],
+        changes: {
+          status: "completed",
+          completed_at: `2026-12-26T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+        },
+      });
+      const upd = await transactChatStore({
+        op: "session.update_async_subagent_callback",
+        runtime_root: root,
+        session_id: "child-ok",
+        expected_callback_state: "delivered",
+        expected_callback_revision: currentRev,
+        add_settled_turn_id: realTurnId,
+        changes: {},
+      });
+      currentRev = ((upd.session as JsonObject).async_subagent as JsonObject).callback_revision as number;
+    }
+    const afterLoad = (await transactChatStore({ op: "session.load", runtime_root: root, session_id: "child-ok" }))
+      .session as JsonObject;
+    const afterMeta = afterLoad.async_subagent as JsonObject;
+    assert.equal((afterMeta.settled_callback_turn_ids as string[]).length, 64);
+    assert.equal(typeof afterMeta.settled_callback_watermark, "string");
+    assert.ok((afterMeta.settled_callback_watermark as string).includes("|"));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

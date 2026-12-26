@@ -417,4 +417,53 @@ test('async subagent reads forward openly while spawn and cancel require local o
     assert.equal(decoded.sid, 'p1');
     assert.ok(decoded.exp > decoded.iat && decoded.exp - decoded.iat <= 60);
   }
+
+  // P1 #2: fallback chain resolves LOOPX_RUNTIME_ROOT, registryPath dirname, and HOME/.loopx when options.runtimeRoot is unset.
+  activeRuntimeRoot = undefined;
+  const savedWb = process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT;
+  const savedLegacy = process.env.LOOCHAT_LOOPX_RUNTIME_ROOT;
+  const savedRt = process.env.LOOPX_RUNTIME_ROOT;
+  const savedReg = process.env.LOOPX_REGISTRY;
+  const savedHome = process.env.HOME;
+  delete process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT;
+  delete process.env.LOOCHAT_LOOPX_RUNTIME_ROOT;
+  delete process.env.LOOPX_RUNTIME_ROOT;
+  delete process.env.LOOPX_REGISTRY;
+  const fakeHome = mkdtempSync(join(tmpdir(), 'lx-subagent-home-'));
+  const homeSecretDir = join(fakeHome, '.loopx', 'chat');
+  mkdirSync(homeSecretDir, { recursive: true, mode: 0o700 });
+  const homeSecretPath = join(homeSecretDir, '.async-subagent-secret');
+  writeFileSync(homeSecretPath, `${secretHex}\n`, { mode: 0o600 });
+  chmodSync(homeSecretPath, 0o600);
+  try {
+    process.env.LOOPX_RUNTIME_ROOT = runtimeDir;
+    assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })).status, 200);
+    delete process.env.LOOPX_RUNTIME_ROOT;
+
+    process.env.LOOPX_REGISTRY = join(runtimeDir, 'registry.global.json');
+    assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })).status, 200);
+    delete process.env.LOOPX_REGISTRY;
+
+    process.env.HOME = fakeHome;
+    assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })).status, 200);
+  } finally {
+    if (savedWb === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT; else process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT = savedWb;
+    if (savedLegacy === undefined) delete process.env.LOOCHAT_LOOPX_RUNTIME_ROOT; else process.env.LOOCHAT_LOOPX_RUNTIME_ROOT = savedLegacy;
+    if (savedRt === undefined) delete process.env.LOOPX_RUNTIME_ROOT; else process.env.LOOPX_RUNTIME_ROOT = savedRt;
+    if (savedReg === undefined) delete process.env.LOOPX_REGISTRY; else process.env.LOOPX_REGISTRY = savedReg;
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
 });
