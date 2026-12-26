@@ -1081,6 +1081,14 @@ test("collaboration brief input digests must be bare", () => {
     () => normalizeCollaborationBrief(brief(`sha256:${hex}`)),
     /input\.sha256 must be a SHA256 digest/,
   );
+  assert.throws(
+    () =>
+      normalizeCollaborationBrief({
+        ...brief(hex),
+        inputs: ["notes/a.md"],
+      }),
+    /brief\.inputs\[0\] must be an object/,
+  );
 });
 
 test("drain cursor keeps its envelope and its unbound option", () => {
