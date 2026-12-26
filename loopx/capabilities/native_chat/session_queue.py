@@ -11,6 +11,7 @@ from typing import Any, Literal
 import threading
 
 from ...chat.store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES, scheduled_task_completion_request
+from ...control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
 
 STEWARD_MAX_CONCURRENT_LANES_DEFAULT = 12
 STEWARD_FAST_LANE_RESERVED_DEFAULT = 4
@@ -421,6 +422,7 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
     from .codex_context import cold_writer_busy
 
     claims = controller.queue_claims
+    read_backoff = 0.0
     with controller.turn_release_wakeup(wakeup):
         while not controller.closed.is_set():
             # Register and clear before reading durable state. A signal
@@ -543,12 +545,20 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
             # opening the original steward needs its nonblocking read fence.
             # A concurrent enqueue is covered by the wakeup check below.
             claim_work = getattr(controller.store, "has_queued_claim_work", None)
-            has_queued = (
-                bool(claim_work(session_id))
-                if callable(claim_work)
-                else bool(controller.store.queued_turns(session_id))
-            )
-            if turn is not None or has_queued:
+            try:
+                has_work = turn is not None or (
+                    claim_work(session_id) if callable(claim_work) else controller.store.queued_turns(session_id)
+                )
+            except EffectRuntimeResponseAmbiguous:
+                # Only queue.list is observational. Keep the wake and recheck
+                # ownership from the top, never replay a claim or dispatch.
+                if not read_backoff:
+                    logging.getLogger(__name__).warning("Queue read unconfirmed, rechecking the original Session")
+                read_backoff = min(4.0, read_backoff * 2) if read_backoff else 0.25
+                wakeup.wait(timeout=read_backoff)
+                continue
+            read_backoff = 0.0
+            if has_work:
                 # Even a recovered reservation must wait for the old writer.
                 if claims and cold_writer_busy(controller, refreshed):
                     wakeup.wait(timeout=0.25)
