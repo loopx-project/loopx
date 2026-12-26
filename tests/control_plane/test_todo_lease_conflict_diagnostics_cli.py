@@ -12,13 +12,19 @@ from typing import Any
 import pytest
 
 from canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
 from loopx.control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
 )
 from loopx.todos import add_goal_todo
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="lease-conf-diag-rt-"):
+        yield
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,8 +51,6 @@ def run_next_action(command: str) -> dict[str, Any]:
 def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(
         tmp_path,
         provider=provider,
@@ -236,8 +240,6 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
 def test_cli_scoped_acquire_version_mismatch_preserves_write_scopes_worktree_and_ttl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = (tmp_path / "project").resolve()
     worktree = (tmp_path / "worker a").resolve()
     runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"

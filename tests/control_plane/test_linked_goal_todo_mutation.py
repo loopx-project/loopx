@@ -9,13 +9,19 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.control_plane.coordination.local_authority import (
     CanonicalAuthorityRequired,
     read_canonical_todos_if_promoted,
 )
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.rollout_event_log import rollout_event_log_path
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="linked-todo-mut-rt-"):
+        yield
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL = "goal-a"
@@ -57,7 +63,6 @@ def _todo_ids(runtime: Path) -> list[str] | None:
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_linked_goal_todo_add_and_claim_use_source_authority(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(
         tmp_path, provider=provider, registered_agents=["agent-a", "agent-b"],
     )
@@ -134,7 +139,6 @@ def test_linked_goal_todo_add_and_claim_use_source_authority(tmp_path, monkeypat
 
 
 def test_static_plan_batch_schema_ignores_unreadable_linked_source(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, _runtime, _state = promoted_create_fixture(
         tmp_path, provider="file", registered_agents=["agent-a"],
     )
