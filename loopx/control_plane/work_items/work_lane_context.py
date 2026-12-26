@@ -8,6 +8,7 @@ from ..scheduler.external_evidence_observation import build_external_evidence_po
 from ..todos.contract import next_action_requires_advancement_text
 from ..todos.todo_semantics import (
     todo_summary_claim_scope_agent_id,
+    todo_summary_eligible_non_watch_only_monitor_due_count,
     todo_summary_first_executable_item,
     todo_summary_monitor_due_count,
     todo_summary_monitor_due_items,
@@ -15,11 +16,13 @@ from ..todos.todo_semantics import (
     todo_summary_monitor_schedule_gap_count,
     todo_summary_monitor_schedule_gap_items,
     todo_summary_open_task_counts,
+    todo_summary_watch_only_monitor_due_count,
     todo_summary_watch_only_monitor_due_items,
 )
 from .delivery_history import project_delivery_response
 from .work_lane import (
     build_work_lane_contract,
+    due_monitor_can_preempt_advancement,
     due_monitor_preempts_advancement,
 )
 
@@ -110,8 +113,19 @@ def build_work_lane_context_contract(
     watch_only_due_monitor_items = todo_summary_watch_only_monitor_due_items(
         agent_todo_summary
     )
+    watch_only_due_monitor_count = todo_summary_watch_only_monitor_due_count(
+        agent_todo_summary,
+        due_items=watch_only_due_monitor_items,
+    )
     non_watch_only_due_monitor_items = (
         todo_summary_non_watch_only_monitor_due_items(agent_todo_summary)
+    )
+    eligible_non_watch_only_due_monitor_count = (
+        todo_summary_eligible_non_watch_only_monitor_due_count(
+            agent_todo_summary,
+            due_items=non_watch_only_due_monitor_items,
+            can_poll=due_monitor_can_preempt_advancement,
+        )
     )
     if not advancement_allowed and due_monitor_count <= 0:
         # In monitor-only mode, an action phrase such as "observe result" must
@@ -122,10 +136,15 @@ def build_work_lane_context_contract(
         agent_todo_summary,
         gap_items=monitor_schedule_gap_items,
     )
-    first_preemptive_due_monitor = (
+    first_preemptive_due_monitor = next(
+        (
+            item
+            for item in non_watch_only_due_monitor_items
+            if due_monitor_can_preempt_advancement(item)
+        ),
         non_watch_only_due_monitor_items[0]
         if non_watch_only_due_monitor_items
-        else None
+        else None,
     )
     first_advancement = (
         todo_summary_first_executable_item(agent_todo_summary)
@@ -153,8 +172,10 @@ def build_work_lane_context_contract(
         todo_counts=todo_counts,
         monitor_due_count=due_monitor_count,
         due_monitor_items=due_monitor_items,
+        watch_only_monitor_due_count=watch_only_due_monitor_count,
         watch_only_due_monitor_items=watch_only_due_monitor_items,
         non_watch_only_due_monitor_items=non_watch_only_due_monitor_items,
+        eligible_non_watch_only_monitor_due_count=eligible_non_watch_only_due_monitor_count,
         monitor_schedule_gap_count=monitor_schedule_gap_count,
         monitor_schedule_gap_items=monitor_schedule_gap_items,
         first_advancement=first_advancement,

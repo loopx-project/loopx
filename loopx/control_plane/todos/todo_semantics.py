@@ -52,6 +52,7 @@ from .todo_item_semantics import (
 from .todo_summary_semantics import (
     _summary_monitor_items as _summary_monitor_items,
     todo_summary_claim_scope_agent_id as todo_summary_claim_scope_agent_id,
+    todo_summary_eligible_non_watch_only_monitor_due_count as todo_summary_eligible_non_watch_only_monitor_due_count,
     todo_summary_first_executable_item as todo_summary_first_executable_item,
     todo_summary_has_only_future_scoped_monitor_work as todo_summary_has_only_future_scoped_monitor_work,
     todo_summary_monitor_due_count as todo_summary_monitor_due_count,
@@ -64,6 +65,7 @@ from .todo_summary_semantics import (
     todo_summary_non_watch_only_monitor_due_items as todo_summary_non_watch_only_monitor_due_items,
     todo_summary_open_count as todo_summary_open_count,
     todo_summary_open_task_counts as todo_summary_open_task_counts,
+    todo_summary_watch_only_monitor_due_count as todo_summary_watch_only_monitor_due_count,
     todo_summary_watch_only_monitor_due_items as todo_summary_watch_only_monitor_due_items,
 )
 

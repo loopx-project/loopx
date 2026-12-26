@@ -1102,6 +1102,9 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     // Keep the Quota signal discoverable without copying peer records into
     // every prompt. A display sample may be shorter than the full count.
     const watchCount = jsonObject(origAgentSummary.stale_peer_watches)?.count;
+    const positiveCount = (value: unknown): value is number =>
+      typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+    const overdueTurn = jsonObject(origAgentSummary.overdue_monitor_turn);
     const deferred = jsonObject(origAgentSummary.deferred_work_counts);
     const executableCount = typeof origAgentSummary.executable_count === "number"
       ? origAgentSummary.executable_count
@@ -1109,16 +1112,24 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     const blockedCount = typeof origAgentSummary.blocked_count === "number"
       ? origAgentSummary.blocked_count
       : (typeof deferred?.blocked === "number" ? deferred.blocked : 0);
-    thin.agent_todo_summary = {
+    const thinAgentSummary: JsonObject = {
       ...pickTyped(origAgentSummary, {schema_version: "string", open_count: "number", done_count: "number", total_count: "number"}),
       executable_count: executableCount,
       blocked_count: blockedCount,
-      ...(typeof watchCount === "number" && Number.isSafeInteger(watchCount) && watchCount > 0
+      ...(positiveCount(origAgentSummary.monitor_due_count) ? {monitor_due_count: origAgentSummary.monitor_due_count} : {}),
+      ...(positiveCount(origAgentSummary.watch_only_monitor_due_count)
+        ? {watch_only_monitor_due_count: origAgentSummary.watch_only_monitor_due_count} : {}),
+      ...(positiveCount(origAgentSummary.monitor_schedule_gap_count)
+        ? {monitor_schedule_gap_count: origAgentSummary.monitor_schedule_gap_count} : {}),
+      ...(overdueTurn && typeof overdueTurn.todo_id === "string" && overdueTurn.todo_id
+        ? {overdue_monitor_turn: overdueTurn} : {}),
+      ...(positiveCount(watchCount)
         ? {stale_peer_watches: {count: watchCount, diagnostic_only: true, pointer: `${pointer}/stale_peer_watches`}}
         : {}),
       offloaded: true,
       pointer,
     };
+    thin.agent_todo_summary = precision?.retain(thinAgentSummary, origAgentSummary) ?? thinAgentSummary;
   }
   const origUserSummary = jsonObject(decision.user_todo_summary);
   if (origUserSummary && Object.hasOwn(thin, "user_todo_summary")) {

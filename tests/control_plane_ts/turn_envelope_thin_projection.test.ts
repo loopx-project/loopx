@@ -425,6 +425,119 @@ test("replan exposes the peer watch count even when Quota samples the items", ()
   for (const count of [0, -1, "7", 0.5]) assert.equal(project(count), undefined);
 });
 
+test("thin summary and staged replan review keep overdue and unscheduled monitor counts visible", () => {
+  const raw = makeHeavyDecision("goal", "todo");
+  for (const key of ["schema_version", "contract_binding", "selected_todo"]) delete raw[key];
+  raw.effective_action = "autonomous_replan_required";
+  raw.autonomous_replan_obligation = {
+    schema_version: "autonomous_replan_obligation_v0",
+    required: true,
+    obligation_id: "replan-monitor-counts",
+    triggers: [{kind: "periodic_review_due"}],
+    replan_context: {
+      schema_version: "replan_context_v0",
+      context_id: "ctx-monitor-counts",
+      obligation_id: "replan-monitor-counts",
+      stride_strategy: LIVE_STRIDE_STRATEGY,
+      core_goal: {objective: "Keep overdue monitors visible during replanning."},
+      evidence: [{evidence_ref: "ev-1"}],
+      evidence_count: 1,
+      coverage_ledger: [],
+      coverage_count: 0,
+      coverage_truncated: false,
+      uncovered_frontier: {required_any_of: ["fresh_vision_path_outcome"]},
+    },
+  };
+  const context = (raw.autonomous_replan_obligation as Record<string, unknown>).replan_context as Record<string, unknown>;
+  raw.replan_action_packet = {
+    schema_version: "replan_action_packet_v0",
+    decision: "replan_required",
+    obligation_id: "replan-monitor-counts",
+    required_outcome: ["fresh_vision_path_outcome"],
+    allowed_terminal: ["no_followup"],
+    planning_guidance: ["Check due monitors."],
+    stride_control: strideControlContract(context, "replan-monitor-counts"),
+  };
+  const summary = raw.agent_todo_summary as Record<string, unknown>;
+  Object.assign(summary, {
+    monitor_due_count: 9,
+    watch_only_monitor_due_count: 5,
+    monitor_schedule_gap_count: 1,
+    stale_peer_watches: {
+      count: 1,
+      items: [{claimed_by: "observer", todo_id: "todo_peer_watch", next_due_at: "2026-01-01T00:00:00Z"}],
+      action: "Verify peer readiness.",
+    },
+    overdue_monitor_turn: {todo_id: "todo_ordinary_due", after_todo_id: "todo_primary_01"},
+    monitor_due_items: [{
+      todo_id: "todo_watch_due", priority: "P2", action_kind: "monitor",
+      target_key: "upstream-feed", next_due_at: "2026-01-01T00:00:00Z", watch_only: "true",
+      text: "Long body omitted from compact review sample.",
+    }],
+    watch_only_monitor_due_items: [{
+      todo_id: "todo_watch_due", priority: "P2", target_key: "upstream-feed",
+      next_due_at: "2026-01-01T00:00:00Z", watch_only: "true",
+    }],
+    non_watch_only_monitor_due_items: [{
+      todo_id: "todo_ordinary_due", priority: "P2", action_kind: "monitor",
+      target_key: "legacy-due-only", next_due_at: "2026-01-01T00:05:00Z",
+    }],
+    monitor_schedule_gap_items: [{
+      todo_id: "todo_gap", priority: "P1", action_kind: "monitor", target_key: "missing-due",
+    }],
+  });
+  const decision = evaluateTurnEnvelope({operation: "compose_complete", payload: raw, scheduler_execution_args: ""});
+  const sourceHash = (decision.contract_binding as Record<string, string>).content_hash;
+  const header = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "3".repeat(64),
+    source_decision_hash: sourceHash};
+  const thinResult = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: header,
+    original_context_readable: true, include_model_context: true});
+  const thinView = applyChanges(decision, thinResult.model_context_changes as Record<string, unknown>);
+  const thinSummary = thinView.agent_todo_summary as Record<string, unknown>;
+  assert.equal(thinSummary.monitor_due_count, 9);
+  assert.equal(thinSummary.watch_only_monitor_due_count, 5);
+  assert.equal(thinSummary.monitor_schedule_gap_count, 1);
+  assert.deepEqual(thinSummary.overdue_monitor_turn, {todo_id: "todo_ordinary_due", after_todo_id: "todo_primary_01"});
+
+  const review = evaluateTurnEnvelope({operation: "replan_view", payload: decision, source_hash: sourceHash, stage: "review"});
+  const reviewSummary = review.agent_todo_summary as Record<string, unknown>;
+  assert.equal(reviewSummary.monitor_due_count, 9);
+  assert.equal(reviewSummary.watch_only_monitor_due_count, 5);
+  assert.equal(reviewSummary.monitor_schedule_gap_count, 1);
+  assert.deepEqual(reviewSummary.overdue_monitor_turn, {todo_id: "todo_ordinary_due", after_todo_id: "todo_primary_01"});
+  assert.equal((reviewSummary.stale_peer_watches as Record<string, unknown>).count, 1);
+  assert.equal((reviewSummary.stale_peer_watches as Record<string, unknown>).diagnostic_only, true);
+  assert.equal((reviewSummary.stale_peer_watches as Record<string, unknown>).pointer, "/agent_todo_summary/stale_peer_watches");
+  assert.deepEqual(reviewSummary.non_watch_only_monitor_due_items, [{
+    todo_id: "todo_ordinary_due", priority: "P2", action_kind: "monitor",
+    target_key: "legacy-due-only", next_due_at: "2026-01-01T00:05:00Z",
+  }]);
+
+  for (const invalid of [0, -1, "9", 0.5]) {
+    const cleanRaw = structuredClone(raw);
+    const cleanSummary = cleanRaw.agent_todo_summary as Record<string, unknown>;
+    cleanSummary.monitor_due_count = invalid;
+    cleanSummary.watch_only_monitor_due_count = invalid;
+    cleanSummary.monitor_schedule_gap_count = invalid;
+    delete cleanSummary.stale_peer_watches;
+    delete cleanSummary.overdue_monitor_turn;
+    const cleanDecision = evaluateTurnEnvelope({operation: "compose_complete", payload: cleanRaw, scheduler_execution_args: ""});
+    const cleanHash = (cleanDecision.contract_binding as Record<string, string>).content_hash;
+    const cleanThin = applyChanges(cleanDecision, evaluateTurnEnvelope({
+      operation: "host_context", payload: cleanDecision,
+      complete_host_request: {...header, source_decision_hash: cleanHash},
+      original_context_readable: true, include_model_context: true,
+    }).model_context_changes as Record<string, unknown>);
+    const cleanThinSummary = cleanThin.agent_todo_summary as Record<string, unknown>;
+    assert.equal(cleanThinSummary.monitor_due_count, undefined);
+    assert.equal(cleanThinSummary.watch_only_monitor_due_count, undefined);
+    assert.equal(cleanThinSummary.monitor_schedule_gap_count, undefined);
+    const cleanReview = evaluateTurnEnvelope({operation: "replan_view", payload: cleanDecision,
+      source_hash: cleanHash, stage: "review"});
+    assert.equal(cleanReview.agent_todo_summary, undefined);
+  }
+});
+
 test("projectThinCapturedModelContext offloads todo_backlog_hygiene on normal captured turns and retains inline on replan turns", () => {
   const hygiene = {
     schema_version: "todo_backlog_hygiene_v0",
