@@ -15,7 +15,7 @@
 import {
   bannerFields, briefingTypes, validBriefing, type bannerTones, type MilestoneTrack, type ComparisonMatrix, type InsightDeck,
 } from '../../../daemon/src/a2ui-briefing';
-import { deliveryChecks, type GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
+import { deliveryChecks, isSafeHttpsUrl, type GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
 import {
   safeTreeText, treeLimits, validTreeComponent, type GoalSurfaceAcceptanceTree, type GoalSurfaceMountedVerifyTree,
 } from '../../../daemon/src/a2ui-verify-tree';
@@ -796,6 +796,12 @@ const excerptShape = (max: number): Shape => value => typeof value === 'string' 
 const executionTaskShape = recordShape({ id: idShape, title: excerptShape(180), status: idShape, awaitingReview: boolShape,
   model: nullable(stringShape), agent: stringShape, updatedAt: stringShape, settledAt: nullable(stringShape),
   resultSummary: nullable(excerptShape(240)), errorMessage: nullable(excerptShape(180)) });
+const deliveryLinkShape = recordShape({
+  kind: oneOf('pr', 'gist', 'url'),
+  label: excerptShape(64),
+  href: value => typeof value === 'string' && value.length <= 512 && isSafeHttpsUrl(value),
+});
+const deliveryIdShape: Shape = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 120 && !/\/data\d+\//.test(value);
 const dataFields: Record<string, Shape> = {
   quota: optional(recordShape({ tokensUsed: optional(revisionShape), tokenBudget: optional(revisionShape), state: optional(excerptShape(64)) })),
   executionTasks: optional(recordShape({
@@ -804,8 +810,17 @@ const dataFields: Record<string, Shape> = {
     items: treeList(executionTaskShape, 20), focus: optional(executionTaskShape),
   })),
   latestProgress: optional(excerptShape(220)), progressAt: optional(stringShape),
-  deliveryChecks: optional(treeList(recordShape({ id: idShape, title: excerptShape(240), source: oneOf('core', 'dispatch'),
-    group: oneOf('completed', 'failed', 'running', 'awaitingReview', 'other') }), 84)),
+  deliveryChecks: optional(treeList(recordShape({
+    id: idShape,
+    title: excerptShape(240),
+    source: oneOf('core', 'dispatch'),
+    group: oneOf('completed', 'failed', 'running', 'awaitingReview', 'deferred', 'other'),
+    role: optional(oneOf('user', 'agent')),
+    priority: optional(value => typeof value === 'string' && /^P[0-4]$/i.test(value)),
+    dependsOn: optional(treeList(deliveryIdShape, 8)),
+    blocks: optional(treeList(deliveryIdShape, 8)),
+    links: optional(treeList(deliveryLinkShape, 4)),
+  }), 84)),
   verifySummary: optional(recordShape({ packStatus: oneOf('attached', 'absent', 'unavailable'),
     passedGates: revisionShape, totalGates: revisionShape,
     guards: treeList(recordShape({ reason: excerptShape(240), evidenceRequired: excerptShape(240), todoId: stringShape })),
@@ -1555,7 +1570,10 @@ export function synthesizeLocalGoalSurface(
     ...(observations?.executionTasks && { executionTasks: observations.executionTasks }),
     ...(observations?.latestProgress && { latestProgress: observations.latestProgress }),
     ...(observations?.progressAt && { progressAt: observations.progressAt }),
-    ...(observations?.deliveryChecks && { deliveryChecks: deliveryChecks(rows.map(row => row.item), execution?.items ?? []) }),
+    ...(observations?.deliveryChecks && { deliveryChecks: deliveryChecks(rows.map(({ item, owner }) => ({
+      ...item,
+      role: item.role ?? (owner === t('a2ui.synth.you') ? 'user' : 'agent'),
+    })), execution?.items ?? []) }),
     ...(observations?.verifySummary && { verifySummary: observations.verifySummary }),
     ...(observations?.acceptanceTree && { acceptanceTree: observations.acceptanceTree }),
     ...(observations?.mountedVerifyTree && { mountedVerifyTree: observations.mountedVerifyTree }),

@@ -13,7 +13,7 @@ Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, unifo
 |---|---|---|
 | **A** (0-25) | Architecture, typed state kernel & formal soundness | Grounded in single-owner contract, subtraction hygiene & failure-mode closure |
 | **B** (0-25) | Engineering determinism, VerifyTree gates & anti-tamper isolation | **Max 16/25** when `dual_stack_or_ci_over_budget == true` (unretired Python/TS dual stacks or `>8m` PR / `>40m` Nightly CI); on designated future rubrics (`require_held_out_verify_tree_attestation` / `b_held_out_verify_tree_cap`), **Max 16/25** without a valid passing `held_out_verify_tree_attestation_v0` receipt matching candidate commit SHA (clean degradation to L0/L1 public baseline; historical `v0.1.3..v2.4.0` untouched) |
-| **C** (0-25) | Paired causality, external benchmark uplift & complete-cost ROI | **Max 15/25** when `paired_public_evidence == false`; **Max 12/25** when `kv_cache_or_control_tax_regression == true` (`>5%` tax or prefix cache churn) |
+| **C** (0-25) | Paired causality, external benchmark uplift & complete-cost ROI | **Max 15/25** when `paired_public_evidence == false` (and from `v2.5.0` / `rolling_main_context` onward, `C > 15` requires a structured verifiable `paired_evidence` record—never a bare boolean—with `quiescent_tau_b`, `stop_hook_isolated`, and `benchmark_ids` for `7.2`); **Max 12/25** when `kv_cache_or_control_tax_regression == true` (unmeasured or `>5%` complete control-plane tax or prefix cache churn) |
 | **D** (0-25) | Default-on product usability, ergonomics & ecosystem adoption | **Max 12/25** when `default_off == true` (including unretired legacy product stacks) |
 
 ## 8 Strategic Domains & 41 Battlelines (`16/16/15/14/10/12/10/7%`)
@@ -85,6 +85,26 @@ Canonical generational rubric (`loopx_commander_horizon_v0` / `rubric_v1`, unifo
 - **`8.1` (`domain_pack_contract_v0` first self-bootstrapped case)**: Apache-2.0 permanently owns `domain_pack_contract_v0`, VerifyTree `externalPackBindings` manifest contract, and L0/L1 public verification core; external L2/L3 held-out packs (`loopx-project/loopx-verify-trees`) remain physically isolated without Git Submodule and unmounted contributors degrade cleanly to L0/L1.
 - **`8.2` (`held_out_verify_tree_attestation_v0` future candidate scoring)**: Future designated rubrics/candidates require a public-safe `held_out_verify_tree_attestation_v0` receipt (`pack_id`, `tier`, `candidate_core_sha`, `pinned_tree_sha`, `manifest_sha256`, `passed_count`, `failed_count`, `skipped_count`, `exit_code`, `generated_at`, `attestation_sha256`; no unexpected/private fields, local paths, or `suites/...` snippets) matching candidate commit SHA with `exit_code == 0` and `failed_count == 0` to unlock `B > 16/25`; omitted, mismatched, or failing attestations enforce `B <= 16/25` (L0/L1 fallback), while `v0.1.3..v2.4.0` records stay untouched.
 - **`8.4`**: Apache-2.0 permanently owns `domain_pack_contract_v0`, VerifyTree `externalPackBindings` & L0/L1 public core suites (first self-bootstrapped public/private pack case), PR/merge/canary/a+b qualification gates, `held_out_verify_tree_attestation_v0` public-safe receipt verification, and portable open artifacts with zero vendor lock-in; private `loopx-verify-trees` & `loopx-cloud` own pinned L2/L3 held-out packs (isolated without Git Submodule; unmounted contributors degrade cleanly to L0/L1), SaaS/BYOC billing, SOC2/audit trails, org SSO/RBAC, and managed FDE enterprise onboarding connectors.
+
+## Minor Release Guardrails (`v2.5.0+`, `loopx_minor_release_guardrails_v0`)
+
+Effective from `v2.5.0` (preserving `v0.1.3..v2.4.0` historical comparability untouched), Major and Minor formal release candidates are gated fail-closed on both score admission floors and non-offsettable safety/journey blockers:
+
+- **Target & Default Admission Floor**: Target **`60.0 / 70.0`** (`a`-Scale / `2.x` 31-core `b`-Scale); default admission floor **`59.0 / 68.0`** with **`D1–D6` core `>= 65.0`** and **`D7` core `>= 60.0`**. An explicit owner-approved `admission_exception` (`approved_by_owner: true`, `reason`, `remediation_ref`, `expires_at_version`) may waive score floors only before the specified expiry version. Safety and journey blockers always apply. A missing or delayed policy blocks formal qualification from v2.5.0 onward.
+- **Engineering Benchmarks (Measured over recent 20 valid fixed-environment runs)**:
+  - PR CI P90 admission `<= 12m` (target `< 8m`); Nightly CI P90 admission `<= 50m` (target `< 40m`).
+  - Exact Python/TS control-plane twins admission `<= 20` with zero duplicate authority (target `0`).
+  - Every `module_metric_baseline.json` technical-debt exception must carry explicit justification and remediation tracking.
+  - Complete control-plane overhead `< 5%` may never be claimed without end-to-end complete-cost measurement; `v3.0` cross-host/federation requirements are not pulled forward into `v2.5`.
+- **8 Non-Offsettable Release Guardrails (`release_guardrails`, zero unresolved P0 or core-path P1 blockers; NEVER offsettable by higher scores)**:
+  1. `zero_state_loss_and_duplicate_side_effects`
+  2. `zero_authority_bypass_and_cross_session_leak`
+  3. `zero_unresolved_p0_and_core_path_p1`
+  4. `upgrade_rollback_and_consecutive_upgrade_from_v245`
+  5. `differential_context_correction_auth_and_raw_recovery`
+  6. `real_multi_agent_steward_closure`
+  7. `independent_workbench_packaged_verification`
+  8. `same_commit_nine_qualifications_and_multi_surface_parity`
 
 ## Major `(a)` Exit Gates (`2.x -> 3.0` & `3.x -> 4.0`)
 
