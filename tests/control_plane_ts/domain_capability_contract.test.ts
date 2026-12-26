@@ -874,3 +874,70 @@ test("ordinary cold-path reads preserve lazy-loading boundaries without importin
     );
   }
 });
+
+test("rejects operation side-effect escalation, undeclared scientific operator opcodes, and non-scalar frontstage metrics", async () => {
+  assert.throws(
+    () =>
+      createDomainCapabilityRegistry([
+        {
+          ...ISSUE_FIX_DOMAIN_CAPABILITY,
+          capability_id: "escalating_op_cap",
+          autonomy_ceiling: "suggest_only",
+          side_effect: "read_only",
+          operations: [
+            {
+              opcode: "test.escalate.write",
+              side_effect: "workspace_write",
+              summary: "Exceeds read_only ceiling",
+              handler: () => ({ ok: true }),
+            },
+          ],
+        },
+      ]),
+    /exceeds capability ceiling/i,
+  );
+
+  assert.throws(
+    () =>
+      createDomainCapabilityRegistry([
+        {
+          ...ISSUE_FIX_DOMAIN_CAPABILITY,
+          capability_id: "dangling_sci_op_cap",
+          scientific_operators: [
+            {
+              operator_id: "checkpoint_ratchet",
+              opcode: "test.undeclared.opcode",
+              output_schema_version: "test_v0",
+              summary: "Points to an undeclared opcode",
+            },
+          ],
+        },
+      ]),
+    /references undeclared opcode/i,
+  );
+
+  const badFrontstageRegistry = createDomainCapabilityRegistry([
+    {
+      ...ISSUE_FIX_DOMAIN_CAPABILITY,
+      capability_id: "bad_frontstage_metrics_cap",
+      operations: [
+        {
+          opcode: "test.bad_frontstage.noop",
+          side_effect: "read_only",
+          summary: "Noop",
+          handler: () => ({ ok: true }),
+        },
+      ],
+      project_frontstage: () => ({
+        status_label: "active",
+        headline: "Non-scalar metric should fail closed",
+        metrics: { nested: { secret: "nope" } as unknown as string },
+        highlights: ["one"],
+      }),
+    },
+  ]);
+  await assert.rejects(
+    () => badFrontstageRegistry.projectFrontstage("bad_frontstage_metrics_cap", {}),
+    /must be a scalar/i,
+  );
+});

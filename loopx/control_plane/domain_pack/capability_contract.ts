@@ -66,6 +66,12 @@ const AUTONOMY_CEILINGS: ReadonlySet<string> = new Set([
   "delivery",
 ]);
 
+const SIDE_EFFECT_RANK: Readonly<Record<DomainPackSideEffectMode, number>> = {
+  read_only: 0,
+  workspace_write: 1,
+  external_gated: 2,
+};
+
 /**
  * Canonical non-neuroscientific methodology operators (+ companion stage operators)
  * mountable by a DomainCapability over `AcceptanceTree` and `Explore` findings.
@@ -593,6 +599,14 @@ export function validateDomainCapabilityDefinition(
     ) {
       fail(`${capId}.operations[${opcode}].side_effect is invalid`);
     }
+    const opSideEffect = op.side_effect as DomainPackSideEffectMode;
+    const capSideEffect = definition.side_effect as DomainPackSideEffectMode;
+    if (SIDE_EFFECT_RANK[opSideEffect] > SIDE_EFFECT_RANK[capSideEffect]) {
+      fail(
+        `${capId}.operations[${opcode}].side_effect '${opSideEffect}' exceeds capability ceiling '${capSideEffect}'`,
+        "domain_capability_authority_escalation",
+      );
+    }
     if (typeof op.handler !== "function") {
       fail(`${capId}.operations[${opcode}].handler must be a function`);
     }
@@ -608,7 +622,15 @@ export function validateDomainCapabilityDefinition(
         fail(`${capId}.scientific_operators duplicates '${binding.operator_id}'`);
       }
       seenSci.add(binding.operator_id);
-      requireIdentifier(binding.opcode, `${capId}.scientific_operators.opcode`);
+      const boundOpcode = requireIdentifier(
+        binding.opcode,
+        `${capId}.scientific_operators.opcode`,
+      );
+      if (!seenOpcodes.has(boundOpcode)) {
+        fail(
+          `${capId}.scientific_operators[${binding.operator_id}] references undeclared opcode '${boundOpcode}'`,
+        );
+      }
       requireIdentifier(
         binding.output_schema_version,
         `${capId}.scientific_operators.output_schema_version`,
@@ -849,6 +871,27 @@ export class DomainCapabilityRegistry {
         "private_local_path_leaked",
       );
     }
+    const rawMetrics = requireJsonObject(
+      body.metrics,
+      `${def.capability_id}.frontstage.metrics`,
+    );
+    const validatedMetrics: Record<string, string | number | boolean | null> = {};
+    for (const [metricKey, metricVal] of Object.entries(rawMetrics)) {
+      if (
+        metricVal !== null &&
+        typeof metricVal !== "string" &&
+        typeof metricVal !== "number" &&
+        typeof metricVal !== "boolean"
+      ) {
+        fail(
+          `${def.capability_id}.frontstage.metrics.${metricKey} must be a scalar string, number, boolean, or null`,
+        );
+      }
+      validatedMetrics[metricKey] = metricVal;
+    }
+    if (!Array.isArray(body.highlights)) {
+      fail(`${def.capability_id}.frontstage.highlights must be an array`);
+    }
     const projection: DomainFrontstageProjection = {
       schema_version: DOMAIN_FRONTSTAGE_PROJECTION_SCHEMA_VERSION,
       capability_id: def.capability_id,
@@ -861,7 +904,7 @@ export class DomainCapabilityRegistry {
         body.headline,
         `${def.capability_id}.frontstage.headline`,
       ).trim(),
-      metrics: body.metrics,
+      metrics: validatedMetrics,
       highlights: body.highlights.map((item, idx) =>
         requireNonEmptyString(
           item,
