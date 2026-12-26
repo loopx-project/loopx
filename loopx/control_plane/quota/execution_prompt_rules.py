@@ -359,8 +359,8 @@ def build_structured_result_schema_rules(
         + "repair_required | "
         "replan_required | user_action_required | wait | iteration_failed\n"
         + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE + "\n" if has_execution_profile else "")
-        + "- summary: what changed or why stopped (<=400 chars)\n"
-        "- next_action: the concrete next step (<=1200 chars)\n"
+        + "- summary: what changed or why stopped (<=400 chars, optional for wait)\n"
+        "- next_action: concrete next step (<=1200 chars). For wait, give the reason and resume condition here once.\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: why a material result's goal path is unchanged "
