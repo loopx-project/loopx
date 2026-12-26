@@ -5,11 +5,88 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export type LoopTemplate = 'security' | 'latency' | 'accessibility' | 'repo_health' | 'custom';
+export type LoopTemplate = 'security' | 'latency' | 'accessibility' | 'test_duration' | 'repo_health' | 'custom';
 export type TelemetryFreshness = 'fresh' | 'stale' | 'unavailable';
 /** @deprecated Use TelemetryFreshness. */
 export type ProbeFreshness = TelemetryFreshness;
 export type FindingSeverity = 'high' | 'medium' | 'low';
+
+export interface ProbeMeasurementContract {
+  id: string;
+  metric: string;
+  unit: string;
+  direction: 'higher_is_better' | 'lower_is_better';
+  methodology: string;
+  sampleCount: number;
+  failurePolicy: string;
+}
+
+export interface ProbePermissionBoundary {
+  mode: 'read_only_workdir' | 'read_only_http' | 'read_only_workdir_and_http' | 'read_only_workdir_explicit_command' | 'signal_ingest_only';
+  networkAccess: boolean;
+  mutatesRepository: false;
+  requiresExplicitCommand: boolean;
+  excludedData: string[];
+}
+
+export interface ProbeCoreEvidence {
+  schema_version: 'loopx_probe_evidence_v0';
+  template: LoopTemplate;
+  observedAt: string;
+  freshness: TelemetryFreshness;
+  revision?: string;
+  measurement: ProbeMeasurementContract;
+  permissionBoundary: ProbePermissionBoundary;
+  metric: {
+    label: string;
+    value: number | null;
+    unit: string;
+    direction: 'higher_is_better' | 'lower_is_better';
+    target: number | null;
+  };
+  findingsCount: number;
+  highSeverityCount: number;
+  sources: Array<{ name: string; status: ProbeSourceStatus['status'] }>;
+  artifacts: Array<{ stage?: 'before' | 'after'; fileName: string; viewport?: string; theme?: 'light' | 'dark'; revision?: string }>;
+}
+
+export interface ProbeTemplateSpec {
+  template: LoopTemplate;
+  name: string;
+  category: 'speed' | 'security' | 'ui_accessibility_regression' | 'test_duration' | 'repo_health' | 'custom';
+  metricLabel: string;
+  metricUnit: string;
+  metricDirection: 'higher_is_better' | 'lower_is_better';
+  targetValue: number;
+  regressionThreshold: number;
+  measurement: ProbeMeasurementContract;
+  permissionBoundary: ProbePermissionBoundary;
+}
+
+export interface VisualCaptureSpec {
+  stage: 'before' | 'after';
+  route?: string;
+  viewport?: string;
+  theme?: 'light' | 'dark';
+  fixtureLabel?: string;
+  revision?: string;
+  readOnly?: boolean;
+}
+
+export interface VisualCaptureArtifact {
+  stage: 'before' | 'after';
+  label: string;
+  fileName: string;
+  path: string;
+  route: string;
+  viewport: string;
+  theme: 'light' | 'dark';
+  fixtureLabel?: string;
+  revision?: string;
+  capturedAt: string;
+  status: 'captured' | 'failed' | 'unavailable';
+  error?: string;
+}
 
 export interface ProbeFinding {
   id: string;
@@ -58,7 +135,21 @@ export interface ProbeResult {
   hypothesis: string;
   expectedImpact: string;
   solutions: LoopSolutionOption[];
-  screenshots: Array<{ label: string; fileName: string; path: string }>;
+  screenshots: Array<{
+    label: string;
+    fileName: string;
+    path: string;
+    stage?: 'before' | 'after';
+    route?: string;
+    viewport?: string;
+    theme?: 'light' | 'dark';
+    fixtureLabel?: string;
+    revision?: string;
+    capturedAt?: string;
+    status?: 'captured' | 'failed' | 'unavailable';
+    error?: string;
+  }>;
+  coreEvidence?: ProbeCoreEvidence;
   error?: string;
 }
 
@@ -72,12 +163,20 @@ export interface ProbeOptions {
   targetUrl?: string;
   artifactDir?: string;
   screenshotTag?: string;
+  viewport?: string;
+  theme?: 'light' | 'dark';
+  fixtureLabel?: string;
+  revision?: string;
+  /** Explicitly configured local test command for `test_duration` probe. */
+  testCommand?: string[];
   /** Skip external CLI probes (npm audit, osv-scanner, semgrep, loopx-repo-health, chromium) in fast unit tests. */
   skipExternalTools?: boolean;
   /** Optional command executor override for deterministic testing. */
   runTool?: (cmd: string, args: string[], cwd: string, timeoutMs: number) => Promise<ProbeExecResult>;
   /** Optional HTTP fetcher override for deterministic testing. */
   fetchUrl?: (url: string) => Promise<{ status: number; latencyMs: number; body: string; bytes: number }>;
+  /** Optional clock override for deterministic duration testing. */
+  nowMs?: () => number;
 }
 
 const SKIP_DIRS = new Set([
@@ -452,22 +551,148 @@ function analyzeHtmlA11y(html: string, sourceLabel: string): { findings: ProbeFi
   return { findings, checksPassed, checksTotal };
 }
 
+const SAFE_ARTIFACT_NAME_RE = /^[A-Za-z0-9._-]{1,160}\.png$/;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const VIEWPORT_RE = /^(\d{3,4})x(\d{3,4})$/;
+
+export function isSafeArtifactFileName(name: string): boolean {
+  return SAFE_ARTIFACT_NAME_RE.test(name) && !name.includes('..');
+}
+
+export function isPngBuffer(buf: Buffer): boolean {
+  return buf.length >= PNG_SIGNATURE.length && buf.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE);
+}
+
+function parseViewport(raw?: string): { label: string; width: number; height: number } {
+  const match = raw ? VIEWPORT_RE.exec(raw.trim()) : null;
+  if (!match) return { label: '1280x800', width: 1280, height: 800 };
+  const width = Math.max(320, Math.min(2560, Number(match[1])));
+  const height = Math.max(320, Math.min(2560, Number(match[2])));
+  return { label: `${width}x${height}`, width, height };
+}
+
+function safeCaptureUrl(raw: string): { href: string; route: string } | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return null;
+    }
+    const route = `${parsed.pathname || '/'}${parsed.search ? '?...' : ''}`;
+    return { href: parsed.href, route };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Captures a real headless Chromium PNG screenshot for a given route/viewport/theme/revision
+ * inside an isolated artifact directory. Rejects credentialed or non-http(s) URLs and verifies
+ * PNG magic bytes before marking status='captured'.
+ */
+export async function captureVisualArtifact(
+  url: string,
+  artifactDir: string,
+  spec: VisualCaptureSpec,
+  runTool: NonNullable<ProbeOptions['runTool']> = defaultRunTool,
+): Promise<VisualCaptureArtifact> {
+  const capturedAt = new Date().toISOString();
+  const vp = parseViewport(spec.viewport);
+  const theme: 'light' | 'dark' = spec.theme === 'dark' ? 'dark' : 'light';
+  const safeUrl = safeCaptureUrl(url);
+  const route = spec.route?.trim() || safeUrl?.route || '/';
+  const label = `${spec.stage === 'before' ? 'Before' : 'After'} ${vp.label} ${theme}`;
+  if (!safeUrl) {
+    return {
+      stage: spec.stage,
+      label,
+      fileName: '',
+      path: '',
+      route,
+      viewport: vp.label,
+      theme,
+      ...(spec.fixtureLabel ? { fixtureLabel: spec.fixtureLabel } : {}),
+      ...(spec.revision ? { revision: spec.revision } : {}),
+      capturedAt,
+      status: 'failed',
+      error: 'Untrusted or credentialed capture URL rejected',
+    };
+  }
+  mkdirSync(artifactDir, { recursive: true });
+  const revTag = spec.revision ? `-${spec.revision.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}` : '';
+  const fileName = `${spec.stage}-${vp.label}-${theme}${revTag}-${Date.now()}.png`;
+  const outPath = join(artifactDir, fileName);
+  const baseArgs = [
+    '--headless',
+    '--no-sandbox',
+    '--disable-gpu',
+    `--window-size=${vp.width},${vp.height}`,
+    ...(theme === 'dark' ? ['--force-dark-mode'] : []),
+    `--screenshot=${outPath}`,
+    safeUrl.href,
+  ];
+  const candidates = ['chromium', 'google-chrome', 'chromium-browser'];
+  if (process.platform === 'darwin') {
+    for (const appBin of [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ]) {
+      if (existsSync(appBin)) candidates.push(appBin);
+    }
+  }
+  let lastError = 'Headless Chromium unavailable';
+  for (const bin of candidates) {
+    const res = await runTool(bin, baseArgs, artifactDir, 15_000);
+    if (res.ok && existsSync(outPath)) {
+      try {
+        const bytes = readFileSync(outPath);
+        if (bytes.length > 0 && isPngBuffer(bytes)) {
+          return {
+            stage: spec.stage,
+            label,
+            fileName,
+            path: outPath,
+            route,
+            viewport: vp.label,
+            theme,
+            ...(spec.fixtureLabel ? { fixtureLabel: spec.fixtureLabel } : {}),
+            ...(spec.revision ? { revision: spec.revision } : {}),
+            capturedAt,
+            status: 'captured',
+          };
+        }
+        lastError = 'Captured file is empty or not a valid PNG';
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    } else if (res.stderr.trim()) {
+      lastError = res.stderr.trim().split('\n').slice(-1)[0] ?? lastError;
+    }
+  }
+  return {
+    stage: spec.stage,
+    label,
+    fileName: '',
+    path: '',
+    route,
+    viewport: vp.label,
+    theme,
+    ...(spec.fixtureLabel ? { fixtureLabel: spec.fixtureLabel } : {}),
+    ...(spec.revision ? { revision: spec.revision } : {}),
+    capturedAt,
+    status: lastError === 'Headless Chromium unavailable' ? 'unavailable' : 'failed',
+    error: lastError,
+  };
+}
+
 async function captureChromiumScreenshot(
   url: string,
   artifactDir: string,
   tag: string,
   runTool: NonNullable<ProbeOptions['runTool']>,
 ): Promise<{ label: string; fileName: string; path: string } | null> {
-  mkdirSync(artifactDir, { recursive: true });
-  const fileName = `${tag.replace(/[^a-zA-Z0-9_-]/g, '-')}-${Date.now()}.png`;
-  const outPath = join(artifactDir, fileName);
-  for (const bin of ['chromium', 'google-chrome', 'chromium-browser']) {
-    const res = await runTool(bin, ['--headless', '--no-sandbox', '--disable-gpu', '--window-size=1280,800', `--screenshot=${outPath}`, url], artifactDir, 15_000);
-    if (res.ok && existsSync(outPath) && statSync(outPath).size > 0) {
-      return { label: `Desktop 1280x800 (${tag})`, fileName, path: outPath };
-    }
-  }
-  return null;
+  const stage: 'before' | 'after' = tag === 'after' ? 'after' : 'before';
+  const art = await captureVisualArtifact(url, artifactDir, { stage }, runTool);
+  return art.status === 'captured' ? { label: art.label, fileName: art.fileName, path: art.path } : null;
 }
 
 /**
@@ -684,55 +909,209 @@ function buildWebQualitySolutions(findings: ProbeFinding[], latencyMs: number | 
   return options;
 }
 
-const TEMPLATE_META: Record<LoopTemplate, {
-  name: string;
-  metricLabel: string;
-  metricUnit: string;
-  metricDirection: 'higher_is_better' | 'lower_is_better';
-  targetValue: number;
-  regressionThreshold: number;
-}> = {
+const EXCLUDED_SENSITIVE_DATA = [
+  'credentials_and_tokens',
+  'personal_user_data',
+  'private_local_paths',
+  'unsafe_non_http_or_credentialed_urls',
+];
+
+export const PROBE_TEMPLATE_CATALOG: Record<LoopTemplate, ProbeTemplateSpec> = {
   security: {
+    template: 'security',
     name: 'Security',
+    category: 'security',
     metricLabel: 'Security findings',
     metricUnit: '',
     metricDirection: 'lower_is_better',
     targetValue: 0,
     regressionThreshold: 1,
+    measurement: {
+      id: 'security.static_and_dep_findings',
+      metric: 'Security findings',
+      unit: '',
+      direction: 'lower_is_better',
+      methodology: 'Bounded static pattern scan (up to 350 tracked source files <= 128KB) plus optional local npm audit / osv-scanner.',
+      sampleCount: 1,
+      failurePolicy: 'Unreadable repo marks freshness=unavailable (metricValue=null); offline optional scanners mark stale rather than zero.',
+    },
+    permissionBoundary: {
+      mode: 'read_only_workdir',
+      networkAccess: false,
+      mutatesRepository: false,
+      requiresExplicitCommand: false,
+      excludedData: EXCLUDED_SENSITIVE_DATA,
+    },
   },
   latency: {
+    template: 'latency',
     name: 'Latency',
+    category: 'speed',
     metricLabel: 'HTTP response latency',
     metricUnit: 'ms',
     metricDirection: 'lower_is_better',
     targetValue: 300,
     regressionThreshold: 800,
+    measurement: {
+      id: 'speed.http_median_latency_ms',
+      metric: 'HTTP response latency',
+      unit: 'ms',
+      direction: 'lower_is_better',
+      methodology: 'Median wall-clock HTTP GET latency across 3 consecutive requests to the configured targetUrl plus UTF-8 HTML payload size.',
+      sampleCount: 3,
+      failurePolicy: 'Missing targetUrl, network error, or any non-2xx/3xx status returns freshness=unavailable (metricValue=null), never 0ms.',
+    },
+    permissionBoundary: {
+      mode: 'read_only_http',
+      networkAccess: true,
+      mutatesRepository: false,
+      requiresExplicitCommand: false,
+      excludedData: EXCLUDED_SENSITIVE_DATA,
+    },
   },
   accessibility: {
-    name: 'Accessibility',
+    template: 'accessibility',
+    name: 'Accessibility & UI Regression',
+    category: 'ui_accessibility_regression',
     metricLabel: 'Accessibility score',
     metricUnit: '/100',
     metricDirection: 'higher_is_better',
     targetValue: 95,
     regressionThreshold: 85,
+    measurement: {
+      id: 'ui.a11y_and_visual_regression',
+      metric: 'Accessibility score',
+      unit: '/100',
+      direction: 'higher_is_better',
+      methodology: 'Automated HTML semantics & accessibility rule ratio (lang, title, zoom-safe viewport, main landmark, img alt, button accessible name) plus optional headless Chromium capture at declared viewport/theme.',
+      sampleCount: 1,
+      failurePolicy: 'Unreachable targetUrl or absent HTML entrypoints return freshness=unavailable (metricValue=null); unavailable Chromium degrades screenshot honestly without fabricating visual pass.',
+    },
+    permissionBoundary: {
+      mode: 'read_only_workdir_and_http',
+      networkAccess: true,
+      mutatesRepository: false,
+      requiresExplicitCommand: false,
+      excludedData: EXCLUDED_SENSITIVE_DATA,
+    },
+  },
+  test_duration: {
+    template: 'test_duration',
+    name: 'Test duration',
+    category: 'test_duration',
+    metricLabel: 'Test suite duration',
+    metricUnit: 'ms',
+    metricDirection: 'lower_is_better',
+    targetValue: 30_000,
+    regressionThreshold: 60_000,
+    measurement: {
+      id: 'test.configured_suite_wall_clock_ms',
+      metric: 'Test suite duration',
+      unit: 'ms',
+      direction: 'lower_is_better',
+      methodology: 'Wall-clock execution time in milliseconds of the explicitly configured loop testCommand inside the isolated allowed repository root.',
+      sampleCount: 1,
+      failurePolicy: 'Missing testCommand or non-zero test exit code returns freshness=unavailable (metricValue=null), never 0ms or a passing time.',
+    },
+    permissionBoundary: {
+      mode: 'read_only_workdir_explicit_command',
+      networkAccess: false,
+      mutatesRepository: false,
+      requiresExplicitCommand: true,
+      excludedData: EXCLUDED_SENSITIVE_DATA,
+    },
   },
   repo_health: {
+    template: 'repo_health',
     name: 'Repo health',
+    category: 'repo_health',
     metricLabel: 'Repository hygiene findings',
     metricUnit: '',
     metricDirection: 'lower_is_better',
     targetValue: 0,
     regressionThreshold: 2,
+    measurement: {
+      id: 'repo.git_and_hygiene_findings',
+      metric: 'Repository hygiene findings',
+      unit: '',
+      direction: 'lower_is_better',
+      methodology: 'Read-only git history/branch inspection plus README, LICENSE, and CI workflow presence checks.',
+      sampleCount: 1,
+      failurePolicy: 'Unreadable git worktree returns freshness=unavailable (metricValue=null).',
+    },
+    permissionBoundary: {
+      mode: 'read_only_workdir',
+      networkAccess: false,
+      mutatesRepository: false,
+      requiresExplicitCommand: false,
+      excludedData: EXCLUDED_SENSITIVE_DATA,
+    },
   },
   custom: {
+    template: 'custom',
     name: 'Custom signal',
+    category: 'custom',
     metricLabel: 'Custom metric',
     metricUnit: '',
     metricDirection: 'higher_is_better',
     targetValue: 100,
     regressionThreshold: 0,
+    measurement: {
+      id: 'custom.ingested_signal',
+      metric: 'Custom metric',
+      unit: '',
+      direction: 'higher_is_better',
+      methodology: 'Bounded external JSON signal ingestion with explicit caller freshness.',
+      sampleCount: 1,
+      failurePolicy: 'Missing or unverified signal remains freshness=unavailable.',
+    },
+    permissionBoundary: {
+      mode: 'signal_ingest_only',
+      networkAccess: false,
+      mutatesRepository: false,
+      requiresExplicitCommand: false,
+      excludedData: EXCLUDED_SENSITIVE_DATA,
+    },
   },
 };
+
+export function listProbeTemplates(): ProbeTemplateSpec[] {
+  return (['latency', 'security', 'accessibility', 'test_duration', 'repo_health', 'custom'] as const)
+    .map(key => PROBE_TEMPLATE_CATALOG[key]);
+}
+
+function attachCoreEvidence(template: LoopTemplate, result: ProbeResult, opts: ProbeOptions = {}): ProbeResult {
+  const spec = PROBE_TEMPLATE_CATALOG[template] ?? PROBE_TEMPLATE_CATALOG.custom;
+  const coreEvidence: ProbeCoreEvidence = {
+    schema_version: 'loopx_probe_evidence_v0',
+    template,
+    observedAt: result.observedAt,
+    freshness: result.freshness,
+    ...(opts.revision ? { revision: opts.revision } : {}),
+    measurement: spec.measurement,
+    permissionBoundary: spec.permissionBoundary,
+    metric: {
+      label: result.metricLabel,
+      value: result.metricValue,
+      unit: result.metricUnit,
+      direction: result.metricDirection,
+      target: result.targetValue ?? spec.targetValue,
+    },
+    findingsCount: result.findings.length,
+    highSeverityCount: result.findings.filter(f => f.severity === 'high').length,
+    sources: result.sources.map(src => ({ name: src.name, status: src.status })),
+    artifacts: result.screenshots
+      .filter(shot => shot.fileName && shot.status !== 'failed' && shot.status !== 'unavailable')
+      .map(shot => ({
+        ...(shot.stage ? { stage: shot.stage } : {}),
+        fileName: shot.fileName,
+        ...(shot.viewport ? { viewport: shot.viewport } : {}),
+        ...(shot.theme ? { theme: shot.theme } : {}),
+        ...(shot.revision ? { revision: shot.revision } : {}),
+      })),
+  };
+  return { ...result, coreEvidence };
+}
 
 export function defaultTemplateMeta(template: LoopTemplate, repoPath: string): {
   name: string;
@@ -743,8 +1122,15 @@ export function defaultTemplateMeta(template: LoopTemplate, repoPath: string): {
   regressionThreshold: number;
 } {
   const repoName = basename(resolve(repoPath)) || 'repo';
-  const meta = TEMPLATE_META[template] ?? TEMPLATE_META.custom;
-  return { ...meta, name: `${meta.name} · ${repoName}` };
+  const meta = PROBE_TEMPLATE_CATALOG[template] ?? PROBE_TEMPLATE_CATALOG.custom;
+  return {
+    name: `${meta.name} · ${repoName}`,
+    metricLabel: meta.metricLabel,
+    metricUnit: meta.metricUnit,
+    metricDirection: meta.metricDirection,
+    targetValue: meta.targetValue,
+    regressionThreshold: meta.regressionThreshold,
+  };
 }
 
 function unavailableResult(
@@ -1010,11 +1396,29 @@ export async function runAccessibilityProbe(repoPath: string, opts: ProbeOptions
 
   const a11y = analyzeHtmlA11y(html, sourceLabel);
   sources.push({ name: 'local:html-a11y', status: 'ok', detail: `${a11y.checksPassed}/${a11y.checksTotal} checks passed` });
+  const screenshots: ProbeResult['screenshots'] = [];
+  if (!opts.skipExternalTools && opts.artifactDir) {
+    const stage: 'before' | 'after' = opts.screenshotTag === 'after' ? 'after' : 'before';
+    const capture = await captureVisualArtifact(targetUrl, opts.artifactDir, {
+      stage,
+      viewport: opts.viewport,
+      theme: opts.theme,
+      fixtureLabel: opts.fixtureLabel,
+      revision: opts.revision,
+    }, opts.runTool ?? defaultRunTool);
+    if (capture.status === 'captured') {
+      screenshots.push(capture);
+      sources.push({ name: 'local:chromium-capture', status: 'ok', detail: `${capture.fileName} (${capture.viewport} ${capture.theme})` });
+    } else {
+      screenshots.push(capture);
+      sources.push({ name: 'local:chromium-capture', status: capture.status === 'unavailable' ? 'skipped' : 'unavailable', detail: capture.error ?? 'Headless Chromium unavailable' });
+    }
+  }
   const score = Math.round((a11y.checksPassed / a11y.checksTotal) * 100);
-  return accessibilityResult({
+  return attachCoreEvidence('accessibility', accessibilityResult({
     root, targetUrl, observedAt, findings: a11y.findings, totalChecks: a11y.checksTotal,
-    passedChecks: a11y.checksPassed, score, sources, secondaryMetrics, meta,
-  });
+    passedChecks: a11y.checksPassed, score, sources, secondaryMetrics, meta, screenshots,
+  }), opts);
 }
 
 function accessibilityResult(input: {
@@ -1028,8 +1432,9 @@ function accessibilityResult(input: {
   sources: ProbeSourceStatus[];
   secondaryMetrics: Array<{ label: string; value: string }>;
   meta: ReturnType<typeof defaultTemplateMeta>;
+  screenshots?: ProbeResult['screenshots'];
 }): ProbeResult {
-  const { root, targetUrl, observedAt, findings, totalChecks, passedChecks, score, sources, secondaryMetrics, meta } = input;
+  const { root, targetUrl, observedAt, findings, totalChecks, passedChecks, score, sources, secondaryMetrics, meta, screenshots = [] } = input;
   const solutions = findings.length || score < 95 ? [
     {
       id: 'a11y-semantic-quickfix', title: `Fix ${Math.max(1, findings.length)} accessibility and semantic HTML issue(s)`,
@@ -1060,8 +1465,112 @@ function accessibilityResult(input: {
     hypothesis: findings.length ? 'Resolving the reported semantic issues raises the score toward 95+/100.' : 'The checked accessibility rules pass; keep the regression guard active.',
     expectedImpact: findings.length ? `${score}/100 -> 95+/100` : 'Maintain ≥95/100',
     solutions,
-    screenshots: [],
+    screenshots,
   };
+}
+
+/**
+ * Built-in Zero-SaaS Test Duration Probe.
+ * Executes ONLY the explicitly configured `testCommand` inside the repository workdir.
+ * Missing commands or failing test runs report `freshness: 'unavailable'` (metricValue=null), never 0ms.
+ */
+export async function runTestDurationProbe(repoPath: string, opts: ProbeOptions = {}): Promise<ProbeResult> {
+  const root = resolve(repoPath);
+  const observedAt = new Date().toISOString();
+  const meta = defaultTemplateMeta('test_duration', root);
+  if (!existsSync(root) || !statSyncSafe(root)?.isDirectory()) {
+    return attachCoreEvidence('test_duration', unavailableResult('test_duration', root, `Repository path not found: ${root}`, observedAt), opts);
+  }
+  const command = opts.testCommand?.filter(part => typeof part === 'string' && part.trim().length > 0);
+  if (!command?.length) {
+    return attachCoreEvidence(
+      'test_duration',
+      unavailableResult('test_duration', root, 'An explicit testCommand is required for test_duration probe; no implicit command is executed', observedAt),
+      opts,
+    );
+  }
+  const runTool = opts.runTool ?? defaultRunTool;
+  const nowMs = opts.nowMs ?? (() => performance.now());
+  const [cmd, ...args] = command;
+  const started = nowMs();
+  const res = await runTool(cmd, args, root, 180_000);
+  const durationMs = Math.max(1, Math.round(nowMs() - started));
+  const cmdDisplay = command.join(' ').slice(0, 120);
+
+  if (!res.ok) {
+    const tail = (res.stderr || res.stdout).trim().split('\n').slice(-1)[0]?.slice(0, 200) || 'non-zero exit status';
+    const base = unavailableResult('test_duration', root, `Configured test command failed after ${durationMs}ms: ${tail}`, observedAt);
+    return attachCoreEvidence('test_duration', {
+      ...base,
+      secondaryMetrics: [
+        { label: 'Command', value: cmdDisplay },
+        { label: 'Exit', value: 'failed' },
+        { label: 'Failed after', value: `${durationMs}ms` },
+      ],
+      findings: [{
+        id: 'test-duration:command-failed',
+        source: 'local:test-duration',
+        severity: 'high',
+        title: `Test suite failed (${cmdDisplay})`,
+        detail: `Exited non-zero after ${durationMs}ms; fix test failure before optimizing duration.`,
+        observedAt,
+      }],
+    }, opts);
+  }
+
+  const findings: ProbeFinding[] = [];
+  if (durationMs > meta.targetValue) {
+    findings.push({
+      id: 'test-duration:over-budget',
+      source: 'local:test-duration',
+      severity: durationMs > meta.regressionThreshold ? 'high' : 'medium',
+      title: `Test suite exceeded ${meta.targetValue}ms budget (${durationMs}ms)`,
+      detail: `Measured wall-clock duration for \`${cmdDisplay}\` is ${durationMs}ms.`,
+      observedAt,
+    });
+  }
+  const solutions: LoopSolutionOption[] = findings.length ? [
+    {
+      id: 'test-duration-hotspots',
+      title: 'Profile slowest test files and remove redundant setup/fixtures',
+      summary: `Measure per-file duration under \`${cmdDisplay}\` and share read-only fixtures or parallelize independent suites without weakening assertions.`,
+      tradeoffs: ['Preserves full assertion coverage', 'Requires verifying test isolation under concurrency'],
+      risk: 'low',
+      scope: '1–4 test files / harness setup',
+      recommended: true,
+    },
+    {
+      id: 'test-duration-split-tier',
+      title: 'Separate fast deterministic unit tier from heavy integration fixtures',
+      summary: 'Keep fast deterministic invariants in the default loop while preserving full integration coverage in a named tier.',
+      tradeoffs: ['Large wall-clock drop on fast feedback loop', 'Must keep heavy tier enforced in premerge validation'],
+      risk: 'medium',
+      scope: 'Test scripts + CI/premerge selection',
+    },
+  ] : [];
+
+  return attachCoreEvidence('test_duration', {
+    observedAt,
+    freshness: 'fresh',
+    metricLabel: meta.metricLabel,
+    metricUnit: meta.metricUnit,
+    metricDirection: meta.metricDirection,
+    metricValue: durationMs,
+    targetValue: meta.targetValue,
+    regressionThreshold: meta.regressionThreshold,
+    secondaryMetrics: [
+      { label: 'Command', value: cmdDisplay },
+      { label: 'Exit', value: 'passed' },
+      { label: 'Budget', value: `${meta.targetValue}ms` },
+    ],
+    findings,
+    sources: [{ name: 'local:test-duration', status: 'ok', detail: `Passed in ${durationMs}ms (${cmdDisplay})` }],
+    summary: `Test suite passed in ${durationMs}ms${findings.length ? ` (exceeds ${meta.targetValue}ms budget)` : ` (within ${meta.targetValue}ms budget)`}.`,
+    hypothesis: findings.length ? `Removing the slowest setup bottleneck brings duration under ${meta.targetValue}ms.` : `Test suite duration stays within ${meta.targetValue}ms.`,
+    expectedImpact: findings.length ? `${durationMs}ms -> <${meta.targetValue}ms` : `Maintain <${meta.targetValue}ms`,
+    solutions,
+    screenshots: [],
+  }, opts);
 }
 
 /** Runs the primary zero-SaaS probe for a loop template. */
@@ -1071,13 +1580,14 @@ export async function runProbeForTemplate(
   opts: ProbeOptions = {},
 ): Promise<ProbeResult> {
   switch (template) {
-    case 'security': return runSecurityRepoHealthProbe(repoPath, opts);
-    case 'repo_health': return runRepoHealthProbe(repoPath, opts);
-    case 'latency': return runLatencyProbe(repoPath, opts);
-    case 'accessibility': return runAccessibilityProbe(repoPath, opts);
+    case 'security': return attachCoreEvidence('security', await runSecurityRepoHealthProbe(repoPath, opts), opts);
+    case 'repo_health': return attachCoreEvidence('repo_health', await runRepoHealthProbe(repoPath, opts), opts);
+    case 'latency': return attachCoreEvidence('latency', await runLatencyProbe(repoPath, opts), opts);
+    case 'accessibility': return attachCoreEvidence('accessibility', await runAccessibilityProbe(repoPath, opts), opts);
+    case 'test_duration': return runTestDurationProbe(repoPath, opts);
     case 'custom':
-      return unavailableResult('custom', repoPath, 'Custom loops ingest external signals; no built-in primary probe is configured');
+      return attachCoreEvidence('custom', unavailableResult('custom', repoPath, 'Custom loops ingest external signals; no built-in primary probe is configured'), opts);
     default:
-      return unavailableResult('custom', repoPath, `Unsupported loop template: ${String(template)}`);
+      return attachCoreEvidence('custom', unavailableResult('custom', repoPath, `Unsupported loop template: ${String(template)}`), opts);
   }
 }

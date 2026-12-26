@@ -5891,6 +5891,7 @@ export const ja: Messages = {
   'a2ui.loop.template.security': 'セキュリティ',
   'a2ui.loop.template.latency': 'レイテンシ',
   'a2ui.loop.template.accessibility': 'アクセシビリティ',
+  'a2ui.loop.template.test_duration': 'テスト所要時間',
   'a2ui.loop.template.repo_health': 'リポジトリの健全性',
   'a2ui.loop.template.custom': 'カスタム指標',
   'a2ui.loop.repo': 'リポジトリのディレクトリ',

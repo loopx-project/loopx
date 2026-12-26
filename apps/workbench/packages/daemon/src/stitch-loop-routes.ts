@@ -17,6 +17,7 @@ import {
   type LoopCycle,
   type ProductLoopRecord,
 } from './product-loops.js';
+import { listProbeTemplates } from './product-loop-probes.js';
 import { createStitchToolBridge } from './stitch-tool-bridge.js';
 
 export type GoalDetailLoader = (goalId: string, stage?: GoalSurfaceStage) => Promise<unknown> | unknown;
@@ -130,16 +131,27 @@ function parseGoalPath(path: string): GoalPath | null {
 interface LoopPath {
   loopId: string;
   cycleId?: string;
-  action?: 'probe' | 'ingest' | 'select' | 'dismiss' | 'build' | 'reflect' | 'pr';
+  artifactName?: string;
+  action?: 'probe' | 'ingest' | 'select' | 'dismiss' | 'build' | 'reflect' | 'pr' | 'artifact' | 'probe_templates';
 }
 
 function parseStitchLoopPath(path: string): LoopPath | null {
   if (path === LOOP_PREFIX || path === `${LOOP_PREFIX}/`) return { loopId: '' };
   if (!path.startsWith(`${LOOP_PREFIX}/`)) return null;
   const parts = path.slice(LOOP_PREFIX.length + 1).split('/');
+  if (parts.length === 1 && parts[0] === 'probe-templates') {
+    return { loopId: '', action: 'probe_templates' };
+  }
   if (parts.length === 1) return { loopId: decodeSegment(parts[0], 'loopId') };
   if (parts.length === 2 && (parts[1] === 'probe' || parts[1] === 'ingest')) {
     return { loopId: decodeSegment(parts[0], 'loopId'), action: parts[1] };
+  }
+  if (parts.length === 3 && parts[1] === 'artifacts') {
+    return {
+      loopId: decodeSegment(parts[0], 'loopId'),
+      artifactName: decodeSegment(parts[2], 'artifactName'),
+      action: 'artifact',
+    };
   }
   if (parts.length === 4 && parts[1] === 'cycles' && ['select', 'dismiss', 'build', 'reflect', 'pr'].includes(parts[3])) {
     return {
@@ -368,6 +380,11 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     method: string,
     parsed: LoopPath,
   ): Promise<void> {
+    if (parsed.action === 'probe_templates') {
+      if (method !== 'GET') throw new HttpError(405, 'method not allowed');
+      deps.sendJson(res, 200, { ok: true, templates: listProbeTemplates() });
+      return;
+    }
     const loops = requireLoopService(deps.loops);
     if (!parsed.loopId) {
       if (method === 'GET') {
@@ -388,6 +405,19 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     }
 
     const loop = loops.getLoop(parsed.loopId);
+    if (parsed.action === 'artifact') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'method not allowed');
+      const artifact = loops.readArtifact(loop.id, parsed.artifactName ?? '');
+      res.writeHead(200, {
+        'Content-Type': artifact.mimeType,
+        'Content-Length': artifact.size,
+        'Cache-Control': 'private, max-age=60',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+      });
+      res.end(method === 'HEAD' ? undefined : artifact.bytes);
+      return;
+    }
     if (!parsed.action) {
       if (method === 'GET') {
         const history = loop.cycle ? [loop.cycle, ...loop.cycleHistory] : [...loop.cycleHistory];

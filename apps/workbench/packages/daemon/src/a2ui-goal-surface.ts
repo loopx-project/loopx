@@ -133,6 +133,8 @@ export interface GoalSolution {
   visualPreviewPath?: string;
 }
 
+export type GoalVisualStatus = 'captured' | 'partial' | 'failed' | 'unavailable' | 'readonly';
+
 export interface GoalVisual {
   beforeTitle: string;
   beforeTag: string;
@@ -146,6 +148,17 @@ export interface GoalVisual {
   afterCta: string;
   beforeImageUrl?: string;
   afterImageUrl?: string;
+  status?: GoalVisualStatus;
+  degradedReason?: string;
+  route?: string;
+  viewport?: string;
+  theme?: 'light' | 'dark';
+  fixtureLabel?: string;
+  beforeRevision?: string;
+  afterRevision?: string;
+  beforeCapturedAt?: string;
+  afterCapturedAt?: string;
+  reproduceHint?: string;
 }
 
 export interface GoalPrLine {
@@ -332,7 +345,15 @@ function validRichLiteral(type: string, value: unknown): boolean {
       return value === null || (stringFields(value, [
         'beforeTitle', 'beforeTag', 'beforeTone', 'beforeCta', 'afterTitle', 'afterTag', 'afterTone', 'afterCta',
       ]) && arrayOf(value.beforeRows, stringArray) && arrayOf(value.afterRows, stringArray)
-        && optionalString(value, 'beforeImageUrl') && optionalString(value, 'afterImageUrl'));
+        && optionalString(value, 'beforeImageUrl') && optionalString(value, 'afterImageUrl')
+        && (value.status === undefined || value.status === null || ['captured', 'partial', 'failed', 'unavailable', 'readonly'].includes(value.status as string))
+        && optionalString(value, 'degradedReason') && optionalString(value, 'route')
+        && optionalString(value, 'viewport')
+        && (value.theme === undefined || value.theme === null || value.theme === 'light' || value.theme === 'dark')
+        && optionalString(value, 'fixtureLabel')
+        && optionalString(value, 'beforeRevision') && optionalString(value, 'afterRevision')
+        && optionalString(value, 'beforeCapturedAt') && optionalString(value, 'afterCapturedAt')
+        && optionalString(value, 'reproduceHint'));
     case 'DiffPreview':
       return value === null || (stringFields(value, ['branch', 'stats', 'testReport'])
         && (value.number === undefined || value.number === null || (typeof value.number === 'number' && Number.isFinite(value.number)))

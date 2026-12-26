@@ -5901,6 +5901,7 @@ export const en: Messages = {
   'a2ui.loop.template.security': 'Security',
   'a2ui.loop.template.latency': 'Latency',
   'a2ui.loop.template.accessibility': 'Accessibility',
+  'a2ui.loop.template.test_duration': 'Test duration',
   'a2ui.loop.template.repo_health': 'Repository health',
   'a2ui.loop.template.custom': 'Custom metric',
   'a2ui.loop.repo': 'Repository directory',

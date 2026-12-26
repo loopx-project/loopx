@@ -623,6 +623,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         <GoalSource goalId={goalId} token={token} summary={overview.goal.objective || overview.goal.title} /> } : undefined,
       core: monitoring ? null : core,
       onOpenAcceptance: overview ? () => overview.onOpen('acceptance') : undefined,
+      token,
       writable: ready.writable, busy, busyAction: working, run,
     };
     content = <GoalSurfaceCanvas surface={document.surface} ctx={ctx}
