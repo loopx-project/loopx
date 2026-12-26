@@ -471,7 +471,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         return { ...taken, videos: await restoreVideos(api, threadId!, taken.videos) };
       }}
       onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)}
-      onReorderQueued={ids => threadId ? api.reorderQueued(threadId, ids).then(() => api.thread(threadId).then(setThread).catch(() => undefined)).catch(e => { report(e); throw e; }) : undefined} />
+      onReorderQueued={ids => threadId ? api.reorderQueued(threadId, ids).then(() => api.thread(threadId).then(t => setThread(cur => cur?.id === threadId ? t : cur)).catch(() => undefined)).catch(e => { report(e); throw e; }) : undefined} />
   </div>;
 
   return <div className={`chat-home${drawer ? ' drawer-open' : ''}${drawer && wide ? ' side-by-side' : ''}`} ref={root}>

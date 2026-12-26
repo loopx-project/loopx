@@ -81,8 +81,9 @@ export function useQueueDragReorder({
     const { enabled: canMove, onReorder: handler } = latestRef.current;
     if (!nextIds || !canMove || !handler) return;
     const seq = ++commitSeqRef.current;
+    latestRef.current = { ...latestRef.current, ids: nextIds };
     setPendingOrder(nextIds);
-    void Promise.resolve(handler(nextIds)).then(() => {
+    void Promise.resolve().then(() => handler(nextIds)).then(() => {
       if (commitSeqRef.current === seq) setPendingOrder(null);
     }).catch(() => {
       if (commitSeqRef.current === seq) setPendingOrder(null);

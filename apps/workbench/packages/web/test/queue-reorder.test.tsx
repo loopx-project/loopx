@@ -281,3 +281,92 @@ test('OriginalQueueTray clears pendingOrder after concurrent enqueue so server r
     }
   });
 });
+
+test('synchronously throwing onReorder clears pendingOrder cleanly without leaving stale overlay', async () => {
+  await withDesktopEnv(async () => {
+    const q1 = makeQueued('q1', 'First');
+    const q2 = makeQueued('q2', 'Second');
+    const q3 = makeQueued('q3', 'Third');
+    let calls = 0;
+    const throwingHandler = () => {
+      calls += 1;
+      throw new Error('sync boom');
+    };
+
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = create(createElement(Composer, composerProps([q1, q2, q3], throwingHandler)), {
+          createNodeMock: () => ({ style: {}, focus() {}, contains: () => false, getBoundingClientRect: () => ({ height: 0 }) }),
+        });
+      });
+      await act(async () => { renderer.root.findByProps({ className: 'queue-summary' }).props.onClick(); });
+
+      await act(async () => {
+        renderer.root.findAllByProps({ className: 'queue-grip' })[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.equal(calls, 1);
+      // pendingOrder must have cleared back to server order [q1, q2, q3].
+      assert.deepEqual(dragIds(renderer), ['q1', 'q2', 'q3']);
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
+  });
+});
+
+test('rapid consecutive keydowns in the same tick step against the latest optimistic order', async () => {
+  await withDesktopEnv(async () => {
+    const q1 = makeQueued('q1', 'First');
+    const q2 = makeQueued('q2', 'Second');
+    const q3 = makeQueued('q3', 'Third');
+    const submitted: string[][] = [];
+    const resolvers: Array<() => void> = [];
+    const handler = (ids: string[]) =>
+      new Promise<void>((resolve) => {
+        submitted.push(ids);
+        resolvers.push(resolve);
+      });
+
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = create(createElement(Composer, composerProps([q1, q2, q3], handler)), {
+          createNodeMock: () => ({ style: {}, focus() {}, contains: () => false, getBoundingClientRect: () => ({ height: 0 }) }),
+        });
+      });
+      await act(async () => { renderer.root.findByProps({ className: 'queue-summary' }).props.onClick(); });
+      const firstGrip = renderer.root.findAllByProps({ className: 'queue-grip' })[0]!;
+
+      // Fire two consecutive ArrowDown keydowns on q1 before any re-render.
+      await act(async () => {
+        firstGrip.props.onKeyDown({ key: 'ArrowDown', altKey: true, preventDefault() {} });
+        firstGrip.props.onKeyDown({ key: 'ArrowDown', altKey: true, preventDefault() {} });
+        await Promise.resolve();
+      });
+      assert.deepEqual(submitted, [
+        ['q2', 'q1', 'q3'],
+        ['q2', 'q3', 'q1'],
+      ]);
+      assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
+
+      // Resolving the first commit must not clear the second commit's overlay.
+      await act(async () => {
+        resolvers[0]!();
+        await Promise.resolve();
+      });
+      assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
+
+      // Commit the server update and resolve the second commit.
+      await act(async () => {
+        renderer.update(createElement(Composer, composerProps([q2, q3, q1], handler)));
+        resolvers[1]!();
+        await Promise.resolve();
+      });
+      assert.deepEqual(dragIds(renderer), ['q2', 'q3', 'q1']);
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
+  });
+});
