@@ -338,3 +338,71 @@ test("symlinked and trailing-slash turn_root still prioritizes the turn checkout
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("repos with >32 worktrees still capture mid-turn created worktrees and HEAD-changed worktrees without false attribution", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  try {
+    const repo = initRepo(tmp);
+    const wtRoot = join(tmp, "wts");
+    mkdirSync(wtRoot, { recursive: true });
+    const preExisting: string[] = [];
+    for (let i = 0; i < 36; i += 1) {
+      const wt = join(wtRoot, `pre-${String(i).padStart(2, "0")}`);
+      git(repo, "worktree", "add", "-b", `codex/pre-${i}`, wt, "main");
+      preExisting.push(wt);
+    }
+
+    // Put an earlier commit and untouched dirty file on pre-existing worktree #34 (outside MAX_WORKTREES).
+    const untouchedWt = preExisting[34]!;
+    writeFileSync(join(untouchedWt, "old.txt"), "preexisting\n");
+    git(untouchedWt, "add", "old.txt");
+    git(untouchedWt, "commit", "-m", "preexisting commit on untouched worktree");
+    writeFileSync(join(untouchedWt, "dirty.txt"), "already dirty before turn\n");
+
+    const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: repo,
+    }) as Record<string, any>;
+    assert.ok(base.baseline);
+    assert.equal(base.baseline.scan_complete, false);
+    assert.equal(base.baseline.known_worktrees_complete, true);
+    assert.ok(!(realpathSync(untouchedWt) in base.baseline.worktrees));
+    assert.ok(realpathSync(untouchedWt) in base.baseline.known_worktree_heads);
+
+    // 1. Mid-turn newly created worktree (#37) is captured even though baseline.scan_complete is false.
+    const newWt = join(repo, ".local", "wt-mid-turn");
+    mkdirSync(join(repo, ".local"), { recursive: true });
+    git(repo, "worktree", "add", "-b", "codex/mid-turn-new", newWt, "main");
+    writeFileSync(join(newWt, "created.ts"), "export const ok = true;\n");
+    git(newWt, "add", "created.ts");
+    git(newWt, "commit", "-m", "mid-turn worktree commit");
+
+    const afterNew = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base.baseline,
+    }) as Record<string, any>;
+    assert.ok(afterNew.git_changes, "mid-turn worktree must be captured when >32 pre-existing worktrees exist");
+    assert.equal(afterNew.git_changes.branch, "codex/mid-turn-new");
+    assert.equal(afterNew.git_changes.worktree_rel, ".local/wt-mid-turn");
+    assert.deepEqual(afterNew.git_changes.files, [{ path: "created.ts", status: "A", added: 1, removed: 0 }]);
+    assert.equal("other_worktrees" in afterNew.git_changes, false);
+
+    // 2. A commit inside an unscanned pre-existing worktree (#35) is also detected via HEAD delta.
+    const movedWt = preExisting[35]!;
+    const base2 = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: repo,
+    }) as Record<string, any>;
+    assert.ok(!(realpathSync(movedWt) in base2.baseline.worktrees));
+    writeFileSync(join(movedWt, "moved.ts"), "export const moved = 1;\n");
+    git(movedWt, "add", "moved.ts");
+    git(movedWt, "commit", "-m", "commit in pre-existing unscanned worktree");
+
+    const afterMove = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base2.baseline,
+    }) as Record<string, any>;
+    assert.ok(afterMove.git_changes, "HEAD-changed pre-existing worktree must be captured");
+    assert.equal(afterMove.git_changes.branch, "codex/pre-35");
+    assert.deepEqual(afterMove.git_changes.files, [{ path: "moved.ts", status: "A", added: 1, removed: 0 }]);
+    assert.equal("other_worktrees" in afterMove.git_changes, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
