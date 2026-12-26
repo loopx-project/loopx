@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .benchmark_regular_file_io import atomic_write_regular_bytes
+
 BENCHMARK_PUBLIC_ARTIFACT_SUFFIXES = (
     ".compact.json",
     ".public.json",
@@ -246,14 +248,27 @@ def materialize_public_benchmark_artifacts(
         if expected_sha256 and hashlib.sha256(content).hexdigest() != expected_sha256:
             block("artifact_sha256_mismatch")
             continue
+        cursor = root
+        symlink_escape = False
+        for part in Path(relative).parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                symlink_escape = True
+                break
+        if symlink_escape:
+            block("artifact_destination_escape")
+            continue
         destination = (root / relative).resolve()
         if root not in destination.parents:
             block("artifact_destination_escape")
             continue
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(destination.name + ".tmp")
-        temporary.write_bytes(content)
-        temporary.replace(destination)
+        atomic_write_regular_bytes(
+            destination,
+            content,
+            mode=0o644,
+            reject_existing_symlink=True,
+            fsync_directory=True,
+        )
         written_basenames.append(destination.name)
 
     return {

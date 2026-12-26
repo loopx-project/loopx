@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
+from .benchmark_regular_file_io import read_regular_bytes
 
 BENCHMARK_SOURCE_REVISION_FENCE_SCHEMA_VERSION = "benchmark_source_revision_fence_v0"
 _FULL_GIT_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -206,7 +207,9 @@ def _inspect_companion_manifest(
     if not resolved_manifest.is_file():
         raise BenchmarkSourceRevisionFenceError("companion_manifest_not_file")
     try:
-        observed_sha256 = hashlib.sha256(resolved_manifest.read_bytes()).hexdigest()
+        observed_sha256 = hashlib.sha256(
+            read_regular_bytes(cursor, reject_hardlinks=False)
+        ).hexdigest()
     except OSError as exc:
         raise BenchmarkSourceRevisionFenceError(
             "companion_manifest_unreadable"

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any
 from ...domain_state import default_domain_state_file_path
 from ...file_lock import exclusive_file_lock
 from ...registry import atomic_write_json
+from .benchmark_regular_file_io import read_regular_json
 from .concurrency_envelope import (
     BENCHMARK_RESOURCE_HEADROOM_RECEIPT_SCHEMA_VERSION,
     _now_iso,
@@ -380,11 +380,11 @@ def default_benchmark_token_capacity_path(
 
 def read_benchmark_token_capacity_state(path: str | Path) -> dict[str, Any] | None:
     target = Path(path).expanduser()
-    if not target.exists():
+    try:
+        payload = read_regular_json(target, reject_hardlinks=False)
+    except FileNotFoundError:
         return None
-    return normalize_benchmark_token_capacity_state(
-        json.loads(target.read_text(encoding="utf-8"))
-    )
+    return normalize_benchmark_token_capacity_state(payload)
 
 
 def _target_tokens(policy: Mapping[str, Any]) -> int:

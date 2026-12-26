@@ -22,6 +22,7 @@ from ...control_plane.effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,
 )
+from .benchmark_regular_file_io import open_regular_text_read, read_regular_json
 from .cost_attribution import (
     BenchmarkCostAttributionError,
     DEFAULT_BENCHMARK_PRICING_CATALOG,
@@ -183,8 +184,6 @@ def extract_codex_rollout_efficiency_metrics(
       normalizing `input_tokens = input + cacheRead + cacheWrite` identically to Workbench `piUsage`)
     """
     path = Path(rollout_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Session rollout file not found: {path}")
 
     cli_steps = 0
     sum_exec_input = 0
@@ -217,7 +216,7 @@ def extract_codex_rollout_efficiency_metrics(
             if last_ts_ms is None or ts_ms > last_ts_ms:
                 last_ts_ms = ts_ms
 
-    with path.open("r", encoding="utf-8") as stream:
+    with open_regular_text_read(path, encoding="utf-8", reject_hardlinks=False) as stream:
         for raw_line in stream:
             line = raw_line.strip()
             if not line:
@@ -357,10 +356,8 @@ def extract_codex_rollout_efficiency_metrics(
 
 
 def _load_acceptance_tree_json(path: str | Path) -> dict[str, Any]:
-    tree_path = Path(path).expanduser().resolve()
-    if not tree_path.is_file():
-        raise FileNotFoundError(f"AcceptanceTree JSON file not found: {tree_path}")
-    parsed = json.loads(tree_path.read_text(encoding="utf-8"))
+    tree_path = Path(path).expanduser()
+    parsed = read_regular_json(tree_path, reject_hardlinks=False)
     if not isinstance(parsed, dict):
         raise ValueError("AcceptanceTree JSON must decode to a JSON object")
     return parsed

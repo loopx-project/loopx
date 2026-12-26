@@ -170,15 +170,17 @@ def test_repeated_artifact_excerpts_share_one_fresh_read(pack, monkeypatch):
     data["sources"].append({**data["sources"][0], "id": "prior", "first_line": 1, "text": "Prior question"})
     data["episodes"][0]["source_ids"].append("prior")
     input_path.write_text(json.dumps(data))
-    calls = []
-    original = type(input_path).read_bytes
+    from loopx.capabilities.benchmark_toolkit import trajectory_assessment_store as store
 
-    def observed(path):
+    calls = []
+    original = store.read_regular_bytes
+
+    def observed(path, **kwargs):
         if path == sources / "result.txt":
             calls.append(path)
-        return original(path)
+        return original(path, **kwargs)
 
-    monkeypatch.setattr(type(input_path), "read_bytes", observed)
+    monkeypatch.setattr(store, "read_regular_bytes", observed)
     registered = register_pack(**scope, input_path=input_path, source_root=sources, title="Multiple excerpts")
     assert len(calls) == 1
     calls.clear()
@@ -188,7 +190,7 @@ def test_repeated_artifact_excerpts_share_one_fresh_read(pack, monkeypatch):
     # must still invalidate the pack, rather than trusting path/size/mtime.
     path = sources / "result.txt"
     stat = path.stat()
-    original_bytes = original(path)
+    original_bytes = original(path, reject_hardlinks=False)
     path.write_bytes(original_bytes.replace(b"Prior", b"Other"))
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     calls.clear()
@@ -2048,8 +2050,9 @@ def test_source_scoped_deep_namespace_uses_windows_extended_path_without_shorten
         assert len(str(pack_manifest)) > 260
         assert windows_extended_path(pack_manifest).is_file()
         assert any(
-            p.endswith(f"{registered['pack_id']}.tmp") for p in seen_paths
-        ), "_write must pass pack manifest .tmp path through windows_extended_path"
+            f".{registered['pack_id']}.json." in p and p.endswith(".tmp")
+            for p in seen_paths
+        ), "_write must pass pack manifest unique .tmp path through windows_extended_path"
         assert any(
             namespace in p and "trajectory-assessments" in p for p in seen_paths
         ), "_owner must preserve the full source namespace and route through windows_extended_path"

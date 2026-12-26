@@ -8,6 +8,7 @@ existing TS owner still owns episode eligibility, analysis identity and judgment
 from __future__ import annotations
 
 from collections.abc import Callable
+import errno
 from functools import wraps
 import hashlib
 import json
@@ -22,6 +23,11 @@ from ...control_plane.effect_runtime import (
 )
 from ...control_plane.runtime.file_paths import windows_extended_path
 from ...file_lock import exclusive_file_lock
+from .benchmark_regular_file_io import (
+    open_regular_binary_read,
+    read_regular_bytes,
+    read_regular_json,
+)
 from .trajectory_assessment import (
     _digest,
     _windows_plain_path,
@@ -119,7 +125,7 @@ def _verify_sources(
             data = staged_sources[artifact]
         else:
             path = _source_path(Path(record["source_root"]), artifact)
-            data = path.read_bytes()
+            data = read_regular_bytes(path, reject_hardlinks=False)
         digest = hashlib.sha256(data).hexdigest()
         lines = None
         for source in sources:
@@ -176,14 +182,14 @@ def _request_usage_record(value: object) -> object:
 
 def _usage_rows(path: Path, digest):
     """Hash the exact captured bytes while parsing one JSONL record at a time."""
-    with path.open("rb") as stream:
+    with open_regular_binary_read(path, reject_hardlinks=False) as stream:
         for line_number, line in enumerate(stream, 1):
             digest.update(line)
             yield line_number, json.loads(line.decode("utf-8"))
 
 
 def _source_digest(path: Path) -> str:
-    with path.open("rb") as stream:
+    with open_regular_binary_read(path, reject_hardlinks=False) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -352,7 +358,7 @@ def _native_outcome_samples(record: dict, capture: dict) -> list | None:
     """Read the same frozen bytes without extending persisted pack identity."""
     try:
         artifact = _source_path(Path(record["source_root"]), capture["artifact"])
-        raw = artifact.read_bytes()
+        raw = read_regular_bytes(artifact, reject_hardlinks=False)
         if hashlib.sha256(raw).hexdigest() != capture["artifact_sha256"]:
             return None
         prepared = effect_runtime_result("benchmark.trajectory.prepare", {
@@ -369,9 +375,10 @@ def _native_outcome_samples(record: dict, capture: dict) -> list | None:
 
 def _index(owner: Path) -> dict:
     path = owner / "packs.json"
-    if not path.exists():
+    try:
+        value = read_regular_json(path, reject_hardlinks=False)
+    except FileNotFoundError:
         return {"default_pack_id": None, "pack_ids": []}
-    value = json.loads(path.read_text(encoding="utf-8"))
     for pack_id in value["pack_ids"]:
         _opaque(pack_id)
     if value["default_pack_id"] not in value["pack_ids"]:
@@ -388,9 +395,12 @@ def _resolve(
     if not pack_id or _opaque(pack_id) not in index["pack_ids"]:
         raise PackUnavailable("pack_not_registered")
     path = owner / "packs" / f"{pack_id}.json"
-    if path.is_symlink():
-        raise PackUnavailable("invalid_registration")
-    record = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        record = read_regular_json(path, reject_hardlinks=False)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EMLINK):
+            raise PackUnavailable("invalid_registration") from exc
+        raise
     if (
         record["owner_goal_id"] != owner_goal_id
         or _pack_id(owner_goal_id, record) != pack_id
@@ -460,7 +470,7 @@ def register_pack(
     """Trusted operator only; no HTTP/renderer path-registration endpoint."""
     if not title.strip():
         raise ValueError("A case/window title is required")
-    input_value = json.loads(windows_extended_path(input_path).read_text(encoding="utf-8"))
+    input_value = read_regular_json(windows_extended_path(input_path), reject_hardlinks=False)
     if (loopx_human_attention_start is None) != (loopx_human_attention_end is None):
         raise ValueError(
             "LoopX human attention start and end must be supplied together"
@@ -485,7 +495,7 @@ def register_pack(
             "input": input_value,
             "config": config or DEFAULT_CONFIG,
             "generation_defaults": not config,
-            **({"case_study": json.loads(windows_extended_path(case_study_json).read_text(encoding="utf-8"))}
+            **({"case_study": read_regular_json(windows_extended_path(case_study_json), reject_hardlinks=False)}
                if case_study_json is not None else {}),
         },
     )
@@ -538,7 +548,9 @@ def register_pack(
             input_goal_id=record["input"]["scope"]["goal_id"],
         )
     if native_outcomes_json is not None:
-        data = _source_path(source_root, native_outcomes_json).read_bytes()
+        data = read_regular_bytes(
+            _source_path(source_root, native_outcomes_json), reject_hardlinks=False
+        )
         measured = effect_runtime_result("benchmark.trajectory.prepare", {
             "input": record["input"], "config": record["config"],
             "native_outcomes": json.loads(data),
@@ -563,12 +575,13 @@ def register_pack(
             )
         index = _index(owner)
         path = owner / "packs" / f"{pack_id}.json"
-        if path.exists():
-            if json.loads(path.read_text(encoding="utf-8")) != record:
-                raise PackUnavailable("registration_conflict")
-        else:
+        try:
+            existing_record = read_regular_json(path, reject_hardlinks=False)
+        except FileNotFoundError:
             _write(path, record)
-            path.chmod(0o600)
+        else:
+            if existing_record != record:
+                raise PackUnavailable("registration_conflict")
         if pack_id not in index["pack_ids"]:
             index["pack_ids"].append(pack_id)
         if select_default or index["default_pack_id"] is None:
@@ -652,7 +665,10 @@ def inspect_pack(
         prepared = _prepared(record, output_language)
     identity = prepared if output_language is not None else record
     directory = _job(owner, identity, identity["analysis_key"])
-    job = read_job(directory) if (directory / "receipt.json").exists() else None
+    try:
+        job = read_job(directory)
+    except FileNotFoundError:
+        job = None
     result_job, result_directory = job, directory
     if job and job["status"] != "succeeded" and prepared.get("display_request"):
         # An explicit translation retry does not erase its saved partial
@@ -678,7 +694,9 @@ def inspect_pack(
             if reason == "method_changed":
                 # Read a previously qualified artifact without applying today's
                 # rubric. The old receipt must bind its frozen input and bytes.
-                payload = (result_directory / "assessment.json").read_bytes()
+                payload = read_regular_bytes(
+                    result_directory / "assessment.json", reject_hardlinks=False
+                )
                 if (
                     result_job.get("input_sha256") != _digest(record["input"])
                     or result_job.get("assessment_sha256")
@@ -699,10 +717,9 @@ def inspect_pack(
                     "benchmark.trajectory.qualify",
                     {
                         **prepared,
-                        "output": json.loads(
-                            (result_directory / "model-output.json").read_text(
-                                encoding="utf-8"
-                            )
+                        "output": read_regular_json(
+                            result_directory / "model-output.json",
+                            reject_hardlinks=False,
                         ),
                     },
                 )
