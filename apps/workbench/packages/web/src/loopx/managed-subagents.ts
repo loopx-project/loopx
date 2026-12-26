@@ -343,18 +343,44 @@ export function buildManagedSubagentEntries(
   return out;
 }
 
-/** Dedupe key preferring conversationId, then callId/agentId, then entry id. */
-export function hostSubagentDedupeKey(
-  row: Pick<DispatchedAgentEntry, 'conversationId' | 'agentId' | 'id'> & { callId?: string | null },
-): string {
-  const conv = row.conversationId?.trim();
-  if (conv) return `conv:${conv}`;
-  const call = (row.callId ?? row.agentId)?.trim();
-  if (call) return `call:${call}`;
-  return `id:${row.id}`;
+type DedupeableSubagentRow = Pick<DispatchedAgentEntry, 'conversationId' | 'agentId' | 'id' | 'parentSessionId' | 'parentThreadId' | 'target'> & {
+  callId?: string | null;
+};
+
+function parentScopeOf(row: Pick<DedupeableSubagentRow, 'parentSessionId' | 'parentThreadId' | 'target'>): string {
+  const session = row.parentSessionId?.trim();
+  if (session) return session;
+  const thread = row.parentThreadId?.trim();
+  if (thread) return thread;
+  if (row.target?.kind === 'host_subagent') {
+    const targetId = row.target.threadId?.trim();
+    if (targetId) return targetId;
+  }
+  return '';
 }
 
-/** Merge thread-observed and managed-session subagents without duplicating rows lacking conversationId. */
+function dedupeKeysOf(row: DedupeableSubagentRow): { convKey: string | null; callKey: string | null; idKey: string | null } {
+  const conv = row.conversationId?.trim();
+  const call = row.callId?.trim() || row.agentId?.trim() || '';
+  const id = row.id.trim();
+  const scope = parentScopeOf(row);
+  return {
+    convKey: conv ? `conv:${conv}` : null,
+    callKey: call ? `call:${scope}:${call}` : null,
+    idKey: id ? `id:${scope}:${id}` : null,
+  };
+}
+
+/** Dedupe key preferring global conversationId, then parent-scoped callId/agentId, then parent-scoped entry id. */
+export function hostSubagentDedupeKey(row: DedupeableSubagentRow): string {
+  const { convKey, callKey, idKey } = dedupeKeysOf(row);
+  return convKey ?? callKey ?? idKey ?? 'id:';
+}
+
+/**
+ * Merge thread-observed and managed-session subagents without cross-session collisions,
+ * empty-string fallthrough bugs, or duplicate call-only + conversationId rows.
+ */
 export function mergeHostSubagentsByGoal(
   threadSubagentsByGoal: ReadonlyMap<string, readonly DispatchedAgentEntry[]>,
   managedSubagentsByGoal: ReadonlyMap<string, readonly DispatchedAgentEntry[]>,
@@ -365,14 +391,36 @@ export function mergeHostSubagentsByGoal(
   }
   for (const [goalId, managedRows] of managedSubagentsByGoal) {
     const existing = merged.get(goalId) ?? [];
-    const seen = new Set(existing.map(hostSubagentDedupeKey));
-    const next = [...existing];
-    for (const row of managedRows) {
-      const key = hostSubagentDedupeKey(row);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      next.push(row);
-    }
+    const next: DispatchedAgentEntry[] = [];
+    const byConv = new Map<string, number>();
+    const byCall = new Map<string, number>();
+    const byId = new Map<string, number>();
+    const registerKeys = (idx: number, keys: ReturnType<typeof dedupeKeysOf>) => {
+      if (keys.convKey) byConv.set(keys.convKey, idx);
+      if (keys.callKey) byCall.set(keys.callKey, idx);
+      if (!keys.convKey && !keys.callKey && keys.idKey) byId.set(keys.idKey, idx);
+    };
+    const insert = (row: DispatchedAgentEntry) => {
+      const keys = dedupeKeysOf(row);
+      const matchIdx = (keys.convKey ? byConv.get(keys.convKey) : undefined)
+        ?? (keys.callKey ? byCall.get(keys.callKey) : undefined)
+        ?? (!keys.convKey && !keys.callKey && keys.idKey ? byId.get(keys.idKey) : undefined);
+      if (matchIdx === undefined) {
+        const idx = next.length;
+        next.push(row);
+        registerKeys(idx, keys);
+        return;
+      }
+      const current = next[matchIdx]!;
+      const currentKeys = dedupeKeysOf(current);
+      if (!currentKeys.convKey && keys.convKey) {
+        next[matchIdx] = row;
+      }
+      registerKeys(matchIdx, currentKeys);
+      registerKeys(matchIdx, keys);
+    };
+    for (const row of existing) insert(row);
+    for (const row of managedRows) insert(row);
     merged.set(goalId, next);
   }
   return merged;

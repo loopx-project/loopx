@@ -153,7 +153,11 @@ export class ManagedSessionSubagents {
   private readonly cacheTtlMs: number;
   private readonly observationTimeoutMs: number;
   private readonly fallbackCwd: () => string;
-  private cache: { fetchedAt: number; sessions: Map<string, ManagedUpstreamSessionMeta> } | null = null;
+  private cache: {
+    fetchedAt: number;
+    sessions: Map<string, ManagedUpstreamSessionMeta>;
+    checkedMissing: Set<string>;
+  } | null = null;
   private inFlightMeta: Promise<{ sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean }> | null = null;
   private readonly reads = new Map<string, ObservationRead>();
 
@@ -163,10 +167,18 @@ export class ManagedSessionSubagents {
     this.fallbackCwd = opts.fallbackCwd ?? (() => process.cwd());
   }
 
-  private async fetchMetadata(force = false): Promise<{ sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean }> {
+  private mapCoreError(err: unknown): HttpError {
+    const status = err instanceof CoreError && err.status === 503 ? 503 : 502;
+    const message = err instanceof Error && err.message ? err.message : 'LoopX Core unavailable';
+    return new HttpError(status, message, { code: 'loopx_core_unavailable' });
+  }
+
+  private async fetchMetadata(
+    force = false,
+  ): Promise<{ sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean; fromCache: boolean }> {
     const now = Date.now();
     if (!force && this.cache && now - this.cache.fetchedAt < this.cacheTtlMs) {
-      return { sessions: this.cache.sessions, complete: true };
+      return { sessions: this.cache.sessions, complete: true, fromCache: true };
     }
     if (!this.inFlightMeta) {
       this.inFlightMeta = coreJson<AttachedSessionsPayload>('/api/attached-sessions', {}, this.opts.core)
@@ -175,7 +187,7 @@ export class ManagedSessionSubagents {
           const complete = payload?.managed_upstream_complete !== false && Array.isArray(payload?.managed_upstream_sessions);
           // Never cache incomplete scans as authoritative.
           if (complete) {
-            this.cache = { fetchedAt: Date.now(), sessions: parsed };
+            this.cache = { fetchedAt: Date.now(), sessions: parsed, checkedMissing: new Set() };
           }
           return { sessions: parsed, complete };
         })
@@ -183,7 +195,20 @@ export class ManagedSessionSubagents {
           this.inFlightMeta = null;
         });
     }
-    return this.inFlightMeta;
+    const result = await this.inFlightMeta;
+    return { ...result, fromCache: false };
+  }
+
+  private recordCheckedMissing(
+    fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean; fromCache: boolean },
+    ids: readonly string[] | undefined,
+  ): void {
+    if (fetched.fromCache || !fetched.complete || !ids || !this.cache || this.cache.sessions !== fetched.sessions) return;
+    for (const id of ids) {
+      if (!fetched.sessions.has(id) && this.cache.checkedMissing.size < 1024) {
+        this.cache.checkedMissing.add(id);
+      }
+    }
   }
 
   private resolveWorkspaceCwd(meta: ManagedUpstreamSessionMeta): string {
@@ -254,14 +279,21 @@ export class ManagedSessionSubagents {
       if (requestedIds.length === 0) return empty;
     }
 
-    let fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean };
+    let fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean; fromCache: boolean };
     try {
       fetched = await this.fetchMetadata(false);
+      // Force one refresh on uncached misses so newly attached sessions show up immediately,
+      // while genuinely nonexistent IDs recorded in checkedMissing stay negative-cached within TTL.
+      const missingFromCache = fetched.fromCache
+        && requestedIds !== undefined
+        && requestedIds.some(id => !fetched.sessions.has(id) && !this.cache?.checkedMissing.has(id));
+      if (missingFromCache) {
+        fetched = await this.fetchMetadata(true);
+      }
+      this.recordCheckedMissing(fetched, requestedIds);
     } catch (err) {
       // Never mask upstream failures with an expired cache marked complete or a 200 empty payload.
-      const status = err instanceof CoreError && err.status === 503 ? 503 : 502;
-      const message = err instanceof Error && err.message ? err.message : 'LoopX Core unavailable';
-      throw new HttpError(status, message, { code: 'loopx_core_unavailable' });
+      throw this.mapCoreError(err);
     }
     const sessions = fetched.sessions;
     if (!fetched.complete && (requestedIds === undefined || requestedIds.some(id => !sessions.has(id)))) {
@@ -346,19 +378,20 @@ export class ManagedSessionSubagents {
       throw new HttpError(400, 'invalid subagent conversation id');
     }
 
-    let fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean };
+    let fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean; fromCache: boolean };
     try {
       fetched = await this.fetchMetadata(false);
-    } catch {
-      throw new HttpError(502, 'LoopX Core unavailable');
+    } catch (err) {
+      throw this.mapCoreError(err);
     }
 
     let meta = fetched.sessions.get(coreSessionId);
     if (!meta) {
       try {
         fetched = await this.fetchMetadata(true);
-      } catch {
-        throw new HttpError(502, 'LoopX Core unavailable');
+        this.recordCheckedMissing(fetched, [coreSessionId]);
+      } catch (err) {
+        throw this.mapCoreError(err);
       }
       meta = fetched.sessions.get(coreSessionId);
     }
@@ -405,6 +438,7 @@ export class ManagedSessionSubagents {
     const result = await adapter.readSubagentHistory(conversationId, cwd, {
       threadId: coreSessionId,
       running: subagent.status === 'running',
+      parentSessionId: meta.upstreamSessionId,
     });
     return {
       threadId: coreSessionId,

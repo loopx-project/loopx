@@ -211,6 +211,13 @@ test('groupStewardWorkSteps keeps consecutive invoke_subagent calls merged by de
   assert.equal(groupStewardWorkSteps(steps, false, undefined, { keepSubagentStepsSeparate: false }).length, 1);
   // Inline subagent card context keeps consecutive spawn steps unmerged.
   assert.equal(groupStewardWorkSteps(steps, false, undefined, { keepSubagentStepsSeparate: true }).length, 2);
+  // Trailing-separator titles (e.g. "invoke_subagent/") match isSubagentSpawnStep === false and stay mergeable.
+  const trailingSep: ManagerWorkStep[] = [
+    { id: 't1', kind: 'tool', state: 'completed', title: 'invoke_subagent/' },
+    { id: 't2', kind: 'tool', state: 'completed', title: 'invoke_subagent/' },
+  ];
+  assert.equal(isSubagentSpawnStep(trailingSep[0]!), false);
+  assert.equal(groupStewardWorkSteps(trailingSep, false, undefined, { keepSubagentStepsSeparate: true }).length, 1);
 });
 
 test('buildManagedSubagentEntries groups observed rows by goalId with managed_session target', () => {
@@ -394,29 +401,47 @@ test('mergeHostSubagentsByGoal deduplicates using conversationId, callId/agentId
   });
 
   assert.equal(hostSubagentDedupeKey(base({ conversationId: childA, agentId: 'call-1', id: 'id-1' })), `conv:${childA}`);
-  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, agentId: 'call-1', id: 'id-1' })), 'call:call-1');
-  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, agentId: '', id: 'id-1' })), 'id:id-1');
+  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, agentId: 'call-1', id: 'id-1' })), 'call:t1:call-1');
+  // Empty callId string must fall through to agentId (not stop at "").
+  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, callId: '   ', agentId: 'call-fallback', id: 'id-1' } as Partial<DispatchedAgentEntry>)), 'call:t1:call-fallback');
+  assert.equal(hostSubagentDedupeKey(base({ conversationId: null, agentId: '', id: '  id-1  ' })), 'id:t1:id-1');
 
   const threadMap = new Map<string, DispatchedAgentEntry[]>([
     [goalId, [
-      base({ id: 'thread-conv', conversationId: childA, agentId: 'call-conv-thread' }),
-      base({ id: 'thread-call', conversationId: null, agentId: 'call-shared' }),
-      base({ id: 'thread-empty-1', conversationId: null, agentId: '' }),
+      base({ id: 'thread-conv', conversationId: childA, agentId: 'call-conv-thread', parentSessionId: 'sess-1' }),
+      base({ id: 'thread-call', conversationId: null, agentId: 'agy-step-1-0', parentSessionId: 'sess-1' }),
+      base({ id: 'thread-upgrade', conversationId: null, agentId: 'call-upgrade', parentSessionId: 'sess-2' }),
+      base({ id: 'thread-empty-1', conversationId: null, agentId: '', parentSessionId: 'sess-1' }),
     ]],
   ]);
   const managedMap = new Map<string, DispatchedAgentEntry[]>([
     [goalId, [
-      base({ id: 'managed-conv-dup', conversationId: childA, agentId: 'call-conv-managed' }),
-      base({ id: 'managed-call-dup', conversationId: null, agentId: 'call-shared' }),
-      base({ id: 'thread-empty-1', conversationId: null, agentId: '' }),
-      base({ id: 'managed-empty-distinct', conversationId: null, agentId: '' }),
+      base({ id: 'managed-conv-dup', conversationId: childA, agentId: 'call-conv-managed', parentSessionId: 'sess-1' }),
+      // Same callId in same parentSessionId dedupes.
+      base({ id: 'managed-call-dup', conversationId: null, agentId: 'agy-step-1-0', parentSessionId: 'sess-1' }),
+      // Same callId in a DIFFERENT parentSessionId MUST NOT collide.
+      base({ id: 'managed-call-other-session', conversationId: null, agentId: 'agy-step-1-0', parentSessionId: 'sess-other' }),
+      // Cross-representation: same parent + callId now carrying conversationId upgrades and dedupes.
+      base({ id: 'managed-upgrade-conv', conversationId: childB, agentId: 'call-upgrade', parentSessionId: 'sess-2' }),
+      base({ id: 'thread-empty-1', conversationId: null, agentId: '', parentSessionId: 'sess-1' }),
+      base({ id: 'managed-empty-distinct', conversationId: null, agentId: '', parentSessionId: 'sess-1' }),
+      // Identical empty-agent id in a different parent session must not collide.
+      base({ id: 'thread-empty-1', conversationId: null, agentId: '', parentSessionId: 'sess-other' }),
     ]],
   ]);
 
   const merged = mergeHostSubagentsByGoal(threadMap, managedMap).get(goalId) ?? [];
   assert.deepEqual(
-    merged.map(row => row.id),
-    ['thread-conv', 'thread-call', 'thread-empty-1', 'managed-empty-distinct'],
+    merged.map(row => [row.id, row.parentSessionId ?? null, row.conversationId]),
+    [
+      ['thread-conv', 'sess-1', childA],
+      ['thread-call', 'sess-1', null],
+      ['managed-upgrade-conv', 'sess-2', childB],
+      ['thread-empty-1', 'sess-1', null],
+      ['managed-call-other-session', 'sess-other', null],
+      ['managed-empty-distinct', 'sess-1', null],
+      ['thread-empty-1', 'sess-other', null],
+    ],
   );
 });
 

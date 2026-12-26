@@ -1303,7 +1303,17 @@ export class CodexAppServerAdapter implements AgentAdapter {
     return liveRow ?? diskRow;
   }
 
-  async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {
+  async readSubagentHistory(
+    conversationId: string,
+    cwd: string,
+    opts?: { threadId?: string; maxEvents?: number; running?: boolean; parentSessionId?: string },
+  ) {
+    if (opts?.parentSessionId) {
+      const { configDir, sessionPath } = await this.sessionLocation(opts.parentSessionId, cwd);
+      if (sessionPath) {
+        return readCodexSubagentHistory(configDir, conversationId, opts);
+      }
+    }
     const homes = await codexCandidateHomes(this.env, cwd);
     let last: SubagentHistory = { events: [], truncated: false, unavailable: 'transcript_not_found' };
     for (const configDir of homes) {
