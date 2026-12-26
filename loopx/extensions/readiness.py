@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from .extensions_regular_file_io import open_resolved_regular_binary_read
 from .ts_runtime import (
     TsExtensionRuntimeUnavailableError,
     call_ts_extension_host,
@@ -51,7 +52,9 @@ def _python_executable_for_script(path: Path) -> str | None:
     """Resolve the interpreter selected by one verified console script."""
 
     try:
-        first_line = path.open("rb").readline(4096).decode("utf-8")
+        _, _, handle = open_resolved_regular_binary_read(path)
+        with handle:
+            first_line = handle.readline(4096).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         first_line = ""
     selected: Path | None = None
@@ -125,11 +128,10 @@ def extension_runtime(manifest: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _file_identity(path: Path, *, executable: bool) -> tuple[Path, str] | None:
     try:
-        path = path.resolve(strict=True)
-        stat = path.stat()
-        if not path.is_file() or (executable and stat.st_mode & 0o111 == 0):
-            return None
-        with path.open("rb") as file:
+        resolved, opened, file = open_resolved_regular_binary_read(path)
+        with file:
+            if executable and opened.st_mode & 0o111 == 0:
+                return None
             content_digest = hashlib.file_digest(file, "sha256").hexdigest()
     except OSError:
         return None
@@ -137,11 +139,11 @@ def _file_identity(path: Path, *, executable: bool) -> tuple[Path, str] | None:
         "schema_version": RUNTIME_ENTRYPOINT_IDENTITY_SCHEMA_VERSION,
         "kind": "file_artifact",
         "executable": executable,
-        "size": stat.st_size,
+        "size": opened.st_size,
         "content_sha256": content_digest,
     }
     serialized = json.dumps(identity, sort_keys=True, separators=(",", ":"))
-    return path, hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return resolved, hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def resolved_entrypoint_identity(command: str) -> tuple[Path, str] | None:

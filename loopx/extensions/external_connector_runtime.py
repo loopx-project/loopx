@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from enum import Enum
@@ -447,11 +445,14 @@ def _resolve_owner_local_path(
 ) -> Path:
     root = Path(project).expanduser().resolve()
     relative = PurePosixPath(_owner_local_ref(ref, field=field))
-    resolved = (root / Path(*relative.parts)).resolve()
+    raw_candidate = root / Path(*relative.parts)
+    resolved = raw_candidate.resolve()
     try:
         resolved.relative_to(root)
     except ValueError as exc:
         raise ValueError(f"{field} escapes the owner project") from exc
+    if raw_candidate.is_symlink():
+        return raw_candidate.parent.resolve() / raw_candidate.name
     return resolved
 
 
@@ -494,11 +495,13 @@ def _default_cursor_state() -> dict[str, Any]:
 
 
 def _load_cursor_state(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return _default_cursor_state()
+    from .extensions_regular_file_io import read_regular_json
+
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        value = read_regular_json(path)
+    except FileNotFoundError:
+        return _default_cursor_state()
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("external connector cursor state is unreadable") from exc
     if (
         not isinstance(value, Mapping)
@@ -538,24 +541,14 @@ def _load_cursor_state(path: Path) -> dict[str, Any]:
 
 
 def _write_private_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=path.parent,
+    from .extensions_regular_file_io import atomic_write_private_text
+
+    atomic_write_private_text(
+        path,
+        json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+        reject_existing_symlink=True,
     )
-    temporary = Path(temporary_name)
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(dict(payload), handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _event_path(inbox: Path, event_id: str) -> Path:
@@ -564,12 +557,16 @@ def _event_path(inbox: Path, event_id: str) -> Path:
 
 
 def _stored_events(inbox: Path) -> list[dict[str, Any]]:
+    from .extensions_regular_file_io import read_regular_json
+
     events: list[dict[str, Any]] = []
     events_root = inbox / "events"
+    if events_root.is_symlink():
+        raise ValueError("external connector inbox event is unreadable")
     for path in sorted(events_root.glob("*.json")) if events_root.is_dir() else []:
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            value = read_regular_json(path)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise ValueError("external connector inbox event is unreadable") from exc
         if not isinstance(value, Mapping):
             raise TypeError("external connector inbox event is invalid")
