@@ -94,7 +94,10 @@ def test_timeout_preserves_fixture_when_windows_leader_exited_but_pipes_are_open
     script.parent.mkdir()
     script.touch()
     monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(process_runtime, "os", SimpleNamespace(name="nt"))
+    # Model Windows process ownership, but keep the real fixture link checks.
+    monkeypatch.setattr(
+        process_runtime, "os", SimpleNamespace(name="nt", path=os.path, lstat=os.lstat),
+    )
 
     def close():
         pytest.fail("a descendant can still own the output pipe")
@@ -112,10 +115,13 @@ def test_timeout_preserves_fixture_when_windows_leader_exited_but_pipes_are_open
     )
 
     assert result["status"] == "timed_out"
+    assert result["ok"] is False and result["returncode"] is None
     assert result["stdout_tail"] == "partial output"
     fixture_root, = tmp_path.glob("loopx-smoke-*")
+    assert fixture_root.is_dir()
     assert str(fixture_root) in result["reason"]
     assert "cleanup unconfirmed after leader exit" in result["reason"]
+    assert "fixture cleanup failed" not in result["reason"]
 
 
 @pytest.mark.parametrize(

@@ -30,11 +30,11 @@ from loopx.control_plane.runtime import status_projection_cache as status_cache_
 from loopx.control_plane.runtime import time as runtime_time_read_model  # noqa: E402
 from loopx.control_plane.scheduler import time as scheduler_time_read_model  # noqa: E402
 from loopx.control_plane.todos import active_state_todo_parser as active_state_todo_parser_read_model  # noqa: E402
-from loopx.control_plane.todos import monitor_metadata as monitor_metadata_read_model  # noqa: E402
-from loopx.control_plane.todos import projection as todo_projection_read_model  # noqa: E402
+from loopx.control_plane.todos import todo_semantics as todo_projection_read_model  # noqa: E402
 from loopx.control_plane.todos.contract import (  # noqa: E402
     TODO_TASK_CLASS_ADVANCEMENT,
     TODO_TASK_CLASS_MONITOR,
+    plan_todo_creation_scope,
 )
 from loopx.control_plane.todos import todo_summary as todo_read_model  # noqa: E402
 from loopx.control_plane.todos.todo_summary import (  # noqa: E402
@@ -158,10 +158,21 @@ def assert_wrapper_parity() -> None:
     assert stripped is not None
     assert stripped.isoformat() == "2026-01-01T00:00:00+00:00", stripped
     assert status_module.parse_timestamp("not-a-time") is None
-    assert monitor_metadata_read_model.require_monitor_metadata_scope(
-        monitor_metadata={"next_due_at": "2026-01-01T00:00:00Z"},
-        role="agent", task_class="continuous_monitor",
-    ) == {"next_due_at": "2026-01-01T00:00:00Z"}
+    assert plan_todo_creation_scope(
+        role="agent",
+        intent={"task_class": "continuous_monitor"},
+        registered_agents=[],
+        goal_id="loopx-meta",
+        unblocks_todo_id=None,
+        unblocks_todo_id_declared=False,
+        monitor_metadata={
+            "next_due_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-02T00:00:00Z",
+        },
+    )["monitor_metadata"] == {
+        "next_due_at": "2026-01-01T00:00:00Z",
+        "expires_at": "2026-01-02T00:00:00Z",
+    }
 
 
 def assert_dependency_blocker_parity() -> None:

@@ -34,6 +34,7 @@ from ..agents.identity import (
     build_identity_aware_prompt_upgrade,
     build_quota_agent_identity,
 )
+from ..agents.supervisor import project_supervised_peer_alerts
 from ..effect_program import ReceiptBoundMonitorPhase, ReceiptBoundReplayPhase
 from ..goals.goal_frontier import (
     build_goal_frontier_projection_context_from_status,
@@ -56,13 +57,9 @@ from ..quota.projection_repair import (
     build_state_projection_gap_repair_hint,
 )
 from ..quota.recent_runs import (
+    agent_delivery_history,
     build_monitor_debt_arbitration as _build_monitor_debt_arbitration,
-)
-from ..quota.recent_runs import (
     goal_latest_runs as _goal_latest_runs,
-)
-from ..quota.recent_runs import (
-    latest_accountable_agent_delivery as _latest_accountable_agent_delivery,
 )
 from ..quota.stall_repair import (
     apply_stall_repair_delivery_guard,
@@ -180,7 +177,6 @@ class _QuotaDecisionPreparation:
     goal_frontier_projection: dict[str, Any]
     latest_replan_ack: dict[str, Any] | None
     projection_gap: dict[str, Any] | None
-    boundary_projection_repair: dict[str, Any] | None
     include_scheduler_detail: bool
     codex_app_current_rrule: Any
     codex_app_automation_id: Any
@@ -188,12 +184,14 @@ class _QuotaDecisionPreparation:
     delivery_continuity_anchor: dict[str, Any] | None
     delivery_continuity_todo: dict[str, Any] | None
     prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
+    periodic_replan_work: dict[str, Any] | None = None
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
     workspace_guard_stall: dict[str, Any] | None = None
     agent_todo_terminal_source_items: list[dict[str, Any]] | None = None
     todo_backlog_hygiene: dict[str, Any] | None = None
     triaged_backlog_hygiene_digests: list[str] | None = None
+    supervised_peer_alerts: dict[str, Any] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -638,20 +636,6 @@ def _pending_receipt_resume_is_ready(
     )
 
 
-def _receipt_delivery_continuity(
-    payload: dict[str, Any], goal_id: str, agent_id: str | None,
-    todos: list[dict[str, Any]],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    anchor = (
-        _latest_accountable_agent_delivery(payload, goal_id=goal_id, agent_id=agent_id)
-        if agent_id else None
-    )
-    todo_id = normalize_todo_id((anchor or {}).get("todo_id"))
-    todo = next((candidate for candidate in todos
-                 if normalize_todo_id(candidate.get("todo_id")) == todo_id), None)
-    return anchor, todo
-
-
 def _prepare_gate_selection_candidates(
     *, agent_identity: dict[str, Any] | None,
     source_items: list[dict[str, Any]], planning_items: list[dict[str, Any]],
@@ -747,13 +731,42 @@ def _apply_agent_scoped_user_todo_override(
     return {**item, "quota": quota}, quota, project_asset
 
 
+def _delivery_continuity_todo(
+    anchor: dict[str, Any] | None, todos: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not anchor:
+        return None
+    return next((todo for todo in todos if normalize_todo_id(todo.get("todo_id")) == anchor["todo_id"]), None)
+
+
+def _quota_work_history(
+    payload: dict[str, Any], goal_id: str, agent_id: str | None, fresh_offer: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, object] | None, list[str]]:
+    runs = _goal_latest_runs(payload, goal_id=goal_id)
+    if not agent_id:
+        return runs, None, None, []
+    anchor, progress = agent_delivery_history(runs, agent_id)
+    # Transport only check identities and times from the same bounded window.
+    checks = [
+        {"agent_id": run.get("agent_id"), "todo_id": event.get("todo_id") or run.get("todo_id"),
+         "generated_at": run.get("generated_at")}
+        for run in runs if isinstance(event := run.get("monitor_event"), dict)
+    ]
+    history: dict[str, object] = {}
+    if fresh_offer and anchor:
+        history.update(previous_delivery_todo_id=anchor["todo_id"], delivered_at=anchor["generated_at"])
+    if checks:
+        history["checks"] = checks
+    return runs, anchor, history or None, progress if fresh_offer else []
+
+
 def _backlog_hygiene_ack_sources(
-    status_payload: dict[str, Any],
+    latest_runs: list[dict[str, Any]],
     goal_id: str,
     item: Mapping[str, Any],
     project_asset: Mapping[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    sources = [*_goal_latest_runs(status_payload, goal_id=goal_id), item, project_asset or {}]
+    sources = [*latest_runs, item, project_asset or {}]
     return [
         {key: source[key] for key in ("agent_id", "autonomous_replan_ack", "agent_vision") if key in source}
         for source in sources
@@ -808,9 +821,16 @@ def _prepare_quota_should_run_item(
         if isinstance(agent_identity, dict)
         else None
     )
+    fresh_offer = bool(agent_frontier_id) and not (
+        requested_action_todo_id or retained_action_selection_todo_id
+        or receipt_bound_todo_id or receipt_bound_replan_obligation_id
+    )
+    latest_runs, delivery_continuity_anchor, monitor_history, progress_todo_ids = _quota_work_history(
+        status_payload, safe_goal_id, agent_frontier_id, fresh_offer,
+    )
     item, project_asset, agent_lane_recommendation = _scope_status_item_to_agent_lane(
         item=item,
-        latest_runs=_goal_latest_runs(status_payload, goal_id=safe_goal_id),
+        latest_runs=latest_runs,
         agent_id=requested_agent_id,
         public_safe_compact_text=_protocol_action_text,
     )
@@ -833,9 +853,14 @@ def _prepare_quota_should_run_item(
         agent_identity=agent_identity,
         available_capabilities=effective_available_capabilities,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        # A fresh offer must be acquirable. Bound work still needs its original
+        # evidence for preparation, settlement, replay or an explicit refusal.
+        include_execution_holds=fresh_offer,
+        monitor_history=monitor_history,
+        progress_todo_ids=progress_todo_ids,
         consume_vision_wait_basis=latest_vision is not None,
         consume_backlog_hygiene=True,
-        hygiene_ack_sources=_backlog_hygiene_ack_sources(status_payload, safe_goal_id, item, project_asset),
+        hygiene_ack_sources=_backlog_hygiene_ack_sources(latest_runs, safe_goal_id, item, project_asset),
         backlog_hygiene_out=backlog_hygiene_out,
     )
     todo_backlog_hygiene = cast(dict[str, Any] | None, backlog_hygiene_out.get("report"))
@@ -885,20 +910,16 @@ def _prepare_quota_should_run_item(
         }
         recovery_allowed = False
         reason = str(quota["reason"])
-    boundary_agent_id = normalize_todo_claimed_by((agent_identity or {}).get("agent_id"))
-    delivery_continuity_anchor, delivery_continuity_todo = _receipt_delivery_continuity(
-        status_payload, safe_goal_id, boundary_agent_id, agent_todo_source_items,
-    )
     reward_memory_experiment_status = _resolve_reward_memory_experiment_from_status(
         status_payload,
         goal_id=safe_goal_id,
-        agent_id=boundary_agent_id,
+        agent_id=agent_frontier_id,
     )
     boundary_registry_value = str(status_payload.get("registry") or "").strip()
     goal_boundary = _goal_boundary(
         registry_goal or item,
         item=item,
-        agent_id=boundary_agent_id,
+        agent_id=agent_frontier_id,
         registry_path=Path(boundary_registry_value) if boundary_registry_value else None,
         operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         reward_memory_experiment_status=reward_memory_experiment_status,
@@ -921,13 +942,13 @@ def _prepare_quota_should_run_item(
         health_items=health_items,
         user_todo_summary=user_todo_summary,
         agent_todo_summary=agent_todo_summary,
-        agent_id=boundary_agent_id,
+        agent_id=agent_frontier_id,
         user_todo_source_items=user_todo_source_items,
         agent_todo_source_items=agent_todo_source_items,
         standing_decision_authority=_standing_decision_authority_from_status_item(
             item,
             project_asset=project_asset,
-            agent_id=boundary_agent_id,
+            agent_id=agent_frontier_id,
         ),
         available_capabilities=effective_available_capabilities,
     )
@@ -941,7 +962,7 @@ def _prepare_quota_should_run_item(
     monitor_debt_arbitration = _build_monitor_debt_arbitration(
         status_payload,
         goal_id=safe_goal_id,
-        agent_id=boundary_agent_id,
+        agent_id=agent_frontier_id,
     )
     agent_monitor_only, work_lane_contract, task_orchestration_contract = (
         _build_agent_work_lane(
@@ -949,7 +970,7 @@ def _prepare_quota_should_run_item(
             status_payload=status_payload,
             project_asset=project_asset,
             goal_id=safe_goal_id,
-            agent_id=boundary_agent_id,
+            agent_id=agent_frontier_id,
             goal_boundary=goal_boundary,
             agent_identity=agent_identity,
             agent_todo_summary=agent_todo_summary,
@@ -1162,7 +1183,6 @@ def _prepare_quota_should_run_item(
         normal_delivery_allowed = False
         recovery_allowed = False
         reason = str(projection_gap_repair.get("reason") or reason)
-    boundary_projection_repair = None
     state_path = goal_state_path(registry_goal)
     return _QuotaDecisionPreparation(
         status_payload=status_payload,
@@ -1204,7 +1224,7 @@ def _prepare_quota_should_run_item(
         agent_monitor_only=agent_monitor_only,
         work_lane_contract=(
             _with_auxiliary_gate_scope(work_lane_contract, task_orchestration_user_blockers,
-                agent_id=boundary_agent_id) if scoped_user_gate_fallback else work_lane_contract
+                agent_id=agent_frontier_id) if scoped_user_gate_fallback else work_lane_contract
         ),
         receipt_bound_agent_next_action=receipt_bound_agent_next_action,
         task_orchestration_contract=task_orchestration_contract,
@@ -1222,15 +1242,15 @@ def _prepare_quota_should_run_item(
         goal_frontier_projection=goal_frontier_projection,
         latest_replan_ack=goal_frontier_context.get("latest_replan_ack"),
         projection_gap=projection_gap,
-        boundary_projection_repair=boundary_projection_repair,
         include_scheduler_detail=include_scheduler_detail,
         codex_app_current_rrule=codex_app_current_rrule,
         codex_app_automation_id=codex_app_automation_id,
         resolved_scheduler_context=resolved_scheduler_context,
         delivery_continuity_anchor=delivery_continuity_anchor,
-        delivery_continuity_todo=delivery_continuity_todo,
+        delivery_continuity_todo=_delivery_continuity_todo(delivery_continuity_anchor, agent_todo_source_items),
         prioritize_initial_replan_todo=prioritize_initial_replan_todo,
         agent_todo_terminal_source_items=agent_todo_display_views["terminal"],
         todo_backlog_hygiene=todo_backlog_hygiene,
         triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
+        supervised_peer_alerts=project_supervised_peer_alerts(goal=registry_goal, current_agent_id=agent_frontier_id or requested_agent_id, status_payload=status_payload, latest_runs=latest_runs),
     )

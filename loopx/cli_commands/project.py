@@ -1,22 +1,88 @@
 from __future__ import annotations
 
-from ..control_plane.coordination.legacy_writer_fence import LegacyCoordinationWriterFenced
-from ..control_plane.coordination.shadow_management import ShadowManagementError
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
-
 import argparse
+import importlib
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..capabilities.machine_configuration.goal_storage import new_goal_storage_target
-from ..control_plane.projects.registry import (
-    PROJECT_KINDS,
-    bind_session,
-    recreate_goal,
-    register_project_goal,
-    resolve_project,
-    unbind_session,
-)
+if TYPE_CHECKING:
+    from ..capabilities.machine_configuration.goal_storage import new_goal_storage_target
+    from ..control_plane.coordination.legacy_writer_fence import (
+        LegacyCoordinationWriterFenced,
+    )
+    from ..control_plane.coordination.local_authority import (
+        LocalCoordinationAuthorityUnavailable,
+    )
+    from ..control_plane.coordination.shadow_management import ShadowManagementError
+    from ..control_plane.effect_runtime import (
+        EffectRuntimeRemoteError,
+        EffectRuntimeStartupError,
+    )
+    from ..control_plane.projects.registry import (
+        bind_session,
+        recreate_goal,
+        register_project_goal,
+        resolve_project,
+        unbind_session,
+    )
+
+PROJECT_KIND_CHOICES = ("work", "personal")
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "LegacyCoordinationWriterFenced": (
+        "..control_plane.coordination.legacy_writer_fence",
+        "LegacyCoordinationWriterFenced",
+    ),
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "ShadowManagementError": (
+        "..control_plane.coordination.shadow_management",
+        "ShadowManagementError",
+    ),
+    "EffectRuntimeRemoteError": (
+        "..control_plane.effect_runtime",
+        "EffectRuntimeRemoteError",
+    ),
+    "EffectRuntimeStartupError": (
+        "..control_plane.effect_runtime",
+        "EffectRuntimeStartupError",
+    ),
+    "new_goal_storage_target": (
+        "..capabilities.machine_configuration.goal_storage",
+        "new_goal_storage_target",
+    ),
+    "PROJECT_KINDS": ("..control_plane.projects.registry", "PROJECT_KINDS"),
+    "bind_session": ("..control_plane.projects.registry", "bind_session"),
+    "recreate_goal": ("..control_plane.projects.registry", "recreate_goal"),
+    "register_project_goal": ("..control_plane.projects.registry", "register_project_goal"),
+    "resolve_project": ("..control_plane.projects.registry", "resolve_project"),
+    "unbind_session": ("..control_plane.projects.registry", "unbind_session"),
+}
+
+
+def _ensure_runtime_imports() -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name, (module_name, attr_name) in _LAZY_EXPORTS.items():
+        if name in module_globals:
+            continue
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        value = getattr(importlib.import_module(module_name, __package__), attr_name)
+        globals().setdefault(name, value)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[[dict[str, object], str, Callable[[dict[str, object]], str]], None]
 
@@ -36,7 +102,7 @@ def register_project_commands(
     )
     add_subcommand_format(register_parser)
     register_parser.add_argument("--project-id", required=True)
-    register_parser.add_argument("--project-kind", required=True, choices=PROJECT_KINDS)
+    register_parser.add_argument("--project-kind", required=True, choices=PROJECT_KIND_CHOICES)
     register_parser.add_argument("--knowledge-root", required=True)
     register_parser.add_argument("--goal-id", required=True)
     register_parser.add_argument("--objective", required=True)
@@ -139,6 +205,15 @@ def render_project_command_markdown(payload: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _require_non_empty_path(value: str, flag: str) -> Path:
+    if not str(value).strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    try:
+        return Path(str(value)).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
+
+
 def handle_project_command(
     args: argparse.Namespace,
     *,
@@ -149,14 +224,20 @@ def handle_project_command(
 ) -> int | None:
     if args.command != "project":
         return None
+    _ensure_runtime_imports()
     try:
+        validated_runtime_root = (
+            _require_non_empty_path(runtime_root_arg, "--runtime-root")
+            if runtime_root_arg is not None
+            else None
+        )
         if args.project_command == "register":
             payload = register_project_goal(
                 registry_path=registry_path,
-                runtime_root=Path(runtime_root_arg).expanduser() if runtime_root_arg else None,
+                runtime_root=validated_runtime_root,
                 project_id=args.project_id,
                 project_kind=args.project_kind,
-                knowledge_root=Path(args.knowledge_root),
+                knowledge_root=_require_non_empty_path(args.knowledge_root, "--knowledge-root"),
                 goal_id=args.goal_id,
                 objective=args.objective,
                 non_goals=args.non_goal,
@@ -206,13 +287,34 @@ def handle_project_command(
                 operation_id=args.operation_id,
                 execute=args.execute,
             )
-    except (OSError, TypeError, ValueError, LegacyCoordinationWriterFenced, ShadowManagementError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
+    except (
+        OSError,
+        TypeError,
+        ValueError,
+        LegacyCoordinationWriterFenced,
+        LocalCoordinationAuthorityUnavailable,
+        ShadowManagementError,
+        EffectRuntimeRemoteError,
+        EffectRuntimeStartupError,
+    ) as exc:
+        extra = (
+            {**exc.payload, "error_code": exc.code}
+            if isinstance(
+                exc,
+                (
+                    LegacyCoordinationWriterFenced,
+                    LocalCoordinationAuthorityUnavailable,
+                    ShadowManagementError,
+                ),
+            )
+            else {}
+        )
         payload = {
+            **extra,
             "ok": False,
             "changed": False,
             "registry": str(registry_path),
             "error": str(exc),
-            **({"error_code": exc.code, **exc.payload} if isinstance(exc, (LegacyCoordinationWriterFenced, ShadowManagementError)) else {}),
         }
     payload.setdefault("registry", str(registry_path))
     print_payload(payload, output_format(args), render_project_command_markdown)

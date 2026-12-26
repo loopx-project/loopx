@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -71,7 +72,25 @@ def test_thin_cli_preserves_readable_admission_and_authority_with_host_scope(tmp
     assert budget["within_budget"] is True
     body = packet["task_body"]
     assert "Equal peer `worker-a` (peer_v1)" in body
-    assert f"scope: {scope}" in body
+    assert "scope: see --heartbeat-guidance below" in body
+    assert scope in body
+    guard_line = next(line for line in body.splitlines() if "quota should-run" in line)
+    guard_words = shlex.split(guard_line)
+    encoded_guidance, = (
+        word.split("=", 1)[1] for word in guard_words if word.startswith("--heartbeat-guidance=")
+    )
+    assert json.loads(encoded_guidance) == {"agent_scopes": [scope]}
+
+    # Non-Codex-App thin prompts continue to render scope inline without --heartbeat-guidance.
+    generic = json.loads(subprocess.check_output([
+        sys.executable, "-m", "loopx.entrypoint", "--format", "json",
+        "--registry", str(registry), "heartbeat-prompt", "--goal-id",
+        "synthetic-goal-validationx", "--agent-id", "worker-a", "--runtime-profile",
+        "generic_cli", "--thin", "--agent-scope", scope,
+    ], text=True))
+    assert generic["ok"] is True
+    assert f"scope: {scope}" in generic["task_body"]
+    assert "--heartbeat-guidance" not in generic["task_body"]
     assert "DONT_NOTIFY: no chat text" in body
     assert "required host quiet result in full" in body
     assert "required_reads before work" in body
@@ -95,6 +114,24 @@ def test_thin_cli_preserves_readable_admission_and_authority_with_host_scope(tmp
         "Honor root continuation, budget and stops",
     ):
         assert clause in body
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_thin_app_guard_is_the_single_source_of_current_scope_and_rules(tmp_path, monkeypatch, resumed):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    rule = "Only edit the active example."
+    scope = "Check the settlement once."
+    material = "Leave the shared queue unchanged."
+    body = build_heartbeat_prompt(
+        goal_id="local-example", agent_id="worker-a", registered_agents=["worker-a"], thin=True,
+        runtime_profile="codex_app_heartbeat", turn_instance_id="current-wake",
+        resumed_codex_session=resumed, agent_scopes=[scope], permission_rule=rule, material_queue_rule=material,
+    )["task_body"]
+    assert body.startswith("Resume " if resumed else "Advance ")
+    assert all(body.count(value) == 1 for value in (scope, rule, material))
+    guard = next(line for line in body.splitlines() if "quota should-run" in line)
+    encoded, = (word.split("=", 1)[1] for word in shlex.split(guard) if word.startswith("--heartbeat-guidance="))
+    assert json.loads(encoded) == {"agent_scopes": [scope], "permission_rule": rule, "material_queue_rule": material}
 
 
 def test_bound_codex_resume_shortens_wake_without_changing_the_guard(tmp_path):
@@ -262,7 +299,7 @@ def test_agent_input_projection_rejects_non_thin_generator_payload() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="native session journals require POSIX")
-@pytest.mark.parametrize("writer_version", ["0.162.0-alpha.2", "0.171.0-alpha.13.2"])
+@pytest.mark.parametrize("writer_version", ["0.162.0-alpha.2", "0.171.0-alpha.13.2", "0.172.0"])
 @pytest.mark.parametrize("moved_workspace", [False, True])
 def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, writer_version, moved_workspace):
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook, codex_context_directory
@@ -421,6 +458,38 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     observe(cold)
     assert load("--permission-rule", "Keep different evidence private.") == changed
 
+    def boundary(kind, turn):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {
+                "type": kind, "turn_id": turn, "root_turn_id": turn,
+            }}) + "\n")
+
+    def check_boundaries(workspace, packet, prefix):
+        # The end can precede the hook or fall between the hook and presentation.
+        for kind in ("task_complete", "task_completed", "turn_aborted"):
+            turn = f"{prefix}-ended-{kind}"
+            enter(workspace, root=turn, turn=turn)
+            boundary(kind, turn)
+            observe(packet, cwd=workspace, turn_id=turn)
+            present(json.dumps(packet))
+            assert load("--permission-rule", "Keep evidence private.") == packet, kind
+        for kind in ("task_started", "task_complete", "task_completed", "turn_aborted"):
+            turn = f"{prefix}-before-{kind}"
+            enter(workspace, root=turn, turn=turn)
+            observe(packet, cwd=workspace, turn_id=turn)
+            boundary(kind, "next" if kind == "task_started" else turn)
+            present(json.dumps(packet))
+            assert load("--permission-rule", "Keep evidence private.") == packet, kind
+        turn = f"{prefix}-presented"
+        enter(workspace, root=turn, turn=turn)
+        observe(packet, cwd=workspace, turn_id=turn)
+        present(json.dumps(packet))
+        boundary("task_completed", turn)
+        assert load("--permission-rule", "Keep evidence private.") == warm
+
+    if not moved_workspace:
+        check_boundaries(tmp_path.resolve(), load("--permission-rule", "Keep evidence private."), "original")
+
     moved = tmp_path / "moved-workspace"
     moved.mkdir()
     event("SessionStart", cwd=moved, source="resume", turn_id="moved-turn-1")
@@ -434,16 +503,8 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     observe(moved_cold, cwd=moved, turn_id="moved-turn-1")
     present(json.dumps(moved_cold))
     assert load("--permission-rule", "Keep evidence private.") == moved_cold
-    enter(moved, root="moved-turn-2", turn="moved-turn-2")
-    observe(moved_cold, cwd=moved, turn_id="moved-turn-2")
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
-    present(json.dumps(moved_cold))
-    assert load("--permission-rule", "Keep evidence private.") == moved_cold
-    enter(moved, root="moved-turn-3", turn="moved-turn-3")
-    observe(moved_cold, cwd=moved, turn_id="moved-turn-3")
-    present(json.dumps(moved_cold))
-    assert load("--permission-rule", "Keep evidence private.") == warm
+
+    check_boundaries(moved, moved_cold, "moved")
 
 
 def test_invalid_wake_anchor_skips_transcript_content(tmp_path, monkeypatch):

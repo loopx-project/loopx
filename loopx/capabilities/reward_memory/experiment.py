@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, cast
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, cast
 
 import hashlib
 import json
@@ -16,12 +17,35 @@ from ...control_plane.reward_memory import (
     reward_memory_goal_policy,
     reward_memory_host_coverage,
 )
-from ...control_plane.operator_inbox_binding import local_private_config_digest
+from ...control_plane.operator_inbox_binding import (
+    local_private_config_digest,
+    local_private_config_snapshot,
+)
 from ...control_plane.todos.contract import normalize_todo_claimed_by
-from ..context_providers import build_context_provider
-from ..context_providers.base import ContextProvider
-from ..context_providers.openviking_scope import classify_openviking_scope
 from . import _SCOPED_FEEDBACK_ADAPTER as SCOPED_FEEDBACK_ADAPTER
+
+if TYPE_CHECKING:
+    from ..context_providers.base import ContextProvider
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ContextProvider": ("..context_providers.base", "ContextProvider"),
+    "build_context_provider": ("..context_providers", "build_context_provider"),
+    "classify_openviking_scope": ("..context_providers.openviking_scope", "classify_openviking_scope"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 REWARD_MEMORY_EXPERIMENT_SCHEMA_VERSION = "reward_memory_experiment_config_v1"
@@ -89,9 +113,8 @@ def canonical_reward_memory_actor_peer_id(*, goal_id: str, agent_id: str) -> str
     )
 
 
-def _read_json_object(path: Path) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as handle:
-        payload = json.load(handle)
+def _decode_json_object(content: bytes) -> dict[str, Any]:
+    payload = json.loads(content.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("JSON root must be an object")
     return payload
@@ -259,7 +282,7 @@ def validate_reward_memory_goal_agent_scope(
                 "private Reward Memory actor_peer_id must be the canonical "
                 "Goal-scoped Agent actor"
             )
-        provider_scope = classify_openviking_scope(str(binding.get("scope_ref") or ""))
+        provider_scope = _lazy("classify_openviking_scope")(str(binding.get("scope_ref") or ""))
         if (
             provider_scope.visibility != "private"
             or provider_scope.actor_scope_id != expected_actor
@@ -360,7 +383,7 @@ def preflight_reward_memory_experiment_config(
                     + "\n",
                     encoding="utf-8",
                 )
-                configured_provider = provider or build_context_provider(
+                configured_provider = provider or _lazy("build_context_provider")(
                     {
                         "provider": binding["provider_id"],
                         "provider_binary": binding.get("provider_binary"),
@@ -726,16 +749,25 @@ def _normalize_v1(raw: Mapping[str, Any]) -> dict[str, Any]:
 def load_reward_memory_experiment_config(
     *, project: Path, config_path: str
 ) -> dict[str, Any]:
-    path = project / config_path
+    return load_reward_memory_config_snapshot(project=project, config_path=config_path)[0]
+
+
+def load_reward_memory_config_snapshot(
+    *, project: Path, config_path: str
+) -> tuple[dict[str, Any], str]:
+    snapshot = local_private_config_snapshot(project=project, config_path=config_path)
+    if snapshot is None:
+        raise ValueError("reward-memory experiment config is unavailable")
+    content, digest = snapshot
     try:
-        raw = _read_json_object(path)
-    except (OSError, ValueError) as exc:
+        raw = _decode_json_object(content)
+    except ValueError as exc:
         raise ValueError("reward-memory experiment config is unavailable") from exc
     if raw.get("schema_version") != REWARD_MEMORY_EXPERIMENT_SCHEMA_VERSION:
         raise ValueError(
             "reward-memory experiment config must use reward_memory_experiment_config_v1"
         )
-    return _normalize_v1(raw)
+    return _normalize_v1(raw), digest
 
 
 def resolve_reward_memory_surface_config(
@@ -853,7 +885,7 @@ def resolve_reward_memory_experiment(
     normalized_agent = normalize_todo_claimed_by(agent_id)
     if not normalized_agent:
         raise ValueError("agent_id must be a public-safe registered agent id")
-    registry = _read_json_object(registry_path)
+    registry = _decode_json_object(registry_path.read_bytes())
     goals = cast(list[Any], registry.get("goals")) if isinstance(registry.get("goals"), list) else []
     goal = next(
         (
@@ -931,7 +963,7 @@ def resolve_goal_reward_memory_experiment(
         return base | {"status": "config_missing", "available": False}, None
     project = Path(str(goal.get("repo") or "")).expanduser()
     try:
-        config = load_reward_memory_experiment_config(
+        config, loaded_digest = load_reward_memory_config_snapshot(
             project=project,
             config_path=policy["config_path"],
         )
@@ -962,7 +994,7 @@ def resolve_goal_reward_memory_experiment(
         config_path=policy["config_path"],
     )
     receipt = policy["enablement_receipts"].get(normalized_agent) or {}
-    digest_matches = bool(actual_digest) and all(
+    digest_matches = loaded_digest == actual_digest and all(
         value == actual_digest
         for value in (policy["config_digest"], receipt.get("config_digest"))
     )

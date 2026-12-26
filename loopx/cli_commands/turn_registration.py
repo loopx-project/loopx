@@ -15,6 +15,8 @@ from ..control_plane.turn_driver.host_binding import (
     resolve_default_turn_host,
 )
 from ..control_plane.turn_driver.execution_profile import (
+    CODEX_CLI_SANDBOXES,
+    DEFAULT_CODEX_TURN_SANDBOX,
     OAR_TURN_RUNTIME_CHOICES,
     REASONING_EFFORTS,
 )
@@ -23,8 +25,8 @@ from .turn_dsh_options import register_dsh_turn_options
 # Explicit host choices stay per-command: planning may name any host the Turn
 # driver routes, while run-once ships built-in adapters for codex-cli, dsh,
 # unified OAR runtimes, and generic-cli.
-PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "ark-managed-agent", "generic-cli"]
-RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "ark-managed-agent", "generic-cli"]
+PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "generic-cli"]
+RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "generic-cli"]
 
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
@@ -34,7 +36,7 @@ def turn_cli_execution_mode(host: str, requested: str | None) -> str:
     if requested is None:
         return (
             "isolated-headless"
-            if host in (MANAGED_TURN_HOST, "oar", "ark-managed-agent", "generic-cli")
+            if host in (MANAGED_TURN_HOST, "oar", "generic-cli")
             else "interactive-visible"
         )
     if (requested == "isolated-headless" and host in PLANNED_TURN_HOST_CHOICES
@@ -224,6 +226,46 @@ def register_turn_commands(
         "--manual-interval-bypass-reason",
         help="Explicit manual intent; bypass only the interval and record this start.",
     )
+    run_once.add_argument(
+        "--spend-ceiling-guard",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt this Turn into the managed spend-ceiling admission gate. "
+            "Inactive by default; a hard rule also needs an explicit "
+            "provider-enforced launch bound."
+        ),
+    )
+    run_once.add_argument(
+        "--spend-estimate-amount",
+        type=float,
+        default=None,
+        help=(
+            "Operator spend estimate, in the rule's unit. Advisory only: soft "
+            "mode keeps using it as a hint, and it never satisfies a hard "
+            "ceiling, which needs the Host launcher's executable bound."
+        ),
+    )
+    run_once.add_argument(
+        "--spend-estimate-unit",
+        choices=["tokens", "usd"],
+        default=None,
+        help="Unit of --spend-estimate-amount.",
+    )
+    adapters.add_argument(
+        "--host-hard-token-budget",
+        type=int,
+        default=None,
+        help=(
+            "Per-Turn token cap the chosen generic-cli adapter must enforce. "
+            "Requires --spend-ceiling-guard: without the managed gate no "
+            "bound reaches the Host, so the Turn is refused before launch. "
+            "With the gate, LoopX writes the bound into this Turn's host "
+            "request and requires the adapter to read it back before the "
+            "result is accepted. Only --host generic-cli exposes this bound "
+            "today."
+        ),
+    )
     adapters.add_argument(
         "--host-command-json",
         "--host-adapter-command-json",
@@ -243,8 +285,9 @@ def register_turn_commands(
     adapters.add_argument(
         "--host-recovery-command-json",
         help=(
-            "Trusted generic-cli argv prefix for read-only receipt lookup. LoopX appends "
-            "the original Turn key and sends the captured request on stdin. Supply the same "
+            "Trusted read-only receipt lookup for generic-cli or direct codex-cli. LoopX appends "
+            "the original Turn key and sends the captured request (Codex dispatch fingerprints "
+            "only) on stdin. Codex retry requires verified host termination and absence of effects. Supply the same "
             "prefix at dispatch and explicit resume, with an independent validation command."
         ),
     )
@@ -297,7 +340,7 @@ def register_turn_commands(
     )
     validation.add_argument(
         "--oar-sandbox",
-        choices=["read-only", "workspace-write", "danger-full-access"],
+        choices=CODEX_CLI_SANDBOXES,
         default="workspace-write",
         help=(
             "Permission posture enforced by LoopX session policy for --host oar "
@@ -344,12 +387,11 @@ def register_turn_commands(
     )
     validation.add_argument(
         "--codex-sandbox",
-        choices=["read-only", "workspace-write", "danger-full-access"],
-        default="read-only",
+        choices=CODEX_CLI_SANDBOXES,
         help=(
-            "Codex CLI sandbox (default: read-only). danger-full-access explicitly "
-            "disables the inner sandbox; callers must provide their own isolation. "
-            "The setting is passed explicitly for both new and resumed sessions."
+            f"Codex CLI permissions for selection and work (new ordinary Turns default to {DEFAULT_CODEX_TURN_SANDBOX}). "
+            "An existing read-only agent binding stays read-only when omitted. "
+            "Operation tools default to read-only. Use danger-full-access only with independent isolation."
         ),
     )
     adapters.add_argument(
@@ -367,7 +409,10 @@ def register_turn_commands(
     recovery.add_argument(
         "--retry-failed-turn",
         action="store_true",
-        help="Retry a failed transaction from its last side-effect-safe phase.",
+        help=(
+            "Retry a failed transaction from its last side-effect-safe phase. "
+            "Use --resume-turn-key with the original key to avoid planning a new Turn."
+        ),
     )
     resume = recovery.add_mutually_exclusive_group()
     resume.add_argument(
@@ -439,43 +484,12 @@ def _add_turn_decision_arguments(
     selection = selection_group if selection_group is not None else parser
     context = context_group if context_group is not None else parser
     recovery = recovery_group if recovery_group is not None else parser
-    adapters = adapters_group if adapters_group is not None else parser
     selection.add_argument("--goal-id", required=True)
     selection.add_argument("--agent-id", required=True)
     selection.add_argument(
         "--host",
-        choices=host_choices or ["codex-cli", "claude-code", "oar", "ark-managed-agent", "generic-cli"],
+        choices=host_choices or ["codex-cli", "claude-code", "oar", "generic-cli"],
         default=default_host,
-    )
-    adapters.add_argument(
-        "--ark-ma-agent-id",
-        help="Ark Managed Agent ID to execute when --host ark-managed-agent is selected.",
-    )
-    adapters.add_argument(
-        "--ark-ma-environment-id",
-        help="Optional Ark Managed Agent environment ID.",
-    )
-    adapters.add_argument(
-        "--ark-ma-env",
-        help="Optional Ark Managed Agent control-plane environment token.",
-    )
-    adapters.add_argument(
-        "--ark-ma-profile",
-        help="Optional managed-agent CLI profile name for --host ark-managed-agent.",
-    )
-    adapters.add_argument(
-        "--ark-ma-base-url",
-        help="Optional Ark Managed Agent data-plane base URL.",
-    )
-    adapters.add_argument(
-        "--ark-ma-vault-id",
-        action="append",
-        default=[],
-        help="Optional Ark MA credential vault ID (repeatable).",
-    )
-    adapters.add_argument(
-        "--ark-ma-cli",
-        help="Managed-agent CLI executable name/path for --host ark-managed-agent (or LOOPX_ARK_MA_CLI).",
     )
     selection.add_argument(
         "--oar-runtime",

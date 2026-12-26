@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -46,6 +47,32 @@ def core_python(tmp_path, wheels):
     return python
 
 
+def test_installed_doctor_rejects_changed_workspace_assets_and_recovers(core_python, wheels, tmp_path):
+    subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
+                   check=True, timeout=45)
+    entry = Path(_python_json(core_python, tmp_path, """
+import json
+from loopx.dashboard_launcher import default_packaged_assets_dir
+print(json.dumps(str(default_packaged_assets_dir() / "index.html")))
+"""))
+    assert entry.resolve().is_relative_to(tmp_path.resolve())
+    original = entry.read_bytes()
+    # Replace the file instead of writing through a potential uv cache hardlink.
+    entry.unlink()
+    entry.write_bytes(original + b"<!-- changed -->")
+    command = ["--format", "json", "doctor", "--installation-only", "--deep"]
+    broken = json.loads(_run(core_python, command, tmp_path, expected=1).stdout)
+    workspace, = broken["companion_distributions"]
+    assert not broken["ok"] and not workspace["ready"]
+    assert workspace["distribution"] == "loopx-workspace"
+    assert workspace["reason"] == "invalid_chat_bundle"
+    assert f"loopx-workspace=={workspace['core_version']}" in broken["fix"]
+
+    entry.write_bytes(original)
+    restored = json.loads(_run(core_python, command, tmp_path).stdout)
+    assert restored["ok"] and restored["companion_distributions"][0]["ready"]
+
+
 def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
     core, workspace = wheels
     with ZipFile(core) as core_zip, ZipFile(workspace) as workspace_zip:
@@ -56,17 +83,51 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert assets == manifest["files"].keys() | {"bundle-manifest.json"}
         assert all(sha256(workspace_zip.read(prefix + name)).hexdigest() == digest
                    for name, digest in manifest["files"].items())
-        assert "loopx/chat_server.py" in workspace_zip.namelist()
+        for path in ("loopx/chat_server.py", "loopx/chat/server.py"):
+            assert path in workspace_zip.namelist()
+            assert path not in core_zip.namelist()
+        assert "loopx/chat/actions.py" in workspace_zip.namelist()
+        assert "loopx/chat_actions.py" not in set(workspace_zip.namelist()) | set(core_zip.namelist())
         assert "loopx/chat/manager_context.py" in workspace_zip.namelist()
         assert "loopx/chat/loopx_mode.py" in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in core_zip.namelist()
+        assert "loopx/chat/agent.py" in workspace_zip.namelist()
+        assert "loopx/chat/agent.py" not in core_zip.namelist()
+        assert "loopx/chat_agent.py" not in set(workspace_zip.namelist()) | set(core_zip.namelist())
+        assert "loopx/chat/manager.py" in workspace_zip.namelist()
+        assert "loopx/chat/manager.py" not in core_zip.namelist()
+        assert "loopx/chat_manager.py" not in workspace_zip.namelist()
+        assert "loopx/chat_manager.py" not in core_zip.namelist()
         assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
         assert "loopx/chat_manager_context.py" not in core_zip.namelist()
-        assert "loopx/chat_store.py" not in core_zip.namelist()
-        assert "loopx/chat_action_store.py" in core_zip.namelist()
+        assert "loopx/chat/runtime.py" in workspace_zip.namelist()
+        assert "loopx/chat/runtime.py" not in core_zip.namelist()
+        assert "loopx/chat_runtime.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
+        assert "loopx/chat/store.py" in workspace_zip.namelist()
+        assert "loopx/chat/store.py" not in core_zip.namelist()
+        assert "loopx/chat_store.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
+        receipt_store = "loopx/control_plane/collaboration/action_store.py"
+        assert receipt_store in core_zip.namelist()
+        assert receipt_store not in workspace_zip.namelist()
+        assert "loopx/chat_action_store.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
+        assert "loopx/cli_commands/support_control.py" in workspace_zip.namelist()
+        assert "loopx/cli_commands/registry_inspection.py" in core_zip.namelist()
         assert {
+            "loopx/capabilities/native_chat/codex_task_fold.py",
+            "loopx/capabilities/native_chat/managed_goal_continuation.py",
+            "loopx/capabilities/native_chat/managed_inbox_read.py",
+            "loopx/managed_runtime/session_poll.py",
+            "loopx/capabilities/native_chat/managed_worktree.py",
+            "loopx/capabilities/native_chat/model_settings_api.py",
+            "loopx/capabilities/native_chat/queue_api.py",
+            "loopx/capabilities/native_chat/report_failure_proof.py",
+            "loopx/capabilities/native_chat/session_queue.py",
+            "loopx/capabilities/native_chat/steward_monitor_pump.py",
+            "loopx/capabilities/native_chat/transports.py",
+            "loopx/capabilities/native_chat/turn_feedback.py",
+            "loopx/capabilities/native_chat/turn_release.py",
             "loopx/capabilities/native_chat/steward_turn.py",
             "loopx/capabilities/native_chat/steward_turn_common.py",
             "loopx/capabilities/native_chat/steward_turn_context.py",
@@ -76,9 +137,23 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
             "loopx/capabilities/native_chat/steward_monitor.py",
             "loopx/capabilities/native_chat/steward_reports.py",
             "loopx/capabilities/native_chat/session_calendar_tasks.py",
+            "loopx/attached_session.py",
+            "loopx/attached_session_api.py",
+            "loopx/cli_commands/worker_bridge.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
+            "loopx/presentation/codex_attached_api.py",
+            "loopx/presentation/configuration_api.py",
+            "loopx/presentation/explore_results_api.py",
+            "loopx/presentation/goal_amendment_api.py",
+            "loopx/presentation/goal_direction_api.py",
+            "loopx/presentation/request_control_api.py",
             "loopx/extensions/lark/steward_reports.py",
         } <= set(workspace_zip.namelist())
+        assert {
+            "loopx/capabilities/native_chat/machine_defaults.py",
+            "loopx/capabilities/native_chat/github_pr_evidence.py",
+            "loopx/capabilities/native_chat/queued_admission.py",
+        } <= set(core_zip.namelist())
         assert "loopx/cli.py" not in workspace_zip.namelist()
         assert "loopx/control_plane/turn_driver/executor.py" in core_zip.namelist()
         assert "loopx/control_plane/collaboration/inbox_turn_start.py" in core_zip.namelist()
@@ -90,7 +165,7 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     source = "source-fixture"
     # Core must still read the typed store left by a previously installed Workspace.
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
 
     actions = ChatActionStore(runtime / "chat" / "actions").path
     original_actions = actions.read_bytes()
@@ -114,13 +189,16 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
 
     request_id = inbox("request", source, "--peer-agent-id", AGENT, "--operation-id", "core-peer-review",
                        "--brief-file", str(brief))["request_id"]
+    row, = inbox("status", AGENT, "--request-id", request_id)["rows"]
+    assert row["request_id"] == request_id and row["decision"]["status"] == "not_recorded"
+    assert "followthrough" in row
     probe = '''
 import json, sys
 from loopx.entrypoint import main
 
 assert main(json.loads(sys.argv[1])) == 0
 assert "loopx.capabilities.manager_context" not in sys.modules
-assert "loopx.chat_store" not in sys.modules
+assert "loopx.chat.store" not in sys.modules
 '''
     for agent in (AGENT, source):
         arguments = [*route, "quota", "should-run", "--goal-id", GOAL, "--agent-id", agent, "--dry-run"]
@@ -176,7 +254,7 @@ def test_core_forwards_source_backed_peer_context_without_workspace(core_python,
     before = source_records()
     assert not _python_json(core_python, tmp_path, """
 import importlib.util, json
-print(json.dumps(importlib.util.find_spec("loopx.chat_store") is not None))
+print(json.dumps(importlib.util.find_spec("loopx.chat") is not None and importlib.util.find_spec("loopx.chat.store") is not None))
 """)
     assert inbox("read", "agent-a")["items"][0]["request_id"] == receipt["request_id"]
     # The third agent is registered to the same Goal but outside the original audience grant.
@@ -271,7 +349,7 @@ def test_workspace_attached_session_broker_uses_core_entrypoint(core_python, tas
 import json
 from pathlib import Path
 from loopx.attached_session import enqueue_attached_agent_turn
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 assert importlib.util.find_spec("loopx.cli") is None
 turn, created = enqueue_attached_agent_turn(
     store=ChatSessionStore(Path({str(runtime)!r})), registry_path=Path({str(registry)!r}),
@@ -304,7 +382,7 @@ print(json.dumps(turn["turn_id"]))
     assert [session["session_id"] for session in sessions["sessions"]] == [session_id]
     status = _python_json(core_python, workspace, f"""import json
 from pathlib import Path
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 turn = ChatSessionStore(Path({str(runtime)!r})).load_turn({session_id!r}, {queued!r})
 print(json.dumps(turn["status"]))
 """)
@@ -325,6 +403,14 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
             "goal-portfolio", "--goal-id", GOAL, "--manager-view", view,
         ], workspace, expected=expected).stdout)
 
+    def registry_goals():
+        report = json.loads(_run(core_python, [
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "registry", "--goal-id", GOAL,
+        ], workspace).stdout)
+        return [row["id"] for row in report["goals"]]
+
+    assert registry_goals() == [GOAL]
     agents = manager_view("agents")
     assert [(row["goal_id"], row["agent_id"]) for row in agents["rows"]] == [(GOAL, AGENT)]
     workspace_views = ("portfolio", "todos", "deliveries")
@@ -348,6 +434,7 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
 
     subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
                    check=True, timeout=45)
+    assert registry_goals() == [GOAL]
     assert manager_view("agents") == agents
     for view in workspace_views:
         assert manager_view(view)["ok"]
@@ -363,27 +450,79 @@ assert u.find_spec("loopx.cli") is None
 with contextlib.redirect_stdout(io.StringIO()):
     assert main(["--help"]) == 0
     assert main(["commands", "--format", "json"]) == 0
+from loopx.cli_runtime import inspect_workspace_distribution
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+# A stale Core file cannot stand in for an adapter omitted by Workspace.
+record = next(path.locate() for path in owner.files if path.name == "RECORD")
+original = record.read_bytes()
+try:
+    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
+                                if not line.startswith(b"loopx/presentation/configuration_api.py,")))
+    partial = inspect_workspace_distribution(builtin_cli_present=False)
+    assert not partial["ready"] and "loopx.presentation.configuration_api" in partial["unowned_modules"]
+finally:
+    record.write_bytes(original)
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+assert "loopx.presentation.configuration_api" not in sys.modules
 assert "loopx.chat" not in sys.modules
+assert "loopx.chat.server" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
-assert "loopx.chat_store" not in sys.modules
+assert "loopx.chat.store" not in sys.modules
 assert "loopx.dashboard_launcher" not in sys.modules
+# A stale Core file must not mask an incomplete Workspace RECORD.
+from loopx.cli_runtime import inspect_workspace_distribution
+record = next(entry.locate() for entry in owner.files if entry.name == "RECORD")
+module = "loopx.capabilities.native_chat.managed_goal_continuation"
+prefix = (module.replace(".", "/") + ".py,").encode()
+original = record.read_bytes()
+try:
+    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
+                                if not line.startswith(prefix)))
+    partial = inspect_workspace_distribution(builtin_cli_present=False)
+    assert not partial["ready"] and module in partial["unowned_modules"]
+finally:
+    record.write_bytes(original)
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+assert module not in sys.modules
 analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
-    "chat_store": str(Path(owner.locate_file("loopx/chat_store.py"))),
+    "chat_store": str(Path(owner.locate_file("loopx/chat/store.py"))),
+    "record": str(next(item.locate() for item in owner.files if item.name == "RECORD")),
     "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
+    "support_control": str(Path(owner.locate_file("loopx/cli_commands/support_control.py"))),
     "has_analysis": any(p.as_posix() == analysis for p in core.files),
 }))
 """)
+    record = Path(installed["record"])
+    original_record = record.read_bytes()
+    try:
+        for resource in (
+            b"loopx/chat/actions.py,",
+            b"loopx/chat/agent.py,",
+            b"loopx/chat/manager.py,",
+            b"loopx/chat/runtime.py,",
+            b"loopx/chat/server.py,",
+            b"loopx/chat/session_open.py,",
+            b"loopx/chat/store.py,",
+        ):
+            reduced = b"".join(row for row in original_record.splitlines(keepends=True)
+                               if not row.startswith(resource))
+            assert reduced != original_record
+            record.write_bytes(reduced)
+            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+    finally:
+        record.write_bytes(original_record)
     combined = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert combined["package_fingerprint"] != before["package_fingerprint"]
     help_text = _run(core_python, ["--help"], workspace).stdout
-    assert "loopx dashboard" in help_text
+    assert "loopx chat" in help_text and "loopx dashboard" not in help_text
     endpoint_help = _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
     assert "chat-endpoint" in endpoint_help
 
     for label, suffix in (
+        ("support_control", ".py.missing"),
         ("chat_store", ".py.missing"),
         ("loopx_mode", ".py.missing"),
         ("bundle_manifest", ".json.missing"),
@@ -392,7 +531,7 @@ print(json.dumps({
         backup = target.with_name(target.name + suffix)
         target.rename(backup)
         try:
-            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+            assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
             commands_payload = json.loads(_run(core_python, ["commands", "--format", "json"], workspace).stdout)
             listed_names = {
                 match[1]
@@ -403,6 +542,7 @@ print(json.dumps({
             assert not (listed_names & {"chat", "chat-endpoint", "dashboard", "serve-status"})
             partial_identity = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
             assert "package_fingerprint" not in partial_identity
+            assert registry_goals() == [GOAL]
             assert manager_view("agents") == agents
             assert manager_view("portfolio", expected=1)["reason"] == "missing_files"
             for blocked in (
@@ -413,7 +553,7 @@ print(json.dumps({
         finally:
             backup.rename(target)
         assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == combined
-        assert "loopx dashboard" in _run(core_python, ["--help"], workspace).stdout
+        assert "loopx chat" in _run(core_python, ["--help"], workspace).stdout
         assert "chat-endpoint" in _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
         assert "dashboard" in _run(core_python, ["dashboard", "--help"], workspace).stdout
     native_spend = _python_json(core_python, workspace, f"""
@@ -457,10 +597,28 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
             assert Path(status["runtime_root"]).resolve() == expected_runtime.resolve()
             assert status["goal_count"] == goal_count
 
+    deprecated_dashboard = json.loads(
+        _run(core_python, [*route, "dashboard", "--format", "json"], workspace, expected=1).stdout
+    )
+    assert deprecated_dashboard["deprecated"] is True
+    assert deprecated_dashboard["workbench_cli_available"] is False
+    recommended_tokens = shlex.split(deprecated_dashboard["recommended_command"])
+    if os.name == "nt" and recommended_tokens[:1] == ["&"]:
+        recommended_tokens = recommended_tokens[1:]
+    assert Path(recommended_tokens[0]).resolve() == Path(core_python).resolve()
+    assert recommended_tokens[1:4] == ["-I", "-m", "loopx.entrypoint"]
+    assert [recommended_tokens[4], recommended_tokens[6], *recommended_tokens[8:]] == [
+        "--registry",
+        "--runtime-root",
+        "chat",
+    ]
+    assert Path(recommended_tokens[5]).resolve() == registry.resolve()
+    assert Path(recommended_tokens[7]).resolve() == runtime.resolve()
+
     observed = []
     for command in ("dashboard", "chat"):
         log = tmp_path / f"{command}.log"
-        argv = [*route, command, *options]
+        argv = [*route, command, *(["--legacy"] if command == "dashboard" else []), *options]
         if command == "chat":
             argv.append("--no-private-reactions")
         with _running_workspace(core_python, workspace, argv, log, port) as identity:
@@ -494,12 +652,13 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
 
     subprocess.run(["uv", "pip", "uninstall", "--python", core_python, "loopx-workspace"],
                    check=True, timeout=45)
+    assert registry_goals() == [GOAL]
     assert manager_view("agents") == agents
     for view in workspace_views:
         assert manager_view(view, expected=1)["error"] == "workspace_unavailable"
 
     assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == before
-    assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+    assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
     _run(core_python, ["dashboard"], workspace, expected=2)
     absent = _run(core_python, ["serve-status"], workspace, expected=2)
     assert "install the matching loopx-workspace wheel" in absent.stderr

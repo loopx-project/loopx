@@ -18,17 +18,17 @@ from types import SimpleNamespace
 from pathlib import Path
 
 import loopx.chat as chat
-import loopx.chat_agent as chat_agent
+import loopx.chat.agent as chat_agent
 import loopx.chat.providers as chat_providers
-import loopx.chat_runtime as chat_runtime
+import loopx.chat.runtime as chat_runtime
 import pytest
 
 
 @pytest.mark.parametrize("surface", ["turn", "session"])
 @pytest.mark.parametrize("failure", ["transient-space", "full-at-close", "permission", "stop", "identity-space", "journal-space"])
 def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monkeypatch, surface, failure):
-    from loopx.chat_store import ChatSessionStore
-    import loopx.chat_store as chat_store
+    from loopx.chat.store import ChatSessionStore
+    import loopx.chat.store as chat_store
 
     store = ChatSessionStore(tmp_path / "runtime")
     sid = store.create_session(goal_id="fixture", agent_id="codex",
@@ -146,7 +146,7 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
 @pytest.mark.parametrize("failure_kind", ["agent", "timeout", "runtime"])
 @pytest.mark.parametrize("control_unavailable", [False, True])
 def test_failed_worker_preserves_original_error_and_drains_followup(tmp_path, monkeypatch, failure_kind, control_unavailable):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane import chat_turn_acceptance
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 
@@ -207,7 +207,7 @@ def test_failed_worker_preserves_original_error_and_drains_followup(tmp_path, mo
 
 
 def test_transport_retry_refuses_unavailable_control_without_sending(tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane import chat_turn_acceptance
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 
@@ -235,7 +235,7 @@ def test_transport_retry_refuses_unavailable_control_without_sending(tmp_path, m
 @pytest.mark.parametrize("status", ["interrupting", "completed"])
 @pytest.mark.parametrize("failure_kind", ["agent", "timeout", "runtime"])
 def test_late_provider_failure_preserves_concurrent_stop_or_completion(tmp_path, monkeypatch, status, failure_kind):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane import chat_turn_acceptance
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 
@@ -704,7 +704,7 @@ def test_managed_chat_materializes_only_new_threads_without_a_turn(monkeypatch, 
 
 
 def test_failed_empty_thread_materialization_closes_without_publishing_or_replaying(monkeypatch, tmp_path):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     process = _FakeAppServerProcess()
     process.stdout = io.StringIO(process.stdout.getvalue() + json.dumps({
@@ -733,7 +733,7 @@ def test_failed_empty_thread_materialization_closes_without_publishing_or_replay
 
 @pytest.mark.parametrize("reported", [None, "fixture-model"])
 def test_requested_model_is_not_reported_as_observed_without_native_readback(tmp_path, monkeypatch, reported):
-    from loopx.chat_runtime import CodexAppServerAdapter
+    from loopx.chat.runtime import CodexAppServerAdapter
     response = {"thread": {"id": "model-readback"}, **({"model": reported} if reported else {})}
     process = _FakeAppServerProcess(thread_response=response)
     monkeypatch.setattr(chat_agent.shutil, "which", lambda _: "codex")
@@ -1719,6 +1719,8 @@ def test_project_filesystem_scope_is_verified_on_start_resume_and_pinned_per_tur
         assert Path(env["CODEX_HOME"]) != tmp_path / "account-codex"
         environment = params["config"]["shell_environment_policy"]
         assert environment["inherit"] == "none"
+        assert session.bulk_context_reader is verify_managed_reader
+        assert params["config"].get("tool_output_token_limit") == (20000 if verify_managed_reader else None)
         transport_key = "LOOPX_EFFECT_RUNTIME_TRANSPORT"
         assert environment["include_only"] == ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] + (
             [transport_key] if verify_managed_reader else []
@@ -2893,6 +2895,36 @@ def test_typed_bad_request_error_classifies_without_leaking_prose() -> None:
     assert "不会自动重放" in error.gate["next_action"]
 
 
+@pytest.mark.parametrize("terminal_method", ["error", "turn/completed"])
+def test_typed_model_not_found_names_the_cause_without_leaking_prose(monkeypatch, tmp_path, terminal_method):
+    error = {"codexErrorInfo": "modelNotFound", "message":
+             "The 'private-account-model' model is not supported when using Codex with a ChatGPT account."}
+    classified = chat_agent._terminal_turn_error(error, "generic fallback")
+    assert classified.error_code == chat_agent.UNSUPPORTED_MODEL_ERROR_CODE
+    assert str(classified) == "执行器当前不支持会话所选的模型，本轮未完成。"
+    assert classified.gate["kind"] == "host_tool_gate"
+    assert "换一个当前账户可用的模型" in classified.gate["next_action"]
+    assert "不会自动重放" in classified.gate["next_action"]
+    assert "private-account-model" not in str(classified) + json.dumps(classified.gate)
+
+    session = chat_agent.CodexChatAgentSession(
+        process=_FakeAppServerProcess(), messages=queue.Queue(),
+        thread_id="model-fixture", work_dir=tmp_path,
+    )
+    params = {"threadId": "model-fixture", "turnId": "refused-turn"}
+    if terminal_method == "error":
+        params.update(error=error, willRetry=False)
+    else:
+        params["turn"] = {"id": "refused-turn", "status": "failed", "error": error}
+    monkeypatch.setattr(session, "_request", lambda *a, **kw: {"turn": {"id": "refused-turn"}})
+    monkeypatch.setattr(session, "_next_event", lambda **kw: {"method": terminal_method, "params": params})
+    events = []
+    with pytest.raises(chat_agent.CodexChatAgentError) as caught:
+        session.send("Answer this synthetic request.", on_event=lambda k, p: events.append((k, p)))
+    assert caught.value.error_code == chat_agent.UNSUPPORTED_MODEL_ERROR_CODE
+    assert not any(k == "answer.final" for k, _ in events)
+
+
 @pytest.mark.parametrize("retry_info", [
     "rateLimitExceeded", "serverOverloaded",
     {"responseStreamConnectionFailed": {"httpStatusCode": 429}},
@@ -3032,7 +3064,7 @@ def test_turn_retry_keeps_the_adapter_selected_before_failed_start(tmp_path, mon
     import runpy
     from concurrent.futures import ThreadPoolExecutor
 
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     native_calls = tmp_path / "native-calls.jsonl"
     fixture = Path(__file__).resolve().parents[1] / "examples" / "loopx-chat-runtime-smoke.py"

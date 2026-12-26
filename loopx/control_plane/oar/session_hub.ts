@@ -9,10 +9,8 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import type {
   AvailableInstallation,
   Runtime,
@@ -30,6 +28,7 @@ import {
   type PromptRun,
   type SessionView,
   type TaskState,
+  type TurnTextPart,
 } from "@botiverse/oar/observe";
 import type {
   CompactionOutcome,
@@ -74,11 +73,25 @@ import {
 } from "./runtime_loader.ts";
 import type { ScriptedTurnSpec } from "./scripted_test_runtime.ts";
 import {
+  assertLiveSelection,
   buildLoopxSessionOptions,
+  resumeReadbackOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
-import { oarRecordPage, remainingOarRecordBytes } from "./session_wire.ts";
-import { OarSessionSqliteStore, type PersistedOarSession, type PersistenceHealth } from "./session_sqlite_store.ts";
+import { encodeOarCollection, remainingOarRecordBytes } from "./session_wire.ts";
+import { OarSessionSqliteStore, type OarFlushError, type PersistedOarSession, type PersistenceHealth } from "./session_sqlite_store.ts";
+
+function isBufferedDeltaRecord(record: RawEvent): boolean {
+  if (record.kind !== "frame") return false;
+  const events = record.body?.events;
+  if (!Array.isArray(events) || events.length === 0) return false;
+  return events.every(
+    (event) =>
+      event.kind === "text_delta" ||
+      event.kind === "tool_call_input_delta" ||
+      event.kind === "reasoning",
+  );
+}
 
 export interface OpenOarSessionParams {
   readonly sessionKey?: string;
@@ -124,6 +137,8 @@ export interface SendPromptParams {
   readonly inputId?: string;
   readonly turnId?: string;
   readonly codexChatAnswer?: boolean;
+  readonly expectedModel?: string;
+  readonly expectedEffort?: string;
   readonly images?: readonly InputImage[];
   readonly timeoutMs?: number;
   readonly grant?: TurnCapabilityGrantInput;
@@ -143,6 +158,7 @@ export interface SteerOrQueueParams {
   readonly inputId?: string;
   readonly expectedTurnId?: string;
   readonly requireSteer?: boolean;
+  readonly images?: readonly InputImage[];
 }
 
 export interface ReadRecordsParams {
@@ -193,139 +209,21 @@ interface ManagedSessionEntry {
   activeTurnAbort: AbortController | null;
   activeTurnAbortOutcome: Promise<ActiveTurnAbortOutcome> | null;
   activeTurnId: string | null;
+  activeCodexPrompt?: ReturnType<Session["prompt"]>;
   readonly expectedMaxTokens?: number;
   turnBudgetError: EffectRuntimeRequestError | null;
-  readonly cleanupOverlay?: (() => void) | null;
   readonly persistence: PersistenceHealth;
   activeTurnPersistence: { count: number; seqs: number[] } | null;
+  readonly epochBase: number;
 }
-
-// --- Upstream-pending OAR compatibility shims (quarantined for removal) ---
 
 /**
- * Upstream-pending shim: per-request `maxTokens` Cordis patch overlay for DSH.
+ * Per-turn runtime invariant guard for DSH `request/header` drift.
  *
- * Removal trigger: delete `DshMaxTokensOverlay`, `prepareDshMaxTokensOverlay`,
- * `verifyDshMaxTokensOverlayApplied`, and `dshRequestBudgetError` once
- * `@botiverse/oar` publishes native per-session `maxTokens` support on `dshRuntime`
- * (tracked in `botiverse/oar#1341`).
+ * `@botiverse/oar@0.145.0` enforces `SessionOptions.maxTokens` natively at
+ * open/resume time (`botiverse/oar#1341`); this check stays to catch any
+ * mid-turn header drift reported after session creation.
  */
-interface DshMaxTokensOverlay {
-  readonly wrapperCommand: string;
-  readonly appliedPath: string;
-  readonly cleanup: () => void;
-}
-
-function shellQuoteSingle(raw: string): string {
-  return `'${raw.replaceAll("'", "'\\''")}'`;
-}
-
-function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxTokensOverlay {
-  const dir = mkdtempSync(path.join(tmpdir(), "loopx-oar-dsh-budget-"));
-  const cleanup = (): void => {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup of private temporary overlay directory.
-    }
-  };
-  try {
-    const appliedPath = path.join(dir, "applied.ok");
-    const pluginPath = path.join(dir, "budget-overlay.mjs");
-    const patchPath = path.join(dir, "budget-patch.json");
-    const pluginSource = [
-      'import { writeFileSync } from "node:fs";',
-      'export const name = "loopx-dsh-max-tokens";',
-      "export function apply(ctx, config) {",
-      "  const limit = config?.maxTokens;",
-      '  if (!Number.isSafeInteger(limit) || limit <= 0 || typeof ctx?.on !== "function") {',
-      '    throw new Error("loopx-dsh-max-tokens requires positive safe integer maxTokens and Cordis ctx.on");',
-      "  }",
-      '  ctx.on("agent/request", async (_payload, next) => {',
-      "    const resolved = await next();",
-      "    return { ...resolved, maxTokens: limit };",
-      "  });",
-      '  if (typeof config?.appliedPath === "string" && config.appliedPath.length > 0) {',
-      '    writeFileSync(config.appliedPath, `${String(limit)}\\n`, { mode: 0o600 });',
-      "  }",
-      "}",
-      "",
-    ].join("\n");
-    writeFileSync(pluginPath, pluginSource, { mode: 0o600 });
-    writeFileSync(
-      patchPath,
-      JSON.stringify([
-        {
-          insert: [
-            {
-              id: "loopx-dsh-max-tokens",
-              name: pathToFileURL(pluginPath).href,
-              config: { maxTokens, appliedPath },
-            },
-          ],
-        },
-      ]),
-      { mode: 0o600 },
-    );
-    const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
-    if (process.platform === "win32") {
-      const helperPath = path.join(dir, "dsh-wrapper.mjs");
-      writeFileSync(
-        helperPath,
-        [
-          'import { spawnSync } from "node:child_process";',
-          `const real = ${JSON.stringify(command)};`,
-          `const patch = ${JSON.stringify(patchPath)};`,
-          "const argv = process.argv.slice(2);",
-          'const args = argv.includes("--profile") ? [...argv, "--patch", patch] : argv;',
-          'const res = spawnSync(real, args, { stdio: "inherit" });',
-          "process.exit(res.status ?? 1);",
-          "",
-        ].join("\n"),
-        { mode: 0o600 },
-      );
-      writeFileSync(
-        wrapperPath,
-        `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
-        { mode: 0o700 },
-      );
-    } else {
-      const quotedReal = shellQuoteSingle(command);
-      const quotedPatch = shellQuoteSingle(patchPath);
-      const wrapperSource = [
-        "#!/bin/sh",
-        'for arg in "$@"; do',
-        '  if [ "$arg" = "--profile" ]; then',
-        `    exec ${quotedReal} "$@" --patch ${quotedPatch}`,
-        "  fi",
-        "done",
-        `exec ${quotedReal} "$@"`,
-        "",
-      ].join("\n");
-      writeFileSync(wrapperPath, wrapperSource, { mode: 0o700 });
-    }
-    return { wrapperCommand: wrapperPath, appliedPath, cleanup };
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
-}
-
-function verifyDshMaxTokensOverlayApplied(
-  overlay: DshMaxTokensOverlay,
-  expectedMaxTokens: number,
-): void {
-  const applied =
-    existsSync(overlay.appliedPath) &&
-    readFileSync(overlay.appliedPath, "utf8").trim() === String(expectedMaxTokens);
-  if (!applied) {
-    throw new EffectRuntimeRequestError(
-      "DSH runtime did not apply the requested per-request maxTokens limit",
-      "oar_dsh_output_token_limit_unsupported",
-    );
-  }
-}
-
 function dshRequestBudgetError(record: RawEvent, expectedMaxTokens: number): EffectRuntimeRequestError | null {
   if (record.kind !== "frame" || record.body.type !== "session/event:request/header") return null;
   const native = record.body.native as {
@@ -337,6 +235,17 @@ function dshRequestBudgetError(record: RawEvent, expectedMaxTokens: number): Eff
     `DSH request header reported maxTokens=${String(observed)} instead of requested ${String(expectedMaxTokens)}`,
     "oar_dsh_output_token_limit_unsupported",
   );
+}
+
+function isDshMaxTokensUnsupportedError(error: unknown): boolean {
+  if (error instanceof EffectRuntimeRequestError) {
+    return (
+      error.code === "oar_unsupported_session_option" &&
+      error.message.includes("maxTokens")
+    );
+  }
+  const err = error as { name?: unknown; option?: unknown } | null;
+  return err?.name === "UnsupportedOptionError" && err.option === "maxTokens";
 }
 
 export type RuntimeResolver = (runtimeId: string, clientEnvironment?: OarEnvironment) => Promise<Runtime>;
@@ -572,17 +481,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
   };
 }
 
-export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
-  const sessionKey = requireNonEmptyString(
-    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
-    "session_key",
-  );
-  const inputId = optionalStringField(raw, "input_id", "inputId");
-  const turnId = optionalStringField(raw, "turn_id", "turnId");
-  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
-  if (timeoutMs !== undefined && timeoutMs <= 0) {
-    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
-  }
+function decodePromptInput(raw: Record<string, unknown>) {
   let images: InputImage[] | undefined;
   const rawImages = raw.images;
   if (rawImages !== undefined && rawImages !== null) {
@@ -603,6 +502,49 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     }
   }
   const input = images?.length && typeof raw.input === "string" ? raw.input : requireNonEmptyString(raw.input, "input");
+  return { input, images };
+}
+
+// The hub reserves the Turn before the native prompt RPC returns. Wait only
+// for that RPC, never a later Turn or a model answer.
+async function codexSteeringTarget(prompt: ReturnType<Session["prompt"]>): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([prompt, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), 5_000);
+    })]);
+    const ack = result?.response.body;
+    const turn = ack?.kind === "accepted" && isPlainRecord(ack.native) ? ack.native.turn : null;
+    if (!isPlainRecord(turn) || typeof turn.id !== "string" || !turn.id) {
+      throw new EffectRuntimeRequestError("Codex has no confirmed prompt", "oar_steer_unavailable");
+    }
+    return turn.id;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function decodeSteeringInput(value: unknown): Pick<SteerOrQueueParams, "input" | "images"> {
+  if (!isPlainRecord(value)) return { input: requireNonEmptyString(value, "input") };
+  const { input, images } = decodePromptInput(value);
+  if (!images?.length) throw new EffectRuntimeRequestError("Missing steering images", "invalid_request");
+  return { input, images };
+}
+
+export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
+  const sessionKey = requireNonEmptyString(
+    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
+    "session_key",
+  );
+  const inputId = optionalStringField(raw, "input_id", "inputId");
+  const turnId = optionalStringField(raw, "turn_id", "turnId");
+  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
+  }
+  const { input, images } = decodePromptInput(raw);
+  const expectedModel = optionalStringField(raw, "expected_model", "expectedModel");
+  const expectedEffort = optionalStringField(raw, "expected_effort", "expectedEffort");
   const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
   return {
     sessionKey,
@@ -610,6 +552,8 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     ...(inputId !== undefined ? { inputId } : {}),
     ...(turnId !== undefined ? { turnId } : {}),
     ...(optionalBooleanField(raw, "codex_chat_answer", "codexChatAnswer") ? { codexChatAnswer: true } : {}),
+    ...(expectedModel !== undefined ? { expectedModel } : {}),
+    ...(expectedEffort !== undefined ? { expectedEffort } : {}),
     ...(images !== undefined && images.length > 0 ? { images } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(grant !== undefined ? { grant } : {}),
@@ -722,15 +666,6 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
   return { configOptions, models, agentCapabilities };
 }
 
-/**
- * Upstream-pending shim: verify native sandbox readback on Codex resume/fork.
- *
- * Removal trigger: for ordinary `read_only` / `workspace_write` sessions, once
- * `@botiverse/oar` publishes `#1337` (per-session `options.env.OAR_CODEX_SANDBOX`)
- * to npm and `session_policy.ts` stops using `nativePermissions: "inherit"`,
- * OAR forwards `sandbox` directly on `thread/resume` and `thread/fork`; retain
- * readback confirmation only for `writeDirectory` custom profiles.
- */
 function canonicalizeBoundaryPath(baseDir: string, target: string): string {
   let cursor = path.resolve(baseDir, target);
   const tail: string[] = [];
@@ -759,8 +694,7 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
   if (params.resume === undefined
     || params.permissionMode === "inherit"
     || params.permissionMode === "unrestricted_explicit") return;
-  // OAR preserves native rollout permissions on resume/fork ahead of CLI -c
-  // overrides. Admit only a native readback within the requested boundary.
+  // Check the effective sandbox before sending input, including after a read-only choice.
   const frames = session.records();
   let sandbox: Record<string, unknown> | null = null;
   for (const record of frames) {
@@ -774,7 +708,7 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
       "oar_unsupported_session_option",
     );
   }
-  if (sandbox?.type === "readOnly") return;
+  if (sandbox?.type === "readOnly" && (params.permissionMode === "read_only" || params.writeDirectory)) return;
   if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
     const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) =>
       canonicalizeBoundaryPath(params.cwd, dir),
@@ -814,6 +748,8 @@ function serializePromptRun(
       ...base,
       code: run.code,
       reason: run.reason,
+      ...(run.result.kind === "rejected" && run.result.failure === "input_too_large"
+        ? {failure: run.result.failure} : {}),
       loopx_failure: null,
     };
   }
@@ -839,26 +775,24 @@ function serializeLiveEvent(event: Event): Record<string, unknown> {
 }
 
 /**
- * Upstream-pending shim: extract Codex `final_answer` phase text while ignoring
- * `commentary` items that Codex may label only on `item/completed` after sending
- * unphased deltas.
- *
- * Removal trigger: delete `completedCodexChatAnswer` and the `codexChatAnswer`
- * wire flag once `@botiverse/oar` publishes `PromptRun.textParts` / phase-aware
- * Codex text observation natively (tracked in `botiverse/oar#1342`).
+ * Extract Codex `final_answer` (or unphased) answer text from OAR's public
+ * phase-aware `PromptRun.textParts` (`botiverse/oar#1342`), ignoring
+ * `commentary` messages including phases attached on `item/completed`.
  */
-function completedCodexChatAnswer(record: RawEvent, rootId: string, previous: string | undefined): string | undefined {
-  if (record.kind !== "frame" || record.sessionId !== rootId || record.agentPath.length ||
-      record.body.type !== "item/completed" || !isPlainRecord(record.body.native)) return previous;
-  const item = record.body.native.item;
-  if (!isPlainRecord(item) || item.type !== "agentMessage") return previous;
-  if (item.phase === "commentary") return previous ?? "";
-  if (item.phase != null && item.phase !== "final_answer") return "";
-  if (Array.isArray(item.content)) {
-    return item.content.filter((part) => isPlainRecord(part) && (part.type === "text" || part.type === "outputText"))
-      .map((part) => typeof part.text === "string" ? part.text : "").join("");
+export function codexChatAnswerFromTextParts(
+  textParts: readonly TurnTextPart[],
+): string | undefined {
+  let answer: string | undefined;
+  for (const part of textParts) {
+    if (part.phase === "commentary") {
+      answer = answer ?? "";
+    } else if (part.phase !== undefined && part.phase !== "final_answer") {
+      answer = "";
+    } else {
+      answer = part.text;
+    }
   }
-  return typeof item.text === "string" ? item.text : "";
+  return answer;
 }
 
 const NATIVE_CHILD_ITEM_TYPES = new Set(["collabAgentToolCall", "collab_tool_call"]);
@@ -918,6 +852,8 @@ export class OarSessionHub {
   private activeDisposeAllCount = 0;
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly degradedPersistenceBySession = new Map<string, PersistenceHealth>();
+  private readonly sessionFlushHandlers = new Map<string, (error: OarFlushError) => void>();
+  private unsubscribeFlushError: (() => void) | null = null;
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
   private readonly abortGraceMs: number;
@@ -946,6 +882,14 @@ export class OarSessionHub {
     this.abortGraceMs = Math.max(10, options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
     this.sessionStore = options.sessionStore ?? null;
     this.legacyChatSessionsDir = options.legacyChatSessionsDir;
+    this.ensureFlushErrorListener();
+  }
+
+  private ensureFlushErrorListener(): void {
+    if (this.unsubscribeFlushError || !this.sessionStore) return;
+    this.unsubscribeFlushError = this.sessionStore.addFlushErrorListener((error) => {
+      this.sessionFlushHandlers.get(error.sessionKey)?.(error);
+    });
   }
 
   get activeSessionCount(): number {
@@ -1103,7 +1047,6 @@ export class OarSessionHub {
     let openedSession: Session | null = null;
     let unsubscribeOnFailure: (() => void) | undefined;
     let observerActive = true;
-    let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
     let persistedOpenHealth: PersistenceHealth | null = null;
     let legacySessionId: string | null = null;
     try {
@@ -1171,53 +1114,80 @@ export class OarSessionHub {
         }
       }
 
-      const built = buildLoopxSessionOptions(
-        runtime,
-        {
-          cwd: params.cwd,
-          permissionMode: params.permissionMode ?? "workspace_write",
-          provider: params.provider,
-          model: params.model,
-          effort: isScripted ? undefined : params.effort,
-          serviceTier: params.serviceTier,
-          resume: params.resume,
-          fork: params.fork,
-          name: params.name,
-          systemPrompt: params.systemPrompt,
-          appendSystemPrompt: params.appendSystemPrompt,
-          outputSchema: params.outputSchema,
-          additionalDirectories: params.additionalDirectories,
-          disallowedTools: params.disallowedTools,
-          toolScope: params.toolScope,
-          writeDirectory: params.writeDirectory,
-          env: sessionEnv,
-          launchArgs: params.launchArgs,
-          mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
-          retainedBytes: params.retainedBytes,
-          goals: params.goals,
-          userQuestions: params.userQuestions,
-          endTurnProcessesOnAbort: params.endTurnProcessesOnAbort,
-          sessionLogUpload: params.sessionLogUpload,
-          nativeMemoryDefault: params.nativeMemoryDefault,
-        },
-        installation,
-      );
-
-      let effectiveInstallation = installation;
-      if (!isScripted && runtime.id === "dsh" && params.maxTokens !== undefined) {
-        if (installation.via !== "executable") {
+      const dshMaxTokens = !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined;
+      let built: ReturnType<typeof buildLoopxSessionOptions>;
+      try {
+        built = buildLoopxSessionOptions(
+          runtime,
+          {
+            cwd: params.cwd,
+            permissionMode: params.permissionMode ?? "workspace_write",
+            provider: params.provider,
+            model: params.model,
+            effort: isScripted ? undefined : params.effort,
+            maxTokens: dshMaxTokens,
+            serviceTier: params.serviceTier,
+            resume: params.resume,
+            fork: params.fork,
+            name: params.name,
+            systemPrompt: params.systemPrompt,
+            appendSystemPrompt: params.appendSystemPrompt,
+            outputSchema: params.outputSchema,
+            additionalDirectories: params.additionalDirectories,
+            disallowedTools: params.disallowedTools,
+            toolScope: params.toolScope,
+            writeDirectory: params.writeDirectory,
+            env: sessionEnv,
+            launchArgs: params.launchArgs,
+            mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
+            retainedBytes: params.retainedBytes,
+            goals: params.goals,
+            userQuestions: params.userQuestions,
+            endTurnProcessesOnAbort: params.endTurnProcessesOnAbort,
+            sessionLogUpload: params.sessionLogUpload,
+            nativeMemoryDefault: params.nativeMemoryDefault,
+          },
+          installation,
+        );
+      } catch (error) {
+        if (dshMaxTokens !== undefined && isDshMaxTokensUnsupportedError(error)) {
           throw new EffectRuntimeRequestError(
-            "DSH runtime installation cannot accept a per-request maxTokens overlay",
+            "DSH runtime did not apply the requested per-request maxTokens limit",
             "oar_dsh_output_token_limit_unsupported",
           );
         }
-        dshBudgetOverlay = prepareDshMaxTokensOverlay(installation.command, params.maxTokens);
-        effectiveInstallation = { ...installation, command: dshBudgetOverlay.wrapperCommand };
+        throw error;
       }
 
       openSignal.throwIfAborted();
-      const session = await runtime.session(effectiveInstallation, built.sessionOptions);
-      openedSession = session;
+      const options = built.sessionOptions;
+      let readbackOnly = false;
+      try {
+        openedSession = await runtime.session(installation, options);
+      } catch (error) {
+        if (dshMaxTokens !== undefined && isDshMaxTokensUnsupportedError(error)) {
+          throw new EffectRuntimeRequestError(
+            "DSH runtime did not apply the requested per-request maxTokens limit",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
+        const resume = resumeReadbackOptions(runtime.id, options, error);
+        openSignal.throwIfAborted();
+        openedSession = await runtime.session(installation, resume);
+        // A transient configuration fetch failure can leave an otherwise
+        // restored ACP session entirely blank. Reconnect once before any
+        // prompt or archive claim. Partial or conflicting values are final.
+        openSignal.throwIfAborted();
+        if (openedSession.id === resume.resume && openedSession.model().value === null
+            && openedSession.effort().value === null) {
+          await openedSession.dispose();
+          openedSession = null;
+          openSignal.throwIfAborted();
+          openedSession = await runtime.session(installation, resume);
+        }
+        readbackOnly = true;
+      }
+      const session = openedSession;
       openSignal.throwIfAborted();
       if (params.resume !== undefined && !params.fork && session.id !== params.resume) {
         throw new EffectRuntimeRequestError(
@@ -1228,10 +1198,8 @@ export class OarSessionHub {
       if (params.fork && session.id === params.resume) {
         throw new EffectRuntimeRequestError("OAR did not fork a distinct native session", "oar_unsupported_session_option");
       }
+      if (readbackOnly) assertLiveSelection(session, options.model, options.effort);
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
-      if (dshBudgetOverlay !== null && params.maxTokens !== undefined) {
-        verifyDshMaxTokensOverlayApplied(dshBudgetOverlay, params.maxTokens);
-      }
       if (mcpBridge) {
         mcpBridge.setUsageProvider(() => ({
           usage: session.usage().value,
@@ -1265,10 +1233,10 @@ export class OarSessionHub {
         activeTurnAbortOutcome: null,
         activeTurnId: null,
         turnBudgetError: null,
-        expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
-        cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
+        expectedMaxTokens: dshMaxTokens,
         persistence,
         activeTurnPersistence: null,
+        epochBase: 0,
       };
 
       // Read provider-owned reply fields before claiming an archive key. A failed
@@ -1280,7 +1248,7 @@ export class OarSessionHub {
         runtime_id: runtime.id,
         native_session_id: session.id,
         placement: session.placement,
-        capabilities: session.capabilities,
+        capabilities: { ...session.capabilities, steer: typeof session.steer === "function" },
         mcp_attached: mcpAttached,
         security_boundary: built.securityBoundary,
         model: session.model().value,
@@ -1301,10 +1269,55 @@ export class OarSessionHub {
         legacySessionId,
         openStream: true,
       });
-      if (this.sessionStore) persistedOpenHealth = persistence;
+      if (this.sessionStore) {
+        this.ensureFlushErrorListener();
+        persistedOpenHealth = persistence;
+        const activeEpoch = this.sessionStore.lastRecordSeq(sessionKey) >= 0
+          ? this.sessionStore.advanceStreamEpoch(sessionKey)
+          : this.sessionStore.activeStreamEpoch(sessionKey);
+        (entry as { epochBase: number }).epochBase = this.sessionStore.epochCursorBase(sessionKey, activeEpoch);
+      }
       if (priorHealth && !persistence.degraded) Object.assign(persistence, priorHealth);
 
       let failureNeedsFlush = false;
+      const flushPersistenceFailure = (): void => {
+        if (!failureNeedsFlush) return;
+        try {
+          this.sessionStore?.savePersistenceFailure(sessionKey, entry.persistence);
+          failureNeedsFlush = false;
+        } catch {
+          // A full database may also reject diagnostics. Retry on the next
+          // event, including a successful append, and again at normal close.
+        }
+      };
+      const recordPersistenceFailure = (seqs: readonly number[], error: unknown): void => {
+        if (seqs.length === 0) return;
+        // Persistence failure must never interrupt live session reduction,
+        // but callers MUST be able to observe which records failed to flush.
+        // Note: degraded is intentionally sticky so callers never assume archive
+        // completeness once any record failed to persist.
+        entry.persistence.degraded = true;
+        this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
+        entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + seqs.length;
+        const turnPersistence = entry.activeTurnPersistence;
+        if (turnPersistence) {
+          turnPersistence.count += seqs.length;
+        }
+        for (const seq of seqs) {
+          if (entry.persistence.failedRecordSeqs.length < 1_000) {
+            entry.persistence.failedRecordSeqs.push(seq);
+          }
+          if (turnPersistence && turnPersistence.seqs.length < 1_000) {
+            turnPersistence.seqs.push(seq);
+          }
+        }
+        entry.persistence.lastError = error instanceof Error ? error.message : String(error);
+        failureNeedsFlush = true;
+        flushPersistenceFailure();
+      };
+      this.sessionFlushHandlers.set(sessionKey, (flushError) => {
+        recordPersistenceFailure(flushError.failedSeqs, flushError.error);
+      });
       const unsub = session.rawEvents(
         (record: RawEvent) => {
           if (!observerActive) return;
@@ -1325,33 +1338,13 @@ export class OarSessionHub {
           entry.view = reduceSessionView(entry.view, sanitized, session.id);
           entry.tasks = reduceTaskState(entry.tasks, sanitized);
           try {
-            this.sessionStore?.appendRecord(sessionKey, session.id, sanitized);
+            this.sessionStore?.appendRecord(sessionKey, session.id, sanitized, {
+              buffered: isBufferedDeltaRecord(sanitized),
+            });
           } catch (error) {
-            // Persistence failure must never interrupt live session reduction,
-            // but callers MUST be able to observe which records failed to flush.
-            entry.persistence.degraded = true;
-            this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
-            entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + 1;
-            if (entry.persistence.failedRecordSeqs.length < 1_000) {
-              entry.persistence.failedRecordSeqs.push(sanitized.seq);
-            }
-            const turnPersistence = entry.activeTurnPersistence;
-            if (turnPersistence) {
-              turnPersistence.count += 1;
-              if (turnPersistence.seqs.length < 1_000) turnPersistence.seqs.push(sanitized.seq);
-            }
-            entry.persistence.lastError = error instanceof Error ? error.message : String(error);
-            failureNeedsFlush = true;
+            recordPersistenceFailure([sanitized.seq], error);
           }
-          if (failureNeedsFlush) {
-            try {
-              this.sessionStore?.savePersistenceFailure(sessionKey, entry.persistence);
-              failureNeedsFlush = false;
-            } catch {
-              // A full database may also reject diagnostics. Retry on the next
-              // event, including a successful append, and again at normal close.
-            }
-          }
+          flushPersistenceFailure();
         },
         { sessionId: session.id, afterSeq: -1 },
       );
@@ -1382,14 +1375,15 @@ export class OarSessionHub {
       // Each resource gets its own cleanup attempt, including when a provider
       // throws synchronously. The caller must receive the original open error.
       try { await openedSession?.dispose(); } catch { /* continue cleanup */ }
-      if (persistedOpenHealth && this.sessionStore) {
-        try {
+      try {
+        if (persistedOpenHealth && this.sessionStore) {
           if (this.sessionStore.releaseFailedOpen(sessionKey, persistedOpenHealth)) {
             this.degradedPersistenceBySession.delete(sessionKey);
           }
-        } catch { /* preserve in-memory persistence diagnostics */ }
+        }
+      } catch { /* preserve in-memory persistence diagnostics */ } finally {
+        this.sessionFlushHandlers.delete(sessionKey);
       }
-      try { dshBudgetOverlay?.cleanup(); } catch { /* continue cleanup */ }
       try { await mcpBridge?.close(); } catch { /* preserve the opening failure */ }
       throw normalizeOarError(error);
     } finally {
@@ -1408,6 +1402,9 @@ export class OarSessionHub {
         "oar_session_busy",
       );
     }
+    // A provider can push a configuration update after the caller's status
+    // check. Compare again before claiming a Turn or issuing its tool grant.
+    assertLiveSelection(entry.session, params.expectedModel, params.expectedEffort);
     entry.lastActivityMs = Date.now();
     const turnAbort = new AbortController();
     const turnId = (params.turnId ?? `oar-turn-${randomUUID().replaceAll("-", "").slice(0, 12)}`).trim();
@@ -1440,7 +1437,6 @@ export class OarSessionHub {
     const turnPersistence = { count: 0, seqs: [] as number[] };
     entry.activeTurnPersistence = turnPersistence;
     const nativeChildItems: Record<string, unknown>[] = [];
-    let completedAnswer: string | undefined;
     let streamClosed = false;
     const emitEvent = onEvent
       ? (event: Record<string, unknown>) => {
@@ -1454,9 +1450,6 @@ export class OarSessionHub {
       : undefined;
     const unsubscribeRaw = entry.session.rawEvents(
       (record: RawEvent) => {
-        if (params.codexChatAnswer && entry.runtimeId === "codex") {
-          completedAnswer = completedCodexChatAnswer(record, entry.session.id, completedAnswer);
-        }
         const childItem = extractSanitizedNativeChildItem(record);
         if (!childItem) return;
         nativeChildItems.push(childItem);
@@ -1477,6 +1470,13 @@ export class OarSessionHub {
       : null;
     const promptSession = new Proxy(entry.session, {
       get(target, prop) {
+        if (prop === "prompt" && entry.runtimeId === "codex") {
+          return (...args: Parameters<Session["prompt"]>) => {
+            const started = target.prompt(...args);
+            entry.activeCodexPrompt = started;
+            return started;
+          };
+        }
         if (prop === "abort") {
           return async (): Promise<ControlOutcome> => {
             try {
@@ -1544,7 +1544,12 @@ export class OarSessionHub {
         ...(params.images !== undefined && params.images.length > 0 ? { images: params.images } : {}),
         signal: turnAbort.signal,
       });
+      this.sessionStore?.flush();
       if (entry.turnBudgetError) throw entry.turnBudgetError;
+      const codexChatAnswer =
+        params.codexChatAnswer && entry.runtimeId === "codex" && run.kind === "ended"
+          ? codexChatAnswerFromTextParts(run.textParts)
+          : undefined;
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
@@ -1562,7 +1567,7 @@ export class OarSessionHub {
           last_error: entry.persistence.lastError,
         },
         ...serializePromptRun(run, entry.session, timedOut),
-        ...(run.kind === "ended" && completedAnswer !== undefined ? { text: completedAnswer } : {}),
+        ...(codexChatAnswer !== undefined ? { text: codexChatAnswer } : {}),
       };
     } catch (error) {
       throw normalizeOarError(error);
@@ -1572,6 +1577,7 @@ export class OarSessionHub {
       turnAbort.signal.removeEventListener("abort", onTurnAbort);
       unsubscribeRaw();
       unsubscribeEvents?.();
+      this.sessionStore?.flush();
       if (grant && entry.mcpBridge) {
         entry.mcpBridge.revokeGrantIfMatching(grant.grantId, "turn_completed");
       }
@@ -1584,6 +1590,7 @@ export class OarSessionHub {
         entry.activeTurnAbort = null;
         entry.activeTurnAbortOutcome = null;
         entry.activeTurnId = null;
+        entry.activeCodexPrompt = undefined;
         entry.activeTurnPersistence = null;
       }
       entry.lastActivityMs = Date.now();
@@ -1630,6 +1637,15 @@ export class OarSessionHub {
         );
       }
     }
+    // Temporary local files must be consumed by the named active Turn, never queued.
+    const verifiedImageSteerRuntime =
+      entry.runtimeId === "codex" ||
+      (["antigravity", "pi", "opencode"].includes(entry.runtimeId) &&
+        entry.session.capabilities.images === true &&
+        typeof entry.session.steer === "function");
+    if (params.images?.length && (!params.requireSteer || !params.expectedTurnId || !verifiedImageSteerRuntime)) {
+      throw new EffectRuntimeRequestError("Images require live Codex steering", "invalid_request");
+    }
     let result: Awaited<ReturnType<Session["steerOrQueue"]>>;
     try {
       if (params.requireSteer === true) {
@@ -1639,9 +1655,18 @@ export class OarSessionHub {
             "oar_steer_unavailable",
           );
         }
+        const prompt = entry.activeCodexPrompt;
+        const codexTarget = prompt ? await codexSteeringTarget(prompt) : undefined;
+        if (prompt && (entry.activeCodexPrompt !== prompt || entry.activeTurnId !== activeTurnId ||
+                       this.sessions.get(params.sessionKey) !== entry)) {
+          throw new EffectRuntimeRequestError("Codex prompt ended before steering", "oar_turn_mismatch");
+        }
         const outcome = await entry.session.steer(
           params.input,
-          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+          normalizedInputId !== undefined || params.images?.length ? {
+            ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+            ...(params.images?.length ? { images: params.images } : {}),
+          } : undefined,
         );
         if (outcome.kind !== "accepted") {
           throw new EffectRuntimeRequestError(
@@ -1649,7 +1674,14 @@ export class OarSessionHub {
             "oar_steer_not_accepted",
           );
         }
-        if (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId) {
+        // Codex can emit turn/completed in the same read as the steering reply.
+        // Only the captured root native ID can settle that raced completion.
+        const ack = outcome.response.body;
+        const nativeId = ack.kind === "accepted" && isPlainRecord(ack.native) ? ack.native.turnId : undefined;
+        const matchedCompletion = entry.activeTurnId === null && this.sessions.get(params.sessionKey) === entry &&
+          codexTarget && nativeId === codexTarget;
+        if ((codexTarget && nativeId !== codexTarget) ||
+            (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId && !matchedCompletion)) {
           throw new EffectRuntimeRequestError(
             `Active turn changed while steering '${params.expectedTurnId}'`,
             "oar_turn_mismatch",
@@ -1874,14 +1906,24 @@ export class OarSessionHub {
     };
   }
 
-  private *liveRecordStream(entry: ManagedSessionEntry, afterSeq: number): Iterable<string | RawEvent> {
+  private *liveRecordStream(
+    entry: ManagedSessionEntry,
+    afterSeq: number,
+  ): Iterable<{ readonly cursor: number; readonly row: string | RawEvent }> {
     const first = entry.recordHead < entry.records.length ? entry.records[entry.recordHead] : undefined;
-    if (this.sessionStore && first && afterSeq < first.seq - 1) {
-      yield* this.sessionStore.recordJsonBetween(entry.sessionKey, afterSeq, first.seq - 1);
+    const firstCursor = first ? entry.epochBase + first.seq : undefined;
+    if (this.sessionStore) {
+      const storeUpperBound = firstCursor !== undefined ? firstCursor - 1 : entry.epochBase - 1;
+      if (afterSeq < storeUpperBound) {
+        for (const item of this.sessionStore.recordEntriesBetween(entry.sessionKey, afterSeq, storeUpperBound)) {
+          yield { cursor: item.cursor, row: item.recordJson };
+        }
+      }
     }
     for (let i = entry.recordHead; i < entry.records.length; i += 1) {
       const record = entry.records[i]!;
-      if (record.seq > afterSeq) yield record;
+      const cursor = entry.epochBase + record.seq;
+      if (cursor > afterSeq) yield { cursor, row: record };
     }
   }
 
@@ -1919,8 +1961,13 @@ export class OarSessionHub {
             ...(!params.includeView && params.includeConversation ? { conversation: resolvedConversation } : {}),
             ...(params.includeTasks ? { tasks } : {}),
           };
-          const rows = this.sessionStore.recordJsonBetween(params.sessionKey, afterSeq, lastSeq);
-          return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata, responseBudget)) };
+          const { records, next_after_seq } = this.sessionStore.readRecords(params.sessionKey, {
+            afterSeq,
+            limit,
+            maxSeq: lastSeq,
+            maxBytes: remainingOarRecordBytes(metadata, responseBudget),
+          });
+          return { ...metadata, records, next_after_seq };
         }
       }
       throw new EffectRuntimeRequestError(
@@ -1929,7 +1976,9 @@ export class OarSessionHub {
       );
     }
     entry.lastActivityMs = Date.now();
-    const lastSeq = entry.records.length > entry.recordHead ? entry.records[entry.records.length - 1]!.seq : -1;
+    const lastSeq = entry.records.length > entry.recordHead
+      ? entry.epochBase + entry.records[entry.records.length - 1]!.seq
+      : entry.epochBase - 1;
     const metadata = {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
@@ -1954,8 +2003,28 @@ export class OarSessionHub {
       ...(!params.includeView && params.includeConversation ? { conversation: entry.view.conversation } : {}),
       ...(params.includeTasks ? { tasks: entry.tasks } : {}),
     };
-    const rows = this.liveRecordStream(entry, afterSeq);
-    return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata, responseBudget)) };
+    const maxBytes = remainingOarRecordBytes(metadata, responseBudget);
+    const records: RawEvent[] = [];
+    let remaining = maxBytes;
+    let lastCursor: number | null = null;
+    for (const item of this.liveRecordStream(entry, afterSeq)) {
+      if (Number.isFinite(remaining)) {
+        const size = Buffer.byteLength(typeof item.row === "string" ? item.row : JSON.stringify(item.row, encodeOarCollection)) + 1;
+        if (size > remaining) {
+          if (records.length) break;
+          throw new EffectRuntimeRequestError("One OAR record cannot fit in the requested response", "response_too_large");
+        }
+        remaining -= size;
+      }
+      records.push(typeof item.row === "string" ? JSON.parse(item.row) as RawEvent : item.row);
+      lastCursor = item.cursor;
+      if (records.length >= limit) break;
+    }
+    return {
+      ...metadata,
+      records,
+      next_after_seq: lastCursor !== null && lastCursor < lastSeq ? lastCursor : null,
+    };
   }
 
   private archivePersistence(key: string) {
@@ -2041,7 +2110,6 @@ export class OarSessionHub {
           await entry.session.dispose();
         } finally {
           entry.unsubscribe();
-          entry.cleanupOverlay?.();
           try {
             if (entry.mcpBridge) {
               await entry.mcpBridge.close();
@@ -2053,6 +2121,8 @@ export class OarSessionHub {
               }
             } catch {
               // Best-effort status update during session disposal.
+            } finally {
+              this.sessionFlushHandlers.delete(sessionKey);
             }
           }
         }
@@ -2095,6 +2165,8 @@ export class OarSessionHub {
       this.activeDisposeAllCount -= 1;
       if (this.activeDisposeAllCount === 0) {
         this.pendingOpenScope = new AbortController();
+        this.unsubscribeFlushError?.();
+        this.unsubscribeFlushError = null;
       }
     }
   }

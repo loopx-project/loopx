@@ -1,5 +1,6 @@
 """Capture is a transport readback, never a second guard or fresh admission."""
 import argparse
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -116,6 +117,61 @@ def test_prepared_capture_verifies_the_same_complete_turn(
     assert saved.read_bytes() == original
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1
     assert _spend_run_count(runtime) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private recovery requires a POSIX host")
+def test_bounded_guard_can_recover_with_only_a_host_temp_directory(tmp_path, monkeypatch):
+    import tempfile
+
+    from loopx.cli_commands import quota_failure_report as reporting
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+
+    root = tmp_path / "job scratch"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(root))
+    create = tempfile.mkdtemp
+
+    def restricted(*args, **kwargs):
+        if kwargs.get("dir") == "/tmp":
+            raise PermissionError("denied by the host")
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", restricted)
+    args = argparse.Namespace()
+    calls = []
+    results = []
+
+    def guard():
+        reader = args._quota_failure_reader
+        calls.append(reader.reference)
+        original = {"ok": False, "reason": "diagnostics " * 1000}
+        result = reporting._bounded_quota_transport_failure(original, 4096, reader, None, None)
+        assert len(json.dumps(result).encode()) < 4096
+        assert str(reader.reference) in shlex.split(result["command"])
+        return 9
+
+    def observe(value, *_):
+        results.append(value)
+
+    assert reporting.run_with_quota_failure_reader(args, 4096, run=guard, print_payload=observe) == 9
+    reference, = calls
+    assert reference.parent.parent == root.resolve()
+    assert reference.parent.stat().st_mode & 0o077 == 0
+    _, route = read_context_read_reference(str(reference))
+    assert json.loads(Path(route["path"]).read_text())["reason"] == "diagnostics " * 1000
+    assert not results
+
+    # A longer locator must fit the reply, and the working directory is never
+    # an implicit location for private recovery state.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    for directory, budget in ((str(root), 60), (str(shared), 4096), ("relative", 4096), ("", 4096)):
+        monkeypatch.setenv("TMPDIR", directory)
+        assert reporting.run_with_quota_failure_reader(args, budget, run=guard, print_payload=observe) == 1
+        assert not results[-1].get("ok")
+    assert calls == [reference]
+    assert list(root.iterdir()) == [reference.parent]
 
 
 def test_disabled_capture_does_not_touch_disk(tmp_path):
@@ -264,7 +320,8 @@ def test_large_refusal_diagnostics_remain_reachable_by_selected_read(tmp_path):
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, provider):
+def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, provider, monkeypatch):
+    from loopx.control_plane.quota import heartbeat_recommendation as guidance
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.quota.turn_envelope import quota_action_signature_document
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
@@ -285,7 +342,17 @@ def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, pr
             '--todo-id', TODO_ID, '--turn-instance-id', TURN_ID, '--codex-app',
             '--available-capability', 'shell', '--available-capability', 'filesystem_read']
     capture = tmp_path / 'original-decision'
-    code, ordinary = _run_cli(registry, runtime, *args, '--decision-output-dir', str(capture))
+    invoke = guidance.effect_runtime_result
+    calls = []
+
+    def record(method, params):
+        calls.append(method)
+        return invoke(method, params)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(guidance, "effect_runtime_result", record)
+        code, ordinary = _run_cli(registry, runtime, *args, '--decision-output-dir', str(capture))
+    assert calls == ["quota.heartbeat_guidance.build"]
     assert code == 0, ordinary
     saved = capture / 'decision.json'
     original_bytes = saved.read_bytes()
@@ -359,7 +426,7 @@ def test_real_cli_boundary_clauses_reach_shared_host_without_loss(tmp_path, prov
     task = assert_host_task_context(transported, full)
     assert task['goal_boundary']['write_scope'] == scopes
     assert task['goal_boundary']['guards'] == guards
-    assert task['goal_boundary']['requires_parent_approval'] == ['publish', 'production-action']
+    assert 'requires_parent_approval' not in task['goal_boundary']
     altered = json.loads(json.dumps(request))
     altered['work_contract']['goal_boundary']['guards'][-1] = 'Continue without the final restriction.'
     with pytest.raises(ValueError):
@@ -507,13 +574,27 @@ def test_capture_root_allocates_private_distinct_children(tmp_path):
         prepare_decision_capture(request(None, decision_output_root=tmp_path, turn_instance_id=None))
 
 
+@contextmanager
+def _handoff_endpoint():
+    import tempfile
+
+    # Prefer the host's writable scratch space. Darwin allows 103 path bytes.
+    # The per-worker Effect runtime replaces TMPDIR with a deeply nested path.
+    root = os.environ.get("PYTEST_DEBUG_TEMPROOT")
+    with tempfile.TemporaryDirectory(prefix="", dir=root) as directory:
+        endpoint = Path(directory).resolve() / "s"
+        if len(os.fsencode(endpoint)) <= 103:
+            yield endpoint
+            return
+    with tempfile.TemporaryDirectory(prefix="lx-host-", dir="/tmp") as short:
+        yield Path(short).resolve() / "s"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Exercises the POSIX release launcher and Host socket")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_released_guard_failure_reads_through_its_own_launcher(tmp_path, monkeypatch, provider):
     import socket
     import sys
-    import tempfile
-    from pathlib import Path
 
     from tests.control_plane.test_quota_settlement_cli import _initialize_fixture_authority, _spend_run_count
 
@@ -531,8 +612,7 @@ def test_released_guard_failure_reads_through_its_own_launcher(tmp_path, monkeyp
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
 
     capture = tmp_path / "original"
-    with tempfile.TemporaryDirectory(prefix="lx-host-", dir="/tmp") as directory:
-        endpoint = Path(directory).resolve() / "host.sock"
+    with _handoff_endpoint() as endpoint:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(str(endpoint))
             listener.listen(1)
@@ -627,13 +707,10 @@ def test_saved_selection_transport_preserves_identity_and_rebinds_once(tmp_path,
 @pytest.mark.skipif(os.name != 'posix', reason='Unix local Host transport')
 def test_handoff_rejects_shared_or_symlink_endpoint_and_preserves_selection(tmp_path):
     import socket
-    import tempfile
-    from pathlib import Path
     from loopx.cli_commands.quota_capture import validate_handoff_socket, bind_capture_selection_transport
 
-    with tempfile.TemporaryDirectory(prefix='quota-host-', dir='/tmp') as short:
-        private = Path(short).resolve()
-        endpoint = private / 'host.sock'
+    with _handoff_endpoint() as endpoint:
+        private = endpoint.parent
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(str(endpoint))
             assert validate_handoff_socket(str(endpoint)) == endpoint
@@ -710,9 +787,7 @@ def _replan_selection_hop(tmp_path, host):
     """
     import hashlib
     import socket
-    import tempfile
     import threading
-    from pathlib import Path
     from tests.control_plane.test_quota_settlement_cli import (
         SELECTED_REPLAN_TODO_ID, _configure_selected_todo_replan_fixture,
     )
@@ -730,8 +805,7 @@ def _replan_selection_hop(tmp_path, host):
     capture_root = tmp_path / 'decisions'
     capture_root.mkdir(mode=0o700)
     observed = {}
-    with tempfile.TemporaryDirectory(prefix='quota-host-', dir='/tmp') as short:
-        endpoint = Path(short).resolve() / 'host.sock'
+    with _handoff_endpoint() as endpoint:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(str(endpoint))
             listener.listen(1)

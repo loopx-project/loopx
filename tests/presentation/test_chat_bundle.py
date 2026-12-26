@@ -102,6 +102,48 @@ def test_source_update_and_asset_corruption_are_rejected(source, tmp_path):
         validate_bundle(builder.OUTPUT)
 
 
+def test_explicit_source_verification_requires_dashboard_sources(source, tmp_path, monkeypatch):
+    builder.build(None)
+    monkeypatch.setattr(sys, "argv", ["chat_bundle.py", "verify", "--source"])
+    builder.main()
+    (tmp_path / "apps/presentation/dashboard/package.json").unlink()
+    with pytest.raises(RuntimeError, match="requires dashboard sources"):
+        builder.main()
+
+    # An installed bundle can still be verified without a checkout.
+    monkeypatch.setattr(sys, "argv", ["chat_bundle.py", "verify"])
+    builder.main()
+
+
+def test_prebuilt_install_validates_archive_without_build_or_dashboard(source, tmp_path, monkeypatch):
+    builder.build(None)
+    revision = validate_bundle(builder.OUTPUT)["source_revision"]
+    previous = tmp_path / "previous"
+    shutil.copytree(builder.OUTPUT, previous)
+    source["name"] = "two"
+    builder.build(None)
+    (tmp_path / "apps/presentation/dashboard/package.json").unlink()
+    monkeypatch.setattr(builder, "_build", lambda *a, **kw: pytest.fail("prebuilt install rebuilt Chat"))
+    with pytest.raises(RuntimeError, match="requires a source revision"):
+        builder.ensure(prebuilt=True)
+    args = ["chat_bundle.py", "ensure", "--prebuilt", "--source-revision", revision]
+    monkeypatch.setattr(sys, "argv", args)
+    builder.main()
+    with pytest.raises(RuntimeError, match="different source revision"):
+        builder.ensure(source_revision="b" * 40, prebuilt=True)
+
+    args.extend(["--previous", str(previous)])
+    builder.main()
+    installed = validate_bundle(builder.OUTPUT)
+    assert installed["source_revision"] == revision
+    assert "assets/one.js" in installed["files"]
+    (builder.OUTPUT / "assets/two.js").write_text("corrupt")
+    with pytest.raises(RuntimeError, match="bundle file changed"):
+        builder.ensure(source_revision=revision, prebuilt=True)
+    with pytest.raises(RuntimeError, match="bundle file changed"):
+        builder.main()
+
+
 def test_ensure_pins_requested_revision_without_changing_ordinary_reuse(source, monkeypatch):
     original_revision = "a" * 40
     next_revision = "b" * 40
@@ -511,7 +553,7 @@ def test_packaged_oar_dependencies_are_not_chat_source_inputs(tmp_path):
 @pytest.mark.parametrize("name", ["contract.ts", "contract.json"])
 def test_provider_contract_update_invalidates_packaged_frontend(source, tmp_path, name):
     # A changed caller contract must not ship with previously built controls.
-    contract = tmp_path / "loopx/zcode_goal_mode" / name
+    contract = tmp_path / "loopx/hosts/zcode_goal_mode" / name
     contract.parent.mkdir(parents=True)
     contract.write_text("original contract", encoding="utf-8")
     builder.build(None)

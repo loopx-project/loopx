@@ -40,7 +40,7 @@ from loopx.control_plane.state_recovery_io import _audit_owners as audit_owners
 from loopx.control_plane.status import goal_source as goal_source_module
 from loopx.control_plane.todos import completion_validation as completion_module
 from loopx.control_plane.turn_driver import codex_execution_preparation as preparation_module
-from loopx.control_plane.turn_driver import codex_stdio as codex_stdio_module
+from loopx.extensions import codex_stdio as codex_stdio_module
 from loopx.control_plane.turn_driver import command_validation as command_validation_module
 from loopx.control_plane.turn_driver import host_process_transport as host_transport_module
 import loopx.extensions.process_runtime as process_runtime_module
@@ -339,14 +339,27 @@ def test_codex_execution_preparation_runner_passes_no_console_creationflags(
 def test_turn_command_validator_passes_no_console_creationflags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured = Captured()
-    monkeypatch.setattr(command_validation_module.subprocess, "run", captured.record)
+    captured_kwargs: dict[str, object] = {}
+
+    class FakePopen:
+        returncode = 0
+        pid = 12345
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            captured_kwargs.update(kwargs)
+
+        def communicate(self, input: object = None, timeout: object = None) -> tuple[str, str]:
+            return "", ""
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(command_validation_module.subprocess, "Popen", FakePopen)
     validate = command_validation_module.build_loopx_turn_command_validator(
         [sys.executable, "-c", "pass"], project=tmp_path, timeout_seconds=1.0,
     )
     assert validate({}, {})["status"] == "passed"
-    assert captured.kwargs is not None
-    assert captured.kwargs["creationflags"] == no_console_creationflags()
+    assert captured_kwargs["creationflags"] == no_console_creationflags()
 
 
 def test_planning_batch_cli_call_passes_no_console_creationflags(
@@ -402,7 +415,7 @@ def test_workspace_guard_git_probes_pass_no_console_creationflags(
     if probe == "output":
         assert workspace_guard_module._git_command_output(tmp_path, "rev-parse", "HEAD") is None
     else:
-        assert workspace_guard_module._git_origin_is_absent(tmp_path) is True
+        assert workspace_guard_module._git_origin(tmp_path) == (None, True)
     assert captured.kwargs is not None
     assert captured.kwargs["creationflags"] == no_console_creationflags()
 

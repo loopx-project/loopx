@@ -20,7 +20,7 @@
       "producer_sites": [
         "loopx/attached_session.py::bind_attached_agent_session",
         "loopx/attached_session.py::enqueue_attached_agent_turn",
-        "loopx/chat_store.py::ChatSessionStore.create_session",
+        "loopx/chat/store.py::ChatSessionStore.create_session",
         "loopx/control_plane/goals/chat_session_lifecycle.ts::decideChatSessionLifecycle"
       ],
       "consumer_sites": [
@@ -67,7 +67,7 @@
         "loopx/control_plane/turn_driver/settlement.py::TurnSettlementJournalAdapter.hold_tail",
         "loopx/control_plane/turn_driver/settlement.py::TurnSettlementJournalAdapter.release_tail",
         "loopx/hosts/dsh/turn_host_adapter.py::run_dsh_host",
-        "loopx/kunluncode_goal_mode/runtime.py::run_native_goal"
+        "loopx/hosts/kunluncode_goal_mode/runtime.py::run_native_goal"
       ],
       "effect_boundary": "loopx/control_plane/goals/source_session_turn_effects.py::prepare_source_turn_effect",
       "authority_role": "host_execution_binding",
@@ -199,8 +199,8 @@
       "observed_reference": "goal_id + goal_instance_id for source_session_v1; goal_id otherwise",
       "producer_sites": [
         "loopx/control_plane/quota/accounting_admission.py::quota_accounting_admission",
-        "loopx/control_plane/quota/spend_commit.py::record_quota_slot_spend_from_preview",
-        "loopx/control_plane/quota/slot_accounting.py::commit_quota_slot_void"
+        "loopx/control_plane/quota/slot_accounting.py::commit_quota_slot_void",
+        "loopx/control_plane/quota/spend_commit.py::record_quota_slot_spend_from_preview"
       ],
       "consumer_sites": [
         "loopx/control_plane/quota/ledger_readback.py::net_quota_slot_spend",

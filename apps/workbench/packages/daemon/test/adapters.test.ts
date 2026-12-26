@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import type { PermissionMode } from '../src/adapters/types.js';
 import assert from 'node:assert/strict';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1123,10 +1124,13 @@ test('mapCodexItemStart/End map commands, file changes and the rest of the step 
   const failed = mapCodexItemEnd({ type: 'commandExecution', id: 'e1', status: 'completed', exitCode: 1, aggregatedOutput: 'boom' });
   assert.equal(failed?.type, 'tool.end');
   assert.equal(failed?.data.status, 'failed');
+  assert.equal(failed?.data.exitCode, 1);
   assert.equal(failed?.data.output, 'boom\n(exit 1)');
   // Stdout can look normal before a later command fails; words in the output are not status.
   assert.equal(mapCodexItemEnd({ type: 'commandExecution', id: 'e2', status: 'completed', exitCode: 2, aggregatedOutput: 'file contents\nmatched lines' })?.data.status, 'failed');
-  assert.equal(mapCodexItemEnd({ type: 'commandExecution', id: 'e3', status: 'completed', exitCode: 0, aggregatedOutput: '0 errors; no failed checks' })?.data.status, 'completed');
+  const succeeded = mapCodexItemEnd({ type: 'commandExecution', id: 'e3', status: 'completed', exitCode: 0, aggregatedOutput: '0 errors; no failed checks' });
+  assert.equal(succeeded?.data.status, 'completed');
+  assert.equal(succeeded?.data.exitCode, 0);
 
   const edit = mapCodexItemStart({ type: 'fileChange', id: 'f1', changes: [{ path: '/tmp/x/a.ts', diff: '-a\n+b\n', kind: { type: 'update' } }] });
   assert.equal(edit?.data.kind, 'edit');
@@ -1350,6 +1354,31 @@ test('CodexAppServerAdapter: permission level, model and effort ride with the tu
   await session.prompt(turn('approve this'), third.hooks);
   assert.deepEqual(third.approvals, []);
   await session.close();
+});
+
+test('Codex Goal switches apply the exact sandbox to the next turn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'goal-modes-'));
+  const log = join(dir, 'rpc.jsonl');
+  const adapter = new CodexAppServerAdapter([process.execPath, fakeCodex], { FAKE_CODEX_RPC_LOG: log });
+  const session = await adapter.start({ cwd: dir, permissionMode: 'loopx_full_access' as PermissionMode });
+  try {
+    for (const mode of ['full_access', 'workspace_auto', 'read_only']) {
+      await session.setPermissionMode!(`loopx_${mode}` as PermissionMode);
+      await session.prompt(turn('model?'), collectingHooks().hooks);
+    }
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(calls.find(call => call.method === 'thread/start').params.sandbox, 'danger-full-access');
+    const turns = calls.filter(call => call.method === 'turn/start').map(call => call.params);
+    assert.deepEqual(turns.map(params => params.sandboxPolicy), [
+      { type: 'dangerFullAccess' },
+      { type: 'workspaceWrite', writableRoots: [dir], excludeSlashTmp: true, excludeTmpdirEnvVar: true, networkAccess: false },
+      { type: 'readOnly' },
+    ]);
+    assert.ok(turns.every(params => params.approvalPolicy === 'never' && params.approvalsReviewer === 'user'));
+  } finally {
+    await session.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('CodexAppServerAdapter: native auto-review is selected when threads start or resume', async () => {

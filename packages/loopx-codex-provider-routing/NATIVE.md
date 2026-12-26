@@ -34,6 +34,18 @@ loopx extension install --manifest "$PROVIDER_MANIFEST" --execute
 loopx extension doctor loopx-native-account-provider --execute
 ```
 
+On POSIX, an archive update using an existing provider environment directly
+under `~/.local/share/loopx/providers/native-accounts/` tracks the provider
+in the target revision. This applies to source and prebuilt snapshots. The
+installer reuses a matching package. If Python, TypeScript or manifest files
+differ, even at the same version, it builds a separate environment with
+`uv` in offline mode. The build backend must already be cached. If unavailable,
+prepare a matching reviewed environment and supply its `LOOPX_PYTHON` when
+retrying. The previous snapshot keeps its original environment. When staging with a
+temporary `HOME`, an explicitly selected provider under the login user's managed
+directory is still checked. Any replacement is built under the staging home.
+Other environments remain operator-managed. A Core-only install does not enable accounts.
+
 Keep the existing runtime root, private native-account state, key store and relay
 credentials outside this installation. Preserve original session storage, source
 bindings, grants, limits and LaunchAgent identity. Use Core's normal host installer
@@ -114,6 +126,58 @@ original Core service and message returns. Rollback uses the previous immutable
 environment and its normal extension/host rollback paths with the same drain
 boundary. A successful pip install, plugin registration or relay health response
 alone never means pending user questions were answered.
+
+## Choose a subscription for a managed conversation
+
+With provider 0.15.11 and a matching Chat host, the local owner can use a
+different approved subscription for each registered Codex conversation. Read
+`GET /api/chat/managed-subscriptions` for local slot labels. The owner lists
+only currently usable, recently observed subscriptions for this Codex home.
+An empty list leaves the usual host settings available.
+
+When opening a conversation with `POST /api/chat/sessions`, choose one label
+from that list. For example, with a configured slot named `secondary` use
+
+```json
+{"goal_id":"example","managed_agent_id":"editor","agent_id":"codex","mode":"new","subscription_slot":"secondary"}
+```
+
+Omit the field for the existing host route. By default an explicit choice is fixed for
+that conversation. Resuming keeps the same native thread, workspace and
+subscription. App settings and desktop login remain unchanged. The provider
+retains renewal authority and supplies model access to a fresh ephemeral
+app-server over its private stdio channel. Chat stores only a local label and
+a private identity check. Readback returns the label.
+
+### Continuing on another subscription
+
+With provider 0.15.12, set `managed_subscription_failover: true` in the
+existing `loopx-codex-accounts configure` JSON request to opt in for this
+owner's managed Codex conversations. Supply the current `expected_revision`,
+`enabled` and approved `slots` from `status`. Omission preserves the setting.
+Check `policy.managed_subscription_failover` and observer health after saving.
+Set the field to `false` to restore strict pins.
+
+A fresh exhaustion observation before its reset permits a saved conversation
+to use the approved subscription with the most remaining allowance on its
+next input. The saved label stays the preference. The original identity is
+checked every time and is preferred again when available. A disabled,
+replaced or unverified account stops work. No desktop login change, API
+fallback, in-flight switch or automatic replay is authorized by this setting.
+From 0.15.13, if only the desktop subscription's quota is unknown, other
+approved subscriptions with fresh, verified availability remain usable.
+Unknown quota never triggers a switch. A login mismatch or an interrupted
+handoff still blocks the entire owner.
+Check the last accepted Turn before retrying. Stop continuation before
+rolling back to an older Chat host that cannot enforce pins.
+
+托管 Codex 会话默认固定使用选定订阅。可通过本机账号配置
+`managed_subscription_failover: true` 开启自动切换。仅当近期观测确认首选订阅
+额度耗尽且尚未重置时，下一轮才借用获准且余量最多的订阅。原绑定保持不变，
+恢复后优先使用原订阅。从 0.15.13 起，桌面订阅的额度暂时未知时，其他刚刚确认
+可用的获准订阅仍可使用。额度未知的订阅会暂停，不触发切换。登录身份不匹配或
+交接中断时，所有订阅仍须等待核验。此选项不会切换
+桌面登录、启用付费 API 或重放已执行的请求。设为 false 可恢复固定订阅。
 
 ## The user task
 

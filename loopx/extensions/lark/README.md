@@ -17,8 +17,10 @@ evidence, or recovery authority.
 | `lark-periodic-report-source` | Bind and settle one exact Agent-selected Goal Channel source for a typed report action without classifying message text | [`periodic_report_request.py`](periodic_report_request.py) |
 | `lark-miaoda-html-report` | Publish an already-rendered periodic report to an operator-selected existing Miaoda app | [`presentation/periodic_report.py`](presentation/periodic_report.py) |
 
-Mention-bearing text delivery is owned by the extension's shared outbound
-contract in [`outbound.py`](outbound.py). Inbox replies and reviewer
+Mention-bearing text delivery is owned by the shared TypeScript `@loopx/lark`
+package (`packages/loopx-lark/src/outbound-readback.ts`) surfaced to Python
+callers via [`outbound.py`](outbound.py) without dual-language Python fallbacks.
+Inbox replies and reviewer
 notifications use the same structured `<at ...>` construction, provider
 dry-run, and exact readback rule. A visible literal `@Name`, successful message
 creation, or matching display text is not mention-delivery evidence. The
@@ -405,7 +407,7 @@ permission or silently enables an external write.
 
 每个新的 LoopX 企业自建应用（例如 Goal Channel 的发送 bot）应一次性申请
 推荐权限集，而不是边用边补。清单见
-[`bot_scopes.py`](bot_scopes.py)（`RECOMMENDED_BOT_SCOPES`），按用途分三档：
+[`packages/loopx-lark/src/bot-scopes.ts`](../../../packages/loopx-lark/src/bot-scopes.ts)（`RECOMMENDED_BOT_SCOPES`），按用途分三档：
 
 - 核心（Goal Channel / reviewer / kanban）：`im:message`、`im:chat:read`、
   `im:chat:create`、`im:chat:update`、`im:chat.members:read`、
@@ -569,3 +571,23 @@ readback still gate delivery, and only final delivery acknowledges the request.
 provider 编辑次数耗尽也允许续接。关闭或创建结果不明时，恢复原有投递意图，不盲目
 重发、不重跑任务。最终完整答案替换最新草稿，超长答案沿用既有完整发送路径；
 来源、App、接收范围和最终读回校验仍然有效。
+
+## Built-in preset card templates
+
+[`packages/loopx-lark/src/card-templates.ts`](../../../packages/loopx-lark/src/card-templates.ts) ships four
+default interactive card presets for recurring human-in-the-loop workflows:
+
+| Preset ID | Header | Intended workflow |
+| --- | --- | --- |
+| `human_review_closed_loop` | `orange` | Closed-loop human review / CR gate (`cause -> change -> verified outcome -> validation boundary & review focus`) |
+| `incident_feedback_summary` | `blue` | Root-cause post-mortem and prioritized cross-team feedback (`P0/P1/P2`) |
+| `milestone_progress_digest` | `green` | Goal or milestone progress sync with metric snapshots, deliverables, and blockers |
+| `approval_escalation_alert` | `red` | Transparent blocker / approval escalation with self-exploration attempted and exact decision requested |
+
+Inspect or render any preset locally without external network calls:
+
+```bash
+loopx lark-inbox card-templates list
+loopx lark-inbox card-templates describe --template human_review_closed_loop
+loopx lark-inbox card-templates render --template human_review_closed_loop --payload-file payload.json --out card.json
+```

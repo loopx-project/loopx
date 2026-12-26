@@ -13,6 +13,7 @@ from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
 from loopx.control_plane.work_items.work_lane import (
     operator_inbox_material_review_due_work_lane_contract,
 )
+from loopx.extensions.lark import event_inbox as event_inbox_module
 from loopx.extensions.lark import goal_topic_connections as goal_topic_connections_module
 from loopx.extensions.lark import turn_start_sync as turn_start_sync_module
 from loopx.extensions.lark import inbox_reactions as inbox_reactions_module
@@ -1466,7 +1467,7 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
     assert third["received_reaction_count"] == 0
     assert not any("reactions" in call for call in third_runner.calls)
 
-    # Processing lifecycle transitions Get -> OnIt cleanly on the WS-captured reply.
+    # Processing lifecycle adds OnIt while retaining Get by default on the WS-captured reply.
     processing_calls: list[list[str]] = []
 
     def processing_runner(argv: Sequence[str]) -> dict[str, object]:
@@ -1488,8 +1489,8 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
     assert proc["ok"] is True
     assert proc["status"] == "processing"
     assert proc["created_count"] == 1
-    assert proc["deleted_count"] == 1
-    assert set(lark_inbox_reaction_receipts(inbox=inbox, message_id="om_ws_topic_reply")) == {"processing"}
+    assert proc["deleted_count"] == 0
+    assert set(lark_inbox_reaction_receipts(inbox=inbox, message_id="om_ws_topic_reply")) == {"received", "processing"}
 
 
 def test_turn_start_sync_bounds_ws_backlog_per_turn_and_resumes_with_get_recovery(
@@ -1523,7 +1524,7 @@ def test_turn_start_sync_bounds_ws_backlog_per_turn_and_resumes_with_get_recover
     decode_calls = 0
     ledger_writes = 0
     real_sync_decode = turn_start_sync_module._event_from_file
-    real_rx_decode = inbox_reactions_module._event_from_file
+    real_rx_decode = event_inbox_module._event_from_file
     real_rx_write = inbox_reactions_module.write_private_json_atomic
 
     def count_sync_decode(path: Path):
@@ -1543,7 +1544,7 @@ def test_turn_start_sync_bounds_ws_backlog_per_turn_and_resumes_with_get_recover
         real_rx_write(path, payload)
 
     monkeypatch.setattr(turn_start_sync_module, "_event_from_file", count_sync_decode)
-    monkeypatch.setattr(inbox_reactions_module, "_event_from_file", count_rx_decode)
+    monkeypatch.setattr(event_inbox_module, "_event_from_file", count_rx_decode)
     monkeypatch.setattr(inbox_reactions_module, "write_private_json_atomic", count_ledger_write)
 
     # Turns 1..3 drain 12 WS messages in bounded page_size=5 batches (5, 5, 2)
@@ -1648,7 +1649,7 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
 
     decode_calls = 0
     real_sync_decode = turn_start_sync_module._event_from_file
-    real_rx_decode = inbox_reactions_module._event_from_file
+    real_rx_decode = event_inbox_module._event_from_file
 
     def count_sync_decode(path: Path):
         nonlocal decode_calls
@@ -1661,7 +1662,7 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
         return real_rx_decode(path)
 
     monkeypatch.setattr(turn_start_sync_module, "_event_from_file", count_sync_decode)
-    monkeypatch.setattr(inbox_reactions_module, "_event_from_file", count_rx_decode)
+    monkeypatch.setattr(event_inbox_module, "_event_from_file", count_rx_decode)
 
     result = sync_lark_turn_start_inbox(
         project=project,

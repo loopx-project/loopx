@@ -139,15 +139,15 @@ LoopX 启动，另一种已经属于其他宿主。当绑定没有说明自己�
 
 | 边界 | 当前行为 |
 | --- | --- |
-| 模式词表 | [`loopx/chat_store.py`](../../../loopx/chat_store.py) 定义 `managed_runtime` 与 `attached_host`，拒绝其他取值，且新会话默认 `managed_runtime`。 |
+| 模式词表 | [`loopx/chat/store.py`](../../../loopx/chat/store.py) 定义 `managed_runtime` 与 `attached_host`，拒绝其他取值，且新会话默认 `managed_runtime`。 |
 | 绑定字段 | 会话创建接受 `session_mode`、`executor_endpoint_id`、`host_surface`、`attached_capabilities`。挂接绑定要求非空 `host_surface`；托管 Codex home 不能被挂接。 |
 | 能力键 | 挂接能力被过滤到封闭集合 `live_steering`、`session_queue`、`claim_wait`、`reply_readback`；未知键被丢弃。 |
 | 公开投影 | `public_session()` 返回模式、执行器端点、宿主面、挂接能力与管家运行时回读。它不返回宿主会话 id 或消息体，且托管会话的挂接能力被置空。 |
 | 挂接 broker | [`loopx/attached_session.py`](../../../loopx/attached_session.py) 在 `loopx_attached_agent_session_broker_v0` 下实现 bind/claim/complete，适配器类型 `attached_host_session`，上游模式 `host_broker`，claim 等待上限 1800 秒，claim 与完成回执去重，并按绑定加文件锁。 |
-| 运行时围栏 | [`loopx/chat_runtime.py`](../../../loopx/chat_runtime.py) 绝不为挂接会话启动托管适配器，并以类型化错误失败关闭，例如 `attached_session_live_steering_unavailable`、`live_steering_requires_active_turn`、`live_steering_session_not_attached`。 |
+| 运行时围栏 | [`loopx/chat/runtime.py`](../../../loopx/chat/runtime.py) 绝不为挂接会话启动托管适配器，并以类型化错误失败关闭，例如 `attached_session_live_steering_unavailable`、`live_steering_requires_active_turn`、`live_steering_session_not_attached`。 |
 | CLI 面 | `loopx worker-bridge attached-session-bind`、`-list`、`-claim`、`-complete` 存在于 [`loopx/cli_commands/worker_bridge.py`](../../../loopx/cli_commands/worker_bridge.py)，并在 [broker 指南](../../integrations/attached-agent-session-broker.md) 与 [worker-bridge 安装契约](../../integrations/worker-bridge-install-contract.md) 中记录。 |
 | 原会话委派 | [`loopx delegation`](../../reference/local-delegation.md#use-an-existing-agent-conversation-through-its-shell) 让有 shell 能力的原 Agent 使用与 MCP 相同的显式执行绑定；`operations` 无需记住 ID 即可找回自身委派，重新核验 accepted，明确单条不可用及剩余分页。新挂载工具的 Goal Chat 复用同一目录，已存在的原生线程恢复时保留原工具 schema；不创建 Agent、不迁移宿主，也不安装自动唤醒策略。 |
-| Managed native Goal | 可选 [ZCode provider](../../../loopx/zcode_goal_mode/README.md) 绑定空闲会话，经 Core 准入启动，同 session/target 恢复，冷恢复确认暂停。Native revision 和已记录 start intent 保护丢失回执。原生完成不写 Core acceptance/credit debit，但在线 status 可暂停被拒绝的执行。这是单个 provider，不是通用 native Goal 资格。 |
+| Managed native Goal | 可选 [ZCode provider](../../../loopx/hosts/zcode_goal_mode/README.md) 绑定空闲会话，经 Core 准入启动，同 session/target 恢复，冷恢复确认暂停。Native revision 和已记录 start intent 保护丢失回执。原生完成不写 Core acceptance/credit debit，但在线 status 可暂停被拒绝的执行。这是单个 provider，不是通用 native Goal 资格。 |
 | 聚焦测试 | [`tests/test_attached_session_cli.py`](../../../tests/test_attached_session_cli.py) 与 `tests/test_chat_codex_home.py::test_attached_session_uses_existing_host_not_managed_adapter` 覆盖 bind/claim/complete 与"不启动托管适配器"的围栏。 |
 | 产品级提案 | [桌面执行前端 RFC](desktop-execution-frontends-v0.zh-CN.md) 拥有 Mode A/Mode B 的产品对比、连接器与事件源正交性，以及桌面端非目标。 |
 | 宿主侧循环指引 | [Codex CLI TUI loop](../../product/runtimes/codex-cli/codex-cli-tui-loop.md) 记录了一个可见宿主的会话挂接自动化与恢复选项。 |
@@ -685,10 +685,10 @@ M3 不得成为第二个模式事实来源。
 
 | 证据 id | 主张 | 基线 / 环境 | 产物或命令 | 结果 | 隐私 / 有效性边界 |
 |---|---|---|---|---|---|
-| E1 | 模式词表是封闭的，且挂接绑定要求宿主面 | `6c3da75ca`，源码审计 | `loopx/chat_store.py` 会话创建与模式校验 | pass（源码） | 仅源码检查；不是真实宿主资格认定 |
-| E2 | 公开会话投影隐藏宿主会话身份，并对托管会话置空挂接能力 | `6c3da75ca`，源码审计 | `loopx/chat_store.py` 公开会话投影 | pass（源码） | 不能证明宿主本地日志中不存在宿主 id |
+| E1 | 模式词表是封闭的，且挂接绑定要求宿主面 | `6c3da75ca`，源码审计 | `loopx/chat/store.py` 会话创建与模式校验 | pass（源码） | 仅源码检查；不是真实宿主资格认定 |
+| E2 | 公开会话投影隐藏宿主会话身份，并对托管会话置空挂接能力 | `6c3da75ca`，源码审计 | `loopx/chat/store.py` 公开会话投影 | pass（源码） | 不能证明宿主本地日志中不存在宿主 id |
 | E3 | 挂接 broker 有界等待 claim，且绝不启动运行时 | `6c3da75ca`，源码审计 | `loopx/attached_session.py` 的 bind、claim、complete | pass（源码） | 边界作为常量评审；无长稳证据 |
-| E4 | 挂接会话绝不启动托管适配器，并以类型化错误失败关闭 | `6c3da75ca`，聚焦测试 | `tests/test_chat_codex_home.py::test_attached_session_uses_existing_host_not_managed_adapter`、`loopx/chat_runtime.py` | pass（聚焦测试） | 覆盖所述围栏，不覆盖每条投递路径 |
+| E4 | 挂接会话绝不启动托管适配器，并以类型化错误失败关闭 | `6c3da75ca`，聚焦测试 | `tests/test_chat_codex_home.py::test_attached_session_uses_existing_host_not_managed_adapter`、`loopx/chat/runtime.py` | pass（聚焦测试） | 覆盖所述围栏，不覆盖每条投递路径 |
 | E5 | bind、claim、complete 可通过 CLI 触达 | `6c3da75ca`，聚焦测试 | `tests/test_attached_session_cli.py`、`loopx/cli_commands/worker_bridge.py` | pass（聚焦测试） | 合成宿主夹具，不是真实外部宿主 |
 | E6 | 桌面前端提案已包含 Mode A/Mode B 对比及其非目标 | `6c3da75ca`，文档审计 | `docs/architecture/rfcs/desktop-execution-frontends-v0.md` | pass（文档） | 是提案，不是已交付产品行为 |
 | E7 | 一个可选本地宿主原型提出带有对话式建档的宿主自持执行面 | 公开 PR #4376，评审期 head | 该 PR 上的公开评审发现 | proposed，未被接受 | 打开的 PR 是候选，不是接入证据 |

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
+from .run_index_source import RunIndexSourceRevision, run_index_source_revision
 from .time import chronology_key
 
 PROMOTION_READINESS_CLASSIFICATION = "canary_promotion_readiness_smoke_group"
@@ -139,6 +142,8 @@ def _promotion_artifact_exists(
 
 _JSON_ESCAPABLE_CHARS = frozenset('"\\/\b\f\n\r\t')
 _GLOB_METACHARS = frozenset("*?[")
+_PREFILTER_CHUNK_BYTES = 1 << 20
+_PREFILTER_LINE_BREAK = re.compile(rb"\r\n|\r|\n")
 
 
 def _legacy_promotion_readiness_indexes(
@@ -177,27 +182,93 @@ def _legacy_promotion_readiness_indexes(
 def _promotion_readiness_rows(
     index_path: Path, classifications: set[str]
 ) -> Iterator[dict[str, Any]]:
-    # ASCII classification tokens without JSON-escapable characters must
-    # appear literally or contain a Unicode escape.
-    prefilter_tokens = None
+    # An ASCII token without short JSON escapes either appears literally
+    # or encodes at least one ASCII character as \\u00XX. Escaped text in
+    # other scripts alone need not trigger decoding the entire event.
+    prefilter_tokens_str: tuple[str, ...] | None = None
+    prefilter_tokens_bytes: tuple[bytes, ...] | None = None
     if classifications and all(
         token and token.isascii() and not any(char in _JSON_ESCAPABLE_CHARS for char in token)
         for token in classifications
     ):
-        prefilter_tokens = tuple(classifications)
+        prefilter_tokens_str = tuple(classifications)
+        prefilter_tokens_bytes = tuple(token.encode("ascii") for token in prefilter_tokens_str)
 
-    single_token = (
-        prefilter_tokens[0]
-        if prefilter_tokens is not None and len(prefilter_tokens) == 1
+    single_token_str = (
+        prefilter_tokens_str[0]
+        if prefilter_tokens_str is not None and len(prefilter_tokens_str) == 1
         else None
     )
-    with index_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if single_token is not None:
-                if single_token not in line and "\\u" not in line:
+    single_token_bytes = (
+        prefilter_tokens_bytes[0]
+        if prefilter_tokens_bytes is not None and len(prefilter_tokens_bytes) == 1
+        else None
+    )
+    with index_path.open("rb") as handle:
+        if (
+            isinstance(handle, io.BufferedIOBase)
+            and prefilter_tokens_bytes is not None
+        ):
+            while True:
+                chunk = handle.read(_PREFILTER_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if not chunk.endswith(b"\n"):
+                    remainder = handle.readline()
+                    if remainder:
+                        chunk += remainder
+                # Preserve the text reader's strict UTF-8 contract: invalid
+                # bytes anywhere in the ledger abort the read instead of
+                # silently dropping the damaged line. The byte prefilter then
+                # only avoids splitting and JSON-decoding unrelated rows.
+                chunk.decode("utf-8")
+                if single_token_bytes is not None:
+                    if single_token_bytes not in chunk and b"\\u00" not in chunk:
+                        continue
+                else:
+                    if b"\\u00" not in chunk and not any(
+                        token in chunk for token in prefilter_tokens_bytes
+                    ):
+                        continue
+                for line in _PREFILTER_LINE_BREAK.split(chunk):
+                    if single_token_bytes is not None:
+                        if single_token_bytes not in line and b"\\u00" not in line:
+                            continue
+                    else:
+                        if b"\\u00" not in line and not any(
+                            token in line for token in prefilter_tokens_bytes
+                        ):
+                            continue
+                    if not line.strip():
+                        continue
+                    try:
+                        item = json.loads(line.decode("utf-8"))
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(item, dict)
+                        and str(item.get("classification") or "") in classifications
+                    ):
+                        yield item
+            return
+        text_handle = (
+            io.TextIOWrapper(handle, encoding="utf-8")
+            if isinstance(handle, io.BufferedIOBase)
+            else handle
+        )
+        for raw_line in text_handle:
+            line = (
+                raw_line.decode("utf-8")
+                if isinstance(raw_line, bytes)
+                else raw_line
+            )
+            if single_token_str is not None:
+                if single_token_str not in line and "\\u00" not in line:
                     continue
-            elif prefilter_tokens is not None:
-                if "\\u" not in line and not any(token in line for token in prefilter_tokens):
+            elif prefilter_tokens_str is not None:
+                if "\\u00" not in line and not any(
+                    token in line for token in prefilter_tokens_str
+                ):
                     continue
             if not line.strip():
                 continue
@@ -209,23 +280,38 @@ def _promotion_readiness_rows(
                 yield item
 
 
+ReadinessObservation = tuple[RunIndexSourceRevision, dict[str, Any] | None]
+
+
+def _latest_readiness(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+    # Keep the first raw row among equal keys, including legacy timestamp ties.
+    return max(rows, key=lambda row: chronology_key(row.get("generated_at")), default=None)
+
+
+def observe_legacy_readiness(
+    revision: RunIndexSourceRevision, records: list[dict[str, object]],
+) -> ReadinessObservation:
+    """Retain at most one candidate from a complete, unmerged Goal index."""
+    winner = _latest_readiness(
+        row for row in records
+        if isinstance(value := row.get("classification"), str) and value in PROMOTION_READINESS_CLASSIFICATIONS
+    )
+    return revision, winner.copy() if winner is not None else None
+
+
 def _latest_promotion_readiness_row(
     index_path: Path, classifications: set[str]
 ) -> dict[str, Any] | None:
     try:
-        # max, like the former stable sort, keeps the first row among equal keys.
-        return max(
-            _promotion_readiness_rows(index_path, classifications),
-            key=lambda row: chronology_key(row.get("generated_at")),
-            default=None,
-        )
+        return _latest_readiness(_promotion_readiness_rows(index_path, classifications))
     except OSError:
         # Do not use partial results from a ledger that failed mid-read.
         return None
 
 
 def latest_promotion_readiness_event(
-    runtime_root: Path, goal_id: str | None = None
+    runtime_root: Path, goal_id: str | None = None, *,
+    legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
 ) -> dict[str, Any]:
     goals_dir = runtime_root / "goals"
     runtime_index = runtime_root / PROMOTION_READINESS_RUNTIME_INDEX
@@ -247,10 +333,18 @@ def latest_promotion_readiness_event(
     source = "runtime_release_ledger"
     legacy_goal_id = None
     if latest is None and goals_exists:
+        # Discover new Goals and re-read changed or ambiguous indexes. Runtime
+        # evidence above and the final artifact checks remain live on every call.
+        def legacy_candidate(path: Path) -> dict[str, Any] | None:
+            observed = legacy_observations.get(path) if legacy_observations else None
+            if observed is not None and observed[0] == run_index_source_revision(path):
+                return observed[1]
+            return _latest_promotion_readiness_row(path, classifications)
+
         candidates = (
             (row, index_goal_id)
             for index_path, index_goal_id in _legacy_promotion_readiness_indexes(goals_dir, goal_id)
-            if (row := _latest_promotion_readiness_row(index_path, classifications)) is not None
+            if (row := legacy_candidate(index_path)) is not None
         )
         legacy_winner = max(
             candidates,

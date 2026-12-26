@@ -650,13 +650,30 @@ serially:
 
 ### Stage 0: Fast Upfront Preflight (`< 5s`)
 
-Run one static & online inventory command before starting long qualification
-runs so version skew, missing signing secrets, or npm bootstrap prerequisites
-surface immediately:
+The five-second target covers local inventory. Before long qualification runs,
+include the online checks for version drift, desktop configuration and npm
+bootstrap requirements. Allow additional time for network requests.
 
 ```bash
 uv run --extra test python scripts/release_multi_surface_preflight.py --online
 ```
+
+Each invocation reads a GitHub release once per repository and tag. The Core
+packages, desktop installers and bilingual notes must coexist in that response.
+If a source is unavailable, check access and rerun the command. Pass
+`--keep-proxy` when the network requires the configured proxy. A timeout cannot
+establish that an asset is missing. Always run the required online check again
+before promotion.
+
+Before paid calls or long suites, scan the clean candidate with a fresh local
+runtime. Stop on errors, including credential-shaped test literals. Keep this
+result for Lane A only while the commit and scanned inputs remain unchanged.
+
+```bash
+uv run --extra test loopx --runtime-root "$(mktemp -d)" --format json check --scan-root .
+```
+
+付费调用和长测前先用独立临时目录检查候选，测试样例误命中也要先处理。仅当提交和扫描输入均未变化时，才把本次结果用于 Lane A。
 
 ### Stage 1: Four Concurrent Local Qualification Lanes
 
@@ -673,20 +690,55 @@ out four independent qualification lanes in parallel:
    Build `wheel`/`sdist`, install in a clean environment, verify
    `runtime_activation_qualification`, upgrade from `origin/stable`, and run
    `npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`.
-4. **Lane D (Single-Wave Sharded Pytest & Release Receipt):**
-   `uv run --extra test python scripts/qualify_release_commit.py --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --resume`
+4. **Lane D (Private VerifyTree, Single-Wave Sharded Pytest & Release Receipt):**
+   `uv run --extra test python scripts/qualify_release_commit.py --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
+   Prepare the Chat bundle before parallel lanes start. A full run checks
+   packaged Chat assets against the candidate source before any tests, even
+   with `--resume`. See [the retry instructions](#release-chat-assets).
+
+   On hosts with spare capacity, run the same pinned pack command with
+   `--only-verify-tree` in a separate output directory alongside pytest. Omit
+   both VerifyTree options from the pytest command, leave capacity for the
+   offline packs, and bind both receipts to the same clean candidate. Never
+   substitute a filtered run or a previous candidate's receipt. To diagnose a
+   failed runner without repeating a full pack, optionally pass
+   `--verify-tree-diagnostics-dir` with a new directory under a private local
+   parent outside both checkouts and the receipt directory. Keep the failure
+   tail local and delete it after triage. Leave this flag off on shared runners.
+
+### Reusing evidence when a candidate changes
+
+Before scheduling work, record the previous and new source identities, the changed
+inputs, the original evidence digest and completion time, the checks that can be
+reused, and the reasons for each rerun. Keep this inventory with the private
+release evidence. Check the actual dependency boundary, including the test,
+runner, fixtures, toolchain, lockfiles, build flags and relevant environment.
+When equivalence cannot be established, rerun the affected check.
+
+| Scope | What can be retained | What must run |
+| --- | --- | --- |
+| Same frozen candidate | Successful checks with verified receipts. Use `--resume` for matching pytest shards and full offline packs. | Failed, interrupted, missing, stale or invalid work. Reduce all nine receipts together again. |
+| New candidate | Independently versioned artifacts and their unchanged, component-only tests when source, inputs and artifact bytes match. Keep the original identity and provenance. | Each of the nine commit-bound gates on the new candidate, integration with the new Core and the final manifest check. Never relabel an earlier receipt or combine live-model attempts across candidates. |
+| Publication | Previously verified immutable assets and approved build runs under the existing promotion rules. | Read back current distribution, signatures, feed, release body and remote refs before promotion. |
+
+For example, compare the plugin subtree at its published tag, the old candidate
+and the new candidate. Verify the saved tarball against the published digest and
+the original successful test record. If they match and the build inputs are
+unchanged, use those same bytes. Run the current Core compatibility checks,
+registry installation and online distribution verification. An unchanged
+package version alone cannot establish equivalence.
+
 ### Stage 2: Concurrent Tag Fan-Out & Reactive Waiting
 
-1. Fast-forward/push annotated tags (`vX.Y.Z` for Core + Desktop, and
-   `dsh-loopx-plugin-vA.B.C` when the DSH plugin changed) to trigger
-   `release-artifacts.yml` and `desktop-release-artifacts.yml`; once the
-   non-draft `vX.Y.Z` and `dsh-loopx-plugin-vA.B.C` GitHub Releases are
-   published, `desktop-updater.yml` runs on release publication (or
-   `workflow_dispatch`) and `dsh-plugin-publish.yml` is dispatched via
-   `workflow_dispatch`.
+1. Push the annotated Core and Desktop tag (`vX.Y.Z`). Publish the matching
+   GitHub Release to trigger `release-artifacts.yml`, `desktop-release-artifacts.yml`
+   and `desktop-updater.yml` through the `release.published` event. A tag push
+   alone does not launch these builds. Use the supported `workflow_dispatch`
+   recovery path when needed. For a changed DSH plugin, publish its own
+   `dsh-loopx-plugin-vA.B.C` release and dispatch `dsh-plugin-publish.yml`.
 2. Never busy-poll workflow runs with `sleep` loops. While GitHub Actions builds
    and notarizes binaries, immediately author the companion
    [Personal Feishu Release Guide](#personal-feishu-release-guide) (using real
@@ -725,11 +777,17 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
 
 完整发布协同 **Core CLI / PyPI 与 `stable` 分支**、**Desktop 应用与签名热更新**、**`dsh-loopx-plugin`（GitHub Release + npm + `awesome-dsh-plugin`）** 及 **双语 Release Notes 与个人飞书使用指南**，按 5 个阶段并行推进：
 
-1. **阶段 0（5 秒前置巡检）：** 先跑 `uv run --extra test python scripts/release_multi_surface_preflight.py --online`，在耗时资格化前暴露版本漂移、桌面配置缺失或 npm 首包前置门禁。
-2. **阶段 1（本地四路并行资格化）：** 在同一冻结提交上并发执行静态/边界/文档/DSH smoke、低频模型行为门禁（`scripts/qualify-doubao-model-behavior-live.py --qualification-id <release-qual-id>`）、Wheel+Upgrade+Packaged UI（`npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`）全链路，以及单波多片 `qualify_release_commit.py --resume`，汇总至 `loopx canary release-qualification`。
-3. **阶段 2（远端并发触发与响应式等待）：** 并发推注核心 tag（`vX.Y.Z`）与插件 tag（`dsh-loopx-plugin-vA.B.C`）触发 `release-artifacts.yml` 与 `desktop-release-artifacts.yml`；非草稿 Release 发布后，`desktop-updater.yml` 按发布事件（或 `workflow_dispatch`）运行、`dsh-plugin-publish.yml` 经 `workflow_dispatch` 执行。等待构建/公证期间并行编写[个人飞书指南](#personal-feishu-release-guide)与 `awesome-dsh-plugin` 目录 PR（禁止用轮询 `sleep` 干等）。
+1. **阶段 0（前置巡检）** 先跑 `uv run --extra test python scripts/release_multi_surface_preflight.py --online`，核对版本、桌面配置和 npm 首包要求。5 秒是本地检查目标，联网耗时另计。每次执行按仓库和标签读取一次发布记录，安装包和说明必须同时存在。超时先核对连接再重查，依赖代理时加 `--keep-proxy`。推广前重新做线上验收。
+2. **阶段 1（本地四路并行资格化）：** 在同一冻结提交上并发执行静态/边界/文档/DSH smoke、低频模型行为门禁（`scripts/qualify-doubao-model-behavior-live.py --qualification-id <release-qual-id>`）、Wheel+Upgrade+Packaged UI（`npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`）全链路，以及 `qualify_release_commit.py` 的私仓 VerifyTree 全包验证与单波分片 pytest。按下文固定私仓提交，将九项回执汇总至 `loopx canary release-qualification`。
+3. **阶段 2（触发发布构建）** 推送核心版本标签后，发布对应的 GitHub Release。三个构建与更新工作流由 `release.published` 触发，单推标签不会启动构建。DSH 插件有变动时，单独发布插件版本并手动触发 `dsh-plugin-publish.yml`。构建期间并行准备个人飞书指南与插件目录更新。
 4. **阶段 3（npm 首包建档与 Trusted Publisher 一次性引导）：** 若 `registry.npmjs.org` 尚无包档（`404`），先开启 `auth-and-writes` 2FA，取 GitHub Release 同字节 `.tgz` 经网页 2FA 执行一次 `npm publish --access public --tag latest --ignore-scripts` 后立即 `npm logout`；再到包 Access 页添加 `GitHub Actions`（`loopx-project` / `loopx` / `dsh-plugin-publish.yml`、`Environment name` 留空、必须勾选 **`Allow npm publish`**），随后重跑 `dsh-plugin-publish.yml` 验签。
 5. **阶段 4（全端回读与 `stable` 推广）：** 运行 `release_multi_surface_preflight.py --online --require-published` 与 `verify-distribution.mjs`，核对全部校验和/证明/更新清单/飞书链接/Release 正文哈希无误后推广 `origin/stable`。
+
+**更换候选时先核对已有结果。** 在本机发布记录中保留新旧提交、原结果摘要与时间、输入差异、复用依据和重跑范围。逐项比较测试、执行器、夹具、工具链、依赖锁、构建参数和环境。证据缺失、失败、中断、已过期或无法确认等价的部分重跑。
+
+- 同一冻结提交可保留已验证的成功回执，用 `--resume` 补齐缺少的分片和私仓包，最后重新汇总九项验收。
+- 换了提交，可沿用具有独立版本、源码和输入均未变化、产物摘要一致的组件及其独立测试结果。保留原始出处。例如 DSH 插件要核对已发布标签与新旧候选的目录树、包摘要和测试记录，仍需实测与本次 Core 的兼容性、按包名安装和线上分发。仅版本号相同不足以复用。
+- 九项绑定提交的验收仍须对应当前候选。禁止把旧回执换成新提交号或跨候选拼接实网模型结果。发布前重新核对线上资产、签名、更新源、发布正文和远端引用。
 
 ## Public Release Timeline
 
@@ -1386,6 +1444,27 @@ path, and canary route rather than as a user-facing release baseline.
   patch release inheriting the `v2.4.0` series evaluation baseline
   ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.1)).
 
+- `v2.4.2` release at commit
+  `8a407dfbdd59a057cf8bc21458fbba98646c6b34` (2026-12-06):
+  patch release inheriting the `v2.4.0` series evaluation baseline
+  ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.2),
+  [Versioned upgrade guide](https://github.com/loopx-project/loopx/blob/v2.4.2/docs/product/releases/v2.4.2.md#upgrade)).
+
+- `v2.4.3` shipped on 2026-12-15 UTC at
+  `268adb7e46a9cb8a668a7813d721bacc56714e7a`.
+  The tag and `stable` resolved to this commit at promotion. Verification covered
+  all 17 release assets, a fresh installation and an upgrade from `v2.4.2`.
+  See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)
+  and [Workbench installation options](releases/v2.4.3.md#install-and-update).
+
+- `v2.4.4` shipped on 2026-12-21 UTC at
+  `8c69ffbe55acdce6ca5dfd199de5ecc6ba57e0ef`.
+  The tag and `stable` resolved to this commit at promotion. The nine release
+  checks included all three offline VerifyTree packs. We verified 17 release
+  assets, a fresh installation and an upgrade from `v2.4.3`.
+  See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)
+  and [handoff and recovery guide](releases/v2.4.4.md#agent-handoff).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
@@ -1415,29 +1494,94 @@ After the individual lanes pass, bind their compact receipts to the exact clean
 release checkout before tagging or moving `stable`:
 
 ```bash
-python3 scripts/qualify_release_commit.py \
+uv run --extra test python scripts/qualify_release_commit.py \
   --repo-root . \
   --output-dir .local/release-qualification \
+  --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" \
+  --verify-tree-revision "$VERIFY_TREE_REVISION" \
   --preflight-since v2.3.0 \
   --resume
+# Assemble all nine receipts under qualifications in the release manifest.
 loopx canary release-qualification \
   --manifest-json release-qualification.json \
   --repo-root .
 ```
 
+<a id="release-chat-assets"></a>
+
+**Chat assets.** When the candidate packages `web/chat/`, the full command
+runs `scripts/chat_bundle.py verify --source` before offline packs, preflight
+or shard reuse. A missing or stale bundle stops the run without installing
+dependencies. To prepare a fresh checkout before parallel lanes start, run
+`uv run --extra test python scripts/chat_bundle.py build --install`. For a
+retry in an exclusive checkout, add `--ensure-chat-bundle` to the qualification
+command to allow installation, rebuild and a second verification on failure.
+The tracked checkout must stay clean and on the same commit. Standalone
+`--only-preflight` and `--only-verify-tree` skip this check unless explicitly
+requested with `--ensure-chat-bundle`.
+
+For each named release, set `LOOPX_PRIVATE_VERIFY_TREES_DIR` to a trusted,
+clean private VerifyTree checkout and `VERIFY_TREE_REVISION` to its reviewed
+full commit SHA. Prepare the offline test dependencies and tokenizer cache.
+The runner executes the complete L2 deep pack and both offline L3 held-out
+packs (evaluation and benchmark) against the frozen Core checkout. It needs
+no live model credentials. Add `receipt-verify-tree.json` under
+`qualifications.verify_tree`. To run just this lane, keep both VerifyTree
+arguments and replace the preflight argument with `--only-verify-tree`.
+Pass `--resume` on the initial invocation and on retries to retain complete
+offline packs in the same private output directory. Each checkpoint must pass
+the same attestation and coverage checks as a fresh pack and match its pack
+ID, candidate, reviewed pin and local input fingerprint. A changed pin reruns
+all packs. Use the candidate's own Python environment. A separate candidate
+interpreter disables reuse. Use a fresh directory after changing untracked dependencies or
+external fixtures. A checkpoint alone can never qualify a release.
+Keep individual cases, inputs and logs private. Public PR checks and regular
+development do not require a private checkout.
+
+正式发布前，使用可信、干净的私仓根目录和已审查的完整提交 SHA，准备离线依赖
+与分词缓存。在同一冻结的 Core 提交上完整执行 L2 深度包、L3 留出评估包和
+L3 留出基准包，无需线上模型凭据。把 `receipt-verify-tree.json` 放入清单的
+`qualifications.verify_tree`。单跑时保留两个私仓参数，把预检参数换成
+`--only-verify-tree`。首次和重试都加 `--resume`，沿用同一私有输出目录。
+每个完整通过的包都要重新核对包标识、候选、私仓版本、本机输入指纹、证明摘要和覆盖数。
+私仓版本改变则三包重验。请用候选自己的 Python 环境运行，检测到另一套候选解释器时会停用复用。外部夹具或未跟踪的依赖改变应换新目录。单包记录不能替代
+完整回执。缺包、筛选、跳过、失败或版本漂移均阻止发布。
+用例、输入和日志留在私仓。普通开发与公开 PR 检查无需访问私仓。
+
 For clean full-suite release runs, `scripts/qualify_release_commit.py` runs an
 optional changed-file preflight first (`--preflight-since`), then executes
-hardware-sized single-wave isolated pytest shards (defaulting to
-two-thirds of host CPUs capped at 12, with optional `--durations-path`,
-`--durations-out`, and fail-closed exact-commit/tree `--resume`) and reduces
-the shards into `receipt-pytest.json` with no local paths. Keep
+isolated pytest shards and reduces them into `receipt-pytest.json` with no
+local paths. On macOS the default wave uses half the logical CPUs, up to
+eight workers. A smaller physical core count in the fastest CPU tier
+(`hw.perflevel0.physicalcpu`) lowers that limit. If the query fails or
+returns no usable count, the half-CPU limit still applies. Other platforms
+use two-thirds of the CPUs, up to 12 workers. A lower `--max-workers`
+also reduces the automatic shard count so each worker collects the suite once.
+
+Use `--shards` to fix the partition count across retries. For example,
+`--shards 8 --max-workers 2 --resume` keeps eight groups and runs at most
+two at once. Setting only `--shards` keeps the default concurrency limit.
+Explicitly setting both options overrides that limit. Reuse requires the
+same clean commit, tree, partition and pytest selection. Keep the input
+`--durations-path` unchanged across retries and write `--durations-out` to
+a separate file. A missing or mismatched timing cache causes only that
+group to rerun when recording durations.
+
+Use a separate output directory for each concurrent run. The runner rejects
+a second writer before touching the first run’s receipts. For full-suite
+qualification, `--pytest-arg` accepts reporting options such as
+`--pytest-arg=--tb=short` and `--pytest-arg=--durations=20`. Run custom
+selections, argument files, plugins and external configurations directly
+with pytest for local diagnosis.
+
+Keep
 `scripts/qualify-doubao-model-behavior-live.py` or `scripts/qualify-deepseek-model-behavior-live.py` (`--max-workers 6` by default)
 concurrent with network/CPU lanes without mutating the clean candidate tree.
 
 The `exact_release_commit_qualification_manifest_v0` contract requires the
 same Git commit, Git tree id, package version, and version tag across pytest,
 Ruff, mypy, risk-based canary, full-public, install/upgrade/host,
-public-boundary, and actual-default one-arm Doubao receipts. The command also
+public-boundary, actual-default one-arm Doubao and private VerifyTree receipts. The command also
 checks the current checkout and rejects dirty or rebased source. It only
 reduces existing bounded receipts: it does not execute tests, call a provider,
 move refs, create tags, or publish a release.
@@ -1609,6 +1753,30 @@ Mirror the same decisions under `### 升级决策` in the Chinese summary with
 replacement for the detailed product groups, per-claim PR evidence, optional
 capability lifecycle, or exact-commit validation evidence below it.
 
+### Final-Range Material-Fix Reconciliation & Channel Parity
+
+Whenever candidate qualification rolls forward after the initial release-prep
+commit, re-reconcile the complete final tag range (`prev_tag..final_candidate`)
+before tagging and publishing. Do not treat an earlier release-prep draft as
+complete after additional commits land.
+
+- Whenever the final range includes material user-visible stability, recovery,
+  multi-host, or workflow fixes, surface them directly after
+  `## Release Decision` under `## Stability & Quality Improvements` and right
+  after `### 升级决策` under `### 稳定性与质量改进` in symptom -> outcome
+  language with direct PR links.
+- Contributors lists, bare PR links, and buried technical bullets do **not**
+  satisfy user-facing upgrade benefit coverage. Any material fix intentionally
+  left out of the user-facing summary must carry an explicit `exclusion_reason`
+  in the reconciliation manifest (`--material-fix-manifest`).
+- Keep channel scope boundaries explicit: repository release notes and GitHub
+  Releases cover the adjacent-version tag range (`vPREVIOUS..vX.Y.Z`), while
+  the companion Personal Feishu Release Guide covers its cumulative reader
+  range; verify with `examples/release/release-readiness-doc-smoke.py
+  --release-notes <body.md> --material-fix-manifest <manifest.json>
+  --channel-body github_release=<gh.md> --channel-body feishu_guide=<doc.md>`
+  that no surfaced material fix is omitted across languages or channels.
+
 Keep user-visible product changes first. When merged pull requests between the
 previous and current tags include community contributors other than project
 founder `@huangruiteng`, add a prominent `## Community Contributors` section
@@ -1682,6 +1850,8 @@ also record:
   files?
 - Did full `pytest`, focused release/install contracts, risk-based canary, and
   promotion-readiness/public-boundary checks pass on the exact release commit?
+- Did all three private offline VerifyTree packs finish on the same candidate
+  and pinned pack revision with full coverage, zero failures and zero skips?
 - Did `loopx canary release-qualification` confirm that every required compact
   receipt matches the same clean commit, Git tree, package version, and tag?
 - Did the low-frequency live model gate run against the actual default
@@ -1852,32 +2022,68 @@ Evaluation Ledger under
 
 When running `loopx canary release-qualification` with `--evaluations-dir
 docs/product/releases/evaluations --prior-stable-version <prior>` (plus optional
-`--evaluation-json` and `--verify-git-tags`), the gate first verifies parity
-between `horizon.json` and `archive/rubrics/*.json` (and any embedded
-`archived_assessments` on historical snapshots), resolves the single
+`--evaluation-json`, `--verify-git-tags`, and `--diagnostic-only`), the gate
+first verifies parity between `horizon.json` and `archive/rubrics/*.json` (and
+any embedded `archived_assessments` on historical snapshots as well as
+`rolling_main_context.rubric_v1_calibration` when present), resolves the single
 authorized rubric for the evaluated `major.minor` series (`rubric_v1` across
 `v0.1.3` onward — rejecting both stale `rubric_v0` primary declarations and any
 premature future rubric declarations prior to their `effective_from_series`),
-and applies a three-tier SemVer policy:
+and applies a three-tier SemVer policy. **From `v2.5.0` onward, Major and Minor
+formal release qualification requires `--evaluations-dir` and
+`--prior-stable-version` (omitting them fails closed with
+`hold_evaluation_gate_failed`; `--diagnostic-only` allows non-release receipt
+inspection without ever returning `ready_for_release: true` for a `v2.5.0+`
+Major/Minor candidate):**
 
 1. **Major `(a)` promotion (`a' > a`)**: requires a `release_gate_qualified`
    `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`
-   and the series-authorized rubric, all arithmetic closures and `B/C/D` caps,
-   plus `major_promotion_gate` marking every `horizon.json` exit gate for the
-   prior major as `met: true` with real `evidence_ref`s and
-   `breaking_migration_contract.verified: true`.
+   and the series-authorized rubric, all arithmetic closures and `B/C/D` caps
+   (with structured verifiable `paired_evidence` for any `C > 15` on `v2.5.0+`),
+   all `v2.5.0+` non-offsettable `release_guardrails`, plus `major_promotion_gate`
+   marking every `horizon.json` exit gate for the prior major as `met: true`
+   with real `evidence_ref`s and `breaking_migration_contract.verified: true`.
 2. **Minor `(b)` feature release (`a' == a`, `b' > b`)**: requires an exact
    `release_gate_qualified` evaluation matching candidate source and `v{version}`
    metadata under the series-authorized rubric, closed `a`-Scale (`41` lines,
    `delta_from_prior` vs prior stable) and `b`-Scale (`generation_major == a`),
    enforced `B/C/D` anti-bloat caps (`B <= 16`, `C <= 15` / `12`, `D <= 12` on
-   `rubric_v1`), and non-contradictory `7.2` benchmark uplift claims
-   (`claims_net_benchmark_uplift`).
+   `rubric_v1`), verifiable `paired_evidence` for any `C > 15` on `v2.5.0+`,
+   non-contradictory `7.2` benchmark uplift claims (`claims_net_benchmark_uplift`),
+   and—effective from `v2.5.0`—the `minor_release_guardrails` contract. A missing or
+   not-yet-effective policy blocks qualification.
+   - **Default score admission floor** (target `60.0 / 70.0`, default floor
+     `59.0 / 68.0`, `D1–D6` core `>= 65.0`, `D7` core `>= 60.0`; only score
+     floors may use an owner-approved `admission_exception` with `reason`,
+     `remediation_ref`, and `expires_at_version`). The exception is invalid at
+     and after that version, using numeric major/minor/patch order.
+   - **8 non-offsettable `release_guardrails`** (zero state loss/duplicate side
+     effects, zero authority bypass/cross-session leak, zero unresolved P0 and
+     core-path P1, `v2.4.5` upgrade/rollback/abnormal/consecutive upgrade,
+     differential context correction/auth/raw recovery, real multi-agent Steward
+     closure, independent Workbench packaged verification—migrating packaged
+     user-journey coverage off `deprecated/dashboard` before deleting legacy
+     files—and same-commit 9/9 qualification + multi-surface parity). Higher
+     scores never offset an unmet guardrail or unresolved P0/core-P1 blocker.
+   - **Engineering benchmarks (recent 20 valid fixed-env runs)**: PR CI P90
+     admission `<= 12m` (target `< 8m`), Nightly CI P90 admission `<= 50m`
+     (target `< 40m`), exact `.py/.ts` control-plane twins `<= 20` with zero
+     duplicate authority (target `0`), justified & remediated
+     `module_metric_baseline.json` ceilings, and no `<5%` control-tax claim
+     without end-to-end complete-cost measurement.
 3. **Patch `(c)` maintenance release (`a' == a`, `b' == b`, `c' > c`)**:
-   inherits and re-validates the parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`)
-   against that parent series' authorized rubric and verified
-   `archive/rubrics/*.json` snapshot so ordinary hotfixes and patch PRs carry
-   zero evaluation tax without bypassing frozen rubric parity.
+   ordinary small hotfix patches (`< 15` merged PRs and `< 3` material
+   user-visible fixes in `prev_tag..candidate_ref`) inherit and re-validate the
+   parent `a.b.0` evaluation (`v0.1.3` for `0.1.x`) at zero evaluation tax
+   without bypassing frozen rubric parity. When a patch accumulates material
+   scope (`>= 15` merged PRs or `>= 3` material user-visible fixes, enforced by
+   `loopx/control_plane/testing/patch_reevaluation_policy.py`), the gate
+   requires either a fresh candidate-matched `rubric_v1` re-evaluation
+   (preserving all 41 battlelines and anti-bloat caps without converting PR or
+   refactor counts into automatic score gains) or an explicit structured
+   `patch_inheritance_rationale` (`reason`, `reviewed_pr_range`, and
+   `no_capability_uplift_claimed: true`) explaining why parent-baseline
+   inheritance remains accurate.
 
 ## Related Docs
 

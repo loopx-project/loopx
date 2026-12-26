@@ -9,10 +9,10 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
-import { access, copyFile, cp, mkdir, readdir, rm } from 'node:fs/promises';
+import { access, copyFile, cp, mkdir, readdir, readlink, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { ANTIGRAVITY_ICON } from './icons.js';
-import { RpcError } from './jsonrpc.js';
+import { type JsonRpcPeer, RpcError } from './jsonrpc.js';
 import { configDirectory, quoteArg } from './session-location.js';
 import {
   AGY_SESSION_ID,
@@ -27,6 +27,7 @@ import {
   stageAgySessionToCli,
 } from './agy-history.js';
 import { agyLiveUsage } from './session-usage.js';
+import { findAgySubagent, observeAgySubagents, readAgySubagentHistory } from './agy-subagents.js';
 import { agyImageTool } from './agy-image.js';
 import { agyBrowserTool, agySearchTool } from './agy-web.js';
 import { commandExists } from '../util.js';
@@ -345,6 +346,37 @@ function agyEnvironment(bin: string, env: Record<string, string>): Record<string
   return { ...account, PATH: [...path.split(delimiter).filter(Boolean), installDir].join(delimiter) };
 }
 
+// A CLI wrapper may select a different profile after spawn. Inspect only this ACP child's
+// open summary database, never its environment or other accounts' conversation trees.
+async function openSummaryPath(pid: number): Promise<string | undefined> {
+  const dir = `/proc/${pid}/fd`;
+  for (const fd of await readdir(dir)) {
+    const path = await readlink(join(dir, fd)).catch(() => '');
+    if (path.endsWith('/conversation_summaries.db')) return path;
+  }
+}
+
+function waitingForChild(path: string, sessionId: string, messageId: string): boolean {
+  // AGY numbers message steps from zero. A previous reply's idle snapshot is not evidence
+  // about the current step, even when steering a still-open prompt in the same session.
+  const step = /^step-(\d+)$/.exec(messageId);
+  if (!step) return false;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    return Boolean(db.prepare(`
+      SELECT 1 FROM conversation_summaries AS parent
+      WHERE parent.conversation_id = ? AND parent.step_count = ?
+        AND parent.status = 'CASCADE_RUN_STATUS_IDLE' AND parent.not_fully_idle = 1 AND parent.killed = 0
+        AND EXISTS (SELECT 1 FROM conversation_summaries AS child
+          WHERE child.parent_conversation_id = parent.conversation_id
+            AND child.status = 'CASCADE_RUN_STATUS_RUNNING' AND child.killed = 0)
+    `).get(sessionId, Number(step[1]) + 1));
+  } catch {
+    return false; // Missing, locked or older stores must wait for the real ACP response.
+  } finally { db?.close(); }
+}
+
 /** Adapter for the Antigravity CLI. `command` is the argv prefix, normally just the executable. */
 export class AgyAdapter extends AcpAdapter {
   readonly prewarm = true;
@@ -427,6 +459,19 @@ export class AgyAdapter extends AcpAdapter {
 
   getSession(agentSessionId: string): Promise<AgentSessionSummary | null> {
     return getAgySession(agyStoreDirs(this.env, process.cwd()), agentSessionId);
+  }
+
+  async observeSubagents(agentSessionId: string, cwd: string) {
+    const rows = await observeAgySubagents(agyStoreDirs(this.env, cwd), agentSessionId);
+    return { rows, complete: true };
+  }
+
+  async findSubagent(agentSessionId: string, cwd: string, conversationId: string) {
+    return findAgySubagent(agyStoreDirs(this.env, cwd), agentSessionId, conversationId);
+  }
+
+  async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {
+    return readAgySubagentHistory(agyStoreDirs(this.env, cwd), conversationId, opts);
   }
 
   override async loadHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
@@ -678,7 +723,16 @@ export class AgyAdapter extends AcpAdapter {
     return session;
   }
 
-  protected override configureSession(session: AcpSession): void {
+  protected override configureSession(session: AcpSession, _peer: JsonRpcPeer, opts: StartOptions, pid?: number): void {
+    if (opts.coordinationEnv?.LOOPX_WORKBENCH_MAIN_SOCKET && this.scheduleDetachIdleMs > 0) {
+      let path = join(agyStoreDirs(this.env, opts.cwd)[0], 'conversation_summaries.db');
+      const explicit = this.env.LOOPX_WORKBENCH_AGY_HOME || this.env.LOOCHAT_AGY_HOME
+        || process.env.LOOPX_WORKBENCH_AGY_HOME || process.env.LOOCHAT_AGY_HOME;
+      if (!explicit && process.platform === 'linux' && pid) {
+        void openSummaryPath(pid).then(found => { if (found) path = found; }).catch(() => undefined);
+      }
+      session.waitingForChild = messageId => waitingForChild(path, session.agentSessionId, messageId);
+    }
     let mode: WorkMode = 'execute';
     let permission: PermissionMode = this.capabilities.defaultPermissionMode;
     const setMode = session.setWorkMode.bind(session);

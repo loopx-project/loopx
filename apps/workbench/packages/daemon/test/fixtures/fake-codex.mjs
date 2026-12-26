@@ -696,7 +696,9 @@ rl.on('line', (line) => {
       }
       if (images.length) say(`images:${images.map((i) => i.path).join(',')}`);
       if (skills.length) say(`skills:${skills.map((s) => `${s.name}@${s.path}`).join(',')};`);
-      setTimeout(() => runTurn(text, turnId, () => {
+      // Like the other RPC fixtures, trigger behaviors only from the new prompt.
+      const prompt = text.startsWith('[LoopX interrupted-turn context]\n') ? text.split('\nCurrent user message:\n').at(-1) : text;
+      setTimeout(() => runTurn(prompt, turnId, () => {
         activeTurn = null; finishTurn(turnId, 'completed');
         if (voiceAfterPrompt) {
           voiceAfterPrompt = false;
@@ -708,6 +710,19 @@ rl.on('line', (line) => {
         if (goal?.status === 'active') setTimeout(() => runGoal(goalGeneration), 15);
       }), Number(process.env.FAKE_CODEX_TURN_DELAY ?? 15));
       return;
+    }
+    case 'turn/steer': {
+      if (!activeTurn || msg.params.expectedTurnId !== activeTurn || !msg.params.input?.length) {
+        return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'wrong active turn' } });
+      }
+      out({ jsonrpc: '2.0', id: msg.id, result: { turnId: activeTurn } });
+      const delta = msg.params.input.map(item => {
+        if (item.type === 'text') return item.text;
+        const bytes = item.type === 'localImage' ? readFileSync(item.path)
+          : Buffer.from(item.url.split(',')[1], 'base64');
+        return '[image:' + bytes.length + ']';
+      }).join('');
+      return notify('item/agentMessage/delta', { turnId: activeTurn, itemId: 'guided', delta });
     }
     case 'turn/interrupt':
       if (activeTurn) {

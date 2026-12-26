@@ -28,6 +28,7 @@ from ..extensions.lark import (
     goal_inbox_config as _goal_inbox_config,
 )
 from ..file_lock import lock_timeout_error_fields
+from .lark_inbox_registration import register_lark_inbox_commands as register_lark_inbox_commands
 
 
 # Quota/Turn compose urgency from this module without selecting provider sync,
@@ -40,6 +41,11 @@ _LAZY_HOST_EXPORTS = {
     "plan_lark_event_collector": "loopx.extensions.lark.event_collector",
     "reconcile_lark_event_collector_route": "loopx.extensions.lark.event_collector_routes",
     "run_lark_event_collector": "loopx.extensions.lark.event_collector_runtime",
+    "cli_inspect_joined_chat_speak_status": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_request_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_decide_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_register_agent_created_joined_chat": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_render_speak_grant_cards": "loopx.extensions.lark.joined_chat_speak_policy",
     "catch_up_lark_group_history": "loopx.extensions.lark.group_history",
     "complete_lark_event_inbox_reactions": "loopx.extensions.lark.inbox_reactions",
     "mark_lark_event_inbox_processing": "loopx.extensions.lark.inbox_reactions",
@@ -56,6 +62,7 @@ _LAZY_HOST_EXPORTS = {
     "read_routed_material_review": "loopx.extensions.lark.routed_inbox",
     "verify_material_review_page": "loopx.extensions.lark.routed_inbox",
     "material_review_page": "loopx.extensions.lark.routed_inbox",
+    "material_review_page_existing_receipts": "loopx.extensions.lark.routed_inbox",
     "inspect_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "project_routed_lark_event_inbox_urgency": "loopx.extensions.lark.routed_inbox",
     "resolve_routed_lark_inbox_config": "loopx.extensions.lark.routed_inbox",
@@ -117,238 +124,97 @@ def _inbox_context(
     return project, config_path
 
 
+def resolve_goal_lark_inbox_scope(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    agent_id: str | None = None,
+) -> tuple[Path, str | None]:
+    """Resolve the local-private Lark inbox config path for a registered Goal/Agent."""
+    goal, project, _ = resolve_goal_project_route(
+        registry_path=registry_path,
+        goal_id=goal_id,
+    )
+    return project, _goal_inbox_config(goal, agent_id=agent_id)
+
+
+def capture_material_review_work_lane(
+    *, registry_path: Path, goal_id: str, agent_id: str, page_ref: str, limit: int = 20,
+) -> dict[str, Any]:
+    """Shared capture for `OPERATOR_INBOX_MATERIAL_REVIEW_DUE` across `loopx turn` and managed sessions."""
+    if not page_ref:
+        return {"error": "operator inbox material review turn is missing material_review_page_ref"}
+    try:
+        inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
+            registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+        )
+        if not inbox_config:
+            return {"error": "goal does not configure a Lark event inbox for material review verification"}
+        limit = max(1, min(int(limit), 100))
+        page = _host_export("material_review_page")(
+            project=inbox_project, config_path=inbox_config, limit=limit, expected=page_ref,
+        )
+        if (not isinstance(page, dict) or page.get("material_review_page_ref") != page_ref
+                or not isinstance(page.get("items"), list) or not 1 <= len(page["items"]) <= limit):
+            return {"error": "the original inbox page is unavailable or changed"}
+        existing = _host_export("material_review_page_existing_receipts")(
+            project=inbox_project, config_path=inbox_config, page=page,
+        )
+    except (OSError, ValueError) as exc:
+        return {"error": f"could not capture original material review page: {exc}"}
+    unacked = [row for row in existing if isinstance(row, dict) and not row.get("acknowledged")]
+    summary = ", ".join(f"{row['message_id']} ({row.get('receipt_kind') or 'verified'})" for row in unacked if row.get("message_id"))
+    recovery_note = (
+        f"\nRecovery check: prior verified event receipts already exist without ACK for [{summary}]. "
+        "Verify and run `loopx lark-inbox ack` for those message_ids without re-sending duplicate replies."
+        if summary else ""
+    )
+    return {
+        "project": inbox_project, "config_path": inbox_config, "expected": page_ref,
+        "page": page, "unacked": unacked, "recovery_note": recovery_note,
+    }
+
+
+def verify_material_review_work_lane(
+    captured_page_state: object, expected_page_ref: str,
+) -> dict[str, Any]:
+    def fail(msg: str) -> dict[str, Any]:
+        return {"status": "failed", "validator_kind": "work_lane", "recovery_kind": "repair_required", "summary": msg}
+
+    if not isinstance(expected_page_ref, str) or not expected_page_ref:
+        return fail("operator inbox material review plan is missing material_review_page_ref")
+    if not isinstance(captured_page_state, dict):
+        return fail("original material review page capture is missing")
+    if captured_page_state.get("error"):
+        return fail(str(captured_page_state["error"]))
+    page = captured_page_state.get("page")
+    items = page.get("items") if isinstance(page, dict) else None
+    if (captured_page_state.get("expected") != expected_page_ref or not isinstance(items, list)
+            or not 1 <= len(items) <= 100 or page.get("material_review_page_ref") != expected_page_ref
+            or not captured_page_state.get("project") or not captured_page_state.get("config_path")):
+        return fail("original material review page capture is missing or does not match the planned page")
+    try:
+        verification = _host_export("verify_material_review_page")(
+            project=captured_page_state["project"], config_path=captured_page_state["config_path"],
+            page=page, expected=expected_page_ref,
+        )
+    except (OSError, ValueError) as exc:
+        return fail(f"operator inbox material review page verification failed: {exc}")
+    if (not isinstance(verification, dict) or verification.get("material_review_page_ref") != expected_page_ref
+            or verification.get("schema_version") != "lark_material_review_page_verification_v0"
+            or verification.get("write_performed") is not False):
+        return fail("the verifier did not confirm the original inbox page")
+    settled, total = verification.get("settled_count"), verification.get("item_count")
+    # Validate the extension response without coercing booleans or fractional counts into integers.
+    if (type(settled) is not int or type(total) is not int or total != len(items) or not 0 <= settled <= total
+            or verification.get("ok") is not (settled == total)):
+        return fail("the inbox verification counts are inconsistent")
+    if verification.get("ok") is True:
+        return {"status": "passed", "validator_kind": "work_lane", "summary": f"operator inbox material review page verified ({settled}/{total} settled)"}
+    return fail(f"operator inbox material review page unsettled ({settled}/{total} items have verified disposition/reply receipts and ACK)")
+
+
 _DEFAULT_INBOX_CONTEXT = _inbox_context
-
-
-def register_lark_inbox_commands(
-    subparsers: argparse._SubParsersAction,
-    add_subcommand_format: Callable[[argparse.ArgumentParser], None],
-) -> None:
-    parser = subparsers.add_parser(
-        "lark-inbox",
-        help="Inspect and acknowledge a host-collected local Lark event inbox.",
-    )
-    sub = parser.add_subparsers(dest="lark_inbox_command", required=True)
-    drain = sub.add_parser(
-        "drain",
-        help="Return bounded unprocessed local-private events without acknowledging them.",
-    )
-    add_subcommand_format(drain)
-    drain.add_argument("--project")
-    drain.add_argument("--config")
-    drain.add_argument("--goal-id")
-    drain.add_argument("--agent-id")
-    drain.add_argument("--limit", type=int, default=20)
-    drain.add_argument("--expect-material-page", metavar="REF",
-                       help="Read only the material review page bound by the current quota decision.")
-    lookup = sub.add_parser("material-read", help="Read the disposition of one captured message.")
-    add_subcommand_format(lookup)
-    lookup.add_argument("--project")
-    lookup.add_argument("--config")
-    lookup.add_argument("--goal-id")
-    lookup.add_argument("--agent-id")
-    lookup.add_argument("--message-id", required=True)
-    lookup.add_argument("--route-key", help="Limit the lookup to this collector route.")
-    verify = sub.add_parser("material-verify", help="Verify receipts and ACKs for the original JSON drain on stdin.")
-    add_subcommand_format(verify)
-    verify.add_argument("--project")
-    verify.add_argument("--config")
-    verify.add_argument("--goal-id")
-    verify.add_argument("--agent-id")
-    verify.add_argument("--expect-material-page", metavar="REF", required=True)
-    ack = sub.add_parser(
-        "ack",
-        help="Acknowledge events only after their actionable feedback is written back.",
-    )
-    add_subcommand_format(ack)
-    ack.add_argument("--project")
-    ack.add_argument("--config")
-    ack.add_argument("--goal-id")
-    ack.add_argument("--agent-id")
-    ack.add_argument("--message-id", action="append", required=True)
-    ack.add_argument("--execute", action="store_true")
-    material_review = sub.add_parser(
-        "material-review",
-        help=(
-            "Settle one unaddressed message or attachment with a committed "
-            "effect receipt or an explicit no-follow-up rationale."
-        ),
-    )
-    add_subcommand_format(material_review)
-    material_review.add_argument("--project")
-    material_review.add_argument("--config")
-    material_review.add_argument("--goal-id")
-    material_review.add_argument("--agent-id")
-    material_review.add_argument("--message-id", required=True)
-    disposition = material_review.add_mutually_exclusive_group(required=True)
-    disposition.add_argument("--effect-receipt-json")
-    disposition.add_argument("--no-follow-up")
-    material_review.add_argument("--execute", action="store_true")
-    reply = sub.add_parser(
-        "reply",
-        help=(
-            "Reply once in the source thread with the inbox-configured bot profile; "
-            "never falls back to the default app."
-        ),
-    )
-    add_subcommand_format(reply)
-    reply.add_argument("--project")
-    reply.add_argument("--config")
-    reply.add_argument("--goal-id")
-    reply.add_argument("--agent-id")
-    reply.add_argument("--message-id", required=True)
-    reply.add_argument("--text", required=True)
-    reply.add_argument(
-        "--provider-preflight",
-        action="store_true",
-        help="Run identity, membership, and provider dry-run checks without sending.",
-    )
-    reply.add_argument("--execute", action="store_true")
-    send = sub.add_parser(
-        "send",
-        help=(
-            "Send one verified chat-root message with the inbox-configured bot; "
-            "structured mentions must match provider readback exactly."
-        ),
-    )
-    add_subcommand_format(send)
-    send.add_argument("--project")
-    send.add_argument("--config")
-    send.add_argument("--goal-id")
-    send.add_argument("--agent-id")
-    send.add_argument("--route-key")
-    send.add_argument("--text", required=True)
-    send.add_argument(
-        "--provider-preflight",
-        action="store_true",
-        help="Run identity, membership, mention, and provider dry-run checks.",
-    )
-    send.add_argument("--execute", action="store_true")
-    for outbound in (send, reply):
-        outbound.add_argument(
-            "--content-format",
-            choices=("text", "markdown"),
-            default="text",
-            help=(
-                "Outbound Lark message format (default: text to preserve legacy provider idempotency keys "
-                "across CLI upgrades; pass markdown for Lark post rendering, falling back to text when "
-                "mentions require plain text)."
-            ),
-        )
-        outbound.add_argument(
-            "--message-purpose",
-            choices=("unspecified", "help", "progress", "urgent"),
-            default="unspecified",
-            help="Context for opt-in guidance recall, not send authority.",
-        )
-        outbound.add_argument(
-            "--reviewed-guidance-digest",
-            help="Agent acknowledgement of the exact current pre-send guidance digest; not user approval.",
-        )
-    processing = sub.add_parser(
-        "processing",
-        help=(
-            "Mark one captured message as actively processing and replace its "
-            "received reaction when configured."
-        ),
-    )
-    add_subcommand_format(processing)
-    processing.add_argument("--project")
-    processing.add_argument("--config")
-    processing.add_argument("--goal-id")
-    processing.add_argument("--agent-id")
-    processing.add_argument("--message-id", required=True)
-    processing.add_argument("--execute", action="store_true")
-    reaction_complete = sub.add_parser(
-        "reaction-complete",
-        help="Remove bot-owned lifecycle reactions for one captured message.",
-    )
-    add_subcommand_format(reaction_complete)
-    reaction_complete.add_argument("--project")
-    reaction_complete.add_argument("--config")
-    reaction_complete.add_argument("--goal-id")
-    reaction_complete.add_argument("--agent-id")
-    reaction_complete.add_argument("--message-id", required=True)
-    reaction_complete.add_argument("--execute", action="store_true")
-    ingest = sub.add_parser(
-        "ingest",
-        help=(
-            "Persist canonical compact events from stdin JSON/NDJSON for host "
-            "collection or bounded history reconciliation."
-        ),
-    )
-    add_subcommand_format(ingest)
-    ingest.add_argument("--project")
-    ingest.add_argument("--config")
-    ingest.add_argument("--goal-id")
-    ingest.add_argument("--agent-id")
-    ingest.add_argument("--execute", action="store_true")
-    history_catch_up = sub.add_parser(
-        "history-catch-up",
-        help=(
-            "Read one bounded group-history page into the configured route inbox; "
-            "preview by default and commit the inbox plus private cursor with --execute."
-        ),
-    )
-    add_subcommand_format(history_catch_up)
-    history_catch_up.add_argument("--project")
-    history_catch_up.add_argument("--config")
-    history_catch_up.add_argument("--goal-id")
-    history_catch_up.add_argument("--agent-id")
-    history_catch_up.add_argument("--route-key", required=True)
-    source = history_catch_up.add_mutually_exclusive_group(required=True)
-    source.add_argument("--start")
-    source.add_argument(
-        "--root-message-id",
-        help="Revisit a retained topic root on this route for late replies, using a separate cursor.",
-    )
-    history_catch_up.add_argument("--page-size", type=int, default=50)
-    history_catch_up.add_argument("--lark-cli-executable", default="lark-cli")
-    history_catch_up.add_argument("--node-executable")
-    history_catch_up.add_argument("--execute", action="store_true")
-    collector_plan = sub.add_parser(
-        "collector-plan",
-        help="Validate a local-private collector config and preview host setup.",
-    )
-    add_subcommand_format(collector_plan)
-    collector_plan.add_argument("--project", default=".")
-    collector_plan.add_argument("--config", required=True)
-    collector_install = sub.add_parser(
-        "collector-install",
-        help="Preview or explicitly install the configured launchd/systemd collector.",
-    )
-    add_subcommand_format(collector_install)
-    collector_install.add_argument("--project", default=".")
-    collector_install.add_argument("--config", required=True)
-    collector_install.add_argument("--execute", action="store_true")
-    collector_route = sub.add_parser(
-        "collector-route-reconcile",
-        help=(
-            "Plan or atomically add one collector route; receipts redact chat and "
-            "local inbox bindings."
-        ),
-    )
-    add_subcommand_format(collector_route)
-    collector_route.add_argument("--project", default=".")
-    collector_route.add_argument("--config", required=True)
-    collector_route.add_argument("--route-key", required=True)
-    collector_route.add_argument("--chat-id", required=True)
-    collector_route.add_argument("--event-inbox-config", required=True)
-    collector_route.add_argument("--execute", action="store_true")
-    collector_status = sub.add_parser(
-        "collector-status",
-        help="Inspect collector installation, supervisor state, and event evidence.",
-    )
-    add_subcommand_format(collector_status)
-    collector_status.add_argument("--project", default=".")
-    collector_status.add_argument("--config", required=True)
-    collector_status.add_argument("--probe-event-bus", action="store_true")
-    collector_run = sub.add_parser("collector-run", help=argparse.SUPPRESS)
-    add_subcommand_format(collector_run)
-    collector_run.add_argument("--project", required=True)
-    collector_run.add_argument("--config", required=True)
-    collector_run.add_argument("--lark-cli-executable", required=True)
-    collector_run.add_argument("--node-executable")
 
 
 def _read_stdin_events() -> list[object]:
@@ -509,6 +375,19 @@ def build_lark_turn_start_inbox_hook(
                 status = "partial" if status == "unavailable" else "observed"
                 observation_count = int(urgency["pending_count"])
                 agent_read_required = True
+        elif status in {"observed", "partial"} and observation_count > 0:
+            try:
+                _resolve_lark_activation("drain", runtime_root_arg=runtime_arg)
+                urgency = _host_export("project_routed_lark_event_inbox_urgency")(
+                    project=project,
+                    config_path=config_path,
+                )
+            except (OSError, ValueError):
+                urgency = None
+            if isinstance(urgency, dict) and urgency.get("enabled") is True:
+                joined_pending = int(urgency.get("joined_pending_count") or 0)
+                if joined_pending > 0:
+                    observation_count += joined_pending
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": "lark.turn_start_inbox_sync",
@@ -671,6 +550,40 @@ def _render(payload: dict[str, object]) -> str:
         if isinstance(receipt, dict):
             lines.extend(f"- {key}: {value}" for key, value in receipt.items())
         return "\n".join(lines) + "\n"
+    if payload.get("schema_version") == "loopx_lark_card_template_v0":
+        action = payload.get("action")
+        if action == "list":
+            lines = ["# LoopX Built-in Lark Card Templates", ""]
+            for spec in payload.get("templates") or []:
+                if isinstance(spec, dict):
+                    lines.append(
+                        f"- `{spec.get('template_id')}` ({spec.get('header_template')}): {spec.get('title')} — {spec.get('summary')}"
+                    )
+            return "\n".join(lines) + "\n"
+        if action == "describe":
+            spec = payload.get("template") or {}
+            lines = [
+                f"# {spec.get('title')} (`{spec.get('template_id')}`)",
+                "",
+                str(spec.get("summary") or ""),
+                "",
+                "## Fields",
+            ]
+            for field in spec.get("fields") or []:
+                if isinstance(field, dict):
+                    req = "required" if field.get("required") else "optional"
+                    lines.append(f"- `{field.get('name')}` ({req}): {field.get('summary')}")
+            return "\n".join(lines) + "\n"
+        if action == "render":
+            lines = [
+                f"# Rendered Lark Card (`{payload.get('template_id')}`)",
+                "",
+                f"- ok: {payload.get('ok')}",
+            ]
+            if payload.get("output_path"):
+                lines.append(f"- output_path: `{payload.get('output_path')}`")
+            lines.extend(["", "```json", json.dumps(payload.get("card") or {}, ensure_ascii=False, indent=2), "```"])
+            return "\n".join(lines) + "\n"
     lines = [
         "# Lark Event Inbox",
         "",
@@ -744,6 +657,66 @@ def handle_lark_inbox_command(
         goal_runtime_root: str | None = None
         project: Path | None = None
         config_path: str | None = None
+        if args.lark_inbox_command == "card-templates":
+            from ..extensions.lark.ts_bridge import (
+                PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                get_preset_card_template,
+                list_preset_card_templates,
+                render_preset_card_template,
+            )
+
+            action = str(args.card_template_action)
+            if action == "list":
+                payload = {
+                    "ok": True,
+                    "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                    "action": "list",
+                    "templates": list_preset_card_templates(
+                        include_examples=bool(args.include_examples)
+                    ),
+                }
+            elif action == "describe":
+                if not args.template:
+                    raise ValueError("card-templates describe requires --template")
+                spec = get_preset_card_template(str(args.template))
+                payload = {
+                    "ok": True,
+                    "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                    "action": "describe",
+                    "template": spec.to_dict(include_example=True),
+                }
+            else:
+                if not args.template:
+                    raise ValueError("card-templates render requires --template")
+                if args.payload_file and args.payload_json:
+                    raise ValueError("pass only one of --payload-file or --payload-json")
+                if args.payload_file:
+                    if str(args.payload_file) == "-":
+                        raw_payload = sys.stdin.read()
+                    else:
+                        raw_payload = Path(str(args.payload_file)).expanduser().read_text(encoding="utf-8")
+                elif args.payload_json:
+                    raw_payload = str(args.payload_json)
+                else:
+                    raise ValueError("card-templates render requires --payload-file or --payload-json")
+                parsed_payload = json.loads(raw_payload)
+                card = render_preset_card_template(str(args.template), parsed_payload)
+                output_path: str | None = None
+                if args.out:
+                    target = Path(str(args.out)).expanduser()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(json.dumps(card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    output_path = str(target)
+                payload = {
+                    "ok": True,
+                    "schema_version": PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
+                    "action": "render",
+                    "template_id": str(args.template),
+                    "card": card,
+                    "output_path": output_path,
+                }
+            print_payload(payload, output_format(args), _render)
+            return 0
         if args.lark_inbox_command in inbox_commands:
             if _inbox_context is _DEFAULT_INBOX_CONTEXT:
                 project, config_path, goal_runtime_root = _inbox_context_and_runtime(
@@ -933,13 +906,21 @@ def handle_lark_inbox_command(
                 execute=args.execute,
             )
         elif args.lark_inbox_command == "collector-route-reconcile":
+            sync_binding = bool(getattr(args, "sync_registry_binding", False))
+            reconcile_kwargs: dict[str, object] = {
+                "project": args.project,
+                "config_path": args.config,
+                "route_key": args.route_key,
+                "chat_id": args.chat_id,
+                "event_inbox_config": args.event_inbox_config,
+                "execute": args.execute,
+            }
+            if sync_binding:
+                reconcile_kwargs["registry_path"] = registry_path
+                reconcile_kwargs["sync_registry_binding"] = True
+                reconcile_kwargs["goal_id"] = getattr(args, "goal_id", None)
             payload = _host_export("reconcile_lark_event_collector_route")(
-                project=args.project,
-                config_path=args.config,
-                route_key=args.route_key,
-                chat_id=args.chat_id,
-                event_inbox_config=args.event_inbox_config,
-                execute=args.execute,
+                **reconcile_kwargs
             )
         elif args.lark_inbox_command == "collector-run":
             payload = _host_export("run_lark_event_collector")(
@@ -948,6 +929,50 @@ def handle_lark_inbox_command(
                 lark_cli_executable=args.lark_cli_executable,
                 runtime_root=runtime_root_arg,
                 node_executable=args.node_executable,
+            )
+        elif args.lark_inbox_command == "speak-status":
+            payload = _host_export("cli_inspect_joined_chat_speak_status")(
+                project=args.project,
+                config_path=args.config,
+            )
+        elif args.lark_inbox_command == "speak-request":
+            payload = _host_export("cli_request_joined_chat_speak_grant")(
+                project=args.project,
+                config_path=args.config,
+                chat_id=args.chat_id,
+                trigger_kind=args.trigger_kind,
+                message_id=args.message_id,
+                sender_id=args.sender_id,
+                proposed_intent=args.intent,
+                message_preview=args.preview,
+                reopen=args.reopen,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-decide":
+            payload = _host_export("cli_decide_joined_chat_speak_grant")(
+                project=args.project,
+                config_path=args.config,
+                decision=args.decision,
+                request_id=args.request_id,
+                chat_id=args.chat_id,
+                actor_id=args.actor_id,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-register-created":
+            payload = _host_export("cli_register_agent_created_joined_chat")(
+                project=args.project,
+                config_path=args.config,
+                chat_id=args.chat_id,
+                agent_id=args.agent_id,
+                reason=args.reason,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-cards":
+            payload = _host_export("cli_render_speak_grant_cards")(
+                project=args.project,
+                config_path=args.config,
+                only_unnotified=args.only_unnotified,
+                execute=args.execute,
             )
         else:
             payload = _host_export("inspect_lark_event_collector")(

@@ -10,10 +10,13 @@ import sys
 import tempfile
 import threading
 
+from loopx.chat.server import serve_chat
+
 REPO = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(REPO), str(REPO / "tests/control_plane")]
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-from loopx.chat_server import serve_chat
+# Test helpers stay in the checkout; product imports retain the selected package.
+fixture = runpy.run_path(str(REPO / "tests/control_plane/canonical_authority_fixture.py"))
+isolate_sqlite_runtime = fixture["isolate_sqlite_runtime"]
+promoted_create_fixture = fixture["promoted_create_fixture"]
 
 
 class ProcessPatch:
@@ -65,10 +68,13 @@ class SyntheticManagedSource:
                     result = {"calls_after_setup": self.calls()[len(before):], "sessions": len(store.list_sessions()),
                         "messages": {row["session_id"]: store.messages(row["session_id"]) for row in sessions}}
                 elif command == "revoke":
-                    value = json.loads(original_registry); value["goals"][0]["coordination"]["registered_agents"] = ["peer"]
-                    self.registry.write_text(json.dumps(value)); result = {"revoked": True}
+                    value = json.loads(original_registry)
+                    value["goals"][0]["coordination"]["registered_agents"] = ["peer"]
+                    self.registry.write_text(json.dumps(value))
+                    result = {"revoked": True}
                 elif command == "recover":
-                    self.registry.write_text(original_registry); result = {"recovered": True}
+                    self.registry.write_text(original_registry)
+                    result = {"recovered": True}
                 elif command == "append":
                     store.append_message(sessions[0]["session_id"], role="agent", text="Late original result for Session 1")
                     result = {"appended": True}
@@ -81,7 +87,8 @@ class SyntheticManagedSource:
                     store.append_message(session["session_id"], role="agent", text="The checklist is ready for verification. I will keep the result and remaining questions in this conversation.")
                     result = {"session_id": session["session_id"]}
                 elif command == "stop":
-                    server.shutdown(); return
+                    server.shutdown()
+                    return
                 else:
                     result = {"unknown": command}
                 print(json.dumps(result), flush=True)
@@ -97,7 +104,9 @@ with tempfile.TemporaryDirectory(prefix="loopx-managed-ui-") as directory:
     isolate_sqlite_runtime(root, patch)
     patch.setenv("CODEX_HOME", str(root / "synthetic-model-home"))
     registry, _, _ = promoted_create_fixture(root, provider="sqlite", goal_id="product-release", registered_agents=["worker", "peer"])
-    value = json.loads(registry.read_text()); value["goals"][0]["status"] = "active"; registry.write_text(json.dumps(value))
+    value = json.loads(registry.read_text())
+    value["goals"][0]["status"] = "active"
+    registry.write_text(json.dumps(value))
     fake = root / "synthetic-codex"
     source = runpy.run_path(str(REPO / "examples/loopx-chat-runtime-smoke.py"))["FAKE_CODEX"]
     source = source.replace('active_turn = None', 'active_turn = None\nnative_thread_id = None', 1)
@@ -109,9 +118,11 @@ with tempfile.TemporaryDirectory(prefix="loopx-managed-ui-") as directory:
     source = source.replace('"durable-thread"', 'native_thread_id')
     source = source.replace('result = {"thread": {"id": native_thread_id}}',
         'result = {"thread": {"id": native_thread_id}, "model": request["params"].get("model", "gpt-6.1-sol"), "reasoningEffort": request["params"].get("reasoningEffort", "xhigh")}')
-    fake.write_text(source); fake.chmod(0o700)
+    fake.write_text(source)
+    fake.chmod(0o700)
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
     serve_chat(registry_path=registry, runtime_root_override=root / "runtime", scan_roots=[root / "project"],
         codex_bin=str(fake), lark_cli_bin="missing-synthetic-lark", port=port,
         external_conversation_factories=(lambda _: SyntheticManagedSource(root, registry),))

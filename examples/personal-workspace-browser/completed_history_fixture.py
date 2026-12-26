@@ -2,18 +2,21 @@
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlparse
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos import list_readback
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "control_plane"))
-from canonical_authority_fixture import initialize_canonical_authority
+# Load the test helper explicitly without changing product import precedence.
+initialize_canonical_authority = runpy.run_path(
+    str(Path(__file__).resolve().parents[2] / "tests/control_plane/canonical_authority_fixture.py")
+)["initialize_canonical_authority"]
 
 
 def main():

@@ -1,6 +1,7 @@
 """Source I/O for the existing TS recommendation owner; no task write authority."""
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -10,13 +11,14 @@ from typing import Required, TypedDict, cast
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...feedback import validate_local_control_text
 from ...file_lock import exclusive_cross_runtime_file_lock
-from ...history import load_index, load_registry
+from ...history import load_index_snapshot, load_registry
 from ...registry import registry_goals
 from ...state_projection import active_state_next_action_entries
 from ..agents.agent_lane_recommendation import build_agent_lane_next_action
 from ..coordination.local_authority import read_canonical_todos_if_promoted
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..runtime.local_state_write_correctness import stable_write_digest
+from ..runtime.run_index_source import RunIndexSourceRevision, run_index_source_revision
 from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..runtime.time import chronology_key
 from ..todos.contract import normalize_todo_id
@@ -24,11 +26,10 @@ from ..todos.frontier_revision import FRONTIER_REVISION_FIELDS
 from ..todos.projection_document import TodoProjectionDocument
 from ..todos.resume_condition import TodoResumeRolloutEvents
 
+from .refresh_cli_constants import DEFAULT_REFRESH_ACTION as DEFAULT_REFRESH_ACTION
+
 REFRESH_RECOMMENDATION_REQUEST_SCHEMA_VERSION = "refresh_recommendation_request_v0"
 REFRESH_RECOMMENDATION_SCHEMA_VERSION = "refresh_recommendation_v0"
-DEFAULT_REFRESH_ACTION = (
-    "inspect refreshed active goal state and continue the next bounded progress segment"
-)
 RECOMMENDED_ACTION_SOURCE_EXPLICIT = "explicit_arg"
 RECOMMENDED_ACTION_SOURCE_SETTLEMENT_BOUND_TODO = "settlement_bound_todo"
 RECOMMENDED_ACTION_SOURCE_AGENT_LANE_SELECTED_TODO = "agent_lane_selected_todo"
@@ -43,6 +44,7 @@ class RefreshPlanningSource:
     events: list[dict[str, object]]
     todo_fields: dict[str, object]
     canonical_snapshot: dict[str, object]
+    staged_successor_id: str | None = None
 
 
 class LaneRecommendationContext(TypedDict, total=False):
@@ -133,16 +135,45 @@ def recommendation_source_context(
     }
 
 
-def recommendation_runs(runtime_root: Path, goal_id: str) -> list[dict[str, object]]:
-    rows, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
-    return [
-        dict(row)
-        for _, row in sorted(
-            enumerate(rows),
-            key=lambda item: (*chronology_key(item[1].get("generated_at")), item[0]),
-            reverse=True,
-        )
-    ]
+@dataclass(frozen=True, slots=True)
+class RecommendationHistory:
+    """Latest lane receipts from this status request's complete, strict index."""
+
+    path: Path
+    revision: RunIndexSourceRevision
+    digest: str
+    steps: list[dict[str, object]]
+
+    def current(self, path: Path) -> bool:
+        if path != self.path or run_index_source_revision(path) != self.revision:
+            return False
+        # Recheck the bytes at the original read point, including same-size
+        # rewrites. A missing journal must still follow the normal empty read.
+        try:
+            with path.open("rb") as stream:
+                digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+            return digest == self.digest and run_index_source_revision(path) == self.revision
+        except FileNotFoundError:
+            return False
+
+
+def recommendation_runs(
+    runtime_root: Path, goal_id: str, *, retained: RecommendationHistory | None = None,
+) -> list[dict[str, object]]:
+    path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    # Only the status projection supplies retained steps. Other callers
+    # still request all recommendation records, including superseded ones.
+    if retained is not None and retained.current(path):
+        return retained.steps
+    # Resolve overlays across the entire journal before filtering. Decisions
+    # bind to recorded paths, independent of current artifact availability.
+    rows = load_index_snapshot(path, include_artifact_status=False).records
+    # Stable sort in reverse source order keeps the later run first on ties.
+    return sorted(
+        (row for row in reversed(rows) if "recommended_action_resolution" in row),
+        key=lambda row: chronology_key(row.get("generated_at")),
+        reverse=True,
+    )
 
 
 def recommendation_run_decision(row: Mapping[str, object]) -> dict[str, object] | None:

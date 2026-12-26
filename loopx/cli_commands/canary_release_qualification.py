@@ -9,7 +9,7 @@ from ..control_plane.runtime.public_safety import public_safe_compact_text
 
 
 def register_canary_release_qualification_command(
-    canary_subparsers: argparse._SubParsersAction,
+    canary_subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     parser = canary_subparsers.add_parser(
@@ -61,6 +61,11 @@ def register_canary_release_qualification_command(
         action="store_true",
         help="Verify evaluation tag commit/tree bindings against the Git repository.",
     )
+    parser.add_argument(
+        "--diagnostic-only",
+        action="store_true",
+        help="Inspect qualification receipts without ever certifying release readiness.",
+    )
 
 
 def build_canary_release_qualification_payload(args: argparse.Namespace) -> dict[str, object]:
@@ -69,9 +74,10 @@ def build_canary_release_qualification_payload(args: argparse.Namespace) -> dict
         build_exact_release_commit_qualification,
         collect_release_source_identity,
     )
+    from ..control_plane.testing.release_metadata import read_release_json
 
     try:
-        raw = json.loads(args.manifest_json.expanduser().read_text(encoding="utf-8"))
+        raw = read_release_json(args.manifest_json.expanduser())
         if not isinstance(raw, dict):
             raise ValueError("--manifest-json must contain a JSON object")
         evaluations_dir = (
@@ -92,6 +98,7 @@ def build_canary_release_qualification_payload(args: argparse.Namespace) -> dict
             evaluation_json=evaluation_json,
             repo_root=args.repo_root if evaluations_dir is not None else None,
             verify_git_tags=bool(getattr(args, "verify_git_tags", False)),
+            diagnostic_only=bool(getattr(args, "diagnostic_only", False)),
         )
         payload["ok"] = payload.get("ready_for_release") is True
         return payload

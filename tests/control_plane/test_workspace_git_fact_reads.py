@@ -37,33 +37,42 @@ def workspaces(tmp_path):
     return canonical, peer, nested
 
 
-def observe_reads(monkeypatch):
-    original = owner._git_command_output
+def observe_git_processes(monkeypatch):
+    original = subprocess.run
     calls = []
 
-    def observed(path, *args):
-        calls.append((path, args))
-        return original(path, *args)
+    def observed(argv, *args, **kwargs):
+        if argv[0] == "git":
+            calls.append(argv)
+        return original(argv, *args, **kwargs)
 
-    monkeypatch.setattr(owner, "_git_command_output", observed)
+    monkeypatch.setattr(subprocess, "run", observed)
     return calls
 
 
-def test_capture_resolves_nested_root_once_but_reads_all_original_facts(workspaces, monkeypatch):
-    canonical, peer, nested = workspaces
-    calls = observe_reads(monkeypatch)
+def test_nested_delivery_captures_fresh_facts_within_git_process_budget(workspaces, monkeypatch):
+    canonical, _, nested = workspaces
+    calls = observe_git_processes(monkeypatch)
     snapshot = owner.capture_delivery_workspace(nested)
     assert snapshot["workspace_kind"] == "independent_git_worktree"
     assert snapshot["task_repository"] == "git:github.com/example/workspace"
-    assert [args for _, args in calls] == [
-        ("rev-parse", "--show-toplevel"),
-        ("rev-parse", "--git-common-dir"),
-        ("rev-parse", "--git-dir"),
-        ("config", "--get", "remote.origin.url"),
-        ("rev-parse", "HEAD"),
-    ]
-    assert calls[1][0] == calls[2][0] == peer.resolve()
-    assert owner.capture_delivery_workspace(canonical)["workspace_kind"] == "canonical_checkout"
+    assert snapshot["workspace_revision_digest"]
+    assert len(calls) <= 2
+    primary_subdir = canonical / "nested"
+    primary_subdir.mkdir()
+    assert owner.capture_delivery_workspace(primary_subdir)["workspace_kind"] == "canonical_checkout"
+    calls.clear()
+    assert owner.linked_goal_repository(primary_subdir, nested) == snapshot["task_repository"]
+    assert len(calls) <= 3
+    assert owner.linked_goal_repository(canonical, nested) is None
+
+
+def test_unborn_checkout_has_no_invented_revision(tmp_path):
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "remote", "add", "origin", "https://github.com/example/unborn.git")
+    snapshot = owner.capture_delivery_workspace(tmp_path)
+    assert snapshot["workspace_kind"] == "canonical_checkout"
+    assert not snapshot.get("workspace_revision_digest")
 
 
 def test_delivery_snapshot_uses_requested_checkout_inside_git_hook(workspaces, monkeypatch):
@@ -95,9 +104,8 @@ def test_single_agent_guidance_does_not_impose_multi_peer_workspace_gate(workspa
     assert owner.build_agent_workspace_guard({}, identity, selected_todo=todo, current_path=peer) is None
 
 
-def test_next_capture_rechecks_head_and_origin_without_cross_request_cache(workspaces, monkeypatch):
+def test_next_capture_rechecks_head_and_origin_without_cross_request_cache(workspaces):
     _, peer, nested = workspaces
-    calls = observe_reads(monkeypatch)
     first = owner.capture_delivery_workspace(nested)
     git(peer, "commit", "-q", "--allow-empty", "-m", "Next fixture revision")
     second = owner.capture_delivery_workspace(nested)
@@ -105,12 +113,11 @@ def test_next_capture_rechecks_head_and_origin_without_cross_request_cache(works
     git(peer, "remote", "set-url", "origin", "https://github.com/example/other.git")
     third = owner.capture_delivery_workspace(nested)
     assert third["task_repository"] == "git:github.com/example/other"
-    assert sum(args == ("rev-parse", "--show-toplevel") for _, args in calls) == 3
 
 
 def test_peer_guard_reuses_only_current_root_and_rechecks_foreign_origin(workspaces, monkeypatch):
     canonical, peer, nested = workspaces
-    calls = observe_reads(monkeypatch)
+    calls = observe_git_processes(monkeypatch)
     identity = {"agent_id": "peer", "registered_agents": ["lead", "peer"]}
     todo = {"task_repository": "git:github.com/example/workspace", "required_write_scopes": ["src/**"]}
 
@@ -118,20 +125,21 @@ def test_peer_guard_reuses_only_current_root_and_rechecks_foreign_origin(workspa
         return owner.build_agent_workspace_guard({}, identity, selected_todo=todo, current_path=path)
 
     assert guard(nested) is None
-    assert len(calls) == 4
-    assert sum(args == ("rev-parse", "--show-toplevel") for _, args in calls) == 1
+    assert len(calls) <= 2
     assert guard(canonical)["current_workspace"] == "canonical_checkout"
     git(peer, "remote", "set-url", "origin", "https://github.com/example/other.git")
     assert guard(nested)["current_workspace"] == "foreign_git_worktree"
 
 
-@pytest.mark.parametrize("failed_arg", ["--git-common-dir", "--git-dir"])
-def test_layout_failure_still_refuses_delivery(workspaces, monkeypatch, failed_arg):
-    _, _, nested = workspaces
+@pytest.mark.parametrize("output", [None, ".git", "missing\n.\n..", "{root}\n.\n..\ninvalid-revision"])
+def test_layout_failure_still_refuses_delivery(workspaces, monkeypatch, output):
+    canonical, _, nested = workspaces
     original = owner._git_command_output
 
     def failed(path, *args):
-        return None if failed_arg in args else original(path, *args)
+        if "--git-dir" in args:
+            return output and output.format(root=path)
+        return original(path, *args)
 
     monkeypatch.setattr(owner, "_git_command_output", failed)
     assert owner.capture_delivery_workspace(nested) is None
@@ -141,16 +149,93 @@ def test_layout_failure_still_refuses_delivery(workspaces, monkeypatch, failed_a
         current_path=nested,
     )
     assert guard["blocks_delivery"] is True
+    git(canonical, "remote", "remove", "origin")
+    assert owner.capture_delivery_workspace(
+        canonical, local_project_root=canonical, local_goal_id="fixture",
+    ) is None
+
+
+def test_plain_goal_cannot_keep_its_local_receipt_after_a_broken_checkout_appears(tmp_path, monkeypatch):
+    calls = observe_git_processes(monkeypatch)
+    local = {"local_project_root": tmp_path, "local_goal_id": "fixture"}
+    assert owner.capture_delivery_workspace(tmp_path, **local)["workspace_kind"] == "local_goal_workspace"
+    assert len(calls) <= 2
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    child = nested / "child"
+    child.mkdir()
+    (nested / ".git").write_text("gitdir: missing-registration\n")
+    assert owner.capture_delivery_workspace(child, **local) is None
+    (nested / ".git").rename(tmp_path / ".git")
+    assert owner.capture_delivery_workspace(nested, **local) is None
+    assert owner.capture_delivery_workspace(tmp_path, **local) is None
+
+
+def test_selected_peer_admission_tracks_delivery_isolation(workspaces):
+    canonical, peer, _ = workspaces
+    agents = ["lead", "peer"]
+    goal = {"id": "project", "repo": str(canonical), "coordination": {"registered_agents": agents}}
+    identity = {"agent_id": "peer", "registered_agents": agents}
+    todo = {"task_class": "advancement_task", "todo_id": "todo_12345678", "action_kind": "validate"}
+
+    def guard(item, path=canonical):
+        return owner.build_agent_workspace_guard(goal, identity, selected_todo=item, current_path=path)
+
+    assert guard(todo)["current_workspace"] == "canonical_checkout"
+    assert guard(todo, peer) is None
+    assert guard({**todo, "continuation_policy": "same_agent_non_delivery"}) is None
+    assert guard({**todo, "action_kind": "verify", "required_capabilities": ["filesystem_read"]}) is None
+    assert guard({**todo, "task_class": "continuous_monitor"}) is None
+    assert guard({**todo, "required_capabilities": ["filesystem_write"]})["blocks_delivery"]
+    goal["workspace_guard_policy"] = {"peer_independent_worktree_required": False}
+    assert guard(todo) is None
+    goal["workspace_guard_policy"] = {"peer_independent_worktree_required": True}
+    assert guard({**todo, "action_kind": "verify", "required_capabilities": ["filesystem_read"]})["blocks_delivery"]
+
+
+def test_quota_reads_registered_layout_once_and_rechecks_replaced_checkout(workspaces, monkeypatch):
+    from loopx.control_plane.quota.should_run import build_quota_should_run
+    from loopx.control_plane.testing.quota_fixtures import quota_status_payload, quota_todo_item
+
+    canonical, peer, _ = workspaces
+    todo = quota_todo_item(
+        todo_id="todo_workspace001", index=1, priority="P1", title="Implement the change.",
+        claimed_by="peer", required_write_scopes=["src/**"],
+    )
+    status = quota_status_payload(
+        goal_id="project", status="active", agent_todo_items=[todo], recommended_action=todo["text"],
+        coordination={"agent_model": "peer_v1", "registered_agents": ["lead", "peer"], "write_scope": ["src/**"]},
+        claim_scope_agent_id="peer", goal_extra={"repo": str(canonical)},
+    )
+    calls = observe_git_processes(monkeypatch)
+
+    def decide():
+        return build_quota_should_run(status, goal_id="project", agent_id="peer", workspace_path=peer)
+
+    packet = decide()
+    assert packet["normal_delivery_allowed"] is True
+    assert packet["delivery_workspace_isolation"]["identity_kind"] == "git_repository"
+    assert len([argv for argv in calls if argv[1:4] == ["-C", str(canonical), "rev-parse"]]) == 1
+
+    # The registered checkout can change even with the same path and origin.
+    moved = canonical.rename(canonical.with_name("previous"))
+    git(canonical.parent, "init", "-q", str(canonical))
+    git(canonical, "remote", "add", "origin", "https://github.com/example/workspace.git")
+    git(moved, "worktree", "repair", str(peer))
+    assert git(peer, "rev-parse", "--show-toplevel") == str(peer)
+    changed = decide()
+    assert changed["normal_delivery_allowed"] is False
+    assert changed["workspace_guard"]["current_workspace"] == "foreign_git_worktree"
 
 
 def test_goal_repository_fallback_resolves_each_worktree_once(workspaces, monkeypatch):
     canonical, _, nested = workspaces
-    calls = observe_reads(monkeypatch)
+    calls = observe_git_processes(monkeypatch)
     assert owner.build_agent_workspace_guard(
         {"repo": str(canonical)}, {"agent_id": "peer", "registered_agents": ["lead", "peer"]},
         selected_todo={"required_write_scopes": ["src/**"]}, current_path=nested,
     ) is None
-    assert sum(args == ("rev-parse", "--show-toplevel") for _, args in calls) == 2
+    assert len(calls) <= 2
     canonical_subdir = canonical / "ordinary-subdir"
     canonical_subdir.mkdir()
     guard = owner.build_agent_workspace_guard(

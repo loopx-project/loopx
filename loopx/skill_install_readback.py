@@ -47,7 +47,7 @@ PACKAGED_HOST_SKILL_IDS = [
     "loopx-self-repair",
     "loopx-performance-diagnosis",
 ]
-ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS = [
+REQUIRED_HOST_SKILL_IDS = [
     "loopx",
     *PACKAGED_HOST_SKILL_IDS,
 ]
@@ -61,11 +61,10 @@ def alternate_loopx_skills_root(skills_dir: Path) -> Path | None:
     """Return the alternate LoopX root that can shadow the target root.
 
     The fixed installer historically wrote the same managed skill set into both
-    ``~/.codex/skills`` and ``~/.agents/skills``. ARK-managed agent sessions and
-    Codex sessions can both discover those roots, which duplicates LoopX skills
-    in the loaded skill catalog. Callers may explicitly pass an alternate root;
-    otherwise this returns the other well-known root when the target is one of
-    them.
+    ``~/.codex/skills`` and ``~/.agents/skills``. Multiple host sessions can
+    both discover those roots, which duplicates LoopX skills in the loaded
+    skill catalog. Callers may explicitly pass an alternate root; otherwise
+    this returns the other well-known root when the target is one of them.
     """
 
     codex_root = Path(os.environ.get("CODEX_HOME") or (_user_home() / ".codex")) / "skills"
@@ -827,18 +826,3 @@ def inspect_skill_install_readback(
         "source_dirty": source.get("git_dirty"),
         "reason": reason,
     }
-
-
-def skill_install_doctor_checks(
-    readback: dict[str, object] | None,
-) -> list[dict[str, object]]:
-    """Expose an optional host installation check only when readback applies."""
-    if not readback:
-        return []
-    return [{
-        "id": "host_skill_installation_readback",
-        "required": False,
-        "ok": bool(readback.get("ready")),
-        "applicable": True,
-        "detail": str(readback.get("reason")),
-    }]

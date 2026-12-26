@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { DshAcpAdapter } from '../src/adapters/dsh.js';
@@ -54,6 +55,50 @@ async function setup() {
   return { dir, cwd, other, store, manager, team, root, api, adapters, meta, async close() { team.dispose(); await manager.shutdown(); await new Promise<void>(r => local.close(() => r())); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 const spawn = (name: string, agent = 'pi', text = 'hello', extra = {}) => ({ op: 'spawn', name, agent, text, requestId: name, ...extra });
+
+test('Goal loops leave assignments to the steward, including after an ordinary lead joins a Goal', async () => {
+  const h = await setup();
+  try {
+    const { root, manager, team, store, cwd } = h;
+    const loopx = new LoopxService({ dataDir: h.dir, adapters: h.adapters, dirs: manager.dirs });
+    loopx.attach(manager);
+    manager.loopx = loopx;
+    const bind = (id: string) => loopx.bindings.set(id, {
+      goalId: 'review', goalAgentId: 'pi', managedAgentId: null, goalInstanceId: null,
+      workspace: cwd, permission: 'read_only', basis: 'workbench', source: 'join',
+    });
+    const mentions = [{ id: 'claude', kind: 'agent', task: 'verify' }];
+    const loop = await manager.createThread({ agent: 'pi', cwd });
+    bind(loop.id);
+    await assert.rejects(team.enable(loop.id), /目标管家/);
+    await assert.rejects(team.previewMentions(loop.id, 'check', mentions), /目标管家/);
+    assert.equal(team.view(loop.id), null);
+    assert.equal(await team.previewMentions(loop.id, '@claude as plain text', []), '@claude as plain text');
+
+    // A voice bridge can still target its own conversation. It does not give that loop dispatch rights.
+    const voice = await team.voiceThread(loop.id, 'claude');
+    assert.ok(team.instructions(voice, 'voice').includes(loop.id));
+    assert.equal(team.instructions(loop.id, 'work'), 'work');
+    await assert.rejects(team.command(loop.id, spawn('another')), /目标管家/);
+    await assert.rejects(team.command(loop.id, {op: 'send', target: voice, text: 'verify', requestId: 'extra'}), /目标管家/);
+    assert.equal(team.view(loop.id)!.members.length, 1);
+
+    await team.enable(root.id);
+    const previous = await team.command(root.id, spawn('proof')) as { id: string };
+    await wait(() => team.view(root.id)!.messages.some(row => row.id === previous.id && row.state === 'returned'));
+    bind(root.id);
+    assert.ok(await team.command(root.id, {op: 'result', target: previous.id}));
+    await assert.rejects(team.command(root.id, spawn('another')), /目标管家/);
+    await assert.rejects(team.previewMentions(root.id, 'check', mentions), /目标管家/);
+    assert.equal(team.view(root.id)!.members.length, 1);
+
+    const imported = await manager.createThread({ agent: 'pi', cwd });
+    store.updateThread(imported.id, { agentSessionId: 'imported-review' });
+    manager.sessionIndex = id => id === 'imported-review'
+      ? {loopx: {goalId: 'review', goalTitle: 'Review', basis: 'core', source: 'join'}} : undefined;
+    await assert.rejects(team.enable(imported.id), /目标管家/);
+  } finally { await h.close(); }
+});
 
 test('coordination preserves slash commands and their arguments while enriching ordinary messages', async () => {
   const h = await setup();
@@ -933,6 +978,83 @@ test('the person talking to a member directly is answered there and told to the 
     await wait(() => h.manager.threadView(h.root.id).status === 'idle');
     const later = h.store.listEvents(h.root.id, 0, -1).filter(e => e.type === 'turn.started').at(-1)!;
     assert.doesNotMatch(String(later.data.text), /用户对 worker 说/);
+  } finally { await h.close(); }
+});
+
+async function directConversation(h: Awaited<ReturnType<typeof setup>>) {
+  const root = h.root.id;
+  await h.team.enable(root);
+  const { to: worker } = await h.team.command(root, spawn('worker')) as { to: string };
+  await wait(() => h.team.view(root)!.messages.some(d => d.to === root && d.state === 'returned')
+    && h.manager.threadView(root).status === 'idle' && h.manager.threadView(worker).status === 'idle');
+  const talk = async (text: string) => {
+    const res = await h.api(`/api/threads/${worker}/turns`, { text });
+    assert.equal(res.status, 202);
+    const { turnId } = await res.json() as { turnId: string };
+    await wait(() => h.team.view(root)!.messages.some(d => d.from === 'user' && d.turnId === turnId)
+      && h.manager.threadView(worker).status === 'idle');
+    return turnId;
+  };
+  const ask = async () => {
+    const { turnId } = await h.manager.startTurn(root, { text: 'status?' }) as { turnId: string };
+    await wait(() => h.manager.threadView(root).status === 'idle');
+    return String(h.store.listTurnEvents(root, turnId).find(e => e.type === 'turn.started')!.data.text);
+  };
+  return { talk, ask };
+}
+
+test('direct conversations outside the five rendered notices survive a refused start and restart', async t => {
+  const h = await setup();
+  try {
+    const { talk, ask } = await directConversation(h);
+    for (let i = 1; i <= 7; i++) await talk(`question ${i}`);
+    const questions = (prompt: string) => [...prompt.matchAll(/用户对 worker 说：question (\d+)/g)].map(m => Number(m[1]));
+    const preview = () => questions(h.team.instructions(h.root.id, 'preview'));
+    assert.deepEqual(preview(), [3, 4, 5, 6, 7]);
+    await assert.rejects(h.manager.startTurn(h.root.id, { text: 'not admitted' }, undefined, false, undefined,
+      () => { throw new Error('refused'); }), /refused/);
+    assert.deepEqual(preview(), [3, 4, 5, 6, 7]);
+    // A downstream prompt transform can omit the notice after it was prepared.
+    const strip = t.mock.method(h.manager.personal, 'instructions', () => 'just the question');
+    try { assert.deepEqual(questions(await ask()), []); } finally { strip.mock.restore(); }
+    assert.deepEqual(preview(), [3, 4, 5, 6, 7]);
+    assert.deepEqual(questions(await ask()), [3, 4, 5, 6, 7]);
+    h.team.dispose();
+    const restored = new CoordinationManager(h.store, h.manager, join(h.dir, 'unused.sock'));
+    try {
+      assert.deepEqual(questions(await ask()), [1, 2]);
+      assert.deepEqual(questions(await ask()), []);
+    } finally { restored.dispose(); }
+  } finally { await h.close(); }
+});
+
+for (const samePreview of [false, true]) test(`a direct conversation arriving during lead prompt assembly stays unread (${samePreview ? 'same clipped text' : 'different text'})`, async () => {
+  const h = await setup();
+  try {
+    const { talk, ask } = await directConversation(h);
+    // Both the question and its echoed answer differ only beyond their respective preview limits.
+    const common = 'x'.repeat(650);
+    for (let i = 1; i <= 5; i++) await talk(common + i);
+    const loopx = new LoopxService({ dataDir: h.dir, adapters: h.adapters, dirs: h.manager.dirs });
+    loopx.attach(h.manager);
+    h.manager.loopx = loopx;
+    let prepared = false;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    loopx.context = async id => {
+      if (id === h.root.id) { prepared = true; await hold; }
+      return '';
+    };
+    const start = ask();
+    let late: string;
+    try {
+      await wait(() => prepared);
+      late = await talk(samePreview ? common + '6' : 'another question');
+    } finally { release(); }
+    assert.equal((await start).match(/用户对 worker 说：/g)?.length, 5);
+    const talks = JSON.parse(h.store.coordinationRecords()[0].data).direct as { turnId: string; told?: boolean }[];
+    assert.deepEqual(talks.filter(d => !d.told).map(d => d.turnId), [late]);
+    assert.equal((await ask()).match(/用户对 worker 说：/g)?.length, 1);
   } finally { await h.close(); }
 });
 

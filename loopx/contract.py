@@ -1272,7 +1272,91 @@ def _root_sort_key(path: Path) -> tuple[int, str]:
     return (len(path.parts), str(path))
 
 
-def _tracked_scan_files(scan_root: Path) -> list[Path]:
+def _parse_worktree_list_paths(raw: bytes, *, nul_delimited: bool) -> set[Path]:
+    paths: set[Path] = set()
+    sep, field_sep = (b"\0\0", b"\0") if nul_delimited else (b"\n\n", b"\n")
+    known_prefixes = (b"HEAD ", b"bare", b"branch ", b"detached", b"locked", b"prunable")
+    for record in raw.split(sep):
+        fields = [field for field in record.split(field_sep) if field]
+        if not fields:
+            continue
+        if not fields[0].startswith(b"worktree "):
+            return set()
+        if not nul_delimited and any(not f.startswith(known_prefixes) for f in fields[1:]):
+            return set()
+        raw_path = fields[0].removeprefix(b"worktree ")
+        if raw_path:
+            try:
+                paths.add(Path(os.fsdecode(raw_path)).resolve())
+            except (OSError, RuntimeError):
+                continue
+    return paths
+
+
+def _nested_linked_worktrees(repo_root: Path | None, scan_root: Path) -> set[Path]:
+    """Return Git-verified linked worktrees nested strictly below ``scan_root``."""
+    if repo_root is None:
+        return set()
+    answer = _git_query_bytes("-C", str(repo_root), "worktree", "list", "--porcelain", "-z")
+    if answer is None:
+        return set()
+    if answer.returncode == 0:
+        candidates = _parse_worktree_list_paths(answer.stdout, nul_delimited=True)
+    elif b"unknown switch" in answer.stderr or b"usage:" in answer.stderr:
+        legacy = _git_query_bytes("-C", str(repo_root), "worktree", "list", "--porcelain")
+        if legacy is None or legacy.returncode != 0:
+            return set()
+        candidates = _parse_worktree_list_paths(legacy.stdout, nul_delimited=False)
+    else:
+        return set()
+    resolved_repo, resolved_scan = repo_root.resolve(), scan_root.resolve()
+    return {
+        wt for wt in candidates
+        if wt != resolved_repo and wt != resolved_scan and wt.is_relative_to(resolved_scan)
+    }
+
+
+def _is_nested_worktree_dir(path: Path, nested_worktrees: set[Path]) -> bool:
+    if not nested_worktrees or path.is_symlink():
+        return False
+    try:
+        return path.resolve() in nested_worktrees
+    except (OSError, RuntimeError):
+        return False
+
+
+def _is_worktree_gitdir_pointer_file(path: Path, repo_root: Path | None) -> bool:
+    """Return True only for a verified single-line ``.git`` gitdir pointer at ``repo_root``."""
+    if repo_root is None or path.name != ".git" or path.is_symlink():
+        return False
+    try:
+        if path.parent.resolve() != repo_root.resolve():
+            return False
+        with path.open("rb") as handle:
+            raw = handle.read(4097)
+    except OSError:
+        return False
+    if not raw or len(raw) > 4096:
+        return False
+    lines = raw.splitlines()
+    if len(lines) != 1 or not lines[0].startswith(b"gitdir: "):
+        return False
+    target_bytes = lines[0].removeprefix(b"gitdir: ").strip()
+    if not target_bytes:
+        return False
+    try:
+        target = (path.parent / os.fsdecode(target_bytes)).resolve()
+        return target.is_dir() and (target / "HEAD").is_file()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _tracked_scan_files(
+    scan_root: Path,
+    *,
+    repo_root: Path | None = None,
+    repo_root_resolved: bool = False,
+) -> list[Path]:
     """Enumerate the Git-owned files under one scan root.
 
     Raises :class:`GitProbeUnavailable` when Git did not answer: an incomplete
@@ -1281,7 +1365,8 @@ def _tracked_scan_files(scan_root: Path) -> list[Path]:
     """
 
     scan_root = scan_root.resolve()
-    repo_root = _git_worktree_root(scan_root)
+    if not repo_root_resolved:
+        repo_root = _git_worktree_root(scan_root)
     if repo_root is None:
         return []
     try:
@@ -1379,8 +1464,14 @@ def iter_scan_files(
         return [scan_root]
     files: list[Path] = []
     unreadable = unreadable_directories if unreadable_directories is not None else []
+    repo_root: Path | None = None
     try:
-        tracked_files = _tracked_scan_files(scan_root)
+        repo_root = _git_worktree_root(scan_root)
+        tracked_files = _tracked_scan_files(
+            scan_root,
+            repo_root=repo_root,
+            repo_root_resolved=True,
+        )
     except GitProbeUnavailable:
         # Walk what is reachable, but remember that the Git side of the
         # enumeration is missing so the scan cannot be called clean.
@@ -1402,6 +1493,7 @@ def iter_scan_files(
     ):
         return sorted(tracked_files)
 
+    nested_worktrees = _nested_linked_worktrees(repo_root, scan_root)
     for dir_path, dir_names, file_names in os.walk(
         scan_root,
         onerror=lambda error: _record_unreadable_directory(error, scan_root, unreadable),
@@ -1412,15 +1504,21 @@ def iter_scan_files(
             for name in dir_names
             if not _is_skipped_dir_name(name)
             and not os.path.isfile(current_dir / name / "pyvenv.cfg")
+            and not _is_nested_worktree_dir(current_dir / name, nested_worktrees)
         ]
         for file_name in file_names:
-            resolved = _resolve_scannable_file(current_dir / file_name)
+            candidate = current_dir / file_name
+            resolved = _resolve_scannable_file(candidate)
             if resolved is None:
                 continue
-            # A normal checkout keeps OS metadata such as .DS_Store untracked;
-            # Git ownership plus the format's own header separate checkout
-            # noise from a text file this repository would actually publish.
-            if resolved not in tracked_paths and _has_local_metadata_header(resolved):
+            # A normal checkout keeps OS metadata such as .DS_Store untracked,
+            # and a linked worktree keeps its repository link in a root .git
+            # pointer file; Git ownership plus format checks separate checkout
+            # metadata from text this repository would actually publish.
+            if resolved not in tracked_paths and (
+                _has_local_metadata_header(resolved)
+                or _is_worktree_gitdir_pointer_file(candidate, repo_root)
+            ):
                 continue
             files.append(resolved)
     return sorted(set(files + tracked_files))
@@ -1664,7 +1762,9 @@ def check_contract(
     def add_global_error(code: str, message: str) -> None:
         error_diagnostics.append(contract_error_diagnostic(code=code, message=message))
 
-    registry_payload = inspect_registry(registry_path)
+    if registry is None:
+        registry = load_registry(registry_path)
+    registry_payload = inspect_registry(registry_path, registry=registry)
     if registry_payload.get("ok"):
         checks.append(f"registry goals checked: {registry_payload.get('goal_count')}")
     else:
@@ -1681,7 +1781,7 @@ def check_contract(
             for problem in registry_payload.get("problems") or []:
                 add_global_error("registry_problem", str(problem))
 
-    boundary_payload = inspect_registry_boundary(registry_path)
+    boundary_payload = inspect_registry_boundary(registry_path, registry=registry)
     if boundary_payload.get("ok"):
         raw_git = boundary_payload.get("git")
         git = raw_git if isinstance(raw_git, dict) else {}
@@ -1700,8 +1800,6 @@ def check_contract(
         for risk in boundary_payload.get("risks") or []:
             add_global_error("registry_boundary_risk", f"registry boundary risk: {risk}")
 
-    if registry is None:
-        registry = load_registry(registry_path)
     runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
     todo_contract_diagnostics, checked_user_gates = _todo_contract_diagnostics(
         registry,

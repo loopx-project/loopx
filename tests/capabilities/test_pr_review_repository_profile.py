@@ -299,6 +299,7 @@ def _smoke_only_verified_evidence(head_oid: str) -> dict[str, Any]:
             "consolidation_or_thinning_recommendation": "None needed.",
             "real_product_or_repo_value_verdict": "high_value",
             "repeat_offender_escalation": "not_applicable",
+            "verdict": "durable_value",
         },
     }
 
@@ -496,6 +497,80 @@ def test_pr_head_cannot_weaken_or_bypass_base_profile_and_triggers_governance_di
     assert add_item["areas"] == {"public_entry_or_policy": 1}
     assert add_item["review_plan"]["repository_profile"]["status"] == "absent_on_base_modified_in_pr"
     assert add_item["review_plan"]["repository_profile"]["governance_contract_change"] is True
+
+
+@pytest.mark.parametrize(("count", "requests"), [(3, 1), (32, 1), (33, 2), (66, 4), (68, 3)])
+def test_absent_profiles_cost_one_read_per_batch_of_unique_bases(count: int, requests: int) -> None:
+    bases = [f"{i:040x}" for i in range(1, count + 1)]
+    rows = [{"baseRefOid": oid, "headRefOid": HEAD_A} for oid in bases * 2]
+    calls = []
+
+    def read(args, *, cwd):
+        calls.append(args)
+        if args[1] != "graphql":
+            assert args[1].endswith(tuple(f"?ref={oid}" for oid in bases[-2:]))
+            raise RuntimeError("HTTP 404")
+        assert "owner=owner" in args and "name=repo" in args
+        query = next(arg for arg in args if arg.startswith("query="))
+        assert HEAD_A not in query
+        group = bases[(len(calls) - 1) * 32:len(calls) * 32]
+        result = {"nameWithOwner": "Owner/Repo"}
+        for i, oid in enumerate(group):
+            assert f'b{i}:object(oid:"{oid}")' in query
+            assert f'p{i}:object(expression:"{oid}:{REPOSITORY_REVIEW_PROFILE_PATH}")' in query
+            result[f"b{i}"] = {"oid": oid}
+            result[f"p{i}"] = None
+        return {"data": {"repository": result}}
+
+    attach_base_review_profiles_from_github(rows, repository="Owner/Repo", run_gh_json=read)
+    assert len(calls) == requests
+    assert all("base_review_profile" not in row for row in rows)
+
+
+@pytest.mark.parametrize("fault", ["present", "missing_alias", "wrong_base", "wrong_repo", "error", "offline"])
+def test_batch_never_supplies_policy_or_hides_uncertain_profiles(fault: str) -> None:
+    bases = [BASE_A, BASE_B, "d" * 40]
+    rows = [{"baseRefOid": oid} for oid in bases + [BASE_A]]
+    rows.extend([{"repository": "other/repo", "baseRefOid": BASE_B}, {"baseRefName": "main"}])
+    encoded = base64.b64encode(json.dumps(_sample_profile()).encode()).decode()
+    reads = []
+
+    def read(args, *, cwd):
+        if args[1] != "graphql":
+            reads.append(args[1])
+            return {"type": "file", "content": encoded}
+        if fault == "offline":
+            raise subprocess.CalledProcessError(1, args)
+        repo = {"nameWithOwner": "other/repo" if fault == "wrong_repo" else "owner/repo"}
+        for i, oid in enumerate(bases):
+            repo[f"b{i}"] = {"oid": oid}
+            repo[f"p{i}"] = None
+        if fault == "present":
+            repo["p0"] = {"oid": HEAD_A}
+        if fault == "wrong_base":
+            repo["b0"] = {"oid": HEAD_A}
+        if fault == "missing_alias":
+            del repo["p0"]
+        result = {"data": {"repository": repo}}
+        if fault == "error":
+            result["errors"] = [{"path": ["repository", "p0"]}]
+        return result
+
+    attach_base_review_profiles_from_github(rows, repository="owner/repo", run_gh_json=read)
+    full = fault in {"wrong_repo", "error", "offline"}
+    assert ["base_review_profile" in row for row in rows] == [True, full, full, True, True, True]
+    assert len(reads) == (5 if full else 3)
+    assert reads[0].endswith(f"?ref={BASE_A}")
+    assert reads[-2].startswith("repos/other/repo/") and reads[-1].endswith("?ref=main")
+    assert rows[0]["base_review_profile"]["profile_id"] == "verification-suite-repo"
+
+
+def test_profile_transport_error_with_404_in_commit_is_not_absence() -> None:
+    def read(args, *, cwd):
+        raise subprocess.CalledProcessError(1, args, output='{"status":"500"}', stderr="gh: HTTP 500")
+
+    with pytest.raises(ReviewProfileValidationError, match="HTTP 500"):
+        load_repository_review_profile_from_github("owner/repo", "404" + "d" * 37, run_gh_json=read)
 
 
 def test_github_profile_loader_pins_base_ref_deduplicates_and_handles_404() -> None:

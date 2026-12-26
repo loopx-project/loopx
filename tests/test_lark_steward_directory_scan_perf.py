@@ -11,7 +11,7 @@ import tracemalloc
 import pytest
 
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-from loopx.chat_store import _atomic_write_json, _read_json as store_read_json
+from loopx.chat.store import _atomic_write_json, _read_json as store_read_json
 from loopx.extensions.lark.owner_attention import LarkOwnerAttention
 from loopx.extensions.lark.private_ingress import PrivateIngressObserver
 
@@ -361,7 +361,7 @@ def test_private_conversations_caches_historical_repairs_and_staggers_recovery_p
 
 
 def _recovery_session_store(tmp_path: Path):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     return ChatSessionStore(tmp_path / "runtime", startup_maintenance=False)
 
@@ -619,7 +619,7 @@ def test_source_request_digests_cache_unchanged_requests_and_detect_mutation(tmp
 
 def test_recovery_discovery_reads_caches_session_user_messages_without_attachments(tmp_path, monkeypatch):
     from loopx.capabilities.native_chat.external_conversations import _RecoveryDiscoveryReads
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path)
     session = store.create_session(
@@ -712,7 +712,7 @@ def test_private_delivery_discovery_caches_retired_triage_captures(tmp_path, mon
 
 
 def _seed_backlog_health_store(tmp_path: Path, *, failed_count: int = 20, completed_count: int = 20):
-    from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
     from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 
     store = ChatSessionStore(tmp_path)
@@ -772,7 +772,7 @@ def _seed_backlog_health_store(tmp_path: Path, *, failed_count: int = 20, comple
 
 
 def test_backlog_health_caches_unchanged_turns_and_avoids_ipc_and_event_lock_churn(tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane import effect_runtime
 
     store, core, transport, _sid, failed_rows = _seed_backlog_health_store(tmp_path)
@@ -813,7 +813,7 @@ def test_backlog_health_caches_unchanged_turns_and_avoids_ipc_and_event_lock_chu
 
 
 def test_backlog_health_cache_invalidates_on_turn_event_recovery_session_and_stop_mutations(tmp_path, monkeypatch):
-    from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION
     from loopx.control_plane import effect_runtime
 
     store, core, transport, sid, failed_rows = _seed_backlog_health_store(tmp_path, failed_count=6, completed_count=4)
@@ -990,8 +990,8 @@ def test_listener_snapshot_coalesces_concurrent_watchers_and_invalidates_on_refr
 
 
 def test_context_recovery_discovery_caches_turn_event_summary_without_event_lock_churn(tmp_path, monkeypatch):
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
-    from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
     store = ChatSessionStore(tmp_path)
     binding_id = "b" * 24

@@ -11,7 +11,8 @@ import sys
 import pytest
 
 from scripts import external_scheduler_worker as worker
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, run_json_cli_inprocess
+from tests.control_plane.canonical_authority_fixture import run_json_cli_inprocess
+from tests.control_plane.test_quota_settlement_cli import _module_sqlite_runtime  # noqa: F401
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _spend_run_count, _write_fixture,
 )
@@ -23,7 +24,6 @@ from tests.control_plane.test_quota_settlement_cli import (
 def test_scheduler_observation_preserves_native_wake_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, native_context: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", native_context)
     monkeypatch.setenv("LOOPX_EXECUTION_MODE", "heartbeat")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "native-home"))
@@ -119,7 +119,6 @@ def test_scheduler_observation_preserves_native_wake_context(
 def test_scheduler_observation_leaves_lark_sync_to_the_turn(tmp_path, monkeypatch):
     from loopx.cli_commands import lark_inbox
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
     calls = []
 
@@ -143,11 +142,30 @@ def test_scheduler_observation_leaves_lark_sync_to_the_turn(tmp_path, monkeypatc
                       "goal_id": GOAL_ID, "agent_id": AGENT_ID}]
 
 
-@pytest.mark.parametrize("mode", ["observation", "turn"])
-def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, mode):
+@pytest.fixture
+def scheduler_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     from loopx import paths
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    # These tests write both routes even when run without tests/conftest.py.
+    # The process may have imported paths before HOME changed.
+    home = tmp_path / "scheduler-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for key in ("CODEX_HOME", "LOOPX_REGISTRY", "LOOPX_RUNTIME_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", home / ".codex" / "loopx")
+    assert Path.home().resolve() == home.resolve()
+    return home.resolve()
+
+
+@pytest.mark.parametrize("mode", ["observation", "turn"])
+def test_quota_uses_explicit_runtime_for_unbound_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, scheduler_home: Path,
+) -> None:
+    from loopx import paths
+
     project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
     payload = json.loads(registry.read_text())
     payload.pop("common_runtime_root", None)
@@ -157,7 +175,7 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
         paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT,
     ))
     for default in default_registries:
-        assert default.is_relative_to(Path.home())
+        assert default.resolve().is_relative_to(scheduler_home)
         default.parent.mkdir(parents=True, exist_ok=True)
         default.write_text('{"goals": []}\n', encoding="utf-8")
     assert paths.default_runtime_route()["status"] == "conflict"
@@ -177,7 +195,7 @@ def test_quota_uses_explicit_runtime_for_unbound_project(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("default_root_attr", ["DEFAULT_RUNTIME_ROOT", "LEGACY_RUNTIME_ROOT"])
 def test_legacy_default_global_registry_keeps_source_route_with_undeclared_runtime(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_root_attr: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_root_attr: str, scheduler_home: Path,
 ) -> None:
     from loopx import paths
     from loopx.control_plane.runtime.runtime_projection_route import (
@@ -187,7 +205,6 @@ def test_legacy_default_global_registry_keeps_source_route_with_undeclared_runti
     )
     from loopx.control_plane.work_items.recommendation_source_io import load_recommendation_source_goal
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, project_runtime, project_registry = _write_fixture(tmp_path, provider="sqlite")
     project_payload = json.loads(project_registry.read_text(encoding="utf-8"))
     project_payload["goals"][0]["title"] = "canonical-project-goal"
@@ -195,7 +212,7 @@ def test_legacy_default_global_registry_keeps_source_route_with_undeclared_runti
 
     default_root = getattr(paths, default_root_attr)
     global_registry = paths.global_registry_path(default_root)
-    assert global_registry.is_relative_to(Path.home())
+    assert global_registry.resolve().is_relative_to(scheduler_home)
     global_registry.parent.mkdir(parents=True, exist_ok=True)
     global_registry.write_text(
         json.dumps({

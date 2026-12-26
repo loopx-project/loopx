@@ -35,7 +35,7 @@ export function prepareGoalCreationExecutionRequest(params: JsonObject): JsonObj
   const proposal = requireJsonObject(params.proposal, "original Goal creation");
   const parameters = requireJsonObject(proposal.normalized_parameters, "original creation parameters");
   const review = goalCreationExecutionReview(parameters);
-  if (!review) return null;
+  if (!review?.requested) return null;
   verifyOriginalCreationSource(proposal);
   const session = requireJsonObject(params.session, "original creation Session");
   const goal = requireJsonObject(params.goal, "original registered Goal");

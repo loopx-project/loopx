@@ -14,6 +14,7 @@ from ..control_plane.turn_driver import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     TurnRecoveryBlockedError,
 )
+from ..control_plane.turn_driver.host_failure import quota_reset_fields, turn_host_error_code
 from ..presentation.renderers.turn_envelope_markdown import (
     turn_envelope_budget_warning_lines,
 )
@@ -170,6 +171,8 @@ def build_turn_error_payload(
             "journal_ref": f"turn:{turn_key.removeprefix('sha256:')[:16]}",
         }
     error_code = getattr(exc, "code", None)
+    if not isinstance(error_code, str) or not error_code:
+        error_code = turn_host_error_code(exc)
     if not isinstance(error_code, str) and isinstance(exc, EffectRuntimeRemoteError):
         error_code = exc.diagnostic_code
     error_payload = getattr(exc, "payload", None)
@@ -188,6 +191,7 @@ def build_turn_error_payload(
     return {
         **({"error_code": error_code, **(error_payload if isinstance(error_payload, Mapping) else {})}
            if isinstance(error_code, str) else {}),
+        **quota_reset_fields(exc, error_code),
         **node_probe_diagnostic_fields(exc),
         "ok": False,
         "schema_version": (

@@ -240,6 +240,56 @@ test('GoalTasks supports two-step todo creation, card mutation, inspector, compl
   }
 });
 
+test('follow task links, unwind cycles and recover from a missing dependency without losing the original role', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const requests: URL[] = [];
+  globalThis.fetch = async input => {
+    const url = new URL(String(input), 'http://localhost');
+    if (!url.pathname.endsWith('/todo/detail')) return Response.json(baseStatus());
+    requests.push(url);
+    const id = url.searchParams.get('todo_id');
+    if (id === 'missing') return Response.json({ error: 'Unavailable' }, { status: 404 });
+    return Response.json({
+      ok: true, goal_id: 'g', todo_id: id, role: id === 'a-2' ? 'agent' : 'user',
+      text: 'Review work', status: 'open', archive_state: 'active',
+      depends_on: id === 'a-2' ? ['u-1'] : ['missing', 'a-2'],
+    });
+  };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, {
+        goalId: 'g', token: 'tok', focusTask: { todoId: 'a-2', role: 'agent' },
+      }));
+      await tick();
+    });
+    const follow = async (id: string) => {
+      const link = renderer!.root.findAll(n => n.props.className === 'goal-task-link-chip' && textOf(n) === id)[0];
+      await act(async () => { link.props.onClick(); await tick(); });
+    };
+    const trail = () => renderer!.root.findAll(n => n.props.className === 'goal-task-trail');
+    assert.equal(trail().length, 0);
+    await follow('u-1');
+    await follow('missing');
+    assert.ok(renderer!.root.findByProps({ role: 'alert' }));
+    assert.equal(trail().length, 1, 'a failed detail read still offers a way back');
+    const ancestors = trail()[0].findAllByType('button');
+    assert.equal(ancestors.length, 2);
+    assert.match(textOf(ancestors[0]), /Wire UI/);
+    await act(async () => { ancestors[0].props.onClick(); await tick(); });
+    assert.equal(requests.at(-1)?.searchParams.get('todo_id'), 'a-2');
+    assert.equal(requests.at(-1)?.searchParams.get('role'), 'agent');
+    assert.equal(trail().length, 0);
+    await follow('u-1');
+    await follow('a-2');
+    assert.equal(trail().length, 0);
+    assert.ok(renderer!.root.findByProps({ 'data-inspector-todo': 'a-2' }));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
 test('readOnly GoalTasks hides create and mutation controls and never issues non-GET calls', async () => {
   const saved = globalThis.fetch;
   const methods: string[] = [];
@@ -433,4 +483,35 @@ test('GoalTasks and GoalTodoInspector do not pre-fill or submit stale bound_agen
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
   }
+});
+
+test('a failed task list is retryable and late history pages never mix with a new search', async context => {
+  let retry = false;
+  let release!: () => void;
+  const page = new Promise<void>(resolve => { release = resolve; });
+  context.mock.method(globalThis, 'fetch', async (path: string) => {
+    const url = new URL(path, 'https://example.org');
+    if (url.pathname.endsWith('status.json')) {
+      if (!retry) { retry = true; return Response.json({}, { status: 502 }); }
+      return Response.json(baseStatus());
+    }
+    assert.ok(url.pathname.endsWith('completed-todos'));
+    const cursor = url.searchParams.get('cursor');
+    if (cursor) await page;
+    const id = cursor || url.searchParams.get('q') || 'first';
+    return Response.json({ ok: true, total: 2, next_cursor: 'late',
+      items: [{ todo_id: id, text: id, status: 'done', done: true }] });
+  });
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(GoalTasks, { goalId: 'g', token: undefined })); });
+  context.after(async () => { await act(async () => renderer.unmount()); });
+  const click = (label: string) => act(async () => renderer.root.find(n => n.type === 'button' && n.children.includes(label)).props.onClick());
+  await click(t('common.retry'));
+  await act(async () => renderer.root.findByProps({ className: 'goal-task-history-toggle' }).props.onClick());
+  await click(t('loopx.tasks.history.loadMore'));
+  const search = renderer.root.findByProps({ role: 'search' });
+  await act(async () => search.findByType('input').props.onChange({ target: { value: 'new' } }));
+  await act(async () => search.props.onSubmit({ preventDefault() {} }));
+  await act(async () => release());
+  assert.deepEqual(renderer.root.findAllByProps({ className: 'goal-task-history-row' }).map(n => n.props['data-history-todo']), ['new']);
 });

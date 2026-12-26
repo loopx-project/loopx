@@ -1,4 +1,6 @@
 import { t } from '../i18n';
+import { shortenPaths } from '../paths';
+import { isSubagentSpawnTool } from '../../../daemon/src/subagent-tool';
 import {
   STEWARD_NOISE_STATUS_LABELS,
   stripStewardStatusActorPrefix,
@@ -12,14 +14,20 @@ export type WorkStepActivityKind = 'read' | 'search' | 'execute' | 'edit' | 'too
 export interface FormattedWorkStep {
   step: ManagerWorkStep;
   title: string;
+  /** Unshortened title kept for tooltip hover when workspace roots shorten `title`. */
+  fullTitle?: string;
   /** Activity icon kind shared with ThreadView's ActivityIcon. */
   activityKind: WorkStepActivityKind;
   /** True when rawDetail is a shell command (rendered with `$ ` prefix in StepDetail). */
   isShellCommand: boolean;
   /** Raw command, query or tool detail revealed on click. */
   rawDetail: string | null;
-  /** Complete original target when a long filename is clamped in the single-line row and not repeated inside rawDetail. */
+  /** Complete original target when a long filename or file path is shown above rawDetail. */
   fullTarget: string | null;
+  /** Shortened display text for `fullTarget` relative to workspace roots. */
+  displayTarget?: string | null;
+  /** True when `fullTarget` is a concrete file path that can be opened or copied. */
+  isFileTarget?: boolean;
   /** Semantic key used to fold consecutive identical read-only / tool steps. */
   groupKey: string;
   mergeable: boolean;
@@ -29,6 +37,7 @@ export interface StewardWorkStepGroup {
   id: string;
   groupKey: string;
   title: string;
+  fullTitle?: string;
   activityKind: WorkStepActivityKind;
   state: WorkStepVisualState;
   exitCode?: number;
@@ -389,8 +398,14 @@ const KNOWN_TOOL_KEYS: ReadonlyArray<[RegExp, () => string, string, boolean, Wor
   [/(?:^|[_.-])memory[_.-]recall$/i, () => t('loopx.workSteps.toolMemoryRecall'), 'tool:memory_recall', true, 'search'],
 ];
 
+export interface FormatWorkStepOptions {
+  /** Keep consecutive subagent spawn steps unmerged when rendering inline subagent cards. */
+  keepSubagentStepsSeparate?: boolean;
+}
+
 function formatToolStep(
   rawTitle: string,
+  opts?: FormatWorkStepOptions,
 ): { title: string; groupKey: string; mergeable: boolean; activityKind: WorkStepActivityKind } {
   const parts = rawTitle.split(/\s*·\s*|\//).map(s => s.trim()).filter(Boolean);
   const toolName = parts[parts.length - 1] ?? rawTitle.trim();
@@ -403,6 +418,14 @@ function formatToolStep(
     const fallback = t('loopx.workSteps.untitled');
     return { title: fallback, groupKey: `tool:${fallback}`, mergeable: true, activityKind: 'tool' };
   }
+  if (opts?.keepSubagentStepsSeparate && isSubagentSpawnTool(toolName)) {
+    return {
+      title: t('loopx.workSteps.actionToolCall', toolName),
+      groupKey: `subagent:${toolName.toLowerCase()}`,
+      mergeable: false,
+      activityKind: 'tool',
+    };
+  }
   return {
     title: t('loopx.workSteps.actionToolCall', toolName),
     groupKey: `tool:${toolName.toLowerCase()}`,
@@ -411,10 +434,29 @@ function formatToolStep(
   };
 }
 
+function isClickableFilePath(step: ManagerWorkStep, target: string): boolean {
+  const clean = target.trim();
+  if (!clean || clean === '[local-path]' || clean === './[local-path]' || /[\s|;&<>'"`]/.test(clean)) return false;
+  if (step.kind === 'file_change' || (step.kind === 'command' && step.verb === 'read')) {
+    return /^(?:\/|\.\.?\/|~\/)/.test(clean) || clean.includes('/') || /\.[a-z0-9]{1,10}(?::\d+(?::\d+)?)?$/i.test(clean);
+  }
+  return /^(?:\/|\.\.?\/|~\/)/.test(clean) || (clean.includes('/') && /\.[a-z0-9]{1,10}(?::\d+(?::\d+)?)?$/i.test(clean));
+}
+
+function normalizeRoots(roots?: readonly string[]): string[] {
+  if (!roots?.length) return [];
+  return roots.map(root => root.trim()).filter(root => root && root !== '/');
+}
+
 /** Transforms a raw Core ManagerWorkStep into a scannable single-line label plus expandable detail. */
-export function formatWorkStepDisplay(step: ManagerWorkStep): FormattedWorkStep {
+export function formatWorkStepDisplay(
+  step: ManagerWorkStep,
+  roots?: readonly string[],
+  opts?: FormatWorkStepOptions,
+): FormattedWorkStep {
   const rawTitle = step.title.trim();
   const explicitDetail = step.detail?.trim() || null;
+  const rootList = normalizeRoots(roots);
 
   let displayTitle = rawTitle || t('loopx.workSteps.untitled');
   let groupKey = `${step.kind}:${displayTitle}`;
@@ -423,7 +465,7 @@ export function formatWorkStepDisplay(step: ManagerWorkStep): FormattedWorkStep 
   const isShellCommand = step.kind === 'command';
 
   if (step.kind === 'tool') {
-    const formatted = formatToolStep(rawTitle);
+    const formatted = formatToolStep(rawTitle, opts);
     displayTitle = formatted.title;
     groupKey = formatted.groupKey;
     mergeable = formatted.mergeable;
@@ -485,17 +527,30 @@ export function formatWorkStepDisplay(step: ManagerWorkStep): FormattedWorkStep 
     }
   }
 
+  const shortenedTitle = rootList.length ? shortenPaths(displayTitle, rootList) : displayTitle;
+
   // Always preserve the original command/tool identity on click when the headline was simplified.
   const rawDetail = explicitDetail ?? (rawTitle && displayTitle !== rawTitle ? rawTitle : null);
-  const fullTarget = rawTitle.length > 44 && (!rawDetail || !rawDetail.includes(rawTitle)) ? rawTitle : null;
+  const rawIsFileTarget = isClickableFilePath(step, rawTitle);
+  const hasExplicitFileTarget = rawIsFileTarget && (rawTitle.includes('/') || step.kind === 'file_change');
+  const fullTarget = (rawTitle.length > 44 && (!rawDetail || !rawDetail.includes(rawTitle))) || hasExplicitFileTarget
+    ? rawTitle
+    : null;
+  const displayTarget = fullTarget
+    ? (rootList.length ? shortenPaths(fullTarget, rootList) : fullTarget)
+    : null;
+  const isFileTarget = Boolean(fullTarget && isClickableFilePath(step, fullTarget));
 
   return {
     step,
-    title: displayTitle,
+    title: shortenedTitle,
+    ...(shortenedTitle !== displayTitle ? { fullTitle: displayTitle } : {}),
     activityKind,
     isShellCommand,
     rawDetail,
     fullTarget,
+    displayTarget,
+    isFileTarget,
     groupKey,
     mergeable,
   };
@@ -510,14 +565,21 @@ function visualStateOf(step: ManagerWorkStep, live: boolean): WorkStepVisualStat
  * Folds consecutive identical read-only / tool calls (e.g. repeated `loopx_manager_read`) into a
  * single row with a count badge (`×2`), while keeping every failed or unconfirmed step distinct.
  */
-export function groupStewardWorkSteps(steps: readonly ManagerWorkStep[], live: boolean): StewardWorkStepGroup[] {
+export function groupStewardWorkSteps(
+  steps: readonly ManagerWorkStep[],
+  live: boolean,
+  roots?: readonly string[],
+  opts?: FormatWorkStepOptions,
+): StewardWorkStepGroup[] {
   const groups: StewardWorkStepGroup[] = [];
   for (const step of steps) {
-    const formatted = formatWorkStepDisplay(step);
+    const formatted = formatWorkStepDisplay(step, roots, opts);
     const state = visualStateOf(step, live);
     const prev = groups[groups.length - 1];
     const canMerge =
       Boolean(prev) &&
+      // Timed rows must show each call's elapsed time on the first group click.
+      step.duration_ms === undefined && prev!.items[0]!.step.duration_ms === undefined &&
       formatted.mergeable &&
       prev!.items[0]!.mergeable &&
       prev!.groupKey === formatted.groupKey &&
@@ -535,6 +597,7 @@ export function groupStewardWorkSteps(steps: readonly ManagerWorkStep[], live: b
         id: step.id,
         groupKey: formatted.groupKey,
         title: formatted.title,
+        ...(formatted.fullTitle ? { fullTitle: formatted.fullTitle } : {}),
         activityKind: formatted.activityKind,
         state,
         exitCode: step.exit_code,
@@ -544,24 +607,4 @@ export function groupStewardWorkSteps(steps: readonly ManagerWorkStep[], live: b
     }
   }
   return groups;
-}
-
-/** Resolves the active step summary for ThreadView-style collapsed live progress lines. */
-export function resolveActiveWorkSummary(
-  groups: readonly StewardWorkStepGroup[],
-  statusSteps: readonly string[],
-  live: boolean,
-): { activeCount: number; activeTitle: string } {
-  if (!live) return { activeCount: 0, activeTitle: '' };
-  const activeGroups = groups.filter(group => group.state === 'running');
-  if (activeGroups.length > 0) {
-    const activeCount = activeGroups.reduce(
-      (sum, group) => sum + group.items.filter(item => item.step.state === 'running').length,
-      0,
-    );
-    const latest = activeGroups[activeGroups.length - 1]!;
-    return { activeCount: Math.max(1, activeCount), activeTitle: latest.title };
-  }
-  const latestStatus = pickLatestStatusLabel(statusSteps);
-  return { activeCount: 0, activeTitle: latestStatus ?? '' };
 }

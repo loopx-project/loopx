@@ -58,6 +58,10 @@ const RECORDED_EXCEPTIONS: Record<string, string> = {
  * and a digest restatement cannot hide in this bucket (the last assertion below proves it).
  */
 const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
+  "control_plane/chat/chat_activity.ts": {
+    count: 8,
+    reason: "secret-masking and path-redaction patterns built from shell/header/provider fragments, not digest matchers",
+  },
   "control_plane/coordination/authority_format_inspection.ts": {
     count: 1,
     reason: "store identity binds a provider name at runtime; 32 hex, not a 64 digest",
@@ -82,7 +86,7 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
     count: 2,
     reason: "legacy patterns are carried by the contract record, not by this module",
   },
-  "control_plane/todos/quota_selection.ts": {
+  "control_plane/todos/profile_ranking.ts": {
     count: 1,
     reason: "anchored wildcard matcher from a validated quota action pattern, not a digest matcher",
   },
@@ -93,6 +97,10 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
   "control_plane/todos/resume_condition.ts": {
     count: 4,
     reason: "resume-condition patterns are carried by the coordination state contract record, not digest matchers",
+  },
+  "control_plane/verify_tree/paired_abba.ts": {
+    count: 2,
+    reason: "runtime regex metric extractor validation and capture, not digest matchers",
   },
 };
 
@@ -115,19 +123,28 @@ const CANONICAL_CONSUMERS = [
   "control_plane/capabilities/trajectory_assessment.ts",
   "control_plane/capabilities/trajectory_input_usage.ts",
   "control_plane/capabilities/trajectory_tool_context.ts",
+  "control_plane/capabilities/turn_memory.ts",
+  "control_plane/chat/chat_session_store.ts",
+  "control_plane/collaboration/chat_action_normalization.ts",
   "control_plane/collaboration/chat_mode.ts",
+  "control_plane/collaboration/checked_output.ts",
   "control_plane/collaboration/conversation_binding.ts",
   "control_plane/collaboration/delegation.ts",
   "control_plane/collaboration/delegation_result_use.ts",
   "control_plane/collaboration/goal_instance_lifecycle.ts",
+  "control_plane/collaboration/inbox_attention.ts",
   "control_plane/collaboration/inbox_read.ts",
   "control_plane/collaboration/inbox_receipts.ts",
+  "control_plane/collaboration/managed_attempt_ledger.ts",
+  "control_plane/collaboration/managed_progress.ts",
+  "control_plane/collaboration/managed_session_admission.ts",
   "control_plane/collaboration/request_control.ts",
   "control_plane/collaboration/result_publication.ts",
   "control_plane/collaboration/return_delivery.ts",
   "control_plane/collaboration/return_recovery.ts",
   "control_plane/collaboration/semantic_request.ts",
   "control_plane/collaboration/steward_managed_mode.ts",
+  "control_plane/collaboration/steward_report_recovery.ts",
   "control_plane/collaboration/turn_context.ts",
   "control_plane/coordination/authority_archive_read.ts",
   "control_plane/coordination/authority_source.ts",
@@ -167,9 +184,11 @@ const CANONICAL_CONSUMERS = [
   "control_plane/presentation/goal_source_links.ts",
   "control_plane/presentation/report_review.ts",
   "control_plane/presentation/verification_workbench.ts",
+  "control_plane/quota/context_delivery.ts",
   "control_plane/quota/context_strategy_decision.ts",
   "control_plane/quota/execution_loss_closeout_record.ts",
   "control_plane/quota/heartbeat_receipt_identity.ts",
+  "control_plane/quota/progressive_context.ts",
   "control_plane/quota/refresh_external_delivery.ts",
   "control_plane/quota/semantic_replan_guard.ts",
   "control_plane/quota/settlement_readback.ts",
@@ -189,6 +208,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/todos/completion_validation_revision.ts",
   "control_plane/todos/read_transport.ts",
   "control_plane/turn_driver/capability_context.ts",
+  "control_plane/turn_driver/chat_queue_steering.ts",
   "control_plane/turn_driver/chat_turn_acceptance.ts",
   "control_plane/turn_driver/controller_input.ts",
   "control_plane/turn_driver/turn_journal.ts",
@@ -212,8 +232,8 @@ const CANONICAL_CONSUMERS = [
   "control_plane/work_items/task_lease_lifecycle_request.ts",
   "control_plane/work_items/task_lease_workspace.ts",
   "control_plane/work_items/yardstick_decision.ts",
-  "zcode_goal_mode/cli.ts",
-  "zcode_goal_mode/runtime.ts",
+  "hosts/zcode_goal_mode/cli.ts",
+  "hosts/zcode_goal_mode/runtime.ts",
 ];
 
 function packageFiles(dir: string, base = ""): string[] {

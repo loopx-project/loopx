@@ -1,6 +1,6 @@
 ---
 title: "DeepSeek Harness integration with LoopX"
-description: "Run bounded DeepSeek Harness agent sessions under LoopX goals, quota and validation. Install the optional SDK connector and verify its control-plane boundary."
+description: "Run bounded DeepSeek Harness agent sessions under LoopX goals, quota and validation. Configure the dsh executable and verify its control-plane boundary."
 ---
 
 # DeepSeek Harness Connector
@@ -17,7 +17,7 @@ LoopX Turn protocol:
 LoopX quota should-run
     -> loopx turn run-once
     -> loopx.hosts.dsh adapter (python -m loopx.hosts.dsh)
-    -> DeepSeek Harness Python SDK / dsh runtime
+    -> OAR / dsh executable
     -> typed loopx_turn_result_v0
     -> independent validator
     -> LoopX writeback + quota spend
@@ -33,43 +33,20 @@ LoopX quota should-run
   the model's final JSON result back into `loopx_turn_result_v0`.
 - A `deepseek-harness` agent type in LoopX onboarding so users can request the
   exact host instead of the generic `other-agent`.
-- Optional dependency `loopx[deepseek-harness]` for the validated
-  `deepseek-harness-sdk==0.1.5rc1` Python client.
+- Ordinary DSH Turns use OAR to open the native session.
 
 ## Install
 
-Install LoopX's optional DeepSeek Harness extra:
+Install the [DSH CLI](https://www.npmjs.com/package/@deepseek-ai/dsh) and
+check `dsh --version` in the account that runs LoopX. Use a compatible Node
+version for the selected CLI. The ordinary route uses the executable on PATH
+or an explicit `--dsh-runtime-bin` (`--runtime-bin` on the adapter). Installing
+the Python SDK alone does not provide this route.
 
-```bash
-python -m pip install 'loopx[deepseek-harness]'
-```
-
-The pin tracks the newest published dsh release channel rather than an
-unreleased tag: `0.1.5rc1` for the PyPI SDK/runtime wheels and `0.1.5-rc.1` for
-the npm `@deepseek-ai/dsh` `latest` tag. Upstream also publishes newer
-`next`/`alpha` tags that are not the released channel. This release keeps the
-Python client surface of the previously pinned `0.1.2a3` and moves the bundled
-dsh runtime; LoopX selects the SDK's default `sdk` profile unless the operator
-supplies an explicit cordis composition.
-
-The DeepSeek Harness SDK spawns the bundled `dsh-jsonrpc-agent` runtime. It
-uses the explicit adapter configuration plus normal provider environment
-variables:
-
-```text
-DEEPSEEK_API_KEY
-DEEPSEEK_BASE_URL
-DSH_HOME
-```
-
-The adapter resolves its SDK home in this order: explicit `--dsh-home`, then
-`DSH_HOME`, then `<workspace>/.local/.dsh-sessions`. It passes that path as the
-SDK's `dsh_home` field; the SDK does not implicitly select `~/.dsh`.
-
-Prepare a dsh `cordis.yml` when the default bundled composition is not
-appropriate. See the
-[DeepSeek Harness Python SDK reference](https://github.com/deepseek-ai/deepseek-harness/blob/master/python/sdk/README.md)
-for runtime selection and configuration.
+Configure the operator credential and optional endpoint as described below.
+LoopX resolves the home from `--dsh-home`, then `DSH_HOME`, then
+`<workspace>/.local/.dsh-sessions`. Ordinary OAR launches reject custom
+Cordis patches. Use the separate native operation module for custom compositions.
 
 ## Onboard
 
@@ -97,27 +74,21 @@ loopx turn run-once \
   --execution-mode isolated-headless \
   --project "$PWD" \
   --host-adapter-request-schema loopx_turn_host_request_v1 \
-  --host-adapter-command-json '["python3", "-m", "loopx.hosts.dsh", "--dsh-home", "/path/to/dsh-home", "--cordis", "/path/to/cordis.yml", "--model", "deepseek-flash"]' \
+  --host-adapter-command-json '["python3", "-m", "loopx.hosts.dsh", "--dsh-home", "/path/to/dsh-home", "--model", "deepseek-flash"]' \
   --validation-command-json '["python3", "/path/to/verify-postcondition.py"]' \
   --execute
 ```
 
 The adapter uses `<workspace>/.local/.dsh-sessions/` as its workspace-local
-SDK home by default. Override it with `--dsh-home <path>`; the historical
+DSH home by default. Override it with `--dsh-home <path>`; the historical
 `--session-root` spelling remains an adapter-command compatibility alias.
 Session persistence itself is owned by the selected dsh composition and is not
 implied by the home-directory name.
 
-The headless adapter derives its local session id from a versioned digest of
-`[goal_id, agent_id, todo_id]`, preserving component positions so delimiters
-inside an id cannot alias another lineage. The same lineage produces the same
-id on retries; when all three components are absent, the existing Turn-key
-fallback is retained. These opaque ids stay out of public LoopX state.
-
-Upgrading from the former hyphen-joined naming scheme selects a new session id
-for a populated lineage. The adapter does not fall back to the ambiguous old
-name, rename sessions, or delete existing session files. Any persistence or
-resume behavior for the newly selected id remains owned by the dsh composition.
+An adapter can derive a local lineage identifier for the request. Only a
+confirmed native session and its saved binding establish ordinary managed
+continuity. Do not use a matching directory or derived identifier as evidence
+that an earlier session belongs to this Turn.
 
 ### Task identity and context lifetime / 任务身份与上下文生命周期
 
@@ -132,11 +103,9 @@ The built-in DSH adapter forwards `LOOPX_TURN_GOAL_ID`,
 `LOOPX_TURN_AGENT_ID`, `LOOPX_TURN_TODO_ID`, and `LOOPX_TURN_WORKSPACE`
 from the verified invocation to runtime tools. Those values override stale
 caller environment identities; an absent Todo becomes an empty value.
-This mapping is an override, not an environment-isolation boundary: the
-pinned SDK inherits the parent process environment before applying it, including
-any unrelated credentials present there. Launch DSH from an appropriately
-scoped environment. These variables bind tools to a request; they do not grant
-additional permissions. Domain task packages and
+These overrides do not isolate inherited credentials. Launch DSH from an
+appropriately scoped environment. These variables identify
+the request and grant no additional permissions. Domain task packages and
 artifact validators must still verify their own task identity and revision.
 
 `fresh` 按本次 Turn 选择新上下文，同一事务重试保持身份；默认
@@ -147,7 +116,8 @@ artifact validators must still verify their own task identity and revision.
 
 ## Run One Governed Turn In Process (`--host dsh`)
 
-The built-in host runs the same adapter inside the CLI process:
+The built-in host runs the adapter inside the CLI process. Replace the
+example paths with the selected DSH home and your independent validator.
 
 ```bash
 loopx turn run-once \
@@ -157,7 +127,6 @@ loopx turn run-once \
   --execution-mode isolated-headless \
   --project "$PWD" \
   --dsh-home /path/to/dsh-home \
-  --dsh-cordis /path/to/cordis.yml \
   --dsh-model deepseek-flash \
   --validation-command-json '["python3", "/path/to/verify-postcondition.py"]' \
   --execute
@@ -170,24 +139,35 @@ retry stays available. See the adapter README for the home and
 classification precedence, plus the hermetic verification smoke
 (`examples/loopx-turn-dsh-builtin-host-e2e-smoke.py`).
 
-When the installed SDK and bundled runtime versions match and the SDK exposes
-session restore, an ordinary built-in `resume` Turn records the confirmed native
-session in the existing Host Session store.
-Later processes restore that session when the Goal, Agent, Todo, and launch
-profile match. The profile binds the provider, endpoint, model, effort, output
-limit, physical workspace, Harness home, SDK/runtime versions and explicit
-Cordis patch. The binding stores a digest and the opaque session ID. A changed
-profile or unavailable native history refuses input. `fresh` opens a separate
-Turn-scoped session. Ordinary and operation-tool sessions keep separate
-bindings in the same Goal's Host Session store. Existing bindings are reusable
-with the same SDK and runtime. The optional dependency still selects
-`0.1.5rc1`, which does not expose SDK session restore.
+For managed continuation, LoopX stores the confirmed native session ID and
+a digest of the OAR launch profile. Resume checks the Goal, Agent, applicable
+Todo and profile before sending input. The profile includes the engine,
+workspace, DSH home, configured executable, provider, endpoint, model, effort
+and output limit. A changed binding or missing native history refuses the
+resume. A legacy SDK digest cannot authorize an OAR resume. `fresh` opens a
+separate session. Operation tools keep a separate binding for the same Todo.
 
-SDK 与打包 runtime 版本一致且 SDK 支持会话恢复时，普通 `resume` Turn 将已确认的原生会话登记
-到现有 Host Session 记录。后续进程按原 Goal、Agent、Todo 和启动配置恢复会话。记录保存会话
-ID 和配置摘要。配置变化或原生历史不可用时拒绝提交输入。`fresh` 使用独立的 Turn 会话。同一
-Goal 的普通会话和 operation-tool 会话在 Host Session 存储中分别绑定。同版 SDK 和 runtime
-仍能恢复现有绑定。当前可选安装的 `0.1.5rc1` 未提供 SDK 会话恢复。
+When a Todo has no saved binding, the built-in host checks the legacy SDK
+location for that workspace and lineage before starting a new session in
+`resume` mode. A v3 or v4 log (plain JSONL or Zstandard) or an inaccessible
+location stops dispatch with `dsh_session_binding_missing`. No prompt is sent.
+The directory name can collide and cannot establish ownership. Keep the old history for
+recovery. Use `--iteration-context fresh` only when the task can proceed
+without the previous conversation. The DSH CLI can reject a session root
+that contains plain JSONL when it expects Zstandard, even for a fresh
+session. In that case select a separate empty `--dsh-home` for fresh work
+and leave the original directory intact.
+
+托管续接保存已确认的原生会话 ID 和 OAR 启动配置摘要。发送输入前核对 Goal、Agent、适用的
+Todo 和启动配置。绑定变化或历史缺失时拒绝续接，旧 SDK 摘要不能授权 OAR 续接。
+`fresh` 使用独立会话，同一 Todo 的操作工具另存绑定。
+
+当 Todo 没有保存绑定时，内置宿主在 `resume` 模式下新建会话前会检查当前工作区和任务
+对应的旧 SDK 目录。发现 v3 或 v4 日志（普通 JSONL 或 Zstandard 压缩格式）或无法检查
+该位置时，返回 `dsh_session_binding_missing`，不发送提示。目录名可能碰撞，不能用来
+确认会话归属。保留原历史供恢复。只有任务不依赖旧对话时，才使用 `--iteration-context fresh`。
+如果 DSH CLI 要求 Zstandard 格式，旧目录中的普通 JSONL 可能使新会话也无法启动。
+此时用 `--dsh-home` 为新任务指定独立的空目录，保持原目录不变。
 
 For an ordinary built-in Turn, opt in with `--dsh-context-pages`. The prompt
 includes line-sized native `read` ranges for the original observation. When
@@ -299,19 +279,16 @@ token 也计入输出 token。LoopX 使用 `16384` 的有界产品默认值，�
 普通成功或自动重试；公开安全的 reason 区分 `no_final` 与 `partial`，原始 Session
 仍只保留在本地。
 
-`runtime_probe` distinguishes an import probe (`scope: "probing_interpreter"`,
-`module: "deepseek_harness"`) from an injected runner (`scope: "configured_runner"`,
-`module: null`, no import attempted). Availability applies to the answering
-interpreter or runner. The Chat refusal directs the operator to run `loopx doctor`
-in the service environment, check `python.executable`, and install the SDK in
-that same environment before restarting. Interpreter paths stay in local doctor
-output, outside the Turn payload.
+Ordinary OAR planning does not import the Python SDK to decide whether
+the native executable is available. OAR verifies it when opening a session.
+An injected runner and an explicit native operation module have separate
+availability checks. For an SDK import probe, `runtime_probe` describes only
+the probing interpreter. An injected runner reports `configured_runner`
+without importing the SDK. Keep interpreter paths in local diagnostics.
 
-`run-once --execute` fails closed on that verdict: status `unavailable`, no host
-invocation, no journal write, and no quota spend, with
-`dsh_runtime_unavailable`, `operator_credential_unconfigured`, or
-`invalid_reasoning_effort` / `invalid_output_token_limit` naming the missing
-fact. `plan` reports the same verdict without refusing.
+If admission already reports a missing credential, unavailable runtime,
+invalid effort or invalid output limit, execution refuses before a Host call,
+journal write or quota spend. The plan remains readable.
 
 ## Boundaries
 
@@ -320,10 +297,7 @@ fact. `plan` reports the same verdict without refusing.
 - dsh owns model calls, tools, sandboxing, and the raw session log.
 - The adapter must not publish raw transcripts, dsh JSONL sessions, credentials,
   local absolute paths, or unbounded tool output into LoopX state.
-- `DeepSeekHarness.run()` returns the candidate result; it is not proof of
-  completion. An independent validator is required before LoopX writeback.
-- The dsh Python SDK is an optional dependency. Core LoopX remains runtime
-  dependency-free.
+- An independent validator checks the candidate before LoopX writeback.
 - Turn admission and settlement remain independent of the DSH Host Session
   record. The runtime owns native session retention and recovery.
 
@@ -346,19 +320,17 @@ success path plus three bounded provider-capacity attempts, retry-budget
 exhaustion without a fourth Host invocation, zero failure spend/writeback, and
 provider-prose non-persistence.
 
-The fourth uses the real `deepseek-harness-sdk` and the bundled dsh JSON-RPC
-runtime. It still avoids a real model call by serving a local mock OpenAI-compatible
-SSE endpoint, so it is hermetic and does not require `DEEPSEEK_API_KEY`:
+The fourth runs the DSH executable through OAR with a local Messages
+provider. Put `dsh` on PATH first. An absent executable produces a skip.
 
 ```bash
 python3 examples/loopx-turn-dsh-real-e2e-smoke.py --host generic-cli
 python3 examples/loopx-turn-dsh-real-e2e-smoke.py --host dsh
 ```
 
-The real-dsh smoke clears ambient DSH home variables and proves that both host
-paths can supply an explicit SDK home, start the actual dsh runtime, run one
-bounded turn through the real JSON-RPC agent loop, parse a typed JSON final
-message, and complete LoopX validation/writeback/quota spend.
+The provider checks the requested marker path and writes the marker.
+Each invocation verifies one request, independent validation, one debit and
+replay without another Host call. Model and tool quality remain untested.
 
 ## Related Contracts
 

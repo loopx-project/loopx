@@ -1,36 +1,74 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { Thread } from '../api';
-import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
+import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAgentsStrip';
+import { TurnFeedback, TurnPermission, type GoalTurns } from './GoalInlineTurns';
+import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import type { Api, Thread } from '../api';
+import { type GoalSurfaceChangedEvent, readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
+import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
-import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
-import { isPlaceholderGoalText } from '../loopx/goal-summary';
+import { isGoalPaused } from '../loopx/goals-page';
+import { getLoopxHostId } from '../loopx/host-url';
+import { goalConversations, type GoalSection } from '../loopx/goal-navigation';
+import type { HomeDestination, HomeTarget } from '../loopx/goal-home';
 import { statusWord } from '../loopx/launch';
-import { fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { quoteMarkdown } from '../clipboard';
 import { formatDateTime, t } from '../i18n';
+import { GoalReaderMenu } from './GoalReaderMenu';
+import { goalDisplayTitle } from '../loopx/goal-summary';
+import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
+import type { OpenGitRequest } from './TurnGitChangesCard';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
-import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
+import { GoalProgressHero } from './GoalProgressHero';
+import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
+import {
+  createAcceptanceTreeReadArbiter,
+  readAcceptance,
+  resolveAcceptanceTreeView,
+  resolveTreeOwnerGate,
+  runGoalAcceptanceTree,
+  type AcceptanceTreeReadArbiter,
+  type AcceptanceTreeReadAttempt,
+  type AcceptanceTreeView,
+} from '../loopx/acceptance';
+import { GoalEvidenceCard } from './GoalEvidenceCard';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
-import { IconCheck, IconChevron } from './icons';
+import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
+
+// A tab surviving an upgrade may request a module the new build no longer serves.
+// Keep the already-loaded details reader reachable without reloading the user's workspace.
+const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer').catch(() => ({
+  default: ({ onClassic }: { onClassic: () => void }) => (
+    <div className="goal-failure" role="alert">
+      <span>{t('a2ui.state.moduleFailed')}</span>
+      <button type="button" className="ghost" onClick={onClassic}>{t('a2ui.mode.hide')}</button>
+    </div>
+  ),
+})));
 
 type GoalDetailTabId = GoalSection | 'controller-profile';
 
 /** High-frequency sections kept directly on the single-row reader navigation bar. */
-const DIRECT_PRIMARY_TABS: readonly GoalDetailTabId[] = ['overview', 'tasks', 'files'];
+const DIRECT_PRIMARY_TABS: readonly GoalDetailTabId[] = ['overview', 'acceptance', 'tasks'];
 
 /** Heavy readers mount only after their section is opened, and stop reading when it closes. */
 function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSignal = 0 }: { label: string; children: ReactNode; initiallyOpen?: boolean; forceOpenSignal?: number }) {
   const [open, setOpen] = useState(initiallyOpen);
+  const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (initiallyOpen) setOpen(true); }, [initiallyOpen]);
-  useEffect(() => { if (forceOpenSignal > 0) setOpen(true); }, [forceOpenSignal]);
+  useEffect(() => {
+    if (!forceOpenSignal) return;
+    setOpen(true);
+    if (!trigger.current?.parentElement?.contains(document.activeElement)) trigger.current?.focus();
+  }, [forceOpenSignal]);
   return <section className="goal-detail-section">
-    <button type="button" className="goal-detail-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <button ref={trigger} type="button" className="goal-detail-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
       <IconChevron size={12} open={open} /><span>{label}</span>
     </button>
     {open && <div className="goal-detail-body">{children}</div>}
@@ -86,42 +124,100 @@ export function mergeOverviewLiveTreeSnapshot(
 }
 
 function GoalOverviewRead({
+  children,
+  dispatch,
   token,
+  machineAvailable = true,
   goalId,
+  refreshKey,
   goal,
   writable = false,
   compactOverview,
-  onOpenAcceptance,
+  onAskSteward,
+  choice,
+  draftEdits,
+  onChoose,
+  onDraft,
+  onOpen,
   onMutated,
   onRefresh,
 }: {
+  children?: ReactNode;
+  dispatch: GoalDispatchProps & { threads: readonly Thread[] };
   token?: string;
+  machineAvailable?: boolean;
   goalId: string;
+  refreshKey: number;
   goal?: LoopxGoal;
   writable?: boolean;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
-  onOpenAcceptance?: () => void;
+  onAskSteward?: (draft: string) => void;
+  choice?: string;
+  draftEdits: Record<string, string>;
+  onChoose: (choice?: string) => void;
+  onDraft: React.Dispatch<React.SetStateAction<HomeDraft | undefined>>;
+  onOpen: (section: HomeDestination, target?: HomeTarget) => void;
   onMutated?: () => void;
   onRefresh?: () => void;
 }) {
-  const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
+  const [read, setRead] = useState<{ refreshKey: number; detail?: LoopxGoalDetail; error?: string } | null>(null);
   const [revision, setRevision] = useState(0);
+  const [progressOpen, setProgressOpen] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
   const [treeRunning, setTreeRunning] = useState(false);
   const [liveTree, setLiveTree] = useState<OverviewLiveTreeSnapshot | null>(null);
   const [gateError, setGateError] = useState('');
   const gateFlight = useRef(false);
+  const treeReadArbiter = useRef(createAcceptanceTreeReadArbiter());
   const goalIdRef = useRef(goalId);
   goalIdRef.current = goalId;
+  const scope = `${token ?? ''}\0${goalId}`;
+  const scopeRef = useRef(scope);
+  if (scopeRef.current !== scope) {
+    scopeRef.current = scope;
+    treeReadArbiter.current = createAcceptanceTreeReadArbiter();
+  }
+  const canWrite = useRef(writable ? refreshKey : null);
+  canWrite.current = writable ? refreshKey : null;
+  const host = getLoopxHostId();
+  const inScope = (targetGoalId: string, targetScope: string) =>
+    goalIdRef.current === targetGoalId && scopeRef.current === targetScope;
+  const stillWritable = (targetScope: string) => inScope(goalId, targetScope)
+    && canWrite.current === refreshKey && host === getLoopxHostId();
   const parentContract = goal?.acceptance?.goalId === goalId ? goal.acceptance.contract : null;
   const parentNativeRevision = parentContract?.acceptanceTree?.revision ?? null;
   const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
   parentNativeRevisionRef.current = parentNativeRevision;
   const parentTree = parentContract ? resolveAcceptanceTreeView(parentContract) : null;
+  const applyOverviewRead = (
+    targetGoalId: string,
+    targetScope: string,
+    readArbiter: AcceptanceTreeReadArbiter,
+    attempt: AcceptanceTreeReadAttempt,
+    incoming: AcceptanceTreeView | null,
+  ) => {
+    if (!inScope(targetGoalId, targetScope)) return;
+    if (!incoming) {
+      if (!readArbiter.canClear(attempt)) return;
+      readArbiter.recordClear(attempt);
+    } else if (readArbiter.isSupersededByClear(attempt)) {
+      return;
+    }
+    setLiveTree(prev =>
+      mergeOverviewLiveTreeSnapshot(prev, targetGoalId, incoming, {
+        allowClear: true,
+        floorRevision: parentNativeRevisionRef.current,
+      }),
+    );
+  };
   useEffect(() => {
-    setGateError('');
-    setLiveTree(null);
-  }, [goalId]);
+    gateFlight.current = false;
+    setGateBusy(false);
+    setTreeRunning(false);
+  }, [goalId, token]);
+  useEffect(() => () => {
+    goalIdRef.current = '';
+  }, []);
   useEffect(() => {
     if (!liveTree) return;
     if (liveTree.goalId !== goalId || (parentNativeRevision !== null && parentNativeRevision >= liveTree.tree.revision)) {
@@ -131,16 +227,47 @@ function GoalOverviewRead({
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    setRead({ detail: null, error: null });
+    setRead(null);
     void fetchGoalDetail(token, goalId, { signal: controller.signal }).then(
-      detail => { if (active) setRead({ detail, error: null }); },
-      cause => { if (active && !controller.signal.aborted) setRead({ detail: null, error: failureLabel(loopxFailureOf(cause)) }); },
+      detail => { if (active) setRead({ refreshKey, detail }); },
+      cause => { if (active && !controller.signal.aborted) setRead({ refreshKey, error: failureLabel(loopxFailureOf(cause)) }); },
     );
     return () => { active = false; controller.abort(); };
-  }, [token, goalId, revision]);
-  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>;
-  if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
-  const detail = read.detail;
+  }, [token, goalId, revision, refreshKey]);
+  useEffect(() => {
+    if (!token || !machineAvailable || parentContract !== null) return;
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = goalId;
+    const targetScope = scope;
+    const readArbiter = treeReadArbiter.current;
+    const attempt = readArbiter.beginRead();
+    void readAcceptance(token, targetGoalId, controller.signal)
+      .then(readback => {
+        if (!active || controller.signal.aborted) return;
+        const fallbackView = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
+        applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, fallbackView);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token, machineAvailable, goalId, scope, parentContract]);
+  const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
+  const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
+  const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
+    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
+    choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
+  const agentsStrip = <GoalDispatchOverview {...dispatch} goalId={goalId} goal={goal} detail={detail} />;
+  if (!detail) return <div className="goal-detail-overview">{home}{agentsStrip}{children}
+    {error ? <div className="goal-failure goal-home-failure" role="alert">
+      <IconAlertTriangle size={19} />
+      <div><strong>{t('loopx.home.readFailed')}</strong><p>{error}</p></div>
+      <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button>
+    </div>
+      : <p className="goal-home-loading" role="status" aria-busy="true">{t('common.loading')}</p>}
+  </div>;
   const observation = detail.hostTurns;
   const openTurns = observation?.threads.filter(row => row.state === 'turn_open').length ?? 0;
   const soonestMonitor = detail.monitors[0] ?? null;
@@ -149,24 +276,27 @@ function GoalOverviewRead({
         ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(soonestMonitor.nextDueAt)}`
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
-  const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
-  const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
-  const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
+  const onOpenAcceptance = () => onOpen('acceptance', overviewTree?.pendingOwnerGate
+    ? { acceptance: { ownerId: overviewTree.pendingOwnerGate.gateId } } : undefined);
   const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
     if (gateFlight.current || !writable || !overviewTree?.pendingOwnerGate) return;
     const targetGoalId = goalId;
+    const targetScope = scope;
+    const writeArbiter = treeReadArbiter.current;
     const expectedGateId = overviewTree.pendingOwnerGate.gateId;
     gateFlight.current = true;
+    writeArbiter.beginAction();
     setGateBusy(true);
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
+      if (!stillWritable(targetScope)) return;
       const liveGateId = readback.contract?.acceptanceTree?.pendingOwnerGate?.gateId ?? null;
       if (liveGateId !== expectedGateId) {
         throw new Error('stale_owner_gate');
       }
       const resolved = await resolveTreeOwnerGate(token, targetGoalId, decision, readback.providerRevision);
-      if (goalIdRef.current !== targetGoalId) return;
+      if (!inScope(targetGoalId, targetScope)) return;
       const nextTree = resolved.contract?.acceptanceTree ?? null;
       if (nextTree) {
         setLiveTree(prev =>
@@ -178,22 +308,29 @@ function GoalOverviewRead({
       setRevision(v => v + 1);
       onMutated?.();
     } catch {
-      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+      if (inScope(targetGoalId, targetScope)) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
-      gateFlight.current = false;
-      setGateBusy(false);
+      writeArbiter.endAction();
+      if (inScope(targetGoalId, targetScope)) {
+        gateFlight.current = false;
+        setGateBusy(false);
+      }
     }
   };
   const handleOverviewRunTree = async () => {
     if (gateFlight.current || !writable || !overviewTree) return;
     const targetGoalId = goalId;
+    const targetScope = scope;
+    const writeArbiter = treeReadArbiter.current;
     gateFlight.current = true;
+    writeArbiter.beginAction();
     setTreeRunning(true);
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
+      if (!stillWritable(targetScope)) return;
       const ran = await runGoalAcceptanceTree(token, targetGoalId, readback.providerRevision, { run_mounted_packs: true });
-      if (goalIdRef.current !== targetGoalId) return;
+      if (!inScope(targetGoalId, targetScope)) return;
       const nextTree = ran.contract?.acceptanceTree ?? null;
       if (nextTree) {
         setLiveTree(prev =>
@@ -205,38 +342,44 @@ function GoalOverviewRead({
       setRevision(v => v + 1);
       onMutated?.();
     } catch {
-      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+      if (inScope(targetGoalId, targetScope)) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
-      gateFlight.current = false;
-      setTreeRunning(false);
+      writeArbiter.endAction();
+      if (inScope(targetGoalId, targetScope)) {
+        gateFlight.current = false;
+        setTreeRunning(false);
+      }
     }
   };
   const handleManualRefresh = () => {
     setRevision(value => value + 1);
     onRefresh?.();
-    if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
+    if ((liveTree && liveTree.goalId === goalId) || overviewTree || (Boolean(token) && machineAvailable)) {
       const targetGoalId = goalId;
+      const targetScope = scope;
+      const readArbiter = treeReadArbiter.current;
+      const attempt = readArbiter.beginRead();
+      setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
-          if (goalIdRef.current !== targetGoalId) return;
-          const fresh = readback.contract?.acceptanceTree ?? null;
-          setLiveTree(prev =>
-            mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fresh, {
-              allowClear: true,
-              floorRevision: parentNativeRevisionRef.current,
-            }),
-          );
+          const fresh = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
+          applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, fresh);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (inScope(targetGoalId, targetScope)) setGateError(t('loopx.accept.unavailable'));
+        });
     }
   };
+  const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
   return <div className="goal-detail-overview">
-    {!compactOverview?.hideStatus && <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>}
-    {!compactOverview?.hideObjective && objective && <p className="goal-detail-objective">{objective}</p>}
+    {home}
+    {agentsStrip}
     {overviewTree && (
       <AcceptanceTreeAdaptiveCard
         tree={overviewTree}
+        summarized={goal?.objective}
         compact
+        onAskSteward={onAskSteward}
         writable={writable}
         busy={gateBusy || treeRunning}
         onRunTree={writable ? () => void handleOverviewRunTree() : undefined}
@@ -244,8 +387,17 @@ function GoalOverviewRead({
         onOpenAcceptance={onOpenAcceptance}
       />
     )}
+    {children}
     {gateError ? <p role="alert" className="goal-failure">{gateError}</p> : null}
-    {!compactOverview?.hideTodoProgress && <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>}
+    <div className="goal-home-row goal-home-data">
+      <button type="button" aria-expanded={progressOpen} onClick={() => setProgressOpen(!progressOpen)}>
+        <IconChevron size={14} open={progressOpen} />{t('loopx.home.progress')}
+      </button>
+      <button type="button" onClick={handleManualRefresh}>{t('loopx.goal.refresh')}</button>
+    </div>
+    <div hidden={!progressOpen}>
+    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} observation={goal?.acceptance ?? null}
+      hideObjective statusLabel={statusText} onOpenAcceptance={onOpenAcceptance} onOpenTasks={() => onOpen('tasks')} />
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
         {t('loopx.monitors.summaryLine', detail.monitors.length, nextWakeText)}
@@ -270,28 +422,54 @@ function GoalOverviewRead({
         {row.lastEventAt && <> · {t('loopx.hostTurns.lastEvent')} <time dateTime={row.lastEventAt}>{formatDateTime(row.lastEventAt)}</time></>}
       </li>)}</ul>
     </details> : <p>{t('loopx.hostTurns.unavailable')}</p>}
-    {recommendation && <p className="goal-detail-recommendation">{recommendation}</p>}
-    <button type="button" className="ghost" onClick={handleManualRefresh}>{t('loopx.goal.refresh')}</button>
+    </div>
   </div>;
 }
 
-/** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, machineAvailable = true, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+/** Unbound side-panel Goals stay read-only; the full direct reader may write only with an operator credential. */
+export function goalTasksReadOnly(bound: boolean, directReader?: boolean, readOnlySession = false) {
+  return readOnlySession || (!bound && !directReader);
+}
+
+/** Shared in-place Goal details; an unbound Core Goal is a read-only reader unless opened in the full operator route. */
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onOpenGit, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+  cadenceThreadId?: string | null;
+  onOpenCadenceThread?: (thread: Thread) => void;
+  surfaceApi?: Api;
+  onOpenGit?: (opts?: OpenGitRequest) => void;
+  goalTurns?: GoalTurns;
+  headerSlot?: HTMLElement | null;
+
+  onRenameGoal?: (goalId: string, title: string) => void;
+  surfaceEvent?: GoalSurfaceChangedEvent;
+  hostId?: string | null;
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
-  onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
+  attention?: LoopxAttention;
+  onBrowseFiles: (threadId: string) => void;
   directReader?: boolean;
+  /** A read-only share link must not expose Todo writes or task follow-up. */
+  readOnlySession?: boolean;
   /** The section a link named, open from the start. */
+  original?: import('../loopx/original-conversations').OriginalConversation;
   section?: GoalSection | null;
   reportId?: string | null;
   /** Called when the direct reader changes to a hash-addressable GoalSection (user click or auto-focus). */
   onSectionChange?: (section: GoalSection) => void;
+  onAskSteward?: (draft: string) => void;
   onSelectReport?: (todoId: string | null) => void;
   onChanged?: () => void;
   /** Suppress overview lines already shown in a surrounding sidebar header/summary. */
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
-  const bound = goalConversation(goalId, threads);
+  const conversations = goalConversations(goalId, threads);
+  const bound = conversations[0] ?? null;
+  const chats = { conversations, agents, onSelectConversation, onNewConversation };
+  const handoffs = threads.flatMap(thread => {
+    const h = thread.loopx?.handoff;
+    return h?.source.goalId === goalId && h.sessionId && h.turnId ? [h] : [];
+  });
+  const turnControl = machineAvailable && bound && goalTurns?.feed.goalId === goalId ? goalTurns : undefined;
   const boundRef = useRef(bound);
   boundRef.current = bound;
   const sectionRef = useRef(section);
@@ -300,7 +478,43 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   reportIdRef.current = reportId;
   const onSectionChangeRef = useRef(onSectionChange);
   onSectionChangeRef.current = onSectionChange;
+  const readSurfaceMode = () => Boolean(surfaceApi) && readGoalSurfaceMode(surfaceModeStorage(), hostId, goalId);
+  const [surface, setSurface] = useState(() => ({ goalId, hostId, on: readSurfaceMode() }));
+  const [choice, setChoice] = useState<string>();
+  const [draft, setDraft] = useState<HomeDraft>();
+  const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
+  const [focus, setFocus] = useState<HomeTarget>();
+  const [sectionOpens, setSectionOpens] = useState<Partial<Record<GoalDetailTabId, number>>>({});
+  if (surface.goalId !== goalId || surface.hostId !== hostId) {
+    setSurface({ goalId, hostId, on: readSurfaceMode() });
+    setChoice(undefined);
+    setDraft(undefined);
+    setDraftEdits({});
+    setFocus(undefined);
+    setSectionOpens({});
+  }
+  const surfaceOn = Boolean(surfaceApi) && surface.on;
+  // A deep link wins on arrival. Drawers have no route callback, so an explicit switch is local.
+  const [openedHere, setOpenedHere] = useState(false);
+  useEffect(() => setOpenedHere(false), [hostId, goalId, section, reportId]);
+  const showSurface = surfaceOn && (openedHere || ((section === null || section === 'overview') && !reportId));
+  const showSurfaceRef = useRef(showSurface);
+  showSurfaceRef.current = showSurface;
+  const switchSurface = (on: boolean) => {
+    writeGoalSurfaceMode(surfaceModeStorage(), hostId, goalId, on);
+    setSurface({ goalId, hostId, on });
+    setOpenedHere(on);
+    if (on) onSectionChangeRef.current?.('overview');
+  };
   const [localRefresh, setLocalRefresh] = useState(0);
+  // A poll recreates objects even if nothing changed. Refresh mounted readers only when
+  // this Goal's intent, work or acceptance changed, or an explicit refresh was requested.
+  const signature = JSON.stringify([hostId, goalId, goal?.title, goal?.objective, goal?.updatedAt,
+    goal?.hostTurns?.threads, goal?.hostTurns?.complete, goal?.subagentActivity, goal?.hostWorkerObservations,
+    goal?.status, goal?.activationState, goal?.lifecyclePhase, goal?.acceptance?.contract?.acceptanceTree?.revision,
+    attention?.goalId === goalId ? attention : null, refreshKey, localRefresh]);
+  const [snapshot, setSnapshot] = useState({ signature, version: 0 });
+  if (signature !== snapshot.signature) setSnapshot({ signature, version: snapshot.version + 1 });
   const [probeRefresh, setProbeRefresh] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
   const [reportsFocused, setReportsFocused] = useState(section === 'reports' || Boolean(reportId));
@@ -310,7 +524,6 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   );
   const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
-  const [acceptanceOpenNonce, setAcceptanceOpenNonce] = useState(0);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
   const prevGoalIdRef = useRef(goalId);
@@ -354,7 +567,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
       if (controller.signal.aborted) return;
       setExternalSessionsProbe(status);
       // Only auto-focus external runs on initial open when no local main thread exists and no explicit section was requested.
-      if (status === 'available' && autoFocusAllowedRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
+      if (status === 'available' && autoFocusAllowedRef.current && !showSurfaceRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
         autoFocusAllowedRef.current = false;
         setConversationsMounted(true);
         setActiveSection('conversations');
@@ -365,26 +578,17 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
-  // An empty External runs still carries a real action when Core can start a managed turn for this Goal.
-  const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
-  const goalStopped = goal?.activationState === 'stopped';
-  useEffect(() => {
-    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped) {
-      setManagedLaunchAvailable(false);
-      return;
-    }
-    const controller = new AbortController();
-    void fetchManagedExecutors(token, controller.signal)
-      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(item => item.available)); })
-      .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
-    return () => controller.abort();
-  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
+  const goalStopped = Boolean(goal && isGoalPaused(goal));
+  // A known roster supports registration even when no executor can launch.
+  const canRegister = directReader && !goalStopped && goal?.registeredAgents != null;
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
     onChanged?.();
   };
-  const selectDirectSection = (id: GoalDetailTabId) => {
+  const selectDirectSection = (id: GoalDetailTabId, target?: HomeTarget) => {
+    setFocus(target);
+    setSurface({ goalId, hostId, on: false });
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
     setActiveSection(id);
@@ -393,47 +597,80 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     }
   };
 
+  const openFromHome = (id: HomeDestination | 'conversations', target?: HomeTarget) => {
+    setSectionOpens(prev => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+    selectDirectSection(id, target);
+  };
+  const dispatch = {
+    agents, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession,
+    token, refreshNonce: snapshot.version, onOpenConversation: bound ? onOpenConversation : undefined,
+    threads: threads.filter(th => (th.loopx?.goalId ?? th.loopxInfo?.goalId) === goalId),
+    onOpenExternalRuns: hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
+      ? () => openFromHome('conversations') : undefined,
+  };
+  const evidenceNode = token && machineAvailable && !readOnlySession
+    ? <GoalEvidenceCard key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} refreshKey={refreshKey + localRefresh + probeRefresh} />
+    : null;
+  const localOwnerAuthenticated = Boolean(token) && machineAvailable;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
-    { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
+    { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (
+      <>
+      {!directReader && evidenceNode}
       <GoalOverviewRead
+        dispatch={dispatch}
+        key={JSON.stringify([hostId, goalId])}
+        refreshKey={snapshot.version}
         token={token}
+        machineAvailable={machineAvailable}
         goalId={goalId}
         goal={goal}
-        writable={Boolean(bound) && goal?.activationState === 'active'}
+        writable={(Boolean(bound) || localOwnerAuthenticated) && goal?.activationState === 'active'}
         compactOverview={compactOverview}
-        onOpenAcceptance={() => {
-          setAcceptanceOpenNonce(n => n + 1);
-          selectDirectSection('acceptance');
-        }}
+        onAskSteward={goalStopped ? undefined : onAskSteward}
+        choice={choice} draftEdits={draftEdits}
+        onChoose={setChoice}
+        onDraft={setDraft}
+        onOpen={openFromHome}
         onMutated={handleMutated}
         onRefresh={() => {
           autoFocusAllowedRef.current = false;
           setProbeRefresh(v => v + 1);
           onChanged?.();
         }}
-      />
+      >
+        <GoalConversationsList goalId={goalId} goalTitle={goal?.title} {...chats} />
+      </GoalOverviewRead>
+      </>
     ) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
       label: t('loopx.controller.profile.title'),
       open: false,
-      body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission === 'workspace_auto'} />,
+      body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission !== 'read_only'} />,
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
-      <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+      <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} onOpenTaskSession={onOpenTaskSession} readOnly={goalTasksReadOnly(Boolean(bound), directReader, readOnlySession)}
+        editContext={machineAvailable && bound?.loopx?.goalId === goalId
+          && (bound.loopx.permission === 'workspace_auto' || bound.loopx.permission === 'full_access') ? bound.id : null} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
+      <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot} api={surfaceApi} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent}
+        onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
+          const chars = Array.from(text.trim().slice(0, 2002));
+          const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
+          const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', goal?.title || goalId) + '\n' + excerpt);
+          onAskSteward(quote + '\n\n');
+        } : undefined} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
-      <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
+      <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
     ) },
     { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports
@@ -451,11 +688,12 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
       />
     ) },
     { id: 'governance', label: t('loopx.tabGovernance'), open: section === 'governance', body: (
-      <GoalGovernance token={token} goalId={goalId} readOnly={!bound} onChanged={handleMutated} />
+      <GoalGovernance token={token} goalId={goalId} cadenceContext={{ api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread }} machineAvailable={machineAvailable} readOnly={!bound} onChanged={handleMutated} />
     ) },
   ];
 
-  const primarySections = DIRECT_PRIMARY_TABS
+  const primaryIds = DIRECT_PRIMARY_TABS.filter(id => !surfaceApi || id !== 'overview');
+  const primarySections = primaryIds
     .map(id => sections.find(item => item.id === id))
     .filter((item): item is (typeof sections)[number] => Boolean(item));
   // Observed external host threads are real read-only content, so they keep External runs reachable without Core sessions.
@@ -463,12 +701,12 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     externalSessionsProbe === 'available'
     || externalSessionsProbe === 'error'
     || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
-    || managedLaunchAvailable
+    || canRegister
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;
   const overflowSections = sections.filter(item =>
-    !DIRECT_PRIMARY_TABS.includes(item.id)
+    !primaryIds.includes(item.id)
     && (item.id !== 'conversations' || showConversationsInMenu),
   );
   // Keep External runs at the tail of the More menu behind a subtle separator.
@@ -477,17 +715,81 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     ...overflowSections.filter(item => item.id === 'conversations'),
   ];
   const activePanel = sections.find(item => item.id === activeSection) ?? sections[0];
-  const activeOverflow = orderedOverflow.find(item => item.id === activePanel?.id) ?? null;
-  const conversationsActive = activePanel?.id === 'conversations';
+  const activeOverflow = showSurface ? null : orderedOverflow.find(item => item.id === activePanel?.id) ?? null;
+  const conversationsActive = !showSurface && activePanel?.id === 'conversations';
+  const permission = turnControl && <TurnPermission key={goalId} control={turnControl} />;
+  const feedback = turnControl && <TurnFeedback control={turnControl} />;
+  const surfaceSwitch = surfaceApi && <button
+    type="button"
+    className="goal-surface-switch"
+    data-testid="managed-goal-surface"
+    aria-pressed={showSurface}
+    data-has-override={!showSurface && surfaceEvent?.goalId === goalId && surfaceEvent.source === 'agent_override' ? 'true' : undefined}
+    title={t(showSurface ? 'a2ui.mode.hide' : 'a2ui.mode.show')}
+    onClick={() => showSurface && directReader ? openFromHome('tasks') : switchSurface(!showSurface)}
+  >
+    <IconSurface size={14} /><span>{t(showSurface ? directReader ? 'loopx.tabTasks' : 'a2ui.mode.hide' : 'a2ui.mode.surface')}</span>
+  </button>;
+
+  const tree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
+  const rename = machineAvailable && token && !hostId && goal?.goalId === goalId && onRenameGoal
+    ? () => onRenameGoal(goalId, goalDisplayTitle(goal.title || goalId)) : undefined;
+  const newChat = (close?: () => void, menuItem?: boolean) => onNewConversation && (
+    <button type="button" className={menuItem ? 'managed-goal-more-item' : undefined} data-testid="goal-reader-new-chat"
+      onClick={() => { close?.(); onNewConversation(); }}>
+      <IconPlus size={15} />{t('loopx.goal.newChat')}
+    </button>
+  );
+  const surfacePanel = showSurface && surfaceApi && <Suspense fallback={<div className="gs gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>}>
+      <GoalSurfaceRenderer
+        key={`${hostId ?? ''}:${goalId}`}
+        api={surfaceApi}
+        surfaceEvent={surfaceEvent}
+        hostId={hostId}
+        token={token}
+        goalId={goalId}
+        goalTitle={goal?.title}
+        refreshKey={snapshot.version}
+        headerSlot={headerSlot}
+        onRenameGoal={rename}
+        onNewConversation={onNewConversation}
+        reader={(directReader || compactOverview) && goal?.goalId === goalId
+          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl,
+            cadence: { api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread, machineAvailable },
+            onOpen: openFromHome } : undefined}
+        tools={<>{surfaceSwitch}{permission}</>}
+        feedback={feedback}
+        onClassic={() => switchSurface(false)}
+        renderExploration={(detail, observations, previous) => <GoalHome observations={observations} previous={previous} token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
+          goal={goal?.goalId === goalId ? goal : undefined}
+          tree={tree}
+          choice={choice} draftEdits={draftEdits} onChoose={setChoice} onOpen={openFromHome} onDraft={setDraft} />}
+        onChanged={handleMutated}
+      />
+    </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
+    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename}>
+      {close => newChat(close)}
+    </GoalReaderMenu>}
+    {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
+      onClose={edit => {
+        if (edit !== draftEdits[draft.id]) setDraftEdits(previous => {
+          const next = { ...previous };
+          if (edit === undefined) delete next[draft.id];
+          else next[draft.id] = edit;
+          return next;
+        });
+        setDraft(undefined);
+      }} />}
     {directReader ? <>
-      <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
+      {!showSurface && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
+        {surfaceSwitch}
         {primarySections.map(item => <button type="button" key={item.id}
           data-testid={`managed-goal-tab-${item.id}`}
           aria-current={activePanel?.id === item.id ? 'page' : undefined}
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
-        {orderedOverflow.length > 0 && (
+        {(orderedOverflow.length > 0 || (!headerSlot && onNewConversation)) && (
           <Popover
             label={t('loopx.goal.moreSections')}
             triggerClassName={`managed-goal-more-btn${activeOverflow ? ' is-active' : ''}`}
@@ -504,7 +806,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
               </>
             }
           >
-            {(close) => orderedOverflow.map((item, idx) => {
+            {close => <>{!headerSlot && newChat(close, true)}{orderedOverflow.map((item, idx) => {
               const selected = activePanel?.id === item.id;
               return (
                 <Fragment key={item.id}>
@@ -528,13 +830,16 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
                   </button>
                 </Fragment>
               );
-            })}
+            })}</>}
           </Popover>
         )}
-      </nav>
+      </nav>}
+      {(showSurface || (!conversationsActive && activePanel?.id === 'overview')) && evidenceNode}
+      {surfacePanel}
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>
-          <OriginalConversations
+          <OriginalConversations original={original}
+            handoffs={handoffs}
             directReader={directReader}
             active={conversationsActive}
             binding={bound?.loopx}
@@ -543,11 +848,29 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
             goalId={goalId}
             agents={goal?.registeredAgents}
             hostTurns={goal?.hostTurns}
+            goalStopped={goalStopped}
+            onAgentsChanged={handleMutated}
+            headerSlot={headerSlot}
+            api={surfaceApi}
+            onOpenGit={onOpenGit}
+            onOpenSubagent={onOpenSubagent}
+            onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
+              const chars = Array.from(text.trim().slice(0, 2002));
+              const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
+              const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', goal?.title || goalId) + '\n' + excerpt);
+              onAskSteward(quote + '\n\n');
+            } : undefined}
           />
         </div>
       )}
-      {!conversationsActive && activePanel?.body}
-    </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
-      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : item.id === 'acceptance' ? acceptanceOpenNonce : 0}>{item.body}</GoalDetailSection>)}
+      {!showSurface && !conversationsActive && activePanel?.body}
+    </> : <>
+      {!showSurface && (surfaceSwitch || onNewConversation) && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
+        {surfaceSwitch}{newChat()}{permission}{feedback}
+      </nav>}
+      {surfacePanel}
+      {!showSurface && sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
+        forceOpenSignal={item.id === 'reports' ? reportOpenNonce : sectionOpens[item.id]}>{item.body}</GoalDetailSection>)}
+    </>}
   </div>;
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -32,10 +33,17 @@ from loopx.control_plane.turn_driver.executor import BuiltInHostError
 from loopx.control_plane.turn_driver.subagent_execution_topology import (
     OPAQUE_REF_PATTERN,
 )
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.host_process_fixture import (
     COUNTER_PROCESS_SOURCE,
     write_python_host_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-codex-cli-rt-"):
+        yield
 
 
 FAILURE_ENVELOPE_FIXTURES = (
@@ -110,6 +118,74 @@ def _request(
             "completed_phases": ["host_execute", "typed_result"],
         },
     }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private dispatch requires POSIX ownership")
+def test_codex_dispatch_requires_bound_effect_free_witness(tmp_path):
+    from loopx.control_plane.turn_driver.host_recovery import (
+        GenericHostRecoveryDescriptor, capture_host_dispatch, recover_host_candidate,
+    )
+
+    path = tmp_path / "turn.json"
+    probe = """
+import hashlib, json, sys
+from pathlib import Path
+data = sys.stdin.buffer.read()
+assert json.loads(data)['turn_key'] == sys.argv[-1]
+receipt = dict(dispatch_sha256=hashlib.sha256(data).hexdigest(), host_stopped=True, effects_absent=True)
+receipt.update(json.loads(Path('override').read_text()))
+print(json.dumps(receipt))
+"""
+    argv = (sys.executable, "-I", "-c", probe)
+    descriptor = GenericHostRecoveryDescriptor(argv, "validator")
+    witness = dict(turn_key="key", attempt=1, native_session_sha256="a" * 64, nonce="b" * 32)
+    params = dict(path=path, turn_key="key", attempt=1, project=tmp_path, argv=["codex-cli"])
+    digest = capture_host_dispatch(**params, request=json.dumps(witness), descriptor=descriptor)
+
+    def lookup(override, validator="validator"):
+        (tmp_path / "override").write_text(json.dumps(override))
+        return recover_host_candidate(
+            **params, binding={"attempt": 1, "sha256": digest}, timeout_seconds=10,
+            descriptor=GenericHostRecoveryDescriptor(argv, validator), codex=True,
+        )
+
+    assert lookup({}, validator="changed") is None
+    for invalid in ({"host_stopped": False}, {"effects_absent": 1}, {"dispatch_sha256": "0" * 64},
+                    {"candidate": {}}, {"effects_absent": False}):
+        assert lookup(invalid) is None
+    assert lookup({}) == witness
+    completion = {"turn_key": "key", "result_kind": "validated_completion"}
+    assert lookup({"effects_absent": False, "candidate": completion}) == {**witness, "candidate": completion}
+    assert lookup({"effects_absent": False, "candidate": completion, "host_stopped": False}) is None
+    assert lookup({"effects_absent": False, "candidate": completion, "dispatch_sha256": "0" * 64}) is None
+
+
+def test_unsettled_codex_dispatch_follows_todo_across_turn_keys(tmp_path):
+    from loopx.control_plane.turn_driver.host_recovery import check_pending_codex_dispatch
+    from loopx.control_plane.turn_driver.journal_store import LOOPX_TURN_JOURNAL_SCHEMA_VERSION
+
+    first = tmp_path / ("a" * 64 + ".json")
+    other = tmp_path / ("b" * 64 + ".json")
+    plan = {"work_contract": {"selected_todo": {"todo_id": "original"}}}
+    journal = {"schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+               "turn_key": f"sha256:{first.stem}", "status": "in_progress", "plan": plan}
+    first.write_text(json.dumps(journal))
+    check_pending_codex_dispatch(first, plan, publish=True)
+    check_pending_codex_dispatch(first, plan)
+    check_pending_codex_dispatch(other, {"work_contract": {"selected_todo": {"todo_id": "different"}}})
+    for publish in (False, True):
+        with pytest.raises(ValueError, match=first.stem):
+            check_pending_codex_dispatch(other, plan, publish=publish)
+    first.unlink()
+    with pytest.raises(ValueError, match=first.stem):
+        check_pending_codex_dispatch(other, plan)
+    for status in ("failed", "stopped", "committed"):
+        first.write_text(json.dumps({**journal, "status": status}))
+        check_pending_codex_dispatch(other, plan)
+    first.write_text(json.dumps({**journal, "status": "failed", "host_dispatch_capture": {}}))
+    for publish in (False, True):
+        with pytest.raises(ValueError, match=first.stem):
+            check_pending_codex_dispatch(other, plan)
 
 
 def _session_files(runtime_root: Path) -> list[Path]:
@@ -283,6 +359,13 @@ for raw_line in sys.stdin:
     elif method == "thread/name/set":
         _send({"id": req_id, "result": {}})
     elif method == "turn/start":
+        supplement = os.environ.get("FAKE_CODEX_SUPPLEMENT") if open_method == "thread/resume" else None
+        if open_method == "thread/resume" and os.environ.get("FAKE_CODEX_SUPPLEMENT_BASELINE"):
+            _send({"method": "thread/tokenUsage/updated", "params": {
+                "threadId": thread_id, "turnId": "previous", "tokenUsage": {
+                    "total": {"inputTokens": 90, "outputTokens": 7, "cachedInputTokens": 41},
+                },
+            }})
         prompt = "".join(
             part.get("text", "")
             for part in (params.get("input") or [])
@@ -290,6 +373,9 @@ for raw_line in sys.stdin:
         )
         _send({"id": req_id, "result": {"turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
         _send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        if os.environ.get("FAKE_CODEX_KILL_ON_START") == "1":
+            import signal
+            os.kill(os.getpid(), signal.SIGKILL)
         turn_started = True
         break
     elif req_id is not None:
@@ -325,10 +411,18 @@ threading.Thread(target=_control_reader, daemon=True).start()
 if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):
     pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")
 _log_invocation(open_method, open_params, effort)
-turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
+selecting = (params.get("outputSchema") or {}).get("required") == ["todo_id"]
+if selecting:
+    scope = json.loads(prompt.splitlines()[-1])
+    pathlib.Path(os.environ["FAKE_CODEX_SELECTION_LOG"]).write_text(json.dumps({
+        "scope": scope, "method": open_method, "thread": thread_id, "sandbox": _sandbox_readback(cwd_val)["type"],
+    }))
+turn_key = "selection" if selecting else re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
 for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
     if isinstance(event, dict) and event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
         u = event["usage"]
+        if open_method == "thread/resume" and os.environ.get("FAKE_CODEX_SUPPLEMENT_BASELINE"):
+            u = {"input_tokens": 211, "output_tokens": 12, "cached_input_tokens": 134}
         _send({
             "method": "thread/tokenUsage/updated",
             "params": {
@@ -370,6 +464,9 @@ if os.environ.get("FAKE_CODEX_CHILD_MARKER"):
     ])
     while not pathlib.Path(marker).exists():
         time.sleep(.01)
+if os.environ.get("FAKE_CODEX_EFFECT_LOG"):
+    with open(os.environ["FAKE_CODEX_EFFECT_LOG"], "a") as stream:
+        stream.write("X")
 if os.environ.get("FAKE_CODEX_SLEEP"):
     if interrupted.wait(float(os.environ["FAKE_CODEX_SLEEP"])):
         _send({
@@ -397,12 +494,20 @@ result = {
     "validation_evidence": ["check:fixture-validation"]
 }
 result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))
+if selecting:
+    # Preserve the exact host message, including ambiguous or invalid JSON.
+    supplement = os.environ["FAKE_CODEX_SELECTION"]
+final_text = supplement or os.environ.get("FAKE_CODEX_RAW_FINAL", json.dumps(result))
+
 _send({
     "method": "item/completed",
     "params": {
         "threadId": thread_id,
         "turnId": "turn-1",
-        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)},
+        "item": {
+            "id": "msg-1", "type": "agentMessage", "text": final_text,
+            "phase": os.environ.get("FAKE_CODEX_ANSWER_PHASE", "final_answer"),
+        },
     },
 })
 _send({
@@ -481,6 +586,18 @@ def test_codex_cli_reads_final_turn_result_after_structured_commentary(tmp_path,
     assert result["summary"] == "One public fixture advanced."
 
 
+def test_codex_cli_rejects_valid_turn_result_delivered_only_as_commentary(tmp_path, monkeypatch):
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    # Keep the same valid progress payload and Turn key as the successful final answer.
+    monkeypatch.setenv("FAKE_CODEX_ANSWER_PHASE", "commentary")
+    project = tmp_path / "project"
+    project.mkdir()
+
+    with pytest.raises(BuiltInHostError, match="codex_cli_final_result_missing"):
+        _run_fixture_codex(_request(), tmp_path / "runtime", project, executable)
+
+
 @pytest.mark.parametrize("kind", ["wait", "user_action_required", "iteration_failed"])
 @pytest.mark.parametrize("with_profile", [False, True])
 def test_codex_cli_stop_null_evidence_reaches_executor(tmp_path, monkeypatch, kind, with_profile):
@@ -519,7 +636,8 @@ def test_codex_cli_result_schema_requires_only_bounded_contract_fields(with_prof
     assert not {"allOf", "if", "then"}.intersection(schema)
     for field in ("work_evidence", "validation_evidence"):
         assert schema["properties"][field]["type"] == ["array", "null"]
-        assert schema["properties"][field]["minItems"] == 1
+    assert schema["properties"]["work_evidence"]["minItems"] == 1
+    assert "minItems" not in schema["properties"]["validation_evidence"]
     assert "raw_trajectory" not in schema["properties"]
     assert "stdout" not in schema["properties"]
     assert "child_execution_receipts" not in schema["properties"]
@@ -604,6 +722,102 @@ def test_codex_cli_observes_failed_usage_with_the_native_default_model(tmp_path,
     assert measurements == [{
         "input_tokens": 91, "cache_tokens": 44, "output_tokens": 7, "model": "fixture-model",
     }]
+
+
+@pytest.mark.parametrize("case", ["supplied", "missing", "again", "drift", "extra", "no_baseline", "completed", "wrong_key"])
+def test_codex_gap_supplement_is_read_only_bound_and_not_repeated(tmp_path, monkeypatch, case):
+    executable, log_path = _fake_codex(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    observed = []
+    capture = tmp_path / "prompt"
+    req = _request()
+    observation = json.dumps({
+        "schema_version": "typed_progress_observation_v0", "result_class": "blocked",
+        "work_item_id": "todo_fixture0001", "blocker_id": "queue-ready", "evidence_ids": ["check:fixture-validation"],
+    })
+    original = {"delivery_outcome": "outcome_gap", "progress_observation_json": observation if case == "supplied" else ""}
+    if case == "completed":
+        original["result_kind"] = "validated_completion"
+    if case == "wrong_key":
+        original["turn_key"] = "other"
+    supplement = {"turn_key": req["turn_key"], "progress_observation_json": observation}
+    if case == "again":
+        supplement["progress_observation_json"] = ""
+    elif case == "drift":
+        supplement["turn_key"] = "different"
+    elif case == "extra":
+        supplement["delivery_outcome"] = "outcome_progress"
+    for name, value in {
+        "LOG": str(log_path), "PROMPT_CAPTURE": str(capture), "RESULT_FIELDS": json.dumps(original),
+        "SUPPLEMENT": json.dumps(supplement), "TURN_EVENTS": json.dumps([{
+            "type": "turn.completed", "usage": {"input_tokens": 90, "cached_input_tokens": 41, "output_tokens": 7},
+        }]),
+    }.items():
+        monkeypatch.setenv("FAKE_CODEX_" + name, value)
+    if case != "no_baseline":
+        monkeypatch.setenv("FAKE_CODEX_SUPPLEMENT_BASELINE", "1")
+    result = run_codex_cli_host(
+        req, runtime_root=tmp_path / "runtime", project=project, codex_bin=str(executable),
+        sandbox="workspace-write", model="fixture-model", timeout_seconds=30, on_usage_observed=observed.append,
+    )
+    commands = [json.loads(row) for row in log_path.read_text().splitlines()]
+    count = 2 if case in {"missing", "again", "drift", "extra", "no_baseline"} else 1
+    assert len(commands) == count
+    assert result["delivery_outcome"] == "outcome_gap"
+    assert result["progress_observation_json"] == (observation if case in {"supplied", "missing", "no_baseline"} else "")
+    assert result["classification"] == "fixture_progress"
+    counts = (211, 134, 12) if count == 2 else (90, 41, 7)
+    expected = {"model": "fixture-model", "input_tokens": counts[0], "cache_tokens": counts[1], "output_tokens": counts[2]}
+    assert observed == ([] if case == "no_baseline" else [expected])
+    if count == 2:
+        assert "resume" in commands[-1] and "session-fixture-0001" in commands[-1]
+        assert "read-only" in " ".join(commands[-1])
+        prompt = capture.read_text()
+        assert "blocked" in prompt and "todo_fixture0001" in prompt and req["turn_key"] in prompt
+        assert "Turn request:" not in prompt
+
+
+@pytest.mark.parametrize("change", ["stop", "new_authority", "new_session"])
+def test_codex_gap_supplement_rechecks_original_authority(tmp_path, monkeypatch, change):
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    executable, log = _fake_codex(tmp_path)
+    registry_path = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    _write_resume_registry(registry_path, tmp_path, scopes=["**"])
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_RESULT_FIELDS", json.dumps({
+        "delivery_outcome": "outcome_gap", "progress_observation_json": "",
+    }))
+
+    def after_work(stored):
+        if change == "new_session":
+            _session_files(runtime)[0].write_text(json.dumps({**stored, "session_id": "replacement"}))
+            return
+        with project_registry_transaction(registry_path, operation="fixture_update") as tx:
+            registry = tx.payload_copy()
+            goal = registry["goals"][0]
+            if change == "stop":
+                goal["activation"] = {
+                    "schema_version": "loopx_goal_activation_v1", "state": "stopped",
+                    "updated_at": "2026-10-10T12:00:00Z", "reason": "Owner stopped the Goal",
+                }
+            else:
+                goal["project_root"] = str(tmp_path / "replacement")
+            tx.commit(registry)
+
+    expected = {
+        "stop": "goal_stopped", "new_authority": "stale_goal_authority", "new_session": "session_binding_changed",
+    }
+    with pytest.raises((FirstPartyHostRuntimeRejected, BuiltInHostError), match=expected[change]):
+        run_codex_cli_host(
+            _request(), runtime_root=runtime, project=tmp_path, registry_path=registry_path,
+            codex_bin=str(executable), on_session_stored=after_work, sandbox="workspace-write",
+        )
+    assert len(log.read_text().splitlines()) == 1
+    if change == "new_session":
+        assert json.loads(_session_files(runtime)[0].read_text())["session_id"] == "replacement"
 
 
 @pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
@@ -744,10 +958,15 @@ def test_agent_resume_rejects_changed_profile_before_launch(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("case", ["new", "empty-table", "nested", "foreign", "changed-setting", "explicit-trust", "read-only", "resume"])
 def test_agent_turn_checks_the_codex_profile_loaded_at_native_open(tmp_path, monkeypatch, case):
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
+
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     home = tmp_path / "codex"
     home.mkdir()
+    # Measure the native open against a prepared home. Installation has
+    # separate coverage and should not consume the session's launch deadline.
+    assert ensure_turn_codex_workflow_skills(home)["ok"]
     config = home / "config.toml"
     monkeypatch.setenv("CODEX_HOME", str(home))
     repo = tmp_path / "project"
@@ -823,12 +1042,16 @@ def test_approved_agent_write_resume_preserves_native_session(tmp_path, monkeypa
                    registry_path=registry)
     run_codex_cli_host(request, sandbox="read-only", **options)
     request["session"]["action"] = "resume"
+    # Omitting a policy on a later wake preserves an existing restriction,
+    # even when the registry would allow an explicit workspace upgrade.
+    run_codex_cli_host(request, **options)
     run_codex_cli_host(request, sandbox="workspace-write", **options)
     run_codex_cli_host(request, sandbox="workspace-write", **options)
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert all("resume" in call and "session-fixture-0001" in call for call in calls[1:])
-    assert all('sandbox_mode="workspace-write"' in call for call in calls[1:])
+    assert all('sandbox_mode="read-only"' in call for call in calls[:2])
+    assert all('sandbox_mode="workspace-write"' in call for call in calls[2:])
     assert len(_session_files(tmp_path / "runtime")) == 1
 
 
@@ -1018,7 +1241,7 @@ def test_stopped_source_goal_rejects_resume_before_provider_launch(
         "goal_admission": admission,
     }
     run_codex_cli_host(request, **options)
-    binding = next((tmp_path / "runtime").glob("goals/*/turn-sessions/*.json"))
+    binding, = _session_files(tmp_path / "runtime")
     original_binding = binding.read_bytes()
 
     with source_session_registry_transaction(
@@ -1092,11 +1315,8 @@ def test_default_turn_cli_blocks_native_launch_after_canonical_goal_stop(
     from loopx.cli import main as cli_main
     from loopx.control_plane.projects.registry_codec import project_registry_transaction
     from loopx.control_plane.turn_driver import codex_cli
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_live_fixture(tmp_path, provider=provider)
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
@@ -1145,11 +1365,8 @@ def test_default_turn_cli_interrupts_running_native_exec_after_goal_stop(
 
     from loopx.cli import main as cli_main
     from loopx.control_plane.goals.activation_service import set_goal_activation_state
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     started, interrupted = project / "host-started", project / "host-interrupted"
     executable = write_python_host_fixture(tmp_path / "codex-fixture", f'''#!{sys.executable}
@@ -1287,11 +1504,8 @@ def test_epoch_candidate_adopts_only_after_validation_and_preserves_newer_bindin
     from loopx.cli import main as cli_main
     from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
     from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, host_log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
@@ -1424,9 +1638,8 @@ def test_codex_source_session_rejects_alias_only_descriptor(
     project.mkdir()
     request = _request()
     _run_fixture_codex(request, runtime_root, project, executable)
-    descriptor_path = next(
-        (runtime_root / "goals" / "fixture-goal" / "turn-sessions").glob("*.json")
-    )
+    descriptor_path, = _session_files(runtime_root)
+    assert descriptor_path.parent == runtime_root / "goals" / "fixture-goal" / "turn-sessions"
     descriptor_before = descriptor_path.read_bytes()
     admission = _source_admission(tmp_path)
 
@@ -2001,11 +2214,8 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
     from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, host_calls = _fake_codex(tmp_path)
     prompt_path = tmp_path / "prompt.txt"
@@ -2117,9 +2327,9 @@ def test_public_e2e_smoke_runs_n_transactions_on_one_session() -> None:
     }
 
 
-def test_checkpointed_write_approval_is_scoped_and_absent_by_default():
+def test_checkpointed_paths_never_change_the_host_permission_rule():
     request = _request()
-    assert "It satisfies the write approval requirement" not in _prompt(request)
+    assert _prompt(request).count("write scopes for coordination and conflict checks") == 1
     request["turn_envelope"]["boundary"] = {
         "requires_parent_approval": ["write", "publish", "production-action"],
         "checkpointed_boundary_authority": {
@@ -2129,8 +2339,9 @@ def test_checkpointed_write_approval_is_scoped_and_absent_by_default():
         },
     }
     prompt = _prompt(request)
-    assert "only within its active_write_scope" in prompt
-    assert "publish, and production actions retain their gates" in prompt
+    assert prompt.count("write scopes for coordination and conflict checks") == 1
+    assert "Proceed within the admitted task by default." in prompt
+    assert "branch push" not in prompt and "production actions retain their gates" not in prompt
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group cleanup contract")
@@ -2142,7 +2353,6 @@ def test_codex_cli_reaps_descendants_after_result_or_timeout(
     marker = tmp_path / "child-work"
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log_path))
     monkeypatch.setenv("FAKE_CODEX_CHILD_MARKER", str(marker))
-    monkeypatch.setattr("loopx.control_plane.turn_driver.codex_cli.OUTPUT_DRAIN_TIMEOUT_SECONDS", .05)
     if timeout:
         monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
     try:
@@ -2176,10 +2386,8 @@ def test_default_turn_cli_rejects_stopped_source_behind_stale_global_mirror(
     from loopx.cli import main as cli_main
     from loopx.control_plane.goals import activation_service
     from loopx.control_plane.turn_driver import codex_cli
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source_registry = _write_live_fixture(tmp_path, provider=provider)
     mirror = runtime / "registry.global.json"
     mirrored = json.loads(source_registry.read_text())
@@ -2324,3 +2532,129 @@ def test_parse_codex_turn_result_payload_recovers_unique_trailing_schema_tagged_
     ):
         with pytest.raises(ValueError):
             _parse_codex_turn_result_payload(rejected)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="injects POSIX SIGKILL in the disposable host")
+def test_codex_runtime_exit_pins_retry_to_opened_session(tmp_path, monkeypatch):
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_KILL_ON_START", "1")
+    project = tmp_path / "project"
+    project.mkdir()
+    runtime = tmp_path / "runtime"
+
+    def invoke(request):
+        return run_codex_cli_host(request, runtime_root=runtime, project=project,
+                                  codex_bin=str(executable), sandbox="read-only", timeout_seconds=10)
+
+    with pytest.raises(BuiltInHostError) as caught:
+        invoke(_request())
+    failure = caught.value
+    assert failure.failure_kind == "transport_lost"
+    assert failure.recovery_kind == "resume_session"
+    assert failure.native_session_sha256 == hashlib.sha256(b"session-fixture-0001").hexdigest()
+    monkeypatch.delenv("FAKE_CODEX_KILL_ON_START")
+    retry = _request(session_action="resume")
+    retry["session"] = {**retry["session"], "native_session_sha256": failure.native_session_sha256}
+    assert invoke(retry)["turn_key"] == retry["turn_key"]
+    argv = json.loads(log.read_text().splitlines()[-1])
+    assert "resume" in argv and "session-fixture-0001" in argv
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private dispatch requires POSIX ownership")
+@pytest.mark.parametrize("effects_absent", [False, True])
+@pytest.mark.parametrize("failure", ["timeout", "contract"])
+def test_direct_retry_requires_effect_free_probe(tmp_path, monkeypatch, effects_absent, failure):
+    import io
+    from contextlib import redirect_stdout
+
+    from loopx.cli import main as cli_main
+    from tests.test_loopx_turn_driver import _turn_journal, _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite")
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    effect = tmp_path / "effect"
+    if failure == "contract":
+        monkeypatch.setenv("FAKE_CODEX_RESULT_FIELDS", json.dumps({
+            "result_kind": "validated_completion", "work_evidence": [],
+        }))
+        if not effects_absent:
+            monkeypatch.setenv("FAKE_CODEX_EFFECT_LOG", str(effect))
+    else:
+        monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
+    checked = tmp_path / "checked"
+    probe = f"""
+import hashlib, json, sys
+from pathlib import Path
+data = sys.stdin.buffer.read()
+assert json.loads(data)['turn_key'] == sys.argv[-1]
+Path({str(checked)!r}).touch()
+print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
+                      host_stopped=True, effects_absent={effects_absent!r})))
+"""
+    args = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--host-recovery-command-json", json.dumps([sys.executable, "-I", "-c", probe]),
+        "--validation-command-json", json.dumps([sys.executable, "-c", "exit(0)"]),
+        "--timeout-seconds", "18", "--no-global-sync", "--execute",
+    ]
+
+    def invoke(*extra, with_probe=True):
+        command = [*args, *extra]
+        if not with_probe:
+            index = command.index("--host-recovery-command-json")
+            del command[index:index + 2]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = cli_main(command)
+        return code, json.loads(output.getvalue())
+
+    code, first = invoke()
+    assert code != 0, first
+    original = _turn_journal(runtime)
+    assert original.get("host_dispatch_capture"), first.get("reason")
+    assert len(log.read_text().splitlines()) == 1
+    if failure == "contract":
+        assert original["status"] == "failed"
+        monkeypatch.delenv("FAKE_CODEX_RESULT_FIELDS")
+    else:
+        monkeypatch.delenv("FAKE_CODEX_SLEEP")
+    code, retry = invoke("--resume-turn-key", original["turn_key"], "--retry-failed-turn")
+    assert checked.exists(), retry
+    if effects_absent:
+        assert code == 0 and retry["status"] == "committed", retry.get("reason")
+        prompts = log.read_text().splitlines()
+        assert len(prompts) == 2
+        resumed = json.loads(prompts[-1])
+        assert "resume" in resumed and "session-fixture-0001" in resumed
+        assert retry["quota_slot_spend_count"] == 1
+        return
+    assert code != 0 and not retry["effects"]["quota_spent"] and not retry["effects"]["state_written"]
+    assert _turn_journal(runtime) == original
+    if failure == "contract":
+        assert effect.read_text() == "X"
+    else:
+        assert original["status"] == "in_progress"
+    assert len(log.read_text().splitlines()) == 1
+
+    if failure == "contract":
+        # A fresh scheduler pass must not bypass the refused retry, even
+        # when it no longer supplies a recovery command.
+        checked.unlink()
+        turns = runtime / "goals" / "loopx-turn-fixture" / "turns"
+        locator, = turns.glob("*.codex-dispatch")
+        for with_probe in (True, False):
+            code, fresh = invoke(with_probe=with_probe)
+            assert effect.read_text() == "X"
+            assert code != 0 and original["turn_key"] in fresh["error"], fresh
+            assert not checked.exists()
+            assert len(log.read_text().splitlines()) == 1
+            assert len(list(turns.glob("*.json"))) == 1
+            assert _turn_journal(runtime) == original
+            assert locator.read_text() == original["turn_key"].removeprefix("sha256:")
+            index = turns.parent / "runs" / "index.jsonl"
+            rows = [json.loads(line) for line in index.read_text().splitlines()] if index.exists() else []
+            assert not any(row.get("classification") == "quota_slot_spent" for row in rows)

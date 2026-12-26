@@ -62,6 +62,17 @@ class BuildWithFrontend(build_py):
             clear_built_package(self.build_lib)
             super().run()
             copy_dependencies(self.build_lib)
+            # ts_runtime also resolves package specifiers under the installed
+            # loopx directory. Avoid a top-level packages namespace.
+            root = Path(__file__).parent
+            if (root / "loopx/extensions/lark/extension.toml").is_file():
+                source = Path("packages/loopx-lark/src")
+                if not (root / source / "index.ts").is_file():
+                    raise FileNotFoundError("missing shared @loopx/lark sources")
+                target = Path(self.build_lib) / "loopx" / source
+                target.mkdir(parents=True, exist_ok=True)
+                for module in (root / source).glob("*.ts"):
+                    shutil.copyfile(module, target / module.name)
 
 
 class WheelWithFrontend(bdist_wheel):

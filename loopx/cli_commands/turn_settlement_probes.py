@@ -3,20 +3,77 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import importlib
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..control_plane.quota.settlement import (
-    QuotaSettlementReadback,
-    SettlementIdentity,
-    SettlementStepKind,
-    read_heartbeat_settlement,
-)
-from ..control_plane.todos.durable_completion import read_durable_completion_evidence
-from ..control_plane.todos.path_resolution import resolve_todo_state_path
+if TYPE_CHECKING:
+    from ..control_plane.quota.settlement import (
+        QuotaSettlementReadback,
+        SettlementIdentity,
+        SettlementStepKind,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "turn_rollout_identity_fields": ("..cli_rollout", "turn_rollout_identity_fields"),
+    "QuotaSettlementReadback": ("..control_plane.quota.settlement", "QuotaSettlementReadback"),
+    "SettlementIdentity": ("..control_plane.quota.settlement", "SettlementIdentity"),
+    "SettlementStepKind": ("..control_plane.quota.settlement", "SettlementStepKind"),
+    "read_heartbeat_settlement": ("..control_plane.quota.settlement", "read_heartbeat_settlement"),
+    "read_durable_completion_evidence": (
+        "..control_plane.todos.durable_completion",
+        "read_durable_completion_evidence",
+    ),
+    "resolve_todo_state_path": ("..control_plane.todos.path_resolution", "resolve_todo_state_path"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 EXACT_SETTLEMENT_READBACK_NOT_FOUND = (
     "exact settlement readback unexpectedly returned not-found"
 )
+
+
+def resolve_turn_settlement_identity(
+    transaction: Mapping[str, Any], *, goal_id: str, agent_id: str, selected_todo: Mapping[str, Any],
+) -> SettlementIdentity:
+    """Bind the persisted effect to this Turn, including older Turn-key receipts."""
+    plan = transaction.get("settlement_plan")
+    raw = plan.get("identity") if isinstance(plan, Mapping) else None
+    identity = raw if isinstance(raw, Mapping) else {}
+    resolved = _resolve("SettlementIdentity")(
+        goal_id=str(identity.get("goal_id") or goal_id),
+        agent_id=str(identity.get("agent_id") or agent_id),
+        todo_id=str(identity.get("todo_id") or selected_todo.get("todo_id") or ""),
+        turn_instance_id=str(
+            identity.get("turn_instance_id") or transaction.get("turn_instance_id")
+            or transaction.get("turn_key") or ""
+        ),
+        replan_obligation_id=identity.get("replan_obligation_id"),
+        request_subject=identity.get("request_subject"),
+        work_lane_obligation_id=identity.get("work_lane_obligation_id"),
+    )
+    persisted_effect_id = str(identity.get("effect_id") or "")
+    if persisted_effect_id and persisted_effect_id != resolved.effect_id:
+        raise ValueError("Turn settlement identity effect_id is inconsistent")
+    return resolved
 
 
 def require_settlement_effect_ref(
@@ -72,15 +129,11 @@ def append_turn_settlement_event(
                 else {}
             ),
         },
-        idempotency_fields=[
-            "goal_id",
-            "event_kind",
-            "agent_id",
-            *(("todo_id",) if settlement_identity.todo_id else ()),
-            "run_id",
-            *(("goal_ref",) if goal_ref is not None else ()),
-            *(("status",) if event_kind == "todo_complete" else ()),
-        ],
+        idempotency_fields=_resolve("turn_rollout_identity_fields")(
+            goal_ref=goal_ref,
+            include_todo=bool(settlement_identity.todo_id),
+            include_status=event_kind == "todo_complete",
+        ),
     )
     if event_payload.get("rollout_event_log_error"):
         raise OSError(f"failed to persist {event_kind} settlement receipt")
@@ -115,6 +168,36 @@ def finish_turn_explore_delivery(
     return refresh
 
 
+def read_original_settlement(
+    *, runtime_root: Path, registry_path: Path, goal_ref: Mapping[str, object] | None,
+    settlement_identity: SettlementIdentity,
+    confirm_spend_ref: str | None = None,
+) -> QuotaSettlementReadback:
+    readback = _resolve("read_heartbeat_settlement")(
+        runtime_root, goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
+        todo_id=settlement_identity.todo_id, turn_instance_id=settlement_identity.turn_instance_id,
+        replan_obligation_id=settlement_identity.replan_obligation_id,
+        registry_path=registry_path, goal_ref=goal_ref, confirm_spend_ref=confirm_spend_ref,
+    )
+    if readback is None:
+        raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
+    if readback.identity.failure is not None:
+        raise ValueError("original settlement identity unavailable")
+    return readback
+
+
+def quota_closeout_projection(readback: QuotaSettlementReadback) -> dict[str, object]:
+    """Transport the exact Quota owner's answer separately from the model result."""
+    identity = readback.identity.value
+    observation = (readback.writeback_run or {}).get("progress_observation")
+    return {
+        "effect_id": identity.effect_id if identity else None,
+        "replay_phase": readback.replay_phase,
+        "observation_fingerprint": observation.get("fingerprint") if isinstance(observation, Mapping) else None,
+        "progress": readback.progress,
+    }
+
+
 def build_turn_settlement_resolvers(
     *,
     goal_id: str,
@@ -126,6 +209,7 @@ def build_turn_settlement_resolvers(
     require_effect_ref: Callable[[str, SettlementStepKind], None],
     append_settlement_event: Callable[..., None],
     finish_explore_delivery: Callable[[dict[str, object]], dict[str, object]],
+    spend_confirmation_only: bool = False,
 ) -> tuple[
     Callable[[], dict[str, object] | None],
     Callable[[str], dict[str, object]],
@@ -137,13 +221,13 @@ def build_turn_settlement_resolvers(
         if not todo_id:
             return None
         try:
-            _state_project, state_file = resolve_todo_state_path(
+            _state_project, state_file = _resolve("resolve_todo_state_path")(
                 registry_path=registry_path,
                 goal_id=goal_id,
                 project=None,
                 state_file=None,
             )
-            return read_durable_completion_evidence(
+            return _resolve("read_durable_completion_evidence")(
                 state_file,
                 todo_id=todo_id,
                 registry_path=registry_path,
@@ -159,13 +243,13 @@ def build_turn_settlement_resolvers(
         todo_id = str(selected_todo.get("todo_id") or "")
         if not todo_id:
             raise ValueError("terminal completion requires one selected Todo")
-        _state_project, state_file = resolve_todo_state_path(
+        _state_project, state_file = _resolve("resolve_todo_state_path")(
             registry_path=registry_path,
             goal_id=goal_id,
             project=None,
             state_file=None,
         )
-        readback = read_durable_completion_evidence(
+        readback = _resolve("read_durable_completion_evidence")(
             state_file,
             todo_id=todo_id,
             registry_path=registry_path,
@@ -183,28 +267,17 @@ def build_turn_settlement_resolvers(
             )
         return completion
 
-    def original_settlement() -> QuotaSettlementReadback:
-        readback = read_heartbeat_settlement(
-            runtime_root,
-            goal_id=settlement_identity.goal_id,
-            agent_id=settlement_identity.agent_id,
-            todo_id=settlement_identity.todo_id,
-            turn_instance_id=settlement_identity.turn_instance_id,
-            replan_obligation_id=settlement_identity.replan_obligation_id,
-            registry_path=registry_path,
-            goal_ref=goal_ref,
+    def original_settlement(*, confirm_spend_ref: str | None = None) -> QuotaSettlementReadback:
+        return read_original_settlement(
+            runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref,
+            settlement_identity=settlement_identity, confirm_spend_ref=confirm_spend_ref,
         )
-        if readback is None:
-            raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
-        if readback.identity.failure is not None:
-            raise ValueError("original settlement identity unavailable")
-        return readback
 
     def writeback_resolver(effect_ref: str) -> dict[str, object]:
         try:
             require_effect_ref(
                 effect_ref,
-                SettlementStepKind.DURABLE_WRITEBACK,
+                _resolve("SettlementStepKind").DURABLE_WRITEBACK,
             )
             readback = original_settlement()
             run = readback.writeback_run
@@ -246,6 +319,10 @@ def build_turn_settlement_resolvers(
                 "effect_ref": effect_ref,
                 "classification": run.get("classification"),
             }
+            if run.get("delivery_outcome") == "outcome_gap":
+                committed["quota_closeout"] = quota_closeout_projection(
+                    original_settlement() if event is None else readback,
+                )
             completion = completion_readback()
             if completion is not None:
                 committed["completion"] = completion
@@ -255,8 +332,8 @@ def build_turn_settlement_resolvers(
 
     def spend_resolver(effect_ref: str) -> dict[str, object]:
         try:
-            require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
-            readback = original_settlement()
+            require_effect_ref(effect_ref, _resolve("SettlementStepKind").QUOTA_SPEND)
+            readback = original_settlement(confirm_spend_ref=effect_ref if spend_confirmation_only else None)
             run = readback.spend_run
             event = readback.spend_event
             if run is not None and run.get("effect_ref") != effect_ref:
@@ -291,7 +368,7 @@ def build_turn_settlement_resolvers(
         try:
             require_effect_ref(
                 effect_ref,
-                SettlementStepKind.TERMINAL_CLOSEOUT,
+                _resolve("SettlementStepKind").TERMINAL_CLOSEOUT,
             )
             readback = original_settlement()
             event = readback.completion_event

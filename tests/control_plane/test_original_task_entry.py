@@ -16,11 +16,11 @@ from pathlib import Path
 import pytest
 
 from test_new_goal_storage_defaults import environment as environment
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
@@ -30,7 +30,7 @@ from loopx.control_plane.goals.acceptance_oracle_io import ORACLE_HOST_PYTHON
 @pytest.fixture
 def cart_host(environment, monkeypatch):
     _, bootstrap, _, project, runtime = environment
-    bootstrap("workspace")
+    bootstrap("workspace", in_process=True)
     exercise = Path(__file__).parents[2] / "examples/bugfix-loop"
     for name in ("checks.py", "cart.py", "README.md"):
         shutil.copy2(exercise / name, project / name)
@@ -96,8 +96,10 @@ def cart_host(environment, monkeypatch):
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
     server.registry_path, server.runtime_root = registry, runtime
+    server.chat_store = store
     server.runtime_controller, server.action_store, server.action_service = controller, actions, service
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # Keep the real HTTP boundary. Shutdown waits at most one idle poll.
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.025}, daemon=True)
     thread.start()
 
     def request(path, body=None):
@@ -119,7 +121,7 @@ def cart_host(environment, monkeypatch):
         controller.close()
 
 
-def create_cart(cart_host):
+def create_cart(cart_host, *, extra_todos=()):
     _, request, controller, _, project, runtime = cart_host
     status, preview = request("/api/actions/preview", {"action_kind": "goal.create",
         "summary": "Repair the cart using its existing checks", "idempotency_key": "cart-repair-request",
@@ -128,7 +130,7 @@ def create_cart(cart_host):
             "objective": "Repair cart.py in this exercise workspace according to README.md and unchanged checks.py.",
             "completion_criteria": "The six existing checks pass without changing checks.py.",
             "agent_id": "codex", "workspace_ref": "current", "heartbeat": {"enabled": False},
-            "initial_todos": ["Repair cart.py to pass the six existing behavioral checks."]}})
+            "initial_todos": ["Repair cart.py to pass the six existing behavioral checks.", *extra_todos]}})
     assert status == 201, preview
     proposal = preview["proposal"]
     status, applied = request(f"/api/actions/{proposal['proposal_id']}/apply", {})
@@ -177,16 +179,13 @@ def test_original_http_task_reuses_requested_checker_and_session(environment, ca
         assert "effects" not in observed["task"]
     if mode == "changed-source":
         (project / "checks.py").write_text("raise SystemExit(0)\n")
-    if mode in {"valid", "failed"}:
-        # An explicit, existing owner approval is separate from check adoption
-        # and native Task selection. Default new Goals do not gain write rights.
-        approved = subprocess.run([sys.executable, "-m", "loopx.entrypoint",
-            "--registry", str(controller.registry_path), "--runtime-root", str(runtime), "--format", "json",
-            "configure-goal", "--goal-id", "cart-repair", "--write-scope", "**",
-            "--boundary-authority-scope", "**", "--boundary-authority-source", "owner-approved-exercise",
-            "--boundary-authority-decision-id", "cart-workspace", "--execute"],
-            capture_output=True, text=True, timeout=20)
-        assert approved.returncode == 0, approved.stdout + approved.stderr
+    # Check adoption and executor access are independent. Restrict the session
+    # for the observation cases. The others exercise the workspace default.
+    if mode in {"unconfirmed", "read-only"}:
+        controller.store.handoff_managed_session(
+            controller.store.load_session(sid), {"managed_permission_mode": "read_only"},
+            before_publish=lambda: None,
+        )
     (project / "execute-native").write_text(mode)
     status, accepted = request(f"/api/chat/sessions/{sid}/native-turn", {
         "agent_id": "codex", "operation_id": "original-cart-execution", "todo_id": todo})

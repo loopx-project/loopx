@@ -4,26 +4,6 @@ from __future__ import annotations
 
 from importlib import import_module
 
-from .control_plane.todos.completed_archive import (
-    ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE as ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE,
-)
-from .control_plane.todos.mutation_api import (
-    add_goal_todo as add_goal_todo,
-    update_goal_todo as update_goal_todo,
-    complete_goal_todo as complete_goal_todo,
-    supersede_goal_todo as supersede_goal_todo,
-    archive_completed_todos as archive_completed_todos,
-)
-from .control_plane.todos.list_readback import list_goal_todos as list_goal_todos
-from .control_plane.todos.active_state_editing import (
-    section_bounds as section_bounds,
-    todo_blocks as todo_blocks,
-)
-from .control_plane.todos.path_resolution import (
-    resolve_todo_state as resolve_todo_state,
-    resolve_todo_state_path as resolve_todo_state_path,
-)
-
 # Retain read and semantic compatibility imports without loading retired writers.
 _EXPORTS = {
     "add_goal_todo": "loopx.control_plane.todos.mutation_api",
@@ -87,7 +67,6 @@ _EXPORTS = {
     "goal_todo_summaries": "loopx.control_plane.todos.goal_todo_projection",
     "todo_summaries_from_fields": "loopx.control_plane.todos.goal_todo_projection",
     "parse_todo_source": "loopx.control_plane.todos.active_state_todo_parser",
-    "todo_monitor_metadata": "loopx.control_plane.todos",
     "build_open_parent_successor_advisory": "loopx.control_plane.todos.succession_warning",
     "build_successor_intents": "loopx.control_plane.todos.successor_derivation",
     "derive_successor_proposals": "loopx.control_plane.todos.successor_derivation",
@@ -115,7 +94,6 @@ _EXPORTS = {
 
 _ALIASES = {
     "completion_validation_module": "completion_validation",
-    "todo_monitor_metadata": "monitor_metadata",
     "_attach_todo_write_correctness_dry_run_packet": "attach_todo_write_correctness_dry_run_packet",
 }
 

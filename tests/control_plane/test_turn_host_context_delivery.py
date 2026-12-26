@@ -22,6 +22,7 @@ from loopx.control_plane.quota.turn_envelope import (
 from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
 from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+from loopx.control_plane.turn_driver.codex_cli import prepare_codex_cli_input, prepare_codex_controller_input
 from loopx.control_plane.turn_driver.host_candidate import _canonical_hash
 from loopx.control_plane.turn_driver import codex_context
 from loopx.entrypoint import main as entrypoint_main
@@ -252,6 +253,18 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         assert prompt_path.read_text() == prompt
     else:
         actual, _ = json.JSONDecoder().raw_decode(prompt.split("Turn request:\n", 1)[1])
+        ordinary, schema = prepare_codex_cli_input(request)
+        dispatch, controller_schema, assessment = prepare_codex_controller_input(request)
+        assert schema == controller_schema
+        assert "replan_successor_json" in schema["required"]
+        assert "validated_completion requires" not in dispatch
+        for result_prompt in (ordinary, assessment):
+            assert "validated_completion requires all selected Todo requirements met" in result_prompt
+            assert 'replan_successor_json=""' in result_prompt
+            assert "result_kind=replan_required" in result_prompt
+            assert "next_action" in result_prompt
+        for surface in (prompt, ordinary, dispatch, assessment):
+            assert "create_successor" not in surface and "settle_no_followup" not in surface
         # The current producer's own immutable capture is the transport oracle;
         # the original long task and optional context remain independent inputs.
         detail = actual["detail_ref"]["captured_decision"]
@@ -259,7 +272,24 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         assert delivered_work == plan["work_contract"]
         model_context = assert_host_task_context(actual, delivered_work)
         assert actual["source_decision_hash"] == plan["source_decision_hash"]
-        assert "Validate the complete acceptance: " + "preserve original evidence; " * 180 in json.dumps(model_context)
+        # A summary is insufficient. Use the exact reader and indexes received
+        # by the host to verify both independent sources, including the tail.
+        work = model_context["interaction_contract"]["agent_channel"]["work_context"]
+        detail_ref = actual["detail_ref"]
+        pointers = {row["source"]: row["pointer"] for row in work["source_index"]}
+        expected = "Validate the complete acceptance: " + "preserve original evidence; " * 180
+        for name, suffix in (("goal_state", "/content/text"), ("selected_todo", "/content/todo/text")):
+            pointer = pointers[name] + suffix
+            page = json.loads(subprocess.check_output(
+                [*shlex.split(detail_ref["context_read"]), "--select", pointer], cwd=project, timeout=30,
+            ))
+            assert page["ok"] and page["eof"] and page["sha256"] == detail["sha256"]
+            selection, = json.loads(page["content"])["selections"]
+            assert selection["pointer"] == pointer
+            if name == "goal_state":
+                assert selection["value"] == state.read_text() and expected in selection["value"]
+            else:
+                assert selection["value"] == "[P1] " + expected.rstrip()
         delivered_context = delivered_work["interaction_contract"].get("agent_context")
         assert delivered_context == context
         if context:
@@ -286,8 +316,6 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_bound_replan_reaches_actual_host_with_original_evidence(tmp_path, monkeypatch, provider):
-    from loopx.control_plane.turn_driver.codex_cli import prepare_codex_cli_input
-
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selected_todo_replan_fixture(project, registry)
@@ -336,6 +364,11 @@ def test_bound_replan_reaches_actual_host_with_original_evidence(tmp_path, monke
                "--dsh-home", str(tmp_path / "host-home"), "--dsh-runner", str(runner)]
     request = build_loopx_turn_host_request(plan)
     codex_prompt, _ = prepare_codex_cli_input(request)
+    dispatch, _, assessment = prepare_codex_controller_input(request)
+    assert "Read detail_ref.replan_action_packet.review" in dispatch
+    for surface in (codex_prompt, assessment):
+        assert "create_successor" in surface and "settle_no_followup" in surface
+        assert "including acceptance_summary" in surface
     assert "Read detail_ref.replan_action_packet.review" in codex_prompt
     assert "before reading detail_ref.replan_action_packet.writeback" in codex_prompt
     before = {p: p.read_bytes() for p in runtime.rglob("*") if p.is_file()}
@@ -381,6 +414,7 @@ def test_bound_replan_reaches_actual_host_with_original_evidence(tmp_path, monke
     assert goal_source["text"].encode() == goal_bytes and stop in goal_source["text"]
     assert not any(row["source"] == "goal_state" for row in delivered["required_reads"])
     assert "Read detail_ref.replan_action_packet.review" in prompt
+    assert "create_successor" in prompt and "settle_no_followup" in prompt
     assert "before reading detail_ref.replan_action_packet.writeback" in prompt
     assert "Never re-enter quota admission" in prompt
     assert "Do not execute writeback commands" in prompt

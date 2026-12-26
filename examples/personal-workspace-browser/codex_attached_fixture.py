@@ -17,7 +17,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from loopx.chat_server import ChatRequestHandler, default_chat_assets_dir
+from loopx.chat.server import ChatRequestHandler, default_chat_assets_dir
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from codex_attached_peer import (

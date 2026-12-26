@@ -1,4 +1,5 @@
 """Real receipt/store journeys: a Turn agenda does not complete or replay work."""
+import hashlib
 import json
 import os
 import shlex
@@ -25,6 +26,7 @@ from loopx.control_plane.collaboration.turn_context_observation import (
     read_delegation_turn_context,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
+from tests.control_plane.test_quota_settlement_cli import _module_sqlite_runtime  # noqa: F401
 
 
 @pytest.fixture
@@ -89,18 +91,27 @@ def test_bound_turn_keeps_the_inbox_reader_after_a_lost_observation(flow, monkey
 
 def test_bounded_inbox_deferral_preserves_required_read_without_blocking_turn(flow):
     root, registry, _, create = flow
-    for _ in range(21):
+    for _ in range(20):
         create()
 
     registration = turn_start_hook(
         root, registry, "research", "worker",
         model_read=True, turn_instance_id="large-inbox-turn",
     )
+    before = dispatch_turn_start_hooks([registration])
+    assert before["results"][0]["status"] == "observed"
+    cue = before["contexts"][0]["content"]["unfinished_delegations"]["incoming_attention"]
+    assert cue["count"] == 20 and len(cue["items"]) == 4
+    create()
     dispatch = dispatch_turn_start_hooks([registration])
     result, = dispatch["results"]
     assert result["status"] == "deferred" and result["observation_count"] == 0
     required_read, = dispatch["required_reads"]
     assert required_read["ordering"] == "before_work"
+    assert "deferred" in required_read["reason"].lower()
+    assert "deferred" not in before["required_reads"][0]["reason"].lower()
+    assert required_read["command"] == before["required_reads"][0]["command"]
+    assert not dispatch.get("contexts")
     assert shlex.split(required_read["command"])[-2:] == ["--turn-instance-id", "large-inbox-turn"]
 
     projected = effect_runtime_result("work_item.context.project", {
@@ -172,13 +183,11 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
     tmp_path, monkeypatch, provider, location, claim_via_hook,
 ):
     from loopx.control_plane.turn_driver.codex_context import codex_context_directory, codex_context_hook
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _initialize_fixture_authority, _run_cli, _write_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     session = "83c54a45-d582-4637-8aa3-e4ff63cb8d27"
     monkeypatch.setenv("CODEX_THREAD_ID", session)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -353,12 +362,16 @@ raise SystemExit(main())
     else:
         assert inbox_turn_id == TURN_ID
 
-    def inbox_items(*extra, cwd=workspace, argv=inbox_argv):
+    def inbox_view(*extra, cwd=workspace, argv=inbox_argv):
         markdown = run_generated(shlex.join([*argv, *extra]), cwd=cwd)
         delivery = json.loads(markdown.split("```json\n", 1)[1].split("\n```", 1)[0])
         if delivery.get("read_complete") is False:
             delivery = json.loads(read_capture(delivery["command"], cwd=cwd))
-        return delivery.get("peer_returns", {}).get("items", [])
+        return delivery
+
+    def inbox_items(*extra, **options):
+        view = inbox_view(*extra, **options)
+        return [item for page in view.get("pages", [view]) for item in page.get("peer_returns", {}).get("items", [])]
 
     def inbox(*extra, cwd=workspace, request_id=rid, argv=inbox_argv):
         return next(row for row in inbox_items(*extra, cwd=cwd, argv=argv) if row["request_id"] == request_id)
@@ -415,6 +428,25 @@ raise SystemExit(main())
         receipt = read_generated(shlex.join(ack))
         assert receipt["status"] == "consumed" and receipt.get("replay", False) is replay, receipt
     assert not any(row["request_id"] == rid for row in inbox_items())
+
+    # The native Markdown opening must preserve a result whose delivery
+    # still needs verification, even after consuming an unrelated peer reply.
+    from loopx.chat.store import ChatSessionStore
+
+    store = ChatSessionStore(runtime)
+    parent = store.create_session(goal_id="loopx-manager", agent_id="codex",
+        adapter_kind="codex_app_server", upstream_thread_id="original", channel_id="manager")
+    message, _ = store.create_turn(parent["session_id"], client_turn_id="a", message="Check source.", origin="web")
+    pending = deliver(runtime, registry, session=parent, turn=message, source_store=store,
+        request={"goal_id": GOAL_ID, "agent_id": AGENT_ID, "brief": brief})["request_id"]
+    acknowledge(runtime, GOAL_ID, AGENT_ID, pending, "adopt", "Review source", registry=registry)
+    report(runtime, GOAL_ID, AGENT_ID, pending, "conclusion", "Checked result.", registry=registry)
+    path = _root(runtime) / "replies" / pending / "conclusion.delivery.json"
+    path.write_text(json.dumps({"status": "verification_required", "error": "provider_delivery_unverified"}))
+    view = inbox_view()
+    item, = [row for page in view.get("pages", [view]) for row in page["items"] if row["request_id"] == pending]
+    assert item["inbox_state"] == "settled"
+    assert [reply["status"] for reply in item["return_replies"]] == ["verification_required"]
 
     lease("release", *owner, "--expected-version", str(renewed["version"]))
     second = deliver_review("fixture-review-after-release")
@@ -648,7 +680,6 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     from loopx.control_plane.turn_driver.decision_capture import (
         read_context_read_reference,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_context_first_read import read_selection
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
@@ -661,7 +692,6 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         _write_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     if reader_output_bytes == 64_000:
         monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", str(reader_output_bytes))
@@ -890,7 +920,6 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
 ):
     from control_plane.canonical_authority_fixture import (
         initialize_canonical_authority,
-        isolate_sqlite_runtime,
     )
 
     from loopx.control_plane.coordination.runtime_shadow import (
@@ -901,8 +930,6 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
     from loopx.control_plane.todos.goal_todo_projection import (
         retained_todo_summary_fields,
     )
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     # A module launched from the checkout can mask a stale inherited package.
     # Exercise the installed console from the fixture project instead.
     stale_package = tmp_path / "stale-release" / "loopx"
@@ -1118,3 +1145,44 @@ def test_real_overflow_keeps_total_and_full_read_route(flow):
     assert result["omitted_count"] == 6
     assert result["scan_complete"] is True
     assert "manager-inbox read" in result["read_command"]
+
+
+@pytest.mark.parametrize("variant", ["identical", "revised", "missing", "other_parent"])
+def test_inbox_shares_only_exact_sibling_context_on_its_own_page(tmp_path, variant):
+    from loopx.cli_commands.manager_inbox import _read_markdown
+    from loopx.cli_commands.quota_capture import read_context_capture
+    from argparse import Namespace
+
+    parent = {"request_id": "root", "message": "Keep all constraints. " * 600 + "Stop before publishing.",
+              "brief": {"revision": 1}}
+    first = {"request_id": "one", "parent_request_id": "parent", "inherited_context": parent, "message": "Check A"}
+    second = {**first, "request_id": "two", "message": "Check B", "request_revision": 2}
+    if variant == "revised":
+        second["inherited_context"] = {**parent, "brief": {"revision": True}}
+    elif variant == "missing":
+        del second["inherited_context"]
+    elif variant == "other_parent":
+        second["parent_request_id"] = "another"
+    source = {"ok": True, "items": [first, second], "has_more": True, "next_cursor": "next"}
+    expected = json.dumps(source, sort_keys=True)
+    raw, ok = _read_markdown(source, runtime_root=tmp_path)
+    assert ok and json.dumps(source, sort_keys=True) == expected
+    opening = json.loads(raw.split("\n```json\n", 1)[1].removesuffix("\n```"))
+    assert opening["read_complete"] is False
+    command, content = opening["command"], bytearray()
+    while command:
+        args = shlex.split(command)
+        page = read_context_capture(Namespace(format="json", reference_file=args[args.index("--reference-file") + 1],
+            offset=int(args[args.index("--offset") + 1]), page_bytes=4096, max_page_output_bytes=5000))
+        assert page["ok"] and page["offset"] == len(content)
+        content.extend(page["content"].encode())
+        command = page.get("next_command")
+    assert page["eof"] and hashlib.sha256(content).hexdigest() == opening["sha256"]
+    view = json.loads(content)
+    common = view.pop("shared_item_guidance", {})
+    assert ("inherited_context" in common) is (variant == "identical")
+    if variant == "identical":
+        assert all("inherited_context" not in row for row in view["items"])
+        assert len(content) < len(expected.encode()) - 12000
+    view["items"] = [{**common, **row} for row in view["items"]]
+    assert json.dumps(view, sort_keys=True) == expected

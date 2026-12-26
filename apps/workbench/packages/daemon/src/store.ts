@@ -175,6 +175,10 @@ export interface ScheduleRecord {
   runCount?: number;
   /** When a scheduled fire last went out, for de-duplicating ticks in one minute. */
   lastFiredAt: string | null;
+  /** Exclusive start of the unaccounted enabled interval. Null for paused or pre-upgrade schedules. */
+  recoveryFrom?: string | null;
+  /** The one missed receipt still eligible for catch-up under this configuration. */
+  pendingCatchUpId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -322,6 +326,8 @@ interface ScheduleRow {
   max_runs: number | null;
   run_count: number;
   last_fired_at: string | null;
+  recovery_from: string | null;
+  pending_catch_up_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -356,6 +362,8 @@ const toSchedule = (r: ScheduleRow): ScheduleRecord => ({
   maxRuns: r.max_runs ?? null,
   runCount: r.run_count ?? 0,
   lastFiredAt: r.last_fired_at,
+  recoveryFrom: r.recovery_from,
+  pendingCatchUpId: r.pending_catch_up_id,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -567,6 +575,13 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS queued_user_text (
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        work_mode TEXT NOT NULL CHECK (work_mode IN ('execute', 'plan')),
+        PRIMARY KEY (thread_id, id)
+      );
       CREATE TABLE IF NOT EXISTS events (
         thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
         seq INTEGER NOT NULL,
@@ -756,6 +771,9 @@ export class Store {
       if (!schedCols.some(c => c.name === 'end_at')) this.db.exec('ALTER TABLE schedules ADD COLUMN end_at TEXT');
       if (!schedCols.some(c => c.name === 'max_runs')) this.db.exec('ALTER TABLE schedules ADD COLUMN max_runs INTEGER');
       if (!schedCols.some(c => c.name === 'run_count')) this.db.exec('ALTER TABLE schedules ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0');
+      // Older rows have no reliable enable time. Let the first startup establish it without replay.
+      if (!schedCols.some(c => c.name === 'recovery_from')) this.db.exec('ALTER TABLE schedules ADD COLUMN recovery_from TEXT');
+      if (!schedCols.some(c => c.name === 'pending_catch_up_id')) this.db.exec('ALTER TABLE schedules ADD COLUMN pending_catch_up_id TEXT');
     });
     this.migrateLegacyHandovers();
     // What was said in each turn, whole: the user's words and the agent's. An answer is stored as
@@ -773,6 +791,7 @@ export class Store {
     `);
     if (!indexed) this.indexText();
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_turn_text_ts ON turn_text(ts)');
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_turn_text_assistant ON turn_text(thread_id, ts) WHERE role = 'assistant'");
     this.telemetry = new Telemetry(this.db);
     this.activity = new Activity(this.db);
     this.mcpEntries = new McpRegistry(this.db);
@@ -1244,6 +1263,59 @@ export class Store {
     this.db.prepare('DELETE FROM threads WHERE id = ?').run(id);
   }
 
+  saveQueuedUserText(threadId: string, id: string, text: string, workMode: 'execute' | 'plan'): void {
+    this.db.prepare('INSERT INTO queued_user_text (thread_id, id, text, work_mode) VALUES (?, ?, ?, ?)')
+      .run(threadId, id, text, workMode);
+  }
+
+  listQueuedUserText() {
+    return this.db.prepare(`SELECT thread_id AS threadId, id, text, work_mode AS workMode
+      FROM queued_user_text ORDER BY rowid`).all() as Array<{
+        threadId: string; id: string; text: string; workMode: 'execute' | 'plan';
+      }>;
+  }
+
+  removeQueuedUserText(threadId: string, id: string): void {
+    this.db.prepare('DELETE FROM queued_user_text WHERE thread_id = ? AND id = ?').run(threadId, id);
+  }
+
+  /** True when the host acceptance receipt for a durable queued prompt is already in the log. */
+  hasSteeredQueuedUserText(threadId: string, id: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM events
+      WHERE thread_id = ? AND type = 'turn.steered' AND json_extract(data, '$.queuedId') = ? LIMIT 1`)
+      .get(threadId, id));
+  }
+
+  moveQueuedUserText(fromThreadId: string, toThreadId: string, id: string): void {
+    this.db.prepare('UPDATE queued_user_text SET thread_id = ? WHERE thread_id = ? AND id = ?').run(toThreadId, fromThreadId, id);
+  }
+
+  reorderQueuedUserText(threadId: string, orderedIds: readonly string[]): void {
+    if (!orderedIds.length) return;
+    this.transaction(() => {
+      const rows = this.db.prepare(
+        'SELECT id, text, work_mode AS workMode FROM queued_user_text WHERE thread_id = ? ORDER BY rowid',
+      ).all(threadId) as Array<{ id: string; text: string; workMode: 'execute' | 'plan' }>;
+      if (rows.length < 2) return;
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const seen = new Set<string>();
+      const next: typeof rows = [];
+      for (const id of orderedIds) {
+        const row = byId.get(id);
+        if (row && !seen.has(id)) {
+          seen.add(id);
+          next.push(row);
+        }
+      }
+      for (const row of rows) {
+        if (!seen.has(row.id)) next.push(row);
+      }
+      this.db.prepare('DELETE FROM queued_user_text WHERE thread_id = ?').run(threadId);
+      const insert = this.db.prepare('INSERT INTO queued_user_text (thread_id, id, text, work_mode) VALUES (?, ?, ?, ?)');
+      for (const row of next) insert.run(threadId, row.id, row.text, row.workMode);
+    });
+  }
+
   /** Active threads by default; pass `archived: true` for the archive instead. */
   listThreads(opts: { archived?: boolean } = {}): ThreadRecord[] {
     const where = opts.archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
@@ -1282,11 +1354,13 @@ export class Store {
      * `touch` moves the thread to the top of "recent". Only conversation activity should do that;
      * renaming, pinning, filing or changing a setting must not reorder the list.
      */
-    opts: { touch?: boolean } = {},
+    opts: { touch?: boolean; activityAt?: string | null } = {},
   ): void {
     const current = this.getThread(id);
     if (!current) return;
-    const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
+    const at = Date.parse(opts.activityAt ?? '');
+    const updatedAt = opts.touch ? new Date().toISOString() : Number.isFinite(at) ? new Date(at).toISOString() : current.updatedAt;
+    const next = { ...current, ...patch, updatedAt };
     // Promoting a migrated legacy handoff out of its topic drawer durably detaches the legacy link so
     // future migration versions can never re-nest it, while forked_from preserves ancestor lineage.
     const nextHandover = 'forkGroup' in patch && patch.forkGroup === null && current.handover && !current.handover.detached
@@ -1383,6 +1457,12 @@ export class Store {
       '\n\n<loopx-context kind="personal-router">\n',
       '\n\n<loochat-personal-router>\n',
     );
+  }
+
+  /** A legacy import can have thousands of turns, all attributable to its host. */
+  hasLocalTurn(threadId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
+      AND coalesce(json_extract(data, '$.imported'), 0) <> 1 LIMIT 1`).get(threadId);
   }
 
   isReviewThread(threadId: string): boolean {
@@ -1695,6 +1775,11 @@ export class Store {
     return rows.map((r) => r.thread_id);
   }
 
+  threadTodoIds(threadId: string): string[] {
+    const rows = this.db.prepare('SELECT todo_id FROM todo_threads WHERE thread_id = ? ORDER BY linked_at DESC, rowid DESC').all(threadId) as Array<{ todo_id: string }>;
+    return rows.map((r) => r.todo_id);
+  }
+
   linkTodoThread(todoId: string, threadId: string): void {
     this.db.prepare('INSERT INTO todo_threads (todo_id, thread_id, linked_at) VALUES (?, ?, ?) ON CONFLICT(todo_id, thread_id) DO UPDATE SET linked_at = excluded.linked_at').run(todoId, threadId, new Date().toISOString());
   }
@@ -1948,11 +2033,19 @@ export class Store {
   }
 
   /** The events of one turn, oldest first. Callers with the authoritative start can seek to it. */
-  listTurnEvents(threadId: string, turnId: string, startSeq = -Infinity): StoredEvent[] {
+  listTurnEvents(threadId: string, turnId: string, startSeq = -Infinity, endSeq = Infinity, limit = -1): StoredEvent[] {
     const rows = this.db
-      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? ORDER BY seq ASC')
-      .all(threadId, turnId, startSeq) as unknown as EventRow[];
+      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?')
+      .all(threadId, turnId, startSeq, endSeq, limit) as unknown as EventRow[];
     return rows.map(toEvent);
+  }
+
+  /** Read the end of one turn without loading its messages or tool output. */
+  turnEndEvent(threadId: string, turnId: string): StoredEvent | null {
+    const row = this.db.prepare(
+      "SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND type IN ('turn.done', 'turn.error') ORDER BY seq DESC LIMIT 1",
+    ).get(threadId, turnId) as unknown as EventRow | undefined;
+    return row ? toEvent(row) : null;
   }
 
   latestStartedTurn(threadId: string): { turnId: string; seq: number } | null {
@@ -2113,12 +2206,11 @@ export class Store {
     return rows.map(toEvent);
   }
 
-  /**
-   * The id of the thread's last turn when it never ended (no turn.done or turn.error), else null.
-   */
-  openTurn(threadId: string): string | null {
+  /** Check only the latest matching start. A settled turn must not expose an older orphan. */
+  openTurn(threadId: string, opts?: { skipControls?: boolean }): string | null {
+    const filter = opts?.skipControls ? "AND json_type(data, '$.control') IS NOT 'true'" : '';
     const last = this.db
-      .prepare("SELECT seq, turn_id FROM events WHERE thread_id = ? AND type = 'turn.started' ORDER BY seq DESC LIMIT 1")
+      .prepare(`SELECT seq, turn_id FROM events WHERE thread_id = ? AND type = 'turn.started' ${filter} ORDER BY seq DESC LIMIT 1`)
       .get(threadId) as { seq: number; turn_id: string | null } | undefined;
     if (!last?.turn_id) return null;
     const ended = this.db
@@ -2133,6 +2225,15 @@ export class Store {
     return (this.db.prepare('SELECT * FROM schedules ORDER BY created_at ASC').all() as unknown as ScheduleRow[]).map(toSchedule);
   }
 
+  hasBoundSchedule(threadId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM schedules WHERE mode = 'same' AND thread_id = ? LIMIT 1").get(threadId);
+  }
+
+  enabledBoundSchedules(threadId: string): ScheduleRecord[] {
+    const rows = this.db.prepare("SELECT * FROM schedules WHERE mode = 'same' AND thread_id = ? AND enabled = 1").all(threadId);
+    return (rows as unknown as ScheduleRow[]).map(toSchedule);
+  }
+
   getSchedule(id: string): ScheduleRecord | null {
     const row = this.db.prepare('SELECT * FROM schedules WHERE id = ?').get(id) as ScheduleRow | undefined;
     return row ? toSchedule(row) : null;
@@ -2141,9 +2242,9 @@ export class Store {
   createSchedule(s: ScheduleRecord): ScheduleRecord {
     this.db
       .prepare(
-        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count, recovery_from, pending_catch_up_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0);
+      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0, s.recoveryFrom ?? null, s.enabled && s.catchUp ? s.pendingCatchUpId ?? null : null);
     return this.getSchedule(s.id)!;
   }
 
@@ -2151,9 +2252,10 @@ export class Store {
     const current = this.getSchedule(id);
     if (!current) return null;
     const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    const recoveryFrom = next.enabled ? next.recoveryFrom ?? null : null;
     this.db
-      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ? WHERE id = ?')
-      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, id);
+      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ?, recovery_from = ?, pending_catch_up_id = ? WHERE id = ?')
+      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, recoveryFrom, next.enabled && next.catchUp ? next.pendingCatchUpId ?? null : null, id);
     return this.getSchedule(id);
   }
 
@@ -2242,6 +2344,7 @@ export class Store {
 
   findScheduleRunByTurn(turnId: string): ScheduleRunRecord | null {
     const row = this.db.prepare('SELECT * FROM schedule_runs WHERE turn_id = ? LIMIT 1').get(turnId) as ScheduleRunRow | undefined;
-    return row ? toScheduleRun(row) : null;
+    // Completion needs the original thread policy, but schedule history need not expose it.
+    return row ? { ...toScheduleRun(row), newThread: row.new_thread === 1 } : null;
   }
 }

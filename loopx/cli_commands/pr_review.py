@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -14,6 +15,7 @@ from ..capabilities.pr_review_queue import (
     build_pull_request_review_queue_observation,
     normalize_fresh_audit_exact_heads,
     resolve_private_verify_tree_mount,
+    run_private_verify_tree_for_review,
 )
 from ..capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
@@ -28,9 +30,13 @@ from ..capabilities.pr_review_queue.readiness_observation import (
 )
 from ..capabilities.pr_review_queue.core import repositories_match_scope
 from ..capabilities.pr_review_queue.github_source import (
-    GitHubPullRequestHeadMismatchError,
-    GitHubPullRequestNotFoundError,
     scan_github_pull_request_targets,
+)
+from ..capabilities.pr_review_queue.multirepo_scan import (
+    _IncompleteMultiRepoReadinessError,
+    _IncompleteMultiRepoTargetScanError,
+    resolve_multirepo_readiness_target,
+    scan_multirepo_pull_requests,
 )
 from ..file_lock import exclusive_file_lock
 from ..codex_app_thread_activity import current_codex_execution_identity
@@ -61,22 +67,6 @@ PrintPayload = Callable[
 ]
 FormatSelector = Callable[..., str]
 CHECKPOINT_SCHEMA_VERSION = "pull_request_review_monitor_checkpoint_v0"
-
-
-class _IncompleteMultiRepoTargetScanError(RuntimeError):
-    """Fail-closed error carrying partial multi-repo exact-target scan completeness."""
-
-    def __init__(self, message: str, *, source_scan: dict[str, Any]) -> None:
-        super().__init__(message)
-        self.source_scan = source_scan
-
-
-class _IncompleteMultiRepoReadinessError(RuntimeError):
-    """Fail-closed error carrying failed repositories for multi-repo merge readiness."""
-
-    def __init__(self, message: str, *, failed_repositories: Sequence[str]) -> None:
-        super().__init__(message)
-        self.failed_repositories = list(failed_repositories)
 
 
 def _file_digest(path: Path) -> str | None:
@@ -182,6 +172,29 @@ def register_pr_review_command(
     parser.add_argument("--review-order", choices=("forward", "reverse"), help="Override this call's configured review direction. Reverse inverts the complete actionable forward queue (within each repository priority tier when multiple repositories are configured).")
     parser.add_argument("--agent-id", help="Registered Goal Agent whose capability direction is used; a bound Codex App thread is resolved automatically.")
     parser.add_argument(
+        "--reviewer-model-family",
+        choices=("gpt", "gemini", "claude", "deepseek", "qwen"),
+        default=None,
+        help="Explicit invoking reviewer model family for cross-model coverage and lane routing.",
+    )
+    parser.add_argument(
+        "--risk-lane",
+        choices=("fast_lane", "slow_lane", "all"),
+        default=None,
+        help="Filter PR review queue to optimistic fast_lane or redline slow_lane items.",
+    )
+    parser.add_argument(
+        "--anti-entropy-review",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override persistent pull_request_review.anti_entropy_review for this run: "
+            "attach (--anti-entropy-review) or omit (--no-anti-entropy-review) the 4 "
+            "anti-entropy semantic review checklist items on slow_lane items as advisory "
+            "risk_notes. Default off when unconfigured; fast_lane stays unchanged."
+        ),
+    )
+    parser.add_argument(
         "--since",
         help="Only include PRs active since this ISO timestamp or YYYY-MM-DD date.",
     )
@@ -245,6 +258,69 @@ def register_pr_review_command(
             "monitor can advance to the next unhandled PR. Repeatable."
         ),
     )
+    parser.add_argument(
+        "--run-private-verify-tree",
+        metavar="NUMBER@HEAD_OID",
+        help=(
+            "Run one applicable machine-configured private VerifyTree pack in isolation "
+            "against --core-repo (default: cwd) and emit a public-safe receipt bound to NUMBER@HEAD_OID."
+        ),
+    )
+    parser.add_argument(
+        "--verify-tree-pack",
+        help="Optional mounted private VerifyTree pack_id for --run-private-verify-tree.",
+    )
+    parser.add_argument(
+        "--verify-tree-suite",
+        help="Optional suite filter for --run-private-verify-tree.",
+    )
+    parser.add_argument(
+        "--verify-tree-preflight-only",
+        action="store_true",
+        help="Inspect mount and exact-head binding without executing private VerifyTree suites (cannot pass).",
+    )
+    parser.add_argument(
+        "--core-repo",
+        help="Core repository checkout path matching NUMBER@HEAD_OID for --run-private-verify-tree (default: cwd).",
+    )
+
+
+def resolve_pr_review_runtime_root(
+    args: argparse.Namespace,
+    registry_path: Path,
+) -> Path | None:
+    """Resolve runtime root for pr-review, honoring machine VerifyTree config without requiring a registry."""
+    from ..paths import effective_runtime_root
+
+    if registry_path.exists():
+        return effective_runtime_root(registry_path, getattr(args, "runtime_root", None))
+    raw_runtime = getattr(args, "runtime_root", None)
+    if raw_runtime:
+        return Path(raw_runtime).expanduser()
+    if getattr(args, "fixture", None):
+        return None
+    env_root = os.environ.get("LOOPX_RUNTIME_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    home_root = Path.home() / ".loopx"
+    if (home_root / "machine" / "configuration.json").is_file():
+        return home_root
+    return None
+
+
+def _resolve_pr_review_repo_root(
+    *,
+    goal: dict[str, Any] | None,
+    registry_path: Path | None,
+) -> Path | None:
+    if isinstance(goal, dict) and goal.get("repo"):
+        candidate = Path(str(goal["repo"])).expanduser()
+        if not candidate.is_absolute() and registry_path is not None:
+            candidate = registry_path.parent.parent / candidate
+        if candidate.is_dir():
+            return candidate
+    cwd = Path.cwd()
+    return cwd if cwd.is_dir() else None
 
 
 def _resolve_pr_review_state_filter(
@@ -335,6 +411,41 @@ def handle_pr_review_command(
                 )
             print_payload(payload, output_format(args), lambda value: json.dumps(value, indent=2))
             return 1 if payload["status"] == "hold" else 0
+        if getattr(args, "run_private_verify_tree", None):
+            if any((
+                args.check_result, args.packet, args.check_merge_readiness, args.fixture,
+                args.autonomous_observation, args.observation_state_file,
+                args.previous_observation_json, args.handled_exact_head,
+                args.projected_exact_head, args.since, args.fresh_audit_exact_head,
+                target_exact_heads,
+            )):
+                raise ValueError(
+                    "--run-private-verify-tree cannot be combined with scan, fixture, result, or readiness options"
+                )
+            repository = args.repo or (
+                configured_repositories[0]
+                if goal_id and len(configured_repositories) == 1
+                else resolve_current_github_repository()
+            )
+            if not repository:
+                raise ValueError("--run-private-verify-tree requires a GitHub repository")
+            core_repo_arg = getattr(args, "core_repo", None)
+            core_repo_root = (
+                Path(core_repo_arg).expanduser().resolve()
+                if core_repo_arg
+                else (_resolve_pr_review_repo_root(goal=goal, registry_path=registry_path) or Path.cwd()).resolve()
+            )
+            payload = run_private_verify_tree_for_review(
+                runtime_root=runtime_root,
+                core_repo_root=core_repo_root,
+                target_repository=repository,
+                target_exact_head=args.run_private_verify_tree,
+                pack_id=getattr(args, "verify_tree_pack", None),
+                suite=getattr(args, "verify_tree_suite", None),
+                preflight_only=bool(getattr(args, "verify_tree_preflight_only", False)),
+            )
+            print_payload(payload, output_format(args), lambda value: json.dumps(value, indent=2))
+            return 0 if payload.get("ok") else 1
         if goal_id:
             if runtime_root is None:
                 raise ValueError("--goal-id requires an available runtime root")
@@ -442,57 +553,13 @@ def handle_pr_review_command(
                             **ci_options,
                         )
                     else:
-                        expected_head = expected_exact_head.split("@", 1)[1]
-                        matched_repo: str | None = None
-                        matched_pr: dict[str, Any] | None = None
-                        failed_repos: list[str] = []
-                        for candidate_repo in configured_repositories:
-                            try:
-                                candidate_pr = fetch_github_pull_request(
-                                    repo=candidate_repo,
-                                    number=number,
-                                    load_base_profile=True,
-                                    expected_head_oid=expected_head,
-                                    **ci_options,
-                                )
-                            except GitHubPullRequestNotFoundError:
-                                continue
-                            except Exception:
-                                failed_repos.append(candidate_repo)
-                                continue
-                            actual_head = str(candidate_pr.get("headRefOid") or "").strip().lower()
-                            if not actual_head:
-                                failed_repos.append(candidate_repo)
-                                continue
-                            if actual_head == expected_head:
-                                if matched_repo is not None:
-                                    raise ValueError(
-                                        f"merge readiness target {expected_exact_head} matched multiple configured repositories "
-                                        f"({matched_repo}, {candidate_repo}); pass --repo OWNER/REPO explicitly"
-                                    )
-                                matched_repo = candidate_repo
-                                matched_pr = candidate_pr
-                        if failed_repos:
-                            failed_summary = ", ".join(failed_repos)
-                            matched_hint = (
-                                f" (matched in {matched_repo}, but uniqueness across all configured repositories is unverified)"
-                                if matched_repo is not None
-                                else ""
-                            )
-                            raise _IncompleteMultiRepoReadinessError(
-                                (
-                                    f"merge readiness target {expected_exact_head} could not be resolved across all configured repositories "
-                                    f"because repository read failed for {failed_summary}{matched_hint}; "
-                                    "retry or pass --repo OWNER/REPO explicitly"
-                                ),
-                                failed_repositories=failed_repos,
-                            )
-                        if matched_repo is None or matched_pr is None:
-                            raise ValueError(
-                                f"merge readiness target {expected_exact_head} was not found in configured repositories"
-                            )
-                        repository = matched_repo
-                        pull_request = matched_pr
+                        repository, pull_request = resolve_multirepo_readiness_target(
+                            configured_repositories=configured_repositories,
+                            expected_exact_head=expected_exact_head,
+                            number=number,
+                            ci_options=ci_options,
+                            fetch_github_pull_request=fetch_github_pull_request,
+                        )
                 else:
                     repository = repository or resolve_current_github_repository()
                     if not repository:
@@ -609,7 +676,15 @@ def handle_pr_review_command(
         source = "github_cli"
         reviewer_login = None
         reviewer_model_family = None
-        mount_status = resolve_private_verify_tree_mount(goal=goal)
+        mount_status = resolve_private_verify_tree_mount(
+            goal=goal,
+            runtime_root=runtime_root,
+            repo_root=(
+                None
+                if args.fixture and not goal
+                else _resolve_pr_review_repo_root(goal=goal, registry_path=registry_path)
+            ),
+        )
         if args.fixture:
             repository_from_fixture, pull_requests, reviewer_login = load_pr_fixture(
                 Path(args.fixture).expanduser()
@@ -637,7 +712,10 @@ def handle_pr_review_command(
             else:
                 repository = repository or resolve_current_github_repository()
             reviewer_login = resolve_current_github_login()
-            if goal_id and review_agent_id and reviewer_login:
+            explicit_family = getattr(args, "reviewer_model_family", None)
+            if explicit_family:
+                reviewer_model_family = explicit_family
+            elif goal_id and review_agent_id and reviewer_login:
                 execution = current_codex_execution_identity()
                 reviewer_model_family = current_review_model_family(execution)
             scan_options = (
@@ -651,182 +729,16 @@ def handle_pr_review_command(
                     "autonomous author-owned scheduling"
                 )
             if active_repositories:
-                if target_exact_heads:
-                    requested_targets = sorted(
-                        normalize_fresh_audit_exact_heads(target_exact_heads),
-                        key=lambda item: (int(item.split("@", 1)[0]), item),
-                    )
-                    combined_prs: list[dict[str, Any]] = []
-                    combined_states: list[dict[str, Any]] = []
-                    failed_read_repos: list[str] = []
-                    for target in requested_targets:
-                        matched_rows: list[dict[str, Any]] = []
-                        target_failed_repos: list[str] = []
-                        head_mismatches: list[GitHubPullRequestHeadMismatchError] = []
-                        for repo_slug in active_repositories:
-                            try:
-                                repo_scan = scan_github_pull_request_targets(
-                                    repository=repo_slug,
-                                    exact_heads=[target],
-                                    **scan_options,
-                                )
-                            except GitHubPullRequestNotFoundError:
-                                continue
-                            except GitHubPullRequestHeadMismatchError as mismatch:
-                                head_mismatches.append(mismatch)
-                                continue
-                            except Exception:
-                                target_failed_repos.append(repo_slug)
-                                if repo_slug not in failed_read_repos:
-                                    failed_read_repos.append(repo_slug)
-                                combined_states.append(
-                                    {
-                                        "state": "exact_targets",
-                                        "repository": repo_slug,
-                                        "target_exact_head": target,
-                                        "fetch_limit": 1,
-                                        "fetched_count": 0,
-                                        "included_after_window": 0,
-                                        "detail_read_failures": 1,
-                                        "source_saturated": False,
-                                        "source_read_valid": False,
-                                    }
-                                )
-                                continue
-                            repo_states = [
-                                dict(state_row) | {"repository": repo_slug}
-                                for state_row in (repo_scan.get("states") or [])
-                                if isinstance(state_row, dict)
-                            ]
-                            repo_detail_failures = sum(
-                                int(state_row.get("detail_read_failures") or 0)
-                                for state_row in repo_states
-                            )
-                            repo_invalid = (
-                                repo_scan.get("complete") is not True
-                                or repo_detail_failures > 0
-                                or any(
-                                    state_row.get("source_read_valid") is False
-                                    for state_row in repo_states
-                                )
-                            )
-                            if repo_invalid:
-                                target_failed_repos.append(repo_slug)
-                                if repo_slug not in failed_read_repos:
-                                    failed_read_repos.append(repo_slug)
-                                if repo_states:
-                                    combined_states.extend(repo_states)
-                                else:
-                                    combined_states.append(
-                                        {
-                                            "state": "exact_targets",
-                                            "repository": repo_slug,
-                                            "target_exact_head": target,
-                                            "fetch_limit": 1,
-                                            "fetched_count": 0,
-                                            "included_after_window": 0,
-                                            "detail_read_failures": max(1, repo_detail_failures),
-                                            "source_saturated": False,
-                                            "source_read_valid": False,
-                                        }
-                                    )
-                                continue
-                            combined_states.extend(repo_states)
-                            for row in repo_scan.get("pull_requests") or []:
-                                if isinstance(row, dict):
-                                    row["repository"] = repo_slug
-                                    matched_rows.append(row)
-                        if len(matched_rows) > 1:
-                            matched_repos = ", ".join(
-                                str(row.get("repository") or "") for row in matched_rows
-                            )
-                            raise ValueError(
-                                f"target exact head {target} matched multiple configured repositories "
-                                f"({matched_repos}); pass --repo OWNER/REPO explicitly"
-                            )
-                        if target_failed_repos:
-                            failed_summary = ", ".join(target_failed_repos)
-                            matched_hint = (
-                                f" (matched in {matched_rows[0]['repository']}, but uniqueness across all configured repositories is unverified)"
-                                if matched_rows
-                                else ""
-                            )
-                            raise _IncompleteMultiRepoTargetScanError(
-                                (
-                                    f"target exact head {target} could not be resolved across all configured repositories "
-                                    f"because repository read failed for {failed_summary}{matched_hint}; "
-                                    "retry or pass --repo OWNER/REPO explicitly"
-                                ),
-                                source_scan={
-                                    "schema_version": "pr_review_source_scan_v0",
-                                    "complete": False,
-                                    "mode": "exact_targets",
-                                    "repositories": list(active_repositories),
-                                    "failed_repositories": list(failed_read_repos),
-                                    "requested_exact_heads": requested_targets,
-                                    "observed_exact_heads": [],
-                                    "states": combined_states,
-                                },
-                            )
-                        if not matched_rows:
-                            if len(active_repositories) == 1 and len(head_mismatches) == 1:
-                                raise head_mismatches[0]
-                            raise ValueError(
-                                f"target exact head {target} was not found in configured repositories"
-                            )
-                        combined_prs.extend(matched_rows)
-                    source_scan = {
-                        "schema_version": "pr_review_source_scan_v0",
-                        "complete": True,
-                        "mode": "exact_targets",
-                        "repositories": list(active_repositories),
-                        "requested_exact_heads": requested_targets,
-                        "observed_exact_heads": requested_targets,
-                        "pull_requests": combined_prs,
-                        "states": combined_states
-                        or [
-                            {
-                                "state": "exact_targets",
-                                "fetch_limit": len(requested_targets),
-                                "fetched_count": len(combined_prs),
-                                "included_after_window": len(combined_prs),
-                                "detail_read_failures": 0,
-                                "source_saturated": False,
-                                "source_read_valid": True,
-                            }
-                        ],
-                    }
-                    source = "github_cli_exact_targets"
-                    pull_requests = combined_prs
-                else:
-                    combined_prs = []
-                    combined_states = []
-                    repo_complete = True
-                    for repo_slug in active_repositories:
-                        repo_scan = scan_github_pull_requests(
-                            repo=repo_slug,
-                            limit=max(1, args.limit) + 1,
-                            state_filter=resolved_state_filter,
-                            since=args.since,
-                            **scan_options,
-                        )
-                        if repo_scan.get("complete") is not True:
-                            repo_complete = False
-                        for row in repo_scan.get("pull_requests") or []:
-                            if isinstance(row, dict):
-                                row["repository"] = repo_slug
-                                combined_prs.append(row)
-                        for state_row in repo_scan.get("states") or []:
-                            if isinstance(state_row, dict):
-                                combined_states.append(dict(state_row) | {"repository": repo_slug})
-                    source_scan = {
-                        "schema_version": "pr_review_source_scan_v0",
-                        "complete": repo_complete,
-                        "repositories": list(active_repositories),
-                        "pull_requests": combined_prs,
-                        "states": combined_states,
-                    }
-                    pull_requests = combined_prs
+                source_scan, source, pull_requests = scan_multirepo_pull_requests(
+                    active_repositories=active_repositories,
+                    target_exact_heads=target_exact_heads,
+                    limit=args.limit,
+                    state_filter=resolved_state_filter,
+                    since=args.since,
+                    scan_options=scan_options,
+                    scan_github_pull_request_targets=scan_github_pull_request_targets,
+                    scan_github_pull_requests=scan_github_pull_requests,
+                )
             elif target_exact_heads:
                 if not repository:
                     raise RuntimeError("GitHub repository could not be resolved")
@@ -899,6 +811,12 @@ def handle_pr_review_command(
                 raise ValueError(
                     "observation state repository does not match the requested repository"
                 )
+        explicit_anti_entropy = getattr(args, "anti_entropy_review", None)
+        effective_anti_entropy_review = (
+            explicit_anti_entropy
+            if explicit_anti_entropy is not None
+            else review_configuration.get("anti_entropy_review") is True
+        )
         payload = build_pr_review_packet(
             pull_requests=pull_requests,
             repository=repository,
@@ -915,7 +833,9 @@ def handle_pr_review_command(
             owner_logins=review_configuration.get("owner_logins", []),
             wait_for_ci=wait_for_ci,
             readiness_observations=readiness_observations,
-            reviewer_model_family=reviewer_model_family,
+            reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
+            risk_lane_filter=getattr(args, "risk_lane", None),
+            anti_entropy_review=effective_anti_entropy_review,
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
         )

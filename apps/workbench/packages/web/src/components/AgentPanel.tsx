@@ -3,10 +3,11 @@ import { createOptimisticTurn, maxEventSeq, mergeOptimisticEvents, useOptimistic
 import { useReadingPosition } from '../use-reading-position';
 import { waitingLabel } from '../notices';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { AgentInfo, Api, Coordination, Thread } from '../api';
+import { ApiError, type AgentInfo, type Api, type Coordination, type Thread } from '../api';
 import { buildTalks } from '../coordination';
 import { buildTimeline, clockLabel, deliveredPreview, type StoredEvent } from '../timeline';
 import { Prose, ThreadView } from './ThreadView';
+import { useImageQuotes } from './NoteImageThumb';
 import { Composer, type DraftNote } from './Composer';
 import { restoreVideos } from '../videos';
 import { AgentMark, IconAgents, IconChevron, IconClose, IconExternal, IconFile, IconHandover } from './icons';
@@ -69,7 +70,7 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
   start?: string | null;
   phone: boolean; onClose: () => void; onOpen: (thread: Thread) => void;
   /** Hands the member over to the lead, with what had been written to it so far. */
-  onAdjust: (name: string, draft: string) => void; onRefresh: () => void; onError: (err: unknown) => void;
+  onAdjust: (name: string, draft: string) => void; onRefresh: () => Promise<unknown> | void; onError: (err: unknown) => void;
   noteSignal?: { draftKey: string; note: DraftNote & { nonce: number } } | null;
   onNoteConsumed?: (id: string) => void;
   onNotesChange?: (target: string, notes: DraftNote[]) => void;
@@ -178,6 +179,9 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
   const handleMemberNotes = useCallback((notes: DraftNote[]) => {
     if (memberDraftKey) onNotesChangeRef.current?.(memberDraftKey, notes);
   }, [memberDraftKey]);
+  const memberImageQuotes = useImageQuotes(memberDraftKey && noteSignal?.draftKey === memberDraftKey ? noteSignal.note : null, onNoteConsumed, handleMemberNotes);
+  const loadMemberImage = useCallback((id: string) => optimistic.imageBlob(id) ? Promise.resolve(optimistic.imageBlob(id)!) : threadApi.attachment(thread!.id, id), [optimistic.imageBlob, threadApi, thread?.id]);
+  const loadMemberFile = useCallback((path: string) => threadApi.threadFile(thread!.id, path), [threadApi, thread?.id]);
   useEffect(() => () => { if (memberDraftKey) onNotesChangeRef.current?.(memberDraftKey, []); }, [memberDraftKey]);
   return <AgentPanelFrame panelRef={panel} detail={Boolean(memberId)} label={t('team.panel')}>
     <header className="agent-panel-head">
@@ -227,7 +231,7 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
           <p>{m.latest?.result?.split(/<loopx-context kind="(?:coordination(?:-note)?|team)">|<(?:loochat|limi)-(?:coordination(?:-note)?|team)>/)[0].slice(-160) || m.latest?.text.slice(0, 160) || t('team.waitingTask')}</p>
           {m.thread?.unread && <span className="coord-unread">{t('team.newOutput')}</span>}
         </button>)}
-      </> : thread ? <ThreadView historyApi={threadApi} historyThreadId={thread.id} historyTitle={thread.title} items={timeline.items} roots={[thread.cwd, thread.cwdReal]} loadImage={id => optimistic.imageBlob(id) ? Promise.resolve(optimistic.imageBlob(id)!) : threadApi.attachment(thread.id, id)} loadFile={path => threadApi.threadFile(thread.id, path)} hasOlder={older} loadingOlder={loadingOlder} olderError={olderError || undefined} onLoadOlder={() => void loadOlder()} /> : <div className="agent-panel-empty">{t('team.childGone')}</div>}
+      </> : thread ? <ThreadView historyApi={threadApi} historyThreadId={thread.id} historyTitle={thread.title} items={timeline.items} roots={[thread.cwd, thread.cwdReal]} loadImage={loadMemberImage} loadFile={loadMemberFile} onQuoteImage={memberImageQuotes.quoteImage} quotedImageNumbers={memberImageQuotes.quotedImageNumbers} hasOlder={older} loadingOlder={loadingOlder} olderError={olderError || undefined} onLoadOlder={() => void loadOlder()} /> : <div className="agent-panel-empty">{t('team.childGone')}</div>}
     </div>
     {memberId && !atBottom && <button className="agent-panel-latest" onClick={() => { stick.current = true; if (body.current) body.current.scrollTop = body.current.scrollHeight; }}>{t('team.latest')}</button>}
     {/* A member is written to directly, in a box like the lead's; going through the lead instead is
@@ -238,8 +242,8 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
         banner={take => <div className="agent-panel-via"><button type="button" className="text-btn" onClick={() => onAdjust(member.name, take())}><IconAgents size={13} />{t('team.adjustViaLead')}</button></div>}
         header={null} left={remote ? null : memberModel?.(thread, 'permission') ?? null} right={remote ? null : memberModel?.(thread, 'model') ?? null} commands={[]} actions={[]} hiddenCommands={[]} onAction={() => {}}
         attachBlocked={agents.find(a => a.id === thread.agent)?.capabilities?.images ? null : t('app.noImages', agents.find(a => a.id === thread.agent)?.label ?? thread.agent)}
-        note={noteSignal?.draftKey === memberDraftKey ? noteSignal.note : null} onNoteConsumed={onNoteConsumed} onNotesChange={onNotesChange ? handleMemberNotes : undefined} restore={restore?.thread === thread.id ? restore : null} onError={onError}
-        onSend={async (text, images, mentions, videos = [], _onCreated, references = []) => {
+        note={noteSignal?.draftKey === memberDraftKey ? noteSignal.note : null} onNoteConsumed={onNoteConsumed} onNotesChange={onNotesChange ? handleMemberNotes : undefined} noteImages={{ loadFile: loadMemberFile, loadImage: loadMemberImage }} restore={restore?.thread === thread.id ? restore : null} onError={onError}
+        onSend={async (text, images, mentions, videos = [], _onCreated, references = [], _identity, mode) => {
           const optTurn = thread.status !== 'running' && !timeline.running
             ? createOptimisticTurn({ threadId: thread.id, text, workMode: thread.workMode, images, videos, afterSeq: maxEventSeq(events) })
             : null;
@@ -255,7 +259,15 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
                 late.turnId = result.turnId;
                 optimistic.add(late);
               }
-            } else if (optTurn) optimistic.remove(optTurn.localId);
+            } else {
+              if (optTurn) optimistic.remove(optTurn.localId);
+              if ('queued' in result && mode === 'steer') {
+                await threadApi.sendQueuedNow(thread.id, result.id).catch(err => {
+                  if (err instanceof ApiError && err.status === 404) return;
+                  throw err;
+                });
+              }
+            }
             stick.current = true; onRefresh();
           } catch (error) {
             if (optTurn) optimistic.remove(optTurn.localId);
@@ -267,7 +279,8 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
         queued={thread.queued ?? []}
         onRemoveQueued={id => { void threadApi.removeQueued(thread.id, id).then(onRefresh).catch(onError); }}
         onEditQueued={async id => { const value = await threadApi.removeQueued(thread.id, id); onRefresh(); return { ...value, videos: restoreVideos(threadApi, thread.id, value.videos) }; }}
-        onSendQueuedNow={id => { void threadApi.sendQueuedNow(thread.id, id).then(onRefresh).catch(onError); }} />
+        onSendQueuedNow={id => { void threadApi.sendQueuedNow(thread.id, id).then(onRefresh).catch(onError); }}
+        onReorderQueued={ids => threadApi.reorderQueued(thread.id, ids).then(async () => { await onRefresh(); }).catch(e => { onError(e); throw e; })} />
     </div> : <footer className="agent-panel-footer">
       <button title={team.paused ? t('team.resumeHint') : t('team.stopHint')} onClick={() => { api.configureCoordination(team.rootId, { action: team.paused ? 'resume' : 'stop' }).then(onRefresh).catch(onError); }}>{team.paused ? t('team.resume') : t('team.stopAll')}</button>
     </footer>}

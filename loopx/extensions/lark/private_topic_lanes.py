@@ -75,9 +75,9 @@ def _steers_active_pre_lane_lobby_turn(
 
 def _antigravity_cascade_running(cascade_id: str) -> bool:
     """Return True only when a live Antigravity cascade still reports RUNNING."""
-    from ...capabilities.native_chat import antigravity_adapter
+    from ...capabilities.native_chat.antigravity_discovery import probe_cascade_running
 
-    return antigravity_adapter.probe_cascade_running(cascade_id)
+    return probe_cascade_running(cascade_id)
 
 
 def _lobby_session_busy(store: Any, channel_id: str) -> bool:
@@ -183,7 +183,7 @@ def finalize_private_steward_lane(
     is_control_or_mention: bool,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Upgrade a fresh top-level Steward capture to a Topic Lane when Lobby is busy."""
-    from ...chat_store import _atomic_write_json
+    from ...chat.store import _atomic_write_json
 
     if not fresh_capture or (transport.core.root / f"{request_ref}.json").exists() or current_source != base_source:
         return current_source, selected

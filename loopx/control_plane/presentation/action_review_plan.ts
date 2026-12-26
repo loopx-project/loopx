@@ -155,7 +155,7 @@ function goalCreationProgress(proposal: Record<string, unknown>): GoalCreationPr
     progress.goalId = goalId;
   }
   if (steps?.agent_bound != null) {
-    const agentId = textValue(parameters?.agent_id);
+    const agentId = textValue(parameters?.managed_agent_id ?? parameters?.agent_id);
     if (!progress.goalId || !agentId || agent?.outcome !== "agent_bound"
         || agent.goal_id !== goalId || agent.agent_id !== agentId) return undefined;
     progress.agentId = agentId;
@@ -607,7 +607,7 @@ export function compileActionReviewPlan(proposalValue: unknown, nowMs?: number):
       && (Object.keys(steps).length === 0 || creationProgress !== undefined))
     && !Object.hasOwn(steps ?? {}, "first_session_opened")
     && !Object.hasOwn(steps ?? {}, "first_turn_started")
-    ? {managedAgentId: "codex"} : undefined;
+    ? {managedAgentId: textValue(parameters.managed_agent_id) ?? "codex"} : undefined;
   const finish = (state: ActionReviewState): ActionReviewPlan => ({
     ...identity,
     ...state,

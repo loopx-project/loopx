@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import codecs
 import json
+import math
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +26,7 @@ from .layout import (
 )
 from .reference import content_reference_operation, inspect_reference_materials, write_reference_artifact
 from .media_cli import handle_media_command, register_media_commands
+from .queue_inventory import handle_queue_inventory_command, register_queue_inventory_commands
 from .surface import (
     build_content_ops_chatview_report_packet,
     build_content_ops_exploration_plan_packet,
@@ -102,13 +105,119 @@ FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
-def _load_json_object(path_text: str, limit: int) -> dict[str, Any]:
-    if path_text == "-":
-        payload = json.loads(_read_stdin_text(limit, "content-ops stdin JSON input"))
+def _require_non_blank(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{flag} must be non-empty text without NUL")
+    return value
+
+
+def _expand_cli_path(path_text: str, *, flag: str) -> Path:
+    if not isinstance(path_text, str) or not path_text.strip() or "\0" in path_text:
+        raise ValueError(f"{flag} must be a non-empty file path without NUL")
+    try:
+        return Path(path_text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {flag}: could not expand user home directory") from exc
+
+
+def _check_path_ancestors(target: Path, *, flag: str) -> None:
+    for parent in target.parents:
+        try:
+            parent_lstat = parent.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise ValueError(f"{flag} parent path is not accessible") from exc
+        if stat.S_ISLNK(parent_lstat.st_mode):
+            try:
+                parent_stat = parent.stat()
+            except FileNotFoundError as exc:
+                raise ValueError(f"{flag} has a broken symlink parent") from exc
+            except NotADirectoryError as exc:
+                raise ValueError(f"{flag} has a non-directory parent") from exc
+            except OSError as exc:
+                raise ValueError(f"{flag} parent path could not be resolved") from exc
+            if not stat.S_ISDIR(parent_stat.st_mode):
+                raise ValueError(f"{flag} has a non-directory parent")
+        elif not stat.S_ISDIR(parent_lstat.st_mode):
+            raise ValueError(f"{flag} has a non-directory parent")
+
+
+def _resolve_existing_file(path_text: str, *, flag: str) -> Path:
+    target = _expand_cli_path(path_text, flag=flag)
+    _check_path_ancestors(target, flag=flag)
+    try:
+        lstat_res = target.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"{flag} does not exist") from exc
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} has a non-directory parent") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+    if stat.S_ISLNK(lstat_res.st_mode):
+        try:
+            target_stat = target.stat()
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag} is a broken symlink") from exc
+        except NotADirectoryError as exc:
+            raise ValueError(f"{flag} has a non-directory parent") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} could not be resolved") from exc
     else:
-        payload = json.loads(Path(path_text).expanduser().read_text(encoding="utf-8"))
+        target_stat = lstat_res
+    if stat.S_ISDIR(target_stat.st_mode):
+        raise ValueError(f"{flag} must be a file, not a directory")
+    if not stat.S_ISREG(target_stat.st_mode):
+        raise ValueError(f"{flag} must be a regular file")
+    return target
+
+
+def _resolve_output_file(path_text: str, *, flag: str) -> Path:
+    target = _expand_cli_path(path_text, flag=flag)
+    _check_path_ancestors(target, flag=flag)
+    try:
+        lstat_res = target.lstat()
+    except FileNotFoundError:
+        return target
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} has a non-directory parent") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+    if stat.S_ISLNK(lstat_res.st_mode):
+        try:
+            target_stat = target.stat()
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag} is a broken symlink") from exc
+        except NotADirectoryError as exc:
+            raise ValueError(f"{flag} has a non-directory parent") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} could not be resolved") from exc
+        if stat.S_ISDIR(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a file, not a directory")
+    elif stat.S_ISDIR(lstat_res.st_mode):
+        raise ValueError(f"{flag} must be a file, not a directory")
+    return target
+
+
+def _load_json_object(path_text: str, limit: int, *, flag: str = "input") -> dict[str, Any]:
+    if path_text == "-":
+        raw_text = _read_stdin_text(limit, "content-ops stdin JSON input")
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{flag} stdin must contain valid JSON") from exc
+    else:
+        target = _resolve_existing_file(path_text, flag=flag)
+        try:
+            raw = target.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"{flag} could not be read") from exc
+        try:
+            payload = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{flag} must contain valid UTF-8 JSON") from exc
     if not isinstance(payload, dict):
-        raise ValueError(f"{path_text} must contain a JSON object")
+        raise ValueError(f"{flag} must contain a JSON object")
     return payload
 
 
@@ -118,7 +227,16 @@ def _parse_path_counts(values: list[str]) -> dict[str, int]:
         if "=" not in value:
             raise ValueError("--api-path-count must use PATH=COUNT")
         path, raw_count = value.split("=", 1)
-        counts[path.strip()] = int(raw_count.strip())
+        clean_path = path.strip()
+        if not clean_path or "\0" in clean_path:
+            raise ValueError("--api-path-count must use non-empty PATH=COUNT")
+        try:
+            count = int(raw_count.strip())
+        except ValueError as exc:
+            raise ValueError("--api-path-count count must be a non-negative integer") from exc
+        if count < 0:
+            raise ValueError("--api-path-count count must be a non-negative integer")
+        counts[clean_path] = count
     return counts
 
 
@@ -136,7 +254,7 @@ def _parse_layout_pages(page_values: list[str]) -> list[dict[str, object]]:
 
 
 def register_content_ops_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
     content_ops_parser = subparsers.add_parser(
@@ -560,6 +678,7 @@ def register_content_ops_commands(
         required=True,
         help="Path to provider-produced content_ops_layout_measurement_v0.",
     )
+    register_queue_inventory_commands(content_ops_sub, add_subcommand_format)
 
 
 def _render_pretty_json(value: dict[str, Any]) -> str:
@@ -585,13 +704,13 @@ def handle_content_ops_command(
 ) -> int:
     stdin_used = False
 
-    def read_json(path_text: str) -> dict[str, Any]:
+    def read_json(path_text: str, *, flag: str = "input") -> dict[str, Any]:
         nonlocal stdin_used
         if path_text == "-":
             if stdin_used:
                 raise ValueError("stdin ('-') can only be used for one JSON input argument per command")
             stdin_used = True
-        return _load_json_object(path_text, args.max_input_bytes)
+        return _load_json_object(path_text, args.max_input_bytes, flag=flag)
 
     try:
         issue_fix_cli = _optional_issue_fix_content_ops_cli()
@@ -606,20 +725,40 @@ def handle_content_ops_command(
             payload = handle_media_command(args)
             renderer = _render_pretty_json
         elif args.content_ops_command == "reference":
+            output_path = (
+                _resolve_output_file(args.output_json, flag="--output-json")
+                if args.output_json is not None
+                else None
+            )
             if args.operation == "inventory":
-                if not args.goal_id or not args.store_id or not args.observed_at or args.library_json == "-":
+                if (
+                    args.library_json == "-"
+                    or not (args.goal_id and args.goal_id.strip())
+                    or not (args.store_id and args.store_id.strip())
+                    or not (args.observed_at and args.observed_at.strip())
+                ):
                     raise ValueError("inventory requires a catalog file, --goal-id, --store-id and --observed-at")
-                payload = inspect_reference_materials(library_path=Path(args.library_json).expanduser(), goal_id=args.goal_id, store_id=args.store_id, observed_at=args.observed_at)
+                library_path = _resolve_existing_file(args.library_json, flag="--library-json")
+                payload = inspect_reference_materials(
+                    library_path=library_path,
+                    goal_id=_require_non_blank(args.goal_id, flag="--goal-id"),
+                    store_id=_require_non_blank(args.store_id, flag="--store-id"),
+                    observed_at=_require_non_blank(args.observed_at, flag="--observed-at"),
+                )
             else:
-                request = read_json(args.input_json) if args.input_json else {}
-                if args.operation in {"capture", "draft"} and not args.input_json:
+                if args.operation in {"capture", "draft"} and args.input_json is None:
                     raise ValueError("capture/draft require --input-json")
-                request["library"] = read_json(args.library_json)
+                request = (
+                    read_json(args.input_json, flag="--input-json")
+                    if args.input_json is not None
+                    else {}
+                )
+                request["library"] = read_json(args.library_json, flag="--library-json")
                 if args.operation == "search":
                     request.update(query=args.query, structure=args.structure)
                 payload = content_reference_operation(args.operation, request)
-            if args.output_json:
-                write_reference_artifact(Path(args.output_json).expanduser(), payload)
+            if output_path is not None:
+                write_reference_artifact(output_path, payload)
             renderer = _render_pretty_json
         elif args.content_ops_command == "preview":
             payload = build_content_ops_preview_packet(generated_at=args.generated_at)
@@ -631,6 +770,8 @@ def handle_content_ops_command(
             )
             renderer = render_content_ops_exploration_plan_markdown
         elif args.content_ops_command == "observe-public-handle":
+            if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
+                raise ValueError("--timeout-seconds must be a positive finite number")
             payload = build_content_ops_public_handle_observation_packet(
                 url=args.url,
                 source_item_id=args.source_item_id,
@@ -656,10 +797,12 @@ def handle_content_ops_command(
         elif args.content_ops_command == "aggregate-packets":
             payload = build_content_ops_packet_aggregation_packet(
                 public_handle_packets=[
-                    read_json(path) for path in args.public_packet_json
+                    read_json(path, flag="--public-packet-json")
+                    for path in args.public_packet_json
                 ],
                 private_connector_gate_packets=[
-                    read_json(path) for path in args.private_gate_packet_json
+                    read_json(path, flag="--private-gate-packet-json")
+                    for path in args.private_gate_packet_json
                 ],
                 surface_id=args.surface_id,
                 generated_at=args.generated_at,
@@ -706,14 +849,14 @@ def handle_content_ops_command(
             renderer = render_content_ops_item_packet_markdown
         elif args.content_ops_command == "item-transition":
             payload = apply_content_ops_item_event(
-                read_json(args.item_json),
-                read_json(args.event_json),
+                read_json(args.item_json, flag="--item-json"),
+                read_json(args.event_json, flag="--event-json"),
             )
             renderer = render_content_ops_item_packet_markdown
         elif args.content_ops_command == "queue-status":
             payload = build_content_ops_queue_status_packet(
                 items=[
-                    read_json(path) for path in args.item_json
+                    read_json(path, flag="--item-json") for path in args.item_json
                 ],
                 queue_id=args.queue_id,
                 generated_at=args.generated_at,
@@ -722,6 +865,8 @@ def handle_content_ops_command(
         elif args.content_ops_command == "template-list":
             payload = build_layout_template_catalog_packet()
             renderer = render_layout_packet_markdown
+        elif args.content_ops_command in {"queue-inventory", "item-normalize"}:
+            payload, renderer = handle_queue_inventory_command(args)
         elif args.content_ops_command == "template-show":
             payload = build_layout_template_packet(args.template_id)
             renderer = render_layout_packet_markdown
@@ -737,8 +882,8 @@ def handle_content_ops_command(
             renderer = render_layout_packet_markdown
         elif args.content_ops_command == "layout-check":
             payload = check_layout_packet(
-                read_json(args.plan_json),
-                read_json(args.measurement_json),
+                read_json(args.plan_json, flag="--plan-json"),
+                read_json(args.measurement_json, flag="--measurement-json"),
             )
             renderer = render_layout_packet_markdown
         else:

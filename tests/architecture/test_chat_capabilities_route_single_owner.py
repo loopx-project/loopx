@@ -27,12 +27,13 @@ from tests.architecture._repo_ast_cache import (
     read_text_cached,
 )
 
-from loopx import chat_server, dashboard_launcher
+from loopx import dashboard_launcher
+from loopx.chat import server as chat_server
 from tests.legacy_dashboard_paths import legacy_dashboard_relpath
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-OWNER_MODULE = "loopx/chat_server.py"
+OWNER_MODULE = "loopx/chat/server.py"
 CONSTANT_NAME = "CHAT_CAPABILITIES_PATH"
 ROUTE = "/api/chat/capabilities"
 WEB_CLIENT_ROOTS = ("apps", "deprecated")
@@ -47,6 +48,8 @@ DECLARED_WEB_CLIENT_RESTATEMENTS = {
         else {}
     ),
     "apps/workbench/packages/web/src/loopx/lark-bridge.ts": 1,
+    "apps/workbench/packages/web/src/loopx/executor-model.ts": 1,
+    "apps/workbench/packages/daemon/src/adapters/loopx/managed-sessions.ts": 1,
 }
 
 
@@ -186,7 +189,7 @@ def test_web_client_restatements_are_declared_not_ignored() -> None:
 def test_migrated_deprecated_dashboard_route_stays_in_web_client_census(
     tmp_path: Path,
 ) -> None:
-    owner = tmp_path / "loopx" / "chat_server.py"
+    owner = tmp_path / OWNER_MODULE
     owner.parent.mkdir(parents=True)
     owner.write_text(f'CHAT_CAPABILITIES_PATH = "{ROUTE}"\n', encoding="utf-8")
     deprecated_chat = tmp_path / "deprecated" / "dashboard" / "src" / "data" / "chat.ts"
@@ -249,8 +252,8 @@ def test_generated_inventory_no_longer_counts_the_route_as_a_fork() -> None:
 @pytest.fixture
 def planted_tree(tmp_path: Path) -> Path:
     owner_dir = tmp_path / "loopx"
-    owner_dir.mkdir(parents=True)
-    (owner_dir / "chat_server.py").write_text(
+    (owner_dir / "chat").mkdir(parents=True)
+    (tmp_path / OWNER_MODULE).write_text(
         f'CHAT_CAPABILITIES_PATH = "{ROUTE}"\n', encoding="utf-8"
     )
     (owner_dir / "launcher.py").write_text(
@@ -262,11 +265,11 @@ def planted_tree(tmp_path: Path) -> Path:
 
 def test_census_flags_a_planted_second_owner(planted_tree: Path) -> None:
     assert _module_bindings(planted_tree) == {
-        "loopx/chat_server.py": 1,
+        "loopx/chat/server.py": 1,
         "loopx/launcher.py": 1,
     }
     assert _route_literals(planted_tree) == {
-        "loopx/chat_server.py": 1,
+        "loopx/chat/server.py": 1,
         "loopx/launcher.py": 2,
     }
 
@@ -275,9 +278,9 @@ def test_census_is_quiet_when_the_consumer_imports_the_owner(
     planted_tree: Path,
 ) -> None:
     (planted_tree / "loopx" / "launcher.py").write_text(
-        "from .chat_server import CHAT_CAPABILITIES_PATH\n\n"
+        "from .chat.server import CHAT_CAPABILITIES_PATH\n\n"
         "REQUEST = CHAT_CAPABILITIES_PATH\n",
         encoding="utf-8",
     )
-    assert _module_bindings(planted_tree) == {"loopx/chat_server.py": 1}
-    assert _route_literals(planted_tree) == {"loopx/chat_server.py": 1}
+    assert _module_bindings(planted_tree) == {"loopx/chat/server.py": 1}
+    assert _route_literals(planted_tree) == {"loopx/chat/server.py": 1}

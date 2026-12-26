@@ -1,10 +1,10 @@
 # RFC: Monorepo Distribution and Small-Kernel Runtime Composition (v0)
 
-- **RFC status:** Accepted, proposal only (open decisions D1–D7 remain unapproved)
-- **Delivery maturity:** Proposal
+- **RFC status:** Accepted (D1–D7 remain open)
+- **Delivery maturity:** Partial. Source-built Core and matching companions support tested local journeys. M3 public split delivery remains open.
 - **Authors / owners:** LoopX maintainers
 - **Created:** 2026-09-26
-- **Last normative revision:** 2026-11-19
+- **Last normative revision:** 2026-12-19
 - **Implementation baseline:** packaging inventory `2f3d13ae9`; runtime composition audit `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`
 - **Related contracts:** [TypeScript Control-Plane Migration v0](typescript-control-plane-migration-v0.md), [Extensions reference](../../reference/extensions.md), [Capability catalog](../../../loopx/capabilities/README.md), [Overall Roadmap v0](loopx-overall-roadmap-v0.md) (S2, S8, S12), [import-boundary tests](../../../tests/architecture/test_control_plane_import_boundaries.py)
 - **Tracking issue:** [#5072](https://github.com/loopx-project/loopx/issues/5072)
@@ -39,7 +39,7 @@ retain their original baselines.
    moves to `loopx/chat/`, `loopx/*_goal_mode/` moves to `loopx/hosts/`, with
    compatibility re-exports for established public imports for at least one minor
    release. Internal-only callers move together and the old internal entry is deleted.
-4. **A new architecture test pins top-level growth.** The number of `loopx/*.py`
+4. **The architecture test pins top-level growth.** The number of `loopx/*.py`
    modules may only decrease. This joins the existing zero-exception
    import-boundary checks.
 5. **Kernel-only install must not require Node.js at import time.** The TS
@@ -63,13 +63,12 @@ can be installed, not what every command must load. Installing standard grants
 no service activation or permission. Existing defaults and machine-enforced
 work obligations remain until a qualified, explicitly disclosed migration.
 
-The immediate outcome is an independently installed core that executes a task,
-recovers its original result and returns evidence. Unrelated directory moves,
-workspace packaging or another model session do not block that core-artifact
-slice; full M3 retains its complete distribution acceptance. Ordinary callers
-supply a task and consequential constraints, without first learning Vision,
-Quota, Lease or method names. The host carries bookkeeping; relevant permission,
-budget, uncertainty and recovery decisions remain visible when needed.
+The [standalone Core](../../../packages/loopx-core/README.md) can run a checked
+task and recover its original Turn and receipt on File or SQLite. Keep this
+installed path working as optional code leaves Core. Each removal must preserve
+the independent check, lease fence and replay without duplicate effects.
+Ordinary callers supply a task and its constraints. The host handles bookkeeping
+and surfaces permission, budget, uncertainty and recovery decisions when relevant.
 
 The **10% complexity / 90% current-function coverage** target remains an unproven
 hypothesis. Fix a versioned journey denominator and compare necessary concepts,
@@ -79,9 +78,8 @@ journeys from the denominator or treat code counts as model benefit.
 
 ## 2. Problem and motivation
 
-A developer who wants a CLI-only or kernel-only LoopX installs the same wheel as
-someone running the desktop workspace, the Lark manager, and every built-in
-capability. Historical packaging inventory on `2f3d13ae9`:
+On `2f3d13ae9`, CLI-only and desktop users installed the same wheel with the
+Lark manager and all built-in capabilities. The table records that revision.
 
 | Fact | Baseline value |
 | --- | --- |
@@ -249,7 +247,7 @@ Runtime composition audit on `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`:
 | `loopx-capability-<name>` (in `packages/`) | one capability's contract, providers, CLI subcommands, docs | Capability owner from CODEOWNERS | `loopx-core`; optionally other capability packages |
 | `loopx` (meta) | no code | Release owner | all of the above, pinned to one release train |
 
-The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the existing full parser and its canary modules. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
+The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the full parser, canary commands, the Goal Channel command and operation adapters, and the public `loopx.control_plane.testing` helpers. Full installations preserve those import paths and the `canary release-qualification` command. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
 
 This is an installation layout. CLI handlers and host facilities inside
 `loopx-core` are not thereby part of every startup dependency closure. Optional
@@ -331,15 +329,11 @@ flag applied after standard fully initializes. A host-free read-only kernel
 library does not qualify that executable preset. Exact contents and the first
 supported host/authority combination are D2/D5 decisions.
 
-The initial proposed **Standard** selection is `agent-turn-recall` for relevant
-prior guidance, `issue-fix` for validated repository changes, and
-`pull-request-review` for delivery review. These retain their existing capability
-owners and default-off settings; installation grants no source access, starts
-no watcher and authorizes no publication or merge. Load only the selected task's
-implementation. Basic recovery stays in Minimal without advisory recall.
-Yardstick, Stride, research/benchmark machinery and manager routing remain
-separate optional additions. This selects the R2 target; the current monolithic
-and core-candidate wheels do not yet implement that isolated package selection.
+The source-built `loopx-core[standard]` adds three matching CLI wheels for
+recall, issue fixing and PR review. Installation grants no source access,
+starts no watcher and authorizes no publication or merge. Basic recovery works without recall. Yardstick, Stride, research,
+benchmarks and manager routing remain optional. See [installation and
+loading](#demand-loading-and-context) and the [installed Standard regression](../../../tests/test_core_standard_distribution.py).
 
 Keep composition, managed/attached mode, host provider, one/two model sessions,
 storage provider and benchmark arm independent. Minimal does not imply attached,
@@ -358,9 +352,29 @@ supervisor. The public `loopx.file_lock` API remains the owner of private
 provider-state locking and atomic writes. Neither import grants work authority.
 
 Ark and MemT use these two public modules for their host integration. The
-import ratchet records both edges for each host. Finance and JEV still have
-private imports tracked as migration debt. Candidate construction,
-acceptance, process lifetime and locking stay with their existing owners.
+import ratchet records both edges for each host. Candidate construction, acceptance,
+process lifetime and locking stay with their existing owners.
+
+Finance value discovery uses the [public presentation API](../../reference/extensions.md#presentation-surfaces)
+for validator discovery, local-path classification and reading an exact published
+projection. The renderer checks the requested Goal before preparing a card.
+
+The Benchmark Toolkit and native checkpoint readers share
+`loopx.extensions.codex_stdio` for `StdioNativeGoalTransport`,
+`NativeGoalProtocolError` and `native_checkpoint_reader`. This interface owns
+app-server I/O and process cleanup. It grants no Goal or Turn authority.
+Native controls stage the transport without the control plane. The previous
+Turn driver import re-exports the same objects for compatibility.
+
+For retained decisions, `loopx.extensions.turn_decision.read_private_turn_decision`
+returns the exact bytes of a private original `decision.json` after the Turn
+reader checks file identity, permissions, size, digest and JSON shape. The
+caller can only narrow the transport budget. This read does not grant execution.
+For card evidence, `loopx.extensions.chat_receipts.read_card_decisions`
+reads an existing Chat snapshot for one Goal and time window without creating
+or changing the store. It checks delivery and confirmation identities before
+returning decision facts. Principals, callback payloads and message contents
+stay with Chat. The Toolkit still owns attention metrics and citations.
 
 The independently installed Codex provider-routing host uses
 `loopx.extensions.chat_service_guard` for its existing authorized restart of
@@ -378,6 +392,19 @@ exists. A pending ingress receipt reserves external input before the provider
 delivers it, so it is not a Turn, and the guard does not read the ingress
 receipt ledger. A pending `loopx_queue` or `loopx_inbox` receipt therefore
 passes through, while a queued Turn is refused with `chat_work_pending`.
+
+JEV declares the `loopx` distribution as its installation dependency.
+Its review adapter uses the supported `loopx.extensions.progress_review`
+API for typed triggers, receipt writing, completion requirements, criterion
+basis and evidence scope. Core retains the existing receipt and TypeScript
+decision owners. Observation grants no authority to settle a Turn or acknowledge
+an obligation. JEV may use the seven pinned private imports in
+`loopx_jev._review` only for a Core without the public API. The active Core declares the
+expected exports in `loopx.extensions.PROGRESS_REVIEW_EXPORTS`. A missing
+module fails import if the declaration or the active wheel's RECORD identifies
+the API. Deep Doctor checks that the module loads and exposes every required
+name, even if its RECORD entry was removed. Retire those pins
+when support for pre-API releases ends.
 
 The stdio relay cancels its owned process group on parent EOF, SIGTERM or
 SIGINT and waits for the existing supervisor's cleanup before exiting. POSIX
@@ -450,6 +477,13 @@ distribution, verify clean minimal installation, optional-package absence,
 upgrade and rollback through its supported commands. Use the TS migration
 payoff table for cross-runtime cost; do not introduce a parallel scorecard.
 
+The ordinary distribution and Core share runtime files and must use separate
+environments. Installation Doctor rejects overlapping ownership in either install
+order, including equal versions; metadata-only Meta plus Core remains supported.
+Recovery uses a clean environment, since uninstalling either overlapping package
+can delete shared files. This diagnosis does not qualify in-place migration or
+change any task state.
+
 The file-count ratchet remains an architectural guard, not the optimization
 objective. Moving a file while retaining its shim does not reduce that count;
 combining unrelated responsibilities to meet it is not a successful refactor.
@@ -503,12 +537,13 @@ behaviour is rejected as out of scope.
 
 ### Provider or extension contract
 
-Capability packages adopt the existing `extension.toml` contract without
-extension. The single new rule: **a capability under `loopx/capabilities/` that
-has no kernel caller on `main` must move to `packages/`** before it accepts new
-features. The kernel-caller inventory is the 52 import sites named in Section
-2; each one is either retargeted to a registry lookup or documented as a
-retained core capability (D2).
+Package the implementation of a capability without a kernel caller under
+`packages/` before adding features. Recheck callers on the target revision.
+Route optional dependencies through the registry and document required Core
+callers, including readback and validation (D2). Use the
+existing [extension contract](../../reference/extensions.md#placement-decision-for-agents)
+for separately registered providers. Same-release CLI wheels reuse their
+built-in capability IDs and discovery.
 
 ### Demand loading and context
 
@@ -627,15 +662,14 @@ readback must also retain their existing distinct evidence.
 
 ### Product and benchmark execution
 
-For standalone Core, `loopx-capability-research` takes **Explore** as its
-primary optional workflow (moving heavy Explore orchestration, multi-branch/frontier
-planning, harness/episode replay, source reconciliation, and the `explore` CLI
-surface out of Core) together with the standalone `deepresearch` evidence ledger
-and `external-evidence` commands. Core retains only Explore's canonical
-result-event contract, lightweight projection, machine/goal configuration
-adapters, and Goal permission and settlement validation (`loopx-core` keeps
-ordinary turns lazy and independent of `loopx-capability-research`). Installing
-the wheel grants no extra Goal write authority. Parent-admitted
+The matching `loopx-capability-research` wheel owns Explore orchestration,
+branch planning, replay, source reconciliation and recording, plus the
+`deepresearch` ledger and `external-evidence` commands. Core retains the
+result-event contract, configuration, scope and settlement checks, and the
+read-only `explore turn-context` route. Saved and new Turns can page through
+scoped evidence after uninstall. A stale revision requires restarting from the
+first page. [Installed removal and recovery](../../../tests/test_core_research_distribution.py).
+Installing the wheel grants no extra Goal write authority. Parent-admitted
 `external-evidence` projects sanitized public-safe references into enabled same-goal
 Explore nodes without automatic provider execution, and `deepresearch` citation
 reports expose a one-way, idempotent, read-only export (`explore import-citations`)
@@ -690,6 +724,38 @@ Borrow the explicit boundaries, without adopting Cordis, upstream permission
 defaults or a new LoopX model loop. Pinned sources are in Appendix C.
 
 ## 7. Safety, privacy, and compatibility
+
+R1 direct Codex recovery is opt-in. Supply the same trusted read-only
+`--host-recovery-command-json` prefix and independent `--validation-command-json`
+at dispatch and explicit `--resume-turn-key` with `--retry-failed-turn`. Before
+the prompt, Core stores the native Session and a private dispatch capture.
+The probe receives the Turn key as its last argument and JSON on stdin with
+`turn_key`, `attempt`, `nonce` and `native_session_sha256`. Only return
+`{"dispatch_sha256":"<SHA-256 of exact stdin>","host_stopped":true,"effects_absent":true}`
+after independently establishing termination and absence of effects, including
+external effects. Otherwise fail closed. Session presence alone cannot establish
+either fact. A permitted retry still requires normal admission and validation.
+Omit the probe on new Turns to disable this path.
+
+For a protected dispatch, a private Todo locator points to the original
+journal before prompting. Starting a new Turn for that Todo, even without
+the probe, cannot bypass an in-progress journal or a failed Turn with a
+dispatch capture. A rejected result can still have effects. Reconcile that
+dispatch using the original Turn key. If a tool already wrote an
+artifact or a surviving child writes after interruption, preserve the original
+Turn for reconciliation. Blocking a retry neither accepts the Todo nor spends
+a quota slot. This guard covers newly indexed dispatches only.
+
+If the original dispatch already produced a complete result, use
+`--resume-turn-key` without requesting another attempt. The same trusted probe
+may return the exact dispatch digest, `host_stopped: true`, `effects_absent: false`
+and a `candidate` containing the original Turn's `validated_completion` with
+work and validation evidence. The native Session must match. Core validates
+the result contract and runs the independent validator before publishing
+the typed result and validation checkpoints in order. Normal Todo and quota
+settlement then resume without invoking the model. A partial effect, missing
+evidence or failed validation leaves the original attempt unresolved, even
+if retry was requested. A probe must account for all relevant effects.
 
 Ordinary C1 composition and replay use shared Explore guidance and exact
 context references. An empty read with graph and planning disabled returns
@@ -751,35 +817,104 @@ changes no current default.
 
 ## 9. Validation and acceptance
 
+**M1 Chat actions.** Workspace owns the internal action service at
+`loopx.chat.actions`. Core Inbox and Workspace share the receipt store at `loopx.control_plane.collaboration.action_store`.
+The public `loopx.chat` entry stays in place. Repository callers moved together
+and the old internal paths have no shims. The store now sits beside its operation and
+review-card helpers, so Core packaging needs no exception for a Chat module.
+
+Workspace serves Chat through `loopx.chat.server`. The documented
+`loopx.chat_server.serve_chat` import forwards to that function for at least
+one minor release after migration and warns once per process. Count the
+forwarder in the top-level budget until retirement.
+
+Workspace owns session orchestration at `loopx.chat.runtime` and session state
+at `loopx.chat.store`. Discovery checks both files and their RECORD entries
+without loading the runtime or store. Together with
+the manager and agent moves, the top-level Python module budget drops from 110 to 104. The action lifecycle smoke checks
+confirmation, rejection, durable readback and replay through the HTTP boundary.
+
+**M1 chat agent.** Workspace owns `loopx.chat.agent` and its session implementation.
+Callers that only need `CodexChatAgentError` import it from `loopx.hosts.errors`.
+The Workspace check requires the agent file and its RECORD entry.
+
+**M1 manager sessions.** Workspace owns the internal session and channel
+implementation at `loopx.chat.manager`. The public `loopx.chat` entry is unchanged.
+The old internal path has no shim. The wheel check verifies exclusive ownership,
+and the manager tests exercise skill and reporting template lookup after the move.
+
+**R1 native interruption recovery.** On a standalone Core 2.4.3 install from
+`01051e4013`, the built-in Codex host timed out on a SQLite hard-lease Todo
+before writing the artifact or spending a slot. A new process retried the same
+Turn key and resumed the same native Session. An independent command checked
+the artifact and the Todo read back done. Two host attempts spent one LoopX
+slot and replay had no further effects. Provider billing, arbitrary process
+crashes and full R1 remain outside this result. To reproduce, point
+`LOOPX_CORE_TEST_PYTHON` at the isolated Core interpreter, set `LOOPX_LIVE_CODEX_HOME` to an authenticated
+Codex profile directory, explicitly set
+`LOOPX_LIVE_CODEX_RECOVERY=1` and run
+`tests/test_core_distribution.py::test_installed_core_live_codex_recovery`.
+This uses real model capacity and requires POSIX, authenticated Codex and
+write access to the temporary workspace.
+
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
 | Top-level module count never grows | `tests/architecture/test_top_level_module_budget.py` | fails when `len(loopx/*.py) > max_top_level_modules` | Does not judge module quality |
 | Old imports keep working after a move | import tests for every moved public name | pass with one `DeprecationWarning` | One minor release only |
-| Kernel-only install without Node | Install only the Core wheel. With Node unavailable and no running Effect runtime, run `loopx --help` and `loopx status --format json` in a fresh project and with a valid empty registry | Exit 0, report zero goals, and report that the projection envelope is unavailable | Full Goal status and projection cache operations still require the Effect runtime |
+| Kernel-only install without Node | Install only the Core wheel. With Node unavailable and no running Effect runtime, run `loopx --help` and `loopx status --format json` in a fresh project and with a valid empty registry | Help and status exit 0. Status reports zero goals, `node_unavailable` and no projection envelope | Full Goal status and projection cache operations still require the Effect runtime |
 | Effectful command without Node fails typed | Same runtime conditions, using `loopx --format json connect --project . --no-global-sync` in a clean project | `node_unavailable` diagnostic, non-zero exit, and no registry creation | A prompt-only command can complete without entering the Effect runtime |
 | Absent capability package = off state | install `loopx-core` only; `loopx capability list` | capability reported unavailable, core commands unaffected | — |
-| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance and JEV retain pinned migration debt. Acceptance requires retiring private imports alongside a passing ratchet |
+| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance uses the public presentation API. JEV retains pinned private imports. Acceptance requires retiring private imports alongside a passing ratchet |
 | Meta-package parity | `pip install loopx` then existing full smoke | identical to pre-split smoke | — |
 
-The seven structural rows above remain required for their move/package
-milestones. Runtime and journey qualification adds the following rows.
+On `3ddee5c862`, both unfiltered status reads in the [installed Core regression](../../../tests/test_core_distribution.py)
+exited 1 with Node absent. The rebuilt wheel requested Effect to construct the
+agent-management projection even for a fresh project or an explicitly configured
+empty registry. At that revision the package import ratchet also failed on four
+unpinned imports from `loopx-domain-pack-reference`.
 
-These rows are proposed acceptance criteria, not claims of passing evidence.
+On `main@d7d2324141`, the rebuilt Core 2.4.2 wheel returned exit 0, zero
+Goals, `node_unavailable`, and no projection envelope in both Node-free empty
+status cases. Full Goal status, projection-cache operations and writes still
+require the runtime. [Empty status fix #10896](https://github.com/loopx-project/loopx/pull/10896)
+
+The reference Domain Pack now uses the supported `loopx.domain_packs.operator_runtime`
+interface. The source import ratchet passed, and both reference samples ran in a
+fresh offline Linux arm64 install of Core 2.4.2 and reference Domain Pack 0.1.1.
+[Reference Domain Pack fix #10897](https://github.com/loopx-project/loopx/pull/10897)
+
+Both installation checks passed again with Core 2.4.3 and reference pack 0.1.1
+rebuilt from `main@01051e4013`. The D2 generic-cli/SQLite candidate retains
+child receipt reads. Ordinary Turns, recovery and replay need no Codex capacity
+configuration import. Explicit preview and apply still use the same implementation,
+which remains in the Core wheel.
+
+In a candidate wheel SQLite run, external Codex computed a fixed example and
+the generic-cli adapter wrote the artifact. After result confirmation and before
+independent validation completed, the Turn process was killed. Recovery with
+the original Turn key and no adapter read back a done Todo, one host call and
+one quota spend. Replay had no effects. Native model Session continuity and
+full R1 remain open.
+
+[Issue #5072](https://github.com/loopx-project/loopx/issues/5072) tracks the
+remaining full R1, public M3, and D1–D7 acceptance work.
+
+The proposed runtime and journey criteria below supplement the required structural rows above.
 Deterministic fixtures cover semantics independently of observed implementation
 output. Live, performance and promotion evidence are reported separately.
 
 | Id / claim | Test or evidence | Required result | Boundary |
 | --- | --- | --- | --- |
-| V1 / demand loading | Import/process/network tracing for import, help, listing, unknown command and a selected route, under both presets | Only declared dependency closure; no optional activation | Does not prove execution performance |
+| V1 / demand loading | Import/process/network tracing for import, help, listing, unknown command and a selected route, under both presets | Only declared dependency closure; no optional activation. In a fresh process, listing reads capability metadata and leaves unselected optional execution modules unloaded | Does not prove execution performance |
 | V2 / authority parity | Characterization and negative tests for requirements, stale claims, stop, budget, replay and settlement | Identical legal/illegal transitions in both presets, exactly one settlement | No authority bypass in minimal |
-| V3 / CLI compatibility | Differential supported-command corpus, including fallback and missing Node/provider cases | Stable parsing, output contract, exit codes and actionable failures | Unmigrated routes are explicitly listed |
+| V3 / CLI compatibility | Differential supported-command corpus, including fallback and missing Node/provider cases | Stable parsing, output contract, exit codes and actionable failures. Check each affected advertised command against the parser in that installation, including when its provider is ready | Unmigrated routes are explicitly listed |
 | V4 / managed minimal | One real managed task, injected interruption, restart, evidence validation and result readback | Same identity and reconciled effects; no duplicate dispatch of confirmed work or settlement; recovery costs recorded; accepted result reachable | One qualified host is enough initially; mock-only execution is insufficient |
 | V5 / context continuity | Initial context, unchanged continuation, source revision, compaction and lost-ACK cases | Complete required context or explicit recovery; stale context rejected | Token reduction measured separately |
 | V6 / standard journey | Original App/IM request, correction/pause, resume, completion and return | One execution owner; visible accepted result and costs; no silent destination change | Each frontend/provider qualifies separately |
 | V7 / research and peers | Useful initial result followed by evidence-backed improvement; peer result return and adoption after owner recovery | New outcome or justified decision revision with attributable evidence | More time, peers or prose alone cannot pass |
 | V8 / benchmark fidelity | Frozen matched runs, native/passive/governed boundaries, memory isolation and full cost ledger | Native semantics intact; C0–C4 evidence follows the research/diagnostics owners | No score or causal benefit is claimed by this RFC |
 | V9 / physical effects | Simulator/fault injection, then explicitly authorized provider-specific live qualification | Lost ACK reconciled, duplicate actuation prevented where guaranteed, device stop independently confirmed | No universal exactly-once or emergency-stop guarantee |
-| V10 / overhead | Repeated paired cold-process and warm-path measurements on a named environment | Report median/p95, RSS, modules, file I/O, Node startup/IPC, bytes and model tokens; no durability regression | R0 sets numeric budgets; no paid task run required for CLI baselines |
+| V10 / overhead | Repeated paired cold-process and warm-path measurements on a named environment | Report median/p95, RSS, modules, file I/O, Node startup/IPC, bytes and model tokens; no durability regression | R0 sets numeric budgets; no paid task run required for CLI baselines. For a migrated projection, use the [transaction call counts](typescript-control-plane-migration-v0.md#5-payoff-phase-pr-contract) |
 
 Candidate local-development targets are import below 50 ms, top-level help below
 100 ms and selected command help below 200 ms at p95. They are D6 proposals,
@@ -788,6 +923,65 @@ cache conditions, sample count and machine/runtime versions before adopting
 them. Measure real status/admission/settlement latency separately on
 representative small and large state, including SQLite contention/recovery;
 do not apply a CLI-help target to those operations or subtract their required I/O.
+
+### D2 / R1 candidate checks (2026-12-13)
+
+Against `01051e4013`, retain report subscription checks and defer profile and
+adapter imports when no schedule exists. Reading quality policy and machine
+defaults needs no receipt or repository inspection. Explore still routes explicit
+research requests. Ordinary Turns and replay skip Explore evaluation. These
+implementations remain packaged. In the installed SQLite fixture, loaded Python
+capability modules fell from 59 to 47 on recovery and from 41 to 34 on both
+missing-validator refusal and settled replay. Counts describe this fixture only.
+
+Both baseline and candidate Core wheels passed a native Codex host check. One
+process started a read-only Session. A second process used a new Turn key,
+resumed the same nonempty Session ID and recalled a random marker omitted from
+the second request. This covers host restart between completed Turns. Mid-turn
+native interruption, end-to-end managed Todo settlement and full R1 remain open.
+
+The Split Release Candidate workflow installs a clean `loopx-core` environment
+from the verified wheelhouse and runs the existing installed first-checked-task
+and process-loss recovery tests with a synthetic generic-cli host and independent
+validator. The first task checks Todo readback, one host invocation and one
+settlement, original-Turn replay without repeated effects, and refusal of an
+unrelated continuation. The same step also runs the independent-checks and
+replay-once journey, including checkpoint vision outcomes and journal
+inspection, plus the installed Core context continuity suite: composed
+settlement through the Core entrypoint, late dependent successor recovery,
+operation-inbox reads and partial delivery revision compaction. The recovery
+cases kill the owning CLI after a confirmed
+host result is durable and during validation; a resume without a validator
+refuses before writes and preserves the journal, an original-Turn resume with
+the validator settles once without another host invocation and replays without
+repeated effects, and lease changes refuse settlement.
+
+The same clean Core environment verifies the minimal-kernel off-state
+boundaries: without Node or a running Effect runtime, help and empty status
+succeed, `connect` reports `node_unavailable` before writing a registry, and
+`capability list` reports absent capability packages as unavailable while Core
+commands remain available. Deep Doctor also verifies Core distribution
+ownership and rejects a copied executable or a missing runtime file.
+
+The same step runs the installed Standard distribution tests against that
+wheelhouse. They verify that `loopx-core[standard]` adds only the three matching
+capability wheels, preserves a pending task across companion removal and replay,
+distinguishes Doctor fingerprints and commands, and rejects tampered files or
+invalid companion metadata.
+
+The workflow also runs the installed Workspace distribution suite: Doctor and
+bundle ownership, peer context, the attached-session broker, and the File and
+SQLite readback/replay journey where a Core task is accepted, `loopx-workspace`
+reads the original task, and removing Workspace preserves Core replay without
+repeated effects.
+
+The metapackage installation step verifies the compatibility CLI: `loopx canary
+release-qualification` is present and refuses an unreadable manifest without
+invoking release mutation, and the installed `loopx` entrypoint serves `--help`
+and `--version`. These qualify deterministic Core first-task/recovery, minimal
+off-state, Standard and Workspace installation journeys on a split candidate;
+mid-turn native interruption, real-model Sessions, full R1, full R2 and public
+release remain open.
 
 ## 10. Operational contract
 
@@ -806,9 +1000,36 @@ and Turn overhead separately; observer failure does not rewrite committed
 results, while required evidence/delivery receipts remain governed by their
 owner. Capacity/backpressure and recovery retain existing work/host contracts.
 
+### R1 native runtime exit
+
+On a standalone install from `01051e4013`, killing Codex during tool execution
+left a saved Session but no recovery instruction in the failed Turn journal.
+Retrying the same key conflicted with the existing binding. The candidate wheel
+maps OAR `runtime_exited` to the existing `resume_session` path. Recovery
+requires a saved native identity and still checks binding and retry policy.
+In the SQLite hard-lease case, SIGKILL stopped the dedicated Codex process
+before artifact creation. The same Session resumed, independent validation
+passed and the Todo read back done. Two attempts spent one LoopX slot and
+replay had no effects. LoopX remained alive to record the failure. Machine
+crashes, deduplication of prior external effects and provider billing are outside
+this evidence.
+
+**Controller loss during execution.** A local wheel combining #11026, #11027,
+#11028 and #11030 was tested by killing both the Turn controller and Codex
+before artifact creation. The direct built-in route had no durable Session
+binding or result. Restart refused retry with `host_outcome_unknown`. Process
+exit alone cannot establish absence of external effects. A separate isolated
+run used `generic-cli` with an independent host retaining the original request
+and Session identity. After confirming no fixture artifact had been written,
+the host explicitly resumed that native Session. Without a receipt settlement
+remained blocked. Read-only lookup of the original Turn result allowed
+independent validation, done Todo readback and one slot spent after replay.
+This depends on a surviving host witness. Direct recovery after losing both
+processes remains open.
+
 ## 11. Normative delivery plan
 
-| Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |
+| Milestone | Deliverable | Entry gate | Exit evidence | Rollback |
 | --- | --- | --- | --- | --- |
 | M0 | Budget fixture and test at the current count; RFC index entry | this RFC accepted; remeasure the fixture baseline | budget test green; count pinned | delete test |
 | R0 | Characterized `performance-diagnosis` selected route and measured loading seam | Current route/owner/dependency map; D6 measurement decision; independent of package publication | V1/V3 for this route, V10 baseline; unchanged behavior | Revert route extraction |
@@ -822,13 +1043,15 @@ owner. Capacity/backpressure and recovery retain existing work/host contracts.
 | R3 | Matched product-path benchmark and a long-horizon/peer journey | R1 or R2 for the selected surface; frozen design and separate run authorization | V7/V8, complete costs, privacy and existing C0–C4 qualification | Retire experimental overlay, retain bounded evidence |
 | R4 | One real external-operation provider with reconciliation and stop readback | D7; named operation owner and explicit operation authorization | V9 plus inherited governance gates | Quiesce/reconcile before disabling |
 
-M0–M5 retain the original distribution milestones; R0–R4 are their runtime and
-journey qualification slices in this same plan. R0 can ship before directory
-moves; it does not qualify the kernel. R3/R4 are optional and do not block a
-qualified CLI or managed task. No unused provider, field or framework is added
-ahead of its real caller. Report the applied/deferred adjacent refactor in each PR.
+M0 shipped in [#5191](https://github.com/loopx-project/loopx/pull/5191).
+Local wheel builds, clean installs and recovery can qualify an individual
+boundary before M3. M3 still requires its public prerelease and clean-install
+journeys. R0 qualifies a route and can precede directory moves. R3/R4 are
+optional. Add providers, fields or frameworks only for real callers and report
+the applied or deferred adjacent refactor in each PR.
 
 - Checkpoint moved to the execution ledger: [Core discovery checkpoint (2026-11-19)](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.md).
+- [Core Goal-source installation checkpoint (2026-12-20)](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.md).
 
 <a id="subtraction-gate"></a>
 
@@ -890,24 +1113,17 @@ diaries in this RFC.
 
 #### 3. Concrete retirement backlog and ratchet rules
 
-1. **Pre-Turn pilot CLI retirement.** [#8884](https://github.com/loopx-project/loopx/pull/8884)
-   retired 15 superseded pilot commands and four flat `loopx/codex_cli_*.py`
-   modules, and lowered the top-level budget from 127 to 124. The live
-   `codex-cli-bootstrap-message` and `turn_driver/codex_cli.py` still have callers.
-2. **Remaining top-level `chat_*` and `*_goal_mode` migrations.** M1 places
-   the internal action normalization and Goal lifecycle action modules under
-   `loopx/chat/`. This removes two flat names and lowers the budget from 124
-   to 122. M1 still needs to migrate the remaining Chat modules under I3.
-   M2 still moves host mode packages under `loopx/hosts/`. Each net removal
-   lowers [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)
-   by the same count in that PR. The Core wheel already excludes both Chat
-   paths, so this move reduces the source directory count.
-3. **Unreferenced `examples/` scripts and source-text-pinning smokes.** Prune
-   unreferenced scripts under `examples/` (`200` unreferenced `.py` scripts /
-   `45,504` LOC; `209` scripts / `47,325` LOC across `.py/.sh/.mjs/.js/.ts` on
-   `main@f15ebdd16b`) and retire the `14` `examples/cli-*-command-modularization-smoke.py`
-   files that pin internal Python import/helper text instead of shipped CLI
-   invariants per [good-smokes](../../development/good-smokes.md).
+1. **Pre-Turn pilot CLI.** [#8884](https://github.com/loopx-project/loopx/pull/8884)
+   retired the superseded commands. Onboarding still calls `codex-cli-bootstrap-message`.
+2. **Flat Chat and host modules.** M1/M2 move remaining callers together under
+   I3. Lower the [current budget](../../../tests/architecture/top_level_module_budget.json)
+   in the same PR by the net reduction in counted modules. Measure the installed wheel
+   separately when claiming a smaller distribution. Resolve moves against the callers on current main. If main retired a host, migrate the surviving callers and keep its adapter out of the wheel.
+3. **Example and smoke retirement.** [#8883](https://github.com/loopx-project/loopx/pull/8883)
+   removed unused examples and [#9073](https://github.com/loopx-project/loopx/pull/9073)
+   retired duplicate checks. Before deleting a remaining smoke, identify its
+   callers and preserve its independent behavioral checks under the
+   [smoke retention policy](../../development/good-smokes.md).
 4. **Bounded RFC and ledger discipline.** Retain Appendix A below as frozen
    historical context only; new normative specifications and `ledger/` entries
    must be compact boundary, invariant, retirement, and evidence tables rather than
@@ -941,12 +1157,117 @@ diaries in this RFC.
    [public release workflow](../../../.github/workflows/release-artifacts.yml),
    [artifact verifier](../../../scripts/release_artifacts.py)
 
+   **D1 evidence and proposal for review.** The current Core wheel exposes
+   only the `standard` extra. It contains no Node executable. The
+   [resolver](../../../loopx/control_plane/runtime/node_probe.py) honors
+   `LOOPX_NODE_BIN` first and fails closed on an invalid explicit path.
+   Otherwise it checks PATH, then the interpreter's scripts directory.
+
+   Local 2.4.3 packaging trials with Node 24.21.0 measured a 16.9 MB
+   universal Core wheel and separate private runtime wheels of 39.3 MB
+   (macOS arm64), 44.3 MB (Linux arm64) and 35.0 MB (Windows x64).
+   macOS and Linux ran the runtime. Windows only passed cross-target
+   selection and file checks. Installing into the shared scripts directory
+   overwrote a pre-existing `node` command and uninstall removed it. With
+   universal and bundled Core wheels at the same version, uv selected the
+   bundled wheel even for bare Core on macOS.
+
+   **Historical release gap.** With local fixture wheels and sdists, pinning a helper
+   only under the Core `runtime` extra let the split checksum check pass
+   without the helper. The offline extra install then failed. Adding the
+   helper artifacts to that directory failed the unexpected-file check.
+   A conditional Meta pin was rejected. An unconditional pin passed but
+   installed the helper with every Meta install.
+
+   The artifact verifier also compares requested extras and marker text for
+   same-release pins between each wheel and its static sdist. Optional-to-default,
+   platform-condition and requested-extra drift fail before checksum or archive
+   writes. Package/extra names and pin spelling are normalized; marker text is
+   compared conservatively, without evaluating it on the build host or proving
+   semantic equivalence. Each Meta and companion wheel must also retain its
+   sdist's static `Requires-Python` declaration. Omitting or changing that
+   declaration, duplicate headers, or a dynamic source declaration fail before
+   writes. Ranges are compared as text, not by compatibility with the verifier's
+   interpreter or semantic equivalence.
+
+   The verifier now follows static exact same-release pins transitively,
+   including extras and platform markers, without evaluating them on the build
+   host or changing Meta's mandatory dependencies. Each referenced companion
+   needs a source distribution and at least one wheel; every wheel retains
+   identity, Python support and dependency-selection checks. Cycles are visited
+   once, and conflicting versions are rejected against the complete inventory
+   independent of traversal order. Missing artifacts fail before normalization
+   or checksum writes. Unreferenced artifacts remain rejected.
+   Local synthetic wheels pass the real offline installer: bare Core and Meta
+   omit the helper; the explicit Core extra installs it and its transitive data;
+   removal preserves Core and a pre-existing command. This qualifies artifact
+   inventory and selection, not an actual Node package, platform execution,
+   optional-artifact production in the candidate workflow or public resolution.
+   The candidate workflow now uses the same release verifier for its pip report.
+   Mandatory installs come from the verified Meta wheel, not every wheel in the
+   artifact manifest or untrusted dependency fields in the report. Each installed
+   LoopX distribution must match a verified wheel hash and release version;
+   missing required packages, duplicates, unknown LoopX packages and extra
+   requested roots fail. Unselected optional artifacts may remain absent. The
+   workflow retains `pip check` for dependency resolution; the verifier does not
+   implement an independent marker resolver. A real offline pip report over
+   synthetic packages reproduces the old optional-absence refusal and passes the
+   shared verifier under Python 3.11 without site packages. This does not qualify
+   public packages or produce a future runtime companion.
+
+   For option (c), consider a same-release platform companion with a private
+   executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node
+   version separate from the package version. Verify its optional artifacts
+   separately from Meta's required inventory. Before M3, demonstrate that
+   bare Core and Meta omit the companion, the extra resolves a matching
+   verified wheel on each supported platform, and removing it preserves
+   existing commands. Check the running executable after a switch, since
+   probing a new binary does not restart an existing service. D1 stays open.
+
+   Doctor now retains the existing validated runtime's Node/SQLite identity
+   when the caller's next-launch Node probe fails. `ready=false`, the original
+   diagnostic and an unexecuted semantic probe remain explicit; identity is
+   observation, not launch readiness. TCP guidance repairs the selected Node
+   before the existing explicit restart; stdio guidance uses the next invocation.
+   No automatic switch, new service identity or runtime companion is introduced.
+   Real TCP/stdio tests cover missing/unsupported launchers and a valid
+   replacement probe: in both cases the serving identity and PID remain
+   unchanged until explicit stop/restart, with absent-owner readback and
+   recovery. This closes a D1 diagnosis gap without deciding runtime packaging
+   or qualifying more platforms.
+
+   **Optional runtime package producer.** The existing
+   [split source preparer](../../../packages/loopx-core/prepare.py) now prepares
+   [`loopx-node-runtime`](../../../packages/loopx-node-runtime/README.md).
+   Its same-release sdist carries build sources and reuses the Desktop owner's
+   official Node pins, hash verification and safe extraction without importing
+   Core. Platform wheels keep the executable, full upstream license and payload
+   hashes inside `loopx_node_runtime`; they install no shared `node` command.
+   `python -m loopx_node_runtime` prints the private path for the existing
+   explicit `LOOPX_NODE_BIN` selection. Installation does not activate it or
+   restart an existing service. Node and package versions remain separate.
+   The macOS arm64 Node 24.23.0 wheel is 39.54 MB. Its sdist rebuild, clean
+   installation, explicit activation, package-version upgrade/rollback and
+   removal pass with the existing Core payload and command preserved. The
+   predecessor is a local version fixture using the same Node, not an older
+   published release. Six-target synthetic wheel tests cover tags, payload
+   ownership and missing/duplicate/symlink license rejection; only macOS arm64
+   has real execution evidence here. macOS wheels conservatively require 14+
+   because wheel tags cannot express Node's 13.5 floor. Bare Core and Meta
+   retain their existing dependencies. Core's `runtime` extra, optional-package
+   production in the candidate workflow, other native platforms and public
+   release qualification remain open; this producer does not close D1.
+
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
-   maintainers. Input: the 52 kernel-side import sites. Recommendation: keep
+   maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep
    only capabilities that the Turn driver, quota or heartbeat prompt require at
    runtime; everything else is a package. Resolve accidental eager imports
    through the registry rather than treating their existence as proof of core
    need. Record exact install/load/activation closures for minimal and standard.
+   Default-off context strategy resolves the same configuration without loading
+   session handoff and settlement execution. Selecting `auto` or requesting a
+   public execution export loads the existing owner. This reduces Core's Python
+   loading closure; it does not retire Python orchestration or qualify full D2.
    Deadline: selected composition before R1/M3; full inventory before M4.
 3. **D3 — Shim lifetime.** Owner: release owner. Options: one minor release
    (recommended) or two. Deadline: M1.
@@ -976,6 +1297,8 @@ Approval needs a reviewed decision, not implementation progress or silence.
 ---
 
 ## Appendix A: Execution ledger (non-normative)
+
+- [Installed Core interrupted checkpoint validation](ledger/monorepo-distribution-split-v0/2026-12-20-core-checkpoint-parser.md).
 
 ### 2026-09-26 — RFC opened
 

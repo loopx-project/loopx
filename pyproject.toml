@@ -4,13 +4,46 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopx"
-version = "2.4.2"
-description = "A Loop Engineering control plane for long-running agent goals (requires Node.js 24.21.0+)."
+version = "2.4.8"
+description = "Open, local-first stateful control plane for long-running AI coding agents across Codex, Claude Code, Gemini, DeepSeek, and custom runtimes (requires Node.js 24.21.0+)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
 authors = [{ name = "LoopX contributors" }]
+keywords = [
+  "ai-agents",
+  "coding-agents",
+  "long-horizon-agents",
+  "agent-control-plane",
+  "agent-orchestration",
+  "stateful-agents",
+  "codex",
+  "claude-code",
+  "mcp",
+  "multi-agent",
+  "autonomous-agents",
+  "developer-tools",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: JavaScript",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Build Tools",
+  "Topic :: Software Development :: Quality Assurance",
+]
 # Windows does not supply the IANA database used by zoneinfo for schedules.
 # The TypeScript control plane and OAR runtime require system Node.js >= 24.21.0
 # (MINIMUM_NODE_VERSION); pip cannot install Node.js.
@@ -71,7 +104,7 @@ test = [
 
 [project.scripts]
 loopx = "loopx.entrypoint:main"
-loopx-kunluncode = "loopx.kunluncode_goal_mode.cli:main"
+loopx-kunluncode = "loopx.hosts.kunluncode_goal_mode.cli:main"
 loopx-lark-provider = "loopx.extensions.lark.provider:main"
 loopx-openviking-history-export = "loopx.extensions.openviking_semantic_preference.history_export:main"
 loopx-openviking-semantic-preference = "loopx.extensions.openviking_semantic_preference.provider:main"
@@ -87,7 +120,7 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "loopx" = ["web/chat/*.html", "web/chat/*.json", "web/chat/assets/*", "web/chat/manifest.webmanifest", "web/chat/pwa/*"]
 "loopx.cli_commands" = ["public_default_contract.json"]
 "loopx.control_plane" = [
-  "*.json", "*.ts", "hosts/*.ts", "presentation/*.ts", "measure-worker.cjs",
+  "*.json", "*.ts", "chat/*.ts", "hosts/*.ts", "presentation/*.ts", "measure-worker.cjs",
   "meter_assets/LICENSE", "meter_assets/data/Unicode-LICENSE.txt", "meter_assets/cjs/package.json",
   "meter_assets/cjs/*.js", "meter_assets/cjs/*/*.js", "meter_assets/cjs/_virtual/_rolldown/*.js",
 ]
@@ -96,19 +129,27 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "loopx.control_plane.capabilities" = ["*.ts"]
 "loopx.control_plane.collaboration" = ["*.ts", "*.json"]
 "loopx.control_plane.coordination" = ["*.ts", "*.json"]
+"loopx.control_plane.domain_pack" = ["*.ts"]
 "loopx.control_plane.goals" = ["*.ts"]
 "loopx.control_plane.goals.goal_frontier" = ["*.ts"]
+"loopx.control_plane.handoff" = ["*.ts"]
+"loopx.control_plane.heartbeat" = ["*.ts", "*.json"]
 "loopx.control_plane.oar" = ["*.ts", "npm-runtime-manifest.json"]
 "loopx.control_plane.quota" = ["*.ts"]
 "loopx.control_plane.runtime" = ["*.ts"]
 "loopx.control_plane.scheduler" = ["*.ts"]
+"loopx.control_plane.status" = ["*.ts"]
 "loopx.control_plane.todos" = ["*.ts", "*.json"]
 "loopx.control_plane.turn_driver" = ["*.ts"]
+"loopx.control_plane.verify_tree" = ["*.ts"]
 "loopx.control_plane.work_items" = ["*.ts"]
 "*" = ["README.md", "README.zh-CN.md", "docs/*.md", "docs/protocols/*.md"]
+"loopx.canary" = ["module_metric_baseline.json"]
+"loopx.capabilities.reward_memory" = ["OUTBOUND.md", "OUTBOUND.zh-CN.md"]
 "loopx.capabilities.content_ops" = ["templates/*.json", "experiences/*.json"]
 "loopx.capabilities.pr_review_queue" = ["experiences/*/*/*.json", "experiences/*.md"]
 "loopx.capabilities.manager_context" = ["*.ts", "skills/loopx-manager/SKILL.md", "templates/*.md"]
+"loopx.extensions" = ["*.ts"]
 "loopx.extensions.lark" = ["extension.toml", "README.md", "docs/*.md"]
 "loopx.extensions.openviking_periodic_report" = ["extension.toml"]
 "loopx.extensions.openviking_semantic_preference" = ["extension.toml"]
@@ -118,8 +159,15 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "loopx.hosts.opencode" = ["*.js", "*.mjs", "README.md"]
 "loopx.hosts.opencode2" = ["*.mjs", "README.md"]
 "loopx.hosts.pi" = ["*.ts", "*.mjs", "README.md"]
-"loopx.kunluncode_goal_mode" = ["README.md"]
-"loopx.zcode_goal_mode" = ["README.md", "*.ts", "contract.json", "images/*.png"]
+"loopx.hosts.claude_goal_mode" = [
+  "README.md",
+  "settings.example.json",
+  ".claude-plugin/plugin.json",
+  "commands/*.md",
+  "hooks/*.json",
+]
+"loopx.hosts.kunluncode_goal_mode" = ["README.md"]
+"loopx.hosts.zcode_goal_mode" = ["README.md", "*.ts", "contract.json", "images/*.png"]
 
 [tool.setuptools.data-files]
 "share/loopx/skills/loopx-material" = [
@@ -220,15 +268,19 @@ faulthandler_timeout = 180
 faulthandler_exit_on_timeout = true
 markers = ["stage2c_e2e: real process Stage 2C correctness and recovery acceptance"]
 # Private snapshots and packaging copies are not source tests; optional provider suites have dedicated workflows.
-norecursedirs = [".*", "*.egg", ".local", "build", "dist", "deprecate", "node_modules", "venv", "packages/loopx-ark-turn", "packages/loopx-memt-turn"]
+norecursedirs = [".*", "*.egg", ".local", "build", "dist", "deprecated", "node_modules", "venv", "packages/loopx-memt-turn"]
 
 [tool.coverage.run]
 source = ["loopx"]
 relative_files = true
 
+[tool.ruff.lint]
+extend-select = ["W191"]
+
 [tool.mypy]
 python_version = "3.11"
 strict = true
+follow_imports = "silent"
 files = [
   "loopx/control_plane/__init__.py",
   "loopx/control_plane/coordination/canonical_snapshot.py",

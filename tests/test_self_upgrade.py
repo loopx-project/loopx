@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import subprocess
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -405,7 +407,7 @@ def test_unknown_or_stale_app_readback_never_certifies_success(
 def test_app_failure_preserves_cli_success_as_partial_result(monkeypatch):
     monkeypatch.setattr(
         "loopx.cli_commands.support_control_upgrade._upgrade_desktop",
-        lambda *_args: {
+        lambda *_args, **_kwargs: {
             "ok": False,
             "status": "failed",
             "changes_applied": False,
@@ -543,6 +545,85 @@ def test_unchanged_verified_package_keeps_prompt_recovery_available(tmp_path, mo
     assert result["upgrade_complete"] is False
 
 
+def test_upgrade_reports_unbuilt_selected_workbench_and_recovers(monkeypatch, tmp_path):
+    """Exercise command exit, machine result and human readback against an explicit directory."""
+    monkeypatch.setenv("LOOPX_UPDATE_WORKER", "1")
+    app = tmp_path / "chosen-app"
+    monkeypatch.setenv("LOOPX_WORKBENCH_DIR", str(app))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_upgrade.build_upgrade_plan",
+        lambda **_kwargs: {
+            "ok": True, "execute_requested": True, "plan": {"apply_supported": True},
+            "desktop_upgrade": {"status": "planned"},
+        },
+    )
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_update.execute_update_plan",
+        lambda payload, **_kwargs: {
+            **payload, "ok": True, "changes_applied": True,
+            "execution": {"installed_runtime_identity": {"package_version": "2.0.0"}},
+        },
+    )
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_upgrade._upgrade_desktop",
+        lambda *_, **_kwargs: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+    )
+    parser = argparse.ArgumentParser()
+    register_update_command(parser.add_subparsers(dest="command"), lambda _parser: None)
+    args = parser.parse_args(["upgrade"])
+    args.runtime_root = str(tmp_path / "runtime")
+    outputs = []
+
+    def run():
+        return handle_update_command(
+            args, registry_path=tmp_path / "registry.json", registry_was_supplied=True,
+            print_payload=lambda payload, _format, render: outputs.append((payload, render(payload))),
+            output_format=lambda _: "json",
+        )
+
+    assert run() == 1
+    failed, text = outputs[-1]
+    assert failed["ok"] is failed["upgrade_complete"] is False
+    assert failed["desktop_upgrade"]["ok"] is failed["changes_applied"] is True
+    assert failed["workbench_upgrade"]["status"] == "explicit_unbuilt"
+    assert failed["next_action"]["requires_explicit_approval"] is True
+    assert "Workbench" in failed["recommended_action"] and failed["recommended_action"] in text
+    assert text.startswith("LoopX upgrade incomplete.") and "explicit_unbuilt" in text
+    assert not app.exists()
+    _make_built_workbench(app)
+    assert run() == 0
+    success, text = outputs[-1]
+    assert success["ok"] is success["upgrade_complete"] is True
+    assert text.startswith("LoopX upgrade completed.") and "explicit_ready" in text
+
+
+@pytest.mark.parametrize("pending_prompt", [True, False])
+@pytest.mark.parametrize("app_ready", [True, False])
+def test_workbench_sync_error_preserves_other_recovery_and_redacts_details(pending_prompt, app_ready):
+    pending = {"kind": "apply_host_prompt_updates", "requires_explicit_approval": True}
+    with mock.patch("loopx.cli_commands.support_control_upgrade._sync_workbench_for_upgrade",
+                    side_effect=OSError("private fixture detail")), mock.patch(
+        "loopx.cli_commands.support_control_upgrade._upgrade_desktop",
+        return_value={"ok": app_ready, "status": "ready" if app_ready else "failed",
+                      "readback": {"app_version": "2.0.0"}},
+    ):
+        result = finish_upgrade({
+            "ok": True, "execute_requested": True, "upgrade_complete": not pending_prompt,
+            "execution": {"installed_runtime_identity": {"package_version": "2.0.0"}},
+            "desktop_upgrade": {"status": "planned"},
+            **({"next_action": pending, "recommended_action": "Review pending prompts."} if pending_prompt else {}),
+        }, timeout_seconds=5)
+    assert result["ok"] is result["upgrade_complete"] is False
+    assert result["workbench_upgrade"]["reason"] == "OSError"
+    text = render_upgrade_markdown(result)
+    assert "Workbench" in text and "private fixture detail" not in text
+    if pending_prompt:
+        assert result["next_action"] == pending and "Review pending prompts." in text
+    else:
+        assert result["next_action"]["kind"] == "review_or_rollback"
+
+
 def test_failed_cli_does_not_restart_the_app(monkeypatch):
     with mock.patch("loopx.cli_commands.support_control_upgrade._upgrade_desktop") as restart:
         result = finish_upgrade(
@@ -636,19 +717,31 @@ def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local
         return b"#!/usr/bin/env bash\nexit 0\n"
 
     def fake_run(cmd, **kwargs):
+        if cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, revision, "")
+        raise AssertionError(f"unexpected subprocess.run command: {cmd}")
+
+    def fake_installer(cmd, *, env, timeout_seconds, progress):
         seen["cmd"] = cmd
-        seen["env_ref"] = kwargs["env"]["LOOPX_WORKBENCH_REF"]
-        _make_built_workbench(tmp_path / "wb-home/apps/workbench")
-        return upgrade_mod.subprocess.CompletedProcess(cmd, 0, "", "")
+        seen["env_ref"] = env["LOOPX_WORKBENCH_REF"]
+        seen["installer_timeout"] = timeout_seconds
+        assert env["LOOPX_WORKBENCH_RELEASE_BUILD"] == "1"
+        workbench = tmp_path / "wb-home/apps/workbench"
+        _make_built_workbench(workbench)
+        (tmp_path / "wb-home/.git").mkdir()
+        (workbench / "node_modules/.loopx-web-inputs.json").write_text("[]")
+        return 0
 
     monkeypatch.setattr(upgrade_mod, "read_update_bytes", fake_read_update_bytes)
     monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(upgrade_mod, "_run_workbench_installer", fake_installer)
     monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
     res_updated = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
     assert res_updated["ok"] is True and res_updated["status"] == "updated"
     assert seen["url"] == f"https://raw.githubusercontent.com/loopx-project/loopx/{revision}/apps/workbench/install.sh"
     assert seen["env_ref"] == revision
     assert seen["timeout"] == 30
+    assert seen["installer_timeout"] == 30
     assert "--no-service" in seen["cmd"]
 
     # 3. Explicit LOOPX_WORKBENCH_DIR is never overwritten.
@@ -657,3 +750,602 @@ def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local
     monkeypatch.setenv("LOOPX_WORKBENCH_DIR", str(explicit_dir))
     res_explicit = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
     assert res_explicit["ok"] is True and res_explicit["status"] == "explicit_ready"
+
+
+def test_a_failed_standalone_build_cannot_become_current_by_advancing_git(tmp_path, monkeypatch):
+    from loopx.cli_commands import support_control_upgrade as upgrade
+
+    home = tmp_path / "checkout"
+    app_dir = home / "apps/workbench"
+    _make_built_workbench(app_dir)
+    monkeypatch.delenv("LOOPX_WORKBENCH_DIR", raising=False)
+    monkeypatch.setenv("LOOPX_WORKBENCH_HOME", str(home))
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(tmp_path / "releases"))
+    monkeypatch.setattr(upgrade.shutil, "which", lambda tool: tool)
+    (home / ".gitignore").write_text("node_modules/\ndist/\n")
+    shared = home / "shared.ts"
+    shared.write_text("old")
+    web = app_dir / "packages/web/dist/index.html"
+    web.write_text("old web")
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(home), *args], text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Build Test")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "commit.gpgSign", "false")
+    git("add", "--", ".gitignore", "shared.ts", "apps/workbench/packages/daemon/package.json")
+    git("commit", "-qm", "original")
+    old = git("rev-parse", "HEAD")
+    shared.write_text("new")
+    git("commit", "-qam", "next")
+    revision = git("rev-parse", "HEAD")
+    git("checkout", "--detach", "-q", old)
+    attempts = []
+    def installer(url, **kwargs):
+        attempts.append(url)
+        script = """set -eu
+cd "$LOOPX_WORKBENCH_HOME"
+git checkout --detach -q "$LOOPX_WORKBENCH_REF"
+echo "$LOOPX_WORKBENCH_REF" > .git/loopx-workbench-installed-revision
+"""
+        if len(attempts) == 1:
+            return (script + "exit 1\n").encode()
+        return (script + """cd apps/workbench
+echo '["shared.ts"]' > node_modules/.loopx-web-inputs.json
+echo module > node_modules/runtime.js
+echo web > packages/web/dist/index.html
+echo daemon > packages/daemon/dist/index.js
+""").encode()
+    monkeypatch.setattr(upgrade, "read_update_bytes", installer)
+    payload = {"execution": {"installed_runtime_identity": {"source_revision": revision}}}
+
+    def sync():
+        return upgrade._sync_workbench_for_upgrade(payload, timeout_seconds=15)
+
+    assert not sync()["ok"]
+    assert git("rev-parse", "HEAD") == revision and web.read_text() == "old web"
+    note = home / "retry.txt"
+    note.write_text("keep this")
+    monkeypatch.setattr(upgrade, "_upgrade_desktop", lambda *_, **_kwargs: {"ok": True, "status": "ready"})
+
+    def finish():
+        return upgrade.finish_upgrade(
+            {**payload, "ok": True, "desktop_upgrade": {"status": "planned"}}, timeout_seconds=15,
+        )
+
+    blocked = finish()
+    assert blocked["workbench_upgrade"]["status"] == "preserved_local_edits"
+    assert blocked["ok"] is blocked["upgrade_complete"] is False
+    assert "Workbench" in blocked["recommended_action"]
+    assert len(attempts) == 1 and note.read_text() == "keep this" and web.read_text() == "old web"
+    note.unlink()
+    assert sync()["status"] == "updated"
+    assert web.read_text().strip() == "web"
+    assert sync()["status"] == "current" and len(attempts) == 2
+    for output in (web, app_dir / "node_modules/runtime.js", app_dir / "packages/daemon/dist/index.js"):
+        output.write_text("stale")
+        assert sync()["status"] == "updated"
+        assert sync()["status"] == "current"
+    assert len(attempts) == 5
+    note.write_text("unrelated")
+    assert finish()["upgrade_complete"] is True
+    assert note.read_text() == "unrelated" and len(attempts) == 5
+    shared.write_text("local edits")
+    blocked = finish()
+    assert blocked["workbench_upgrade"]["status"] == "preserved_local_edits"
+    assert blocked["upgrade_complete"] is False
+    assert len(attempts) == 5 and shared.read_text() == "local edits"
+
+
+def test_workbench_installer_streams_sanitized_stages_and_enforces_timeout(tmp_path: Path):
+    import time
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    script = tmp_path / "install.sh"
+    secret_path = str(tmp_path / "private-home" / ".env")
+    script.write_text(
+        "\n".join([
+            "#!/usr/bin/env bash",
+            "echo '==> Checking what LoopX Workbench needs'",
+            f"echo '==> Getting abcdef0 from https://github.com/loopx-project/loopx.git into {tmp_path}/private-home'",
+            "echo '==> Installing dependencies and building'",
+            "echo 'added 120 packages in 3s'",
+            "echo '> @loopx/workbench-web build'",
+            "echo '> @loopx/workbench-daemon build'",
+            f"echo '==> Settings in {secret_path}'",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    stages: list[str] = []
+    code = upgrade_mod._run_workbench_installer(
+        ["bash", str(script)],
+        env=dict(os.environ),
+        timeout_seconds=15,
+        progress=stages.append,
+    )
+    assert code == 0
+    assert stages == [
+        "Checking LoopX Workbench prerequisites",
+        "Fetching LoopX Workbench source",
+        "Installing LoopX Workbench dependencies",
+        "Building LoopX Workbench",
+        "Finalizing LoopX Workbench configuration",
+    ]
+    assert all("private-home" not in stage and ".env" not in stage for stage in stages)
+
+    slow_script = tmp_path / "slow.sh"
+    slow_script.write_text("#!/usr/bin/env bash\nsleep 10\n", encoding="utf-8")
+    with pytest.raises(subprocess.TimeoutExpired):
+        upgrade_mod._run_workbench_installer(
+            ["bash", str(slow_script)],
+            env=dict(os.environ),
+            timeout_seconds=1,
+            progress=lambda _stage: None,
+        )
+
+    # If the progress callback raises (e.g., disk full while writing status.json),
+    # the installer subprocess must be terminated and reaped before returning so it
+    # cannot continue mutating files after the upgrade fails.
+    marker = tmp_path / "should-not-be-written.txt"
+    callback_script = tmp_path / "callback-fail.sh"
+    callback_script.write_text(
+        "\n".join([
+            "#!/usr/bin/env bash",
+            "echo '==> Installing dependencies and building'",
+            "sleep 0.4",
+            f"echo written > '{marker}'",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_on_install(stage: str) -> None:
+        if stage == "Installing LoopX Workbench dependencies":
+            raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        upgrade_mod._run_workbench_installer(
+            ["bash", str(callback_script)],
+            env=dict(os.environ),
+            timeout_seconds=15,
+            progress=fail_on_install,
+        )
+    time.sleep(0.6)
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX separate-session stdout writer test")
+@pytest.mark.parametrize("separate_session", [False, True])
+def test_workbench_installer_timeout_bounds_read_with_same_group_and_detached_stdout_writer(
+    tmp_path: Path, separate_session: bool
+):
+    import signal
+    import sys
+    import time
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    child_pid_file = tmp_path / f"child-{separate_session}.pid"
+    launcher = tmp_path / f"launcher-{separate_session}.py"
+    launcher.write_text(
+        "\n".join([
+            "import pathlib, subprocess, sys",
+            "print('==> Installing dependencies and building', flush=True)",
+            "child = subprocess.Popen(",
+            "    [sys.executable, '-c', 'import time; time.sleep(6)'],",
+            "    stdin=subprocess.DEVNULL,",
+            f"    start_new_session={separate_session!r},",
+            ")",
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')",
+            "raise SystemExit(child.wait())",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    stages: list[str] = []
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        upgrade_mod._run_workbench_installer(
+            [sys.executable, str(launcher)],
+            env=dict(os.environ),
+            timeout_seconds=1,
+            progress=stages.append,
+        )
+    elapsed = time.monotonic() - started
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert stages == ["Installing LoopX Workbench dependencies"]
+        assert elapsed < 3.0, (
+            f"installer timeout waited on inherited stdout writer "
+            f"(separate_session={separate_session}, elapsed={elapsed:.2f}s)"
+        )
+        if not separate_session:
+            # Same-process-group child must be terminated when the installer times out.
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            assert alive is False, f"same-group child pid {child_pid} still alive after timeout"
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_desktop_upgrade_reports_sanitized_phase_transitions(tmp_path: Path, monkeypatch):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    app = tmp_path / "LoopX.app"
+    (app / "Contents/MacOS").mkdir(parents=True)
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    monkeypatch.setattr(upgrade_mod, "_receipt_directory", lambda: receipt_dir)
+
+    observed_req: dict[str, str] = {}
+
+    def fake_restart(_app, request_id, channel, _timeout, *, target=None):
+        observed_req["id"] = request_id
+        observed_req["channel"] = channel
+
+    receipt_sequence = [
+        {"phase": "downloading", "update_checked": False, "pid": os.getpid()},
+        {"phase": "installing", "update_checked": False, "pid": os.getpid()},
+        {
+            "phase": "ready",
+            "app_version": "2.4.3",
+            "bundled_source_revision": "b" * 40,
+            "update_checked": True,
+            "pid": os.getpid(),
+            "runtime_identity": {"package_version": "2.4.3"},
+        },
+    ]
+
+    def fake_sleep(_seconds):
+        if receipt_sequence:
+            entry = receipt_sequence.pop(0)
+            (receipt_dir / f"{observed_req['id']}.json").write_text(
+                json.dumps({**entry, "request_id": observed_req["id"], "channel": observed_req["channel"]}),
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(upgrade_mod, "_restart_app", fake_restart)
+    monkeypatch.setattr(upgrade_mod.time, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        upgrade_mod,
+        "desktop_installation_status",
+        lambda *_a, **_kw: {"apps": [{"app_version": "2.4.3", "bundled_source_revision": "b" * 40}]},
+    )
+
+    stages: list[str] = []
+    result = upgrade_mod._upgrade_desktop(
+        {
+            "application": str(app),
+            "channel": "main",
+            "app_version": "2.2.0",
+            "preparation_supported": False,
+        },
+        timeout_seconds=10,
+        progress=stages.append,
+    )
+    assert result["ok"] is True and result["status"] == "ready"
+    assert stages == [
+        "Restarting LoopX Desktop App",
+        "Verifying LoopX Desktop App services",
+        "Downloading LoopX Desktop App update",
+        "Installing LoopX Desktop App update",
+    ]
+
+
+def test_desktop_upgrade_keeps_receipt_supervision_and_prepared_dir_on_post_restart_progress_error(
+    tmp_path: Path, monkeypatch
+):
+    import errno
+    import plistlib
+    import threading
+    import time
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+    from loopx.file_lock import exclusive_file_lock
+
+    app = tmp_path / "LoopX.app"
+    macos_dir = app / "Contents/MacOS"
+    macos_dir.mkdir(parents=True)
+    helper = macos_dir / "LoopX"
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    helper.write_text(
+        "\n".join([
+            "#!/usr/bin/env python3",
+            "import json, pathlib, sys",
+            "req = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--loopx-upgrade-request='))",
+            "channel = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--loopx-upgrade-channel='))",
+            f"prepared = pathlib.Path({str(receipt_dir)!r}) / f'{{req}}.prepared'",
+            "prepared.mkdir(parents=True, exist_ok=True)",
+            "(prepared / 'candidate.tar.gz').write_text('signed-archive', encoding='utf-8')",
+            "print(json.dumps({'ok': True, 'channel': channel, 'target': '2.4.4'}))",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleExecutable": "LoopX"})
+    )
+
+    monkeypatch.setattr(upgrade_mod, "_receipt_directory", lambda: receipt_dir)
+    monkeypatch.setattr(
+        upgrade_mod,
+        "desktop_installation_status",
+        lambda *_a, **_kw: {"apps": [{"app_version": "2.4.4", "bundled_source_revision": "c" * 40}]},
+    )
+
+    worker_lock = tmp_path / "install.worker"
+    observed: dict[str, Any] = {}
+    reader_threads: list[threading.Thread] = []
+
+    def fake_restart(_app, request_id, channel, _timeout, *, target=None):
+        observed["request_id"] = request_id
+        observed["target"] = target
+
+        def delayed_reader() -> None:
+            time.sleep(0.35)
+            prepared_file = receipt_dir / f"{request_id}.prepared" / "candidate.tar.gz"
+            observed["prepared_exists_on_read"] = prepared_file.is_file()
+            observed["prepared_content"] = (
+                prepared_file.read_text(encoding="utf-8") if prepared_file.is_file() else None
+            )
+            try:
+                with exclusive_file_lock(worker_lock, timeout_seconds=0, operation="probe"):
+                    observed["lock_held_during_wait"] = False
+            except TimeoutError:
+                observed["lock_held_during_wait"] = True
+            (receipt_dir / f"{request_id}.json").write_text(
+                json.dumps({
+                    "request_id": request_id,
+                    "channel": channel,
+                    "phase": "ready",
+                    "app_version": "2.4.4",
+                    "bundled_source_revision": "c" * 40,
+                    "update_checked": True,
+                    "pid": os.getpid(),
+                    "runtime_identity": {"package_version": "2.4.4"},
+                }),
+                encoding="utf-8",
+            )
+
+        thread = threading.Thread(target=delayed_reader, daemon=True)
+        reader_threads.append(thread)
+        thread.start()
+
+    monkeypatch.setattr(upgrade_mod, "_restart_app", fake_restart)
+
+    def fail_on_verify(stage: str) -> None:
+        if stage == "Verifying LoopX Desktop App services":
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    plan = {
+        "application": str(app),
+        "channel": "main",
+        "app_version": "2.2.0",
+        "preparation_supported": True,
+    }
+    with exclusive_file_lock(worker_lock, timeout_seconds=0, operation="worker"):
+        result = upgrade_mod._upgrade_desktop(
+            plan, timeout_seconds=5, progress=fail_on_verify
+        )
+    for thread in reader_threads:
+        thread.join(timeout=2)
+
+    assert observed["prepared_exists_on_read"] is True
+    assert observed["prepared_content"] == "signed-archive"
+    assert observed["lock_held_during_wait"] is True
+    assert result["ok"] is True
+    assert result["status"] == "ready"
+    assert result["progress_error"] == "OSError"
+    assert not (receipt_dir / f"{observed['request_id']}.prepared").exists()
+    assert not (receipt_dir / f"{observed['request_id']}.json").exists()
+
+    # True readback timeout after a post-restart progress failure must still clean up.
+    timed_out_req: dict[str, str] = {}
+
+    def noop_restart(_app, request_id, _channel, _timeout, *, target=None):
+        timed_out_req["request_id"] = request_id
+
+    monkeypatch.setattr(upgrade_mod, "_restart_app", noop_restart)
+    timeout_result = upgrade_mod._upgrade_desktop(
+        plan, timeout_seconds=1, progress=fail_on_verify
+    )
+    assert timeout_result["ok"] is False
+    assert timeout_result["status"] == "readback_timeout"
+    assert timeout_result["progress_error"] == "OSError"
+    assert not (receipt_dir / f"{timed_out_req['request_id']}.prepared").exists()
+    assert not (receipt_dir / f"{timed_out_req['request_id']}.json").exists()
+
+
+def test_upgrade_plan_preserves_installed_manifest_ref_source_and_desktop_pairing(
+    monkeypatch, tmp_path
+):
+    app = app_fixture(tmp_path, version="0.0.0-main.2.1")
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_upgrade._applications", lambda: (app,)
+    )
+    monkeypatch.delenv("LOOPX_REF", raising=False)
+    monkeypatch.delenv("LOOPX_REPO", raising=False)
+
+    for ref, cli_rev, expected_pairing, expected_channel in (
+        ("stable", "a" * 40, "paired", "stable"),
+        ("main", "b" * 40, "mismatch", "main"),
+        ("a" * 40, None, "unknown", "main"),
+    ):
+        doctor = snapshot_doctor(ref)
+        if cli_rev is not None:
+            doctor["service_runtime_identity"] = {"source_revision": cli_rev}
+        result = build_upgrade_plan(doctor_payload=doctor, action=UpdateAction.PLAN)
+        assert result["source"]["ref"] == ref
+        assert result["source"]["ref_source"] == "installed_manifest"
+        assert result["source"]["channel"] == "github_archive_stable"
+        assert result["desktop_upgrade"]["pairing"] == expected_pairing
+        assert result["desktop_upgrade"]["channel"] == expected_channel
+
+    missing = snapshot_doctor("stable")
+    missing["install_freshness"].pop("manifest_source_ref")
+    fallback = build_upgrade_plan(doctor_payload=missing, action=UpdateAction.PLAN)
+    assert fallback["source"]["ref"] == "stable"
+    assert fallback["desktop_upgrade"]["channel"] == "main"
+
+    override = build_upgrade_plan(
+        doctor_payload=snapshot_doctor("stable"),
+        ref="main",
+        action=UpdateAction.PLAN,
+    )
+    assert override["source"]["ref"] == "main"
+    assert override["source"]["ref_source"] == "override"
+    assert override["source"]["channel"] == "github_archive_override"
+    assert override["desktop_upgrade"]["channel"] == "main"
+
+    pip_doctor = {
+        "package": {
+            "install_kind": "python_distribution",
+            "python_distribution": {"installer": "pip"},
+        },
+        "service_runtime_identity": {"source_revision": "a" * 40},
+    }
+    pip_plan = build_upgrade_plan(doctor_payload=pip_doctor, action=UpdateAction.PLAN)
+    assert pip_plan["desktop_upgrade"]["channel"] == "main"
+    assert pip_plan["desktop_upgrade"]["pairing"] == "paired"
+
+
+def test_finish_upgrade_refreshes_desktop_version_pairing_and_emits_progress(
+    monkeypatch, tmp_path
+):
+    import subprocess
+
+    app = app_fixture(tmp_path, version="0.0.0-main.1.0")
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    info.update(LoopXUpgradePreparation=1, CFBundleExecutable="loopx-control-plane")
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    directory = tmp_path / "receipts"
+    directory.mkdir()
+    module = "loopx.cli_commands.support_control_upgrade."
+    monkeypatch.setattr(module + "_applications", lambda: (app,))
+    monkeypatch.setattr(module + "_receipt_directory", lambda: directory)
+
+    monkeypatch.setattr(module + "_sync_workbench_for_upgrade", lambda *a, **kw: {"ok": True, "changes_applied": False})
+    plan = desktop_upgrade_plan("main", cli_source_revision="b" * 40)
+    assert plan["app_version"] == "0.0.0-main.1.0"
+    assert plan["bundled_source_revision"] == "a" * 40
+    assert plan["pairing"] == "mismatch"
+
+    def prepare(argv, **_kwargs):
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({"ok": True, "channel": "main", "target": "0.0.0-main.2.0"}),
+        )
+
+    receipt_path_holder: list[Path] = []
+    request_meta: dict[str, str] = {}
+
+    def restart(_app, request_id, channel, _timeout, *, target):
+        request_meta["request_id"] = request_id
+        request_meta["channel"] = channel
+        request_meta["target"] = target
+        receipt_file = directory / f"{request_id}.json"
+        receipt_path_holder.append(receipt_file)
+        # Simulate in-flight startup phase before the bundle finishes updating.
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "request_id": request_id,
+                    "channel": channel,
+                    "app_version": "0.0.0-main.1.0",
+                    "phase": "starting_services",
+                }
+            )
+        )
+
+    polls = {"count": 0}
+
+    def fake_sleep(_seconds):
+        polls["count"] += 1
+        if polls["count"] == 2:
+            # Simulate the replaced App bundle and verified ready receipt.
+            updated_info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            updated_info["CFBundleShortVersionString"] = request_meta["target"]
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(updated_info))
+            (app / "Contents/Resources/runtime/identity.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "desktop_runtime_bundle_v1",
+                        "source_revision": "b" * 40,
+                    }
+                )
+            )
+            receipt_path_holder[0].write_text(
+                json.dumps(
+                    {
+                        "request_id": request_meta["request_id"],
+                        "channel": request_meta["channel"],
+                        "app_version": request_meta["target"],
+                        "bundled_source_revision": "b" * 40,
+                        "phase": "ready",
+                        "update_checked": True,
+                        "pid": os.getpid(),
+                        "runtime_identity": {"source_revision": "b" * 40},
+                    }
+                )
+            )
+
+    monkeypatch.setattr(module + "subprocess.run", prepare)
+    monkeypatch.setattr(module + "_restart_app", restart)
+    monkeypatch.setattr(module + "time.sleep", fake_sleep)
+
+    stages: list[str] = []
+    progress = UpdateProgress(enabled=False)
+
+    def record_progress(stage: str) -> None:
+        stages.append(stage)
+        progress.report(stage)
+
+    try:
+        result = finish_upgrade(
+            {
+                "ok": True,
+                "changes_applied": False,
+                "upgrade_complete": True,
+                "execution": {
+                    "installed_runtime_identity": {
+                        "package_version": "0.3.1",
+                        "source_revision": "b" * 40,
+                    }
+                },
+                "desktop_upgrade": plan,
+            },
+            timeout_seconds=10,
+            progress=record_progress,
+        )
+        snapshot = progress.snapshot()
+    finally:
+        progress.stop()
+
+    assert result["ok"] is True
+    assert result["upgrade_complete"] is True
+    assert result["changes_applied"] is True
+    desktop = result["desktop_upgrade"]
+    assert desktop["status"] == "ready"
+    assert desktop["app_version"] == "0.0.0-main.2.0"
+    assert desktop["bundled_source_revision"] == "b" * 40
+    assert desktop["pairing"] == "paired"
+    assert desktop["changes_applied"] is True
+    assert stages == [
+        "Preparing App update before restart; then verifying native service readiness",
+        "Preparing LoopX Desktop App update",
+        "Restarting LoopX Desktop App",
+        "Verifying LoopX Desktop App services",
+    ]
+    assert snapshot["stalled"] is False
+    assert snapshot["stage"] == "Verifying LoopX Desktop App services"

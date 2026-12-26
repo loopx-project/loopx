@@ -15,30 +15,44 @@ from pathlib import Path
 from runpy import run_path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-# These are distribution exclusions, not an authority or activation policy.
-EXCLUDED_TREES = ("loopx/web/", "loopx/canary/")
+LARK_TS_SOURCE = Path("packages/loopx-lark/src")
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
+CORE_ZCODE_IMAGES = "loopx/hosts/zcode_goal_mode/images/*.png"
 META_SOURCE_PACKAGE = "loopx-meta"
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
+CLI_COMPAT_FILES = {
+    Path("loopx/cli.py"),
+    Path("loopx/cli_commands/canary.py"),
+    Path("loopx/cli_commands/canary_release_qualification.py"),
+    Path("loopx/cli_commands/goal_channel.py"),
+    Path("loopx/cli_commands/goal_channel_operation.py"),
+}
+CLI_COMPAT_TREES = (Path("loopx/canary"), Path("loopx/control_plane/testing"))
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# Read the installer's stdlib-only manifest without importing the checkout.
+WORKSPACE_NATIVE_CHAT_MODULES = run_path(
+    str(REPOSITORY / "loopx/python_install_owner.py")
+)["WORKSPACE_NATIVE_CHAT_MODULES"]
 WORKSPACE_MODULES = {
     "loopx/chat.py",
-    # Native session adapters use the Workspace store and original conversation.
-    "loopx/capabilities/native_chat/session_calendar_tasks.py",
-    "loopx/capabilities/native_chat/steward_managed_mode.py",
-    "loopx/capabilities/native_chat/steward_monitor.py",
-    "loopx/capabilities/native_chat/steward_reports.py",
-    "loopx/capabilities/native_chat/steward_turn.py",
-    "loopx/capabilities/native_chat/steward_turn_common.py",
-    "loopx/capabilities/native_chat/steward_turn_context.py",
-    "loopx/capabilities/native_chat/steward_turn_execution.py",
-    "loopx/capabilities/native_chat/steward_turn_recovery.py",
+    *(module.replace(".", "/") + ".py" for module in WORKSPACE_NATIVE_CHAT_MODULES),
     "loopx/dashboard_launcher.py",
+    "loopx/cli_commands/support_control.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
+    "loopx/attached_session.py",
+    "loopx/attached_session_api.py",
+    "loopx/cli_commands/worker_bridge.py",
     "loopx/control_plane/collaboration/steward_reports.ts",
     "loopx/extensions/lark/steward_reports.py",
+    # HTTP adapters that require the Workspace Chat package at import time.
+    "loopx/presentation/codex_attached_api.py",
+    "loopx/presentation/configuration_api.py",
+    "loopx/presentation/explore_results_api.py",
+    "loopx/presentation/goal_amendment_api.py",
+    "loopx/presentation/goal_direction_api.py",
+    "loopx/presentation/request_control_api.py",
     "loopx/presentation/research_analysis_api.py",
     "loopx/presentation/runtime_workspace.py",
 }
@@ -86,7 +100,7 @@ EXPLORE_CORE_FILES = {
     "__init__.py", "activation.py", "candidate_content.py", "catalog_entry.py",
     "composition_frontier.py", "execution_observation.py", "harness_gate.py",
     "machine_defaults.py", "measurements.py", "research_evidence.py",
-    "research_frontier.py", "result_log.py", "result_writeback.py",
+    "recent_findings.py", "research_frontier.py", "result_log.py", "result_writeback.py",
     "turn_context.py", "README.md", "README.zh-CN.md",
 }
 RESEARCH_FILES = {
@@ -115,6 +129,7 @@ CAPABILITY_ENTRY_MODULES = {
     RECALL_DISTRIBUTION: {
         Path("loopx/capabilities/agent_turn_recall/cli.py"),
         Path("loopx/capabilities/agent_turn_recall/core.py"),
+        Path("loopx/capabilities/agent_turn_recall/turn_memory.py"),
     },
     PR_REVIEW_DISTRIBUTION: {
         Path("loopx/cli_commands/pr_review.py"),
@@ -159,12 +174,10 @@ def _optional_capability_sources(sources: list[Path]) -> dict[str, set[Path]]:
 
 
 def _workspace_source(path: Path) -> bool:
-    # Core owns typed action receipts, including operation handoffs read by its Inbox.
-    if path.as_posix() == "loopx/chat_action_store.py":
-        return False
     return (
         path.as_posix() in WORKSPACE_MODULES
         or path.is_relative_to("loopx/chat")
+        or path.is_relative_to("loopx/managed_runtime")
         or (path.parent == Path("loopx") and path.name.startswith("chat_"))
     )
 
@@ -174,19 +187,26 @@ def _benchmark_execution_source(path: Path) -> bool:
     return name.startswith(BENCHMARK_EXECUTION_PREFIXES) and name not in BENCHMARK_CATALOG_FILES
 
 
+def _cli_compat_source(path: Path) -> bool:
+    return path in CLI_COMPAT_FILES or any(path.is_relative_to(tree) for tree in CLI_COMPAT_TREES)
+
+
 def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
-    sources = _tracked_loopx_sources(repository)
+    sources = _tracked_loopx_sources(repository, (LARK_TS_SOURCE / "*.ts").as_posix())
+    if LARK_TS_SOURCE / "index.ts" not in sources:
+        raise ValueError("missing shared @loopx/lark sources")
     optional = set().union(*_optional_capability_sources(sources).values())
     sources = [path for path in sources if (
                    path.suffix in SOURCE_SUFFIXES
                    or path == CORE_METER_WORKER
                    or path.is_relative_to(CORE_METER_ASSETS)
+                   or path.match(CORE_ZCODE_IMAGES)
                )
                and path not in optional
-               and path.as_posix() != "loopx/cli.py"
+               and not _cli_compat_source(path)
                and not _workspace_source(path)
-               and not path.as_posix().startswith(EXCLUDED_TREES)]
+               and not path.is_relative_to("loopx/web")]
     if not sources or not (repository / "loopx/entrypoint.py").is_file():
         raise ValueError("a complete LoopX source checkout is required")
     with (repository / "pyproject.toml").open("rb") as project:
@@ -228,7 +248,8 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         source = repository / relative
         if source.is_symlink() or not source.resolve().is_relative_to(repository):
             raise ValueError("distribution source must stay inside the checkout")
-        target = output / relative
+        # Resolve @loopx/lark under the same package root as the full wheel.
+        target = output / "loopx" / relative if relative.is_relative_to(LARK_TS_SOURCE) else output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     package = repository / "packages" / distribution
@@ -243,15 +264,16 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         manifest += "graft loopx/web/chat\n"
     elif distribution == "loopx-core":
         manifest += f"include {CORE_METER_WORKER.as_posix()}\ngraft {CORE_METER_ASSETS.as_posix()}\n"
+        manifest += f"include {CORE_ZCODE_IMAGES}\n"
     elif distribution == CLI_COMPAT_DISTRIBUTION:
         manifest += "include VERSION requires-release.txt\n"
     (output / "MANIFEST.in").write_text(manifest, encoding="utf-8")
     return output
 
 
-def _tracked_loopx_sources(repository: Path) -> list[Path]:
+def _tracked_loopx_sources(repository: Path, *extra: str) -> list[Path]:
     names = subprocess.check_output(
-        ["git", "ls-files", "--cached", "-z", "--", "loopx"], cwd=repository,
+        ["git", "ls-files", "--cached", "-z", "--", "loopx", *extra], cwd=repository,
     ).split(b"\0")
     return [Path(name.decode("utf-8")) for name in names if name]
 
@@ -312,11 +334,24 @@ def prepare_cli_compat_source(output: Path, *, repository: Path = REPOSITORY) ->
     repository = repository.resolve()
     sources = sorted(
         path for path in _tracked_loopx_sources(repository)
-        if path == Path("loopx/cli.py") or (path.is_relative_to("loopx/canary") and path.suffix in SOURCE_SUFFIXES)
+        if path.suffix in SOURCE_SUFFIXES and _cli_compat_source(path)
     )
-    if not {Path("loopx/cli.py"), Path("loopx/canary/__init__.py")} <= set(sources):
+    required = CLI_COMPAT_FILES | {tree / "__init__.py" for tree in CLI_COMPAT_TREES}
+    if not required <= set(sources):
         raise ValueError("the complete LoopX CLI source is required")
     output = _stage_source(output, repository, CLI_COMPAT_DISTRIBUTION, sources)
+    # Preserve argparse's exact choice order, including aliases. Inspect this
+    # checkout, never a previously installed CLI or its providers.
+    order = subprocess.check_output([sys.executable, "-I", "-S", "-c", """
+import argparse, json, sys
+sys.path.insert(0, ".")
+from loopx.cli import build_parser
+commands = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+print(json.dumps(list(commands.choices)))
+"""], cwd=repository)
+    (output / "loopx/cli-command-order.json").write_text(
+        json.dumps(json.loads(order)), encoding="ascii",
+    )
     _pin_release_dependencies(output, repository, SPLIT_RUNTIME_DISTRIBUTIONS)
     return output
 
@@ -328,17 +363,47 @@ def prepare_meta_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     return output
 
 
+def prepare_node_runtime_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
+    # Packaging adapter only: the Desktop owner retains official pins, download
+    # and safe extraction. Its Core-only staging imports are lazy, so the sdist
+    # builds without Core or a source checkout and installs no build support.
+    repository = repository.resolve()
+    output = _stage_source(output, repository, "loopx-node-runtime", [])
+    for source, name in (
+        ("scripts/desktop_node_sidecar.py", "desktop_node_sidecar.py"),
+        ("packages/loopx-node-runtime/setup.py", "setup.py"),
+    ):
+        shutil.copyfile(repository / source, output / name)
+    version = run_path(str(repository / "loopx/__init__.py"))["__version__"]
+    (output / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    package = output / "loopx_node_runtime"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__main__.py").write_text(
+        'from pathlib import Path\nimport os\n'
+        'print(Path(__file__).resolve().with_name("node.exe" if os.name == "nt" else "node"))\n',
+        encoding="utf-8",
+    )
+    (output / "MANIFEST.in").write_text(
+        "include VERSION desktop_node_sidecar.py\nrecursive-include loopx_node_runtime *.py\n",
+        encoding="utf-8",
+    )
+    return output
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--distribution",
-        choices=["loopx", *SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION],
+        choices=["loopx", *SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION, "loopx-node-runtime"],
         default="loopx-core",
     )
     args = parser.parse_args()
     if args.distribution == "loopx":
         output = prepare_meta_source(args.output)
+    elif args.distribution == "loopx-node-runtime":
+        output = prepare_node_runtime_source(args.output)
     elif args.distribution == "loopx-core":
         output = prepare_core_source(args.output)
     elif args.distribution == WORKSPACE_DISTRIBUTION:

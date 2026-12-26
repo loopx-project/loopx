@@ -2,64 +2,85 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
-import hashlib
-import json
-import os
+import importlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
-from ..hosts.oar_client import ensure_oar_execution_engine
-from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
-from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from ..control_plane.turn_driver.codex_sessions import (
-    _lineage,
-    _select_codex_cli_session_snapshot,
-    _session_path,
-    _store_codex_cli_session,
-    select_codex_cli_session,
-)
-from ..control_plane.turn_driver.execution_profile import managed_execution_profile
-from ..control_plane.turn_driver.host_binding import (
-    HostResultWithSessionCandidate,
-    dsh_operation_module_path,
-    dsh_output_token_budget,
-)
-from ..control_plane.turn_driver.host_failure import BuiltInHostError
-from ..control_plane.effect_program import SettlementBindingKind
-from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
-from ..control_plane.operator_credential import (
-    OPERATOR_CREDENTIAL_ENV_VARS,
-    OPERATOR_ENDPOINT_ENV_VAR,
-)
-from ..control_plane.operator_provider import (
-    MESSAGES_COMPATIBILITY_OK,
-    messages_endpoint_compatibility,
-)
+if TYPE_CHECKING:
+    from ..control_plane.effect_program import SettlementBindingKind
+    from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from ..hosts.dsh.turn_host_adapter import DshSession
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DshHostConfig": ("..hosts.dsh.turn_host_adapter", "DshHostConfig"),
+    "DshSession": ("..hosts.dsh.turn_host_adapter", "DshSession"),
+    "run_dsh_host": ("..hosts.dsh.turn_host_adapter", "run_dsh_host"),
+    "resolve_dsh_home": ("..hosts.dsh.turn_host_adapter", "resolve_dsh_home"),
+    "dsh_session_profile_digest": ("..hosts.dsh.session_profile", "dsh_session_profile_digest"),
+    "has_unbound_sdk_history": ("..hosts.dsh.session_profile", "has_unbound_sdk_history"),
+    "DSH_SDK_SESSION_FILE": ("..hosts.dsh_capabilities", "DSH_SDK_SESSION_FILE"),
+    "FirstPartyHostGoalAdmission": (
+        "..control_plane.goals.first_party_host_admission",
+        "FirstPartyHostGoalAdmission",
+    ),
+    "_lineage": ("..control_plane.turn_driver.codex_sessions", "_lineage"),
+    "_select_codex_cli_session_snapshot": (
+        "..control_plane.turn_driver.codex_sessions",
+        "_select_codex_cli_session_snapshot",
+    ),
+    "_session_path": ("..control_plane.turn_driver.codex_sessions", "_session_path"),
+    "_store_codex_cli_session": ("..control_plane.turn_driver.codex_sessions", "_store_codex_cli_session"),
+    "select_codex_cli_session": ("..control_plane.turn_driver.codex_sessions", "select_codex_cli_session"),
+    "managed_execution_profile": (
+        "..control_plane.turn_driver.execution_profile",
+        "managed_execution_profile",
+    ),
+    "HostResultWithSessionCandidate": (
+        "..control_plane.turn_driver.host_binding",
+        "HostResultWithSessionCandidate",
+    ),
+    "dsh_operation_module_path": ("..control_plane.turn_driver.host_binding", "dsh_operation_module_path"),
+    "dsh_output_token_budget": ("..control_plane.turn_driver.host_binding", "dsh_output_token_budget"),
+    "BuiltInHostError": ("..control_plane.turn_driver.host_failure", "BuiltInHostError"),
+    "bind_recovery_native_session": (
+        "..control_plane.turn_driver.host_failure",
+        "bind_recovery_native_session",
+    ),
+    "without_recovery_native_session": (
+        "..control_plane.turn_driver.host_failure",
+        "without_recovery_native_session",
+    ),
+    "SettlementBindingKind": ("..control_plane.effect_program", "SettlementBindingKind"),
+    "OPERATOR_CREDENTIAL_ENV_VARS": ("..control_plane.operator_credential", "OPERATOR_CREDENTIAL_ENV_VARS"),
+    "OPERATOR_ENDPOINT_ENV_VAR": ("..control_plane.operator_credential", "OPERATOR_ENDPOINT_ENV_VAR"),
+    "MESSAGES_COMPATIBILITY_OK": ("..control_plane.operator_provider", "MESSAGES_COMPATIBILITY_OK"),
+    "messages_endpoint_compatibility": (
+        "..control_plane.operator_provider",
+        "messages_endpoint_compatibility",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 DshHostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
-
-
-def dsh_session_profile_digest(arguments: Mapping[str, Any]) -> str | None:
-    ensure_oar_execution_engine()
-    cordis = arguments.get("cordis")
-    patch = Path(cordis).expanduser().resolve() if cordis is not None else None
-    profile = {
-        **{key: arguments[key] for key in ("provider", "model", "reasoning_effort", "max_tokens")},
-        "engine": "oar-dsh-v0",
-        "workspace": str(arguments["workspace"]),
-        "dsh_home": str(arguments["session_root"]),
-        "runtime_bin": str(arguments["runtime_bin"]) if arguments.get("runtime_bin") else None,
-        # Bind the resolved endpoint without retaining its URL or authentication.
-        "endpoint": arguments["env"].get(OPERATOR_ENDPOINT_ENV_VAR, os.environ.get(OPERATOR_ENDPOINT_ENV_VAR)),
-        "cordis": str(patch) if patch is not None else None,
-        "cordis_digest": hashlib.sha256(patch.read_bytes()).hexdigest() if patch is not None else None,
-    }
-    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
-
-
-_dsh_session_profile = dsh_session_profile_digest
 
 
 def _prepare_dsh_session(
@@ -100,36 +121,35 @@ def _prepare_dsh_session(
     ):
         return None
 
-    profile_digest = dsh_session_profile_digest(arguments)
-    if action == "start_new" and profile_digest is None:
-        return None
-    lineage = _lineage(
+    host_error = _resolve("BuiltInHostError")
+    dsh_session_cls = _resolve("DshSession")
+    session_file = _resolve("DSH_SDK_SESSION_FILE")
+    profile_digest = _resolve("dsh_session_profile_digest")(arguments)
+    lineage = _resolve("_lineage")(
         request,
         session_scope=session_scope,
         checked_lineage={key: str(identity.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")},
     )
     if action == "resume":
         def selected_binding() -> dict[str, Any] | None:
-            return select_codex_cli_session(
+            return _resolve("select_codex_cli_session")(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-                goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
+                goal_admission=goal_admission, session_file=session_file,
             )
 
         original = selected_binding()
         if original is None:
-            if profile_digest is None:
-                return None
-            raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
+            raise host_error("dsh_session_binding_missing", failure_kind="contract_rejected")
         native_id = original["session_id"]
         if (original["session_profile_digest"] != profile_digest
                 or original.get("goal_ref") != request.get("goal_ref")):
-            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+            raise host_error("dsh_session_binding_changed", failure_kind="contract_rejected")
 
         def confirm_resume() -> None:
             if selected_binding() != original:
-                raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+                raise host_error("dsh_session_binding_changed", failure_kind="contract_rejected")
 
-        return DshSession(session_id=native_id, confirm_resume=confirm_resume)
+        return dsh_session_cls(session_id=native_id, confirm_resume=confirm_resume)
 
     if replacing:
         from ..capabilities.context_strategy.turn_hooks import read_context_strategy_state
@@ -140,9 +160,9 @@ def _prepare_dsh_session(
         )
         pending = state.get("pending_handoff") or {}
         backup = state.get("prior_session_binding_backup") or {}
-        prior, binding = _select_codex_cli_session_snapshot(
+        prior, binding = _resolve("_select_codex_cli_session_snapshot")(
             runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-            goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
+            goal_admission=goal_admission, session_file=session_file,
         )
         if (
             state.get("state_conflict") is True
@@ -156,7 +176,7 @@ def _prepare_dsh_session(
                 or binding.get("goal_ref") != request.get("goal_ref")
             ))
         ):
-            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+            raise host_error("dsh_session_binding_changed", failure_kind="contract_rejected")
 
         def capture_candidate(native_id: str) -> None:
             on_epoch_candidate({
@@ -168,23 +188,26 @@ def _prepare_dsh_session(
                 "previous_binding": prior,
             })
 
-        return DshSession(session_id=None, store_created=capture_candidate)
+        return dsh_session_cls(session_id=None, store_created=capture_candidate)
 
-    binding_path = _session_path(
-        runtime_root, lineage, session_scope=session_scope, session_file=DSH_SDK_SESSION_FILE,
+    binding_path = _resolve("_session_path")(
+        runtime_root, lineage, session_scope=session_scope, session_file=session_file,
     )
     if binding_path.exists() or binding_path.is_symlink():
-        raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
+        raise host_error("dsh_session_binding_conflict", failure_kind="contract_rejected")
+
+    if session_scope == "todo" and _resolve("has_unbound_sdk_history")(arguments):
+        raise host_error("dsh_session_binding_missing", failure_kind="contract_rejected")
 
     def store_created(native_id: str) -> None:
         written_doc: dict[str, Any] | None = None
 
         def store() -> None:
             nonlocal written_doc
-            written_doc = _store_codex_cli_session(
+            written_doc = _resolve("_store_codex_cli_session")(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
                 session_id=native_id, goal_ref=request.get("goal_ref"),
-                session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE, require_absent=True,
+                session_profile_digest=profile_digest, session_file=session_file, require_absent=True,
             )
 
         if goal_admission is None:
@@ -194,7 +217,7 @@ def _prepare_dsh_session(
         if written_doc is not None and on_session_stored is not None:
             on_session_stored(written_doc)
 
-    return DshSession(session_id=None, store_created=store_created)
+    return dsh_session_cls(session_id=None, store_created=store_created)
 
 
 def build_dsh_host_runner(
@@ -223,10 +246,10 @@ def build_dsh_host_runner(
     # variables are not part of the child host's credential contract.
     credential = {
         name: str(environ[name])
-        for name in (*OPERATOR_CREDENTIAL_ENV_VARS, OPERATOR_ENDPOINT_ENV_VAR)
+        for name in (*_resolve("OPERATOR_CREDENTIAL_ENV_VARS"), _resolve("OPERATOR_ENDPOINT_ENV_VAR"))
         if environ and environ.get(name)
     }
-    config = DshHostConfig(
+    config = _resolve("DshHostConfig")(
         workspace=workspace,
         env=credential,
         decision_capture_dir=(runtime_root / "goals" / args.goal_id / "turns" / "decisions"
@@ -252,19 +275,36 @@ def build_dsh_host_runner(
 
     def run(request: Mapping[str, Any]) -> dict[str, Any]:
         if config.dsh_runner is not None:
-            return run_dsh_host(request, config=config)
+            return _resolve("run_dsh_host")(_resolve("bind_recovery_native_session")(request, None), config=config)
         candidate: dict[str, Any] = {}
-        result = run_dsh_host(
-            request,
-            config=config,
-            prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
+        resumed_id: str | None = None
+
+        def prepare(req: Mapping[str, Any], identity: Mapping[str, Any],
+                    arguments: Mapping[str, Any]) -> DshSession | None:
+            nonlocal resumed_id
+            selected = _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
                 on_session_stored=on_session_stored,
                 on_epoch_candidate=candidate.update,
-            ),
-            before_prompt=before_prompt,
-        )
-        return HostResultWithSessionCandidate(result, candidate) if candidate else result
+            )
+            native_id = selected.session_id if selected and selected.confirm_resume else None
+            _resolve("bind_recovery_native_session")(request, native_id)
+            resumed_id = native_id
+            return selected
+
+        host_error = _resolve("BuiltInHostError")
+        try:
+            result = _resolve("run_dsh_host")(
+                _resolve("without_recovery_native_session")(request), config=config,
+                prepare_session=prepare, before_prompt=before_prompt,
+            )
+        except host_error as exc:
+            if resumed_id is None or exc.native_session_sha256 is not None:
+                raise
+            raise host_error(
+                exc.reason, failure_kind=exc.failure_kind, native_session_id=resumed_id,
+            ) from exc
+        return _resolve("HostResultWithSessionCandidate")(result, candidate) if candidate else result
 
     return run
 
@@ -281,22 +321,23 @@ def build_dsh_operation_host_runner(
     """Bind explicit native transport options; no runner or ambient actor hook."""
     from ..control_plane.turn_driver.dsh_operation_host import run_dsh_operation_host
 
-    profile = managed_execution_profile(
+    profile = _resolve("managed_execution_profile")(
         environ, provider=args.dsh_provider, model=args.dsh_model,
         reasoning_effort=args.dsh_reasoning_effort,
     )
+    endpoint_var = _resolve("OPERATOR_ENDPOINT_ENV_VAR")
     credential = {
         name: str(environ[name])
-        for name in (*OPERATOR_CREDENTIAL_ENV_VARS, OPERATOR_ENDPOINT_ENV_VAR)
+        for name in (*_resolve("OPERATOR_CREDENTIAL_ENV_VARS"), endpoint_var)
         if environ.get(name)
     }
     # The Messages transport resolves <base>/v1/messages, so a bare API root
     # answers 404 long after configuration. Fail the launch with a typed reason
     # instead of spending a model call on an endpoint that cannot answer.
-    endpoint = credential.get(OPERATOR_ENDPOINT_ENV_VAR)
+    endpoint = credential.get(endpoint_var)
     if endpoint:
-        compatibility = messages_endpoint_compatibility(endpoint)
-        if compatibility != MESSAGES_COMPATIBILITY_OK:
+        compatibility = _resolve("messages_endpoint_compatibility")(endpoint)
+        if compatibility != _resolve("MESSAGES_COMPATIBILITY_OK"):
             raise ValueError(
                 "the managed DSH operation host requires a Messages-compatible "
                 f"provider endpoint ({compatibility}); store the provider's "
@@ -305,11 +346,11 @@ def build_dsh_operation_host_runner(
     options = {
         "runtime_root": runtime_root, "registry_path": registry_path,
         "project": workspace,
-        "dsh_home": resolve_dsh_home(workspace, Path(args.dsh_home) if args.dsh_home else None),
-        "operation_module": dsh_operation_module_path(args.dsh_operation_module, args.dsh_cordis),
+        "dsh_home": _resolve("resolve_dsh_home")(workspace, Path(args.dsh_home) if args.dsh_home else None),
+        "operation_module": _resolve("dsh_operation_module_path")(args.dsh_operation_module, args.dsh_cordis),
         "provider": profile["provider"], "model": profile["model"],
         "reasoning_effort": profile["reasoning_effort"],
-        "max_tokens": dsh_output_token_budget(args.dsh_max_tokens, operation=True)["max_tokens"],
+        "max_tokens": _resolve("dsh_output_token_budget")(args.dsh_max_tokens, operation=True)["max_tokens"],
         "timeout_seconds": 120 if args.timeout_seconds is None else max(1.0, args.timeout_seconds - 5.0),
         "runtime_bin": Path(args.dsh_runtime_bin) if args.dsh_runtime_bin else None,
         "cordis": Path(args.dsh_cordis) if args.dsh_cordis else None,
@@ -329,10 +370,11 @@ def build_dsh_operation_host_runner(
 
 def native_dispatch_operation(args: argparse.Namespace, binding_kind: SettlementBindingKind) -> str | None:
     """Select the SDK launch guard that also binds the pre-prompt receipt."""
+    binding_enum = _resolve("SettlementBindingKind")
     if (
         getattr(args, "dsh_operation_module", None)
         or getattr(args, "dsh_runner", None)
-        or binding_kind not in (SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN)
+        or binding_kind not in (binding_enum.TODO, binding_enum.AUTONOMOUS_REPLAN)
     ):
         return None
     return "dsh_turn_launch"

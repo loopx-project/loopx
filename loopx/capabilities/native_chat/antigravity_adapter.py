@@ -19,7 +19,7 @@ from ...chat import (
     _turn_prompt,
     parse_agent_response as parse_agent_response,
 )
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from .antigravity_activity import AntigravityActivity
 from . import antigravity_cascade as _cascade
 from . import antigravity_discovery as _discovery
@@ -387,10 +387,9 @@ class AntigravityAdapter:
             raise ValueError("unsupported Antigravity Chat runtime profile")
         _check_positive_timeout(idle_timeout_sec, "idle")
         _check_hard_timeout(hard_timeout_sec)
-        requested = dict(executor_model or {})
-        req_model = str(requested.get("model") or "").strip() or None
-        req_effort = str(requested.get("reasoning_effort") or "").strip() or None
-        resolve_antigravity_model_placeholder(req_model, req_effort)
+        from .model_settings import resolve_antigravity_configured_model
+
+        resolve_antigravity_configured_model(executor_model, None)
         discovered = discover_antigravity_language_server(env=env, include_model_config=True)
         if discovered is None:
             raise CodexChatAgentError(
@@ -398,10 +397,8 @@ class AntigravityAdapter:
                 gate=None, error_code="antigravity_unavailable",
             )
         ls_url, csrf_token = str(discovered["url"]), str(discovered["csrf_token"])
-        model_id, model_placeholder = resolve_antigravity_model_placeholder(
-            req_model, req_effort,
-            dynamic_configs=_discovery.read_discovered_model_configs(discovered, rpc_post_fn=_rpc_post),
-        )
+        configs = _discovery.read_discovered_model_configs(discovered, rpc_post_fn=_rpc_post)
+        model_id, model_placeholder = resolve_antigravity_configured_model(executor_model, configs)
 
         max_steps = _max_cascade_steps(env)
         cascade_id, resumed, history, ls_url, csrf_token = _cascade.resolve_initial_cascade(

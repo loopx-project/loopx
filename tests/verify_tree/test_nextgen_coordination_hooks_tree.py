@@ -4,7 +4,7 @@ Exercises external caller-visible CLI contracts ONLY via subprocess invocations 
 `LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.entrypoint"]`),
 inspecting public JSON stdout envelopes, exit codes, and durable filesystem state.
 
-Covers the five core coordination authority and post-writeback hook invariants:
+Covers the six core coordination authority and post-writeback hook invariants:
 - VT-COORD-HOOK-01: Local coordination authority Todo/Lease lifecycle (`todo add`,
   `todo claim`, `task-lease renew/transfer/release/acquire`, CAS version fencing,
   idempotent operation replay, and durable projection sync).
@@ -20,6 +20,10 @@ Covers the five core coordination authority and post-writeback hook invariants:
   authority commits, lease transfers, and post-writeback capability hook dispatch.
 - VT-COORD-HOOK-05: Display resilience across missing/malformed Markdown mirrors
   during lease renewal and stale-hold acceptance restoration with idempotent replay.
+- VT-COORD-HOOK-06: Steward/Manager Inbox observation delivery, external channel
+  grant/revoke scope isolation, `--operation-id` & `--update-id` request/conclusion
+  idempotency, unbound return-consumption fail-closed guard, `loopx check` public
+  boundary isolation, and File vs SQLite storage-authority parity.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -71,6 +75,8 @@ def _isolated_env(
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
     env["USERPROFILE"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env["LOOPX_USAGE_PING"] = "0"
     for key in (
         "LOOPX_REGISTRY",
@@ -1382,14 +1388,24 @@ def _exec_vt05(root: Path) -> dict[str, Any]:
     }
 
 
-@pytest.fixture(scope="module")
+def _scenario_scope(*, fixture_name: str, config: pytest.Config) -> str:
+    # Every xdist worker collects the full module before receiving its slice.
+    # Only a single runner may start all selected chains ahead of its first test.
+    return "function" if getattr(config, "workerinput", {}).get("workercount", 1) > 1 else "module"
+
+
+@pytest.fixture(scope=_scenario_scope)
 def _vt_scenarios(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[dict[str, Future[dict[str, Any]]]]:
     """Run selected independent VerifyTree CLI chains concurrently in isolated workspaces."""
     base = tmp_path_factory.mktemp("vt_coord_hooks_w15")
-    selected = {item.name for item in request.session.items}
+    selected = (
+        {request.node.name}
+        if request.scope == "function"
+        else {item.name for item in request.session.items if item.parent is request.node}
+    )
     jobs: dict[str, tuple[Any, tuple[Any, ...]]] = {}
     if "test_vt_coord_hook_01_local_coordination_todo_lease_lifecycle" in selected:
         jobs["vt01"] = (_exec_vt01, (base / "vt01",))
@@ -1402,6 +1418,9 @@ def _vt_scenarios(
         jobs["vt04_sqlite"] = (_exec_vt04_provider, (base / "vt04_sqlite", "sqlite"))
     if "test_vt_coord_hook_05_display_resilience_and_lease_recovery" in selected:
         jobs["vt05"] = (_exec_vt05, (base / "vt05",))
+    if "test_vt_coord_hook_06_steward_inbox_observation_idempotency_and_public_boundary" in selected:
+        jobs["vt06_file"] = (_exec_vt06_provider, (base / "vt06_file", "file"))
+        jobs["vt06_sqlite"] = (_exec_vt06_provider, (base / "vt06_sqlite", "sqlite"))
 
     with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
         futures = {key: pool.submit(fn, *args) for key, (fn, args) in jobs.items()}
@@ -1538,3 +1557,138 @@ def test_vt_coord_hook_05_display_resilience_and_lease_recovery(
         assert restored[field] == confirmed[field]
     assert res["next_acquire"]["acquired"] is True
     assert res["next_acquire"]["lease"]["version"] == 4
+
+
+def _exec_vt06_provider(root: Path, provider: str) -> dict[str, Any]:
+    ws, todo_id = _bootstrap_workspace(
+        root,
+        goal_id=f"vt-coord-inbox-{provider}",
+        agents=("agent-a", "agent-b"),
+        provider=provider,
+        initial_todo_text="[P1] Verify Steward inbox delivery and channel idempotency",
+        initial_todo_op="vt06-seed-todo",
+    )
+    assert todo_id is not None
+
+    def inbox(action: str, *args: str, reject: bool = False) -> dict[str, Any]:
+        rc, payload, proc = _run_json(
+            *ws.base_args, "manager-inbox", action, *args, cwd=ws.project_dir, home_dir=ws.home_dir,
+        )
+        assert (rc != 0) == reject and payload["ok"] is (not reject), (action, payload, proc.stderr)
+        return payload
+
+    sender = ("--goal-id", ws.goal_id, "--agent-id", "agent-a")
+    receiver = ("--goal-id", ws.goal_id, "--agent-id", "agent-b")
+    channel = ("--channel-id", "manager.external." + ("a1b2c3" * 4))
+    scope = ("--local-delivery-scope", "selected", "--sender-id", "owner-ops", "--execute")
+    inbox("configure-delivery-scope", "--channel-id", "ext-steward-chan", *scope, reject=True)
+    assert inbox("configure-delivery-scope", *channel, *scope)["readback_verified"] is True
+    for action, changed in (
+        ("grant-delivery-target", True), ("grant-delivery-target", False),
+        ("revoke-delivery-target", True), ("revoke-delivery-target", False),
+    ):
+        receipt = inbox(action, *channel, *receiver, "--execute")
+        assert receipt["readback_verified"] is True and receipt["changed"] is changed
+
+    brief_path = root / "brief.json"
+    brief_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "collaboration_brief_v0",
+                "purpose": "Audit portable VerifyTree state-machine invariants",
+                "context": "Synthetic public-safe VerifyTree coordination contract check.",
+                "constraints": ["Keep all artifacts public-safe"],
+                "inputs": [],
+                "acceptance": ["Return concise verified conclusion"],
+                "return_requirement": "Report verified conclusion to requester",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    request = (*sender, "--brief-file", str(brief_path), "--peer-agent-id")
+    ghost = inbox("request", *request, "unregistered-ghost", "--operation-id", "vt06-ghost-op", reject=True)
+    assert ghost["error_code"] == "peer_request_same_goal_required"
+    inbox("request", *request, "agent-a", "--operation-id", "vt06-self-op", reject=True)
+    review = (*request, "agent-b", "--operation-id", "vt06-review-op-1")
+    first = inbox("request", *review)
+    request_id = first["request_id"]
+    replay = inbox("request", *review)
+    assert first["replayed"] is False and replay["replayed"] is True
+    assert request_id and replay["request_id"] == request_id
+    observed = inbox("read", *receiver, "--attention-only")
+    assert [row["request_id"] for row in observed["items"]] == [request_id]
+
+    ref = ("--request-id", request_id)
+    adopt = (*ref, "--decision", "adopt", "--reason", "Verify the coordination contract")
+    inbox("acknowledge", *sender, *adopt, reject=True)
+    inbox("acknowledge", *receiver, *adopt)
+    link = (*receiver, *ref, "--related-todo-id", todo_id)
+    inbox("link", *link, reject=True)
+    _claim_todo(
+        ws, todo_id=todo_id, agent_id="agent-b", claim_operation_id="vt06-claim-b", lease_key="vt06-lease-b",
+    )
+    linked = inbox("link", *link)
+    assert todo_id in linked["todo_ids"]
+
+    report = (*receiver, *ref, "--phase", "conclusion")
+    inbox("report", *report, "--update-id", "vt06-premature-upd", "--reply-text", "Too early", reject=True)
+    milestone = "Initial milestone verified. Running the public boundary check."
+    initial = inbox(
+        "report", *report, "--reply-text", milestone, "--remaining-work", "Run final public boundary scan",
+        "--resume-when", "Immediately in the current verification segment",
+    )
+    reply_text = "Verified portable contract slice with zero boundary findings."
+    update = (*report, "--update-id", "vt06-concl-1", "--reply-text", reply_text)
+    final = inbox("report", *update)
+    # The first conclusion has an implicit key. Only updates require an explicit key.
+    assert initial.get("result_key", "conclusion") == "conclusion"
+    assert final["result_key"] and final["result_key"] != "conclusion"
+    assert inbox("report", *update)["result_key"] == final["result_key"]
+
+    peer_items = inbox("read", *sender)["peer_returns"]["items"]
+    assert len(peer_items) == 2
+    assert all(item["request_id"] == request_id for item in peer_items)
+    assert {item.get("result_key", "conclusion"): item["text"] for item in peer_items} == {
+        "conclusion": milestone, final["result_key"]: reply_text,
+    }
+    inbox(
+        "acknowledge-return", *sender, *ref, "--turn-instance-id", "spoofed-unbound-turn-1",
+        "--disposition", "accepted", reject=True,
+    )
+    [status] = inbox("status", *receiver, *ref)["rows"]
+    assert status["request_id"] == request_id and status["decision"]["status"] == "adopt"
+    assert [row["todo_id"] for row in status["linked_todos"]] == [todo_id]
+
+    # Scan only the public receipt. The negative control differs by a synthetic credential.
+    receipt = {
+        "decision": status["decision"]["status"],
+        "linked_todo_count": len(status["linked_todos"]),
+        "result_keys": sorted(item.get("result_key", "conclusion") for item in peer_items),
+        "reply_text": reply_text,
+    }
+    scan_dir = root / "public_scan"
+    scan_dir.mkdir()
+    contaminated = {**receipt, "token": "sk-proj-" + ("a1B2c3D4" * 6)}
+    for name, content, clean in (
+        ("public_summary.json", json.dumps(receipt), True),
+        ("invalid_summary.json", json.dumps(contaminated), False),
+        ("invalid_summary.txt", "tok" + "en=" + "sk-" + ("a1B2c3D4" * 6), False),
+    ):
+        artifact = scan_dir / name
+        artifact.write_text(content + "\n", encoding="utf-8")
+        rc, check, _ = _run_json(
+            *ws.base_args, "check", "--scan-path", str(artifact), cwd=scan_dir, home_dir=ws.home_dir,
+        )
+        assert (rc == 0) == clean and check["ok"] is clean, check
+        assert check["public_boundary_scan"]["ok"] is clean
+        assert check["public_boundary_scan"]["scanned_files"] == 1
+    return receipt
+
+
+def test_vt_coord_hook_06_steward_inbox_observation_idempotency_and_public_boundary(
+    _vt_scenarios: dict[str, Future[dict[str, Any]]],
+) -> None:
+    """VT-COORD-HOOK-06 checks the same handoff, retry and publication boundaries on both stores."""
+    assert _vt_scenarios["vt06_file"].result() == _vt_scenarios["vt06_sqlite"].result()

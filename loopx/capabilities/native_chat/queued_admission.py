@@ -1,19 +1,16 @@
 """IO admission to the existing same-Session queue; Core owns source authority."""
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...chat.attachments import require_text_document_route
-from ...attached_session import enqueue_attached_agent_turn
-from ...chat_store import CHAT_SESSION_MODE_ATTACHED, CHAT_SESSION_MODE_MANAGED
 from ...control_plane.collaboration import conversation_scope
 from . import project_context as project_context_policy
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeController
 
 
 def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
@@ -28,10 +25,16 @@ def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
 
 def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, message: str,
                  attachments: list[dict[str, Any]] | None, work_dir: Path | None, objective: str,
-                 origin: str, external_agent_target: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+                 origin: str, external_agent_target: dict[str, Any] | None,
+                 uploads: list[dict[str, Any]] | None = None,
+                 validate_session: Callable[[Mapping[str, object]], None] | None = None) -> tuple[dict[str, Any], bool]:
     session = controller.store.load_session(session_id)
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
+    from ...chat.attachments import require_text_document_route
+    from ...chat.steward_uploads import local_owner_steward
+    from ...chat.store import CHAT_SESSION_MODE_ATTACHED
+
     require_text_document_route(session, attachments, origin=origin)
     bound = session.get("steward_context") or session.get("project_context") or {}
     if bound.get("audience") in {"bound_owner", "bound_group"}:
@@ -42,7 +45,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
         return _enqueue_bound(controller, session, client_turn_id, message, attachments, origin)
     if work_dir is None:
         raise ValueError("the conversation's runtime context is required")
-    if session.get("steward_context") is not None:
+    if session.get("steward_context") is not None and not local_owner_steward(session):
         if origin not in {"lark", "external"}:
             raise ValueError("bound steward Chat requires its external source admission")
         controller.project_contexts.session_context(session)
@@ -55,6 +58,8 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
     if session.get("session_mode") == CHAT_SESSION_MODE_ATTACHED:
         if attachments:
             raise ValueError("attached host session queue does not yet accept attachments")
+        from ...attached_session import enqueue_attached_agent_turn
+
         turn, created = enqueue_attached_agent_turn(
             store=controller.store,
             registry_path=controller.registry_path,
@@ -72,7 +77,9 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
             client_turn_id=client_turn_id,
             message=message,
             attachments=attachments,
+            uploads=uploads,
             origin=origin,
+            validate_session=validate_session,
         )
         controller.resume_session_queue(
             session_id=session_id,
@@ -100,7 +107,8 @@ def bound_steward_web_steering_context(controller: "ChatRuntimeController",
 
     # Reuse the local Web source grant. Keep its binding fence through the
     # exact-Turn receipt and native delivery, including concurrent revocation.
-    with bindings.input_context(saved, origin="web", session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin="web", session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session_id)
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")
@@ -126,7 +134,12 @@ def steer_admitted_web_turn(controller: "ChatRuntimeController", session: dict[s
 
 
 def steer_web_turn(controller: "ChatRuntimeController", *, session_id: str, expected_turn_id: str,
-                   client_ingress_id: str, message: str) -> tuple[dict[str, Any], bool]:
+                   client_ingress_id: str, message: str,
+                   attachments: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], bool]:
+    if attachments:
+        # The unbound admission path rejects bound sources. Never forward their images.
+        return controller.steer_active_turn(session_id=session_id, expected_turn_id=expected_turn_id,
+            client_ingress_id=client_ingress_id, message=message, origin="web", attachments=attachments)
     with bound_steward_web_steering_context(controller, session_id) as session:
         if session is None:
             return controller.steer_active_turn(session_id=session_id, expected_turn_id=expected_turn_id,
@@ -140,15 +153,16 @@ def steer_queued_web_turn(controller: "ChatRuntimeController", *, session_id: st
     with bound_steward_web_steering_context(controller, session_id) as session:
         if session is None:
             return controller.steer_queued_turn(session_id=session_id, queued_turn_id=queued_turn_id,
-                                               expected_turn_id=expected_turn_id, client_ingress_id=client_ingress_id)
+                expected_turn_id=expected_turn_id, client_ingress_id=client_ingress_id, local_web=True)
         return steer_queued_turn(controller, session_id=session_id, queued_turn_id=queued_turn_id,
             expected_turn_id=expected_turn_id, client_ingress_id=client_ingress_id, admitted_steward=session)
 
 
 def steer_queued_turn(
     controller: "ChatRuntimeController", *, session_id: str, queued_turn_id: str, expected_turn_id: str,
-    client_ingress_id: str, admitted_steward: dict[str, Any] | None = None,
+    client_ingress_id: str, admitted_steward: dict[str, Any] | None = None, local_web: bool = False,
 ) -> dict[str, Any]:
+    from ...chat.attachments import steering_images, supports_steering_images
     from ...control_plane.chat_turn_acceptance import plan_queued_chat_steering
 
     ingress_id = "queue-steer-" + hashlib.sha256(
@@ -166,11 +180,18 @@ def steer_queued_turn(
             raise ValueError("bound Session changed before queue steering")
         active = controller.store.load_turn(session_id, str(session.get("active_turn_id") or "")) if session.get("active_turn_id") else None
 
+        images, fingerprints = [], []
+        if local_web and turn.get("attachments") and supports_steering_images(session, controller):
+            try:
+                images, fingerprints = steering_images(turn["attachments"])
+            except ValueError:
+                pass  # Non-image or invalid attachments stay in the queue.
+
         def plan(phase):
             return plan_queued_chat_steering(session, turn, active,
                 controller.store.steering_receipt(session_id, ingress_id),
                 ingress_id=ingress_id, operation_id=client_ingress_id, target=expected_turn_id, phase=phase,
-                web_origin_only=admitted_steward is not None)
+                web_origin_only=admitted_steward is not None, image_fingerprints=fingerprints)
 
         decision = plan("prepare")
         if decision["action"] in {"dispatch", "unresolved"}:
@@ -182,7 +203,8 @@ def steer_queued_turn(
                         client_ingress_id=ingress_id, message=turn["message"], queued_turn_id=queued_turn_id)
                 else:
                     controller.steer_active_turn(session_id=session_id, expected_turn_id=expected_turn_id,
-                        client_ingress_id=ingress_id, message=turn["message"], _queued_turn_id=queued_turn_id)
+                        client_ingress_id=ingress_id, message=turn["message"], _queued_turn_id=queued_turn_id,
+                        **({"origin": "web", "attachments": images} if images else {}))
             except Exception:
                 # The durable ingress, including absence before any send,
                 # owns the outcome. Exception wording cannot release work.
@@ -199,6 +221,8 @@ def deliver_native_mention(
     controller, *, session_id: str, ingress_id: str, target_turn_id: str | None,
     binding_matches: bool, text_only: bool, may_deliver_new: bool,
     steering_text: str, queued_text: str, origin: str,
+    live_steering_supported: bool = True,
+    queue_attachments_supported: bool = True,
 ) -> dict[str, Any]:
     """Project Chat receipts through the shared mention ingress rule."""
     from ...control_plane.chat_turn_acceptance import plan_native_mention_ingress
@@ -212,6 +236,8 @@ def deliver_native_mention(
         message = queued_text if (receipt or {}).get("mode") == "session_queue" else steering_text
         return plan_native_mention_ingress(
             mentioned=True, binding_matches=binding_matches, text_only=text_only, may_deliver_new=may_deliver_new,
+            live_steering_supported=live_steering_supported,
+            queue_attachments_supported=queue_attachments_supported,
             target_turn_id=target_turn_id, queued_turn_exists=queued_turn_exists,
             receipt=({key: receipt.get(key) for key in ("mode", "status", "expected_turn_id", "active_turn_id", "error_code")}
                      if receipt is not None else None),
@@ -247,10 +273,16 @@ def deliver_native_mention(
         return {"action": "unresolved"}
 
 
+def steering_message_id(ingress_id: str) -> str:
+    """Transcript identity for a direct insertion, shared by the event and HTTP receipt."""
+    return "steer-" + hashlib.sha256(ingress_id.encode()).hexdigest()
+
+
 def record_steering_delivery(
     store, *, session_id: str, turn_id: str, ingress_id: str,
     message: str, queued_turn_id: str | None, origin: str | None,
     landed: str | None = None, delivery_mode: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> None:
     """Persist transcript evidence before settling the native ingress receipt."""
     payload: dict[str, Any] = {"client_ingress_id": ingress_id}
@@ -261,9 +293,10 @@ def record_steering_delivery(
     if delivery_mode is not None:
         payload["delivery_mode"] = delivery_mode
     if queued_turn_id is None:
-        message_id = "steer-" + hashlib.sha256(ingress_id.encode()).hexdigest()
+        message_id = steering_message_id(ingress_id)
+        payload["message_id"] = message_id
         store.append_message(session_id, role="user", text=message, turn_id=turn_id, origin=origin,
-                             message_id=message_id)
+                             message_id=message_id, attachments=attachments)
     else:
         payload["queued_turn_id"] = queued_turn_id
     if not any(event.get("kind") == "turn.steered" and event.get("payload") == payload
@@ -282,7 +315,8 @@ def _steering_client_message_id(session_id: str, client_ingress_id: str) -> str:
 
 def send_native_steering(controller, adapter, *, session_id: str, active_turn_id: str,
                          upstream_turn_id: str, client_ingress_id: str, message: str,
-                         queued_turn_id: str | None, origin: str | None) -> dict[str, Any]:
+                         queued_turn_id: str | None, origin: str | None,
+                         attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Persist native identity before IO and settle its original receipt afterward."""
     from ...chat.oar_chat_adapter import OarChatAdapter
 
@@ -302,7 +336,8 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
         )
     controller.store.update_ingress_receipt(session_id, client_ingress_id, native_steering=native)
     try:
-        delivery = adapter.steer_turn(message, upstream_turn_id, native["client_message_id"])
+        delivery = adapter.steer_turn(message, upstream_turn_id, native["client_message_id"],
+                                      **({"attachments": attachments} if attachments else {}))
     except Exception:
         controller.store.update_ingress_receipt(session_id, client_ingress_id,
             status="failed", error_code="live_steering_rejected")
@@ -321,17 +356,39 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
         )
     record_steering_delivery(controller.store, session_id=session_id, turn_id=active_turn_id,
         ingress_id=client_ingress_id, message=message, queued_turn_id=queued_turn_id, origin=origin,
-        landed=landed, delivery_mode=delivery_mode)
+        landed=landed, delivery_mode=delivery_mode, attachments=attachments)
     turn = controller.store.load_turn(session_id, active_turn_id)
     if turn is None:
         raise RuntimeError("live_steering_turn_missing")
     return turn
 
 
-def reconcile_steering_delivery(controller, session, receipt) -> dict[str, Any] | None:
+def _steering_evidence(row: dict[str, Any]) -> dict[str, Any]:
+    """Project only native identity and input evidence. Keep image bytes out of the control plane."""
+    from ...chat.attachments import steering_image_digest
+
+    item = row.get("item")
+    if not isinstance(item, dict):
+        raise ValueError("invalid native steering item")
+    evidence = {"type": item.get("type"), "clientId": item.get("clientId")}
+    if item.get("type") == "userMessage" and isinstance(item.get("content"), list):
+        content = []
+        for part in item["content"]:
+            if not isinstance(part, dict):
+                raise ValueError("invalid native steering content")
+            if part.get("type") == "image" and isinstance(part.get("url"), str):
+                content.append({"type": "image", "sha256": steering_image_digest(part["url"])})
+            else:
+                content.append({"type": part.get("type"), "text": part.get("text")})
+        evidence["content"] = content
+    return {"turnId": row.get("turnId"), "item": evidence}
+
+
+def reconcile_steering_delivery(controller, session, receipt, *, attachments=None) -> dict[str, Any] | None:
     """Read native evidence for the saved operation without sending its input."""
     from .codex_adapter import CodexAppServerAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
     from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     capture = receipt.get("native_steering")
@@ -355,7 +412,7 @@ def reconcile_steering_delivery(controller, session, receipt) -> dict[str, Any] 
         "adapter_thread_id": (
             adapter.upstream_thread_id if (live_codex or live_oar) else session_thread_id
         ),
-        "turn": turn or {},
+        "turn": {key: (turn or {}).get(key) for key in ("turn_id", "upstream_turn_id")},
     }
     landed: str | None = None
     delivery_mode: str | None = None
@@ -417,6 +474,7 @@ def reconcile_steering_delivery(controller, session, receipt) -> dict[str, Any] 
                                 "channel_id", "goal_id", "steward_context", "project_context", "manager_authorization_scope_id",
                             ))):
                         return None
+                facts["items"] = [_steering_evidence(row) for row in facts["items"]]
                 facts["inventory_complete"] = True
                 if effect_runtime_result("chat.queue.steering_readback", facts)["action"] != "confirmed":
                     return None
@@ -427,7 +485,7 @@ def reconcile_steering_delivery(controller, session, receipt) -> dict[str, Any] 
     record_steering_delivery(controller.store, session_id=session["session_id"],
         turn_id=turn["turn_id"], ingress_id=receipt["client_ingress_id"], message=receipt["message"],
         queued_turn_id=capture.get("queued_turn_id"), origin=capture.get("origin"),
-        landed=landed, delivery_mode=delivery_mode)
+        landed=landed, delivery_mode=delivery_mode, attachments=attachments)
     return turn
 
 
@@ -449,7 +507,8 @@ def _enqueue_bound(controller: Any, session: dict[str, Any], client_turn_id: str
     if bindings is None:
         raise ValueError("bound conversation authority is unavailable")
     saved = session.get("steward_context") or session["project_context"]
-    with bindings.input_context(saved, origin=origin, session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin=origin, session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session["session_id"])
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")

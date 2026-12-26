@@ -110,7 +110,6 @@ def register_heartbeat_control_commands(
         "-H",
         "--host-surface",
         choices=[
-            "ark_managed_agent",
             "codex_app",
             "codex_app_ssh",
             "codex_cli",
@@ -181,7 +180,7 @@ def register_heartbeat_control_commands(
         help="Retain the explicit private Host handoff on generated guards; requires --decision-output-root.",
     )
 
-    from ..control_plane.turn_driver.codex_context import CONTEXT_DELIVERY_SETTINGS, DELTA_DELIVERY_SETTINGS
+    from ..control_plane.turn_driver.native_context_profile import CONTEXT_DELIVERY_SETTINGS, DELTA_DELIVERY_SETTINGS
 
     heartbeat_prompt_parser.add_argument("--context-delivery", choices=CONTEXT_DELIVERY_SETTINGS,
         help="Auto presents context progressively across hosts, with independent Delta on supported continuity hosts. Off alone keeps full delivery. Pair off with --delta-delivery auto to compare complete documents. Legacy on uses existing declarations: "

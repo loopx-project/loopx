@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {admitStewardManagedTurn, bindStewardManagedActor, observeStewardNativeExecutor, planStewardManagedMode,
-  planStewardMonitor, observeStewardPortfolio,
-  observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+  planStewardMonitor, observeStewardPortfolio} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_signal_monitor.ts";
 import {planConversationBinding} from "../../loopx/control_plane/collaboration/conversation_binding.ts";
+
+interface ScopedRepositoryItem {
+  number?: number;
+  stalled_threshold_met?: boolean;
+  stalled_bucket?: string;
+}
+
+function scopedItems(observation: Record<string, unknown>): ScopedRepositoryItem[] {
+  assert.ok(Array.isArray(observation.scoped_repository_items));
+  return observation.scoped_repository_items as ScopedRepositoryItem[];
+}
 
 function fixture() {
   const binding = {schema_version: "loopx_chat_conversation_binding_v0", binding_id: "b".repeat(24),
@@ -106,6 +117,7 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
   assert.equal(admitStewardManagedTurn(input).observation_only, true);
   for (const recoverableError of [
     "the portfolio scope changed after observation",
+    "the selected App identity could not be verified",
     "TypeScript Effect runtime returned no verifiable response for collaboration.steward.managed_turn.admit (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry",
     "TypeScript Effect runtime did not connect for collaboration.steward.managed_turn.admit within 2.0s",
   ]) {
@@ -119,6 +131,45 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
       }).observation_only,
       true,
     );
+  }
+
+  // Legacy terminal monitor turns whose replay-only agent.phase was compacted away
+  // remain recoverable when event_compaction_revision (including 19-digit Python
+  // st_mtime_ns > Number.MAX_SAFE_INTEGER) and exact zero-effect events hold.
+  const nanosecondMtime = 1700000000123456789;
+  assert.equal(Number.isSafeInteger(nanosecondMtime), false);
+  const compactedOriginal = {
+    ...original,
+    error: "the selected App identity could not be verified",
+    event_compaction_revision: [123456789, 4096, nanosecondMtime],
+  };
+  const compactedBasis = {
+    ...basis,
+    original: compactedOriginal,
+    phases: [],
+    event_kinds: ["turn.queued", "manager.context", "turn.failed"],
+  };
+  assert.equal(
+    admitStewardManagedTurn({...input, monitor_restart_basis: compactedBasis}).observation_only,
+    true,
+  );
+  for (const badCompacted of [
+    {original: {...original, error: "the selected App identity could not be verified"}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, -1]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, 1.5]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, Number.NaN]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, Number.POSITIVE_INFINITY]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, "1700000000123456789"]}},
+    {event_kinds: ["turn.queued", "manager.context", "agent.phase", "turn.failed"]},
+    {event_kinds: ["turn.queued", "turn.failed"]},
+    {contexts: [{schema_version: "wrong_schema"}]},
+    {poll_absent: false},
+  ]) {
+    assert.throws(() => admitStewardManagedTurn({
+      ...input,
+      monitor_restart_basis: {...compactedBasis, ...badCompacted},
+    }));
   }
 
   for (const changed of [
@@ -294,7 +345,8 @@ test("publication changes only the native actor reference; scope configuration r
     binding: {...prepared, goal_scope: "selected"}, observation: params.observation,
     available_projects: [{kind: "project_workspace", project_ref: prepared.project_ref,
       workspace_path: "/authorized/workspace", audience: "local_owner", grant: "workspace_read"}]});
-  assert.deepEqual((configured.state as typeof next).bindings[0].managed_actor, prepared.managed_actor);
+  const configuredBinding = (configured.state as typeof next).bindings[0] as typeof prepared;
+  assert.deepEqual(configuredBinding.managed_actor, prepared.managed_actor);
   assert.throws(() => planConversationBinding({current: next, expected_revision: 5, operation: "configure",
     binding: {...prepared, context_kind: "project", grant: "workspace_read"}, observation: params.observation}));
 });
@@ -423,6 +475,36 @@ test("observeStewardNativeExecutor admits qualified codex-to-antigravity fallbac
     },
   };
   assert.equal(observeStewardNativeExecutor(flexiblePrimaryMigrated).execution_available, true);
+  const reconciledFlexiblePrimary = {
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: {
+      ...flexiblePrimaryMigrated.session,
+      upstream_context_history: [],
+      manager_executor_allocation: {
+        ...flexiblePrimaryMigrated.session.manager_executor_allocation,
+        available: true,
+        executor_endpoint_source: "flexible_pool",
+      },
+    },
+  };
+  assert.equal(observeStewardNativeExecutor(reconciledFlexiblePrimary).execution_available, true);
+  assert.equal(observeStewardNativeExecutor({
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: flexiblePrimaryMigrated.session,
+  }).execution_available, true);
+  assert.deepEqual(observeStewardNativeExecutor({
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: {
+      ...reconciledFlexiblePrimary.session,
+      manager_executor_allocation: {
+        ...reconciledFlexiblePrimary.session.manager_executor_allocation,
+        selection_policy: "preferred",
+      },
+    },
+  }), {
+    execution_available: false,
+    execution_error_code: "unsupported_executor",
+  });
 });
 
 test("zero-effect worker exit, storage I/O, and runtime unavailability monitors admit one bounded recovery", () => {
@@ -544,6 +626,22 @@ test("chained post-context transient watch carriers recover only after cooldown 
     request: {...baseRequest, monitor_restart_recovery: {original_turn_id: carrier.turn_id}},
     monitor_todo: monitor, monitor_restart_basis: basis};
   assert.equal(admitStewardManagedTurn(input).observation_only, true);
+  const rejection = "the native steward operation was not committed: monitor_poll_admission_rejected: monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait";
+  const rejected = {...carrier, error_code: "runtime_error", error: rejection};
+  const retry = {...basis, original: rejected};
+  assert.equal(admitStewardManagedTurn({...input, monitor_restart_basis: retry}).observation_only, true);
+  for (const change of [
+    {original: {...rejected, error: rejection + "."}},
+    {original: {...rejected, error: "the native steward operation was not committed: monitor_poll_admission_rejected: Monitor observation is blocked by current User gate dependencies"}},
+    {original: {...rejected, upstream_turn_id: "unknown"}},
+    {observed_at: completedSec + 299}, {contexts: []}, {lease_available: false},
+    {poll_absent: false}, {old_worker_excluded: false},
+    {event_kinds: [...basis.event_kinds, "native_loopx.monitor_poll"]},
+    {event_kinds: basis.event_kinds.slice(1)}, {event_kinds: [...basis.event_kinds, "turn.failed"]},
+  ]) {
+    assert.throws(() => admitStewardManagedTurn({...input, monitor_restart_basis: {...retry, ...change}}),
+      /watch restart requires independent proof/);
+  }
   const retainedMicrosecond = {...carrier, completed_at: "2026-11-20T07:45:00.000001Z"};
   assert.throws(() => admitStewardManagedTurn({
     ...input, monitor_restart_basis: {...basis, original: retainedMicrosecond},
@@ -702,7 +800,7 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T08:00:00Z",
   });
-  assert.deepEqual(mergeableObs.scoped_repository_items.map((row: {number: number}) => row.number), [101]);
+  assert.deepEqual(scopedItems(mergeableObs).map((row) => row.number), [101]);
 
   // Changing portfolio_observation and inbox_items is ignored when include_portfolio/include_inbox are false.
   const mergeableObsPortfolioMutated = observeStewardSignalMonitor({
@@ -731,8 +829,8 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T08:00:00Z", // #101 is 23h old -> only #102 matches
   });
-  assert.deepEqual(at23h.scoped_repository_items.map((row: {number: number}) => row.number), [102]);
-  assert.equal(at23h.scoped_repository_items[0].stalled_threshold_met, true);
+  assert.deepEqual(scopedItems(at23h).map((row) => row.number), [102]);
+  assert.equal(scopedItems(at23h)[0].stalled_threshold_met, true);
 
   const at24h = observeStewardSignalMonitor({
     signal_scope: internalStalledScope,
@@ -740,7 +838,7 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T09:00:00Z", // #101 reaches 24h -> flips once
   });
-  assert.deepEqual(at24h.scoped_repository_items.map((row: {number: number}) => row.number), [101, 102]);
+  assert.deepEqual(scopedItems(at24h).map((row) => row.number), [101, 102]);
   assert.equal(at24h.material_change, true);
 
   const at25h = observeStewardSignalMonitor({
@@ -757,7 +855,7 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T08:00:00Z",
   });
-  assert.deepEqual(externalObs.scoped_repository_items.map((row: {number: number}) => row.number), [103]);
+  assert.deepEqual(scopedItems(externalObs).map((row) => row.number), [103]);
   assert.notEqual(mergeableObs.result_hash, at24h.result_hash);
   assert.notEqual(at24h.result_hash, externalObs.result_hash);
 
@@ -885,9 +983,9 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-21T09:00:00Z",
   });
   assert.equal(at24h.material_change, true);
-  assert.equal(at24h.scoped_repository_items[0].number, 201);
-  assert.equal(at24h.scoped_repository_items[0].stalled_threshold_met, true);
-  assert.equal(at24h.scoped_repository_items[0].stalled_bucket, "24h_to_72h");
+  assert.equal(scopedItems(at24h)[0].number, 201);
+  assert.equal(scopedItems(at24h)[0].stalled_threshold_met, true);
+  assert.equal(scopedItems(at24h)[0].stalled_bucket, "24h_to_72h");
 
   // Bot comment bumping updatedAt at 71h produces zero hash change in the same bucket.
   const at71hBotBump = observeStewardSignalMonitor({
@@ -907,7 +1005,7 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-23T09:00:00Z",
   });
   assert.equal(at72h.material_change, true);
-  assert.equal(at72h.scoped_repository_items[0].stalled_bucket, "72h_plus");
+  assert.equal(scopedItems(at72h)[0].stalled_bucket, "72h_plus");
 
   const at73h = observeStewardSignalMonitor({
     signal_scope: stalledInternalScope,
@@ -924,7 +1022,7 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-27T09:00:00Z",
   });
   assert.equal(at7d.material_change, true);
-  assert.equal(at7d.scoped_repository_items[0].stalled_bucket, "7d_plus");
+  assert.equal(scopedItems(at7d)[0].stalled_bucket, "7d_plus");
 
   // External monitor prioritizes awaiting_maintainer_reply immediately (<24h) and drops stale-commit RC (#203).
   const externalObs = observeStewardSignalMonitor({
@@ -932,9 +1030,9 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     repository_snapshot: makeRepo("2026-11-21T08:30:00Z"),
     observed_at: "2026-11-21T09:00:00Z",
   });
-  assert.deepEqual(externalObs.scoped_repository_items.map((row: {number: number}) => row.number), [202]);
-  assert.equal(externalObs.scoped_repository_items[0].stalled_threshold_met, false);
-  assert.equal(externalObs.scoped_repository_items[0].stalled_bucket, "awaiting_maintainer_reply");
+  assert.deepEqual(scopedItems(externalObs).map((row) => row.number), [202]);
+  assert.equal(scopedItems(externalObs)[0].stalled_threshold_met, false);
+  assert.equal(scopedItems(externalObs)[0].stalled_bucket, "awaiting_maintainer_reply");
 
   // Scoped monitor WITHOUT min_stalled_hours retains updatedAt sensitivity even when items carry stalled_since.
   const noAgeScope = {
@@ -979,9 +1077,9 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     repository_snapshot: makeRepo("2026-11-20T15:00:00Z"),
     observed_at: "2026-11-20T16:00:00Z",
   });
-  assert.equal(at7h.scoped_repository_items.length, 1);
-  assert.equal(at7h.scoped_repository_items[0].stalled_threshold_met, true);
-  assert.equal(at7h.scoped_repository_items[0].stalled_bucket, "under_24h");
+  assert.equal(scopedItems(at7h).length, 1);
+  assert.equal(scopedItems(at7h)[0].stalled_threshold_met, true);
+  assert.equal(scopedItems(at7h)[0].stalled_bucket, "under_24h");
   const at24hFromSixHour = observeStewardSignalMonitor({
     signal_scope: sixHourScope,
     previous_hash: at7h.result_hash,
@@ -989,7 +1087,7 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-21T09:00:00Z",
   });
   assert.equal(at24hFromSixHour.material_change, true);
-  assert.equal(at24hFromSixHour.scoped_repository_items[0].stalled_bucket, "24h_to_72h");
+  assert.equal(scopedItems(at24hFromSixHour)[0].stalled_bucket, "24h_to_72h");
 });
 
 test("stalled PR eligibility and buckets retain microsecond boundary precision", () => {
@@ -999,7 +1097,7 @@ test("stalled PR eligibility and buckets retain microsecond boundary precision",
     updatedAt: stalledSince, stalled_since: stalledSince,
     review_summary: {effective_verdict: "REQUEST_CHANGES", latest_request_changes_review_id: "PRR_201"},
   }]};
-  const observe = (hours: number, observedAt: string) => observeStewardSignalMonitor({
+  const observe = (hours: number, observedAt: string): ScopedRepositoryItem[] => scopedItems(observeStewardSignalMonitor({
     signal_scope: {
       schema_version: "steward_signal_monitor_scope_v0", include_portfolio: false, include_inbox: false,
       pr_filter: {
@@ -1009,7 +1107,7 @@ test("stalled PR eligibility and buckets retain microsecond boundary precision",
     },
     repository_snapshot: repository,
     observed_at: observedAt,
-  }).scoped_repository_items;
+  }));
 
   assert.deepEqual(observe(24, "2026-11-21T09:00:00Z"), []);
   assert.equal(observe(24, "2026-11-21T17:00:00.000001+08:00")[0].stalled_bucket, "24h_to_72h");
@@ -1093,7 +1191,7 @@ test("observeStewardSignalMonitor fails closed on comments_coverage_incomplete o
     observed_at: "2026-11-21T09:00:00Z",
   });
   assert.equal(baseline.observation_incomplete, false);
-  assert.equal(baseline.scoped_repository_items[0].stalled_bucket, "awaiting_maintainer_reply");
+  assert.equal(scopedItems(baseline)[0].stalled_bucket, "awaiting_maintainer_reply");
 
   // Truncated comment suffix (<24h and >=24h) fails closed and preserves previous_hash,
   // whether comments_coverage_incomplete is surfaced at top-level or inside review_summary.
@@ -1193,7 +1291,7 @@ test("observeStewardSignalMonitor fails closed on comments_coverage_incomplete o
     observed_at: "2026-11-21T11:00:00Z",
   });
   assert.equal(noAgeObs.observation_incomplete, false);
-  assert.equal(noAgeObs.scoped_repository_items.length, 1);
+  assert.equal(scopedItems(noAgeObs).length, 1);
 
   const internalObs = observeStewardSignalMonitor({
     signal_scope: internalStalledScope,
@@ -2006,10 +2104,64 @@ test("observeStewardSignalMonitor classifies independent_review approvals, block
     observed_at: "2026-12-07T11:30:00Z",
   });
   assert.deepEqual(
-    lifetimeObs.scoped_repository_items.map((item) => item.number),
+    scopedItems(lifetimeObs).map((item) => item.number),
     [10295],
   );
   assert.deepEqual(lifetimeObs.approval_source_buckets, {
     independent_review: [10295],
   });
+});
+
+test("a single PR watch admits each verdict on its own clock without broadening the author scope", () => {
+  const observation = (at: string, previous?: unknown, override: Record<string, unknown> = {}, extra = {}) => {
+    const pr = (number: number, verdict: string, fields = {}) => ({
+      number, author: {login: "member"}, updatedAt: "2026-01-01T00:00:00Z", isDraft: false,
+      review_summary: {effective_verdict: verdict, exact_head_reviews: []},
+      stalled_since: verdict === "REQUEST_CHANGES" ? "2026-01-01T01:00:00Z" : null, ...fields,
+    });
+    return observeStewardSignalMonitor({
+      signal_scope: {schema_version: "steward_signal_monitor_scope_v0", include_portfolio: false, include_inbox: false,
+        pr_filter: {author_mode: "include", authors: ["member"], exclude_drafts: true,
+          min_stalled_hours_by_verdict: {REQUEST_CHANGES: 2, NONE: 24}, ...override}},
+      repository_snapshot: {status: "ok", items: [
+        pr(1, "REQUEST_CHANGES"), pr(2, "NONE", extra), pr(3, "APPROVE"),
+        pr(4, "NONE", {author: {login: "elsewhere"}}), pr(5, "NONE", {isDraft: true}),
+        pr(6, "REQUEST_CHANGES", {stalled_since: null}),
+        pr(7, "REQUEST_CHANGES", {stalled_since: undefined}),
+      ]},
+      observed_at: at, previous_hash: previous,
+    });
+  };
+  const early = observation("2026-01-01T02:59:59.999999Z");
+  assert.deepEqual(early.scoped_repository_items, []);
+  const requested = observation("2026-01-01T03:00:00Z", early.result_hash);
+  assert.deepEqual(scopedItems(requested).map((row) => row.number), [1]);
+  assert.equal(requested.material_change, true);
+  assert.equal(observation("2026-01-01T23:59:59Z", requested.result_hash).material_change, false);
+  const unattended = observation("2026-01-02T00:00:00Z", requested.result_hash);
+  assert.deepEqual(scopedItems(unattended).map((row) => row.number), [1, 2]);
+  assert.equal(unattended.material_change, true);
+  assert.equal(observation("2026-01-02T00:03:00Z", unattended.result_hash, {
+    min_stalled_hours_by_verdict: {NONE: 24, REQUEST_CHANGES: 2},
+  }).material_change, false);
+  for (const missing of [null, {}, {effective_verdict: "UNAVAILABLE"}]) {
+    const incomplete = observation("2026-01-02T00:00:00Z", requested.result_hash, {}, {review_summary: missing});
+    assert.equal(incomplete.observation_incomplete, true);
+    assert.equal(incomplete.material_change, false);
+    assert.equal(incomplete.result_hash, requested.result_hash);
+  }
+  const missingClock = observation("2026-01-02T00:00:00Z", requested.result_hash, {}, {updatedAt: null});
+  assert.equal(missingClock.observation_incomplete, true);
+  assert.equal(missingClock.result_hash, requested.result_hash);
+  const active = observation("2026-01-02T00:00:00Z", requested.result_hash, {}, {
+    updatedAt: "2026-01-01T23:00:00Z", stalled_since: "2025-12-01T00:00:00Z",
+  });
+  assert.equal(active.material_change, false);
+  for (const invalid of [{}, {UNKNOWN: 1}, {NONE: 0}, {NONE: "1"}, {APPROVE: Infinity}]) {
+    assert.throws(() => observation("2026-01-02T00:00:00Z", undefined, {min_stalled_hours_by_verdict: invalid}),
+      /min_stalled_hours_by_verdict/);
+  }
+  for (const conflict of [{effective_verdicts: ["APPROVE"]}, {min_stalled_hours: 4}]) {
+    assert.throws(() => observation("2026-01-02T00:00:00Z", undefined, conflict), /min_stalled_hours_by_verdict/);
+  }
 });

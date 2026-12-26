@@ -299,3 +299,101 @@ def test_latest_promotion_readiness_degrades_on_mid_stream_oserror(
     assert result["source"] == "goal_run_history_legacy"
     assert result["goal_id"] == "goal-fallback"
     assert result["recommended_action"] == "Legacy fallback after mid-read error."
+
+
+def test_promotion_readiness_chunked_binary_prefilter_preserves_boundary_rows(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    monkeypatch.setattr(readiness, "_PREFILTER_CHUNK_BYTES", 64)
+    index_path = tmp_path / PROMOTION_READINESS_RUNTIME_INDEX
+    index_path.parent.mkdir(parents=True)
+    escaped_cls = r"\u0063" + PROMOTION_READINESS_CLASSIFICATION[1:]
+    filler = json.dumps(
+        {
+            "classification": "validated_progress",
+            "generated_at": "2026-03-01T00:00:00Z",
+            "recommended_action": "non-ascii-summary-\u4e2d\u6587-" + ("a" * 80),
+        },
+        ensure_ascii=False,
+    )
+    literal_match = json.dumps(
+        {
+            "classification": PROMOTION_READINESS_CLASSIFICATION,
+            "generated_at": "2026-03-02T00:00:00Z",
+            "recommended_action": "Boundary literal match",
+        }
+    )
+    escaped_match = (
+        f'{{"classification":"{escaped_cls}",'
+        f'"generated_at":"2026-03-03T00:00:00Z",'
+        f'"recommended_action":"Boundary escaped match"}}'
+    )
+    index_path.write_text(
+        "\n".join([filler, filler, literal_match, filler, escaped_match]) + "\n",
+        encoding="utf-8",
+    )
+
+    result = latest_promotion_readiness_event(tmp_path)
+    assert result["available"] is True
+    assert result["source"] == "runtime_release_ledger"
+    assert result["generated_at"] == "2026-03-03T00:00:00Z"
+    assert result["recommended_action"] == "Boundary escaped match"
+
+
+@pytest.mark.parametrize("extra", [set(), {"second_token"}])
+def test_promotion_scan_skips_unrelated_unicode_but_keeps_escaped_tokens(
+    tmp_path: Path, monkeypatch, extra: set[str],
+) -> None:
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    token = PROMOTION_READINESS_CLASSIFICATION
+    index = tmp_path / "index.jsonl"
+    unrelated = json.dumps({"classification": "progress", "summary": "进入下一步"})
+    escaped = "".join(f"\\u{ord(char):04X}" for char in token)
+    rows = [
+        unrelated,
+        '{"classification":"' + escaped + '","sequence":1}',
+        '{"classification":"other","summary":"' + token + '"}',
+        '{"classification":"' + token + '","sequence":2}',
+        '{"classification":"' + token + '"',
+    ]
+    index.write_text("\n".join(rows), encoding="utf-8")
+
+    decoded: list[str] = []
+    loads = json.loads
+
+    def observe(line: str | bytes):
+        decoded.append(
+            line.decode("utf-8").rstrip() if isinstance(line, bytes) else line.rstrip()
+        )
+        return loads(line)
+
+    monkeypatch.setattr(readiness.json, "loads", observe)
+    matches = list(readiness._promotion_readiness_rows(index, {token} | extra))
+    assert [row["sequence"] for row in matches] == [1, 2]
+    # The unrelated row is never decoded. Both candidate rows are decoded once,
+    # and the truncated JSON is also decoded once before JSONDecodeError skips it.
+    assert decoded == [rows[1], rows[2], rows[3], rows[4]]
+
+
+@pytest.mark.parametrize("classifications", [{"validated_progress"}, {"验证"}])
+def test_promotion_readiness_reader_preserves_invalid_utf8_failure(
+    tmp_path: Path,
+    monkeypatch,
+    classifications: set[str],
+) -> None:
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    monkeypatch.setattr(readiness, "_PREFILTER_CHUNK_BYTES", 64)
+    index_path = tmp_path / PROMOTION_READINESS_RUNTIME_INDEX
+    index_path.parent.mkdir(parents=True)
+    index_path.write_bytes(
+        b'{"classification":"progress","summary":"ok"}\n'
+        b'{"classification":"progress","summary":"\xff"}\n'
+    )
+
+    with pytest.raises(UnicodeDecodeError):
+        list(readiness._promotion_readiness_rows(index_path, classifications))

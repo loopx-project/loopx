@@ -5,7 +5,7 @@
 - **交付成熟度：** 部分实现；有界 Turn 结算恢复已落地，跨领域 M2 组合与 Verify Tree 运行时门禁仍按阶段推进
 - **作者 / 负责人：** 控制面领域维护者与测试维护者
 - **创建：** 2026-10-01
-- **最近规范修订：** 2026-12-10
+- **最近规范修订：** 2026-12-23
 - **实现基线：** `82edec25e82fbf50781721f9334918117e578a99`
 - **相关契约：** [Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md)、[Verifier Hook](verifier-hook-co-design-v0.zh-CN.md)、[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md)、[机制收敛与学习闭环](mechanism-convergence-and-learning-loop-v0.zh-CN.md)、[Target/Yardstick/Stride 决策](target-yardstick-stride-decisions-v0.zh-CN.md)、[长程评测研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md)、[TS 迁移](typescript-control-plane-migration-v0.zh-CN.md)、[共享权威](shared-goal-authority-state-provider-v0.zh-CN.md)、[质量分层](../../development/testing-and-quality.md)、[总路线](loopx-overall-roadmap-v0.zh-CN.md)
 - **语言镜像：** [English](verify-tree-v0.md)
@@ -79,8 +79,8 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
   3. *Lark / Feishu Collaboration：* `J06` 仓外 IM 桥接回环连接与双端已确认 `listening` 对比未确认状态的对等一致；`J07` 频道／话题路由隔离、低噪里程碑发声与活跃 worker 防重；`J08` 运行中纠偏、一次性认领门禁与归档后精确受众原路回传。
   4. *Global Steward（`DOM-D`）：* `J09` 跨 Goal 真实分诊（区分 `user_gate`／`user_action`／`agent_work`／未核实依赖）与独立作用域交接派发；`J10` 零消耗静默 `continuous_monitor`、有界窗口战报对账与订阅资格／循环熔断——并整合管家上下文连续性子系统分支（`S1` 多区块无损私有快照卸载、`S2` 完成后提交增量与换轨重封帧、`S3` `manager_input_matches` 精确源绑定、`S4` `not_read` 覆盖诚实性、`S5` 零首轮条款流失的已预热样板消除、`S6` 行为门控 Token 效率棘轮）。
   5. *长程效果 × 效率与 RSI 基准（`DOM-E`）：* `B01` Tier-0/1 `M1`–`M3` 双模型微基准与 `B02` Tier-2/3 `FrontierCS-2 / SForge / EdgeBench` 长程元推理基准。
-- **`L3` 旅程专属不变量 × 共享系统不变量（`SYS-1`–`SYS-8` Ref-DAG）-> `L4` 可复现反例与多模态叶节点：**
-  各条旅程在声明局部产品不变量的同时，通过类型化 DAG 引用（`systemInvariantRefs`，零复制粘贴）复用八条共享内核不变量：**`SYS-1`** 单一纯 TS 决策 owner 与 File/SQLite/PG CAS 权威；**`SYS-2`** 独占租约与 `lease_epoch` 代际围栏；**`SYS-3`** 仅一次幂等结算与 `prepared`／未知提交状态保留；**`SYS-4`** 五态语义正交（`Todo != Turn != Goal != Fold != Delivery`）与同代 `VerifiedBasis`（`candidate_sha`、`acceptance_digest`、`verifier_version`）聚合；**`SYS-5`** 父前缀逐字节一致的 KV-Cache 保序与 `VerifiedClose` 折叠门禁（回退 `KeepRaw`）；**`SYS-6`** 默认拒绝公私边界、受众、来源血缘（64-op／16 层／15 秒超时 fail-closed）与 BYOC 零外联隔离；**`SYS-7`** 跨认领者公平的多 Agent 重规划活性且防空转；**`SYS-8`** 执行服务就绪性严于进程存活（无额度 `free` 计划即便 0% 已用仍判为 `plan_ineligible`）+ 成本与循环熔断器。
+- **`L3` 旅程专属不变量 × 共享系统不变量（`SYS-1`–`SYS-9` Ref-DAG）-> `L4` 可复现反例与多模态叶节点：**
+  各条旅程在声明局部产品不变量的同时，通过类型化 DAG 引用（`systemInvariantRefs`，零复制粘贴）复用九条共享内核不变量：**`SYS-1`** 单一纯 TS 决策 owner 与 File/SQLite/PG CAS 权威；**`SYS-2`** 独占租约与 `lease_epoch` 代际围栏；**`SYS-3`** 仅一次幂等结算与 `prepared`／未知提交状态保留；**`SYS-4`** 五态语义正交（`Todo != Turn != Goal != Fold != Delivery`）与同代 `VerifiedBasis`（`candidate_sha`、`acceptance_digest`、`verifier_version`）聚合；**`SYS-5`** 父前缀逐字节一致的 KV-Cache 保序与 `VerifiedClose` 折叠门禁（回退 `KeepRaw`）；**`SYS-6`** 默认拒绝公私边界、受众、来源血缘（64-op／16 层／15 秒超时 fail-closed）与 BYOC 零外联隔离；**`SYS-7`** 跨认领者公平的多 Agent 重规划活性且防空转；**`SYS-8`** 执行服务就绪性严于进程存活（无额度 `free` 计划即便 0% 已用仍判为 `plan_ineligible`）+ 成本与循环熔断器；以及 **`SYS-9`** 零正则确定性 `AcceptanceTree` 结构化建尺、Turn-0 未锁草稿定型对比 Owner 锁定／有读数后 `Owner Gate` 拦截与多硬门禁 `M1` 自举治理（*VerifyTree 的 VerifyTree*）。
 
 ### 工程化 TypeScript 表征与可插拔领域包架构
 
@@ -89,7 +89,7 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
 - **可辨识联合节点、四值裁决与反漂移门禁（`loopx/control_plane/verify_tree/`）：** 采用可辨识联合节点 schema（`OutcomeNode`、`DomainNode`、`JourneyNode`、`BenchmarkNode`、`SubsystemBranchNode`、`SystemInvariantNode`）与 `VerifierLeafBinding`（`active` 对比 `pending_pr_reservation`），强制编译期与加载期 Ref-DAG 无环及引用完整性、`M1` `EfficiencyGateSpec` 硬前置行为门禁、`M3` 写边界隔离、四值裁决（`passed | failed | evidence_unavailable | not_applicable`），以及语言无关的叶节点执行器（`tsc`、`lean4`、`tla`、经 `LOOPX_VERIFY_BIN` 调用的 `cli_blackbox`、`pytest_release_invariant`、`workbench_e2e`、`paired_microbench`、`out_of_tree_oracle`）。`drift_guard.ts` 对任何未绑定的孤儿 `tests/verify_tree/*.py`、未配对或孤儿 `ledger/verify-tree-v0/*.md`、超出过渡白名单的扁平 Python 验收树文件、同一叶节点生命周期冲突（无论遍历顺序一律拒绝冲突并保留 `active` 核验义务）以及双语 RFC 规范节点 ID 缺失一律 fail-closed 拦截，并在预登记的开放 PR 合入时自动晋升绑定。
 - **单源四路投影（除反漂移冒烟门禁外为 `planned_gap`）：** 同一份声明式注册表统一驱动（1）CLI 与双层 CI 执行器（轻量 PR 门禁对比 Nightly 全量验收）、（2）自动生成 Onboarding 与用例文档、（3）`apps/workbench` 交互式 VerifyTree 视图，以及（4）Loop 3 架构减法门禁。公开仓库 `tests/verify_tree/*.py` 中的 7 项 L0/L1 黑盒契约套件（`test_nextgen_portable_contract_tree.py`、`test_nextgen_cli_entrypoint_tree.py`、`test_nextgen_quota_settlement_tree.py`、`test_nextgen_turn_driver_executor_tree.py`、`test_nextgen_context_delivery_tree.py`、`test_nextgen_coordination_hooks_tree.py`、`test_nextgen_projection_output_budget_tree.py`）与 `tests/control_plane/test_verify_tree_release_invariants.py` 在 `pack_loopx.ts` 中显式受管为 `active` 过渡期叶节点探针，而非平行 Python 验收树 DSL。
 - **三层公私分布与 `externalPackBindings` 外置包绑定（禁止 Git Submodule）：**
-  - *公开 L0/L1（`loopx-project/loopx` — `loopx-self-host`，`pack_loopx.ts`）：* 注册 LoopX 自身的 Top-10 核心旅程（`J01`–`J10`）、`SYS-1`–`SYS-8`、`S1`–`S6`、`B01`–`B02` 与 7 项公开 L0/L1 套件，确保开源贡献者无需私有仓库权限或 Git Submodule 即可直接克隆并全量通过公开门禁。
+  - *公开 L0/L1（`loopx-project/loopx` — `loopx-self-host`，`pack_loopx.ts`）：* 注册 LoopX 自身的 Top-10 核心旅程（`J01`–`J10`）、`SYS-1`–`SYS-9`、`S1`–`S6`、`B01`–`B02` 与 7 项公开 L0/L1 套件，确保开源贡献者无需私有仓库权限或 Git Submodule 即可直接克隆并全量通过公开门禁。
   - *私有 L2/L3（`loopx-project/loopx-verify-trees` — `L2_private_deep` 层级的 `loopx-core-deep` 与可选 `L3_private_eval`）：* 承载高密度 L2 验收明细、跨状态机黑盒套件与私有留出评测，在 `pack_loopx.ts` 与 `tests/verify_tree/external_pack_bindings.json` 中通过 `externalPackBindings` 声明式绑定（`pack_id`、`repository`、`tier`、`mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR"`、`manifest_path`，并支持可选的 `pinned_revision` 与 `manifest_sha256`）。默认公开绑定省略 `pinned_revision` 与 `manifest_sha256`，避免私有仓日常迭代阻塞公开 `loopx` PR；当 `LOOPX_PRIVATE_VERIFY_TREES_DIR` 未设置或为空（未挂载贡献者模式）时，`drift_guard.ts` 显式输出 `skipped_unmounted_public_contributor` 且公开门禁以零错误 `ok: true` 通过（严禁为未挂载私有包伪报 `passed`）；当 `LOOPX_PRIVATE_VERIFY_TREES_DIR` 指向本地检出（已挂载模式）时，`drift_guard.ts` 校验 Git 检出、清单 JSON／元数据及非空套件文件与校验和（并回报实测 `HEAD` 与清单 SHA-256），当绑定显式提供 `pinned_revision` 和／或 `manifest_sha256`（如发布锁文件）时继续按精确比对 fail-closed 拦截。严禁使用 Git Submodule 绑定私有 VerifyTree 仓库。
   - *垂直 RSI 客户领域包（通过 [PR #9570](https://github.com/loopx-project/loopx/pull/9570) `LOOPX_BYOC_ZERO_EGRESS=1` 实现仓外／BYOC 隔离）：* 支持垂直行业长程 RSI 部署（量化投研、系统／算子内核优化、EDA／硬件形式化验证、企业数字员工工作流）自主注册领域目标、硬性合规与风控不变量、位于求解器写边界之外的树外权威 Oracle 以及经留出集校准的快速代理 Yardstick，在零污染 `loopx-core` 的前提下直接复用 LoopX 双层 RSI 闭环、`VerifiedClose` 上下文压缩与 Workbench VerifyTree 巡检能力。
 
@@ -101,17 +101,75 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
   每个 Goal 统一维护一棵动态 `AcceptanceTree`，仅由两类正交原语节点构成：
   1. **`GateNode`（布尔不变量门禁）：** 产出确定性通过／失败裁决与反例回执（如编译通过、参考真值 `assert_close` 等价、崩溃恢复零脏读、延迟／内存硬上限或补丁行数极简预算）。
   2. **`MetricNode`（连续标尺与保优棘轮）：** 声明定量指标、优化方向（`maximize` / `minimize`）、测量协议（`single_run` | `paired_abba` | `held_out_seal`）及单向历史最优棘轮指针。严格执行全局元不变量 **`M1`**：每个 `MetricNode` 显式绑定前置 `GateNode` 集合；任一前置 `GateNode` 未通过时，当轮定量读数自动降级为 `diagnostic_only`，严禁推进保优棘轮。
+- **定性目标与组合指标。** 目标尚模糊时，保留自然语言描述，先用证据门槛验收。有可复现的计分规则后再添加指标。
+  一棵树保留一个引导优化的主指标，可通过 `composition` 引用多个独立测量的子指标。
+  例如 `{"kind":"weighted_mean","metric_ids":["quality","coverage"],"weights":[3,1]}` 让质量占四分之三。
+  直接相加用 `sum`，省略权重。两种算法都要求单位和优化方向一致，请求上层读数时省略数值。
+  使用 `external` 时需提供有长度限制的 `rule` 和验收方计算的读数，例如同一批样例同时通过两项检查的比例。
+  评测方负责核实逐题对应关系。LoopX 不执行规则文本，也不从两个边际通过率推算交集。
+  每个上层读数都要求同一批次、同一候选和同一轮次的每个子指标恰有一次读数，也可全部省略轮次。
+  任何子指标仅供诊断时，其上层也只能用于诊断。不可妥协的要求仍使用门槛。改写已测量的组合规则遵循指标重定义流程。
+  未使用组合的旧树保持原有摘要。组合树仅可用支持此契约的客户端读写。
 - **不对称自主演化铁律（防止模型放宽试卷自我判过）：**
   在新会话从零面向目标自主演化 `AcceptanceTree` 时，执行严格的权限不对称约束：
-  - **向右单调加严（`Append-Only Tightening`）默认全自动：** 执行中一旦发现新回归反例、漏测边界工况或刷分空子，Agent 默认有权直接向树中追加新的反例 `GateNode` 或更严子用例，无需停机等待人工审批。
-  - **向左放宽或改写主指标（`Tree Relaxation`）强制触发 `Owner Gate`：** 凡涉及删除既有 `GateNode`、调低已验证基线门槛、解封 `Tier-2` 留出密封集或改写主 `MetricNode` 计算公式，控制面权威边界一律确定性拦截，必须经人类 Owner 显式拍板确认。
+  - **向右单调加严（`Append-Only Tightening`）与 Turn-0 未锁草稿定型默认全自动：** 裸 `bootstrap-tree` 严禁对自然语言目标做正则关键词／阈值猜测（仅初始化确定性正确性骨架 `gate.correctness_invariants` 且 `metrics: []`）；在 Turn-0（尚无任何测量读数或基线前），Agent 可直接通过结构化 JSON 注入多条并行硬约束 `GateNode` 与主优化 `MetricNode`（或修正未锁定的 Turn-0 草稿主指标），并在执行中随时追加反例 `GateNode` 或收紧门槛而无需人工审批。
+  - **向左放宽或改写已锁定／已有读数的主指标（`Tree Relaxation`）强制触发 `Owner Gate`：** 凡涉及删除既有 `GateNode`、调低已验证基线门槛、改写已绑定的可执行 `check_argv`／`measure_argv`、解封 `Tier-2` 留出密封集，或修改由 Owner 显式锁定／已产生测量读数的主 `MetricNode`，控制面权威边界一律确定性拦截，必须经人类 Owner 显式拍板确认。
 - **三层渐进式能力开启边界（首日零礼仪税 × 深水区自动满血升级）：**
 
 | 开启层级 | 纳入能力清单 | 触发机制与产品界面表现 |
 | --- | --- | --- |
-| **1. `Default-On`**<br/>*（所有 Goal 零配置默认具备）* | • 首轮从一句自然语言目标自动提炼 `1–3` 个基础 `GateNode` 及可选 `1` 个主 `MetricNode`<br/>• 单向保优棘轮（`L1`）与单向追加反例加严<br/>• **Workbench 首屏自适应产品化视图**（废除手动开启“研究模式”开关：树中含 `MetricNode` 时首屏自动渲染保优棘轮攀升曲线；仅含 `GateNode` 时自动展示极简门禁绿灯）<br/>• `L2` 高水位免记忆税上下文治理与语义里程碑阶段汇报（晋升、撞墙或受阻时主动汇总，日常静默） | 任意 `/loopx <目标>` 零配置文件即刻开跑，彻底隐藏租约／幂等键等内部治理术语；普通修 Bug 任务零评测税，定量优化任务自动长出指标攀升看板。 |
+| **1. `Default-On`**<br/>*（所有 Goal 零配置默认具备）* | • 零正则确定性 `bootstrap-tree` 正确性骨架（`gate.correctness_invariants`、`metrics: []`）与 Turn-0 结构化 `GateNode[]`／`MetricNode[]` 建尺（`SYS-9`，零后台 LLM 偷调与零正则盲猜）<br/>• 单向保优棘轮（`L1`）与单向追加反例加严<br/>• **Workbench 首屏自适应产品化视图**（废除手动开启“研究模式”开关：树中含 `MetricNode` 时——含外部 CLI／宿主驱动的独立 Core Goal——Overview 首屏自动渲染保优棘轮攀升曲线；仅含 `GateNode` 时自动展示极简门禁绿灯）<br/>• `L2` 高水位免记忆税上下文治理与语义里程碑阶段汇报（晋升、撞墙或受阻时主动汇总，日常静默） | 任意 `/loopx <目标>` 零配置文件即刻开跑，彻底隐藏租约／幂等键等内部治理术语；普通修 Bug 任务零评测税，定量优化任务自动长出指标攀升看板。 |
 | **2. `Auto-Escalated`**<br/>*（按目标特征与物理观测自动升级）* | • **`Turn-0` 验证器独占 `Tier-2` 不可变留出集封存（`L3 out_of_tree_seal`）：** 检测到多轮 `MetricNode` 定量优化时，首轮建尺阶段在求解器写权限边界外生成由验证器持有的只读不可变快照（对求解器可写工作区文件执行独立 `0444` inode 拷贝，硬链接 `os.link` 仅允许用于已独立受写保护的只读材料），经验证器核实写隔离与 SHA-256 完整性后方才接纳留出读数；若无法建立或证实写隔离，则确定性受阻（或降级为 `diagnostic_only`），严禁推进保优棘轮<br/>• **`ABBA` 同父抗噪配对运行器：** 首轮双次基线探针检出指标抖动方差 `> 1%`（如墙钟延迟／吞吐）时自动启用；纯确定性指标保持单次运行省时<br/>• **`L4` 自校准平台期检测与五元组反事实分叉（`evaluateTrajectoryPlateau`）：** 斜率健康期（`No-Harm Gate`）保持静默；微增益落入经验噪声底内时导引复跑 `paired_abba` 消噪，仅在跨过噪声底后确认发生自校准步幅衰减或边际 Token-ROI 塌缩（支持可选 `theoretical_bound` 剩余缺口削减豁免）时激活跨族分叉，并附带死胡同候选排除与剩余预算可行性检查 | 不给简单任务强加双倍测速与分叉开销；一旦进入长程深水区，防过拟合、抗硬件噪声与跨族破局三大机制自动就位。 |
 | **3. `Explicit Opt-In / Owner-Gated`**<br/>*（人审拍板或显式插件挂载）* | • 门禁放宽或主指标重定义（强制 `Owner Gate` 人审）<br/>• 重隔离或外部算力 `WorkspaceProvider`（本地无特权 Git Worktree 默认作为一等 `L0/L1` 路径；Docker `--network none` 零出域认证、锁频远程 GPU 队列或集群执行器作为可选插件挂载）<br/>• 重型形式化证明叶节点（`Lean 4 / TLA+ / Quint`）与独立双会话 `Verifier-Critic` 裁判席 | 将高权限试卷修改权锁在人类手中，并将重型 IaaS／形式化工具链与核心微内核启动彻底解耦。 |
+
+- **时间与查询频次维度的留出集暴露度计量（Contamination Ledger）与三级验证漏斗（`planned_gap`，演进自 [PR #10775](https://github.com/loopx-project/loopx/pull/10775)）：**
+  [PR #10775](https://github.com/loopx-project/loopx/pull/10775) 已完成空间维度上的树外物理密封（`sealed_holdout_ref` + `SHA-256` 指纹防篡改），阻断了求解器对留出集的数据写入；但在多分支并发迭代下，即便盲测集具备 `0444` 只读隔离，反复读取同一份留出集挑选候选配方仍会触发多重假设检验下的**赢家诅咒（Winner's Curse，候选试得越多，随机噪声正向偏高的候选越容易胜出，系统性高估真实泛化能力）**，令标尺在统计意义上“热透失真”。LoopX 在空间密封之上补齐时间与查询频次维度的暴露度治理（`planned_gap`）：
+  1. **`sealed_holdout_ref` 单调暴露计数（`exposure_count`）：** 在 `sealed_holdout_ref` 元数据中维护只增不减的 `exposure_count`（累计被用于候选筛选或棘轮晋升裁决的次数；除非轮换全新未暴露留出分片或经人类 `Owner Gate` 显式拍板，严禁清零或回退）。
+  2. **产品化「秒级零调用受控重放 → 分钟级局部配对探针 → 小时级冰封留出集」三级漏斗与 Workbench 高暴露预警：** 日常分支迭代仅运行前两级（Tier-0 复用已录制基线输出／轨迹做秒级零调用确定性差分重放定位受影响样本，Tier-1 仅对受影响样本与构造边界反例运行分钟级 `paired_abba` 局部配对探针），只有越过统计显著性门槛的候选才获准消耗一次 `Tier-2` 冰封留出预算；一旦 `exposure_count` 越过暴露上限，Workbench 直接亮起**「留出集高暴露预警」**，防止过热标尺静默放行过拟合改动。
+- **面向半开放通用工程与研究任务的「渐进式长出形式验证器（Progressive Verification Ladder）」：**
+  不同于状态坐标完备、可预先写出纯函数真值状态机做全空间穷举的闭合有限域问题，LoopX 面对的通用工程与开放系统研究任务（如数十万块长程轨迹 `<15ms` 可组合 `CLI` 检索、算子／调度器压测或大规模架构重构）不存在封闭全局真值表——若强求 `Turn-0` 冷启动前先写重型形式化规范，过高的冷启动门槛将直接劝退绝大多数真实任务与开发者。LoopX 以**渐进式验证阶梯（Progressive Verification Ladder）**求解这一边界：`Turn-0` 以零开关的轻量可执行 `GateNode` + 树外物理密封（`out_of_tree_seal`）低门槛起步；每当 Agent 在运行中踩到真实故障边界（如超长输入触发 OOM 后补进前置长度边界门禁、并发或多卡规约出现分母漂移后补进单路／多路整步零差分检查）或进入 `L4` 高原停滞时，将新发现的局部不变量通过**单调右向收紧（`Append-Only Tightening`）**持续沉淀进该 Goal 的 `AcceptanceTree / VerifyTree`——让半开放任务在演进过程中自己长出专属的“小而可验证的铁尺”，以精炼可验的局部不变量监督高吞吐生成系统。
+
+### 从成功修复中发现系统问题
+
+导入器每次碰到有歧义的单位，就补一种拼写。每张单都能关，每次验收都绿，
+下一次失败却仍然可以预见。系统可能需要让输入显式携带单位，而原评测只考
+已知拼写。等已有指标下跌才复盘，就会错过这种问题。
+
+**一个 Goal 维护一份目标和验收树。** Loop 按认领范围做事，Session 提供执行上下文。
+在现有重规划点，Agent 可以选择复查系统机制，包括在成功交付后。无需常驻评审会话、
+额外额度通道或定时器。需要独立验证或不同权限时，可以委托另一条 Loop，在明确范围内
+取证并回传同一个 Goal。共享目标不授予读取同伴私有历史的权限。
+
+| 要回答的问题 | 证据与决策 |
+| --- | --- |
+| 这次哪里错了？ | 修复个案，记录复现条件，交付达成就关单。不要为研究保留已完成的任务。 |
+| 什么机制持续制造这些问题？ | 对照近期修复，包括成功样本。还原补丁各自在替系统做什么判断。比较“缺少共同不变量”和“彼此独立的局部缺陷”两种解释。找一个让两种解释给出不同预测的新样本，再选一个可能被改坏的对照。若问题无关或实验价值低，可以保留局部方案。 |
+| 现有验收能看出差别吗？ | 用原评测和独立增量集分别回放两个实现，核对目标路径是否执行。调优前隔离发现问题的样例和未见变体。分列路径覆盖、失败、成本和不确定性。缺权限或未命中路径时，迁移收益未知。 |
+| 下一步改什么？ | 用现有步幅决策记录预测差异、最少证据和成本上限。值得长期保留的反例按上述规则补入共享验收树，通用检查沉淀在领域 Verify Tree。读回新基准，在同一口径重测旧实现，再比较下一次改动。原评测继续防回退。 |
+
+**周期复盘。** managed Turn 日志已记录 Agent 做了什么、测了什么。工作记录只增加
+日志定位键。无需另写摘要，也不能从下一步动作推断本次修了什么。
+
+从当前执行者的有界证据视图中最多对照六次工作。优先看本窗口，保留多次“等待评审”
+之间的实际修复。窗口较短时可补充另一项任务和同一 Todo 上更早的工作，最新样本必须
+来自本窗口。仅按入选记录的键读取已提交日志，核对目标实例、执行者、Todo 和结算身份。
+逐条展示工作与验证证据，标明省略条数。按原证据引用可查看更完整的报告和原始总结。
+缺键或绑定不符时只保留引用，不扫描全部日志，不改写历史回执。
+
+Agent 自述只能提供线索，不能证明问题同源、通过独立验证或在另一项任务上达成交付。
+若怀疑有共同规则，可以先用未见变体和负对照做低成本验证。Agent 可不采纳、等待、保留
+或换路。复盘频率、关单、评测权限和验收树写入规则保持不变。
+
+**复盘示例。** 上轮决定继续 A，后来 B 的修复暴露出评测集的共同盲区，可以据此提出
+能区分两种方案的用例。要认定 A 有进展，仍需引用决策后属于 A 的工作记录。
+同名产物或计划旁的说明都不能证明归属。若上轮已明确改道到 B，则按该决策复盘 B。
+要证明系统普遍改进，还需用真正走到目标路径的未见变体检验。
+
+**验证与后续。** 配对回放同样全绿的连续修补与无关成功，加入重复记录、扣额、
+归属缺失和读取受阻。先验证 Agent 实际收到什么，再在同预算下比较有无提示的决策，
+测量人提醒前的发现率、错误归类、留出样本收益、回退和人工介入。单纯增加题目或提案
+不计收益。进一步自动化前，要看到下一条 Loop 读到新标准并在未见变体上改进。
+撤回提示不改写已记录的决策。
 
 ### 归属与权威
 
@@ -148,6 +206,8 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
 例如，受验收树门控的上下文折叠可写为如下形式不变量：每次实际执行折叠时，所有适用且必需的叶节点均持有绑定同一当前候选与验收摘要的通过回执；若固定其余叶节点而仅将其中一张回执改为旧候选或旧验收版本，参考模型必须保持 `KeepRaw`，随后再经真实宿主回放核对实际交换决策、保留前缀字节与持久读回。模型、代码映射与运行时回放分别作为独立证据留存。
 
 常规改动优先运行低成本检查，将状态空间深搜与真实宿主回放集中在有实质后果的状态转换和已声明故障边界。引入或晋升新 verifier 前须评估构建、评审、维护与重复执行成本；运行时调用仍受既有能力与验收权限约束。
+
+**回答“谁来监督验证器”：基于单点逻辑变异捕获率（Mutation Score）的五大核心主权状态机 `VerifyTree` 验真（`planned_gap`，与 [PR #10865](https://github.com/loopx-project/loopx/pull/10865) `GateNode` 非空洞校验互补）。** 单门禁非空洞负例校验（[PR #10865](https://github.com/loopx-project/loopx/pull/10865)）用于拦截冷启动或加严时对坏代码恒返 `0` 的单个空壳 `GateNode`，而衡量整棵系统级 `VerifyTree` 含金量的硬标尺，是对 **LoopX 五大核心主权状态机**——（1）**`Todo / Lease`** 独占认领与 `lease_epoch` 代际围栏、（2）**`Turn`** 准入与仅一次幂等结算恢复、（3）**`Steward`** 跨 Goal 观测与作用域委派投递、（4）**`Context Folding`** 受回执门控的 `VerifiedClose`（`KeepRaw` 回退）与前缀保序、以及（5）**外部通道**幂等回传与默认拒绝公私边界隔离——系统性自动注入**单点逻辑／语义变异（Single-Point Logic/Semantic Mutants）**并核算**变异捕获率（Mutation Score）**（`planned_gap`）：凡非等价单点逻辑变异（如移除 `lease_epoch` 比对、放行旧口径回执折叠、跳过 `CommitUnknown` 权威读回或放宽受众脱敏），必须被所属 `VerifyTree` 叶节点确定性捕获；任何存活变异要么经严格证明属于数学／语义等价转换，要么直接定性为必须补齐反例 `GateNode` 的验证盲区（严禁以测试通过数量或行覆盖率替代变异捕获率）。
 
 ### 命令与恢复生命周期
 
@@ -303,7 +363,7 @@ Verify Tree 将 **Tier-0 / Tier-1 微基准**与 **Tier-2 / Tier-3 长程效果 
 - **跨状态机发布不变量整合：** 真实 File 与 SQLite 后端上的可执行发布检查（`tests/control_plane/test_verify_tree_release_invariants.py`）已与仓内 Lean 4 证明（`regression/`）及有界 host-lease / turn-recovery 模型（`tests/models/`）合拢；具体基线与保留在 M2/M3 开放范围的事项见 [VerifyTree 整合检查点账本](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.zh-CN.md)。
 - **多 Agent 重规划活性与执行就绪性：** 展示预算无关的 deferred resume 跨 Agent 公平保留、跨 peer 无人认领阻塞后继的车道隔离、Vision ACK 防空转与未闭环活性重写契约，以及执行层账号订阅资格就绪性已沉淀至 [多 Agent 重规划活性 VerifyTree 检查点](ledger/verify-tree-v0/2026-12-06-multi-agent-replan-liveness-verify-tree.zh-CN.md)，并在 `tests/control_plane/test_verify_tree_release_invariants.py` 中接入真实 File + SQLite 后端校验。
 - **管家 Token 效率与上下文连续性（`S1`–`S6`）：** 多区块无损私有快照卸载、完成后提交的语义增量投递与 cascade 换轨前重封帧、精确源绑定（`manager_input_matches`）、`not_read` 覆盖诚实性、零首轮条款流失的已预热样板消除，以及行为门控 Token 效率棘轮与关闭开关等价性已沉淀至 [管家 Token 效率 VerifyTree 检查点](ledger/verify-tree-v0/2026-12-06-steward-token-efficiency-verify-tree.zh-CN.md)；公开 L0/L1 上下文投递契约在 `loopx` 中执行，深度 L2 管家验收套件位于仓外私有包（`loopx-project/loopx-verify-trees` 中的 `loopx-core-deep`）。
-- **统一 TypeScript VerifyTree 主干、机械反漂移门禁与 `externalPackBindings` 公私分层架构：** 承载 `J01`–`J10`、`B01`–`B02`、`SYS-1`–`SYS-8`、`S1`–`S6`、7 项公开 L0/L1 套件、BYOC 垂直 RSI `DomainVerifyTreePack` schema、`externalPackBindings`（`loopx-project/loopx-verify-trees` `loopx-core-deep` 外置绑定，`LOOPX_PRIVATE_VERIFY_TREES_DIR` 未挂载 `skipped_unmounted_public_contributor` 对比已挂载检出／清单／套件核验及可选固定版本与 SHA-256 校验，不使用 Git Submodule）以及 `qualified_on_main`／`candidate_in_review`／`planned_gap` 成熟度边界的可执行 TypeScript 主干与反漂移门禁（`loopx/control_plane/verify_tree/`、`examples/control_plane/verify-tree-drift-smoke.py`）已记录于 [统一 TypeScript 验收树与领域包架构检查点](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.zh-CN.md)。
+- **统一 TypeScript VerifyTree 主干、机械反漂移门禁与 `externalPackBindings` 公私分层架构：** 承载 `J01`–`J10`、`B01`–`B02`、`SYS-1`–`SYS-9`、`S1`–`S6`、7 项公开 L0/L1 套件、BYOC 垂直 RSI `DomainVerifyTreePack` schema、`externalPackBindings`（`loopx-project/loopx-verify-trees` `loopx-core-deep` 外置绑定，`LOOPX_PRIVATE_VERIFY_TREES_DIR` 未挂载 `skipped_unmounted_public_contributor` 对比已挂载检出／清单／套件核验及可选固定版本与 SHA-256 校验，不使用 Git Submodule）以及 `qualified_on_main`／`candidate_in_review`／`planned_gap` 成熟度边界的可执行 TypeScript 主干与反漂移门禁（`loopx/control_plane/verify_tree/`、`examples/control_plane/verify-tree-drift-smoke.py`）已记录于 [统一 TypeScript 验收树与领域包架构检查点](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.zh-CN.md)。
 
 ## 12. 未决事项
 
@@ -311,7 +371,7 @@ Verify Tree 将 **Tier-0 / Tier-1 微基准**与 **Tier-2 / Tier-3 长程效果 
 2. **生产折叠入口的 `VerifiedClose` 切换条件：** 明确生产上下文折叠从消费普通完成回执切换为默认强制核验 Verify Tree 叶节点回执所需的持久索引路径与延迟预算。
 3. **跨领域代理 verifier 校准门槛：** 界定外部领域中低成本代理指标相对独立强检查所需的最小留出样本量与排序一致性下界。
 4. **`@loopx/verify-tree` 包与四路投影切换顺序：** 规划声明式 TypeScript `@loopx/verify-tree` 注册表与 `DomainVerifyTreePack` 加载器的分步落地顺序，经 `LOOPX_VERIFY_BIN` 平滑吸收过渡期 `tests/verify_tree/*.py` 黑盒探针而不产生双份 CI 维护负担。
-5. **`AcceptanceTree` 两阶段切换与从零新会话（Clean-Slate Session）实战验收顺序：** 先完成 **Stage-1** 基础融合与减法收敛——打通 `GoalAcceptance`、自主演化 `AcceptanceTree`（`GateNode` + `MetricNode`）、首屏自适应指标视图、零仪式感 Turn 自动恢复及领域无关的 `paired_abba`／`out_of_tree_seal` 通用叶节点执行器；达标后再启动 **Stage-2**，从全新零状态会话（禁止在维护分支预先手搓特化任务验收脚本）依托前沿强推理模型在可组合 `CLI` 轨迹检索与推理算子／调度等硬核场景自主完成指标定义与 `VerifyTree` 演化，并将实战暴露的摩擦反向沉淀为 LoopX 通用原语。
+5. **`AcceptanceTree` 两阶段切换、留出集暴露度台账、主权状态机变异捕获率验真与从零新会话（Clean-Slate Session）实战验收顺序：** 先完成 **Stage-1** 基础融合与减法收敛——打通 `GoalAcceptance`、自主演化 `AcceptanceTree`（`GateNode` + `MetricNode`）、首屏自适应指标视图、零仪式感 Turn 自动恢复及领域无关的 `paired_abba`／`out_of_tree_seal` 通用叶节点执行器（[PR #10775](https://github.com/loopx-project/loopx/pull/10775)），并在其上补齐时间与查询频次维度的留出集暴露度计量（`sealed_holdout_ref` 只增不减的 `exposure_count`、Tier-0 受控重放 → Tier-1 局部配对探针 → Tier-2 冰封留出集三级漏斗及 Workbench「留出集高暴露预警」）与五大核心主权状态机 `VerifyTree` 的单点变异捕获率（Mutation Score）验真（衔接 [PR #10865](https://github.com/loopx-project/loopx/pull/10865)）；同时推进 **Stage-2**，从全新零状态会话（禁止在维护分支预先手搓特化任务验收脚本）依托前沿强推理模型与**渐进式验证阶梯（Progressive Verification Ladder）**在可组合 `CLI` 轨迹检索与推理算子／调度等硬核场景自主完成指标定义与 `VerifyTree` 单调演化，并将实战暴露的摩擦反向沉淀为 LoopX 通用原语。
 
 ## Appendix A: Execution ledger / 执行记录
 

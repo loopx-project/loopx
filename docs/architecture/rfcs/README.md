@@ -177,15 +177,13 @@ Paired diffs do not certify translation accuracy.
 
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072) (paired with `#9852` P2-1 physical split & slim CLI proposal).
-  - **Current boundary:** One design for directory ownership, `loopx-core` /
-    `loopx-workspace` / optional distributions, and minimal/standard runtime
-    composition over one governance implementation. Current `prepare.py` copy
-    still leaves ~85% in `loopx-core`; `#9852` P2-1 targets physical
-    `importlib.metadata.entry_points` extraction (`<150K LOC` core) and
-    converging the CLI onto ~15 core verbs after P0-2/P0-3 twin deletion.
-    Original packaging milestones and decisions remain; no runtime, default,
-    licence or schema change.
+  - **Delivery on `main`:** Source-built Core runs and recovers checked tasks.
+    Workspace and optional capability wheels install alongside the same Core.
+    The Standard CLI extra pins Recall, Issue Fix and Pull Request Review.
+  - **Current boundary:** See §9 for Core acceptance and §11 for the remaining
+    R1 and M3 gates. [#5072](https://github.com/loopx-project/loopx/issues/5072)
+    tracks distribution qualification. [#9852](https://github.com/loopx-project/loopx/issues/9852)
+    P2-1 proposes further package and CLI reductions.
 
 - [Measured Spend Admission v0](measured-spend-admission-v0.md)
   ([中文版](measured-spend-admission-v0.zh-CN.md))
@@ -357,6 +355,11 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Supporting outcomes preserve cumulative requirements
     through the existing Goal authority. Installed/model adoption and comparative
     benefit remain unqualified; declarations do not grant execution authority.
+- [Evidence-driven Goal Frontier and Agent Vision v0](goal-frontier-evidence-and-vision-v0.md)
+  ([中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only. Existing Vision and replan behavior remains in place.
+  - **Current boundary:** Separate equivalent decision cleanup from tree-driven
+    feedback and strategy changes. Real next-Turn behavior and cost remain unqualified.
 - [Goal Direction Baseline v0](goal-direction-baseline-v0.md)
   ([中文版](goal-direction-baseline-v0.zh-CN.md))
   - **Delivery on `main`:** M1's provider-neutral, Agent-scoped read model and
@@ -388,6 +391,21 @@ Paired diffs do not certify translation accuracy.
     orphan resolution and product acceptance remain held. A codec or partial
     owner inventory grants no activation, and R6 and D1–D3 retain their own gates.
 
+- [LoopX Anti-Entropy Governance — General-Purpose TypeScript SDLC Capability and Unified Convergence Route v0](anti-entropy-governance-v0.md)
+  ([中文版](anti-entropy-governance-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; M0 offline evidence is complete, with no
+    runtime gate or governance loop shipped and no blind test executed.
+  - **Current boundary:** Positions anti-entropy governance as a general-purpose
+    TypeScript `SDLC Capability` unifying `anti_entropy`, `change_quality`, and
+    pre-work deduplication through one engine plus project-configurable
+    architecture boundaries. `loopx` is the first pilot in shadow/observe-only
+    mode; Tier 2 semantic architecture review and shift-left requirement, design,
+    and pre-work checks roll out first, with architecture violations primary and
+    LOC secondary (anti-gaming red line: never cut tests, security checks, or
+    permission constraints). TypeScript deterministic checks stay experimental
+    shadow telemetry, not a blocking gate; promotion requires the §12 independent
+    blind-test protocol and its Maintainer Decision Checklist, both still open.
+
 ## Planning, Research, And Adaptive Intelligence
 
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
@@ -415,8 +433,10 @@ Paired diffs do not certify translation accuracy.
 
 - [Goal-scoped Capability Portfolio and Connector Lifecycle v0](goal-scoped-capability-portfolio-v0.md)
   ([中文版](goal-scoped-capability-portfolio-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal; catalog, Agent-context hooks and connector
-    inventory are prerequisites rather than a shipped portfolio.
+  - **Delivery on `main`:** Read-only inspection and bounded advice are available.
+    The [proposed journey](goal-scoped-capability-portfolio-v0.md#how-an-agent-finds-another-way-to-meet-a-requirement)
+    covers method discovery and changing responsibilities across managed Turn
+    and attached quota.
   - **Current boundary:** Existing Goal enablement activates supported capability
     behavior without a second Portfolio opt-in. Direct work needs no DAG or
     adoption record; material dependencies use bounded composition. Policy stays
@@ -624,24 +644,28 @@ Paired diffs do not certify translation accuracy.
     shipped as an integrated path.
 - [SQLite-Backed Multi-Agent Collaboration Inbox and Outbox v0](sqlite-collaboration-mailbox-v0.md)
   ([中文版](sqlite-collaboration-mailbox-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; candidate Core peer mailbox SQLite
-    storage, offline bidirectional conversion, and bounded recovery/latency
-    measurements are under review in open PR
-    [#9880](https://github.com/loopx-project/loopx/pull/9880) (not yet merged
-    to `main`).
+  - **Delivery on `main`:** Core peer mailbox SQLite storage (`#9880`, default
+    for new Core peer messages in `peer-mailbox-v1/messages.sqlite3` with
+    rollback journaling and FULL synchronization) and atomic local peer return
+    routes (`#9911`) merged, along with follow-up recovery and routing fixes
+    (`#9991`, `#10426`, `#10432`, `#10466`).
   - **Current boundary:** Single-host Core peer requests and result returns
-    with rollback journaling and FULL synchronization remain proposed; live
-    admission fencing, production-scale migration, WAL concurrency
-    qualification, and default promotion remain open.
+    default to SQLite with legacy File replay preserved; production-scale
+    historical migration, optional WAL concurrency qualification, repeatable
+    per-Goal admission throttling, and multi-runtime scaling remain
+    deferred/open.
 - [Provider-Neutral Worker Session Retrieval v0](worker-session-retrieval-v0.md)
   ([中文版](worker-session-retrieval-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only.
-  - **Current boundary:** Defines the caller-agnostic, provider-neutral,
-    read-only, default-off `worker-session-retrieval` capability contract and
-    SPI (`locate` / `timeline` / `search` / `read-slice`) aligned with
-    `controller-executor-unified-contract-v0.md#worker-session-discovery`; no
-    runtime CLI, provider implementation, or default behavior change has
-    shipped.
+  - **Delivery on `main`:** Opt-in Workbench manual slice (`#10814`),
+    decoupled `promptMode` (`off | gated | passive`) and `--todo-id` /
+    `--event-kind` selectors (`#11513`), and CLI hardening (`f1d3985a4b`)
+    implemented; `promptMode` defaults to `off`.
+  - **Current boundary:** TypeScript `workbench-session-store` and preview-first
+    `loopx-context session` (`locate` / `timeline` / `search` / `read-slice`)
+    ship default-off across `workers`, `handover`, and same-Goal `peers` with
+    zero new Python Core modules; promoting `promptMode` beyond `off` and
+    adding out-of-process cross-host adapters remain gated on two-model-family
+    Stage 1B paired qualification.
 
 ## Operator Experience And Observability
 
@@ -675,6 +699,17 @@ Paired diffs do not certify translation accuracy.
     coverage-labeled figures, work grouped by owner, all-work rail, shared
     selection and since-last-look delta. M1 requires first-screen preview
     approval. No new authority, Todo field, lifetime usage or Lark parity.
+- [Open Stitch Loop × A2UI Goal Surfaces v0](open-stitch-loop-a2ui-goal-surfaces-v0.md)
+  ([中文版](open-stitch-loop-a2ui-goal-surfaces-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; no surface mode, Stitch Loop
+    route or tool is shipped.
+  - **Current boundary:** Adds an opt-in declarative A2UI Goal Surface inside
+    the existing Workbench `GoalDetails` panel and a Goal-bound Stitch Loop
+    (`suggest → solution → build → reflect`) owned by TypeScript in
+    `apps/workbench`. A fifteen-component catalog fails closed to the classic
+    tabs, layout binds by JSON Pointer to a daemon-owned DataModel, and opening
+    a page calls no model. A pull request is the highest autonomous outcome.
+    Core keeps Goal, Todo and Reward Memory authority. No default change.
 - [Live Team Workspace v0](live-team-workspace-v0.md)
   ([中文版](live-team-workspace-v0.zh-CN.md))
   - **Delivery on `main`:** Partial: bounded team inspection and readable Goal Chat
@@ -708,6 +743,18 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Reviewed interventions become private decision tests.
     A held-out comparison against a simple Goal check gates the proposed
     scoped trial for net human attention savings.
+- [Bounded Session Retrieval Mechanism Study and Evaluation Plan v0](session-retrieval-benchmark-study-v0.md)
+  ([中文版](session-retrieval-benchmark-study-v0.zh-CN.md))
+  - **Delivery on `main`:** Partial: M0 shipped via Workbench `promptMode`
+    decoupling (`#11513`) and M4 Tier-0 harness (`#11515`); long-history tasks
+    routed to standalone [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench)
+    (`6a1a018d14`, `1ee79a88dd`).
+  - **Current boundary:** M0 offline verification and `LoopX-SessionBench`
+    co-authoring are live; Stage 1B two-model-family paired live qualification
+    over Workbench Unix sockets remains open (with `repeated_dead_end_rate`
+    locked as the primary efficiency endpoint and `<= 5%` zero-recall sentinel
+    overhead as guardrail). External Obelisk CLI arms and `EdgeBench` remain
+    optional / post-`v0` gates.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.

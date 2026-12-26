@@ -178,6 +178,13 @@ def call(
         return {"returncode": 1, "stdout": "", "stderr": ""}
 
 
+def app_profile_ref(value: object) -> str:
+    profile = str(value or "").strip()
+    if not SAFE_PROFILE_PATTERN.fullmatch(profile):
+        raise ValueError("Lark App reference must be a safe lark-cli profile name")
+    return profile
+
+
 def profile_args(profile: str | None) -> list[str]:
     if not profile:
         return []
@@ -239,43 +246,6 @@ def verified_app_id(
     if auth.get("returncode") != 0 or not APP_ID_PATTERN.fullmatch(app_id):
         return None
     return app_id
-
-
-def goal_topic_message_permissions(
-    *,
-    runner: CommandRunner,
-    cli_bin: str,
-    profile: str | None,
-) -> dict[str, Any]:
-    """Return a public-safe health result for Goal Topic auto replies."""
-
-    result = call(
-        runner,
-        lark_args(
-            cli_bin=cli_bin,
-            profile=profile,
-            tail=[
-                "auth",
-                "check",
-                "--scope",
-                " ".join(REQUIRED_GOAL_TOPIC_SCOPES),
-                "--json",
-            ],
-        ),
-    )
-    payload = json_payload(result)
-    granted_raw = payload.get("granted")
-    granted_items = granted_raw if isinstance(granted_raw, list) else []
-    granted = {str(scope) for scope in granted_items if isinstance(scope, str)}
-    missing = [scope for scope in REQUIRED_GOAL_TOPIC_SCOPES if scope not in granted]
-    ready = bool(
-        result.get("returncode") == 0 and payload.get("ok") is True and not missing
-    )
-    return {
-        "ready": ready,
-        "error_code": None if ready else "lark_message_permissions_required",
-        "required_scopes": list(REQUIRED_GOAL_TOPIC_SCOPES),
-    }
 
 
 def chat_verified(

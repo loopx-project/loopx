@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -219,6 +220,7 @@ def test_open_advancement_after_auxiliary_monitor_retains_original_lease(
 ) -> None:
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_git_checkout(project)
+    turn = "primary-execution"
     leases = [
         {
             "schema_version": "task_lease_v0",
@@ -233,12 +235,11 @@ def test_open_advancement_after_auxiliary_monitor_retains_original_lease(
             "acquired_at": "2026-01-01T00:00:00Z",
             "expires_at": "2099-01-01T00:00:00Z",
         }
-        for task, key in ((TODO_ID, "primary-execution"), (DUE_MONITOR_TODO_ID, "monitor-execution"))
+        for task, key in ((TODO_ID, turn), (DUE_MONITOR_TODO_ID, "monitor-execution"))
     ]
     _initialize_fixture_authority(
         project, runtime, provider=provider, handoff_mode="hard_lease", leases=leases[:1],
     )
-    turn = "turn-open-primary-with-auxiliary-monitor"
     binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn)
     guard = ("quota", "should-run", "--codex-app", *binding,
              "--available-capability", "network", "--available-capability", "external_evidence_poll")
@@ -247,7 +248,7 @@ def test_open_advancement_after_auxiliary_monitor_retains_original_lease(
     identity = first["heartbeat_receipt"]["settlement_identity"]
     assert identity["todo_id"] == TODO_ID
     assert first["execution_preparation"]["lease_proof"] == {
-        "idempotency_key": "primary-execution", "expected_version": 3,
+        "idempotency_key": turn, "expected_version": 3,
     }
     _append_newly_due_monitor(project, watch_only=True)
     _advance_monitor_fixture(project, runtime, handoff_mode="hard_lease", leases=leases)
@@ -266,7 +267,7 @@ def test_open_advancement_after_auxiliary_monitor_retains_original_lease(
     step = resume["next_step"]
     assert step["kind"] == "durable_writeback"
     for name in ("command_template", "semantic_closeout_command_template"):
-        assert "--task-lease-idempotency-key=primary-execution" in step[name]
+        assert f"--task-lease-idempotency-key={turn}" in step[name]
         assert "--task-lease-expected-version 3" in step[name]
 
     substitutions = {"<validated_progress>": "fixture_delivery_validated",
@@ -274,7 +275,12 @@ def test_open_advancement_after_auxiliary_monitor_retains_original_lease(
     args = tuple(substitutions.get(arg, arg) for arg in _projected_cli_args(
         step["command_template"], turn_instance_id=turn))
     flags = ("--delivery-workspace-path", str(project), "--no-global-sync", "--suppress-external-sinks")
-    foreign = tuple(arg.replace("primary-execution", "monitor-execution") for arg in args)
+    # Change only the proof. The original Turn must still identify the parent receipt.
+    foreign = tuple(
+        "--task-lease-idempotency-key=monitor-execution"
+        if arg == f"--task-lease-idempotency-key={turn}" else arg for arg in args
+    )
+    assert foreign != args
     rc, denied = _run_cli(registry, runtime, *foreign, *flags, cwd=project)
     assert rc == 1 and denied["error_code"] == "refresh_task_lease_unavailable", denied
     assert not denied["appended"] and _spend_run_count(runtime) == 0
@@ -330,10 +336,14 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         "--available-capability",
         "external_evidence_poll",
     )
+    # Use an explicit launcher and the installation default across the two providers.
+    route = ("--cli-bin", "loopx shim") if provider == "file" and not writeback else ()
     guard = (
+        *route,
         "quota",
         "should-run",
         "--codex-app",
+        "--context-delivery", "off",
         *binding,
         *capabilities,
     )
@@ -434,7 +444,7 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         )
         assert rc == 0, spent
         assert _spend_run_count(runtime) == 1
-    rc, poll = _run_cli(registry_path, runtime, *poll_args)
+    rc, poll = _run_cli(registry_path, runtime, *route, *poll_args)
     assert rc == 0, (poll.get("error_code"), poll.get("reason"), poll.get("error"))
     assert poll["todo_id"] == DUE_MONITOR_TODO_ID
     assert poll["settlement_todo_id"] == TODO_ID
@@ -469,11 +479,12 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
     if (resume["next_step"] or {}).get("kind") == "durable_writeback":
         # Recovery specializes the completed Task to semantic closeout. Keep
         # complete authoring bounds and every argument from the admitted path.
-        from loopx.cli import build_parser
-        import shlex
+        from loopx.cli_runtime import _build_selected_parser
 
         original_writeback = first["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]
-        assert "record quota monitor-poll" in original_writeback["precondition"]
+        # The original advancement was admitted before the auxiliary monitor was due.
+        assert "record quota monitor-poll" not in original_writeback["precondition"]
+        assert "The auxiliary Monitor poll is committed" not in original_writeback["precondition"]
         guidance = resume["next_step"]["precondition"]
         assert "The auxiliary Monitor poll is committed. Settle the original advancement" in guidance
         assert "record quota monitor-poll" not in guidance
@@ -483,7 +494,13 @@ def test_completed_advancement_retains_auxiliary_monitor_admission(
         def parsed_closeout(step):
             command = step["semantic_closeout_command_template"].replace(
                 "<scale>", "single_surface").replace("<outcome>", "outcome_progress")
-            return vars(build_parser().parse_args(shlex.split(command)[1:]))
+            # Core can project a module launcher instead of a console script.
+            tokens = shlex.split(command)
+            prefix = tokens[:tokens.index("refresh-state")]
+            if route:
+                assert prefix[:3] == ["loopx shim", *route]
+            args = _projected_cli_args(command, turn_instance_id=turn)
+            return prefix, vars(_build_selected_parser("refresh-state").parse_args(args))
 
         assert parsed_closeout(resume["next_step"]) == parsed_closeout(original_writeback)
     after_cli = poll["after"]["interaction_contract"]["cli_channel"]

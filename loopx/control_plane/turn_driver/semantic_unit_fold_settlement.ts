@@ -2,7 +2,6 @@
 
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {getHostCapabilities} from "../hosts/host_harness_capabilities.ts";
 import {
   jsonObject,
   optionalNonEmptyString,
@@ -12,13 +11,17 @@ import {
 } from "../runtime_decode.ts";
 import {
   SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
+  codexRevertBounds,
   compactSemanticUnitFoldWireFields,
   computeCoveredExploratoryDigests,
   computeTurnParentPrefixDigest,
   evaluateHostHistoryErasureSafety,
   indexSourceNumberTokens,
+  isLongHorizonWorkload,
+  longHorizonSavingsFloor,
   partitionExploratoryContextForFold,
   partitionForCoveredFoldSpan,
+  resolveHostCapabilitiesForFold,
   sha256Hex,
   stableJsonStringify,
   stripInternalSemanticUnitFoldAuditFields,
@@ -82,11 +85,9 @@ export function resolveSemanticUnitSupportedCapabilities(
 ): readonly string[] {
   if (Array.isArray(explicitCapabilities)) {
     const valid = explicitCapabilities.filter((item): item is string => typeof item === "string" && item.length > 0);
-    if (valid.length > 0) return valid;
+    return resolveHostCapabilitiesForFold(hostId, valid);
   }
-  if (!hostId) return [];
-  const descriptor = getHostCapabilities(hostId);
-  return descriptor ? [...descriptor.supported_capabilities] : [];
+  return resolveHostCapabilitiesForFold(hostId, null);
 }
 
 /**
@@ -107,13 +108,18 @@ export function decodeSemanticUnitFoldOption(rawInput: JsonObject): JsonObject {
   if (!SUPPORTED_TOKENIZER_ENCODINGS.has(encoding)) {
     throw new EffectRuntimeRequestError(`unsupported tokenizer_encoding ${encoding}`);
   }
-  const minNetSavingsTokens = optionalBoundedInt(obj.min_net_savings_tokens, "min_net_savings_tokens", 1, 1_000_000);
+  let minNetSavingsTokens = optionalBoundedInt(obj.min_net_savings_tokens, "min_net_savings_tokens", 1, 1_000_000);
   const coldPrefillAmortizationTokens = optionalBoundedInt(
     obj.cold_prefill_amortization_tokens,
     "cold_prefill_amortization_tokens",
     0,
     1_000_000,
   );
+  if (isLongHorizonWorkload(obj.workload_class)) {
+    minNetSavingsTokens = longHorizonSavingsFloor(
+      minNetSavingsTokens, coldPrefillAmortizationTokens, obj.debug_allow_early_fold,
+    );
+  }
   const minNetSavingsBytes = optionalBoundedInt(obj.min_net_savings_bytes, "min_net_savings_bytes", 0, 100_000_000);
   const replaceExploratory =
     obj.replace_exploratory_context === undefined
@@ -157,6 +163,7 @@ function buildKeepRawProjectionPayload(params: {
   readonly openObligations: string[];
   readonly reason: string;
   readonly historyErasureMode?: string | undefined;
+  readonly hostCapabilities?: readonly string[] | undefined;
   readonly verifierGate?: JsonObject | null | undefined;
 }): JsonObject {
   const receiptMu = asJsonRecord(params.latestFold.receipt_mu);
@@ -190,6 +197,9 @@ function buildKeepRawProjectionPayload(params: {
     net_savings_tokens: null,
     ...(params.historyErasureMode !== undefined
       ? {history_erasure_mode: params.historyErasureMode}
+      : {}),
+    ...(params.hostCapabilities !== undefined
+      ? {host_capabilities: [...params.hostCapabilities]}
       : {}),
     ...(verifierGateOutcome !== null ? {verifier_gate: verifierGateOutcome} : {}),
     error_observation: `Todo semantic-unit fold kept raw context (${params.reason}).`,
@@ -237,7 +247,19 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     reason: string,
     historyErasureMode?: string,
     verifierGateOverride?: JsonObject | null,
+    hostCapabilities?: readonly string[],
   ): JsonObject => {
+    const effectiveMode =
+      historyErasureMode
+      ?? (typeof latestFold.history_erasure_mode === "string"
+        ? latestFold.history_erasure_mode
+        : undefined);
+    const effectiveCaps =
+      hostCapabilities !== undefined
+        ? hostCapabilities
+        : supportedCapabilities.length > 0
+          ? supportedCapabilities
+          : undefined;
     const foldPayload = buildKeepRawProjectionPayload({
       latestFold,
       contextEpoch,
@@ -245,7 +267,8 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
       failureFacts,
       openObligations,
       reason,
-      historyErasureMode,
+      historyErasureMode: effectiveMode,
+      hostCapabilities: effectiveCaps,
       verifierGate: verifierGateOverride,
     });
     return {
@@ -308,6 +331,24 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     sessionAction,
     forcedSessionMode,
   });
+  // This RPC drops the suffix, including the anchor itself. Never promote an old
+  // receipt, config-supplied ID or internal Turn instance to a native boundary.
+  const nativeReplace = hostId === "codex-app-server" && erasureSafety.executionMode === "in_session_surface_replace";
+  const nativeBounds = nativeReplace ? codexRevertBounds(latestFold.reclaim_bounds) : null;
+  if (nativeReplace && (latestFold.status !== "committed" || latestFold.trust_level !== "tool"
+    || !nativeBounds || latestFold.reverted_before_turn_id !== undefined
+    || (sessionAction !== "resume" && sessionAction !== "reuse"))) {
+    return failKeepRaw("missing_revert_anchor", "retain_native_keep_raw");
+  }
+  if (nativeBounds) {
+    const {context_tokens: occupied, context_window: limit} = nativeBounds;
+    const tokens = foldCfg.high_watermark_tokens;
+    const ratio = foldCfg.high_watermark_ratio;
+    if ((tokens != null && (!occupied || typeof tokens !== "number" || tokens <= 0 || occupied < tokens))
+      || (ratio != null && (!occupied || !limit || typeof ratio !== "number" || ratio <= 0 || occupied / limit < ratio))) {
+      return failKeepRaw("context_below_high_watermark", "retain_native_keep_raw");
+    }
+  }
   // Separate digest-verified inline replacement in this new request (`partition.hasFoldedInline`)
   // from external/native host-retained history (`!partition.hasFoldedInline`):
   // - External-observation-only on a bound resume without verified span erasure MUST stay KeepRaw.
@@ -317,12 +358,19 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     return failKeepRaw(
       erasureSafety.fallbackReason ?? "native_resume_retains_history",
       erasureSafety.executionMode,
+      undefined,
+      erasureSafety.hostCapabilities,
     );
   }
 
   const replaceInline = foldCfg.replace_exploratory_context !== false;
   if (partition.hasFoldedInline && !replaceInline) {
-    return failKeepRaw("negative_net_savings", erasureSafety.executionMode);
+    return failKeepRaw(
+      "negative_net_savings",
+      erasureSafety.executionMode,
+      undefined,
+      erasureSafety.hostCapabilities,
+    );
   }
 
   const receiptMu = asJsonRecord(latestFold.receipt_mu);
@@ -351,6 +399,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     context_epoch: contextEpoch,
     prefix_digest: livePrefix,
     reclaim_range: latestFold.reclaim_range ?? null,
+    ...(nativeBounds ? {reclaim_bounds: nativeBounds} : {}),
     receipt_mu: receiptMu,
     obs_next_cmd: latestFold.obs_next_cmd ?? null,
     replacement_text: latestFold.replacement_text ?? null,
@@ -359,6 +408,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     receipt_sha256: latestFold.receipt_sha256 ?? null,
     replayed: true,
     history_erasure_mode: erasureSafety.executionMode,
+    host_capabilities: [...erasureSafety.hostCapabilities],
     ...(committedVerifierGate !== null ? {verifier_gate: committedVerifierGate} : {}),
   };
 
@@ -398,6 +448,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
       openObligations,
       reason: "negative_net_savings",
       historyErasureMode: erasureSafety.executionMode,
+      hostCapabilities: erasureSafety.hostCapabilities,
     }),
   };
 }

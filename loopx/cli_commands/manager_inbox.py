@@ -2,13 +2,19 @@
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
+
 from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.collaboration.inbox import acknowledge
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
 from ..file_lock import lock_timeout_error_fields
 from ..presentation.answer_instruction import collaboration_answer_instruction
+
+if TYPE_CHECKING:
+    from ..control_plane.turn_driver.session_context import InboxDelivery
 
 
 class ManagerInboxCommandError(ValueError):
@@ -48,17 +54,21 @@ def _confirms_foreign_peer_link(
     peer_agent_id: str,
     thread_link: str,
     host_surface: str | None,
+    runtime_root: Path | None = None,
 ) -> bool:
     from ..thread_agent_binding import (
         ANTIGRAVITY_THREAD_HOST_SURFACES,
         CODEX_THREAD_HOST_SURFACES,
+        MANAGED_RUNTIME_THREAD_HOST_SURFACES,
         ThreadBindingRequestError,
         resolve_registry_thread_agent_binding,
     )
 
     # Route selection compares the raw surface. Binding lookup normalizes it.
     if host_surface is not None and host_surface not in (
-        CODEX_THREAD_HOST_SURFACES | ANTIGRAVITY_THREAD_HOST_SURFACES
+        CODEX_THREAD_HOST_SURFACES
+        | ANTIGRAVITY_THREAD_HOST_SURFACES
+        | MANAGED_RUNTIME_THREAD_HOST_SURFACES
     ):
         return False
     try:
@@ -66,6 +76,7 @@ def _confirms_foreign_peer_link(
             registry_path=registry_path,
             thread_link=thread_link,
             host_surface=host_surface,
+            runtime_root=runtime_root,
         )
     except ThreadBindingRequestError:
         return False
@@ -84,11 +95,18 @@ def _share_item_guidance(result: dict) -> dict:
             text = items[0].get(key)
             if isinstance(text, str) and text and all(item.get(key) == text for item in items[1:]):
                 shared[key] = text
-        advice = items[0].get("receiver_followthrough")
-        if isinstance(advice, dict) and advice:
-            encoded = json.dumps(advice)
-            if all(json.dumps(item.get("receiver_followthrough")) == encoded for item in items[1:]):
-                shared["receiver_followthrough"] = advice
+        # Share a parent only within its sibling page. Preserve JSON types
+        # (including true vs 1), revisions and every child-specific field.
+        parent = items[0].get("parent_request_id")
+        siblings = isinstance(parent, str) and parent and all(item.get("parent_request_id") == parent for item in items)
+        for key in ("receiver_followthrough", "inherited_context"):
+            if key == "inherited_context" and not siblings:
+                continue
+            value = items[0].get(key)
+            if isinstance(value, dict) and value:
+                encoded = json.dumps(value, ensure_ascii=False)
+                if all(json.dumps(item.get(key), ensure_ascii=False) == encoded for item in items[1:]):
+                    shared[key] = value
 
     if shared and "shared_item_guidance" not in result:
         return {
@@ -134,20 +152,28 @@ def _read_markdown(
     *,
     runtime_root: Path,
     max_inline_output_bytes: int | None = None,
+    cursors_followed: bool = False,
+    bulk_context_reader: bool | None = None,
+    prepare_context: "InboxDelivery | None" = None,
+    capture: Callable[..., dict] | None = None,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
-        NATIVE_CONTEXT_OUTPUT_ENV,
+        NATIVE_CONTEXT_OUTPUT_ENV, NATIVE_CONTEXT_OUTPUT_GUIDANCE,
         NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES,
         native_context_page_budget,
     )
 
     limit = NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES
     page_bytes, output_bytes = native_context_page_budget()
-    if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
+    # The Chat Core process did not start in the worker shell. Only a
+    # qualified local reader may supply the missing native declaration.
+    declared = os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV)
+    if bulk_context_reader is False or (declared != str(output_bytes) and not (declared is None and bulk_context_reader)):
         page_bytes = output_bytes = limit
 
-    view = _share_item_guidance(result)
+    view = ({"pages": [_share_item_guidance(page) for page in result["pages"]]}
+            if cursors_followed and "pages" in result else _share_item_guidance(result))
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
     inline_limit = limit if max_inline_output_bytes is None else max_inline_output_bytes
@@ -165,7 +191,26 @@ def _read_markdown(
     from .context_machine import capture_context_recovery
 
     if size <= MAX_REQUEST_BYTES:
-        reference = capture_context_recovery(view, runtime_root=runtime_root, index_and_select=False)
+        prepared = prepare_context(view, output_bytes) if prepare_context and cursors_followed else None
+        if prepared is None:
+            reference = (capture or capture_context_recovery)(view, runtime_root=runtime_root, index_and_select=False)
+        else:
+            reference, delta = prepared
+            if delta is not None:
+                compact = _render_read_markdown(delta)
+                compact_bytes = len((compact + os.linesep).encode("utf-8"))
+                if compact_bytes <= min(inline_limit, output_bytes):
+                    return compact, True
+                # A progressive view and its source are both immutable. Never
+                # publish a paged comparison over the new file baseline.
+                if compact_bytes < size:
+                    from ..control_plane.turn_driver.decision_capture import capture_context_projection
+
+                    try:
+                        reference = capture_context_projection(delta, directory=Path(reference["path"]).parent,
+                            filename="delivery.json", max_page_output_bytes=output_bytes)
+                    except (OSError, ValueError):
+                        pass  # Read the exact current snapshot instead.
         if reference.get("available") is not False:
             path = Path(reference["path"])
             digest = reference["sha256"]
@@ -179,10 +224,12 @@ def _read_markdown(
                     "page's content length against its offsets, and complete coverage through total_bytes. "
                     "If output is missing or truncated, reread that range of the same capture with smaller "
                     "--page-bytes and --max-page-output-bytes. "
+                    + (NATIVE_CONTEXT_OUTPUT_GUIDANCE if output_bytes > limit else "")
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
-                    + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
-                      "follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. "
-                      "A captured page is not request adoption, result consumption or completion."}
+                    + "Apply any shared_item_guidance to the items on its own page. "
+                    + ("The host already followed the Inbox cursors. " if cursors_followed else
+                       "After the page is complete, follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. ")
+                    + "A captured page is not request adoption, result consumption or completion."}
             if private_capture_supported():
                 try:
                     reader = write_context_read_reference(path, digest)
@@ -275,6 +322,7 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--sender-id", help="For configuring a new delivery source: its independently verified sender.")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--request-id", help="For read: inspect this exact current or concluded request instead of the pending inbox.")
+    parser.add_argument("--confirm-read", help="Confirm the last complete attention read for this native Turn.")
     parser.add_argument("--attention-only", action="store_true",
                         help="For read: page through incoming briefs, summaries of partial conclusions and open sent requests.")
     parser.add_argument(
@@ -283,6 +331,9 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--reply-text")
     parser.add_argument("--remaining-work", help="For report: accepted work still owed after this partial conclusion; pair with --resume-when. No Todo or execution is created.")
     parser.add_argument("--resume-when", help="For report: concrete continuation condition for --remaining-work; descriptive only, not a scheduler rule.")
+    parser.add_argument("--checked-output", action="append", nargs=5,
+                        metavar=("TODO", "OPERATION", "CRITERION", "REF", "SHA256"),
+                        help="Peer report only. Cite one linked completion's checked relative output and hex digest. Sends no file.")
     parser.add_argument("--attachment-ref", action="append", default=[],
                         help="For report: explicit relative file in the registered Goal workspace; bound-owner App only, at most four files.")
     parser.add_argument("--update-id", help="For report: stable identity for a later conclusion; retry the same id and text.")
@@ -296,7 +347,8 @@ def register_manager_inbox(subparsers, add_format):
     native_location.add_argument("--codex-context-root", help="For read: native session root supplied by the guard.")
     parser.add_argument("--disposition", choices=("accepted", "deferred", "rejected"),
                         help="For acknowledge-return: whether this Turn used, deferred, or rejected the peer result.")
-    parser.add_argument("--related-todo-id", action="append", default=[])
+    parser.add_argument("--related-todo-id", action="append", default=[],
+                        help="For link: associate existing work. For status: filter by one explicitly linked Todo.")
     parser.add_argument("--evidence-id", action="append", default=[])
     parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
     parser.add_argument(
@@ -313,9 +365,65 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--reason")
 
 
+def _read_guidance(result: dict, *, exact: bool) -> None:
+    result["instruction"] += " " + collaboration_answer_instruction()
+    if not exact:
+        result["followthrough"] += (
+            " CLI: record assessment with manager-inbox acknowledge; optionally associate existing work "
+            "with manager-inbox link. Return audience-ready results with manager-inbox report "
+            "--phase conclusion --reply-text; use --phase decision for meaningful interim news."
+        )
+    if any(item.get("request_revision") is not None for item in result.get("items", [])):
+        result["followthrough"] += (
+            " When request_revision is supplied, acknowledge with --request-revision and --request-digest, "
+            "and report with --request-revision. Omitted revision stays bound to original revision 1."
+        )
+
+
+def _native_opening(args, registry_path, runtime_root, *, session, confirmation, **read_scope):
+    """Read a verified native Turn through the same complete Inbox view as managed work."""
+    from ..control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+    from ..capabilities.manager_context.inbox_delivery import InboxOpening, confirm_read, read_pages
+    from ..control_plane.collaboration.peers import read_inbox
+    from .context_machine import capture_context_recovery
+
+    goal, agent = args.goal_id, args.agent_id
+    with collaboration_goal_scope(registry_path, goal_id=goal, agents=(agent,)) as scope:
+        instance = scope.goal.get("goal_instance_id")
+        reference = scope.current_goal_ref
+        if confirmation is not None:
+            confirm_read(runtime_root, session=session, goal_instance_id=instance, goal_id=goal,
+                         agent_id=agent, turn=args.turn_instance_id, token=confirmation)
+            return {"ok": True, "read_confirmed": True}
+    pages = read_pages(
+        read_inbox, root=runtime_root, registry=registry_path, goal_id=goal, agent_id=agent, attention_only=True,
+        workspace=Path.cwd(), caller_goal_ref=reference, **read_scope,
+    )
+    opening = InboxOpening(session)
+    view = opening.opening(pages, runtime_root=runtime_root, capture=capture_context_recovery,
+        actor={"goal_id": goal, "agent_id": agent, "goal_instance_id": instance, "session_id": session},
+        turn=args.turn_instance_id)
+    for page in view:
+        if "instruction" not in page or "followthrough" not in page:
+            continue
+        _read_guidance(page, exact=False)
+    if opening.read_confirmation or "previously_read" in view[0] or len(view) > 1:
+        view[0]["read_guidance"] = (
+            "All cursors were followed. Read new and changed messages and reconcile outstanding work. "
+            "For previously_read use select_command with index_pointer, then select the full current row "
+            "before acting. Reading never adopts a request or consumes a result. "
+            "Only after reading through the last page, repeat the original manager-inbox read command with --confirm-read "
+            "<read_confirmation> if supplied. Omit when unsure."
+        )
+    return view[0] if len(view) == 1 else {"pages": view, "ok": True}
+
+
 def handle_manager_inbox(args, registry_path, runtime_root):
     fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     try:
+        outputs = getattr(args, "checked_output", None)
+        if outputs and (len(outputs) != 1 or args.manager_inbox_action != "report"):
+            raise ValueError("--checked-output is only supported once for report")
         context_directory = getattr(args, "codex_context_dir", None)
         context_root = getattr(args, "codex_context_root", None)
         if args.manager_inbox_action != "read" and (context_directory is not None or context_root is not None):
@@ -323,6 +431,12 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
         attention_only = getattr(args, "attention_only", False)
+        confirmation = getattr(args, "confirm_read", None)
+        opening = (args.manager_inbox_action == "read" and fmt == "markdown" and attention_only
+                   and getattr(args, "turn_instance_id", None) and getattr(args, "request_id", None) is None
+                   and getattr(args, "cursor", None) is None and getattr(args, "operation_cursor", None) is None)
+        if confirmation is not None and not opening:
+            raise ValueError("--confirm-read requires the original native Markdown attention command")
         max_inline_output_bytes = getattr(args, "max_inline_output_bytes", None)
         if max_inline_output_bytes is not None:
             if args.manager_inbox_action != "read" or fmt != "markdown":
@@ -481,6 +595,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     agent_id=args.peer_agent_id,
                     thread_link=args.peer_thread_link,
                     host_surface=args.peer_host_surface,
+                    runtime_root=runtime_root,
                 )
                 if route["status"] != "resolved":
                     if (
@@ -492,6 +607,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                             peer_agent_id=args.peer_agent_id,
                             thread_link=args.peer_thread_link,
                             host_surface=args.peer_host_surface,
+                            runtime_root=runtime_root,
                         )
                     ):
                         raise _same_goal_peer_refusal(
@@ -559,22 +675,28 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     requested_turn_id=getattr(args, "turn_instance_id", None),
                     context_root=context_root,
                 )
-            result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
-                                workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id,
-                                summarize_assessed_requests=bool(native_read and native_read.summarize_assessed_requests))
-            result["instruction"] += " " + collaboration_answer_instruction()
-            if request_id is None:
-                result["followthrough"] += (
-                    " CLI: record assessment with manager-inbox acknowledge; optionally associate existing work "
-                    "with manager-inbox link. Return audience-ready results with manager-inbox report "
-                    "--phase conclusion --reply-text; use --phase decision for meaningful interim news."
-                )
-            if any(item.get("request_revision") is not None for item in result.get("items", [])):
-                result["followthrough"] += (
-                    " When request_revision is supplied, acknowledge with --request-revision and --request-digest, "
-                    "and report with --request-revision. Omitted revision stays bound to original revision 1."
-                )
+            # Return reconciliation and assessed summaries belong to the
+            # original reader. Pagination must preserve its observation scope.
+            read_scope = dict(turn_instance_id=turn_id, summarize_assessed_requests=bool(
+                native_read and native_read.summarize_assessed_requests))
+            session = None
+            if opening and native_read is not None:
+                session = "codex-app:" + os.environ["CODEX_THREAD_ID"]
+            elif opening and turn_id:
+                from ..hosts.agy import ANTIGRAVITY_CONVERSATION_ID_ENV
+                from ..hosts.agy.thread_activity import normalize_thread_id
+
+                session = "antigravity:" + normalize_thread_id(os.environ[ANTIGRAVITY_CONVERSATION_ID_ENV])
+            if session:
+                result = _native_opening(args, registry_path, runtime_root, session=session,
+                                         confirmation=confirmation, **read_scope)
+            elif confirmation is not None:
+                raise ValueError("Inbox confirmation requires a current bound native Turn")
+            else:
+                result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
+                                    workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
+                                    request_id=request_id, attention_only=attention_only, **read_scope)
+                _read_guidance(result, exact=request_id is not None)
         elif args.manager_inbox_action == "report":
             from ..capabilities.manager_context.roundtrip import report
 
@@ -587,6 +709,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 args.reply_text or "",
                 update_id=getattr(args, "update_id", None),
                 attachment_refs=getattr(args, "attachment_ref", None),
+                checked_output=dict(zip(("todo_id", "operation_id", "criterion_id", "ref", "sha256"),
+                                        outputs[0], strict=True)) if outputs else None,
                 request_revision=getattr(args, "request_revision", None),
                 remaining_work={"summary": remainder, "resume_when": resume} if remainder is not None else None,
                 workspace=Path.cwd(),
@@ -617,7 +741,11 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     "escalate_after_seconds": args.escalate_after_seconds,
                 }, scope=scope)
         elif args.manager_inbox_action == "status":
-            from ..capabilities.manager_context.tracking import query
+            from ..capabilities.manager_context.tracking import followthrough_page, query
+
+            related = getattr(args, "related_todo_id", [])
+            if len(related) > 1:
+                raise ValueError("status accepts one --related-todo-id")
 
             result = {
                 "ok": True,
@@ -628,10 +756,12 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     owner_scope=True,
                     request_id=args.request_id,
                     agent_id=args.agent_id,
+                    related_todo_id=related[0] if related else None,
                     offset=args.offset,
                     limit=args.limit,
                 ),
             }
+            result["rows"] = followthrough_page(runtime_root, result)
         else:
             result = acknowledge(
                 runtime_root,
@@ -659,7 +789,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         body, ok = _read_markdown(
             result,
             runtime_root=runtime_root,
-            max_inline_output_bytes=max_inline_output_bytes,
+            max_inline_output_bytes=max_inline_output_bytes, cursors_followed=bool(session),
         )
         print(body)
         return 0 if ok else 1

@@ -301,7 +301,7 @@ export async function startServer() {
     // An explicit installed interpreter must resolve its own package, not the checkout.
     const backendCommand = testPythonCommand(`
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 from loopx.presentation.chat_bundle import validate_bundle
 assets = default_chat_assets_dir()
 validate_bundle(assets, source_root=${process.env.LOOPX_PYTHON_BIN ? "None" : `Path(${JSON.stringify(repoRoot)})`})

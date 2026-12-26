@@ -13,7 +13,7 @@ from ...control_plane.runtime.time import parse_timestamp
 from .session_archive import CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION, _RESUMABLE_COMMIT_PHASES
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 
 def _committed_archives(
@@ -109,7 +109,7 @@ def _archived_turn_candidates(
     verified_live_origin: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Read validated Turns from committed archives without restoring them."""
-    from ...chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES, _opaque_id, _read_json
+    from ...chat.store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES, _opaque_id, _read_json
 
     for directory, manifest in _committed_archives(session_dir, session_id, verified_live_origin=verified_live_origin):
         turn_ids = manifest.get("archived_turn_ids")

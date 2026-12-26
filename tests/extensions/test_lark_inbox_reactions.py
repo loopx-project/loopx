@@ -27,7 +27,12 @@ from loopx.extensions.lark.inbox_reply import (
 )
 
 
-def _fixture(tmp_path: Path, *, lifecycle: bool = True) -> tuple[Path, Path, Path]:
+def _fixture(
+    tmp_path: Path,
+    *,
+    lifecycle: bool = True,
+    received_reaction_policy: str | None = None,
+) -> tuple[Path, Path, Path]:
     inbox = tmp_path / ".loopx" / "inbox" / "feedback"
     inbox.mkdir(parents=True)
     config = tmp_path / ".loopx" / "config" / "lark-inbox.json"
@@ -46,6 +51,8 @@ def _fixture(tmp_path: Path, *, lifecycle: bool = True) -> tuple[Path, Path, Pat
                 "processing_reaction_emoji": "OnIt",
             }
         )
+        if received_reaction_policy is not None:
+            reply["received_reaction_policy"] = received_reaction_policy
     else:
         reply["received_reaction_emoji"] = ""
     config.write_text(
@@ -621,8 +628,33 @@ def _mark_message_processing(project, config, *, runner):
     )
 
 
-def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
+def test_default_policy_retains_received_reaction_through_processing_and_completion(
+    tmp_path: Path,
+) -> None:
     config, inbox, project = _fixture(tmp_path)
+    _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
+    proc_runner = ReactionRunner()
+    proc = _mark_message_processing(project, config, runner=proc_runner)
+    assert proc["ok"] is True
+    assert proc["created_count"] == 1
+    assert proc["deleted_count"] == 0
+    assert set(_message_reactions(inbox)) == {"received", "processing"}
+
+    done_runner = ReactionRunner()
+    done = complete_lark_event_inbox_reactions(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        execute=True,
+        runner=done_runner,
+    )
+    assert done["ok"] is True
+    assert done["deleted_count"] == 1
+    assert set(_message_reactions(inbox)) == {"received"}
+
+
+def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     runner = ReactionRunner()
 
@@ -645,7 +677,7 @@ def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
 
 
 def test_processing_delete_failure_is_retryable(tmp_path: Path) -> None:
-    config, inbox, project = _fixture(tmp_path)
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     failed_runner = ReactionRunner(fail_delete=True)
 
@@ -668,7 +700,7 @@ def test_processing_delete_failure_is_retryable(tmp_path: Path) -> None:
 
 
 def test_delete_retry_accepts_already_absent_reaction(tmp_path: Path) -> None:
-    config, inbox, project = _fixture(tmp_path)
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     runner = ReactionRunner(
         fail_delete=True,
@@ -686,7 +718,7 @@ def test_delete_retry_accepts_already_absent_reaction(tmp_path: Path) -> None:
 
 
 def test_completion_removes_only_recorded_bot_reactions(tmp_path: Path) -> None:
-    config, inbox, project = _fixture(tmp_path)
+    config, inbox, project = _fixture(tmp_path, received_reaction_policy="transient")
     for phase, reaction_id, emoji_type in (
         ("received", "reaction_Get", "Get"),
         ("processing", "reaction_OnIt", "OnIt"),
@@ -761,6 +793,41 @@ def test_verified_reply_removes_processing_reaction(tmp_path: Path) -> None:
         _message_reactions(inbox)
         == {}
     )
+
+
+def test_reply_preview_uses_the_canonical_topic_in_one_outbound_call(tmp_path, monkeypatch):
+    from loopx.extensions.lark import outbound
+
+    config, inbox, project = _fixture(tmp_path, lifecycle=False)
+    settings = json.loads(config.read_text())
+    settings["reply"]["placement_policy"] = "source_context"
+    config.write_text(json.dumps(settings))
+    canonical = inbox / "om_reaction_fixture.json"
+    legacy = inbox / "old.json"
+    legacy.write_bytes(canonical.read_bytes())
+    event = json.loads(canonical.read_text())
+    canonical.write_text(json.dumps({**event, "chat_type": "group", "thread_id": "omt_topic"}))
+    # An ACK affects pending reactions, not the source needed for reply readback.
+    (inbox / "processed.json").write_text(json.dumps({"message_ids": [event["message_id"]]}))
+    calls = []
+    invoke = outbound._call_ts_outbound
+
+    def record(payload):
+        calls.append(payload)
+        return invoke(payload)
+
+    monkeypatch.setattr(outbound, "_call_ts_outbound", record)
+    runner = ReplyRunner()
+    result = _reply_to_received_message(project, config, text="已处理 🚀", execute=False, runner=runner)
+    assert result["status"] == "preview_ready"
+    assert result["placement"] == "source_thread"
+    assert not runner.calls
+    assert len(calls) == 1
+    assert event["content"] not in json.dumps(calls, ensure_ascii=False)
+
+    canonical.unlink()
+    fallback = _reply_to_received_message(project, config, text="已处理 🚀", execute=False, runner=runner)
+    assert fallback["placement"] == "chat_root"
 
 
 def test_source_context_reply_uses_chat_root_for_top_level_message(
@@ -1172,6 +1239,79 @@ def test_structured_mention_requires_exact_chat_member_before_send(
     assert not any(
         "+messages-send" in call or "+messages-reply" in call for call in runner.calls
     )
+
+
+@pytest.mark.parametrize("reply", [
+    {"ok": False, "data": {"users": [{"member_id": "ou_public_reviewer"}]}},
+    {"data": {"users": [{"member_id": "ou_other", "inviter": {"open_id": "ou_public_reviewer"}}]}},
+    {"data": {"users": [{"union_id": "ou_public_reviewer"}]}},
+])
+def test_unproven_mention_stops_before_preview_or_write(tmp_path, reply):
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    runner = ReplyRunner()
+
+    def transport(args):
+        if "+chat-members-list" in args:
+            return {"returncode": 0, "stdout": json.dumps(reply)}
+        return runner(args)
+
+    result = send_lark_inbox_message(project=project, config_path=config,
+        text='<at user_id="ou_public_reviewer">Reviewer</at> please review',
+        content_format="markdown", execute=True, runner=transport)
+    assert result["blocker"] == "lark_outbound_message_mention_identity_unresolved"
+    assert result["content_format"] == "text"
+    assert not any("+messages-send" in call for call in runner.calls)
+
+
+@pytest.mark.parametrize("revoked", [True, False])
+def test_mentioned_retry_and_recovery_require_current_membership(tmp_path, revoked, monkeypatch):
+    from loopx.extensions import ts_runtime
+
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    runner = ReplyRunner(readback_text="@_user_1 please review", readback_mentions=[
+        {"key": "@_user_1", "id": "ou_public_reviewer", "name": "Reviewer"},
+    ])
+    calls, attempts, writes = [], [], []
+    invoke = ts_runtime.call_ts_extension_host
+
+    def record(method, params, **kwargs):
+        if params["exportName"] == "outboundRpcDispatch":
+            calls.append(params["payload"]["op"])
+        return invoke(method, params, **kwargs)
+
+    def transport(args):
+        response = runner(args)
+        if "+messages-reply" in args and "--dry-run" not in args:
+            writes.append(args)
+            if len(writes) == 1:
+                runner.include_mentioned_member = not revoked
+                return {"returncode": 1, "timed_out": True}
+        return response
+
+    monkeypatch.setattr(ts_runtime, "call_ts_extension_host", record)
+    request = dict(project=project, config_path=config, message_id="om_reaction_fixture",
+                   text='<at user_id="ou_public_reviewer">Reviewer</at>  please review', runner=transport)
+    preview = reply_lark_event_inbox(**request, content_format="markdown")
+    assert preview["content_format"] == "text" and calls == ["prepare_reply"]
+    calls.clear()
+    result = reply_lark_event_inbox(**request, content_format="markdown", execute=True,
+        before_send=lambda _: {"continue_delivery": True}, recover_ambiguous_send=True,
+        delivery_attempt_recorder=attempts.append)
+    assert calls == ["prepare_reply", "verify_mentions", "verify_mentions"]
+    assert result["idempotency_key"] == preview["idempotency_key"]
+    assert writes[0][writes[0].index("--idempotency-key") + 1] == "loopx-" + preview["idempotency_key"][7:39]
+    if revoked:
+        assert len(writes) == 1 and not attempts
+        assert result["external_write_performed"] is None and not result["reply_verified"]
+        return
+    assert len(writes) == 2 and writes[0] == writes[1] and result["reply_verified"]
+    for available in (True, False):
+        runner.include_mentioned_member = available
+        calls.clear()
+        recovered = verify_lark_inbox_reply(**request, attempt=attempts[0])
+        assert recovered["reply_verified"] is available
+        assert calls == ["prepare_reply", "verify_mentions"]
+        assert len(writes) == 2
 
 
 def test_structured_mention_queries_the_declared_member_identity_kind(
@@ -1722,3 +1862,64 @@ def test_source_context_ordinary_group_flat_vs_thread_and_topic_mode(
     ]
     assert len(send_calls) == 1
     assert ("--reply-in-thread" in send_calls[0]) == (expected_placement == "source_thread")
+
+
+def test_lark_user_id_at_tag_with_open_id_or_union_id_resolves_canonical_member_id_type(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.outbound import expected_lark_mention_identities
+
+    assert expected_lark_mention_identities(
+        '<at user_id="ou_public_reviewer">Reviewer</at> '
+        '<at user_id="on_union_reviewer">Union Reviewer</at> '
+        '<at user_id="u_tenant_reviewer">Tenant Reviewer</at>'
+    ) == {
+        "ou_public_reviewer": "open_id",
+        "on_union_reviewer": "union_id",
+        "u_tenant_reviewer": "user_id",
+    }
+
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    runner = ReplyRunner(
+        readback_text="@_user_1 please review",
+        readback_mentions=[
+            {
+                "key": "@_user_1",
+                "name": "Public Reviewer",
+                "id": {"open_id": "ou_public_reviewer"},
+            }
+        ],
+    )
+
+    def strict_id_type_runner(argv: list[str]) -> dict[str, Any]:
+        if "+chat-members-list" in argv:
+            id_type = argv[argv.index("--member-id-type") + 1]
+            runner.calls.append(list(argv))
+            if id_type != "open_id":
+                return {"returncode": 0, "stdout": json.dumps({"ok": True, "data": {"users": [], "bots": []}}), "stderr": ""}
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "ok": True,
+                    "data": {"users": [{"member_id": "ou_public_reviewer", "name": "Public Reviewer"}], "bots": []},
+                }),
+                "stderr": "",
+            }
+        return runner(argv)
+
+    result = send_lark_inbox_message(
+        project=project,
+        config_path=config,
+        text='<at user_id="ou_public_reviewer">Public Reviewer</at> please review',
+        execute=True,
+        runner=strict_id_type_runner,
+    )
+
+    assert result["ok"] is True
+    assert result["status"] == "sent_verified"
+    assert result["reply_verified"] is True
+    assert {
+        call[call.index("--member-id-type") + 1]
+        for call in runner.calls
+        if "+chat-members-list" in call
+    } == {"open_id"}

@@ -1,6 +1,7 @@
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {requireBoolean, requireJsonObject} from "../runtime_decode.ts";
+import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
+import {newDelegationReview} from "../work_items/replan_semantics.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {boundVisionBaselineAdmission} from "./vision_baseline_admission.ts";
 
@@ -19,6 +20,7 @@ interface RunFacts {
   workspace_guard: JsonObject | null;
   automation_prompt_upgrade: JsonObject | null;
   automation_prompt_upgrade_required: boolean;
+  periodic_replan_work: JsonObject | null;
   replan_required: boolean;
   replan_applies: boolean;
   replan_execution_pending: boolean;
@@ -76,6 +78,7 @@ function decodeRunFacts(params: JsonObject): RunFacts {
     workspace_guard: optionalRecord(params.workspace_guard, "workspace_guard"),
     automation_prompt_upgrade: optionalRecord(params.automation_prompt_upgrade, "automation_prompt_upgrade"),
     automation_prompt_upgrade_required: requireBoolean(params.automation_prompt_upgrade_required, "automation_prompt_upgrade_required"),
+    periodic_replan_work: optionalRecord(params.periodic_replan_work, "periodic_replan_work"),
     replan_required: requireBoolean(params.replan_required, "replan_required"),
     replan_applies: requireBoolean(params.replan_applies, "replan_applies"),
     replan_execution_pending: params.replan_execution_pending === undefined ? false
@@ -155,6 +158,96 @@ function quotaEffectiveAction(facts: RunFacts, decision: RunDecision): string {
   return EffectiveAction.QUOTA_SKIP;
 }
 
+export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600;
+export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000;
+export const QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS = 3600;
+
+export function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
+  const failureKind = jsonObject(result.host_failure)?.kind;
+  return result.status === "failed" && result.result_kind === "host_failure"
+    && (failureKind === "quota_exhausted"
+      || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
+}
+
+/** Single authority for quota-exhausted retry cooldown and multi-wave backoff. */
+export function quotaCooldownSeconds(result: JsonObject | null | undefined, quotaAttempt = 1): number {
+  const explicit = result?.quota_reset_seconds;
+  if (typeof explicit === "number" && Number.isSafeInteger(explicit) && explicit > 0) {
+    return Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, explicit));
+  }
+  const normalizedAttempt = Number.isSafeInteger(quotaAttempt) && quotaAttempt >= 1 ? quotaAttempt : 1;
+  return Math.min(
+    QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS,
+    QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS * (2 ** Math.min(normalizedAttempt - 1, 3)),
+  );
+}
+
+/** Narrow an already admitted Quota decision using a qualified prior attempt.
+ * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
+export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
+  obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
+  priorDelegation?: unknown; pendingDelegation?: unknown;
+} | null, minDelaySeconds = 0): JsonObject {
+  if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
+      || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+      || jsonObject(decision.scheduler_hint)?.action !== "run_now") return {};
+  if (rejected !== null) {
+    const live = jsonObject(decision.autonomous_replan_obligation);
+    const packet = jsonObject(decision.replan_action_packet);
+    const obligation = packet?.obligation_id, context = jsonObject(live?.replan_context)?.context_id;
+    const stride = jsonObject(packet?.stride_control);
+    if (typeof obligation !== "string" || !obligation || obligation !== live?.obligation_id
+        || obligation !== stride?.reference_obligation_id || obligation !== rejected.obligation
+        || obligation !== rejected.deliveredObligation || typeof context !== "string" || !context
+        || context !== stride.reference_context_id || typeof rejected.context !== "string" || !rejected.context
+        || rejected.context !== rejected.deliveredContext) return {};
+    // The periodic review can itself hold every nominally runnable Todo.
+    // Its Goal digest excludes receiver-local requests. Compare the same
+    // scoped inbox projection from both grants, without minting a new obligation.
+    if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) return {};
+    // Honor the fresh grant once. Further failures on the obligation still
+    // back off, even if its context keeps changing on each attempt.
+    if (attempt === 1) return {recheck_after_seconds: 0};
+  }
+  const baseDelay = 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
+  const boundedMin = Number.isInteger(minDelaySeconds) && minDelaySeconds > 0 ? minDelaySeconds : 0;
+  return {recheck_after_seconds: Math.max(boundedMin, baseDelay)};
+}
+
+// A periodic replan can share a Turn with a chosen Todo. The replan still needs
+// a semantic checkpoint. Selection, workspace and lease checks govern execution.
+function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boolean {
+  const work = facts.periodic_replan_work;
+  const candidate = jsonObject(work?.candidate);
+  if (!work || !candidate || decision.effective_action !== EffectiveAction.NORMAL_RUN
+      || facts.state !== "eligible" || facts.quota_focus_wait || facts.capability_monitor_fallback
+      || facts.task_orchestration_contract || facts.replan_settlement_pending
+      || work.monitor_only !== false || work.lane !== "advancement_task"
+      || candidate.task_class !== "advancement_task" || candidate.status !== "open"
+      || typeof candidate.todo_id !== "string" || !candidate.todo_id.trim()
+      || typeof work.replan_obligation_id !== "string" || !work.replan_obligation_id.trim()
+      || !Array.isArray(work.triggers) || work.triggers.length !== 1
+      || work.triggers[0] !== "periodic_review_due") return false;
+  if (work.bound === null) {
+    return work.requires_separate_replan !== true
+      && !facts.replan_execution_pending && work.requested === candidate.todo_id
+      && work.binding === null && work.phase === null && work.receipt_action === null;
+  }
+  if (work.bound !== candidate.todo_id || work.phase !== "open"
+      || work.receipt_replan_obligation_id !== work.replan_obligation_id) return false;
+  const admitted = work.receipt_delivery === true && !facts.replan_execution_pending;
+  // Direct Turn launch rechecks a frozen delivery grant without a CLI claim phase.
+  if (work.receipt_action === "turn_run_once") {
+    return work.binding === null && work.requires_separate_replan !== true && admitted;
+  }
+  // A normal admission awaiting its projected claim must re-enter preparation.
+  // Neither a planning-only receipt nor the claim itself grants execution.
+  const claimPending = work.receipt_delivery === false && work.lease_required === true
+    && typeof work.claim_epoch === "number" && Number.isSafeInteger(work.claim_epoch) && work.claim_epoch > 0;
+  return work.binding === "heartbeat_receipt" && work.receipt_action === EffectiveAction.NORMAL_RUN
+    && (claimPending || admitted);
+}
+
 function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
   const inboxPriority = facts.inbox_reply_due || facts.inbox_material_review_due;
   const replanSelected = !inboxPriority && facts.replan_required && facts.replan_applies
@@ -162,7 +255,9 @@ function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
   const quotaExhausted = facts.state === "throttled" || (facts.quota_allowed_slots !== null
     && facts.quota_spent_slots !== null && facts.quota_spent_slots >= facts.quota_allowed_slots);
   const budgetAllowsReplan = !quotaExhausted || facts.replan_execution_pending || facts.replan_settlement_pending;
-  decision.replan_decision_allowed = replanSelected && budgetAllowsReplan;
+  const combined = replanSelected && !quotaExhausted && allowsPeriodicReplanWork(facts, decision);
+  decision.replan_decision_allowed = replanSelected && budgetAllowsReplan && !combined;
+  if (combined) decision.reason = "Periodic review and the selected Todo share one Turn. Follow the writeback contract.";
   if (replanSelected && !budgetAllowsReplan) {
     clearExecutionLanes(decision);
     decision.should_run = false;

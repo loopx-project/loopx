@@ -1,5 +1,7 @@
 """Deterministic local inference for real Codex checkpoint owner tests."""
+import hashlib
 import json
+import subprocess
 import os
 from pathlib import Path
 import re
@@ -374,7 +376,7 @@ def real_native_source(root, binary, workspace, *, close_source=False, response_
 
 @contextmanager
 def _native_source(root, binary, workspace, base_url, calls, close_source, sandbox):
-    from loopx.control_plane.turn_driver.codex_stdio import (
+    from loopx.extensions.codex_stdio import (
         NativeGoalProtocolError, StdioNativeGoalTransport,
     )
     home = root / "home"
@@ -423,3 +425,31 @@ def _native_source(root, binary, workspace, base_url, calls, close_source, sandb
         if close_source:
             native.close()
         yield env, source, complete_turn, calls
+
+
+def read_delegation_work(prompt):
+    """Recover the exact source using only the receiving host prompt."""
+    packet = json.loads(prompt.splitlines()[-1])
+    task = packet["task_context"]
+    context = task["interaction_contract"]["agent_channel"]["work_context"]
+    source = next(row for row in context["source_index"] if row["source"] == "delegation_work")
+    assert context["sources_offloaded"]
+    template = (task["context_details"]["command_template"] if "context_details" in task
+                else packet["detail_ref"]["context_read_command"])
+    command = shlex.split(template)
+    command[command.index("<pointer>")] = source["pointer"]
+    # Use only the receiver's stdin and continuation commands to recover the bytes.
+    raw = bytearray()
+    while True:
+        page = json.loads(subprocess.check_output(command, timeout=20))
+        assert page["ok"] and page["offset"] == len(raw) and page["content"]
+        raw.extend(page["content"].encode("utf-8"))
+        if page["eof"]:
+            assert len(raw) == page["total_bytes"] and page["next_offset"] is None
+            break
+        assert len(raw) == page["next_offset"] < page["total_bytes"]
+        command = shlex.split(page["next_command"])
+    assert hashlib.sha256(raw).hexdigest() == page["selection_sha256"]
+    selected, = selected_context_rows(raw)
+    assert selected["pointer"] == source["pointer"]
+    return selected["value"]["content"]

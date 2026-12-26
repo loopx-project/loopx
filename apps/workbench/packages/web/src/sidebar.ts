@@ -2,6 +2,7 @@
 import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
+import { goalDisplayTitle } from './loopx/goal-summary';
 import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
@@ -191,6 +192,77 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
 /** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation (main conversation). */
 export const isLoopxRow = (thread: Thread): boolean =>
   Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
+
+export interface HostedLoop {
+  thread: Thread;
+  hostId: string | null;
+}
+
+export interface LoopGoalGroup {
+  key: string;
+  goalId: string;
+  hostId: string | null;
+  title: string;
+  editableTitle: string;
+  available: boolean;
+  hasOriginals: boolean;
+  items: HostedLoop[];
+}
+
+/** Partition the existing activity order without joining hosts or inferring a Goal from a title or cwd. */
+export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly { goalId: string; title: string }[] = [], managedGoals: ReadonlyMap<string, string> = new Map()): LoopGoalGroup[] {
+  const directory = new Map(goals.map(goal => [goal.goalId, goal.title.trim() || goal.goalId]));
+  const groups = new Map<string, LoopGoalGroup>();
+  for (const item of items) {
+    const { thread, hostId } = item;
+    const info = thread.external ? thread.external.loopx : thread.loopxInfo;
+    const binding = thread.external ? null : goalOf(thread);
+    const goalId = binding?.goalId || info?.goalId;
+    if (!goalId) continue;
+    const missing = Boolean(info?.missing);
+    const key = JSON.stringify(['goal', hostId, goalId, missing]);
+    const name = !missing && directory.get(goalId);
+    let group = groups.get(key);
+    if (!group) {
+      const hasOriginals = !hostId && !missing && managedGoals.has(goalId);
+      const editableTitle = goalDisplayTitle(name || (hasOriginals && managedGoals.get(goalId)) || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId);
+      group = {
+        key, goalId, hostId, hasOriginals, available: Boolean(name),
+        title: editableTitle, editableTitle, items: [],
+      };
+      groups.set(key, group);
+    }
+    group.items.push(item);
+  }
+  for (const [goalId, label] of managedGoals) {
+    const key = JSON.stringify(['goal', null, goalId, false]);
+    if (groups.has(key)) continue;
+    const title = goalDisplayTitle(directory.get(goalId) || label || goalId);
+    groups.set(key, { key, goalId, hostId: null, available: directory.has(goalId),
+      hasOriginals: true, title, editableTitle: title, items: [] });
+  }
+  const counts = new Map<string, number>();
+  for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);
+  for (const group of groups.values()) {
+    if (counts.get(group.title)! > 1 && group.title !== group.goalId) group.title += ' · ' + group.goalId;
+  }
+  return [...groups.values()];
+}
+
+/** Separate explicitly stopped Goals from active/unknown Goals without hiding unknown or offline Goals. */
+export function partitionLoopGoalGroups(
+  groups: readonly LoopGoalGroup[],
+  stoppedGoalIds: ReadonlySet<string>,
+): { active: LoopGoalGroup[]; stopped: LoopGoalGroup[] } {
+  if (!stoppedGoalIds.size) return { active: [...groups], stopped: [] };
+  const active: LoopGoalGroup[] = [];
+  const stopped: LoopGoalGroup[] = [];
+  for (const group of groups) {
+    if (group.available && stoppedGoalIds.has(group.goalId)) stopped.push(group);
+    else active.push(group);
+  }
+  return { active, stopped };
+}
 
 export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
 export type SidebarTabKind = 'ordinary' | 'main';
@@ -973,9 +1045,9 @@ export interface HostSource {
 }
 
 export interface MergedModel {
-  groups: Array<{ key: string; label: string; items: Array<{ thread: Thread; hostId: string | null }> }>;
+  groups: Array<{ key: string; label: string; items: HostedLoop[] }>;
   /** Threads the person marked done, together at the bottom under one fold. */
-  done: Array<{ thread: Thread; hostId: string | null }>;
+  done: HostedLoop[];
   count: number;
   /** Machines not read yet, unreachable or failing, in the order given: the list says so rather than leaving them out. */
   notes: HostSource[];

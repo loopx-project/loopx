@@ -1,7 +1,8 @@
 import { useEffect, useState, type RefObject } from 'react';
 import { t } from '../i18n';
-import type { Note } from '../timeline';
-import { IconChevron, IconQuote } from './icons';
+import { noteImageLabel, type Note, type NoteImage } from '../timeline';
+import { NoteImageThumb } from './NoteImageThumb';
+import { IconChevron, IconImage, IconQuote } from './icons';
 
 export interface NoteMark {
   id: string;
@@ -81,28 +82,89 @@ export function NoteMarks({ marks, scrollerRef }: { marks: NoteMark[]; scrollerR
   );
 }
 
-/** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
-export function SentNotes({ notes }: { notes: Note[] }) {
+export interface SentNoteImage {
+  name?: string;
+  url?: string;
+}
+
+/**
+ * The notes a message went out with: one quiet chip, opened to read them, like Codex. A quoted
+ * picture is named on the chip and shown as a thumbnail that opens at full size; attached images
+ * referenced via `附图：图片 N` show compact linked thumbnails that open the message gallery.
+ */
+export function SentNotes({ notes, images, loadFile, loadImage, onOpen, onOpenImage }: {
+  notes: Note[];
+  images?: readonly SentNoteImage[];
+  loadFile?: (path: string) => Promise<Blob>;
+  loadImage?: (id: string) => Promise<Blob>;
+  onOpen?: (url: string, name: string, image: NoteImage) => void;
+  onOpenImage?: (index: number) => void;
+}) {
   const [open, setOpen] = useState(false);
+  const singleImage = notes.length === 1 ? notes[0].image : undefined;
+  const attachedCount = new Set(
+    notes.flatMap((n) => (n.attachedImages ?? []).filter((num) => !images || (num >= 1 && num <= images.length))),
+  ).size;
+  const baseLabel = singleImage
+    ? t('view.quotedImageChip', noteImageLabel(singleImage, t('composer.quotedImage')))
+    : t('composer.notes', notes.length);
+  const chipLabel = attachedCount > 0
+    ? `${baseLabel} · ${t('composer.noteAttached', attachedCount)}`
+    : baseLabel;
   return (
     <>
       <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <IconQuote size={12} />
-        {t('composer.notes', notes.length)}
+        {singleImage ? <IconImage size={12} /> : <IconQuote size={12} />}
+        {chipLabel}
         <IconChevron size={12} open={open} />
       </button>
       {open && (
         <ol className="sent-notes">
-          {notes.map((n, i) => (
-            <li key={i} className="note-strip">
-              <span className="note-num">{i + 1}</span>
-              <span className="note-body">
-                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                <span className="note-quote">{n.quote}</span>
-                {n.comment && <span className="note-comment">{n.comment}</span>}
-              </span>
-            </li>
-          ))}
+          {notes.map((n, i) => {
+            const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
+            const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+            const attached = n.attachedImages?.length ? n.attachedImages : null;
+            const attachedList = attached ? attached.join(t('view.noteAttachedSep')) : '';
+            const firstImageIndex = attached ? attached[0] - 1 : -1;
+            const canOpenAttached = Boolean(onOpenImage && images && firstImageIndex >= 0 && firstImageIndex < images.length);
+            const attachedThumbs = attached && images
+              ? attached
+                  .map((num) => ({ num, image: images[num - 1] }))
+                  .filter((entry): entry is { num: number; image: SentNoteImage & { url: string } } => Boolean(entry.image?.url))
+              : [];
+            return (
+              <li key={i} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
+                <span className="note-num">{i + 1}</span>
+                {n.image && <NoteImageThumb image={n.image} loadFile={loadFile} loadImage={loadImage} onOpen={onOpen} />}
+                <span className="note-body">
+                  {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
+                  {(n.quote || imgLabel) && <span className="note-quote">{n.quote || imgLabel}</span>}
+                  {n.comment && <span className="note-comment">{n.comment}</span>}
+                </span>
+                {attached && (
+                  <button
+                    type="button"
+                    className={`note-attached-chip${attachedThumbs.length ? ' with-thumbs' : ''}`}
+                    disabled={!canOpenAttached}
+                    aria-label={t('view.noteAttachedLabel', attachedList)}
+                    title={canOpenAttached ? t('view.enlarge') : t('view.noteAttachedLabel', attachedList)}
+                    onClick={() => canOpenAttached && onOpenImage?.(firstImageIndex)}
+                  >
+                    {attachedThumbs.length > 0 ? (
+                      <span className="note-attached-thumbs">
+                        {attachedThumbs.slice(0, 3).map((entry) => (
+                          <img key={entry.num} src={entry.image.url} alt={entry.image.name ?? ''} draggable={false} />
+                        ))}
+                      </span>
+                    ) : (
+                      <IconImage size={11} />
+                    )}
+                    <span>{t('view.noteAttached', attachedList)}</span>
+                  </button>
+                )}
+              </li>
+            );
+          })}
         </ol>
       )}
     </>

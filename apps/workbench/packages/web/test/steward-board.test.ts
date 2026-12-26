@@ -27,7 +27,7 @@ const {
 } = await import('../src/loopx/steward-board.js');
 const { ApiError } = await import('../src/api.js');
 const { StewardBoard } = await import('../src/components/StewardBoard.js');
-const { StewardInlineCards, StewardQuietStatusBar } = await import('../src/components/StewardInlineCards.js');
+const { StewardInlineCards } = await import('../src/components/StewardInlineCards.js');
 const { EntityDetailDrawer } = await import('../src/components/EntityDetailDrawer.js');
 
 import type {
@@ -74,7 +74,7 @@ function makeSurfaceItem(overrides: Partial<StewardSurfaceItem> & { id: string }
   };
 }
 
-test('buildStewardBoardModel keeps single-source counts consistent across topbar, quiet pills, and 4 lanes', () => {
+test('buildStewardBoardModel keeps single-source counts consistent across the topbar and board lanes', () => {
   const nowIso = '2026-12-08T12:00:00Z';
   const recentIso = '2026-12-08T08:00:00Z'; // 4h ago
   const staleIso = '2026-12-02T00:00:00Z'; // 6.5 days ago (>72h)
@@ -191,15 +191,8 @@ test('buildStewardBoardModel keeps single-source counts consistent across topbar
     ['plan_approval', 'free_text_question', 'waiting_goal', 'core_action_proposal'],
   );
 
-  // 3. Topbar badge matches quietPills[0] and needsYou lane header 100%.
-  assert.equal(model.quietPills.length, 2);
-  assert.deepEqual(
-    model.quietPills.map((p) => [p.lane, p.count]),
-    [
-      ['needs_you', 4],
-      ['in_progress', 4],
-    ],
-  );
+  // The badge follows the highest-priority visible lane.
+  assert.equal(model.counts.inProgressCount, 4);
   assert.deepEqual(model.topbarBadge, { lane: 'needs_you', count: 4, tone: 'attention' });
 
   // 4. 72h bucketing respects explicit reviewAgeBucket AND falls back cleanly.
@@ -231,20 +224,11 @@ test('buildStewardBoardModel keeps single-source counts consistent across topbar
   }
 });
 
-test('buildStewardBoardModel hides empty lanes, hides quiet bar when idle, and surfaces pending_review pill when inProgress is 0', () => {
+test('buildStewardBoardModel hides empty lanes and prioritizes recent review when no work is active', () => {
   const idle = buildStewardBoardModel({ surface: null });
   assert.deepEqual(idle.visibleLanes, []);
-  assert.deepEqual(idle.quietPills, []);
   assert.equal(idle.topbarBadge, null);
 
-  let idleBar: ReactTestRenderer | undefined;
-  act(() => {
-    idleBar = create(createElement(StewardQuietStatusBar, { pills: idle.quietPills }));
-  });
-  assert.equal(idleBar!.toJSON(), null, 'quiet bar renders null (0px) when all counts are zero');
-  act(() => idleBar!.unmount());
-
-  // When needsYou=0 and inProgress=0 but recent pending reviews exist -> 1 pill "待验收 K" matching topbarBadge.
   const reviewOnlySurface: StewardSurfaceSnapshot = {
     generatedAt: '2026-12-08T12:00:00Z',
     counts: { needsYou: 0, inProgress: 0, stewardReviewing: 3, openConcerns: 0, dueFollowups: 0 },
@@ -260,10 +244,6 @@ test('buildStewardBoardModel hides empty lanes, hides quiet bar when idle, and s
   };
   const reviewOnly = buildStewardBoardModel({ surface: reviewOnlySurface });
   assert.deepEqual(reviewOnly.visibleLanes, ['pending_review']);
-  assert.deepEqual(
-    reviewOnly.quietPills.map((p) => [p.lane, p.count]),
-    [['pending_review', 2]],
-  );
   assert.deepEqual(reviewOnly.topbarBadge, { lane: 'pending_review', count: 2, tone: 'neutral' });
 });
 
@@ -379,7 +359,7 @@ test('StewardBoard caps inProgress/recent reviews, folds stale backlog, and hand
         makeSurfaceItem({ id: `task:rec_${idx + 1}`, title: `近期待验 ${idx + 1}`, reviewAgeBucket: 'recent', updatedAt: recentIso }),
       ),
       ...Array.from({ length: 5 }, (_, idx) =>
-        makeSurfaceItem({ id: `task:old_${idx + 1}`, title: `历史积压 ${idx + 1}`, reviewAgeBucket: 'stale_backlog', updatedAt: staleIso }),
+        makeSurfaceItem({ id: `task:old_${idx + 1}`, turnId: `turn_old_${idx + 1}`, title: `历史积压 ${idx + 1}`, reviewAgeBucket: 'stale_backlog', updatedAt: staleIso }),
       ),
     ],
     concerns: [],
@@ -393,7 +373,8 @@ test('StewardBoard caps inProgress/recent reviews, folds stale backlog, and hand
   const openedEntities: Array<{ kind: string; id: string }> = [];
 
   const fakeApi = {
-    async stewardBatchReviewTasks(taskIds: string[], action: 'accept' | 'dismiss') {
+    async stewardBatchReviewTasks(taskIds: string[], action: 'accept' | 'dismiss', _reason: string, turns: Record<string, string>) {
+      assert.deepEqual(turns, Object.fromEntries(taskIds.map(id => [id, `turn_${id}`])));
       batchCalls.push({ taskIds, action });
       if (shouldFail404) {
         throw new ApiError('HTTP 404', {}, 404);
@@ -755,7 +736,8 @@ test('EntityDetailDrawer renders structured verification evidence, supports acce
         ],
       };
     },
-    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework' }) {
+    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework'; expectedLastTurnId?: string }) {
+      assert.equal(body.expectedLastTurnId, 'turn_w1');
       reviewActions.push({ taskId, action: body.action });
       return { ok: true };
     },
@@ -793,7 +775,7 @@ test('EntityDetailDrawer renders structured verification evidence, supports acce
           tasks: [sampleTask],
           goals: [],
           attention: [],
-          reviewingTaskIds: new Set(['task_verify_1']),
+          surfaceItem: makeSurfaceItem({ id: 'task_verify_1', turnId: 'turn_w1', threadId: 'th_worker_1' }),
           supervisionEnabled: true,
           backLabel: '返回事项看板',
           fullScreenOnMobile: true,
@@ -839,6 +821,29 @@ test('EntityDetailDrawer renders structured verification evidence, supports acce
     });
     assert.deepEqual(reviewActions, [{ taskId: 'task_verify_1', action: 'accept' }]);
     assert.ok(changed >= 2);
+
+    // The old review can still be the latest database row for a new Turn.
+    await act(async () => {
+      const props = renderer!.root.findByType(EntityDetailDrawer).props as Parameters<typeof EntityDetailDrawer>[0];
+      renderer!.update(createElement(EntityDetailDrawer, { ...props, tasks: [{ ...sampleTask, lastTurnId: 'turn_w2' }] }));
+      await tick();
+    });
+    assert.ok(!textOf(renderer!.root).includes('npm test 962/962 passed'));
+    assert.ok(!textOf(renderer!.root).includes('mobile.overflow'));
+
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'entity-drawer-review-actions' }).length, 0,
+      'a stale review row must not authorize actions on a later task Turn');
+
+    await act(async () => {
+      const props = renderer!.root.findByType(EntityDetailDrawer).props as Parameters<typeof EntityDetailDrawer>[0];
+      renderer!.update(createElement(EntityDetailDrawer, {
+        ...props,
+        surfaceItem: makeSurfaceItem({ id: 'task_verify_1', turnId: 'turn_w2', threadId: 'th_worker_1' }),
+      }));
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'entity-drawer-review-actions' }).length, 1);
+    assert.ok(!textOf(renderer!.root).includes('npm test 962/962 passed'));
 
     // Back to StewardBoard button returns cleanly.
     await act(async () => {
@@ -896,10 +901,6 @@ test('buildStewardBoardModel counts escalation_approval in needsYouCount at top 
   const model = buildStewardBoardModel({ surface });
   assert.equal(model.counts.needsYouCount, 2);
   assert.deepEqual(model.topbarBadge, { lane: 'needs_you', count: 2, tone: 'attention' });
-  assert.deepEqual(
-    model.quietPills.map((p) => [p.lane, p.count]),
-    [['needs_you', 2]],
-  );
   // Priority 0 floats escalation_approval above free_text_question (priority 1)
   assert.deepEqual(
     model.needsYou.map((entry) => (entry.kind === 'inline_card' ? entry.card.kind : entry.kind)),

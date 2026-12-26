@@ -2,141 +2,120 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal
+- **Delivery maturity:** Partial (opt-in Workbench manual slice `#10814`, decoupled `promptMode` and `--todo-id` / `--event-kind` selectors `#11513`, and CLI hardening `f1d3985a4b` shipped; promoting `promptMode` beyond `off` and external providers deferred)
 - **Authors / owners:** LoopX maintainers; collaboration and capability owners
 - **Created:** 2026-12-10
-- **Last normative revision:** 2026-12-11
-- **Implementation baseline:** `195b69f19`
-- **Related contracts:** [Router–Controller–Worker contract](controller-executor-unified-contract-v0.md#worker-session-discovery), [Obelisk session evidence provider](obelisk-session-evidence-provider-v0.md), [SQLite collaboration mailbox](sqlite-collaboration-mailbox-v0.md), [Steward unified entry](steward-unified-entry-v0.md), [Agent turn recall](../../../loopx/capabilities/agent_turn_recall/README.md), [Session runtime projection](../../reference/protocols/session-runtime-loopx-projection-v0.md)
+- **Last normative revision:** 2026-12-24
+- **Implementation baseline:** `fe528b4beb`
+- **Related contracts:** [Router–Controller–Worker contract](controller-executor-unified-contract-v0.md#worker-session-discovery), [Monorepo distribution split](monorepo-distribution-split-v0.md), [Obelisk session evidence provider](obelisk-session-evidence-provider-v0.md), [Turn memory](../../../loopx/capabilities/turn_memory/README.md), [SQLite collaboration mailbox](sqlite-collaboration-mailbox-v0.md), [Steward unified entry](steward-unified-entry-v0.md), [Session runtime projection](../../reference/protocols/session-runtime-loopx-projection-v0.md)
 - **Language mirror:** [中文版](worker-session-retrieval-v0.zh-CN.md)
 
 ## Document map and maintenance contract
 
 - Sections 1–10 are the normative design and acceptance contract.
 - Section 11 is the normative delivery plan.
-- Section 12 contains unresolved decisions; proposed answers are not approval.
-- Appendices A–E contain the non-normative execution ledger, decision log, evidence registry, rejected alternatives, and generalized review lessons.
+- Section 12 contains narrowed open decisions; proposed answers are not approval.
+- Appendices A–E contain the non-normative execution ledger, decision log, evidence registry, rejected alternatives, and review lessons.
 
-This RFC defines the provider-neutral capability contract for **controller/coordinator-to-worker session retrieval** (`worker-session-retrieval`) called for by [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.md#worker-session-discovery). Design acceptance (`RFC status: Accepted` with `Delivery maturity: Proposal`) records the target architecture only; it ships no runtime code, registers no CLI verb, activates no indexer, and changes no default behavior on `195b69f19`. The English and Chinese documents are semantic mirrors.
+This RFC defines the read-only, default-off **session retrieval** contract (`worker-session-retrieval`) satisfying [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.md#worker-session-discovery) across dispatched worker inspection, Agent Handoff continuation, and same-Goal peer lookup. On `main` (`fe528b4beb`), the opt-in TypeScript Workbench slice (`#10814`), decoupled `promptMode` (`off | gated | passive`, default `off`) with `--todo-id` / multi-value `--event-kind` selectors (`#11513`), and `loopx-context` remote CLI hardening (`f1d3985a4b`) are shipped behind `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` / Hub preference (`default: off`); per [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md), `v0` adds **no** new built-in Python Core capability module or top-level `loopx` CLI verb. The English and Chinese documents are semantic mirrors.
 
 ---
 
 ## 1. Decision summary
 
-1. **Define `worker-session-retrieval` as a caller-agnostic, provider-neutral, read-only capability contract (default-off).** Authorized callers—such as a controller session, task coordinator, peer supervisor, steward/router, or human operator—may locate and pull bounded, redacted slices from a worker's execution session using opaque join keys (`goal_id` or unit scope, `target_agent_id`, `request_id`, `todo_id`, `session_ref`).
-2. **Pair bounded pull with compact push surfaces rather than duplicating transcripts.** Compact collaboration mailboxes and progress notices (`sqlite-collaboration-mailbox-v0.md`, Workbench `coordination.ts` silent enqueue) remain the low-noise push path; `worker-session-retrieval` supplies on-demand diagnostic pull so callers do not require `fork session` workspace isolation merely to inspect worker execution.
-3. **Preserve existing owners unchanged.** `agent-turn-recall` + [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) keep ownership of same-agent Replan cold-path historical recall; `evidence-log` keeps `other_agent_event_stream_expanded=false`; `loop_turn_loop_disposition_v0` stays pure with zero I/O; Core Goal/Todo/quota/M7 settlement remain the sole transition authority.
-4. **Enforce strict safety and advisory boundaries.** Every read requires explicit scope binding, `locate`-before-read uncertainty reporting, closed typed enums (no substring denylists), character/item caps, and structured redaction. Retrieved content is strictly `advisory_only=true` and never grants resume, steer, interrupt, write, takeover, or independent-validator authority.
-5. **Unresolved decisions stay open in Section 12.** Capability placement/naming, first real provider packaging, shared `session_ref` locator normalization, and optional read-audit event emission remain open for maintainer review before Milestone M0 implementation.
+1. **Scope `worker-session-retrieval` `v0` to a caller-neutral, read-only, default-off contract owned in TypeScript by Workbench (`workbench-session-store`).** Authorized callers—a Goal/Steward main conversation inspecting dispatched `workers`, a successor reading `handover` history, or a same-Goal `peers` reader holding an explicit conversation grant—locate and pull bounded, redacted slices using opaque handles (`binding_ref`, `session_ref`, `request_id`, `todo_id`).
+2. **Pair bounded pull with compact push surfaces without requiring a Team Leader.** Compact Goal/Todo projections, collaboration mailboxes (`sqlite-collaboration-mailbox-v0.md`), and handoff summaries remain the low-noise push path; `worker-session-retrieval` supplies on-demand diagnostic pull across `workers`, `handover`, and same-Goal `peers` without `fork session` workspace isolation or a Workbench Team Lead hierarchy.
+3. **Respect `loopx-core` subtraction boundaries and preserve existing owners.** Under [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md), `v0` does not add a built-in Python capability under `loopx/capabilities/` or a new top-level `loopx` CLI verb. [`turn-memory`](../../../loopx/capabilities/turn_memory/README.md) (`#10828`), `agent-turn-recall`, and [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) (`packages/loopx-obelisk` under `decision-context`) retain same-agent Turn/Replan recall; `evidence-log` keeps `other_agent_event_stream_expanded=false`; `loop_turn_loop_disposition_v0` stays pure with zero I/O; Core Goal/Todo/quota/M7 settlement remain sole transition authority.
+4. **Enforce strict safety, decoupled prompt admission, and advisory boundaries.** Every read requires explicit scope binding, `locate`-before-read uncertainty reporting, closed typed enums, character/item caps, and structured redaction. Enabling the retrieval backend must stay separable from standing or situation-gated prompt injection (`M2`), and retrieved content is strictly `advisory_only=true` (never granting resume, steer, interrupt, write, takeover, or independent-validator authority).
 
 ## 2. Problem and motivation
 
-Asynchronous multi-agent and controller–worker loops deliberately separate **notification** from **execution context**:
+Asynchronous multi-agent execution, worker dispatch, and cross-session handoffs separate **compact state** from **raw execution transcripts**:
 
-- A worker finishes a round or enters a waiting state and writes a compact progress update into a peer mailbox (`进行中`, `等外部`, or a terse failure summary), keeping the controller's active inbox fast and quiet.
-- However, when a controller or coordinator needs to diagnose why a worker stalled, verify which command failed during an idle window, or synthesize a multi-round progress report without waking or forking the worker, a one-line mailbox summary is not enough.
+- A dispatched worker or predecessor session finishes a round, pauses, or hands off with only a compact task summary or Todo state, keeping active contexts small.
+- When a Goal main conversation, successor session, or authorized same-Goal peer needs to verify which command exited non-zero, rule out already-falsified dead ends, or audit a claimed rerun without waking or forking the target session, a one-line status is insufficient.
 
 Three common workarounds fail in practice:
 
-1. **Pasting raw session transcripts into the controller context** breaks token budgets, couples callers to host-specific log formats, and leaks credentials, local paths, or private internal reasoning.
-2. **Forking the worker session (`fork`)** introduces heavy copy-on-write workspace isolation, lease contention, and settlement reconciliation when the caller only needs read-only visibility.
-3. **Overloading `agent-turn-recall` or `evidence-log`** conflates same-agent Replan cold-path memory or Core event ledgers with live/bounded inspection of a delegated worker's session.
-
-As identified in [`controller-executor-unified-contract-v0.md#worker-session-discovery`](controller-executor-unified-contract-v0.md#worker-session-discovery), callers need a shared, host-neutral retrieval seam that turns opaque worker bindings into bounded, provenance-bearing, non-authoritative evidence.
+1. **Injecting raw session transcripts** breaks token budgets, degrades retry accuracy (as seen in `25–51k`-char full-message dumps), couples callers to host log formats, and leaks credentials, local paths, or internal reasoning (`reasoning.delta`).
+2. **Forking the target session (`fork`)** introduces unnecessary copy-on-write workspace isolation, lease contention, and settlement overhead when read-only inspection is needed.
+3. **Overloading `turn-memory` / `agent-turn-recall` or `evidence-log`** conflates same-agent Turn-admission recall or Core public-safe settlement ledgers with interactive cross-session diagnostic reads.
 
 ### Invariants
 
-1. **Locate before reading with explicit uncertainty:** Callers resolve active bindings, source class, coverage, and continuation anchors before reading snippets; `multiple_bindings`, missing targets, or unreadable sources are reported explicitly as typed uncertainty rather than guessed from names or timestamps.
-2. **Strict unit, goal, and audience isolation:** Every query is fenced to the caller's authorized `(goal_id or unit scope, caller_agent_id, target selector)` boundary. Raw internal reasoning, unrelated goals/sessions, and another audience's private content remain inaccessible.
-3. **Separate current host observations from historical indexes:** Active attempts and current worker state come from current host/Core owners (`live_host_observation`); local/external indexes (`local_indexed_history`, `external_historical_recall`) supply indexed history only within independently authorized scope and never block basic work when stale or unavailable.
-4. **Retrieved content is strictly advisory:** Discovery and retrieval grant no resume, steer, interrupt, write, takeover, claim, gate, or independent-validator authority.
-5. **Zero raw session persistence into LoopX state or public artifacts:** Raw transcripts, raw tool outputs, credentials, and local filesystem paths are never persisted into LoopX canonical state, run history, or public receipts/fixtures.
+1. **Locate before reading with explicit uncertainty:** Callers resolve verified bindings, source class, coverage, and continuation anchors before reading bodies; `multiple_bindings`, missing targets, or unreadable sources return typed uncertainty rather than guessing by name or timestamp.
+2. **Strict unit, Goal, and audience isolation:** Every query is fenced to the caller's authorized `(goal_id / unit_scope_id, caller_agent_id, scope route, target selector)` boundary. Internal reasoning deltas, unrelated Goals/lifetimes, and ungranted conversations remain inaccessible.
+3. **Separate live host observations from indexed summaries:** Open in-flight turns surface as `live_host_observation`; incrementally reduced completed turns surface as `local_indexed_history` (or `external_historical_recall` for future out-of-process providers) and never block active work when partial or unavailable.
+4. **Retrieved content is strictly advisory:** Retrieval grants no resume, steer, interrupt, write, takeover, claim, gate, or independent-validator authority.
+5. **Zero raw session persistence into LoopX state or public artifacts:** Raw transcripts, raw tool outputs, credentials, and local filesystem paths are never written to LoopX canonical state, rollout event logs, or public receipts/fixtures.
 
 ## 3. Scope and non-goals
 
-### In scope
+### In scope (`v0`)
 
-- A provider-neutral, caller-agnostic `worker-session-retrieval` capability contract (`v0`, default-off).
-- Typed scope binding (`worker_session_scope_v0`), closed operation/event/coverage/status/reason/redaction enums, and dual-surface outputs (transient private context vs. public-safe receipt).
-- Preview-first CLI contract (`locate`, `timeline`, `search`, `read-slice`) and read-only `SessionRetrievalProvider` Service Provider Interface (SPI).
-- Candidate provider profiles covering Workbench daemon history/FTS, host-native session adapters, and optional historical-index providers.
+- Typed scope binding (`worker_session_scope_v0`), closed operation/event/coverage/status/reason/redaction enums, read-only `SessionRetrievalProvider` SPI, and dual-surface outputs (`worker_session_retrieval_context_v0` vs. `worker_session_retrieval_receipt_v0`).
+- Opt-in Workbench TypeScript implementation (`WorkbenchSessionRetrievalProvider` in `apps/workbench/packages/daemon/src/worker-session-retrieval.ts`) and preview-first `loopx-context session` CLI across `workers`, `handover`, and same-Goal `peers`.
+- Explicit decoupling between backend provider readiness and prompt-trigger policy (`off | gated | passive`) for paired evaluation.
 
-### Non-goals
+### Non-goals (`v0`)
 
-- Adding I/O, model calls, or session parsing into the pure `loop_turn_loop_disposition_v0` kernel ([`turn-loop-controller-v0.md`](../../reference/protocols/turn-loop-controller-v0.md)).
-- Replacing or altering `agent-turn-recall` / [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) for same-agent Replan cold-path memory.
-- Creating a parallel task store, second session database, or mandatory always-on indexer.
-- Absorbing external cross-host session indexers (such as Obelisk): LoopX's built-in baseline provider (`WorkbenchSessionRetrievalProvider`) indexes only LoopX-managed Workbench `events` (teammate threads, live sessions, and open hot-tail turns); it does **not** parse external native JSONL logs (Claude Code, Codex, Kimi, Pi), read external `.obelisk` SQLite files, share Obelisk schemas/AGPL code, or replicate cross-host memory, weekly digests, or CodeAct query surfaces.
-- Implementing session `fork`, live message `inject`, `interrupt`, or `takeover` (those remain separate host-capability-gated operations).
-- Allowing unauthenticated or cross-goal global transcript search.
+- Adding a new built-in Python capability under `loopx/capabilities/`, registering a new top-level `loopx` CLI verb in `loopx-core`, or adding I/O to `loop_turn_loop_disposition_v0`.
+- Replacing [`turn-memory`](../../../loopx/capabilities/turn_memory/README.md), `agent-turn-recall`, or [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md) (`decision-context` single-task recall).
+- Parsing external third-party native JSONL logs (Claude Code, Codex, Kimi, Pi, Antigravity) inside `WorkbenchSessionRetrievalProvider`, reading external `.obelisk` SQLite files, or vendoring AGPL-3.0 code. Cross-host native log adapters outside Workbench are deferred to optional out-of-process `packages/` providers after `v0` benchmark qualification.
+- Requiring a Workbench Team Lead (`coordination.ts`) or enabling unauthenticated / cross-Goal transcript search.
+- Session `fork`, live message `inject`, `interrupt`, or `takeover`.
 
 ## 4. Current-system contract
 
-Audited against `main` baseline `195b69f19`:
+Audited against `main` baseline `fe528b4beb`:
 
-| Surface / Contract | Authoritative owner / location | Current baseline behavior on `195b69f19` |
+| Surface / Contract | Authoritative owner / location | Current baseline behavior on `fe528b4beb` |
 | --- | --- | --- |
-| Controller worker-session discovery requirement | [`controller-executor-unified-contract-v0.md#worker-session-discovery`](controller-executor-unified-contract-v0.md#worker-session-discovery) | Accepted design requirement specifying locate-before-read, scoped work inspection, and live-vs-historical separation; no provider-neutral Python/CLI capability SPI has shipped yet. |
-| Async peer mailbox & silent progress enqueue | [`sqlite-collaboration-mailbox-v0.md`](sqlite-collaboration-mailbox-v0.md) · [`collaboration.md`](../../../apps/workbench/docs/collaboration.md) | SQLite collaboration inbox/outbox and Workbench daemon store deliver compact progress/result envelopes (`进行中` / `等外部` silent enqueue) without embedding raw worker transcripts. |
-| Workbench-local thread history pagination | `apps/workbench/packages/daemon/bin/loopx-context` (`history`, `references`) | Exposes Workbench-specific socket/HTTP commands (`--turn`, `--tool`, `--tools`, `--before`, `--snapshot`) bound to Workbench credentials rather than a LoopX-wide provider-neutral SPI. |
-| Same-agent Replan cold-path session evidence | [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) · [`agent-turn-recall`](../../../loopx/capabilities/agent_turn_recall/README.md) | Places optional SQLite/FTS5 historical recall (e.g., Obelisk) under `agent-turn-recall` for same-agent, same-project Replan continuity; explicitly does not cover cross-role controller-to-worker inspection. |
-| Steward unified session lookup & open-work ledger | [`steward-unified-entry-v0.md`](steward-unified-entry-v0.md) | Proposes SQLite FTS + CJK/ASCII 2/3-gram session lookup for Steward across Workbench threads and local sessions (`Delivery maturity: Proposal`). |
-| Core event & run-history ledger | [`agent-scoped-evidence-ledger-v0.md`](../../reference/protocols/agent-scoped-evidence-ledger-v0.md) | `evidence-log` reads Core `rollout-event-log.jsonl` and compact `run_history` with `other_agent_event_stream_expanded=false` and no host-session access. |
+| Worker-session discovery requirement | [`controller-executor-unified-contract-v0.md#worker-session-discovery`](controller-executor-unified-contract-v0.md#worker-session-discovery) | Accepted contract requiring locate-before-read, scoped inspection, and live-vs-historical separation. |
+| Workbench opt-in session retrieval (`#10814`, `#11513`, `f1d3985a4b`) | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | Default-off (`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` or Hub setting); exposes preview-first `locate` / `timeline` / `search` / `read-slice` across `--scope workers`, `handover`, and same-Goal `peers` without creating derived tables while disabled. Tables created by an earlier execution remain on disk. `#11513` decoupled `promptMode` (`off \| gated \| passive`, default `off`) from backend enablement and added `--todo-id` binding plus multi-value `--event-kind` CLI parity; `f1d3985a4b` hardened `loopx-context` remote CLI parsing, coercions, and live revocation. |
+| Workbench raw thread history & handover | [`context-references.ts`](../../../apps/workbench/packages/daemon/src/context-references.ts) · `loopx-context history` / `handover` | Thread/snapshot pagination bound to handover chains and human-attached conversation references (`#10990`). |
+| Turn memory & Replan cold-path recall | [`turn-memory`](../../../loopx/capabilities/turn_memory/README.md) (`#10828`) · [`packages/loopx-capability-agent-turn-recall`](../../../packages/loopx-capability-agent-turn-recall/README.md) · [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md) | Opt-in out-of-process `turn_memory_provider_v1` (e.g., OpenViking) and `decision-context` single-task Obelisk CLI recall (`host-session:codex:<thread-id>`); scoped to same-agent Turn/Replan context rather than four-step cross-session worker/peer inspection. |
+| Core distribution & subtraction boundary | [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md) | Freezes `loopx-core` expansion; optional capabilities live in `packages/` or TypeScript runtime owners rather than new Python Core modules. |
+| Core event & run-history ledger | [`agent-scoped-evidence-ledger-v0.md`](../../reference/protocols/agent-scoped-evidence-ledger-v0.md) | `evidence-log` reads Core rollout/run-history ledgers with `other_agent_event_stream_expanded=false` and zero host-session access. |
 
-## 5. Proposed architecture
+## 5. Architecture and wire contract
 
 ### Ownership and authority
 
 ```mermaid
 flowchart LR
-    C["Authorized Caller<br/>(Controller / Coordinator / Supervisor / Peer / Operator)"] -->|"1. Read compact push or projection<br/>(mailbox / status / supervisor-observe)"| P["Compact Projection<br/>(goal_id, target_agent_id, request_id, todo_id, session_ref)"]
-    C -->|"2. Preview or --execute<br/>(locate / timeline / search / read-slice)"| CAP["worker-session-retrieval Capability<br/>(scope guard, typed enums, budget, redaction, receipt)"]
-    CAP -->|"3. Scoped read-only query"| PROV["SessionRetrievalProvider<br/>(Workbench daemon / host adapter / historical index)"]
-    PROV -->|"4. Bounded source-tagged hits"| CAP
+    C["Authorized Caller<br/>(Goal Main / Steward / Handover Successor / Same-Goal Peer)"] -->|"1. Read compact state or grant<br/>(Goal state / task list / handover / attached ref)"| P["Scoped Target Handles<br/>(unit_scope_id, goal_id, binding_ref, session_ref, request_id)"]
+    C -->|"2. Preview or --execute<br/>(loopx-context session locate|timeline|search|read-slice)"| CAP["WorkerSessionRetrieval Policy Layer<br/>(scope guard, closed enums, caps, redaction, receipt)"]
+    CAP -->|"3. Scoped read-only query"| PROV["SessionRetrievalProvider<br/>(workbench-session-store; future out-of-process adapters)"]
+    PROV -->|"4. Source-tagged bounded items"| CAP
     CAP -->|"5a. Transient redacted context (advisory_only=true)"| C
     CAP -->|"5b. Public-safe receipt (refs, coverage, counts only)"| R["Public-Safe Receipt"]
-    C -->|"6. Independent Core operations / validation"| K["LoopX Kernel<br/>(todos, leases, gates, quota, M7 settlement)"]
+    C -->|"6. Independent Core operations & validation"| K["LoopX Kernel<br/>(todos, leases, gates, quota, M7 settlement)"]
 ```
 
 | Layer | Owns | Must not own |
 | --- | --- | --- |
-| Authorized Caller | Deciding when pull is needed, issuing scoped queries, and using transient context for reasoning | Treating retrieved text as validator/gate proof or persisting raw snippets into LoopX state |
-| `worker-session-retrieval` Capability | `worker_session_scope_v0` validation, closed operation/coverage/status/reason/redaction enums, budget caps, structured redaction, preview-first gating, public-safe receipt | Host-specific log parsing, canonical Todo/quota/mailbox authority, or writeback transitions |
-| `SessionRetrievalProvider` | Resolving scoped worker sessions or indexed records within declared scope, source class, and timeout | Widening LoopX permissions, hiding missing coverage, or mutating worker sessions |
-| LoopX Kernel | Goal/todo/claim/lease/gate/quota state, independent validation, and durable settlement receipts | Parsing host session files or owning session index storage |
+| Authorized Caller | Deciding when pull is needed, issuing scoped queries, and using transient slices for current-turn reasoning | Treating retrieved text as validator/gate proof or persisting raw snippets into LoopX state |
+| `WorkerSessionRetrieval` Policy Layer | `worker_session_scope_v0` validation, closed enums, output caps, structured redaction, preview-first gating, public-safe receipt | Canonical Todo/quota/mailbox authority or state mutations |
+| `SessionRetrievalProvider` | Resolving authorized threads/bindings and incrementally reduced summaries within declared scope and scan budget | Widening LoopX permissions, hiding partial coverage, or mutating target sessions |
+| LoopX Kernel | Goal/todo/claim/lease/gate/quota state, independent validation, and durable settlement receipts | Parsing host session logs or hosting derived transcript index tables |
 
 ### State model and schema
 
 #### 1. Scope and work-attempt binding (`worker_session_scope_v0`)
 
-Every request must bind explicitly to one active LoopX unit or Goal lifetime and reuse existing session/binding, request/attempt, and host-observation owners (never creating a second lifecycle store):
+Every request binds to one active unit or Goal lifetime (`unit_scope_id`, plus `goal_id` when Goal-bound) and an authenticated `caller_agent_id`, reusing existing dispatch, handover, or reference-grant owners:
 
-- `goal_id` (required when Goal-bound; otherwise explicit `unit_scope_id` in single-unit non-Goal contexts — at least one authoritative scope root is required);
-- `caller_agent_id` (required): registered peer, controller lane, or explicit operator caller identity;
-- Target selector (at least one required, and all provided selectors must reconcile consistently under the scope root):
-  - `target_agent_id`: worker or peer lane identifier;
-  - `binding_ref`: verified opaque work-binding handle emitted by `locate`, pinning `(target_agent_id, session_ref, session_generation, request_id, request_revision, turn_id, attempt_id)` across subsequent reads and receipts;
-  - `session_ref`: opaque public-safe session handle from a projection or local binding;
-  - `session_generation`: integer or opaque generation marker distinguishing native session restarts/handovers for the same logical worker;
-  - `request_id` and optional `request_revision`: collaboration request identifier and revision;
-  - `turn_id` and optional `attempt_id`: governed LoopX Turn and execution attempt identifiers;
-  - `todo_id`: linked LoopX Todo identifier.
+- **Scope selectors (`scope`)**: `unit_scope_id` (required, e.g., `goal:<goal_id>:<thread_id>` or `handover:<thread_id>`), optional `goal_id`, `caller_agent_id` (required), and optional target selectors (`target_agent_id`, `request_id`, `todo_id`, `session_ref`).
+- **Verified dispatch lineage (`work_binding` / `DispatchBinding`)**: `binding_ref` (`bind_<uuid>`), `session_generation` (opaque SHA-256 digest of observed host session epoch at launch), `request_id`, `request_revision` (opaque digest of task criteria and prompt), `turn_id`, `attempt_id`, `observed_at`, `workspace_ref` (opaque cwd digest), and `provider_model`.
 
-Verified binding continuity across `locate`, continuation reads, and receipts:
+Binding continuity and fail-closed validation (`status=scope_rejected`):
 
-1. `locate` resolves existing host/Core session and attempt bindings under the exact Goal lifetime and `target_agent_id`, returning one `binding_ref` per distinct `(session_ref, session_generation, request_revision/turn_id/attempt_id)` lineage together with host-observed runtime facts (`provider_id`, `model`, `workspace_ref`, `observed_at`, `host_observed_state`).
-2. Subsequent `timeline`, `search`, `read_slice`, and continuation-cursor calls must carry (or resolve uniquely to) that verified `binding_ref` (or matching `session_ref` + `session_generation`), and both `worker_session_retrieval_context_v0` and `worker_session_retrieval_receipt_v0` must echo the same verified work-binding fields so callers and validators can attribute evidence to the exact original `request_revision`, `turn_id`, `attempt_id`, and `session_generation` even after the worker restarts into a newer session generation.
-3. When an optional or legacy provider cannot recover full `request_revision` or `attempt_id` lineage for historical records, it must preserve available fields, leave unverified fields null/omitted rather than guessing from names or timestamps, and degrade `coverage_state` (`partial` or `stale_index`) with an explicit `RetrievalReasonCode`.
-
-Typed boundary validation rules (fail closed with `status=scope_rejected`):
-
-- Missing scope root, missing `caller_agent_id`, or empty target selectors fails closed (`reason_code=missing_scope`).
-- Cross-goal, cross-unit, or cross-generation mismatch—including a continuation cursor whose embedded `binding_ref` or `session_generation` disagrees with the request scope—fails closed (`reason_code=cross_scope_mismatch`) before invoking any provider.
-- Path-shaped or secret-shaped `session_ref` / `binding_ref` inputs (path separators, `..` traversal segments, credential-bearing URLs, or inline secret patterns) are rejected structurally (`reason_code=invalid_session_ref`).
+1. `locate` resolves authorized targets and returns candidate descriptors carrying `session_ref` (`sess_<digest>`) and, when launched via enabled Workbench dispatch/retry/rework, verified `DispatchBinding` fields (`binding_ref`, `session_generation`, `request_revision`, `turn_id`, `attempt_id`).
+2. Follow-up `timeline`, `search`, and `read_slice` calls pin to a verified `binding_ref` (or unique `session_ref` + `session_generation`, disambiguated by `--attempt-id` when needed) and echo the verified `work_binding` in both `context` and `receipt.target_refs`. Unverified pre-existing threads omit unrecorded lineage fields rather than guessing and report `coverage_state=partial`.
+3. Missing scope/malformed filter inputs fail closed with `missing_scope`; cross-Goal, cross-lifetime, or cross-binding mismatches (including an `event_ref` outside the pinned `binding_ref`'s `turn_id`) fail closed with `cross_scope_mismatch`; path-shaped or credential-shaped `session_ref` / `binding_ref` values fail closed with `invalid_session_ref`.
 
 #### 2. Closed typed enums
-
-State classification, source provenance, coverage, and redaction must use closed typed enums and structured schemas—never ad-hoc substring denylists or prose-only heuristics:
 
 - `SessionRetrievalOperation`: `locate | timeline | search | read_slice`
 - `SessionEventKind`: `assistant_summary | tool_call | tool_error | state_handoff | status_note`
@@ -146,20 +125,20 @@ State classification, source provenance, coverage, and redaction must use closed
 - `RetrievalReasonCode`: `ok | preview_only | missing_scope | cross_scope_mismatch | invalid_session_ref | multiple_bindings | target_not_found | target_unreadable | provider_not_configured | provider_timeout | provider_error | budget_truncated | no_matches`
 - `RedactionCategory`: `credential_secret | absolute_path | raw_env_value | oversized_payload`
 
-#### 3. Progressive operations
+#### 3. Progressive read-only operations
 
 | Operation | Purpose | Key inputs | Bounded output shape |
 | --- | --- | --- | --- |
-| `locate` | Discover verified work bindings, session generation, work lineage, source class, and host-observed liveness before reading bodies | Scope (`goal_id`/`unit_scope_id`, `caller_agent_id`, target selector) | Candidate binding descriptors (`binding_ref`, `session_ref`, `session_generation`, `request_id`, `request_revision`, `turn_id`, `attempt_id`, `role`, `provider_model`, `workspace_ref`, `observed_at`, `source_class`, `host_observed_state`, `coverage_state`, `uncertainty_reason`) |
-| `timeline` | Inspect turn/step skeleton for a verified binding before pulling detail | Scope (pinned via `binding_ref` or `session_ref` + `session_generation`) + `limit` (capped) + optional `cursor`/`since`/`until` | Echoed `work_binding` + ordered compact items (`turn_index`, `turn_id`, `event_ref`, `event_kind`, `status`, `duration_ms`, `compact_summary`) + binding-fenced `next_cursor` |
-| `search` | Locate matching tool failures, artifacts, or findings within a verified binding or scoped worker | Scope + `query` + optional facets/`event_kinds[]` + `limit` + `max_chars_per_hit` | Echoed `work_binding` + bounded snippets (`binding_ref`, `event_ref`, `turn_index`, `turn_id`, `event_kind`, `source_class`, `snippet`, `score_bucket`) |
-| `read_slice` | Expand a bounded window around one located event and page deterministically | Scope (pinned via `binding_ref`) + `event_ref` + `offset`/`cursor` + `max_chars` | Echoed `work_binding` + ordered, redacted slice strictly capped at `max_chars` + binding-fenced continuation cursor (`next_offset` / `next_cursor`) |
+| `locate` | Discover authorized bindings, opaque `session_ref` / `binding_ref`, liveness, and coverage before reading content | `--scope workers\|peers\|handover` + optional target / `--request-id` / `--session-ref` / `--binding-ref` | `bindings[]` (`binding_ref`, `session_ref`, `target_agent_id`, `target_name`, `role`, `source_class`, `host_observed_state`, `coverage_state`, `latest_turn_id`, `last_error_ref`, `touched_files`, lineage fields, optional `uncertainty_reason`) |
+| `timeline` | Inspect compact turn skeleton before pulling detail | Pinned `--binding-ref` (or `--session-ref`) + `--limit` (default `20`, max `50`) | Echoed `work_binding` + `timeline[]` (`turn_index`, `turn_id`, `event_ref`, `event_kind`, `status`, `source_class`, `compact_summary`, `touched_files`, `has_error`) |
+| `search` | Find tool failures, exit codes, touched files, or literal terms with retry-storm collapse | Pinned `--binding-ref` / `--session-ref` + `--query` and/or facets (`--file`, `--tool`, `--exit-code`, `--event-kind`) + `--limit` (default `5`, max `10`) | Echoed `work_binding` + `hits[]` (`binding_ref`, `session_ref`, `event_ref`, `turn_index`, `turn_id`, `event_kind`, `source_class`, `snippet` `<= 420` chars, `score_bucket`, `truncated`, optional `repeat_count`, `superseded_by_turn`; total `<= 3,400` chars) |
+| `read_slice` | Expand a redacted window around a matched turn or single tool event and page deterministically | Pinned `--binding-ref` / `--session-ref` + `--event-ref` + `--offset` + `--max-chars` (default `2,000`, hard cap `8,000`) | Echoed `work_binding` + `slice` (`event_ref`, `turn_id`, `session_ref`, `source_class`, `offset`, `next_offset`, `total_chars`, `truncated`, `entries[]`) |
 
 #### 4. Dual-surface output contract
 
-Aligned with `ContextProviderRetrieval.public_packet()` in [`loopx/capabilities/context_providers/base.py`](../../../loopx/capabilities/context_providers/base.py) and [`agent-turn-recall`](../../../loopx/capabilities/agent_turn_recall/README.md), every execution separates transient private reasoning context from public-safe receipts:
+Every call returns `{ context, receipt }`:
 
-1. **Transient private context (`worker_session_retrieval_context_v0`)** — returned only to the authorized caller for current-turn reasoning, never written to LoopX state:
+1. **Transient private context (`worker_session_retrieval_context_v0`)** — returned only to the authorized caller for current-turn reasoning, never persisted to LoopX state:
 
 ```json
 {
@@ -168,36 +147,43 @@ Aligned with `ContextProviderRetrieval.public_packet()` in [`loopx/capabilities/
   "grants_new_action_authority": false,
   "replaces_independent_validator": false,
   "operation": "search",
-  "source_class": "live_host_observation",
+  "source_class": "local_indexed_history",
   "coverage_state": "complete",
   "scope": {
+    "unit_scope_id": "goal:example-goal:thread_main",
     "goal_id": "example-goal",
-    "caller_agent_id": "peer-coordinator",
-    "target_agent_id": "worker-alpha",
-    "todo_id": "todo_123",
-    "binding_ref": "bind_opaque_4c1e",
-    "session_ref": "sess_opaque_9f2a",
-    "session_generation": 2,
-    "request_id": "req_07",
-    "request_revision": 1,
+    "caller_agent_id": "thread_main",
+    "target_agent_id": "thread_worker"
+  },
+  "work_binding": {
+    "target_agent_id": "thread_worker",
+    "session_ref": "sess_9f2a4c1e8b7d",
+    "binding_ref": "bind_4c1e9f2a-0000-4000-8000-000000000001",
+    "session_generation": "a8c1...e412",
+    "request_id": "task_07",
+    "request_revision": "d3f9...10ab",
     "turn_id": "turn_04",
     "attempt_id": "att_02"
   },
   "hits": [
     {
-      "binding_ref": "bind_opaque_4c1e",
-      "event_ref": "evt_0042",
+      "target_agent_id": "thread_worker",
+      "session_ref": "sess_9f2a4c1e8b7d",
+      "binding_ref": "bind_4c1e9f2a-0000-4000-8000-000000000001",
+      "event_ref": "turn_04:tool:call_2",
       "turn_index": 4,
       "turn_id": "turn_04",
       "event_kind": "tool_error",
+      "source_class": "local_indexed_history",
       "snippet": "Validation command exited with code 2 while parsing fixture header.",
+      "score_bucket": "high",
       "truncated": false
     }
   ]
 }
 ```
 
-2. **Public-safe receipt (`worker_session_retrieval_receipt_v0`)** — safe for telemetry, status, and tests without exposing session text:
+2. **Public-safe receipt (`worker_session_retrieval_receipt_v0`)** — safe for telemetry and tests without exposing session text:
 
 ```json
 {
@@ -207,18 +193,18 @@ Aligned with `ContextProviderRetrieval.public_packet()` in [`loopx/capabilities/
   "reason_code": "ok",
   "operation": "search",
   "provider_id": "workbench-session-store",
-  "source_class": "live_host_observation",
+  "source_class": "local_indexed_history",
   "coverage_state": "complete",
+  "unit_scope_id": "goal:example-goal:thread_main",
   "goal_id": "example-goal",
-  "caller_agent_id": "peer-coordinator",
+  "caller_agent_id": "thread_main",
   "target_refs": {
-    "target_agent_id": "worker-alpha",
-    "todo_id": "todo_123",
-    "binding_ref": "bind_opaque_4c1e",
-    "session_ref": "sess_opaque_9f2a",
-    "session_generation": 2,
-    "request_id": "req_07",
-    "request_revision": 1,
+    "target_agent_id": "thread_worker",
+    "session_ref": "sess_9f2a4c1e8b7d",
+    "binding_ref": "bind_4c1e9f2a-0000-4000-8000-000000000001",
+    "session_generation": "a8c1...e412",
+    "request_id": "task_07",
+    "request_revision": "d3f9...10ab",
     "turn_id": "turn_04",
     "attempt_id": "att_02"
   },
@@ -226,7 +212,7 @@ Aligned with `ContextProviderRetrieval.public_packet()` in [`loopx/capabilities/
   "truncated": false,
   "redaction_categories": [],
   "provider_call_count": 1,
-  "latency_ms": 14,
+  "latency_ms": 4,
   "boundary": {
     "advisory_only": true,
     "grants_new_action_authority": false,
@@ -241,164 +227,129 @@ Aligned with `ContextProviderRetrieval.public_packet()` in [`loopx/capabilities/
 }
 ```
 
-### Command or event lifecycle
-
-Machine-enforced obligations vs. advisory semantics are explicit:
+### Command lifecycle and provider boundary
 
 | Aspect | Enforcement class | Machine rule / field | Outcome when triggered or ignored |
 | --- | --- | --- | --- |
-| Preview vs. live read | **Machine-enforced obligation** | `execute_required_for_read: true` (`--execute`) | Default CLI call returns `status=preview`, `reason_code=preview_only`, `provider_call_count=0` |
-| Scope, audience & handle check | **Machine-enforced obligation** | `worker_session_scope_v0` validator | Fails closed (`status=scope_rejected`) before any provider invocation |
-| Ambiguous or missing target | **Machine-enforced obligation** | `locate` cardinality / readability check | Returns explicit `multiple_bindings`, `target_not_found`, or `target_unreadable` rather than guessing |
-| Budget & redaction | **Machine-enforced obligation** | `max_items`, `max_chars`, structured redaction | Deterministic truncation + `redaction_categories[]` recorded |
-| Zero mutation / spend | **Machine-enforced obligation** | `writes_loopx_state=false`, `spends_quota=false` | Never modifies todos, leases, gates, mailboxes, or quota |
-| Use of retrieved snippets | **Advisory only** | `advisory_only=true`, `grants_new_action_authority=false`, `replaces_independent_validator=false` | Missing or ignored retrieval never blocks valid LoopX transitions or creates a user gate |
+| Preview vs. live read | **Machine-enforced** | `--execute` required for provider read | When enabled, non-`--execute` calls return `status=preview`, `reason_code=preview_only`, `provider_call_count=0`; when disabled, non-`--execute` calls return `status=preview`, `reason_code=provider_not_configured`, `provider_call_count=0` (and disabled `--execute` returns `status=provider_unavailable`, `reason_code=provider_not_configured`, `provider_call_count=0`) |
+| Scope, socket & handle check | **Machine-enforced** | Socket credential + `worker_session_scope_v0` validator | Fails closed (`status=scope_rejected` or HTTP `403`) before any provider read |
+| Ambiguous or missing target | **Machine-enforced** | Cardinality / readability check | Returns `multiple_bindings`, `target_not_found`, or `target_unreadable` without guessing |
+| Budget & redaction | **Machine-enforced** | `<= 420` chars/hit, `<= 3.4k` chars/search, `<= 8k` `read_slice`, structured redaction | Deterministic truncation + `redaction_categories[]` populated |
+| Zero mutation / spend | **Machine-enforced** | `writes_loopx_state=false`, `spends_quota=false` | Never modifies todos, leases, gates, mailboxes, or quota |
+| Advisory boundary | **Advisory only** | `advisory_only=true`, `replaces_independent_validator=false` | Never satisfies Turn verification or Todo settlement |
 
-Proposed preview-first CLI surface:
+Provider profiles (at most one historical provider active per `(scope, source_class)` route):
 
-```bash
-# 1. Default preview (validates scope and provider readiness; provider_call_count=0)
-loopx --format json worker-session-retrieval locate \
-  --goal-id <goal-id> \
-  --caller-agent-id <caller-agent-id> \
-  --target-agent-id <worker-agent-id>
-
-# 2. Execute locate to obtain the verified binding_ref for the target attempt & session generation
-loopx --format json worker-session-retrieval locate \
-  --goal-id <goal-id> \
-  --caller-agent-id <caller-agent-id> \
-  --target-agent-id <worker-agent-id> \
-  --execute
-
-# 3. Execute bounded read-only retrieval pinned to the locate-verified --binding-ref
-loopx --format json worker-session-retrieval timeline \
-  --goal-id <goal-id> \
-  --caller-agent-id <caller-agent-id> \
-  --binding-ref <opaque-binding-ref> \
-  --limit 20 \
-  --execute
-
-loopx --format json worker-session-retrieval search \
-  --goal-id <goal-id> \
-  --caller-agent-id <caller-agent-id> \
-  --binding-ref <opaque-binding-ref> \
-  --query "exit code" \
-  --limit 10 \
-  --execute
-
-loopx --format json worker-session-retrieval read-slice \
-  --goal-id <goal-id> \
-  --caller-agent-id <caller-agent-id> \
-  --binding-ref <opaque-binding-ref> \
-  --event-ref <event-ref> \
-  --offset 0 \
-  --max-chars 2000 \
-  --execute
-```
-
-### Provider or extension contract
-
-A backend implements a read-only `SessionRetrievalProvider` SPI receiving a validated `worker_session_scope_v0`, typed operation/budget parameters, and a hard deadline:
-
-- **Scope and authorization failures fail closed** before provider access.
-- **Transient provider outage, missing index, or timeout fails open** (`status=degraded` or `provider_unavailable`, `coverage_state=provider_unavailable` or `stale_index`, empty hits) so basic coordination and admitted execution never wait on historical indexing.
-
-Three candidate provider profiles (none privileged in the core contract, and **at most one historical-index provider active per `(scope, source_class)` route** so competing index rules never execute concurrently on one query):
-
-1. **Workbench daemon / SQLite profile**: wraps the daemon's opt-in unit-scoped session store, incremental sequence watermark, and CJK/ASCII gram index (`local_indexed_history` + `live_host_observation`), keeping socket credentials out of LoopX state and preserving the baseline SQLite schema untouched until explicitly enabled.
-2. **Host session-adapter profile**: resolves host-local `(goal_id, agent_id, todo_id, binding_ref)` session bindings and returns bounded, redacted excerpts (`live_host_observation`) without exposing local filesystem paths.
-3. **Out-of-process external historical-index profile (e.g., `packages/loopx-obelisk` / OpenViking, default-off)**: may plug into `SessionRetrievalProvider` for `local_indexed_history` or `external_historical_recall` strictly via an **out-of-process CLI JSON / protocol boundary** (never reading external `.obelisk` SQLite files directly, never sharing SQLite schemas, and never vendoring AGPL-3.0 code into LoopX, per [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) §3 and [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)). Each side owns its own SQLite storage while unifying only the SPI input/output contract. Regardless of which provider answers, the LoopX policy layer uniformly enforces `worker_session_scope_v0` (never widening teammate inspection into full cross-task archive access), preview-first gating, output caps (420 chars/hit, 3.4k chars/search, 8k max `read_slice`), redaction, receipts, `session_ref` deduplication, and single-provider routing per source class.
+1. **Workbench daemon SQLite profile (`workbench-session-store`, shipped in `#10814`)**: incrementally reduces Workbench `events` into watermarked turn summaries (`_watermarks` + `_turns`) plus live open-turn hot-tail folding (`openTools[]` tracked by `toolId`, structured numeric `exitCode` preferred over stdout text heuristics, literal term + facet filtering without a separate character inverted-index table). Zero derived tables are created on a fresh database while disabled; disabling after an earlier `--execute` stops new reads, writes, and table creation while retaining existing tables.
+2. **Deferred out-of-process external / host-native profiles (`packages/`, out of `v0` runtime scope)**: cross-host native CLI session adapters (e.g., for external attached sessions or [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md)) remain out-of-process behind the same JSON schema caps and license boundaries, deferred until `v0` paired evaluation demonstrates net value.
 
 ## 6. Alternatives and design choices
 
 | Option | Assessment against invariants | Disposition |
 | --- | --- | --- |
-| **A. Dedicated `worker-session-retrieval` capability + SPI** | Cleanly separates caller-agnostic cross-role worker inspection (`locate`/`timeline`/`search`/`read_slice`) from same-agent turn-admission recall and Core event logs; keeps `loop_controller.py` pure. | **Proposed in this RFC** |
-| **B. Overload `agent-turn-recall`** | Conflates automatic same-agent Reward Memory injection at Turn admission with interactive, caller-agnostic worker inspection across `request_id`/`session_ref`/`todo_id`. | Rejected for primary owner (retained only for same-agent Replan cold path per `obelisk-session-evidence-provider-v0.md`) |
-| **C. Expand `evidence-log`** | Violates `agent_scoped_evidence_ledger_v0`'s `other_agent_event_stream_expanded=false` and mixes Core-owned event logs with external host-session parsing. | Rejected |
-| **D. Require `fork session` for inspection** | Adds COW workspace, branch lease, and settlement reconciliation cost when read-only inspection is sufficient. | Rejected for inspection; reserved for actual execution branching |
+| **A. Workbench TypeScript `worker-session-retrieval` + SPI (`v0`)** | Delivers `workers`, `handover`, and same-Goal `peers` inspection where Workbench already owns thread events and sockets, while honoring `monorepo-distribution-split-v0` (zero new Python Core modules). | **Adopted for `v0` (`#10814`)** |
+| **B. New built-in Python `loopx/capabilities/worker_session_retrieval/` + top-level `loopx` CLI verb** | Collides with `monorepo-distribution-split-v0` subtraction rules by adding Python ↔ TS wrapper duplication and expanding `loopx-core`. | **Dropped from `v0`** (future non-Workbench CLI adapters belong in `packages/`) |
+| **C. Overload `turn-memory` / `agent-turn-recall` or `evidence-log`** | Conflates same-agent Turn-admission recall or Core public-safe rollout ledgers (`other_agent_event_stream_expanded=false`) with interactive cross-session inspection. | **Rejected** |
+| **D. Require `fork session` for read-only inspection** | Introduces COW workspace, lease, and settlement overhead when bounded read-only slices suffice. | **Rejected for inspection** |
 
 ## 7. Safety, privacy, and compatibility
 
-- **Default-off parity:** When unconfigured or invoked without `--execute`, existing Turn, quota, mailbox, supervisor, and steward paths run identically (`provider_call_count=0`).
-- **Authorization and audience boundary:** Callers never inherit archive or cross-goal access merely by holding a role label; raw internal chain-of-thought, unrelated sessions, and other audiences' private threads are excluded at the provider boundary.
-- **Public/private boundary:** Public packets (`worker_session_retrieval_receipt_v0`) carry only opaque refs, typed enums, counts, latency, and `redaction_categories`.
-- **Fail-closed vs. fail-open split:** Scope/authorization/handle validation fails closed; provider unavailability or timeout fails open to `degraded` with explicit `coverage_state` so active work is never stranded.
+- **Default-off parity & decoupled prompt hygiene:** When disabled or called without `--execute`, `provider_call_count=0` and zero derived SQLite tables are created on a fresh database; re-disabling after a prior execution performs no new reads, writes, or table creation (without dropping already-created tables). Backend provider enablement must also be decoupled from standing prompt injection so normal Goal turns preserve KV-cache prefix parity when prompt hints are set to `off` or `gated`.
+- **Audience & lifetime isolation:** Readers never inherit cross-Goal, sibling, fork, or archive access merely from a role name or quoted message; changing a Goal lifetime invalidates prior peer/dispatch lookups.
+- **Fail-closed vs. fail-open split:** Scope, credential, and handle mismatches fail closed; provider unavailability or scan-budget exhaustion degrades explicitly (`provider_unavailable` or `coverage_state=partial` / `budget_truncated`) without blocking active tasks.
 
 ## 8. Migration and rollback
 
-This proposal is purely additive and default-off. No existing schema, file store, SQLite table, or CLI default is modified in v0. Rolling back any future Milestone M0/M1 slice requires only disabling the opt-in provider configuration or unregistering the provider extension, leaving zero stale LoopX control-plane state.
+For daemon configuration, `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` enables retrieval and `0` disables it, overriding the Hub setting. Restart the daemon after changing its environment. With the variable unset, the daemon reads `workerSessionRetrieval.enabled` from the Hub setting and defaults to off. Switching the effective setting to off stops retrieval and keeps any existing index tables. Core Goal/Todo state is unchanged.
 
 ## 9. Validation and acceptance
 
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
-| Preview-first guard | CLI/unit test invoking `search` without `--execute` | `status=preview`, `reason_code=preview_only`, `provider_call_count=0` | Does not verify real host daemon formatting |
-| Fail-closed scope & handle check | Negative tests with cross-goal `todo_id`, missing scope, and path/secret-shaped `session_ref` / `binding_ref` | `status=scope_rejected` with exact `RetrievalReasonCode`, zero provider calls | Scope membership comes from LoopX/unit registry fixtures |
-| Explicit `locate` uncertainty | Negative tests with `multiple_bindings`, missing, or unreadable targets | Exact typed uncertainty (`multiple_bindings` / `target_not_found` / `target_unreadable`), no timestamp guessing | Does not prove host liveness across unintegrated hosts |
-| Cross-generation work-binding continuity | Worker restarts from `session_generation=1` (`request_revision=1`, `turn_01`, `att_01`) to `session_generation=2` (`att_02`); caller executes the documented CLI chain (`locate --execute` -> `timeline` / `search` / paginated `read-slice --binding-ref <gen1-binding-ref> --execute`) and checks `receipt.target_refs` | `locate` emits distinct `binding_ref` values preserving `request_revision`/`turn_id`/`attempt_id`/`session_generation`; follow-up CLI reads via `--binding-ref` stay pinned to generation 1; cross-generation cursor or binding mismatch fails closed (`cross_scope_mismatch`); missing legacy lineage degrades to `coverage_state=partial` | Relies on host/Core binding owners recording attempt/generation metadata |
-| Fail-open provider outage | Simulated provider timeout / unavailable error | `status=degraded` or `provider_unavailable`, explicit `coverage_state`, `spends_quota=false`, no user gate | Does not measure production tail latency |
-| Redaction & budget caps | Mutation/negative tests with oversized payloads, secrets, and absolute paths | Output capped at `max_chars`, sensitive tokens redacted, `redaction_categories` populated, receipt clean | Regex/structured redaction depends on provider honoring raw boundary |
-| Non-authoritative advisory guard | Integration test checking `replaces_independent_validator=false` and M7 settlement | Retrieval never satisfies Turn validation or Todo completion | Measured cost/benefit uplift requires §11 M2 qualification |
-| RFC governance & public boundary | `python3 scripts/generate_rfc_status_index.py --check`, `python3 scripts/check_rfc_bilingual.py`, `python3 -m loopx.cli check`, `python3 examples/docs-governance-smoke.py` | All checks exit `0`, public boundary scan clean | Verifies RFC docs/metadata only |
+| Default-off & preview-first guard | `worker-session-retrieval.test.ts` fresh-DB disabled, enabled preview, and re-disabled rollback cases | Fresh DB disabled: `0` derived SQLite tables created, non-`--execute` preview returns `status=preview` with `reason_code=provider_not_configured` (`provider_call_count=0`), and `--execute` returns `status=provider_unavailable` with `reason_code=provider_not_configured` (`provider_call_count=0`); Enabled preview without `--execute`: `status=preview`, `reason_code=preview_only`, `provider_call_count=0`; Re-disabled after an earlier `--execute`: existing `2` derived tables remain on disk with `provider_call_count=0` and no new reads, writes, or table creation (`preview` / `provider_unavailable` with `reason_code=provider_not_configured`) | Workbench daemon scope |
+| Fail-closed scope & handle check | Cross-Goal, cross-lifetime, malformed filter, and path/secret-shaped `session_ref` / `binding_ref` negative tests | `status=scope_rejected` with exact `RetrievalReasonCode`, zero content leaked | Scope membership from Workbench / LoopX bindings |
+| Cross-generation binding & slice continuity | Dispatched retries/rework across `session_generation` epochs + paginated `read-slice` over fixed snapshots and oversized turns | `locate` emits distinct `binding_ref` values; follow-up `timeline` / `search` / `read-slice` stay pinned to authorized snapshot ceiling; cross-turn `event_ref` mismatch fails closed (`cross_scope_mismatch`); missing legacy lineage reports `coverage_state=partial` | Workbench dispatch lineage does not certify external Core attempts |
+| Concurrent hot-tail & exit-code fidelity | Interleaved `openTools[]` lifecycle and structured `exitCode: 0` with `"Error"` stdout text | Non-terminal tools do not false-positive as `has_error`; structured exit codes override diagnostic prose heuristics | Relies on host adapter emitting tool lifecycle events |
+| Redaction & advisory boundary | Oversized Tier-3 dumps, secrets, env values, and absolute paths | Output capped at `420` / `3,400` / `8,000` chars, `redaction_categories` populated, `replaces_independent_validator=false` | End-to-end prompt utility gated on [`session-retrieval-benchmark-study-v0.md`](session-retrieval-benchmark-study-v0.md) |
+| RFC governance & public boundary | `python3 scripts/generate_rfc_status_index.py --check`, `python3 scripts/check_rfc_bilingual.py`, `python3 examples/docs-governance-smoke.py` | Exit `0`, bilingual mirror and public-safety checks clean | RFC docs/metadata |
 
-## 10. Operational contract
+## 10. Operational contract and Workbench CLI
 
-- **Bounded input scan & output budgets:** Retrieval must never scan full raw event history on warm queries or inject unbounded full-message hits (empirical session-recall evaluations such as Obelisk `#39`/`#46` show 25–51k-char full-message search responses degrade retry accuracy to a no-memory baseline). Providers must push `after_seq` watermarks and per-call event budgets down to storage, filter indexed candidates before materializing records, surface `coverage_state=partial` with continuation hints when input scan caps are hit, exclude oversized raw dumps / collapse retry storms, and enforce tight output caps (e.g., ~420 chars/hit, ~3.4k chars/search, 2k default / 8k max `read_slice`).
-- **Default-off storage hygiene:** Disabled providers must not create derived index tables, mutate existing host/Workbench SQLite schemas, or inject prompt hints until explicitly opted in.
-- **Explicit coverage degradation & uptake measurement:** Stale indexes, unindexed backlogs, or missing lineage fields surface `coverage_state=partial`, `stale_index`, or `unauthorized_source` rather than pretending `no_matches` means no work occurred. Milestone M2 evaluations must track caller **uptake rate** alongside dead-end repetition and token/call cost.
-- **Read-only diagnostics:** Future Milestone M1 providers must expose a side-effect-free `doctor` check verifying provider reachability and scope enforcement without modifying sessions or spending quota.
+- **Bounded incremental scan & output caps:** Warm queries must not rescan raw historical events (`syncThread` separates `scan_seq` from `indexed_seq` under a 600-event page budget so multi-page turns make forward progress without livelock, while short closed turns outside the scan window can be read directly by sequence without advancing the historical watermark). Assistant prose words such as "passed" receive no ranking boost.
+- **Explicit partial-coverage signaling:** When scan budgets or oversized turn prefixes truncate coverage, receipts report `coverage_state=partial` and/or `reason_code=budget_truncated`—callers must narrow scope or continue paging rather than treating zero hits as proof of absence.
 
-## 11. Normative delivery plan
+### Workbench CLI workflow (`#10814`)
 
-| Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |
+Enable on the Workbench daemon with `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` (or `0` to force off; unset defers to Hub `workerSessionRetrieval.enabled`, default `false`).
+
+```sh
+# 1. Dispatched worker inspection (from an authorized Goal main conversation or Steward supervisor)
+loopx-context session locate --scope workers
+loopx-context session locate --scope workers --execute
+loopx-context session timeline --binding-ref "$BINDING_REF" --limit 20 --execute
+loopx-context session search --binding-ref "$BINDING_REF" --exit-code 1 --execute
+loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 2000 --execute
+
+# 2. Agent Handoff / ancestor inspection (rechecks authorization and snapshot ceiling on each read)
+loopx-context session locate --scope handover --execute
+loopx-context session search --scope handover --session-ref "$SESSION_REF" --query "exit code" --execute
+
+# 3. Same-Goal peer lookup (requires human-attached conversation reference + matching Goal & non-empty instance ID; no Team Leader required)
+loopx-context session locate --scope peers --execute
+loopx-context session search --scope peers --session-ref "$SESSION_REF" --query "$QUERY" --execute
+```
+
+Operational rules:
+
+- Never retry a denied call across another socket route.
+- Exit-code-only searches link directly to the matching tool (`turn_id:tool:tool_id`); combined filters match at turn granularity and require expanding the turn to verify multi-tool relationships. Tool-scoped `event_ref` reads return only that tool; if `read-slice` returns `partial` + `budget_truncated` without entries, repeat at the same offset to advance bounded replay, then page with `next_offset` until `null`.
+- A successful rerun observed in retrieval is advisory only; always revalidate against the current workspace revision before closing a defect or Todo.
+
+## 11. Normative delivery plan (narrowed `v0`)
+
+| Milestone | Shipped behavior | Status / Gate | Exit evidence | Rollback |
 | --- | --- | --- | --- | --- |
-| M0 | `loopx/capabilities/worker_session_retrieval/` contract module, closed enums, `worker_session_scope_v0` validator, budget/redaction guards, `SessionRetrievalProvider` SPI, deterministic fixture provider, preview-first CLI, catalog entry (default-off) | This RFC accepted; §12 open decisions 1 and 3 resolved | All §9 deterministic conformance and negative tests + thin public smoke pass; `loopx check` clean | Revert additive module and catalog entry; zero state migration |
-| M1 | First real local provider profile (Workbench daemon SQLite/FTS adapter or host session adapter) behind explicit opt-in + read-only `doctor` | M0 green; §12 decision 2 resolved | Integration and live-vs-historical coverage tests pass; latency and scan budgets measured | Disable opt-in provider config; zero effect on baseline mailbox/Turn |
-| M2 | Optional controller/steward advisory wiring (surfacing `session_ref` discovery hints and retrieval guidance) | M1 green; explicit behavior-change disclosure | End-to-end controller–worker cost/outcome qualification per [`controller-executor-unified-contract-v0.md`](controller-executor-unified-contract-v0.md) §11 | Remove optional prompt/projection hint |
+| M1 · Opt-in Workbench retrieval engine & CLI | TypeScript `worker-session-retrieval.ts`, `worker-session-bindings.ts`, `loopx-context session` (`workers`, `handover`, `peers`), default-off parity | **Implemented on `main` (`#10814`, `925eb95a1f`)** | Workbench workspace typechecks + `worker-session-retrieval.test.ts` conformance, concurrency, pagination, and scope-rejection suites green | Set `LOOPX_WORKBENCH_SESSION_RETRIEVAL=0` or disable Hub setting |
+| M2 · Prompt-trigger decoupling & selector alignment (implementation) | Separate `promptMode` (`off \| gated \| passive`, default `off`) from backend `enabled` in `worker-session-retrieval.ts`, `adapters/loopx/context.ts`, and `service.ts`; wire Todo IDs into target bindings (`--todo-id`) and multi-value `--event-kind` CLI parity | **Implemented on `main` (`#11513`, `f9c9c022b1`)** | `worker-session-retrieval.test.ts` green covering prompt-mode decoupling, zero-prompt-churn parity, `--todo-id`, and multi-value `--event-kind` | Set `promptMode` / `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT=off`; backend stays manual-only |
+| M2 · Prompt-trigger promotion gate | Promoting `promptMode` beyond `off` (e.g., to `gated`) as a default or recommended mode | **Open / Held at `promptMode=off`** — gated on [`session-retrieval-benchmark-study-v0.md`](session-retrieval-benchmark-study-v0.md) Stage 1 two-model-family Go/No-Go sign-off | Paired `A0` vs `A1` (`T_gated` / `T_passive`) benchmark report across two independent model families with `<= 5%` sentinel overhead and clean telemetry | Revert prompt mode to `off`; backend stays manual-only |
+| Post-`v0` (Deferred) | Policy-authorized unattached same-Goal Peer/Verifier lookup and out-of-process cross-host native CLI session providers under `packages/` | Deferred until `M2` paired evaluation proves net uplift | Dedicated extension/package contract + paired cross-harness handoff evaluation | Uninstall optional package / disable policy grant |
 
-## 12. Open decisions
+## 12. Open decisions (narrowed)
 
-1. **Capability placement and naming:** Should the catalog capability be registered as a top-level `worker-session-retrieval` capability (recommended here to stay caller-agnostic across controllers, coordinators, supervisors, and operators), or as a sub-surface under `manager_context` or `agent-turn-recall`?
-   - **Decision owner:** Capability & collaboration maintainers.
-   - **Options:** (a) New `worker-session-retrieval` capability; (b) Sub-command/surface under `agent-turn-recall`; (c) Sub-surface under `manager_context`.
-   - **Evidence needed:** Reviewer sign-off on ownership boundaries vs. [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md); required before **M0**.
-2. **First real provider packaging:** Should the first real provider live inside `apps/workbench` daemon adapter + bundled LoopX client bridge, or as an independently installable package under `packages/`?
-   - **Decision owner:** Workbench & extension maintainers.
-   - **Options:** (a) Bundled local adapter + extension profile; (b) Standalone `packages/` extension only.
-   - **Evidence needed:** Dependency/packaging review against [`extensions.md`](../../reference/extensions.md); required before **M1**.
-3. **Shared opaque `session_ref` locator contract:** Should `sqlite-collaboration-mailbox-v0.md` and [`session-runtime-loopx-projection-v0.md`](../../reference/protocols/session-runtime-loopx-projection-v0.md) standardize one shared opaque `session_ref` format/redaction helper so callers pass mailbox refs directly to `worker-session-retrieval` without per-host translation?
-   - **Decision owner:** Collaboration mailbox & session-runtime owners.
-   - **Options:** (a) Shared normalized `session_ref` handle across mailbox and projections (recommended); (b) Provider-specific translation map at `locate` time.
-   - **Evidence needed:** Schema compatibility check against `sqlite-collaboration-mailbox-v0`; required before **M0**.
-4. **Read-audit event emission:** Should `--execute` retrieval stay strictly transient (returning `worker_session_retrieval_receipt_v0` to the caller only), or optionally emit a content-free `session_retrieval_read` event analogous to `evidence_log_read`?
-   - **Decision owner:** Control-plane & trajectory-hygiene owners.
-   - **Options:** (a) Transient receipt by default, optional audit event only when requested (recommended); (b) Always append `session_retrieval_read`.
-   - **Evidence needed:** Trajectory-hygiene / event-ledger bloat assessment; required before **M1**.
+1. **Prompt trigger decoupling (`off | gated | passive`) in Workbench Goal & Handover contexts — Resolved (`#11513`, `f9c9c022b1`):** Backend enablement and `promptMode` are now orthogonal in `worker-session-retrieval.ts`, `adapters/loopx/context.ts`, and `adapters/loopx/service.ts`, defaulting to `off` (manual/CLI-only) so routine turns keep byte-identical prefixes. Promoting `promptMode` beyond `off` remains gated on Stage 1 two-model-family qualification.
+2. **Same-Goal peer authorization in unattended / verifier loops (Post-`v0`):** `v0` requires an explicit human-attached conversation reference for `--scope peers`. Whether unattended same-Goal peers or asynchronous verifier sessions may resolve bindings directly from Core Todo handoff / request lineage without UI attachment is deferred until `M2` evaluation completes.
 
 ---
 
 ## Appendix A: Execution ledger (non-normative)
 
-Not applicable: no implementation slice has shipped yet (`Delivery maturity: Proposal`). Future dated checkpoints will live in [`ledger/README.md`](ledger/README.md).
+ compact milestone checkpoints are tracked in [`Appendix B`](#appendix-b-decision-log) and [`Appendix C`](#appendix-c-evidence-registry); separate `ledger/` files are omitted per [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md) anti-bloat rules unless multi-stage empirical campaigns require external artifacts.
 
 ## Appendix B: Decision log
 
-| Date | Decision | Owner / approval | Alternatives | Normative sections changed |
-| --- | --- | --- | --- | --- |
-| — | No normative approvals recorded yet (`Proposal`). | — | — | — |
+| Date | Decision | Reference | Normative sections updated |
+| --- | --- | --- | --- |
+| 2026-12-11 | Accepted provider-neutral `worker-session-retrieval` `v0` contract and verified `binding_ref` lineage | PR `#10802` (`20c8c874f7`) | §§1–12 |
+| 2026-12-16 | Shipped opt-in Workbench TypeScript retrieval (`workers`, `handover`, same-Goal `peers`) without Workbench Team Lead coupling or character postings table | PR `#10814` (`925eb95a1f`) | §10 |
+| 2026-12-17 | Narrowed `v0` scope to match `main@300f8eef60` and `monorepo-distribution-split-v0`: dropped unbuilt Python Core capability/CLI M0 slice, unified on `loopx-context session`, and separated M2 prompt gating | PR `#11512` (`e0c4590f93`) | §§1, 3–6, 9–12 |
+| 2026-12-24 | Synced baseline to `main@fe528b4beb`: recorded shipped `#11513` (`promptMode` decoupling + `--todo-id` / multi-value `--event-kind`), `#11515` (Tier-0 M4 harness), and `f1d3985a4b` (`loopx-context` hardening); closed Open Decision #1 while keeping `promptMode=off` gated on two-model-family Stage 1 qualification | Current revision | Header, §§4, 11–12 |
 
 ## Appendix C: Evidence registry
 
-| Evidence id | Claim | Baseline / environment | Artifact or command | Result | Privacy / validity boundary |
-| --- | --- | --- | --- | --- | --- |
-| — | No implementation evidence recorded yet (`Proposal`). | `195b69f19` | — | — | — |
+| Evidence id | Claim | Baseline / commit | Verification artifact | Result |
+| --- | --- | --- | --- | --- |
+| `E1` | Opt-in Workbench retrieval across `workers`, `handover`, and `peers` with default-off zero-table parity, dual-cursor replay, `openTools[]` concurrency tracking, and structured `exitCode` attribution | `925eb95a1f` (`#10814`) | `apps/workbench/packages/daemon/test/worker-session-retrieval.test.ts` | Merged and green on `main` |
+| `E2` | Decoupled `promptMode` (`off \| gated \| passive`, default `off`), zero-prompt-churn parity, `--todo-id` target bindings, and multi-value `--event-kind` CLI parity | `f9c9c022b1` (`#11513`) | `apps/workbench/packages/daemon/test/worker-session-retrieval.test.ts` | Merged and green on `main` |
+| `E3` | Hardened `loopx-context` remote CLI parsing, coercions, and live revocation checks | `f1d3985a4b` | `apps/workbench/packages/daemon/test/remote-context-cli.test.ts`, `apps/workbench/packages/daemon/test/remote-files.test.ts` | Merged and green on `main` |
 
 ## Appendix D: Rejected or superseded alternatives
 
-- **Overloading `evidence-log` (`agent_scoped_evidence_ledger_v0`):** Rejected because `evidence-log` guarantees `other_agent_event_stream_expanded=false` and is scoped solely to Core's public-safe rollout/run-history ledger. Reopening would require changing Core ledger privacy guarantees.
-- **Requiring `fork session` for worker inspection:** Rejected for read-only diagnostics because COW workspace isolation, branch leases, and settlement reconciliation add disproportionate operational complexity when callers only need bounded readbacks.
+- **Adding a built-in Python `loopx/capabilities/worker_session_retrieval/` module and top-level `loopx` CLI verb:** Dropped in `v0` to comply with `monorepo-distribution-split-v0` subtraction gates and avoid Python ↔ TypeScript duplication.
+- **Coupling retrieval to Workbench Team Lead (`coordination.ts`):** Superseded during `#10814` review in favor of `workers`, `handover`, and leaderless same-Goal `peers` scopes.
+- **Overloading `evidence-log` or requiring `fork session` for read-only diagnostics:** Rejected due to `other_agent_event_stream_expanded=false` privacy guarantees and disproportionate COW workspace/lease cost.
 
-## Appendix E: Incident and review lessons
+## Appendix E: Review lessons
 
-Not applicable: initial proposal on `195b69f19`.
+1. **Separate `scan_seq` from `indexed_seq`:** Single-page event scan caps livelock on oversized turns unless partial open-turn state advances `scan_seq` independently of completed-turn `indexed_seq`.
+2. **Track concurrent tools by `toolId` and prefer numeric `exitCode`:** Mid-turn hot-tail reads corrupt error attribution if open tools share one slot or infer failure from `"Error"` substrings in zero-exit stdout.
+3. **Keep backend enablement orthogonal to prompt injection:** Coupling provider activation to standing prompt lines prevents clean `T_gated` vs. `T_passive` ablation and perturbs baseline prompt caches.

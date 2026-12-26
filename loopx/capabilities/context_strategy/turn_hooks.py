@@ -19,8 +19,13 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from . import (
+    CONTEXT_STRATEGY_MODES as CONTEXT_STRATEGY_MODES,
+    HOST_CONTEXT_STRATEGY_PROPOSAL_JSON_MAX_CHARS,
+    _as_dict,
+    resolve_context_strategy_config as resolve_context_strategy_config,
+)
 from ...control_plane.capability_hooks import TurnContextHookRegistration
-from ...control_plane.projects.registry_codec import ProjectRegistryProtocolError, load_registry
 from ...control_plane.quota.codex_session_usage import (
     CodexSessionUsageError,
     read_captured_codex_session_usage,
@@ -50,12 +55,10 @@ from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sql
 from ...file_lock import exclusive_file_lock
 from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY, builtin_native_session_file
 
-CONTEXT_STRATEGY_MODES = ("off", "auto")
 CONTEXT_STRATEGY_CAPABILITY_ID = "context-strategy"
 CONTEXT_STRATEGY_STATE_SCHEMA = "loopx_context_strategy_state_v0"
 CONTEXT_STRATEGY_CONTRACT_SCHEMA = "loopx_context_strategy_contract_v0"
 CONTEXT_STRATEGY_MAX_RESULT_BYTES = 48 * 1024
-HOST_CONTEXT_STRATEGY_PROPOSAL_JSON_MAX_CHARS = 2_400
 _DEFAULT_PREFETCH_TIMEOUT_MS = 5_000
 _DEFAULT_PREFETCH_MAX_OUTPUT_BYTES = 16_384
 _MAX_ROLLOUT_INSPECT_BYTES = 8 * 1024 * 1024
@@ -73,10 +76,6 @@ def _sha256_text(text: str) -> str:
 
 def _stable_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    return {str(k): v for k, v in value.items()} if isinstance(value, Mapping) else {}
 
 
 def _ensure_builtin_host_descriptors_loaded(host_id: str) -> None:
@@ -103,66 +102,9 @@ def resolve_host_supported_capabilities(
     descriptor = DEFAULT_HOST_CAPABILITIES_REGISTRY.get(normalized)
     if descriptor is not None:
         return tuple(descriptor.supported_capabilities)
-    if normalized == "dsh":
-        # In-tree DSH supports clean epoch reset and in-tree span fold (#9503).
-        return ("epoch_reset", "in_tree_span_fold")
     if normalized == "generic-cli":
         return ("epoch_reset",)
     return ()
-
-
-def resolve_context_strategy_config(
-    *,
-    cli_mode: str | None = None,
-    cli_json: Mapping[str, Any] | None = None,
-    registry_path: Path | None = None,
-    goal_id: str | None = None,
-    decision: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Resolve effective context-strategy mode, honoring explicit ``off`` overrides."""
-    if cli_mode is not None and cli_mode not in CONTEXT_STRATEGY_MODES:
-        raise ValueError(f"context_strategy_mode must be one of {CONTEXT_STRATEGY_MODES}")
-    cfg_json = _as_dict(cli_json)
-    if cfg_json:
-        json_mode = cfg_json.get("mode")
-        if json_mode is not None and json_mode not in CONTEXT_STRATEGY_MODES:
-            raise ValueError(f"context_strategy.mode must be one of {CONTEXT_STRATEGY_MODES}")
-        if cli_mode == "off" or json_mode == "off" or cfg_json.get("enabled") is False:
-            return {"mode": "off", "enabled": False}
-        if cli_mode == "auto" or json_mode == "auto" or cfg_json.get("enabled") is True:
-            return {**cfg_json, "mode": "auto", "enabled": True}
-
-    if cli_mode == "off":
-        return {"mode": "off", "enabled": False}
-    if cli_mode == "auto":
-        return {"mode": "auto", "enabled": True}
-
-    # Check Goal policy in registry when CLI flags are omitted.
-    if registry_path is not None and goal_id and registry_path.is_file():
-        try:
-            registry = load_registry(registry_path)
-            goal = next(
-                (g for g in registry.get("goals", []) if isinstance(g, Mapping) and g.get("id") == goal_id),
-                None,
-            )
-            policy = _as_dict(_as_dict(goal).get("policy"))
-            goal_cs = _as_dict(policy.get("context_strategy"))
-            if goal_cs.get("mode") == "off" or goal_cs.get("enabled") is False:
-                return {"mode": "off", "enabled": False}
-            if goal_cs.get("mode") == "auto" or goal_cs.get("enabled") is True:
-                return {**goal_cs, "mode": "auto", "enabled": True}
-        except ProjectRegistryProtocolError:
-            return {"mode": "off", "enabled": False}
-        except (OSError, TypeError, ValueError):
-            # Preserve the decision fallback when optional Goal policy cannot be read.
-            pass
-
-    if isinstance(decision, Mapping):
-        dec_cs = _as_dict(decision.get("context_strategy"))
-        if dec_cs.get("mode") == "auto":
-            return {**dec_cs, "mode": "auto", "enabled": True}
-
-    return {"mode": "off", "enabled": False}
 
 
 def _scope_key(goal_id: str, agent_id: str, session_scope: str, todo_id: str) -> str:

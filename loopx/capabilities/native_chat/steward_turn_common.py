@@ -20,9 +20,10 @@ from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
 )
 from ...control_plane.turn_driver.turn_contract_generated import LoopXTurnResultKind
+from ...control_plane.work_items.delivery_outcome import DeliveryOutcome
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeAdapter
+    from ...chat.runtime import ChatRuntimeAdapter
     from .steward_monitor import StewardMonitor
     from .steward_monitor_turns import (
         StewardControllerProtocol as _MonitorControllerProtocol,
@@ -37,6 +38,11 @@ _WORKER_EXITED_ERROR = (
 )
 _POST_CONTEXT_WATCH_ERRORS = frozenset({
     "steward monitor external signal source temporarily unavailable",
+    "the selected App identity could not be verified",
+    # Allow correlation of an old failed recovery carrier. Core still checks
+    # the original journal, lease and native receipts before any observation.
+    "the native steward operation was not committed: monitor_poll_admission_rejected: "
+    "monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait",
     "the portfolio scope changed after observation",
     "disk I/O error",
     _WORKER_EXITED_ERROR,
@@ -92,6 +98,9 @@ class AcceptedTurnProtocol(Protocol):
     @property
     def created(self) -> bool: ...
 
+    @property
+    def dispatch_required(self) -> bool: ...
+
 
 class MonitorRestartCarrier(TypedDict, total=False):
     """Typed carrier returned by monitor_restart_carrier while preserving dict keys."""
@@ -104,6 +113,12 @@ class MonitorRestartCarrier(TypedDict, total=False):
 class StewardStoreProtocol(Protocol):
     """Chat turn/session persistence surface consumed by StewardTurnHost."""
 
+    def load_unconsumed_initial_input(self, session_id: str) -> dict[str, object] | None: ...
+
+    def mark_initial_input_consumed(self, session_id: str, turn_id: str) -> None: ...
+
+    def list_sessions(self) -> list[dict[str, object]]: ...
+
     def load_session(self, session_id: str) -> dict[str, object] | None: ...
 
     def update_session(
@@ -113,6 +128,8 @@ class StewardStoreProtocol(Protocol):
         expected_statuses: set[str] | None = None,
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
+        expected_updated_at: str | None = None,
+        expected_agent_id: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -139,6 +156,8 @@ class StewardStoreProtocol(Protocol):
         origin: str = "web",
         loopx_execution: bool = False,
         loopx_request: dict[str, object] | None = None,
+        automatic_continuation: bool | None = None,
+        expected_updated_at: str | None = None,
     ) -> AcceptedTurnProtocol: ...
 
     def append_event(
@@ -267,6 +286,7 @@ class StewardTurnHostProtocol(Protocol):
     store: StewardStoreProtocol
     bindings: StewardBindingsProtocol | None
     managed: StewardManagedProtocol
+    handoff_allowed: Callable[[], bool] | None
 
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
 
@@ -306,6 +326,8 @@ class StewardTurnHostProtocol(Protocol):
         self,
         request: Mapping[str, object],
         lease: Mapping[str, object] | None,
+        *,
+        allow_settled_self_release: bool = False,
     ) -> dict[str, object]: ...
 
     def _task_execution_lease(
@@ -384,8 +406,8 @@ class StewardTurnHostProtocol(Protocol):
         normalized_candidate: Mapping[str, object],
     ) -> Callable[[Mapping[str, object], object], dict[str, object]]: ...
 
-    @staticmethod
     def _normalize_steward_actions(
+        self,
         candidate: Mapping[str, object],
         context: Mapping[str, object],
     ) -> dict[str, object]: ...
@@ -429,13 +451,6 @@ def as_str(value: object, default: str = "") -> str:
 def as_optional_str(value: object) -> str | None:
     """Return value when it is a str, otherwise None."""
     return value if isinstance(value, str) else None
-
-
-def as_str_list(value: object) -> list[str]:
-    """Extract string items from a sequence/list."""
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-        return []
-    return [item for item in value if isinstance(item, str)]
 
 
 def as_int(value: object, default: int = 0) -> int:
@@ -624,113 +639,16 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
     normalized["result_kind"] = "validated_completion"
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
+    if normalized.get("delivery_outcome") == DeliveryOutcome.SURFACE_ONLY.value:
+        normalized["delivery_outcome"] = DeliveryOutcome.OUTCOME_PROGRESS.value
     return normalized
 
 
-def split_evidence_text_chunks(text: str, max_item_chars: int) -> list[str]:
-    """Split a single normalized evidence string cleanly at natural boundaries."""
-    if len(text) <= max_item_chars:
-        return [text]
-    chunks: list[str] = []
-    rest = text
-    delimiters = ("; ", ". ", "；", "。", ", ", "，", " ")
-    while len(rest) > max_item_chars:
-        split_at = -1
-        matched_delim = ""
-        for delim in delimiters:
-            pos = rest.rfind(delim, 1, max_item_chars)
-            if pos > 0:
-                split_at = pos
-                matched_delim = delim
-                break
-        if split_at <= 0:
-            chunks.append(rest[:max_item_chars])
-            rest = rest[max_item_chars:].lstrip()
-        elif matched_delim in ("；", "。", "，"):
-            end = min(split_at + len(matched_delim), max_item_chars)
-            chunks.append(rest[:end].strip())
-            rest = rest[end:].lstrip()
-        else:
-            head = rest[:split_at].rstrip()
-            if matched_delim == ". " and len(head) + 1 <= max_item_chars:
-                head += "."
-            chunks.append(head)
-            rest = rest[split_at + len(matched_delim) :].lstrip()
-    if rest:
-        chunks.append(rest)
-    return [chunk for chunk in chunks if chunk]
-
-
-def append_bounded_ellipsis(text: str, limit: int) -> str:
-    """Append '...' to text while respecting the exact character cap."""
-    if limit <= 0:
-        return ""
-    if limit <= 3:
-        return text[:limit]
-    if len(text) + 3 <= limit and not text.endswith("..."):
-        return text + "..."
-    trimmed = text[: max(1, limit - 3)].rstrip()
-    return (trimmed or text[: max(1, limit - 3)]) + "..."
-
-
-def split_bounded_evidence_items(
-    raw: object,
-    *,
-    max_items: int = 8,
-    max_item_chars: int = 240,
-    max_total_chars: int = 1_200,
-) -> object:
-    """Split over-long Steward evidence strings without masking invalid shapes."""
-    if not isinstance(raw, list) or not raw:
-        return raw
-    items = cast(list[object], raw)
-    if not all(isinstance(item, str) and bool(item.strip()) for item in items):
-        return raw
-    str_items = [cast(str, item) for item in items]
-    chunks: list[str] = []
-    for item in str_items:
-        normalized = " ".join(item.split()).strip()
-        chunks.extend(split_evidence_text_chunks(normalized, max_item_chars))
-    if len(chunks) > max_items:
-        merged: list[str] = []
-        for chunk in chunks:
-            if merged and len(merged[-1]) + 2 + len(chunk) <= max_item_chars:
-                merged[-1] = f"{merged[-1]}; {chunk}"
-            else:
-                merged.append(chunk)
-        chunks = merged
-    clipped = len(chunks) > max_items
-    if clipped:
-        chunks = chunks[:max_items]
-    bounded: list[str] = []
-    used = 0
-    for chunk in chunks:
-        remaining = max_total_chars - used
-        if remaining <= 0:
-            clipped = True
-            break
-        if len(chunk) > remaining or len(chunk) > max_item_chars:
-            cap = min(max_item_chars, remaining)
-            bounded.append(append_bounded_ellipsis(chunk, cap))
-            used += len(bounded[-1])
-            clipped = True
-            break
-        bounded.append(chunk)
-        used += len(chunk)
-    if clipped and bounded and not bounded[-1].endswith("..."):
-        room = min(max_item_chars, len(bounded[-1]) + (max_total_chars - used))
-        bounded[-1] = append_bounded_ellipsis(bounded[-1], room)
-    return bounded
-
-
 def normalize_steward_advancement_kernel_candidate(candidate: Mapping[str, object]) -> dict[str, object]:
-    """Keep Steward advancement evidence within kernel per-item and total limits."""
+    """Normalize the Steward scale after shared candidate preparation."""
     normalized = dict(candidate)
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
-    for field in ("work_evidence", "validation_evidence"):
-        if field in normalized:
-            normalized[field] = split_bounded_evidence_items(normalized[field])
     return normalized
 
 
@@ -753,6 +671,15 @@ def is_zero_effect_replan_selection_deferral(result: Mapping[str, object]) -> bo
         effects.get(key) is False
         for key in ("host_invoked", "state_written", "quota_spent", "scheduler_acknowledged")
     )
+
+
+def delivered_live_steer(store: object, session_id: str, turn_id: str) -> bool:
+    """Use only confirmed ingress for this exact Chat Turn."""
+    check = getattr(store, "has_delivered_live_steer", None)
+    try:
+        return callable(check) and check(session_id, turn_id) is True
+    except (OSError, ValueError):
+        return False
 
 
 def monitor_controller_for(controller: StewardControllerProtocol) -> _MonitorControllerProtocol:

@@ -10,7 +10,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ..chat_manager import manager_model_config
+from .manager import manager_model_config
 from ..capabilities.steward_executor import load_effective_steward_executor_defaults
 from .manager_details import read_manager_goal_details
 from .manager_history import read_manager_delivery_history
@@ -663,7 +663,7 @@ def manager_turn_context(
                             or ""
                         ),
                         protected_paths=[Path(str(goal.get("repo") or "."))],
-                    )[:100]
+                    )[:200 if goal.get("display_name") else 100]
     except (OSError, ValueError, TypeError):
         pass
     rows = []

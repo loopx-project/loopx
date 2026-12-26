@@ -4,14 +4,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .run_index_duplicates import index_identity
 
 
 RunIndexSourceRevision = tuple[int, int, int, int, int]
+_INDEX_BUFFER_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +26,9 @@ class RunIndexSnapshot:
     # Rows that are not text at all, so even their goal and kind are unknown.
     undecodable_count: int = 0
     source_revision: RunIndexSourceRevision | None = None
+    # One record per source row in universal-newline order, without overlays.
+    # Artifact presence is always observed separately.
+    rows_preserved: bool = False
 
 
 RunIndexObserver = Callable[[str, Path, RunIndexSourceRevision, RunIndexSnapshot], None]
@@ -49,7 +55,7 @@ def read_run_index_snapshot(
 ) -> RunIndexSnapshot:
     """Read stable source facts and merge existing index overlays in source order."""
     try:
-        stream = path.open("rb")
+        stream = path.open("rb", buffering=_INDEX_BUFFER_BYTES)
     except FileNotFoundError:
         return RunIndexSnapshot(records=[], raw_count=0, digest=None)
 
@@ -59,11 +65,21 @@ def read_run_index_snapshot(
     invalid_count = 0
     undecodable_count = 0
     digest = hashlib.sha256()
+    pending = bytearray()
 
     with stream:
         revision = _run_index_revision(os.fstat(stream.fileno())) if observe_source_revision else None
+        rows_preserved = revision is not None
         for encoded_line in stream:
-            digest.update(encoded_line)
+            # File reads and large digest updates release the GIL. Batch both
+            # so a busy worker need not reacquire it once per history row.
+            if len(pending) + len(encoded_line) > _INDEX_BUFFER_BYTES:
+                digest.update(pending)
+                pending.clear()
+            if len(encoded_line) > _INDEX_BUFFER_BYTES:
+                digest.update(encoded_line)
+            else:
+                pending.extend(encoded_line)
             try:
                 line = encoded_line.decode("utf-8")
             except UnicodeDecodeError:
@@ -89,6 +105,11 @@ def read_run_index_snapshot(
                 continue
 
             key = index_identity(item)
+            # A bare CR can expose a nested object as a separate legacy row.
+            if rows_preserved and "\r" in line and (
+                not line.endswith("\r\n") or line.count("\r") > 1
+            ):
+                rows_preserved = False
             # These are observations, never persisted index authority.
             item.pop("json_exists", None)
             item.pop("markdown_exists", None)
@@ -97,6 +118,7 @@ def read_run_index_snapshot(
             else:
                 positions[key] = len(records)
                 records.append(item)
+        digest.update(pending)
         if revision is not None and revision != _run_index_revision(os.fstat(stream.fileno())):
             revision = None
     return RunIndexSnapshot(
@@ -106,4 +128,54 @@ def read_run_index_snapshot(
         invalid_count=invalid_count,
         undecodable_count=undecodable_count,
         source_revision=revision,
+        rows_preserved=rows_preserved and revision is not None and len(records) == raw_count,
     )
+
+
+@dataclass(slots=True)
+class TurnHistoryEntry:
+    """Stable positions belong to exactly one strict decode, never a live decision."""
+
+    path: Path
+    snapshot: RunIndexSnapshot
+    semantic_indexes: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class TurnHistorySource:
+    entry: TurnHistoryEntry | None = None
+
+    def verified(self, path: Path) -> RunIndexSnapshot | None:
+        entry = self.entry
+        if entry is None or entry.path != path:
+            return None
+        saved = entry.snapshot
+        if saved.source_revision is None:
+            return None
+        # A stat hit alone is not authority. Reopen under current permissions,
+        # verify the bytes and reject a revision change during verification.
+        try:
+            with path.open("rb") as stream:
+                if _run_index_revision(os.fstat(stream.fileno())) != saved.source_revision:
+                    return None
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if (saved.digest == f"sha256:{digest}"
+                        and _run_index_revision(os.fstat(stream.fileno())) == saved.source_revision):
+                    return saved
+        except FileNotFoundError:
+            pass
+        return None
+
+
+turn_history_source: ContextVar[TurnHistorySource | None] = ContextVar("turn_history_source", default=None)
+
+
+@contextmanager
+def turn_history_scope() -> Iterator[None]:
+    source = TurnHistorySource()
+    token = turn_history_source.set(source)
+    try:
+        yield
+    finally:
+        source.entry = None
+        turn_history_source.reset(token)

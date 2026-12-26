@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
+from collections import Counter
 import json
+import logging
 import shutil
 from pathlib import Path
 
@@ -25,7 +27,10 @@ from loopx.control_plane.work_items.semantic_replan_writeback import (
     enforce_open_replan_writeback,
 )
 from loopx.quota import build_quota_should_run
-from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_source_fixture,
+    isolate_sqlite_runtime,
+)
 
 GOAL = "fallback-wait-fixture"
 AGENT = "worker"
@@ -106,7 +111,7 @@ def fallback_state(metadata: str) -> str:
 
 
 @pytest.mark.parametrize("has_active_vision", [False, True])
-def test_vision_wait_composition_uses_one_runtime_crossing(monkeypatch, has_active_vision: bool) -> None:
+def test_only_active_vision_needs_wait_projection(monkeypatch, has_active_vision: bool) -> None:
     methods = []
     prepared = []
     original = goal_vision_wait.effect_runtime_result
@@ -129,7 +134,7 @@ def test_vision_wait_composition_uses_one_runtime_crossing(monkeypatch, has_acti
     monkeypatch.setattr(quota_summary, "_project_quota_wires", capture_basis)
     decision(runs=[vision_run()] if has_active_vision else [])
 
-    assert methods == ["goal.vision_wait.project"]
+    assert methods == (["goal.vision_wait.project"] if has_active_vision else [])
     assert prepared == [has_active_vision]
 
 
@@ -138,6 +143,7 @@ def test_vision_wait_composition_uses_one_runtime_crossing(monkeypatch, has_acti
     [
         ([], 0),
         (["vision_checkpoint_missing"], 0),
+        (["vision_successor_required"], 0),
         ([VISION_ACCEPTANCE_GAP_TRIGGER, "vision_checkpoint_missing"], 0),
         ([VISION_ACCEPTANCE_GAP_TRIGGER], 1),
     ],
@@ -162,11 +168,128 @@ def test_vision_wait_omits_unused_todo_facts(monkeypatch, gap_kinds, selectable_
     )
 
     assert result is None
-    assert requests == [{
-        "agent_id": AGENT,
-        "acceptance_gaps": gaps,
-        "selectable_advancement_count": selectable_count,
-    }]
+    header = {"agent_id": AGENT, "acceptance_gaps": gaps, "selectable_advancement_count": selectable_count}
+    assert requests == ([header] if VISION_ACCEPTANCE_GAP_TRIGGER in gap_kinds else [])
+    assert original("goal.vision_wait.project", header, large_local_snapshot=True) is None
+
+
+def test_empty_wait_input_still_rejects_boolean_count() -> None:
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
+
+    with pytest.raises(EffectRuntimeRejected, match="selectable_advancement_count"):
+        goal_vision_wait.build_goal_vision_wait_state(
+            agent_todo_summary=None, agent_id=AGENT, acceptance_gaps=[], selectable_advancement_count=False,
+        )
+
+
+def _wait_registry(tmp_path: Path, state_file: Path) -> Path:
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{
+        "id": GOAL, "status": "active", "domain": "engineering",
+        "waiting_on": "codex", "state_file": str(state_file), "repo": str(tmp_path),
+        "adapter": {"kind": "fixture_connected_delivery_v0", "status": "connected-delivery"},
+        "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1},
+        "coordination": COORDINATION,
+    }]}))
+    return registry
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("peer_open", [True, False], ids=["peer-runnable", "all-settled"])
+def test_cli_lane_closeout_preserves_peer_frontier(
+    tmp_path: Path, monkeypatch, capsys, peer_open: bool, provider: str,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    state_file = tmp_path / "ACTIVE_GOAL_STATE.md"
+    peer_status = "open" if peer_open else "done no_followup=true completion_continuation=no_followup"
+    state_file.write_text(f"""# Active Goal State
+
+## User Todo
+
+## Agent Todo
+
+- [x] [P1] Validate worker result.
+  <!-- loopx:todo todo_id=todo_worker status=done no_followup=true completion_continuation=no_followup task_class=advancement_task claimed_by=worker -->
+- [{' ' if peer_open else 'x'}] [P1] Validate peer result.
+  <!-- loopx:todo todo_id=todo_peer status={peer_status} task_class=advancement_task claimed_by=observer -->
+""")
+    registry = _wait_registry(tmp_path, state_file)
+    runtime = tmp_path / "runtime"
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state_file, provider=provider)
+    scope = ["--format", "json", "--registry", str(registry), "--runtime-root", str(runtime)]
+    refresh = [*scope, "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
+               "--progress-scope", "agent_lane", "--no-global-sync", "--suppress-external-sinks"]
+    calls: Counter[str] = Counter()
+    original = effect_runtime.effect_runtime_request
+
+    def counted(method, params, **kwargs):
+        calls[method] += 1
+        return original(method, params, **kwargs)
+
+    def guard(agent: str) -> dict:
+        with monkeypatch.context() as spy:
+            spy.setattr(effect_runtime, "effect_runtime_request", counted)
+            assert cli_main([
+                *scope, "quota", "should-run", "--verbose", "--goal-id", GOAL, "--agent-id", agent,
+                "--host-surface", "generic_cli", "--scheduler-owner", "goal_runtime",
+                "--execution-mode", "interactive", "--context-delivery", "off",
+            ]) == 0
+        result = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
+        assert result["status_health_ok"] and result["quota"]["spent_slots"] == 0
+        assert not result["goal_frontier_projection"].get("vision_wait_state")
+        return result
+
+    assert cli_main([*refresh, "--delivery-outcome", "surface_only", "--vision-state", "vision_closed",
+                     "--vision-acceptance", "Worker result has passed."]) == 0
+    capsys.readouterr()
+    stage = guard(AGENT)
+    assert stage["effective_action"] == "autonomous_replan_required"
+    assert [gap["kind"] for gap in stage["goal_frontier_projection"]["acceptance_gaps"]] == [
+        "vision_successor_required"
+    ]
+
+    # Settle only the worker's strategy with evidence tied to this replan.
+    packet = tmp_path / "worker.json"
+    packet.write_text(json.dumps({
+        "state": "no_followup", "vision_patch": {"acceptance_summary": "Worker result has passed."},
+        "path_delta": {
+            "outcome": "stop", "prior_assumption": "The worker may need a successor.",
+            "observed_reality": "The accepted worker result covers the worker scope.",
+            "stopped": ["Repeat the worker check."], "evidence_refs": ["todo_worker"],
+        },
+    }))
+    assert cli_main([
+        *refresh, "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(packet),
+        "--progress-result-class", "no_followup", "--progress-surface-id", "worker",
+        "--progress-work-item-id", stage["replan_action_packet"]["obligation_id"],
+        "--progress-coverage-scope-id", "worker", "--progress-coverage-complete",
+        "--progress-probe-kind", "closeout-review", "--progress-hypothesis-id", "worker-complete",
+        "--progress-evidence-id", "todo_worker",
+    ]) == 0
+    capsys.readouterr()
+    for _ in range(2):
+        worker, peer = guard(AGENT), guard("observer")
+        assert worker["should_run"] is False
+        assert peer["should_run"] is peer_open
+        for result in (worker, peer):
+            frontier = result["goal_frontier_projection"]
+            assert not frontier["replan_required"]
+            if peer_open:
+                assert not frontier.get("terminal_state")
+            else:
+                assert frontier["terminal_state"]["source"] == "validated_goal_closure"
+                assert result["effective_action"] == "terminal_no_followup"
+        if peer_open:
+            assert worker["effective_action"] == "reassignment_required"
+            assert peer["effective_action"] == "normal_run"
+            assert peer["selected_todo"]["todo_id"] == "todo_peer"
+    logging.getLogger(__name__).info(
+        "Five guard reads provider=%s peer_open=%s requests=%d vision_wait=%d",
+        provider, peer_open, calls.total(), calls["goal.vision_wait.project"],
+    )
+    assert calls["goal.vision_wait.project"] == 0
 
 
 @pytest.mark.parametrize(
@@ -187,33 +310,7 @@ def test_cli_wait_coverage_is_independent_of_display_size(
         return STATE + (b + extra if reverse else extra + b)
 
     state_file.write_text(state(None))
-    registry = tmp_path / "registry.json"
-    registry.write_text(
-        json.dumps(
-            {
-                "goals": [
-                    {
-                        "id": GOAL,
-                        "status": "active",
-                        "domain": "engineering",
-                        "waiting_on": "codex",
-                        "state_file": str(state_file),
-                        "repo": str(tmp_path),
-                        "adapter": {
-                            "kind": "fixture_connected_delivery_v0",
-                            "status": "connected-delivery",
-                        },
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "slot_minutes": 1,
-                        },
-                        "coordination": COORDINATION,
-                    }
-                ]
-            }
-        )
-    )
+    registry = _wait_registry(tmp_path, state_file)
     runtime = tmp_path / "runtime"
     runs = runtime / "goals" / GOAL / "runs"
     runs.mkdir(parents=True)
@@ -284,8 +381,12 @@ def test_cli_wait_coverage_is_independent_of_display_size(
         GOAL,
         "--agent-id",
         AGENT,
-        "--runtime-profile",
-        "ark_managed_agent_goal",
+        "--host-surface",
+        "generic_cli",
+        "--scheduler-owner",
+        "goal_runtime",
+        "--execution-mode",
+        "interactive",
     ]
     assert cli_main(args) == 0
     missing = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
@@ -499,14 +600,7 @@ def test_cli_current_agent_wait_preserves_canonical_blocker_priority(
         "  <!-- loopx:todo todo_id=todo_source_a status=blocked "
         "task_class=blocker claimed_by=worker -->\n"
     )
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps({"goals": [{
-        "id": GOAL, "status": "active", "domain": "engineering",
-        "waiting_on": "codex", "state_file": str(state_file), "repo": str(tmp_path),
-        "adapter": {"kind": "fixture_connected_delivery_v0", "status": "connected-delivery"},
-        "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1},
-        "coordination": COORDINATION,
-    }]}))
+    registry = _wait_registry(tmp_path, state_file)
     runtime = tmp_path / "runtime"
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state_file, provider=provider)
     runs = runtime / "goals" / GOAL / "runs"
@@ -523,7 +617,8 @@ def test_cli_current_agent_wait_preserves_canonical_blocker_priority(
     assert cli_main([
         "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
         "quota", "should-run", "--verbose", "--goal-id", GOAL, "--agent-id", AGENT,
-        "--runtime-profile", "ark_managed_agent_goal",
+        "--host-surface", "generic_cli", "--scheduler-owner", "goal_runtime",
+        "--execution-mode", "interactive",
     ]) == 0
     result = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
     wait = result["goal_frontier_projection"]["vision_wait_state"]

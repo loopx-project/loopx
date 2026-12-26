@@ -77,6 +77,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
     const runs = (Array.isArray(request.runs) ? request.runs : []).filter(
       raw => quotaOwnerOwnsProjection(owner, jsonObject(raw)?.goal_ref));
     const prepared = prepareReplanHistory({...request, runs});
+    if (scope.checkpoints_only === true) return finishReplanHistory(prepared);
     let periodicCandidates: readonly SettlementCandidate[] = [];
     if (tolerate) {
       // Non-periodic operations and already-fired progress/monitor triggers do not
@@ -86,13 +87,13 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
         return finishReplanHistory(prepared);
       }
       periodicCandidates = periodicCandidateTurns(prepared).filter(
-        candidate => agentId === null || candidate.agent === agentId,
+        candidate => (agentId === null || candidate.agent === agentId),
       );
       // Only turns inside the current post-ACK lane window can contribute to
       // periodic_review_due. Tolerant callers skip rollout/index IO whenever the
-      // post-ACK window cannot reach periodic_threshold.
-      if (periodicCandidates.length === 0 || periodicCandidates.length < prepared.request.periodic) {
-        return finishReplanHistory(prepared, new Set());
+      // post-ACK window cannot reach the configured threshold.
+      if (periodicCandidates.length < prepared.request.periodic) {
+        return finishReplanHistory(prepared, new Map());
       }
     }
     const rolloutSnapshot = await readGoalRolloutEventSnapshot(runtimeRoot, goalId);
@@ -129,7 +130,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       admittedCandidates.length === 0 ||
       (tolerate && admittedCandidates.length < prepared.request.periodic)
     ) {
-      return finishReplanHistory(prepared, new Set());
+      return finishReplanHistory(prepared, new Map());
     }
     const snapshot = await readQuotaSettlementSnapshot(
       runtimeRoot,
@@ -137,7 +138,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       rolloutSnapshot,
       tolerate,
     );
-    const qualified = new Set<string>();
+    const qualified = new Map<string, string | null>();
     for (const candidate of admittedCandidates) {
       const settlement = readQuotaSettlementForAdmittedOwnerFromSnapshot({
         schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
@@ -156,7 +157,9 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       if (jsonObject(settlement.progress)?.state === "settled" &&
           settlement.replay_phase === "settled" && writebackRun !== null &&
           settlement.monitor_phase !== "settled" && !isSideEffectFreeArchival) {
-        qualified.add(candidate.key);
+        const identity = jsonObject(jsonObject(jsonObject(settlement.identity)?.result)?.value);
+        qualified.set(candidate.key, typeof identity?.todo_id === "string" && identity.todo_id === writebackRun.todo_id
+          ? identity.todo_id : null);
         if (tolerate && qualified.size >= prepared.request.periodic) {
           break;
         }

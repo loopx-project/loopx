@@ -69,6 +69,9 @@ fn boot_failure_message(error: &str) -> String {
         return "请选择继续使用已安装的运行时，或更新 App；选择后同一个窗口会继续打开工作区。"
             .to_string();
     }
+    if error == "service_port_occupied" {
+        return "本地服务端口被其他程序占用，请停止或修改占用端口的程序后等待自动重连。".to_string();
+    }
     if error == "workbench_not_installed" {
         return "当前运行时未安装 LoopX Workbench；请按 apps/workbench/docs/install-agent.md 安装 Workbench 后点击重试。"
             .to_string();
@@ -261,6 +264,13 @@ pub fn run() {
                                 // Drop only processes owned by this App.
                                 *current = None;
                                 handoff.lock().expect("workspace handoff lock").reconnect();
+                            } else if let Some(pending) = current.as_ref().filter(|s| s.chat_deferred()) {
+                                let runtime = pending.runtime().clone();
+                                drop(current);
+                                WorkspaceHandoff::reconcile(&handoff, &handle);
+                                maintenance::retry_deferred_chat(&handle, &endpoints, &runtime, &lifecycle);
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                continue;
                             } else {
                                 maintenance::recover_services(
                                     &handle,
@@ -292,6 +302,8 @@ pub fn run() {
                         }
                         Ok(Some(started)) => {
                             let healed = started.healed;
+                            let scan_roots_notice =
+                                started.scan_roots_notice().map(str::to_owned);
                             let launch_url = started.workspace_launch_url().cloned();
                             if let Err(mut returned) = lifecycle.adopt(started) {
                                 // The window closed or a new handoff claimed
@@ -320,6 +332,15 @@ pub fn run() {
                                     .builder()
                                     .title("LoopX")
                                     .body("已自动升级到当前 LoopX 版本，服务已重启。")
+                                    .show();
+                            }
+                            if let Some(notice) = scan_roots_notice {
+                                eprintln!("LoopX Workbench directory discovery notice: {notice}");
+                                let _ = handle
+                                    .notification()
+                                    .builder()
+                                    .title("LoopX")
+                                    .body(notice)
                                     .show();
                             }
                         }
@@ -558,6 +579,7 @@ mod tests {
         // snapshot itself and name the known fresh-Mac installer failure.
         assert!(script.contains("runtime_install_exit_2"));
         assert!(script.contains("desktop_recovery_diagnostics_v2"));
+        assert!(script.contains("service_port_occupied"));
         // The Windows release ships no bundled-runtime repair and no rollback,
         // so fallback copy for states without a dedicated code must switch to
         // wording that avoids those controls when repair is unavailable.
@@ -578,6 +600,10 @@ mod tests {
         assert_eq!(
             boot_failure_message("runtime_install_exit_2"),
             "本地服务暂时无法启动，请检查安装或端口占用。（错误码 runtime_install_exit_2，详见恢复与更新面板）"
+        );
+        assert_eq!(
+            boot_failure_message("service_port_occupied"),
+            "本地服务端口被其他程序占用，请停止或修改占用端口的程序后等待自动重连。"
         );
         assert_eq!(
             boot_failure_message("runtime_setup_required"),

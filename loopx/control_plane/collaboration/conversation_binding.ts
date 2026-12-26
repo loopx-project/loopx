@@ -2,9 +2,9 @@ import type {JsonObject} from "../effect_program.ts";
 import {isDeepStrictEqual} from "node:util";
 import {createHash} from "node:crypto";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
-import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {EffectRuntimeConflictError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
-import {requireAutomationCadenceEligibility} from "../quota/automation_cadence.ts";
+import {requireAgentCadenceReadback} from "../quota/automation_cadence.ts";
 import {boundConversationExecutorMatches, normalizeProjectContext, normalizeStewardContext, normalizeStewardGoalScope} from "./conversation_scope.ts";
 import {bindStewardManagedActor, normalizeStewardManagedActor} from "./steward_managed_mode.ts";
 
@@ -101,33 +101,6 @@ const ref = (value: unknown, label: string): string => matchId(value, label, /^[
 const token = (value: unknown, label: string): string => matchId(value, label, /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/);
 /** Mirror the canonical Chat store opaque-id boundary, including legacy Goals. */
 const sessionIdentity = (value: unknown, label: string): string => matchId(value, label, SESSION_ID_PATTERN);
-
-function automationCadenceStatus(value: unknown, recipient: JsonObject): JsonObject {
-  const row = requireJsonObject(value, "automation cadence observation");
-  ensure(row.goal_id === recipient.goal_id && row.agent_id === recipient.agent_id && row.automation_id === null,
-    "automation cadence observation belongs to another Agent scope");
-  const eligibility = requireAutomationCadenceEligibility(row.eligibility);
-  const unavailable = eligibility.state === "unavailable";
-  if (unavailable) {
-    ensure(row.configuration_revision === null && row.min_interval_minutes === null,
-      "unavailable automation cadence observation cannot claim policy values");
-  } else {
-    for (const [field, label] of [
-      ["configuration_revision", "automation cadence configuration revision"],
-      ["min_interval_minutes", "automation cadence minimum interval"],
-    ] as const) {
-      const number = requireInteger(row[field], label);
-      ensure(Number.isSafeInteger(number) && number >= 0, `${label} must be a non-negative safe integer`);
-    }
-    ensure(Number(row.min_interval_minutes) <= 525600, "automation cadence minimum interval exceeds one year");
-  }
-  return {
-    goal_id: recipient.goal_id, agent_id: recipient.agent_id, automation_id: null,
-    configuration_revision: unavailable ? null : Number(row.configuration_revision),
-    min_interval_minutes: unavailable ? null : Number(row.min_interval_minutes),
-    eligibility,
-  };
-}
 
 function agentTarget(value: unknown): JsonObject {
   const row = requireJsonObject(value, "attached Agent target grant");
@@ -256,9 +229,26 @@ function observed(row: JsonObject, value: unknown): void {
     "provider or operator identity is not independently verified");
 }
 
+function checkBindingRevision(params: JsonObject, current: ReturnType<typeof state>): void {
+  if (params.operation !== "configure" || params.binding_id === undefined) {
+    ensure(params.expected_revision === current.revision, "conversation binding revision changed");
+    return;
+  }
+  // A model editor names the original binding. Never rebase a stale edit onto
+  // a replacement or turn it into a new grant, even if the App still matches.
+  const original = current.bindings.find(row => row.binding_id === params.binding_id);
+  const next = requireJsonObject(params.binding, "conversation binding");
+  if (params.expected_revision !== current.revision || !original || original.context_kind !== "project"
+      || original.audience === "group" || original.agent_targets || next.audience === "group" || next.agent_targets
+      || !fieldsMatch(original, next, ["transport_ref", "context_kind", "project_ref", "provider_ref", "operator_ref", "grant"])
+      || !isNonBlankStr(next.executor_model) || !isNonBlankStr(next.executor_reasoning_effort)) {
+    throw new EffectRuntimeConflictError("Refresh the private project binding before editing its model.", "conversation_binding_conflict");
+  }
+}
+
 export function planConversationBinding(params: JsonObject): JsonObject {
   const current = state(params.current);
-  ensure(params.expected_revision === current.revision, "conversation binding revision changed");
+  checkBindingRevision(params, current);
   const unchanged = {changed: false, state: current};
   const findBinding = (id: string) => current.bindings.find(row => row.binding_id === id);
   const replaceBinding = (id: string, patch: JsonObject): JsonObject[] =>
@@ -297,10 +287,22 @@ export function planConversationBinding(params: JsonObject): JsonObject {
       && session.status === "ready" && session.active_turn_id === null && params.queue_empty === true,
       "reconciliation requires the idle original steward and its adopted machine executor");
     const saved = requireJsonObject(session.steward_context, "original steward context");
+    // A topic cannot adopt defaults on behalf of the lobby. Before
+    // publishing the new endpoint, prove all open threads will still resolve.
+    ensure(saved.topic_ref === undefined && session.managed_agent_id == null && Array.isArray(params.topics),
+      "reconciliation requires the original steward and its topics");
+    const topics = params.topics.map(value => requireJsonObject(value, "steward topic"));
+    ensure(topics.every(topic => topic.status === "ready" && topic.active_turn_id === null
+      && topic.managed_agent_id == null && jsonObject(topic.steward_context)?.topic_ref !== undefined),
+      "reconciliation requires idle steward topics");
     const rows = replaceBinding(id, {executor_endpoint_id: endpoint});
-    resolveBoundConversation({current: {...current, bindings: rows}, binding_id: id, observation: params.observation,
-      available_projects: params.available_projects, available_goal_ids: params.available_goal_ids, source_ref: saved.source_ref,
-      sender_ref: previous.operator_ref, private_human_message: false, origin: "web", session_context: saved, session});
+    const sessions = [session, ...topics];
+    const visible = listLocalBoundSessions({current: {...current, bindings: rows}, binding_id: id,
+      observation: params.observation, available_projects: params.available_projects,
+      available_goal_ids: params.available_goal_ids, sessions});
+    ensure(Array.isArray(visible.session_ids) && visible.session_ids.length === sessions.length
+      && allUnique(sessions.map(item => item.channel_id)),
+      "reconciliation would detach a steward conversation");
     return previous.executor_endpoint_id === endpoint ? unchanged : commit(rows);
   }
   if (params.operation === "configure") {
@@ -389,18 +391,34 @@ function matchesStewardContext(saved: JsonObject, context: JsonObject, row: Json
       || normalizeStewardGoalScope(saved.goal_ids).every(goal => (row.goal_ids as string[]).includes(goal)));
 }
 
+// Selection never grants access. Only the local owner of the existing
+// selected lobby can resume it without a live transport. Provider events,
+// delivery, and discovery of other sources still require independent proof.
+function verifySource(params: JsonObject, row: JsonObject, selected: unknown): void {
+  if (params.app_steward_entry === true) {
+    ensure(selected === row.binding_id && row.context_kind === "steward" && row.audience !== "group",
+      "the selected original steward is unavailable");
+    if (params.observation === undefined) return;
+  }
+  observed(row, params.observation);
+}
+
 export function resolveBoundConversation(params: JsonObject): JsonObject {
   const current = state(params.current);
   const id = ref(params.binding_id, "binding identity");
   const row = current.bindings.find(row => row.binding_id === id);
   ensure(row, "conversation binding is no longer authorized");
-  observed(row, params.observation);
+  verifySource(params, row, current.app_steward_binding_id);
   const steward = row.context_kind === "steward";
   const source = ref(params.source_ref, "source conversation identity");
   const group = row.audience === "group";
   // The local operator may continue an existing private Session. This is a
   // distinct host-observed origin, never a fabricated provider human event.
   const local = params.origin === "web";
+  if (params.app_steward_entry === true) {
+    ensure(local && params.topic_ref === undefined && params.session !== undefined,
+      "local steward access requires the original private lobby");
+  }
   ensure(params.origin === undefined || local, "unsupported bound input origin");
   ensure(!local || (!group && params.session_context !== undefined && params.private_human_message === false),
     "local input requires an existing private bound Session");
@@ -437,6 +455,8 @@ export function resolveBoundConversation(params: JsonObject): JsonObject {
   if (params.session !== undefined) {
     const session = requireJsonObject(params.session, "canonical bound Session");
     sessionIdentity(session.session_id, "bound Session identity");
+    ensure(params.app_steward_entry !== true || session.managed_agent_id == null,
+      "a managed member is not the original steward");
     ensure(session.status !== "closed" && session.channel_id === channel && session.goal_id === (steward ? "loopx-manager" : null)
       && boundConversationExecutorMatches(row, session) && session.session_mode === "managed_runtime"
       && (steward ? session.project_context : session.steward_context) == null && params.session_context !== undefined
@@ -459,10 +479,7 @@ export function listLocalBoundSessions(params: JsonObject): JsonObject {
   const row = current.bindings.find(item => item.binding_id === id);
   ensure(row, "conversation binding is no longer authorized");
   const steward = row.context_kind === "steward";
-  ensure(params.app_steward_entry !== true
-    || (current.app_steward_binding_id === id && steward && row.audience !== "group"),
-    "the selected original steward is unavailable");
-  observed(row, params.observation);
+  verifySource(params, row, current.app_steward_binding_id);
   ensure(row.audience !== "group", "local discovery requires a private binding");
   boundProject(params, row);
   ensure(Array.isArray(params.sessions), "canonical Session observations unavailable");
@@ -501,7 +518,7 @@ export function planBoundConversationRequest(params: JsonObject): JsonObject {
   const request = ref(row.request_ref, "external request identity");
   const command = row.command;
   const imageCount = params.attachment_count ?? 0;
-  ensure(isSafeInt(imageCount, 0, 4), "invalid external image attachment count");
+  ensure(isSafeInt(imageCount, 0, 20), "invalid external image attachment count");
   if (params.history_answer_review !== undefined) {
     const observed = requireJsonObject(params.history_answer_review, "historical answer observation");
     const binding = requireJsonObject(params.binding, "conversation binding");
@@ -1500,7 +1517,10 @@ function planResultReview(recovery: JsonObject, row: JsonObject, current: JsonOb
     return admittedRecoveryResult(recovery, row, current, failed.turn_id, client,
       {...NO_RECOVERY, ...review, read_only_review: true}, "admitted result review");
   }
-  if (!cooldownNotBefore(recovery, current, failed.completed_at, {requireQueueEmpty: false})) return NO_RECOVERY;
+  // A fresh Steward input takes priority. Never publish a stale read-only
+  // answer after a retry already delivered the result in the original lane.
+  if (!cooldownNotBefore(recovery, current, failed.completed_at,
+    steward ? {laterInput: "not_true"} : {requireQueueEmpty: false})) return NO_RECOVERY;
   const native = sessionIdentity(current.upstream_thread_id, "original native thread");
   const candidate = reviewCandidate(current, failed, client, [native], review);
   if (recovery.native_observation == null) return candidate;
@@ -1741,7 +1761,7 @@ function boundConversationStatus(params: JsonObject, current: JsonObject | null)
   const cadenceExpected = requireJsonObject(params.request, "external request").command === "status" && recipient !== null;
   ensure((params.automation_cadence !== undefined) === cadenceExpected,
     "automation cadence observation requires an exact selected Agent status");
-  const cadence = cadenceExpected ? automationCadenceStatus(params.automation_cadence, recipient as JsonObject) : null;
+  const cadence = cadenceExpected ? requireAgentCadenceReadback(params.automation_cadence, recipient as JsonObject) : null;
   ensure(isSafeInt(params.queued_count) && (current || params.queued_count === 0), "invalid canonical queue observation");
   const instant = requireNonEmptyString(params.observed_at, "status observation time");
   ensure(instant.length <= 64 && Number.isFinite(Date.parse(instant)), "invalid status observation time");

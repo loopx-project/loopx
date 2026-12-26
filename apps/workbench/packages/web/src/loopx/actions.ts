@@ -5,7 +5,7 @@
  * `applyLifecycle` 100% backward compatibility.
  */
 
-import { loopxApiPath } from './host-url';
+import { getLoopxHostId, loopxApiPath } from './host-url';
 
 export const CORE_ACTION_KINDS = [
   'goal.acceptance.check',
@@ -55,6 +55,12 @@ export interface CoreActionStaleDetail {
   detectedAt: string | null;
 }
 
+export interface CoreTaskExecutionReceipt {
+  todoId: string;
+  sessionId: string;
+  turnId: string;
+}
+
 export interface CoreActionProposal {
   proposalId: string;
   actionKind: CoreActionKind;
@@ -80,6 +86,11 @@ export interface CoreActionProposal {
   rejectedAt: string | null;
   deferredAt: string | null;
   cancelledAt: string | null;
+  /** Present for applied task launches (`receipt.outcome=task_execution_started`). */
+  receiptOutcome?: string;
+  taskExecution?: CoreTaskExecutionReceipt;
+  turnStatus?: string;
+  dispatchPending?: boolean;
 }
 
 export interface LifecycleProposal {
@@ -110,16 +121,6 @@ export interface CoreActionListFilter {
 
 const CORE_ACTION_KIND_SET = new Set<string>(CORE_ACTION_KINDS);
 
-const ACTIONABLE_STATUSES = new Set<string>([
-  'preview_ready',
-  'previewed',
-  'pending',
-  'awaiting_confirmation',
-  'gated',
-  'stale',
-  'failed',
-]);
-
 const SENSITIVE_KEY_RE =
   /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
 
@@ -134,7 +135,7 @@ const PREVIEW_READY_STATUSES = new Set<string>([
 
 /**
  * Derive the exact set of UI actions permitted by the real Core `ChatHTTPServer` state machine
- * (`chat_actions.py` / `chat_action_store.py` / `action_store_common.py`) and `availableTransitions`.
+ * (`chat/actions.py` / `control_plane/collaboration/action_store.py` / `action_store_common.py`) and `availableTransitions`.
  *
  * Guarantees zero guaranteed-409 buttons:
  * - `stale`: never exposes `cancel`/`apply`/`reject`/`defer` (Core returns 409 on stale cancel);
@@ -197,10 +198,6 @@ export function deriveCoreActionActions(
 
 export function isCoreActionKind(value: unknown): value is CoreActionKind {
   return typeof value === 'string' && CORE_ACTION_KIND_SET.has(value);
-}
-
-export function isActionableCoreProposalStatus(status: string): boolean {
-  return ACTIONABLE_STATUSES.has(status);
 }
 
 /** Strip sensitive keys and clip oversized strings before rendering proposal parameters. */
@@ -310,7 +307,7 @@ function deriveRiskLevel(
   return 'medium';
 }
 
-export function parseCoreActionProposal(raw: unknown): CoreActionProposal {
+export function parseCoreActionProposal(raw: unknown, rawTurn?: unknown): CoreActionProposal {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new ActionError(502, 'bad_proposal', 'the core did not return a proposal');
   }
@@ -388,6 +385,24 @@ export function parseCoreActionProposal(raw: unknown): CoreActionProposal {
         availableTransitions.includes('apply') ||
         rawKind === 'operation.execute';
 
+  const receipt = record.receipt && typeof record.receipt === 'object' && !Array.isArray(record.receipt)
+    ? record.receipt as Record<string, unknown>
+    : null;
+  const resourceIds = receipt?.resource_ids && typeof receipt.resource_ids === 'object' && !Array.isArray(receipt.resource_ids)
+    ? receipt.resource_ids as Record<string, unknown>
+    : {};
+  const receiptText = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : null;
+  const receiptOutcome = receiptText(receipt?.outcome);
+  const todoId = receiptText(resourceIds.todo_id);
+  const sessionId = receiptText(resourceIds.session_id);
+  const resourceTurnId = receiptText(resourceIds.turn_id);
+  const turn = rawTurn && typeof rawTurn === 'object' && !Array.isArray(rawTurn) ? rawTurn as Record<string, unknown> : null;
+  const turnId = receiptText(turn?.turn_id) ?? resourceTurnId;
+  const turnStatus = receiptText(turn?.status);
+  const taskExecution = receiptOutcome === 'task_execution_started' && todoId && sessionId && turnId
+    ? { todoId, sessionId, turnId }
+    : undefined;
+
   return {
     proposalId,
     actionKind: rawKind,
@@ -415,6 +430,10 @@ export function parseCoreActionProposal(raw: unknown): CoreActionProposal {
     rejectedAt: typeof record.rejected_at === 'string' ? record.rejected_at : null,
     deferredAt: typeof record.deferred_at === 'string' ? record.deferred_at : null,
     cancelledAt: typeof record.cancelled_at === 'string' ? record.cancelled_at : null,
+    ...(receiptOutcome ? { receiptOutcome } : {}),
+    ...(taskExecution ? { taskExecution } : {}),
+    ...(turnStatus ? { turnStatus } : {}),
+    ...(record.task_execution_dispatch_pending === true ? { dispatchPending: true } : {}),
   };
 }
 
@@ -563,12 +582,12 @@ export async function applyCoreAction(
   proposalId: string,
   opts: { signal?: AbortSignal } = {},
 ): Promise<CoreActionProposal> {
-  const envelope = await call<{ proposal?: unknown }>(
+  const envelope = await call<{ proposal?: unknown; turn?: unknown }>(
     token,
     `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`,
     { method: 'POST', body: '{}', signal: opts.signal },
   );
-  return parseCoreActionProposal(envelope.proposal);
+  return parseCoreActionProposal(envelope.proposal, envelope.turn);
 }
 
 /** Reject a Core TypedAction proposal. */
@@ -701,6 +720,45 @@ export async function executeCoreActionProposal(
   }
   const applied = await applyCoreAction(token, refreshed.proposalId, opts);
   return { outcome: 'applied', proposal: applied };
+}
+
+export const CORE_GOAL_TITLE_MAX = 200;
+
+export async function renameGoal(token: string | undefined, goalId: string, title: string): Promise<{ status: string; title: string }> {
+  const trimmed = title.trim();
+  if (!trimmed || trimmed.length > CORE_GOAL_TITLE_MAX) {
+    throw new ActionError(400, 'invalid_title', `Goal name must contain 1–${CORE_GOAL_TITLE_MAX} characters`);
+  }
+  const host = getLoopxHostId();
+  const checkHost = () => {
+    if (getLoopxHostId() !== host) throw new ActionError(409, 'host_changed', 'The selected host changed');
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      checkHost();
+      const proposal = await previewCoreAction(token, {
+        actionKind: 'goal.update', goalId, summary: `Rename goal to ${trimmed}`,
+        parameters: { goal_id: goalId, title: trimmed },
+      });
+      checkHost();
+      if (proposal.status !== 'preview_ready' || proposal.actionKind !== 'goal.update'
+          || proposal.goalId !== goalId || proposal.parameters.goal_id !== goalId
+          || proposal.parameters.title !== trimmed.replace(/\s+/g, ' ') || Object.keys(proposal.parameters).length !== 2) {
+        throw new ActionError(409, 'invalid_preview', proposal.error ?? 'Core did not confirm this rename', { proposal });
+      }
+      const applied = await applyCoreAction(token, proposal.proposalId);
+      if (applied.status !== 'applied' || applied.proposalId !== proposal.proposalId) {
+        throw new ActionError(409, 'rename_failed', applied.error ?? 'Goal rename was not applied', { proposal: applied });
+      }
+      return { status: applied.status, title: proposal.parameters.title };
+    } catch (error) {
+      if (!(error instanceof ActionError)) {
+        throw new ActionError(502, 'loopx_core_unavailable', error instanceof Error ? error.message : String(error));
+      }
+      if (attempt || error.status !== 409 || error.isGated || error.code === 'host_changed'
+          || (error.proposal && !error.isStale)) throw error;
+    }
+  }
 }
 
 /** Preview one lifecycle transition. Nothing changes on the Goal until the apply. */

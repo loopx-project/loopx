@@ -1,3 +1,4 @@
+import {reusableTurnContext} from "../capability_hooks.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {AgentScopeFrontierAction} from "../agents/agent_scope_frontier.generated.ts";
 /** Model presentation: requirements stay inline, supporting material is
@@ -8,7 +9,8 @@ import {exploreResultWritebackAffordance} from "../capabilities/explore_context_
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 import {hasCurrentPassingVerification, matchesQuestionYardstick,
   selectOrdinaryWorkYardstick} from "../work_items/meta_goal_measurements.ts";
-import type {JsonObject} from "../effect_program.ts";
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
+import {settlementIdentityPayload, type JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_requirements.ts";
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboundActionSelection, selectedWorkTodoId}
@@ -20,7 +22,7 @@ import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
 import {capturedContextSelection} from "./context_selection.ts";
 import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
 import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
-import {capturedSuggestedOutcomeIds, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
+import {capturedAgentId, capturedOutcomeSelection, compactOutcomeSummary, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
 
@@ -30,6 +32,7 @@ export type PreparationScopeDetail = {path: Path; marker_path?: Path; instructio
 type ReadSelection = {pointer: string; path: Path};
 type ReusableReadField = {
   path: Path; freshKeys: string[]; minimumBytes: number; sourceIdentity?: string | string[]; appendText?: true;
+  previewEligible?: true;
 };
 export type ReusableExactBody = {path: Path; sourceIdentity: string};
 const MIN_REUSABLE_BODY_BYTES = 1024;
@@ -306,8 +309,25 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       return [{path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
         sourceIdentity: [...route, authority.source_authority, selectedId], appendText: true}];
     }
-    if (source?.kind === "agent_preferences")
-      return [{path, freshKeys: ["ok", "revision", "instruction"], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
+    if (source?.kind === "agent_preferences") {
+      // The initial selection visits current before coalescing content. Match
+      // the literal list there, leaving status, revision and rules on every read.
+      const current = jsonObject(content.current);
+      const binding = reusableTurnContext(source, {goal_id: context.goal_id, agent_id: agent});
+      if (!binding || source.ordering !== "before_work" || (identityAgent !== undefined && identityAgent !== agent)
+          || ![context.registry, context.runtime_root, context.goal_id, agent, current?.revision]
+            .every(value => typeof value === "string" && value.length > 0)
+          || !Array.isArray(current?.items) || !current.items.every(value => {
+            const item = jsonObject(value);
+            return item?.state === "active" && item.expires_at === null && item.source_kind === "user_instruction"
+              && typeof item.statement === "string" && known(item, ["key", "state", "expires_at", "source_kind",
+                "statement", "source_ref", "source_quote", "operation_id", "recorded_at", "supersedes_operation_id"]);
+          })) return [];
+      return [{path: [...path, "current", "items"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+        previewEligible: true,
+        sourceIdentity: JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
+          binding.identity, current.revision, current.instructions])}];
+    }
     if (source?.kind === "decision_context" && content.ok === true && content.status === "read"
         && typeof jsonObject(content.current)?.instructions === "string")
       return [{path: [...path, "current", "instructions"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
@@ -383,6 +403,10 @@ function knownVisionAuthoring(step: JsonObject): boolean {
     [false, true].some(replan => isDeepStrictEqual(step.vision_authoring, visionAuthoringContract(replan)));
 }
 
+function observedReceiptStatus(receipt: JsonObject): boolean {
+  return receipt.status === "committed" || receipt.status === "upgraded" || receipt.status === "replayed";
+}
+
 /** Only the stable writing instructions can carry forward. The ready decision,
  * current precondition, command and settlement identity must still be delivered. */
 function reusableVisionAuthoring(context: JsonObject): ReusableReadField | undefined {
@@ -394,7 +418,7 @@ function reusableVisionAuthoring(context: JsonObject): ReusableReadField | undef
   if (context.effective_action !== EffectiveAction.NORMAL_RUN || context.normal_delivery_allowed !== true ||
       at(context, ["interaction_contract", "user_channel", "action_required"]) !== false ||
       receipt?.closeout_required !== true || receipt.settlement_binding_owed === true ||
-      (receipt.status !== "committed" && receipt.status !== "upgraded" && receipt.status !== "replayed") ||
+      !observedReceiptStatus(receipt) ||
       !identity || typeof identity.effect_id !== "string" || !identity.effect_id ||
       typeof identity.todo_id !== "string" || identity.todo_id !== jsonObject(context.selected_todo)?.todo_id ||
       identity.goal_id !== context.goal_id || typeof identity.agent_id !== "string" ||
@@ -539,6 +563,39 @@ function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject
   }]});
 }
 
+/** A preview can attest to advisory input only for the immediately following
+ * binding of this recommendation. It cannot establish work or settlement. */
+function selectionBinding(context: JsonObject, preview: boolean): string | undefined {
+  const receipt = jsonObject(context.heartbeat_receipt), interaction = jsonObject(context.interaction_contract);
+  const cli = jsonObject(interaction?.cli_channel);
+  const todo = jsonObject(context.selected_todo)?.todo_id, turn = receipt?.turn_instance_id;
+  const goal = context.goal_id, agent = jsonObject(context.agent_identity)?.agent_id;
+  if (context.ok !== true || context.should_run !== true ||
+      (context.effective_action !== EffectiveAction.NORMAL_RUN &&
+        context.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) ||
+      interaction?.schema_version !== "loopx_interaction_contract_v0" || !cli ||
+      receipt?.schema_version !== "heartbeat_quota_receipt_v0" || !observedReceiptStatus(receipt) ||
+      typeof todo !== "string" || !todo || todo !== todo.trim() || typeof turn !== "string" || !turn ||
+      typeof goal !== "string" || !goal || typeof agent !== "string" || !agent) return undefined;
+  const binding = settlementIdentityPayload({goal_id: goal, agent_id: agent, todo_id: todo, turn_instance_id: turn});
+  const plan = jsonObject(cli.settlement_plan);
+  if (preview) {
+    if (receipt.selection_required !== true || receipt.settlement_binding_owed !== true ||
+        receipt.settlement_identity != null || !hasUnboundActionSelection(cli) ||
+        cli.settlement_identity != null || cli.settlement_plan != null || cli.spend_allowed_now !== false ||
+        cli.spend_after_validation !== false || jsonObject(interaction.agent_channel)?.delivery_allowed !== false)
+      return undefined;
+  } else if (receipt.selection_required === true || receipt.settlement_binding_owed === true ||
+      cli.selection_required === true || !isDeepStrictEqual(receipt.settlement_identity, binding) ||
+      !isDeepStrictEqual(cli.settlement_identity ?? plan?.identity, binding) ||
+      (cli.settlement_plan != null && !isDeepStrictEqual(plan?.identity, binding))) return undefined;
+  return JSON.stringify(binding);
+}
+
+function selectionProof(binding: string, proof: string): string {
+  return createHash("sha256").update(JSON.stringify([binding, proof])).digest("hex");
+}
+
 /** Digests stay in the private observed-read journal, never repeated to the model.
  * The existing exact-source identity preserves non-JS numeric spellings. */
 export function contextReadSectionDigests(request: JsonObject, paths: Path[], exactBody?: ReusableExactBody): JsonObject {
@@ -551,6 +608,16 @@ export function contextReadSectionDigests(request: JsonObject, paths: Path[], ex
   const covered = new Map(paths.map(path => [pointer(path), {path, minimumBytes: MIN_REUSABLE_BODY_BYTES}]));
   for (const [address, field] of fields)
     if (paths.some(parent => pathStartsWith(field.path, parent))) covered.set(address, field);
+  if (jsonObject(context.heartbeat_receipt)?.selection_required === true) {
+    const binding = selectionBinding(context, true);
+    if (!binding) return {};
+    return Object.fromEntries([...fields].flatMap(([address, field]) => {
+      if (!field.previewEligible || !covered.has(address)) return [];
+      const value = at(context, field.path), body = identity(value, ["context", ...field.path]);
+      return Buffer.byteLength(body) >= field.minimumBytes
+        ? [[address, selectionProof(binding, observedSectionProof(body, value, field))]] : [];
+    }));
+  }
   const inherited = jsonObject(request.consumed_pointers), coverage = new Set(paths.map(pointer));
   // The IO owner authenticates the reader's native observation. Recheck each
   // inherited value against this exact source before combining it with the
@@ -598,12 +665,22 @@ export function contextReadSectionDigests(request: JsonObject, paths: Path[], ex
 function observedFirstRead(request: JsonObject, pointers: string[], deferredOutcomes: readonly string[],
     openingBudget: number | undefined, exactBody?: ReusableExactBody): JsonObject | undefined {
   const context = contextWithCliVisionAudit(requireJsonObject(request.context, "current first read"));
-  const seen = requireJsonObject(request.consumed_pointers, "observed sections");
+  const preview = jsonObject(jsonObject(request.native_projection)?.preview_sections);
+  const binding = preview && selectionBinding(context, false);
+  const seen = {...requireJsonObject(request.consumed_pointers ?? (preview && {}), "observed sections")};
   if (typeof jsonObject(context.selected_todo)?.todo_id !== "string") return undefined;
   const fields = new Map(reusableFirstReadFields(context, exactBody, request.include_vision_detail === true)
     .map(field => [pointer(field.path), field]));
   const parents = new Set([...fields.values()].flatMap(({path}) => path.map((_, i) => pointer(path.slice(0, i)))));
   const identity = contextSourceIdentity(request, request.source_number_tokens);
+  if (preview && binding) {
+    for (const [address, field] of fields) {
+      if (!field.previewEligible || typeof preview[address] !== "string") continue;
+      const value = at(context, field.path);
+      const proof = observedSectionProof(identity(value, ["context", ...field.path]), value, field);
+      if (selectionProof(binding, proof) === preview[address]) seen[address] = proof;
+    }
+  }
   const reused: JsonObject = {};
   const authoring = reusableVisionAuthoring(context);
   const authoringAddress = authoring && pointer(authoring.path);
@@ -779,6 +856,30 @@ function inlineReadSections(request: JsonObject, required: JsonObject, exactBody
   return contextReadSectionDigests(request, paths, exactBody);
 }
 
+// Automatic pre-binding can only return one allowed Todo ID. Open discovery,
+// bound work and replanning still need the ordinary planning horizon.
+function automaticChoiceAgent(payload: JsonObject, choiceIds: unknown[]): string | null {
+  return known(payload, ["ok", "goal_id", "planning_horizon", "action_portfolio", "latest_run_recommended_action",
+    "active_state_next_action", "agent_id", "turn_instance_id", "candidate_discovery_command", "automatic_todo_ids",
+    "incoming_delegations"]) && isGoalOutcomeIdentifier(payload.agent_id)
+    && choiceIds === payload.automatic_todo_ids && choiceIds.length > 0
+    && choiceIds.every(id => typeof id === "string" && id.trim() === id && id.length > 0)
+    ? payload.agent_id : null;
+}
+
+function peerHistory(row: JsonObject, agent: string): boolean {
+  if (!isGoalOutcomeIdentifier(row.id) || !isGoalOutcomeIdentifier(row.owner_agent_id)
+      || row.owner_agent_id === agent || row.declaration_owner_agent_id === agent || row.owner_registration_missing
+      || !Array.isArray(row.todo_ids) || !Array.isArray(row.work)) return false;
+  const links = new Set(row.todo_ids);
+  return links.size === row.todo_ids.length && row.work.length === links.size && row.work.every(value => {
+    const work = jsonObject(value);
+    return work && known(work, ["todo_id", "status", "wait_evidence_digest"])
+      && typeof work.status === "string" && links.delete(work.todo_id)
+      && (work.wait_evidence_digest === undefined || typeof work.wait_evidence_digest === "string");
+  });
+}
+
 /** Return paths instead of round-tripping the caller's JSON numeric values
  * through JS. The IO adapter performs only these typed-owner-selected edits. */
 export function progressiveContextPlan(request: JsonObject,
@@ -806,8 +907,17 @@ export function progressiveContextPlan(request: JsonObject,
     {path: ["autonomous_replan_obligation", "replan_context", "core_goal", "acceptance_contract"]},
   ];
   const selectedTodo = jsonObject(payload.selected_todo);
+  // Pre-binding selection keeps the entire allowed set hot, including eligible
+  // tasks outside the suggested rows. Ordinary bound Turns keep their own scope.
+  const suggestions = jsonObject(payload.action_portfolio)?.suggested_actions;
+  const choiceIds = !selectedTodo && typeof payload.turn_instance_id === "string"
+    ? Array.isArray(payload.automatic_todo_ids) ? payload.automatic_todo_ids
+      : Array.isArray(suggestions) ? suggestions.map(row => jsonObject(row)?.todo_id) : []
+    : [];
+  const choiceAgent = automaticChoiceAgent(payload, choiceIds);
   const relevantTodoIds = new Set<string>(
     [selectedTodo?.todo_id, selectedTodo?.unblocks_todo_id,
+      ...choiceIds,
       ...(Array.isArray(selectedTodo?.dependency_todo_ids) ? selectedTodo.dependency_todo_ids : []),
       ...(Array.isArray(selectedTodo?.successor_todo_ids) ? selectedTodo.successor_todo_ids : [])]
       .filter((id): id is string => typeof id === "string" && id.length > 0),
@@ -837,11 +947,8 @@ export function progressiveContextPlan(request: JsonObject,
     if (source?.source === "goal_acceptance" && content?.ok !== false && content?.read_complete !== false
         && (content?.status === undefined || content.status === "loaded")
         && (source.reason === undefined || typeof source.reason === "string" && source.reason.includes(FULL_OUTCOME_READ_GUIDANCE))) {
-      const outcomeCtx = jsonObject(content?.outcome_context);
-      const suggested = Array.isArray(outcomeCtx?.suggested_outcome_ids)
-        ? new Set(outcomeCtx.suggested_outcome_ids.filter((id): id is string => typeof id === "string" && id.length > 0))
-        : undefined;
-      carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"], suggestedIds: suggested});
+      carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"],
+        suggestedIds: capturedOutcomeSelection(payload, source)?.expanded});
     }
     const agenda = requiredManagerAgenda(value, agentRequiredReads);
     if (managerAgendaOpeningFields(agenda)) {
@@ -894,11 +1001,33 @@ export function progressiveContextPlan(request: JsonObject,
       && payload.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
     const deferLargeHistoricalOutcomes = !includeGoalAcceptanceDetail
       && !isReplanObligationCarrier
+      // Only the provider knows the transitive work and evidence relationships.
+      // A missing or incomplete map cannot narrow the required source.
+      && (carrier[0] !== "interaction_contract" || suggestedIds !== undefined)
       && declaration.outcomes.length > SCOPED_OUTCOME_THRESHOLD
       && declaration.projection_mode !== SCOPED_OUTCOME_PROJECTION_MODE;
+    const peers = new Map<string, unknown>();
+    const duplicates = new Set<string>();
+    if (choiceAgent) {
+      const seen = new Set<string>();
+      for (const value of declaration.outcomes) {
+        const id = jsonObject(value)?.id;
+        if (typeof id === "string") {
+          if (seen.has(id)) duplicates.add(id);
+          seen.add(id);
+        }
+      }
+    }
+    const indexChoiceDetail = (path: Path, summary: JsonObject) => {
+      deferred.push({path, ...(!peers.size ? {read_instruction:
+        "Read indexed peer outcomes and gaps via supporting_material_pointer before a choice depends on them. "} : {})});
+      instructions.push({path, value: {...summary, supporting_material_pointer: pointer(path)}});
+    };
     declaration.outcomes.forEach((value, i) => {
       const row = jsonObject(value);
-      if (!row || !known(row, ["id", "owner_agent_id", "declaration_owner_agent_id", "objective", "revision", "requirements", "todo_ids", "sources", "basis_digest", "work"])
+      if (!row || !known(row, ["id", "owner_agent_id", "declaration_owner_agent_id", "owner_registration_missing",
+            "objective", "revision", "requirements", "todo_ids", "sources", "basis_digest", "work"])
+          || (row.owner_registration_missing !== undefined && row.owner_registration_missing !== true)
           || (row.declaration_owner_agent_id !== undefined && !isGoalOutcomeIdentifier(row.declaration_owner_agent_id))
           || typeof row.id !== "string" || typeof row.objective !== "string" || !Array.isArray(row.requirements)
           || !Array.isArray(row.sources) || row.sources.some(value => {
@@ -923,21 +1052,46 @@ export function progressiveContextPlan(request: JsonObject,
       }
       const parent = [...path, "outcomes", i];
       const index_key = "supporting_material_pointer";
-      const isActiveOutcome = suggestedIds?.has(row.id) === true
-        || gapOutcomeIds.has(row.id)
-        || (Array.isArray(row.todo_ids) && row.todo_ids.some(id => typeof id === "string" && relevantTodoIds.has(id)));
-      if (deferLargeHistoricalOutcomes && !isActiveOutcome) {
-        if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
+      // An outcome without a verified work link may still constrain this
+      // task. Missing links do not establish that its criteria are historical.
+      const isActiveOutcome = !Array.isArray(row.todo_ids) || row.todo_ids.length === 0
+        || row.todo_ids.some(id => typeof id !== "string" || !id.trim() || relevantTodoIds.has(id))
+        || suggestedIds?.has(row.id) === true
+        || gapOutcomeIds.has(row.id);
+      const historical = deferLargeHistoricalOutcomes && !isActiveOutcome;
+      if (historical && choiceAgent && carrier[0] === "planning_horizon"
+          && !duplicates.has(row.id) && peerHistory(row, choiceAgent)) {
+        indexChoiceDetail(parent, compactOutcomeSummary(row));
+        peers.set(row.id, row.owner_agent_id);
+        return;
+      }
+      if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
+      if (historical) {
         if (row.requirements.length) {
           deferred.push({path: [...parent, "requirements"], parent, index_key});
           deferredHistoricalRequirements = true;
         }
         return;
       }
-      if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
       for (const j of reviews) for (const field of ["note", "evidence_refs"])
         deferred.push({path: [...parent, "requirements", j, "agent_review", field], parent, index_key});
     });
+    if (peers.size && Array.isArray(declaration.acceptance_gaps)) {
+      declaration.acceptance_gaps.forEach((value, i) => {
+        const gap = jsonObject(value);
+        if (!gap || gap.kind !== "goal_outcome_uncovered" || gap.source !== "goal_acceptance_contract"
+            || !isGoalOutcomeIdentifier(gap.outcome_id) || !isGoalOutcomeIdentifier(gap.agent_id)
+            || peers.get(gap.outcome_id) !== gap.agent_id
+            || !Array.isArray(gap.requirement_ids) || !gap.requirement_ids.every(id => typeof id === "string")
+            || ![gap.frontier_revision, gap.replan_trigger_summary, gap.acceptance_summary,
+              gap.resolution_hint].every(value => typeof value === "string")
+            || !Array.isArray(gap.vision_todo_ids) || gap.vision_todo_ids.length
+            || !known(gap, ["kind", "source", "agent_id", "outcome_id", "requirement_ids", "frontier_revision",
+              "replan_trigger_summary", "acceptance_summary", "vision_todo_ids", "resolution_hint"])) return;
+        indexChoiceDetail([...path, "acceptance_gaps", i],
+          {kind: gap.kind, agent_id: gap.agent_id, outcome_id: gap.outcome_id, summary_only: true});
+      });
+    }
   }
   const progressiveOutcomeGuidance = deferredHistoricalRequirements
     ? PROGRESSIVE_OUTCOME_READ_GUIDANCE.replace(
@@ -1001,6 +1155,77 @@ function retainReadyAuthoring(plan: JsonObject): JsonObject {
   return {...plan, deferred, instructions: (plan.instructions as JsonObject[]).filter(edit => !authoringEdit(edit))};
 }
 
+/** Plan the Inbox opening from this capture only. New requests, corrections,
+ * warnings, linked work and result text are needed even after compaction.
+ * A receipt for a prior read never establishes retained model context. */
+function managedInboxPlan(context: JsonObject, scope: JsonObject, identity: ReturnType<typeof contextSourceIdentity>): JsonObject {
+  const deferred: JsonObject[] = [], instructions: JsonObject[] = [];
+  const plan = {deferred, instructions};
+  const paged = Array.isArray(context.pages);
+  if (paged && !known(context, ["pages"]) || !paged && Object.hasOwn(context, "pages")) return plan;
+  const pages = paged ? context.pages as unknown[] : [context];
+  const complete = (page: JsonObject | null) => page?.ok === true && Array.isArray(page.items)
+    && page.context_details === undefined && page.contract_binding === undefined && page.schema_version === undefined
+    && [page, page.peer_returns, page.native_child_results].every(value => {
+      if (value === undefined) return true;
+      const section = jsonObject(value);
+      return section && !section.unavailable_count && section.scan_complete !== false && (!section.has_more || section.next_cursor);
+    });
+  if (!pages.every(page => complete(jsonObject(page)))) return plan;
+  const inspect = (value: unknown, parent: Path, peer: boolean, shared?: unknown) => {
+    const row = jsonObject(value), brief = jsonObject(row?.brief);
+    if (!row || typeof row.request_id !== "string" || !BARE_SHA256_PATTERN.test(row.request_id)
+        || brief?.schema_version !== "collaboration_brief_v0"
+        || !known(brief, ["schema_version", "purpose", "context", "constraints", "acceptance", "return_requirement", "inputs"])
+        || typeof brief.purpose !== "string" || !brief.purpose.trim() || typeof brief.context !== "string"
+        || !Array.isArray(brief.constraints) || !Array.isArray(brief.acceptance)
+        || !Array.isArray(brief.inputs) || typeof brief.return_requirement !== "string") return;
+    const hold = (path: Path) => deferred.push({parent, path: [...parent, ...path], index_key: "supporting_material_pointer"});
+    if (peer) {
+      if (!known(row, ["request_id", "agent_id", "text", "brief", "decision", "parent_request_id",
+        "remaining_work", "created_at", "result_key", "read_token"])
+          || typeof row.text !== "string" || !row.text.trim()
+          || row.read_token !== undefined && (typeof row.read_token !== "string" || !BARE_SHA256_PATTERN.test(row.read_token))) return;
+      // Keep the offered token with the original request. A prior token
+      // cannot be used to acknowledge a result from a different Turn.
+      hold(["brief"]);
+      if (row.read_token !== undefined) hold(["read_token"]);
+      instructions.push({path: [...parent, "purpose"], value: brief.purpose});
+    } else {
+      // The Markdown reader may factor identical guidance out of sibling rows.
+      // Never combine conflicting answers or use guidance from a different page.
+      if (shared !== undefined && row.receiver_followthrough !== undefined) return;
+      const follow = jsonObject(shared === undefined ? row.receiver_followthrough : shared);
+      if (!known(row, ["schema_version", "request_id", "goal_id", "agent_id", "message", "brief", "inbox_state",
+        "recorded_decision", "receiver_decision_recorded", "receiver_followthrough", "remaining_work", "instruction",
+        "next_action", "delivered_at", "latest_result_key", "parent_request_id", "followup_key", "inherited_context",
+        "input_readiness", "source_agent_id", "source_channel", "source_id", "source_kind"])
+          || row.schema_version !== "loopx_manager_context_entry_v1" || row.goal_id !== scope.goal_id
+          || row.agent_id !== scope.agent_id || typeof row.message !== "string"
+          || row.inbox_state !== "awaiting_conclusion" || row.receiver_decision_recorded !== true
+          || follow?.assessment_required !== false || follow.answer_owed !== true
+          || follow.recorded_decision !== row.recorded_decision
+          || !(row.recorded_decision === "adopt" && follow.step === "review_request_work"
+            || row.recorded_decision === "defer" && follow.step === "return_answer")) return;
+      hold(["message"]);
+      hold(["brief", "context"]);
+    }
+    // A change to a deferred field must be visible in the row's file delta.
+    const body = identity(brief, ["context", ...parent, "brief"]);
+    instructions.push({path: [...parent, "supporting_material_digest"],
+      value: observedSectionDigest(JSON.stringify([body, row.message]))});
+  };
+  pages.forEach((page, index) => {
+    const base: Path = paged ? ["pages", index] : [];
+    const current = page as JsonObject;
+    const follow = jsonObject(current.shared_item_guidance)?.receiver_followthrough;
+    (current.items as unknown[]).forEach((item, i) => inspect(item, [...base, "items", i], false, follow));
+    const peers = jsonObject(current.peer_returns)?.items;
+    if (Array.isArray(peers)) peers.forEach((item, i) => inspect(item, [...base, "peer_returns", "items", i], true));
+  });
+  return plan;
+}
+
 function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSourceValues, plan: JsonObject):
     {context: JsonObject; tokens: [Path, string][]; projected: boolean} {
   const original = requireJsonObject(request.context, "current projection");
@@ -1008,7 +1233,9 @@ function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSour
   const context = staged ?? original;
   const details = requireJsonObject(request.native_projection, "supporting material reference");
   const identity = contextSourceIdentity(request, request.source_number_tokens);
-  const edits = details.progressive_enabled === false ? {deferred: [], instructions: []} : plan;
+  const inbox = request.surface === "managed_inbox";
+  const edits = details.progressive_enabled === false ? {deferred: [], instructions: []}
+    : inbox ? managedInboxPlan(context, requireJsonObject(request.scope, "Inbox scope"), identity) : plan;
   const deferred = edits.deferred as JsonObject[], references = (edits.references ?? []) as JsonObject[];
   const instructions = edits.instructions as JsonObject[];
   const at = (root: unknown, path: Path): unknown => path.reduce<unknown>((row, key) =>
@@ -1081,18 +1308,24 @@ function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSour
       required.context_details = {path: details.path, sha256: details.sha256,
         ...(typeof details.command_template === "string" ? {command_template: details.command_template} : {}),
         source_path: details.path,
-        outcome_support_from_id: true,
+        ...(!inbox ? {outcome_support_from_id: true} : {}),
       unread_context_index: {
         source: {path: details.path, sha256: details.sha256},
         coverage_confirmed: false,
         read_before_dependent_work: true,
-        pointers: [...new Set(deferred.filter(edit => !hasRead(edit.path as Path)).map(edit => pointer(edit.path as Path)))],
+        pointers: inbox ? [...new Set(deferred.map(edit => pointer(edit.parent as Path)))]
+          : [...new Set(deferred.filter(edit => !hasRead(edit.path as Path)).map(edit => pointer(edit.path as Path)))],
         source_blocks: Array.isArray(sources) ? sources.flatMap((source, i) => {
           const path = [...sourcePath, i, "content"];
           return jsonObject(source)?.content !== undefined && !hasRead(path) ? [pointer(path)] : [];
         }) : [],
       },
-      instruction: deferred.map(edit => typeof edit.read_instruction === "string" ? edit.read_instruction : "").join("")
+      instruction: inbox ? "Rows with supporting_material_pointer are for triage only. Before assessing, working on, linking, "
+        + "replying to or consuming one, read its complete current row with context_details.command_template "
+        + "using that pointer. Follow selected pages through EOF and verify the source SHA-256. Repeat --select to batch. "
+        + "Apply shared_item_guidance from that page. Use only this Turn's peer read_token from its full row. "
+        + "A digest signals a content change, never a read. Missing facts block dependent actions."
+        : deferred.map(edit => typeof edit.read_instruction === "string" ? edit.read_instruction : "").join("")
         + COMPLETE_REQUIREMENTS_CLAUSE + historicalRequirements
         + "Source history, review reasoning and evidence references are supporting material. "
         + "Read them from this same immutable capture when a decision, verification or review depends on them. "
@@ -1191,7 +1424,8 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
   const prepare = (projection: JsonObject) => {
     const sourceValues: ProjectionSourceValues = new WeakMap();
     const required = requiredNativeContext(request, sourceValues, projection);
-    const observe = request.observe_first_read === true && !!jsonObject(required.context.selected_todo)?.todo_id;
+    const observe = (request.observe_first_read === true || !!jsonObject(options?.preview_sections))
+      && !!jsonObject(required.context.selected_todo)?.todo_id;
     const groups = observe || withReader
       ? initialContextReadGroups(required.context, decisionFields, openingBudget, request.include_vision_detail === true,
         contributionPaths)
@@ -1434,10 +1668,8 @@ function openQuestion(scope: NonNullable<ReturnType<typeof boundReplanReview>>) 
 export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || decision.normal_delivery_allowed !== true) return;
   const todoId = jsonObject(decision.selected_todo)?.todo_id;
-  const identityAgent = jsonObject(decision.agent_identity)?.agent_id;
-  const agentId = decision.agent_id ?? identityAgent;
-  if (typeof todoId !== "string" || typeof decision.goal_id !== "string" || typeof agentId !== "string" ||
-      (identityAgent !== undefined && identityAgent !== agentId)) return;
+  const agentId = capturedAgentId(decision);
+  if (typeof todoId !== "string" || typeof decision.goal_id !== "string" || agentId === null) return;
   const agent = jsonObject(jsonObject(decision.interaction_contract)?.agent_channel);
   const work = jsonObject(agent?.work_context);
   const question = jsonObject(work?.stride_meta_goal);
@@ -1449,9 +1681,20 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
     deferredCueIndex: passingProof ? cueIndex : -1, hasQuestion: !!question};
 }
 
+// A required periodic review can share an admitted work Turn with its selected Todo.
+function hasReplanReview(decision: JsonObject): boolean {
+  if (decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return true;
+  const packet = jsonObject(decision.replan_action_packet);
+  const obligation = jsonObject(decision.autonomous_replan_obligation);
+  return decision.ok === true && decision.should_run === true && normalWorkReadContext(decision)
+    && obligation?.required === true && packet?.schema_version === "replan_action_packet_v0"
+    && packet.decision === "replan_required" && typeof packet.obligation_id === "string"
+    && packet.obligation_id === obligation.obligation_id;
+}
+
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const scope = boundReplanReview(decision);
-  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return undefined;
+  if (!scope || !hasReplanReview(decision)) return undefined;
   const question = openQuestion(scope);
   if (!question || !Array.isArray(question.entry.evidence)) return undefined;
   const explore = jsonObject(scope.review.explore_basis);
@@ -1498,7 +1741,13 @@ export function scopedReplanYardstickComparison(decision: JsonObject) {
 }
 
 const MANAGER_AGENDA_FIELDS = ["count_unit", "incoming_count", "outgoing_count", "omitted_count",
-  "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"];
+  "incoming_attention", "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"];
+const INCOMING_ATTENTION_STEPS = new Set([
+  "assess_request", "recover_evidence", "reconcile_reservation", "return_answer", "review_request_work",
+]);
+const INCOMING_ATTENTION_ITEM_FIELDS = [
+  "request_id", "request_revision", "step", "decision", "source_agent_id", "agent_id", "goal_ref", "todo_ids",
+];
 
 function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredAgendaPointer?: string): JsonObject | undefined {
   const {content, ...read} = jsonObject(value) ?? {};
@@ -1519,6 +1768,8 @@ function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferre
 /** A pending Manager Inbox read already delivers these scoped request rows. */
 function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | undefined {
   if (!agenda) return undefined;
+  if (agenda.incoming_attention !== undefined && !managerIncomingAttention(agenda)
+      && !isDeepStrictEqual(agenda.incoming_attention, {count: 0, items: [], omitted_count: 0})) return undefined;
   if (agenda.return_attention !== undefined && !managerReturnAttention(agenda)
       && !isDeepStrictEqual(agenda.return_attention, {count: 0, items: [], omitted_count: 0})) return undefined;
   const {incoming_count: incoming, outgoing_count: outgoing, omitted_count: omitted, items} = agenda;
@@ -1537,6 +1788,63 @@ function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | 
     return [...fields, "omitted_count", "instruction"];
   }
   return undefined;
+}
+
+/** Keep only bounded unfinished incoming-request identities in the first page; full Inbox text stays on its owner read. */
+function managerIncomingAttention(agenda: JsonObject | undefined): JsonObject | undefined {
+  const attention = jsonObject(agenda?.incoming_attention);
+  if (!attention || !known(attention, ["count", "items", "omitted_count"])
+      || typeof attention.count !== "number" || !Number.isSafeInteger(attention.count) || attention.count <= 0
+      || typeof attention.omitted_count !== "number" || !Number.isSafeInteger(attention.omitted_count)
+      || attention.omitted_count < 0 || !Array.isArray(attention.items) || attention.items.length > 4
+      || attention.count !== attention.items.length + attention.omitted_count) return undefined;
+  for (const value of attention.items) {
+    const item = jsonObject(value);
+    if (!item || !known(item, INCOMING_ATTENTION_ITEM_FIELDS)
+        || typeof item.request_id !== "string" || !item.request_id
+        || typeof item.request_revision !== "number" || !Number.isSafeInteger(item.request_revision)
+        || item.request_revision < 1
+        || typeof item.step !== "string" || !INCOMING_ATTENTION_STEPS.has(item.step)
+        || (item.decision !== null && typeof item.decision !== "string")) {
+      return undefined;
+    }
+  }
+  return attention;
+}
+
+/** Use the same outstanding read as the Quota opening. A choice has no receipt or write authority. */
+export function selectionInbox(request: JsonObject): JsonObject {
+  const reads = request.required_reads, sources = request.sources;
+  if (!Array.isArray(reads) || !Array.isArray(sources) || typeof request.agent_id !== "string") return {};
+  const matching = sources.map(source => requiredManagerAgenda(source, reads)).filter(Boolean);
+  if (matching.length !== 1) return {};
+  const agenda = matching[0]!;
+  const attention = managerIncomingAttention(agenda);
+  if (!attention || !Array.isArray(attention.items) || !Array.isArray(agenda.items)) return {};
+  const items: JsonObject[] = [];
+  for (const raw of attention.items) {
+    const cue = jsonObject(raw)!;
+    if (cue.agent_id !== request.agent_id || typeof cue.request_id !== "string"
+        || !BARE_SHA256_PATTERN.test(cue.request_id)) continue;
+    const rows = agenda.items.map(jsonObject).filter(row =>
+      row?.direction === "incoming" && row.request_id === cue.request_id && row.agent_id === cue.agent_id);
+    const row = rows[0];
+    // Quota ranks attention separately from the visible first page. Keep
+    // the identity of omitted work without borrowing another brief.
+    const identity = {request_id: cue.request_id, request_revision: cue.request_revision, step: cue.step};
+    if (!row && typeof agenda.omitted_count === "number" && agenda.omitted_count > 0) {
+      items.push(identity);
+      continue;
+    }
+    if (!row || rows.length !== 1 || row.request_revision !== cue.request_revision || row.step !== cue.step
+        || row.decision !== cue.decision || !isDeepStrictEqual(row.goal_ref, cue.goal_ref)
+        || !isDeepStrictEqual(row.todo_ids, cue.todo_ids) || typeof row.purpose !== "string"
+        || [...row.purpose].length > 120) continue;
+    const ids = Array.isArray(cue.todo_ids)
+      ? cue.todo_ids.filter(id => typeof id === "string" && id.length <= 128).slice(0, 4) : [];
+    items.push({...identity, purpose: row.purpose, purpose_truncated: row.purpose_truncated === true, ...(ids.length ? {todo_ids: ids} : {})});
+  }
+  return items.length ? {incoming_delegations: {items, omitted_count: Number(attention.count) - items.length}} : {};
 }
 
 /** Keep only returned-result identities in the first page; full Inbox text stays on its owner read. */
@@ -1558,12 +1866,26 @@ function managerReturnAttention(agenda: JsonObject | undefined): JsonObject | un
   return attention;
 }
 
+function requiredReplanPacket(context: JsonObject): JsonObject | undefined {
+  const replan = jsonObject(context.replan_action_packet);
+  return hasReplanReview(context) && replan?.schema_version === "replan_action_packet_v0"
+    && replan.decision === "replan_required" && replan.settlement_only !== true ? replan : undefined;
+}
+
 function selectedTurnContextPaths(context: JsonObject): Path[] {
   if (context.schema_version !== COMPLETE_TURN_DECISION_VERSION || context.ok !== true ||
-      context.should_run !== true || !normalWorkReadContext(context) ||
-      !Array.isArray(context.turn_context_contributions) || !context.turn_context_contributions.length) return [];
-  const cli = jsonObject(jsonObject(context.interaction_contract)?.cli_channel);
-  const identity = jsonObject(jsonObject(cli?.settlement_plan)?.identity);
+      context.should_run !== true) return [];
+  const interaction = jsonObject(context.interaction_contract);
+  const guidance = jsonObject(interaction?.agent_context);
+  const normal = normalWorkReadContext(context);
+  const hasInputs = normal && Array.isArray(context.turn_context_contributions)
+    && context.turn_context_contributions.length > 0;
+  if (!guidance && !hasInputs) return [];
+  const cli = jsonObject(interaction?.cli_channel);
+  // Staging defers the writer but keeps its settlement identity beside the review.
+  const review = !normal && requiredReplanPacket(context) !== undefined && cli?.spend_allowed_now === false;
+  const identity = review && cli?.settlement_plan === undefined
+    ? jsonObject(cli?.settlement_identity) : jsonObject(jsonObject(cli?.settlement_plan)?.identity);
   const receipt = jsonObject(context.heartbeat_receipt);
   const selected = jsonObject(context.selected_todo);
   const prepared = jsonObject(cli?.execution_preparation);
@@ -1574,7 +1896,15 @@ function selectedTurnContextPaths(context: JsonObject): Path[] {
       identity.agent_id !== agentId || identity.goal_id !== context.goal_id ||
       typeof identity.todo_id !== "string" || identity.todo_id !== selected?.todo_id ||
       !isDeepStrictEqual(identity, receipt?.settlement_identity)) return [];
-  return quotaTurnContextInputPaths(context, agentId);
+  const paths = hasInputs ? quotaTurnContextInputPaths(context, agentId) : [];
+  // A required review can use planning guidance while ordinary delivery stays closed.
+  const scope = jsonObject(guidance?.scope);
+  if ((normal || review) && guidance?.schema_version === "loopx_agent_context_v0" && guidance.phase === "before_plan" &&
+      guidance.authority === "guidance_only" && guidance.target === "coordinator" && guidance.delivery === "projected" &&
+      scope && scope.goal_id === identity.goal_id && scope.agent_id === agentId && scope.todo_id === identity.todo_id) {
+    paths.push(["interaction_contract", "agent_context"]);
+  }
+  return paths;
 }
 
 function initialContextReadGroups(context: JsonObject, decisionFields: readonly string[], openingBudget?: number,
@@ -1601,10 +1931,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   include("peer_coordination_digest");
   // A staged replan has already replaced inline acceptance with a pinned
   // review reader. Deliver its first action and ordering without writeback.
-  const replan = object(context.replan_action_packet);
-  const replanRequired = context.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
-    && replan?.schema_version === "replan_action_packet_v0" && replan.decision === "replan_required"
-    && replan.settlement_only !== true;
+  const replan = requiredReplanPacket(context);
+  const replanRequired = replan !== undefined;
   const stagedReview = typeof replan?.review === "string" && replan.review.length > 0;
   const inlineReplan = replanRequired && !stagedReview && context.schema_version === "loopx_turn_envelope_v1";
   const inlineVision = inlineReplan
@@ -1622,7 +1950,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     if (inlineVision) {
       // An inline replan has no later writer read to supply these inputs.
       include("replan_action_packet", "writeback_contract");
-      for (const field of ["attachment", "required_fields", "minimal_example"])
+      for (const field of ["attachment", "compact_authoring"])
         include("replan_action_packet", "stride_control", field);
     }
     // The complete contract already carries the review facts: use its own
@@ -1689,11 +2017,12 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     const agenda = requiredManagerAgenda(source, requiredInboxReads, deferred?.has(path + "/items") ? path : undefined);
     return {source, index, agenda};
   }) : [];
-  const attentionSources = sourceRows.filter(({agenda}) => managerReturnAttention(agenda));
+  const attentionSources = sourceRows.filter(({agenda}) => Boolean(managerIncomingAttention(agenda) || managerReturnAttention(agenda)));
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);
   const workQuestion = object(object(channel?.work_context)?.stride_meta_goal);
   const measuredQuestion = object(workQuestion?.meta_goal)?.measurement_basis !== undefined;
+  include(...work, "caller_guidance");
   include(...work, "instruction");
   if (normalWork && workQuestion && !measuredQuestion) {
     include(...work, "stride_meta_goal");
@@ -1703,13 +2032,18 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     for (const field of admissionFields) include("interaction_contract", "cli_channel", field);
   }
   // A long Manager Inbox agenda stays behind its required read. Surface only
-  // the bounded returned-result identities before work so paging or context
-  // recovery cannot hide that the requester has a result to consume.
+  // bounded incoming and returned-result identities before work so paging or
+  // context recovery cannot hide pending requests or results waiting on this agent.
   const cueStart = pointers.length;
   if (attentionSources.length) {
     include(...requiredReadsPath);
-    for (const {index} of attentionSources) {
-      include(...work, "sources", index, "content", "unfinished_delegations", "return_attention");
+    for (const {index, agenda} of attentionSources) {
+      if (managerIncomingAttention(agenda)) {
+        include(...work, "sources", index, "content", "unfinished_delegations", "incoming_attention");
+      }
+      if (managerReturnAttention(agenda)) {
+        include(...work, "sources", index, "content", "unfinished_delegations", "return_attention");
+      }
     }
   }
   if (normalWork && measuredQuestion) include(...work, "stride_meta_goal");
@@ -1794,11 +2128,25 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include(...source, "content", "packs");
     }
     const sourceRow = object(_source), content = object(sourceRow?.content);
-    const requirements = object(object(content?.goal_acceptance_contract)?.outcome_requirements);
+    const contract = object(content?.goal_acceptance_contract);
+    const basis = [...source, "content", "goal_acceptance_contract"];
+    // The registered Goal text can predate an amendment. Its current objective
+    // and owner hold apply even when no outcome can be selected safely.
+    if (sourceRow?.source === "goal_acceptance" && contract) {
+      const goal = [...basis, "goal_objective"];
+      for (const field of ["objective", "revision", "digest"]) include(...goal, field);
+      const adoption = object(contract.goal_objective)?.peer_adoption;
+      const actor = capturedAgentId(context);
+      if (actor !== null && Array.isArray(adoption)) adoption.forEach((row, index) => {
+        if (object(row)?.agent_id === actor) include(...goal, "peer_adoption", index);
+      });
+      include(...basis, "acceptance_tree", "pending_owner_gate");
+    }
+    const requirements = object(contract?.outcome_requirements);
     const outcomes = requirements?.outcomes;
     // Use the same captured relationship basis as staged review.
-    const expanded = capturedSuggestedOutcomeIds(context, sourceRow ?? {}, requirements) ?? new Set<string>();
-    const requirementsPath = [...source, "content", "goal_acceptance_contract", "outcome_requirements"];
+    const expanded = capturedOutcomeSelection(context, sourceRow ?? {})?.expanded ?? new Set<string>();
+    const requirementsPath = [...basis, "outcome_requirements"];
     if (requirements?.projection_mode === SCOPED_OUTCOME_PROJECTION_MODE) {
       for (const field of [
         "schema_version", "revision", "outcome_revision", "current_lifetime",

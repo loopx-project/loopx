@@ -22,7 +22,9 @@ from ..control_plane.post_writeback_composition_retry import (
     collect_pending_composition_retry_projection,
 )
 from ..control_plane.status.agent_lane_projection import (
+    agent_lane_member_input,
     compact_agent_lane_status_payload_for_display,
+    project_agent_lane_members,
 )
 from ..control_plane.todos.contract import normalize_todo_claimed_by
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
@@ -277,148 +279,15 @@ def handle_status_command(
     return 0 if payload.get("ok") else 1
 
 
-def _compact_member_text(value: Any, *, limit: int = 180) -> str | None:
-    if isinstance(value, list):
-        compact = "; ".join(str(item).strip() for item in value if str(item).strip())
-    elif isinstance(value, str):
-        compact = value
-    else:
+def _compact_action_text(value: str | None, *, limit: int) -> str | None:
+    if not value:
         return None
-    compact = " ".join(compact.split())
+    compact = " ".join(value.split())
     if not compact or any(char in compact for char in "<>"):
         return None
     if len(compact) > limit:
         compact = compact[: limit - 1].rstrip() + "…"
     return compact
-
-
-def _agent_profile_for(coordination: dict[str, Any], agent_id: str) -> dict[str, Any]:
-    profiles = coordination.get("agent_profiles")
-    if not isinstance(profiles, dict):
-        return {}
-    profile = profiles.get(agent_id)
-    return profile if isinstance(profile, dict) else {}
-
-
-def _profile_scope_summary(profile: dict[str, Any]) -> str | None:
-    for key in (
-        "scope_summary",
-        "default_scope",
-        "scope",
-        "scope_summaries",
-        "default_scopes",
-        "scopes",
-    ):
-        summary = _compact_member_text(profile.get(key))
-        if summary:
-            return summary
-    return None
-
-
-def _current_claims_for_agent(item: dict[str, Any], *, agent_id: str) -> list[str]:
-    claims: list[str] = []
-    todo_sources: list[Any] = [item.get("agent_todos")]
-    project_asset = item.get("project_asset")
-    if isinstance(project_asset, dict):
-        todo_sources.append(project_asset.get("agent_todos"))
-    for todos in todo_sources:
-        if not isinstance(todos, dict):
-            continue
-        raw_items = todos.get("items") if isinstance(todos.get("items"), list) else []
-        if not raw_items and isinstance(todos.get("first_open_items"), list):
-            raw_items = todos.get("first_open_items") or []
-        for raw_item in raw_items:
-            if not isinstance(raw_item, dict) or raw_item.get("done"):
-                continue
-            if normalize_todo_claimed_by(raw_item.get("claimed_by")) != agent_id:
-                continue
-            todo_id = str(raw_item.get("todo_id") or "").strip()
-            if todo_id and todo_id not in claims:
-                claims.append(todo_id)
-    return claims
-
-
-def _selected_claim_for_agent(guard: dict[str, Any], *, agent_id: str) -> str | None:
-    next_action = guard.get("agent_lane_next_action")
-    if not isinstance(next_action, dict):
-        return None
-    todo_id = str(next_action.get("todo_id") or "").strip()
-    if not todo_id:
-        return None
-    lane_agent = normalize_todo_claimed_by(next_action.get("agent_id"))
-    if lane_agent and lane_agent != agent_id:
-        return None
-    if next_action.get("claim_required_before_work") is True:
-        return None
-    claimed_by = normalize_todo_claimed_by(next_action.get("claimed_by"))
-    selected_by = str(next_action.get("selected_by") or "").strip()
-    if claimed_by == agent_id or selected_by == "current_agent_claimed_todo":
-        return todo_id
-    return None
-
-
-def _current_claims_with_selected_lane(
-    item: dict[str, Any],
-    *,
-    guard: dict[str, Any],
-    agent_id: str,
-) -> list[str]:
-    claims = _current_claims_for_agent(item, agent_id=agent_id)
-    selected_claim = _selected_claim_for_agent(guard, agent_id=agent_id)
-    if not selected_claim:
-        return claims
-    claims = [claim for claim in claims if claim != selected_claim]
-    return [selected_claim, *claims]
-
-
-def _build_agent_member_projection(
-    item: dict[str, Any],
-    *,
-    guard: dict[str, Any],
-    agent_id: str,
-) -> dict[str, Any] | None:
-    identity = guard.get("agent_identity")
-    if not isinstance(identity, dict):
-        return None
-    coordination = (
-        item.get("coordination") if isinstance(item.get("coordination"), dict) else {}
-    )
-    profile = _agent_profile_for(coordination, agent_id)
-    role = _compact_member_text(profile.get("profile_role"), limit=80)
-    claims = _current_claims_with_selected_lane(item, guard=guard, agent_id=agent_id)
-    member: dict[str, Any] = {
-        "schema_version": "agent_member_v1",
-        "agent_id": agent_id,
-        "agent_model": "peer_v1",
-        "profile_source": "registry.coordination.agent_profiles"
-        if profile
-        else "quota.agent_identity",
-        "authority_source": "registry+quota_should_run+todo_projection",
-        "current_claims": claims[:10],
-        "current_claim_count": len(claims),
-        "lease_projection": {
-            "schema_version": "agent_lease_projection_v0",
-            "source": "todo.claimed_by",
-            "soft_claim_default": True,
-            "hard_lease_available": True,
-            "hard_lease_mode": "explicit_cli_opt_in",
-            "hard_lease_enforced_by_quota": False,
-        },
-    }
-    if role:
-        member["profile_role"] = role
-        member["profile_role_is_advisory"] = True
-    scope_summary = _profile_scope_summary(profile)
-    if scope_summary:
-        member["scope_summary"] = scope_summary
-    vision_requirement = _compact_member_text(
-        profile.get("vision_requirement"),
-        limit=16,
-    )
-    if vision_requirement:
-        member["vision_requirement"] = vision_requirement
-    member["handoff_assignment_status"] = "task_policy_selected"
-    return member
 
 
 def _agent_lane_text(next_action: dict[str, Any]) -> str | None:
@@ -665,6 +534,7 @@ def attach_agent_lane_next_actions(
     )
     current_agent_next_action: dict[str, Any] | None = None
     goals = registry_goal_by_id(payload)
+    member_inputs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -702,11 +572,8 @@ def attach_agent_lane_next_actions(
         if isinstance(next_action, dict) and next_action.get("next_action_basis"):
             item["next_action_basis"] = next_action["next_action_basis"]
         project_asset = item.get("project_asset")
-        agent_member = _build_agent_member_projection(
-            item,
-            guard=guard,
-            agent_id=safe_agent_id,
-        )
+        if isinstance(guard.get("agent_identity"), dict):
+            member_inputs.append((item, agent_lane_member_input(item, guard, safe_agent_id)))
         interaction_summary = _build_agent_interaction_summary(
             guard,
             agent_id=safe_agent_id,
@@ -729,7 +596,6 @@ def attach_agent_lane_next_actions(
                 "agent_scope_frontier": guard.get("agent_scope_frontier"),
                 "agent_lane_frontier_hint": guard.get("agent_lane_frontier_hint"),
                 "goal_frontier_projection": guard.get("goal_frontier_projection"),
-                "agent_member": agent_member,
                 "agent_interaction_summary": interaction_summary,
                 "agent_reward_memory": reward_memory_projection,
                 "bounded_research_frontier": guard.get("bounded_research_frontier"),
@@ -780,6 +646,12 @@ def attach_agent_lane_next_actions(
                 target["latest_run_recommended_action_source"] = (
                     "agent_lane_recommendation"
                 )
+    members = project_agent_lane_members([row for _, row in member_inputs], agent_id=safe_agent_id)
+    for (item, _), member in zip(member_inputs, members, strict=True):
+        _mirror_agent_status_projections(
+            item, item.get("project_asset"), projections={"agent_member": member},
+        )
+    projection_counts["agent_member"] = len(members)
     if any(projection_counts.values()):
         projection: dict[str, object] = {
             "schema_version": "agent_lane_next_action_projection_v0",
@@ -800,7 +672,7 @@ def attach_agent_lane_next_actions(
             "preserves_goal_next_action": True,
         }
         if isinstance(current_agent_next_action, dict):
-            current_action_text = _compact_member_text(
+            current_action_text = _compact_action_text(
                 _agent_lane_text(current_agent_next_action),
                 limit=240,
             )

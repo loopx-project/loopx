@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import atexit
-import errno
+import errno as errno
 import hashlib
 import json
 import math as math
@@ -30,6 +30,12 @@ from ..file_lock import (
     process_is_alive,
 )
 from .content_digest import BARE_SHA256_PATTERN
+from .runtime.child_reaper import (
+    linux_thread_group_is_zombie as _linux_thread_group_is_zombie,
+    reap_exited_runtime_child as _reap_exited_runtime_child,
+    reap_tracked_runtime_pid as _reap_tracked_runtime_pid,
+    track_spawned_runtime_pid as _track_spawned_runtime_pid,
+)
 from .runtime.effect_client_errors import (
     EffectRuntimeConflict as EffectRuntimeConflict,
     EffectRuntimeHostPermissionError as EffectRuntimeHostPermissionError,
@@ -64,6 +70,10 @@ from .runtime.node_probe import (
 from .runtime.private_permissions import (
     prepare_private_snapshot_file as _prepare_private_snapshot_file,
     protect_private_path, require_private_path,
+)
+from .runtime.process_priority import (
+    reset_child_idle_ioprio as _reset_child_idle_ioprio,
+    should_avoid_publishing_shared_runtime as _should_avoid_publishing_shared_runtime,
 )
 from .runtime.stdio_transport import EffectRuntimeStdio
 from .runtime.tcp_pool import (
@@ -436,9 +446,9 @@ def _hash_runtime_source_snapshot(
     digest.update(os.fsencode(os.path.normcase(root)))
     digest.update(b"\0")
     paths = (source_root / relative for relative, *_metadata in snapshot)
-    # A fresh CLI hashes these small package files; starting a pool costs more
-    # than sequential local reads. Keep every byte and the freshness recheck.
-    with closing(iter_binary_file_reads(paths, max_workers=1)) as reads:
+    # On macOS first opens dominate hashing a fresh release. Overlap only
+    # full reads, keeping snapshot order and the post-read freshness check.
+    with closing(iter_binary_file_reads(paths, max_workers=8 if sys.platform == "darwin" else 1)) as reads:
         for (relative, *_metadata), read in zip(snapshot, reads, strict=True):
             if read.error is not None:
                 raise read.error
@@ -564,6 +574,8 @@ def _uses_stdio_runtime() -> bool:
 
 
 def _pid_is_alive(value: object) -> bool:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        _reap_tracked_runtime_pid(value)
     if not process_is_alive(value):
         return False
     # Unreaped Linux zombies still satisfy kill(pid, 0), yet an all-zombie
@@ -581,51 +593,6 @@ def _recorded_pid_alive(value: object) -> bool | None:
         return _pid_is_alive(value)
     except OverflowError:
         return None
-
-
-def _reap_exited_runtime_child(info: Mapping[str, object] | None) -> bool:
-    """Let a dead directly spawned child fail the next non-signaling probe.
-
-    A stopped child can remain a zombie until its Python parent reaps it;
-    ``kill(pid, 0)`` still reports that zombie as present. Returns ``True``
-    only when POSIX ``waitpid`` confirms ``ECHILD`` (the target is not a child
-    of this process), and ``False`` otherwise.
-    """
-    if os.name == "nt" or not isinstance(info, Mapping):
-        return False
-    pid = info.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        return True
-    except OSError as exc:
-        return exc.errno == errno.ECHILD
-    return False
-
-
-def _linux_thread_group_is_zombie(pid: int) -> bool:
-    """Return True only when every Linux thread in ``pid`` has exited to ``Z``.
-
-    Detached runtimes spawned by short-lived CLI subprocesses reparent to
-    container PID 1 or a subreaper that may not reap orphans while running.
-    A zombie thread-group leader with any live worker thread returns False.
-    """
-    if sys.platform != "linux":
-        return False
-    task_dir = Path("/proc") / str(pid) / "task"
-    try:
-        tids = os.listdir(task_dir)
-        if not tids:
-            return False
-        for tid in tids:
-            stat_text = (task_dir / tid / "stat").read_text(encoding="utf-8")
-            if stat_text.rsplit(")", 1)[1].split()[0] != "Z":
-                return False
-        return set(os.listdir(task_dir)) <= set(tids)
-    except (OSError, IndexError, ValueError):
-        return False
 
 
 def _start_lock_holder_pid(path: Path) -> int | None:
@@ -796,6 +763,9 @@ def restart_effect_runtime(*, timeout: float = 5.0, wait_for_exit: bool = False)
     fingerprint = _runtime_fingerprint()
     info_path = _runtime_info_path(fingerprint)
     info = _runtime_info_for_request(info_path, fingerprint=fingerprint)
+    if info is None and _should_avoid_publishing_shared_runtime():
+        close_stale_cleanup_sweeps(runtime_dir=info_path.parent)
+        return _restart_stdio_runtime(timeout, fingerprint=fingerprint)
     return _stop_effect_runtime(info_path, info, timeout=timeout, wait_for_process_exit=wait_for_exit)
 
 
@@ -897,34 +867,33 @@ def _request_with_info(
         response_sink: Path | None = None
         if large_local_snapshot:
             if method not in LOCAL_SNAPSHOT_METHODS:
-                raise EffectRuntimeRejected(
-                    "local snapshot transport is unavailable for this method",
-                    diagnostic_code="invalid_request",
-                )
-            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-")))
-            protect_private_path(directory, directory=True)
-            response_sink = directory / "response.json"
-            _prepare_private_snapshot_file(response_sink)
-            request["response_sink"] = str(response_sink)
-            encoded = _encode_rpc_json(request) + b"\n"
-            if len(encoded) > MAX_REQUEST_BYTES:
-                params_bytes = _encode_rpc_json(dict(params))
-                if len(params_bytes) > MAX_LOCAL_SNAPSHOT_BYTES:
-                    raise EffectRuntimeRejected(
-                        "TypeScript Effect runtime local snapshot is oversized",
-                        diagnostic_code="request_too_large",
-                    )
-                params_path = directory / "params.json"
-                _prepare_private_snapshot_file(params_path, params_bytes)
-                request.pop("params")
-                request["params_ref"] = {
-                    "schema_version": "loopx_effect_runtime_snapshot_v0",
-                    "path": str(params_path),
-                    "byte_count": len(params_bytes),
-                    "sha256": hashlib.sha256(params_bytes).hexdigest(),
-                }
-                encoded = _encode_rpc_json(request) + b"\n"
-        else:
+                raise EffectRuntimeRejected("local snapshot transport is unavailable for this method",
+                                            diagnostic_code="invalid_request")
+            try:
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-")))
+            except OSError as exc:
+                # Fall back to bounded stdio only for a pure read, before dispatch.
+                unavailable = isinstance(exc, (FileNotFoundError, PermissionError)) or exc.errno == errno.EROFS
+                if pipe is None or method != "todo.read" or not unavailable:
+                    raise
+            else:
+                protect_private_path(directory, directory=True)
+                response_sink = directory / "response.json"
+                _prepare_private_snapshot_file(response_sink)
+                request["response_sink"] = str(response_sink)
+        encoded = _encode_rpc_json(request) + b"\n"
+        if response_sink is not None and len(encoded) > MAX_REQUEST_BYTES:
+            params_bytes = _encode_rpc_json(dict(params))
+            if len(params_bytes) > MAX_LOCAL_SNAPSHOT_BYTES:
+                raise EffectRuntimeRejected("TypeScript Effect runtime local snapshot is oversized",
+                                            diagnostic_code="request_too_large")
+            params_path = response_sink.with_name("params.json")
+            _prepare_private_snapshot_file(params_path, params_bytes)
+            request.pop("params")
+            request["params_ref"] = {
+                "schema_version": "loopx_effect_runtime_snapshot_v0", "path": str(params_path),
+                "byte_count": len(params_bytes), "sha256": hashlib.sha256(params_bytes).hexdigest(),
+            }
             encoded = _encode_rpc_json(request) + b"\n"
         if len(encoded) > MAX_REQUEST_BYTES:
             raise EffectRuntimeRejected(
@@ -1636,30 +1605,35 @@ def _start_runtime(*, fingerprint: str, info_path: Path) -> _RuntimeInfo:
                     "TypeScript Effect runtime process could not be launched",
                     diagnostic_code="runtime_launch_failed",
                 ) from exc
+            _reset_child_idle_ioprio(getattr(process, "pid", None))
             # Once the ready budget expires while the runtime still runs, give
             # it one more bounded window to publish a locator or computed diagnostic.
-            for budget, check_running in (
-                (STARTUP_READY_TIMEOUT_SECONDS, False),
-                (STARTUP_DIAGNOSTIC_GRACE_SECONDS, True),
-            ):
-                info = _await_startup_publication(
-                    process, startup_stderr, info_path=info_path, fingerprint=fingerprint,
-                    deadline=time.monotonic() + budget, check_running_diagnostic=check_running,
-                )
-                if info is not None:
-                    _cleanup_stale_runtime_descriptors(runtime_dir, exclude_path=info_path)
-                    return info
-            failure = _published_startup_failure(startup_stderr)
-            if failure is not None:
+            try:
+                for budget, check_running in (
+                    (STARTUP_READY_TIMEOUT_SECONDS, False),
+                    (STARTUP_DIAGNOSTIC_GRACE_SECONDS, True),
+                ):
+                    info = _await_startup_publication(
+                        process, startup_stderr, info_path=info_path, fingerprint=fingerprint,
+                        deadline=time.monotonic() + budget, check_running_diagnostic=check_running,
+                    )
+                    if info is not None:
+                        _cleanup_stale_runtime_descriptors(runtime_dir, exclude_path=info_path)
+                        return info
+                failure = _published_startup_failure(startup_stderr)
+                if failure is not None:
+                    if process.poll() is None:
+                        process.terminate()
+                    raise failure
                 if process.poll() is None:
                     process.terminate()
-                raise failure
-            if process.poll() is None:
-                process.terminate()
-            raise EffectRuntimeStartupError(
-                "TypeScript Effect runtime did not become ready before the startup deadline",
-                diagnostic_code="runtime_startup_timeout",
-            )
+                raise EffectRuntimeStartupError(
+                    "TypeScript Effect runtime did not become ready before the startup deadline",
+                    diagnostic_code="runtime_startup_timeout",
+                )
+            finally:
+                if getattr(process, "returncode", None) is None:
+                    _track_spawned_runtime_pid(process)
     finally:
         lock.unlink(missing_ok=True)
 
@@ -1688,18 +1662,12 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_stdio_runtime_after_fork)
 
 
-@atexit.register
-def _close_stdio_runtime_at_exit() -> None:
-    if _stdio_runtime is not None:
-        _stdio_runtime.pipe.close(wait_seconds=0.2)
-
-
 def _start_stdio_runtime(fingerprint: str) -> _StdioRuntime:
     token = secrets.token_urlsafe(32)
     try:
         pipe = EffectRuntimeStdio(
             _runtime_command(str(_control_plane_root() / "effect_runtime_stdio.ts"), fingerprint),
-            _runtime_environment(token),
+            {**_runtime_environment(token), "LOOPX_EFFECT_RUNTIME_TRANSPORT": "stdio"},
         )
     except PermissionError as exc:
         raise EffectRuntimeHostPermissionError() from exc
@@ -1783,10 +1751,12 @@ def _request_stdio_runtime(
         return response
 
 
-def _restart_stdio_runtime(timeout: float) -> dict[str, object]:
+def _restart_stdio_runtime(timeout: float, *, fingerprint: str | None = None) -> dict[str, object]:
     global _stdio_runtime
     with _stdio_runtime_access(timeout):
         runtime = _stdio_runtime
+        if fingerprint is not None and (runtime is None or runtime.fingerprint != fingerprint):
+            return _restart_result("not_running", stopped=False, identity=None, info_path=None, transport="stdio")
         _stdio_runtime = None
         was_running = runtime is not None and runtime.pipe.alive
         stopped = runtime is not None and runtime.pipe.close(
@@ -1835,9 +1805,16 @@ def effect_runtime_request(
                 if memoize_info and attempt == 0 and scope is not None:
                     info = cached_info = scope.runtime_info(cache_key)
                 if info is None:
-                    info = _runtime_info_for_request(info_path, fingerprint=fingerprint) or _start_runtime(
-                        fingerprint=fingerprint, info_path=info_path,
-                    )
+                    info = _runtime_info_for_request(info_path, fingerprint=fingerprint)
+                    if info is None:
+                        if _should_avoid_publishing_shared_runtime():
+                            return _request_stdio_runtime(
+                                fingerprint, request_id=request_id, method=method, params=params,
+                                timeout=timeout, large_local_snapshot=large_local_snapshot,
+                            )
+                        info = _start_runtime(
+                            fingerprint=fingerprint, info_path=info_path,
+                        )
                     if memoize_info and scope is not None and method != "runtime.shutdown":
                         scope.remember_runtime_info(cache_key, info)
             except PermissionError as exc:
@@ -1984,6 +1961,7 @@ def collect_effect_runtime_readiness(*, deep: bool = False) -> dict[str, object]
         _EffectReadinessHooks(
             probe_node=lambda: _probe_node(timeout=STARTUP_READY_TIMEOUT_SECONDS),
             uses_stdio=_uses_stdio_runtime,
+            avoid_shared_start=_should_avoid_publishing_shared_runtime,
             runtime_fingerprint=_runtime_fingerprint,
             stdio_identity=_stdio_identity_snapshot,
             stdio_alive=_stdio_alive_snapshot,

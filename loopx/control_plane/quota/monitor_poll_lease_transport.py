@@ -10,7 +10,7 @@ writeback transport, and read-only lease-proof transport.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
+from ..runtime.json_clone import clone_json_mapping
 import hashlib
 import json
 from pathlib import Path
@@ -90,10 +90,10 @@ def _monitor_poll_receipt_path(runtime_root: Path, goal_id: str, effect_id: str)
 
 def _index_digest(index_path: Path) -> str | None:
     try:
-        content = index_path.read_bytes()
+        with index_path.open("rb") as handle:
+            return f"sha256:{hashlib.file_digest(handle, 'sha256').hexdigest()}"
     except FileNotFoundError:
         return None
-    return f"sha256:{hashlib.sha256(content).hexdigest()}"
 
 
 def _find_monitor_poll_turn(
@@ -223,6 +223,7 @@ def resolve_due_monitor_candidate(
     goal_id: str,
     todo_id: str | None,
     target_key: str | None,
+    selection_identity: Payload | None = None,
 ) -> Payload:
     if registry_path is None or not (todo_id or target_key):
         return {}
@@ -263,6 +264,18 @@ def resolve_due_monitor_candidate(
         item = evaluated
     if not monitor_todo_is_due(item):
         return {}
+    if selection_identity is not None:
+        # Reuse the scheduler's scoped selection on the exact source record.
+        # A registry deadline alone cannot establish capability or eligibility.
+        from ..todos.quota_selection import project_quota_planning
+
+        selection = project_quota_planning(
+            {}, all_open_items=[item], source_open_count=1, agent_identity=selection_identity,
+            filter_user_gate_blocks_agent=False,
+            available_capabilities=selection_identity.get("runtime_available_capabilities"),
+        )
+        if not selection["lanes"]["monitor_due_items"]:
+            return {}
     return {
         "due": True,
         "todo_id": normalize_todo_id(item.get("todo_id")),
@@ -447,7 +460,7 @@ def _status_with_monitor_poll(
     goal_id: str,
     index_record: Payload,
 ) -> Payload:
-    after_status = deepcopy(_mapping(status_payload))
+    after_status = clone_json_mapping(_mapping(status_payload))
     run_history = _mapping(after_status.get("run_history"))
     for goal in _list_items(run_history.get("goals")):
         if isinstance(goal, dict) and str(goal.get("id") or "") == goal_id:
@@ -464,13 +477,13 @@ def _reload_status_after_monitor_writeback(
     status_reloader: Callable[[], PayloadView] | None,
 ) -> tuple[Payload, Payload | None]:
     if status_reloader is None:
-        return deepcopy(_mapping(status_payload)), None
+        return clone_json_mapping(_mapping(status_payload)), None
     try:
         reloaded = status_reloader()
         if not isinstance(reloaded, dict):
             raise TypeError("status reloader must return a dictionary")
     except Exception as exc:  # noqa: BLE001
-        return deepcopy(_mapping(status_payload)), {
+        return clone_json_mapping(_mapping(status_payload)), {
             "schema_version": "monitor_poll_status_reload_warning_v0",
             "reason": (
                 "monitor todo writeback persisted, but a fresh status "

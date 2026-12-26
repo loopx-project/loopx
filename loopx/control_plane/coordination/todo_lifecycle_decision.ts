@@ -28,6 +28,10 @@ export const COORDINATION_TERMINAL_FENCE_REQUEST_SCHEMA =
   "loopx_coordination_terminal_fence_request_v0";
 export const COORDINATION_TERMINAL_FENCE_RESULT_SCHEMA =
   "loopx_coordination_terminal_fence_result_v0";
+export const OWNER_CONFIRMED_TYPED_CHAT_AUTHORITY_REASON =
+  "owner-confirmed typed Chat action";
+export const OWNER_CONFIRMED_UNCLAIMED_OVERRIDE_MODE =
+  "owner_confirmed_unclaimed_override";
 import {HANDOFF_MODES, retiredHandoffModeRejection, type HandoffMode} from "./handoff_mode_policy.ts";
 const OUTCOMES = ["approve", "reject", "cancel"] as const;
 const AUTHORITY_ACTIONS = ["complete", "reassign", "supersede", "update"] as const;
@@ -348,6 +352,21 @@ function exactUserGateOverride(request: LifecycleDecisionRequest): boolean {
       scopeKey(scope) === scopeKey(todo.decision_scope!));
 }
 
+/** Authenticated Owner/Steward Chat actions may close or supersede an unclaimed,
+ * unleased Todo without borrowing a worker agent_id or bypassing an active lease. */
+function ownerConfirmedUnclaimedTerminalOverride(request: LifecycleDecisionRequest): boolean {
+  const { todo, lease } = request;
+  const activeLease = lease !== null && lease.present && lease.active;
+  const explicitFence = request.lease_idempotency_key !== null ||
+    request.lease_expected_version !== null;
+  return (request.command === "complete" || request.command === "supersede") &&
+    request.actor_agent_id === null &&
+    request.authority_reason === OWNER_CONFIRMED_TYPED_CHAT_AUTHORITY_REASON &&
+    todo.claimed_by === null &&
+    !activeLease &&
+    !explicitFence;
+}
+
 function result(
   outcome: CoordinationTodoTerminalDecisionResult["outcome"],
   code: string,
@@ -402,6 +421,9 @@ function authority(request: LifecycleDecisionRequest):
     if (exactUserGateOverride(request)) {
       return { mode: "exact_user_gate_decision_scope_override", ownershipGate: "not_required" };
     }
+    if (ownerConfirmedUnclaimedTerminalOverride(request)) {
+      return { mode: OWNER_CONFIRMED_UNCLAIMED_OVERRIDE_MODE, ownershipGate: "not_required" };
+    }
     if (todo.claimed_by !== null || todo.bound_agent !== null ||
         todo.blocks_agent !== null || todo.excluded_agents.length > 0) {
       // Actorless compatibility is limited to genuinely unowned Todo records;
@@ -412,6 +434,9 @@ function authority(request: LifecycleDecisionRequest):
   }
   if (exactUserGateOverride(request)) {
     return { mode: "exact_user_gate_decision_scope_override", ownershipGate: "not_required" };
+  }
+  if (ownerConfirmedUnclaimedTerminalOverride(request)) {
+    return { mode: OWNER_CONFIRMED_UNCLAIMED_OVERRIDE_MODE, ownershipGate: "not_required" };
   }
   const rejection = registeredTodoMutationRejection(todo, actor, registered);
   if (rejection !== null && rejection !== "claim_owner_mismatch") return result("rejected", rejection);
@@ -451,6 +476,32 @@ function ownerEligible(request: FenceRequest, owner: string | null): boolean {
   return request.todo.status === "open" && ownerIdentityEligible(request, owner);
 }
 
+/** Strictly identifies an unscoped zero-agent hard-lease Todo with no peer set
+ * capable of acquiring a lease and no retained execution lineage. */
+export function isUnscopedZeroAgentUnleasedTodo(input: {
+  readonly registered_agents: readonly string[];
+  readonly actor_agent_id: string | null;
+  readonly todo: {
+    readonly claimed_by?: unknown;
+    readonly bound_agent?: unknown;
+    readonly blocks_agent?: unknown;
+    readonly excluded_agents?: unknown;
+  };
+  readonly has_lease: boolean;
+  readonly has_explicit_fence: boolean;
+}): boolean {
+  return (
+    input.registered_agents.length === 0 &&
+    input.actor_agent_id === null &&
+    !input.has_lease &&
+    !input.has_explicit_fence &&
+    input.todo.claimed_by == null &&
+    input.todo.bound_agent == null &&
+    input.todo.blocks_agent == null &&
+    (!Array.isArray(input.todo.excluded_agents) || input.todo.excluded_agents.length === 0)
+  );
+}
+
 function terminalFence(
   request: FenceRequest,
   authorityMode: string | null,
@@ -487,6 +538,16 @@ function terminalFence(
   // transition. Multi-agent hard-lease goals keep their attributed-actor
   // gate contract, registered actors keep the ordinary lease requirement, and
   // an active holder or an explicitly supplied fence is never bypassed.
+  if (authorityMode === OWNER_CONFIRMED_UNCLAIMED_OVERRIDE_MODE &&
+      request.actor_agent_id === null &&
+      request.todo.claimed_by === null &&
+      !timeActive && !explicitFence) {
+    return result("apply", "terminal_fence_not_required", {
+      authority_mode: authorityMode, lease_fence: "not_required",
+      next_lease: lease?.present && lease.status !== "released"
+        ? {...lease, active: false, status: "released"} : null,
+    });
+  }
   if (request.registered_agents.length <= 1 && request.command === "complete" &&
       authorityMode === "exact_user_gate_decision_scope_override" &&
       request.todo.role === "user" && request.todo.task_class === "user_gate" &&
@@ -495,6 +556,25 @@ function terminalFence(
       authority_mode: authorityMode, lease_fence: "not_required",
       next_lease: lease?.present && lease.status !== "released"
         ? {...lease, active: false, status: "released"} : null,
+    });
+  }
+  // A freshly bootstrapped Goal with zero registered agents has no peer
+  // identity capable of acquiring or holding a task lease. When handoff_mode
+  // defaults to hard_lease, genuinely unowned, unleased actorless lifecycle
+  // edits proceed through the provider CAS without fabricating a lease. Never
+  // bypass a registered agent set, a retained lease, or an explicit fence.
+  if (request.handoff_mode === "hard_lease" && !delegated &&
+      isUnscopedZeroAgentUnleasedTodo({
+        registered_agents: request.registered_agents,
+        actor_agent_id: request.actor_agent_id,
+        todo: request.todo,
+        has_lease: lease !== null && lease.present,
+        has_explicit_fence: explicitFence,
+      })) {
+    return result("apply", "terminal_fence_not_required", {
+      authority_mode: authorityMode,
+      lease_fence: "not_required",
+      next_lease: null,
     });
   }
   // Deferred work cannot acquire a lease. Superseding a retired wait is a

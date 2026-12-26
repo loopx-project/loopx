@@ -13,7 +13,7 @@ import pytest
 
 import test_chat_ordinary_project as ordinary_fixtures
 from test_collaboration_goal_instance import _create_source_registry, _brief, INSTANCE_A
-from canonical_authority_fixture import isolate_sqlite_runtime, initialize_canonical_source_fixture
+from canonical_authority_fixture import initialize_canonical_source_fixture, managed_module_sqlite_runtime
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings, OriginalConversationRequests
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 from loopx.control_plane.collaboration.peers import request as peer_request, read_inbox, consume_return
@@ -21,9 +21,15 @@ from loopx.control_plane.collaboration.peers import request as peer_request, rea
 ordinary = ordinary_fixtures.ordinary
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "original-conversation-peer-runtime"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def project_peer(ordinary, tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def project_peer(ordinary, tmp_path, request):
     store, runtime, contexts, http, capture, fake, workspace = ordinary
     source = tmp_path / "registered-source"
     registry = _create_source_registry(source)
@@ -84,7 +90,7 @@ def requester_agenda(f, agent="builder"):
 
 
 def test_original_conversation_cli_keeps_the_source_goal_instance(project_peer, tmp_path):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     f = project_peer
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
@@ -377,7 +383,7 @@ def test_saved_model_output_recovers_a_lost_return_without_reexecution(project_p
 
 
 def test_completed_request_correction_survives_queue_loss_restart_and_retry(project_peer, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.control_plane.collaboration import inbox
     from loopx.control_plane.collaboration.inbox import _root, result_paths
     f = project_peer
@@ -573,7 +579,7 @@ def test_loopback_http_requires_exact_runtime_and_explicit_source_selection(proj
 
 
 def test_existing_thread_resumes_without_new_tools_or_goal_mode(project_peer):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     f = project_peer
     sid = f["session"]["session_id"]
     human, _ = f["runtime"].enqueue_turn(session_id=sid, client_turn_id="prior-human", message="A prior human question",

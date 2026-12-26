@@ -14,7 +14,7 @@ from loopx.capabilities.machine_configuration.builtins import build_builtin_mach
 from loopx.capabilities.configuration_ui import build_capability_configuration_catalog
 from loopx.capabilities.machine_configuration.goal_storage import normalize_goal_storage_defaults
 from loopx.control_plane.effect_runtime import restart_effect_runtime
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, run_json_cli_inprocess
 
 
 @pytest.fixture
@@ -34,10 +34,16 @@ def environment(tmp_path, monkeypatch):
         }
         config.write_text(json.dumps({"schema_version": "loopx_machine_configuration_v0", "namespaces": {
             "goal_storage": defaults}}))
-    def bootstrap(goal="first", *extra, expected_code=0):
-        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--registry", str(project / ".loopx/registry.json"),
-            "--runtime-root", str(runtime), "--format", "json", "bootstrap", "--project", str(project), "--goal-id", goal,
-            "--objective", "Validate a new project", "--no-global-sync", *extra], capture_output=True, text=True, timeout=60)
+    def bootstrap(goal="first", *extra, expected_code=0, in_process=False):
+        registry = project / ".loopx/registry.json"
+        command = ["bootstrap", "--project", str(project), "--goal-id", goal,
+                   "--objective", "Validate a new project", "--no-global-sync", *extra]
+        if in_process:
+            code, payload = run_json_cli_inprocess(*command, registry_path=registry, runtime_root=runtime)
+            assert code == expected_code, payload
+            return payload
+        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+            "--runtime-root", str(runtime), "--format", "json", *command], capture_output=True, text=True, timeout=60)
         assert result.returncode == expected_code, result.stdout + result.stderr
         return json.loads(result.stdout)
     def marker(goal="first"):
@@ -229,9 +235,9 @@ def test_completed_canonical_creation_ignores_stale_v0_target(environment):
 
 @pytest.fixture
 def app(environment):
-    from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
+    from loopx.chat.actions import ChatActionService
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     _, bootstrap, _, project, runtime = environment
     bootstrap("workspace")
@@ -268,7 +274,7 @@ def app(environment):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("context_goal", [None, "workspace"])
 def test_app_creation_recovers_post_commit_host_failure(environment, app, monkeypatch, provider, context_goal):
-    from loopx.chat_actions import ChatActionService
+    from loopx.chat.actions import ChatActionService
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
     configure, _, _, project, runtime = environment
@@ -313,7 +319,7 @@ def test_app_creation_recovers_post_commit_host_failure(environment, app, monkey
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_app_creation_recovers_todo_commit_before_response(environment, app, monkeypatch, provider):
-    import loopx.chat_actions as actions
+    import loopx.chat.actions as actions
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
     configure, _, _, project, runtime = environment
@@ -351,8 +357,8 @@ def test_app_creation_recovers_todo_commit_before_response(environment, app, mon
 @pytest.mark.parametrize("fault", ["session", "turn", "checkpoint"])
 def test_app_creation_reuses_real_session_turn_after_response_loss(environment, app, monkeypatch, fault):
     import runpy
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 
     _, _, _, project, runtime_root = environment
@@ -429,8 +435,8 @@ def test_original_creation_waits_for_its_host_before_first_turn(environment, app
     This is transport characterization, not actual model qualification.
     """
     import runpy
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
@@ -521,7 +527,7 @@ def test_original_creation_waits_for_its_host_before_first_turn(environment, app
                 pending = current
                 # Packaged App session readback resumes this same Session before
                 # the user retries creation. It must not settle unstarted work.
-                from loopx.chat_agent import CodexChatAgentError
+                from loopx.chat.agent import CodexChatAgentError
                 with pytest.raises(CodexChatAgentError, match="could not be restored"):
                     controller.resume_session(session_id=session_id, work_dir=project, objective=preview["proposal"]["normalized_parameters"]["objective"])
                 assert chat.turn_for_client(session_id, client_turn_id) == pending
@@ -661,7 +667,7 @@ def test_app_creation_retries_storage_before_reporting_success(environment, app,
     assert code == 201, preview
     proposal_id = preview["proposal"]["proposal_id"]
     apply_path = f"/api/actions/{proposal_id}/apply"
-    with patch("loopx.chat_actions.add_goal_todo", wraps=add_goal_todo) as add:
+    with patch("loopx.chat.actions.add_goal_todo", wraps=add_goal_todo) as add:
         for _ in range(2):
             code, failure = request(apply_path, {})
             assert code == 424, failure
@@ -718,7 +724,7 @@ def test_canonical_creation_force_rebuild_is_rejected_without_changing_todos(env
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("collision", ["other_workspace", "same_workspace", "during_bootstrap"])
 def test_app_creation_cannot_adopt_a_competing_goal(environment, app, monkeypatch, provider, collision):
-    from loopx import chat_actions
+    from loopx.chat import actions as chat_actions
 
     configure, bootstrap, marker, project, _ = environment
     store, request, service = app
@@ -762,7 +768,7 @@ def test_app_creation_cannot_adopt_a_competing_goal(environment, app, monkeypatc
     else:
         create_competitor()
 
-    with patch("loopx.chat_actions.initialize_goal_storage_target", wraps=chat_actions.initialize_goal_storage_target) as initialize, patch("loopx.chat_actions.add_goal_todo", wraps=chat_actions.add_goal_todo) as add:
+    with patch("loopx.chat.actions.initialize_goal_storage_target", wraps=chat_actions.initialize_goal_storage_target) as initialize, patch("loopx.chat.actions.add_goal_todo", wraps=chat_actions.add_goal_todo) as add:
         code, rejected = request(f"/api/actions/{proposal_id}/apply", {})
         assert code == 409, rejected
         assert rejected["proposal"]["gate"]["kind"] == "goal_id_conflict"

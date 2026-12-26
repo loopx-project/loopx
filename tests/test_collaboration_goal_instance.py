@@ -27,7 +27,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     report,
 )
 from loopx.capabilities.manager_context.tracking import query
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.collaboration_mcp import register_collaboration_tools
 from loopx.control_plane.collaboration.peers import read_inbox, request
 from loopx.control_plane.goals.source_session_registry_state import guard_path
@@ -116,7 +116,7 @@ def _create_source_registry(root: Path) -> Path:
 def _http_snapshot(root, registry, session_id):
     import http.client
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
@@ -635,17 +635,23 @@ def test_historical_request_does_not_borrow_work_from_recreated_goal(tmp_path, m
     from loopx.control_plane.collaboration import links
 
     registry = _create_source_registry(tmp_path)
+    with source_session_registry_transaction(registry, operation="test_bind_runtime") as transaction:
+        payload = transaction.payload_copy()
+        payload["common_runtime_root"] = str(tmp_path)
+        transaction.commit(payload)
     _, _, receipt = _manager_request(tmp_path, registry)
     reads = []
 
     def current_work(**kwargs):
-        reads.append(kwargs["goal_id"])
-        return {"ok": True, "todos": [{"todo_id": "todo_reused_work",
-            "claimed_by": "builder", "status": "done", "text": "Work from the new Goal"}]}
+        reads.append(kwargs["goal_ref"])
+        return {"todos": [{"todo_id": "todo_reused_work", "claimed_by": "builder",
+                           "status": "done", "text": "Work for the current Goal"}]}
 
-    monkeypatch.setattr(links, "list_goal_todos", current_work)
+    monkeypatch.setattr("loopx.control_plane.coordination.local_authority.read_canonical_todos_if_promoted",
+                        current_work)
     links.link(tmp_path, registry, "delivery", "builder", receipt["request_id"],
                ["todo_reused_work"], [])
+    assert reads == [receipt["goal_ref"]]
     _recreate(registry)
     reads.clear()
     row = query(tmp_path, registry, goal_ids=["delivery"], owner_scope=True,
@@ -1677,7 +1683,7 @@ def test_return_retry_clock_keeps_the_original_chat(tmp_path, monkeypatch, exact
     recover = """from datetime import datetime
 from pathlib import Path
 import sys
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context.roundtrip import drain
 root = Path(sys.argv[1])
 print(drain(root, Path(sys.argv[2]), ChatSessionStore(root), None,

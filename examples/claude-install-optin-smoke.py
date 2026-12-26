@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = REPO_ROOT / "scripts" / "install-local.sh"
-INSTALLER = REPO_ROOT / "loopx" / "claude_goal_mode" / "scripts" / "install.py"
+INSTALLER = REPO_ROOT / "loopx" / "hosts" / "claude_goal_mode" / "scripts" / "install.py"
 
 
 def _run(cmd, **kw):
@@ -85,8 +85,10 @@ def main() -> int:
                 **_isolated_host_env(home),
                 "LOOPX_BIN_DIR": str(bin_dir),
                 "LOOPX_SHELL_PROFILE": str(home / ".zshrc"),
+                "LOOPX_INSTALL_DESKTOP_APP": "0",
                 "LOOPX_INSTALL_CANARY": "0",
                 "LOOPX_INSTALL_SKILL": "0",
+                "LOOPX_INSTALL_WORKBENCH": "0",
                 "LOOPX_PROMOTE_DEFAULT": "1",
                 "LOOPX_PYTHON": sys.executable,
             }

@@ -49,7 +49,7 @@ def test_same_report_validator_command_tolerates_only_python_executable_drift():
 def test_pump_tolerates_report_validator_python_upgrade_and_still_rejects_target_drift(
     steward, tmp_path, monkeypatch, caplog,
 ):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
     store, runtime, *_ = steward
@@ -106,7 +106,7 @@ def test_pump_tolerates_report_validator_python_upgrade_and_still_rejects_target
 def test_owner_cancel_retires_mid_turn_failed_report_without_editorial_response_and_advances(
     steward, tmp_path, monkeypatch, provider,
 ):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
 
@@ -413,8 +413,8 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.manager import steward_machine_defaults
 
     sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, "sqlite")
     store, runtime, _, transport, binding, capture, _ = steward
@@ -597,8 +597,8 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
         assert turns_seen[1]["isolated_cascade"] is True
         assert turns_seen[0]["raw_prompt"] is True
         assert turns_seen[1]["raw_prompt"] is True
-        assert turns_seen[0]["idle_timeout_sec"] == 300.0
-        assert turns_seen[1]["idle_timeout_sec"] == 300.0
+        assert turns_seen[0]["idle_timeout_sec"] is None
+        assert turns_seen[1]["idle_timeout_sec"] is None
         assert capture.read_bytes() == before_codex
         assert transport.steward_reports.reconcile() == 1
         assert reports.health(owner)["publication_verified"]
@@ -627,7 +627,7 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
 
     point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=3)
     clock = {"now": point}
@@ -834,7 +834,7 @@ def test_steward_antigravity_exhausted_timeout_recovery_advances_at_next_boundar
     from test_native_steward_reports import fake_report_model
     from loopx.capabilities.native_chat.report_failure_proof import REPORT_FAILURE_PROOF
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     calls: list[dict[str, object]] = []
     ls_holder: dict[str, dict] = {}
@@ -933,7 +933,7 @@ def test_steward_antigravity_initial_failure_keeps_next_boundary_and_advances_af
     from test_native_steward_private import finish
     from test_native_steward_reports import fake_report_model
     from loopx.capabilities.native_chat.report_failure_proof import REPORT_FAILURE_PROOF
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     calls = 0
     ls_holder: dict[str, dict] = {}
@@ -1009,7 +1009,7 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
         CONTRADICTED_REPORT_FAILURES,
         REPORT_FAILURE_PROOF,
     )
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     ls_holder: dict[str, dict] = {}
 
@@ -1357,7 +1357,9 @@ def test_governance_turn_prompt_authority_compacts_without_mutating_and_keeps_re
     gov_prompt = seen_prompts[1]
     assert "Original conversation evidence (data):" not in gov_prompt
     assert "Steward governance replan context (data):" in gov_prompt
-    assert "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts are already provided" in gov_prompt
+    assert "progress_observation_json" in gov_prompt
+    assert "progress_result_class" not in gov_prompt
+    assert "All review, writeback" not in gov_prompt
     gov_turn_req = json.JSONDecoder().raw_decode(gov_prompt.split("Turn request:", 1)[1].lstrip())[0]
     assert gov_turn_req.get("detail_ref", {}).get("replan_action_packet")
     gov_task_ctx = gov_turn_req.get("task_context") or {}
@@ -1866,6 +1868,7 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
         "todo_id": "todo_followup_1",
         "status": "open",
         "task_class": "advancement_task",
+        "claimed_by": actor["agent_id"], "unblocks_todo_id": monitor_todo["todo_id"],
         "target_key": "steward-monitor-followup:todo_mon_1",
         "updated_at": "2026-12-08T10:45:43Z",
         "note": "",
@@ -2267,6 +2270,11 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             "scheduler": {"acknowledged": True},
         },
     )
+    assert resolve_advancement_turn_id(failed_zero_store, actor, todo, now=after_cooldown) == base + ".precommit-retry"
+    assert resolve_advancement_turn_id(
+        failed_zero_store, actor, todo, now=after_cooldown,
+        controller=SimpleNamespace(coordination_runtime_root=committed_root),
+    ) is None
     assert is_exhausted_zero_write_followup_todo(
         FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
     ) is False
@@ -2549,7 +2557,7 @@ def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separa
     )
     from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
     from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.effect_program import SettlementIdentity
 
     goal_id = "steward-agent-splitroute0000000000000000"
@@ -2608,6 +2616,7 @@ def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separa
         "todo_id": "todo_followup_split_1",
         "status": "open",
         "task_class": "advancement_task",
+        "claimed_by": actor["agent_id"], "unblocks_todo_id": monitor_todo["todo_id"],
         "target_key": "steward-monitor-followup:todo_mon_split_1",
         "updated_at": "2026-12-08T10:45:43Z",
         "note": "",

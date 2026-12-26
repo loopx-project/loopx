@@ -225,6 +225,15 @@ def test_powershell_model_reads_the_literal_original_capture(complete_host_reque
     assert wire == before
 
 
+def _assert_settlement_boundary(instructions, host):
+    owner = "the adapter" if host == "codex" else "the outer Turn executor"
+    assert "Do not write LoopX state" not in instructions
+    assert "aligned with loopx quota mode" in instructions
+    assert f"Leave the selected Todo's commit to {owner}." in instructions
+    assert ("Do not run todo complete for that Todo or refresh-state, "
+            "quota spend-slot or scheduler ack/fail for this Turn.") in instructions
+
+
 @pytest.mark.parametrize("host", ["codex", "structured"])
 @pytest.mark.parametrize("declared_audit", [True, False])
 def test_open_goal_acceptance_judgment_keeps_its_read_audit(
@@ -270,8 +279,7 @@ def test_open_goal_acceptance_judgment_keeps_its_read_audit(
         assert "evidence requirements" in instructions and "vision_gap_judge" in instructions
     else:
         assert "vision_continuation_audit" not in instructions
-    assert "Do not write LoopX state" in instructions
-    assert "owns those effects" in instructions
+    _assert_settlement_boundary(instructions, host)
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
     assert_host_capture_readback(model_input["detail_ref"], wire["detail_ref"])
@@ -295,8 +303,7 @@ def test_complete_host_keeps_notification_and_execution_boundaries(
                   "execution_policy", "task_orchestration_contract"):
         assert field in instructions
     assert "alternatives and capability intents do not override admission or scope" in instructions
-    assert "Do not write LoopX state" in instructions
-    assert "owns those effects" in instructions
+    _assert_settlement_boundary(instructions, host)
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
     assert_host_capture_readback(model_input["detail_ref"], wire["detail_ref"])
@@ -587,3 +594,45 @@ def test_complete_wire_keeps_original_numbers_through_capture_and_readback(compl
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     assert encode(restored["observations"]) == encode(source["observations"])
     assert encode(complete_host_input(wire)) == encode(wire)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_offloaded_acceptance_selects_basis_and_linked_rows(complete_host_request, tmp_path, linked):
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
+    from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+
+    if not private_capture_supported():
+        pytest.skip("private byte-bound readers are unavailable")
+    legacy, original = complete_host_request
+    source = deepcopy({k: v for k, v in original.items() if k not in {"schema_version", "contract_binding"}})
+    sources = source["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+    rows = [{"id": "other", "objective": "Large unrelated history." * 5000},
+            {"id": "linked", "requirements": [{"description": "Require direct approval."}]}]
+    sources.append({"source": "goal_acceptance", "ordering": "before_work", "reason": "Check constraints.",
+        "content": {"status": "loaded", "provider_revision": "current", "decision_read_from_provider": True,
+            "legacy_fallback_used": False, "outcome_context": {
+                "schema_version": "outcome_context_navigation_v1", "goal_id": source["goal_id"],
+                "agent_id": source["agent_identity"]["agent_id"], "todo_id": source["selected_todo"]["todo_id"],
+                "outcome_revision": 2, "provider_revision": "current", "coverage_complete": linked,
+                "limitations": [] if linked else ["selected_work_unbound"],
+                "suggested_outcome_ids": ["linked"] if linked else ["linked", "other"]},
+            "goal_acceptance_contract": {"goal_objective": "Stop at approval.", "future_constraint": 2**60 + 1,
+                "outcome_requirements": {"schema_version": "loopx_goal_outcomes_v0", "revision": 2,
+                    "current_lifetime": True, "outcomes": rows, "acceptance_gaps": ["open"]}}}})
+    wire = _captured_request((legacy, compose_turn_decision(source)), tmp_path / "indexed capture")
+    model = extract_turn_authority(wire)["_model_input"]
+    work = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    entry = work["source_index"][-1]
+    assert entry["source"] == "goal_acceptance"
+    assert '["other","linked"]' in entry["read_instruction"]
+    command = shlex.split(model["detail_ref"]["context_read"]) + shlex.split(entry["before_work_select"])
+    page = json.loads(subprocess.check_output(command, text=True, timeout=30))
+    assert page["eof"] and page["sha256"] == model["detail_ref"]["captured_decision"]["sha256"]
+    facts = selected_context_values(page["content"])
+    prefix = entry["pointer"] + "/content/goal_acceptance_contract"
+    assert facts[prefix + "/goal_objective"] == "Stop at approval."
+    assert facts[prefix + "/future_constraint"] == 2**60 + 1
+    assert facts[prefix + "/outcome_requirements/acceptance_gaps"] == ["open"]
+    assert "Large unrelated history" not in page["content"]
+    assert facts.get(prefix + "/outcome_requirements/outcomes/1") == (rows[1] if linked else None)

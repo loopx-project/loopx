@@ -1,9 +1,22 @@
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from typing import Any
 
-from .control_plane.todos.contract import normalize_todo_claimed_by
+
+def normalize_todo_claimed_by(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.todos.contract import (
+        normalize_todo_claimed_by as _normalize_todo_claimed_by,
+    )
+
+    return _normalize_todo_claimed_by(*args, **kwargs)
+
+
+def validate_goal_id_path_segment(*args: Any, **kwargs: Any) -> Any:
+    from .paths import validate_goal_id_path_segment as _validate_goal_id_path_segment
+
+    return _validate_goal_id_path_segment(*args, **kwargs)
 
 
 def normalize_registered_agents(values: Any) -> list[str]:
@@ -94,11 +107,18 @@ def agent_profile_for_goal(goal: dict[str, Any] | None, agent_id: str | None) ->
 def load_goal_from_registry(registry_path: Path, goal_id: str) -> dict[str, Any] | None:
     from .control_plane.hook_runtime.request_scope import current_hook_request_scope
     from .control_plane.projects.registry_codec import load_registry
-    from .registry import registry_goals
 
     scope = current_hook_request_scope()
     if scope is not None:
         return scope.load_goal(registry_path, str(goal_id), loader=load_registry)
+    return load_current_goal_from_registry(registry_path, goal_id)
+
+
+def load_current_goal_from_registry(registry_path: Path, goal_id: str) -> dict[str, Any] | None:
+    """Check live membership before an external effect without altering any hook snapshot."""
+    from .control_plane.projects.registry_codec import load_registry
+    from .registry import registry_goals
+
     if not registry_path.exists():
         return None
     registry = load_registry(registry_path)
@@ -123,20 +143,24 @@ def require_registered_agent_id(
     agent_id: str | None,
     field: str = "claimed_by",
 ) -> str:
+    normalized_goal_id = validate_goal_id_path_segment(goal_id)
     normalized = normalize_todo_claimed_by(agent_id)
     if not normalized:
         raise ValueError(f"{field} must be a public-safe registered agent id")
-    registered = registered_agent_ids_from_registry(registry_path, goal_id)
+    goal = load_goal_from_registry(registry_path, normalized_goal_id)
+    if goal is None:
+        raise ValueError(f"goal {normalized_goal_id!r} is not registered")
+    registered = registered_agent_ids_for_goal(goal)
     if not registered:
         raise ValueError(
-            f"{field}={normalized!r} cannot be used because goal {goal_id!r} "
+            f"{field}={normalized!r} cannot be used because goal {normalized_goal_id!r} "
             "has no coordination.registered_agents list. Register this peer identity first: "
             "loopx configure-goal --goal-id "
-            f"{goal_id} --registered-agent {normalized} --execute"
+            f"{shlex.quote(normalized_goal_id)} --registered-agent {shlex.quote(normalized)} --execute"
         )
     if normalized not in registered:
         raise ValueError(
-            f"{field}={normalized!r} is not registered for goal {goal_id!r}; "
+            f"{field}={normalized!r} is not registered for goal {normalized_goal_id!r}; "
             f"registered_agents={', '.join(registered)}"
         )
     return normalized

@@ -13,9 +13,9 @@ from test_local_delegation import service  # noqa: F401 - real File/SQLite autho
 from loopx.capabilities.manager_context import _root, acknowledge, deliver
 from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 
 
 @contextmanager

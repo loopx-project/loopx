@@ -1,20 +1,43 @@
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .feedback import validate_local_control_text, validate_public_safe_text
-from .history import append_run_index_record, collect_history, load_registry
-from .paths import resolve_runtime_root
-from .registry import registry_goals
-from .runtime import validate_goal_id_path_segment
-from .control_plane.runtime.time import now_local_iso as now_local
-from .control_plane.runtime.run_artifacts import run_file_stem
-from .control_plane.runtime.shared_runtime_material_projection import (
-    finalize_material_projection,
-    prepare_material_projection_route,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "validate_local_control_text": (".feedback", "validate_local_control_text"),
+    "validate_public_safe_text": (".feedback", "validate_public_safe_text"),
+    "append_run_index_record": (".history", "append_run_index_record"),
+    "collect_history": (".history", "collect_history"),
+    "load_registry": (".history", "load_registry"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "registry_goals": (".registry", "registry_goals"),
+    "validate_goal_id_path_segment": (".runtime", "validate_goal_id_path_segment"),
+    "now_local": (".control_plane.runtime.time", "now_local_iso"),
+    "run_file_stem": (".control_plane.runtime.run_artifacts", "run_file_stem"),
+    "finalize_material_projection": (
+        ".control_plane.runtime.shared_runtime_material_projection",
+        "finalize_material_projection",
+    ),
+    "prepare_material_projection_route": (
+        ".control_plane.runtime.shared_runtime_material_projection",
+        "prepare_material_projection_route",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 OPERATOR_GATE_DECISIONS = {"approve", "reject", "defer"}
@@ -23,7 +46,7 @@ OPERATOR_GATE_RESUME_CONTRACT_VERSION = "operator_gate_resume_contract_v0"
 
 
 def find_registry_goal(registry: dict[str, Any], goal_id: str) -> dict[str, Any] | None:
-    for goal in registry_goals(registry):
+    for goal in _resolve("registry_goals")(registry):
         if str(goal.get("id") or "") == goal_id:
             return goal
     return None
@@ -80,13 +103,15 @@ def _latest_state_ref(
     registry_path: Path,
     runtime_root: Path,
     goal_id: str,
+    registry: dict[str, Any] | None = None,
 ) -> str:
-    history = collect_history(
+    history = _resolve("collect_history")(
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
         limit=1,
         include_runtime_goals=True,
+        registry=registry,
     )
     goals = [goal for goal in history.get("goals") or [] if isinstance(goal, dict)]
     if not goals:
@@ -118,6 +143,7 @@ def build_operator_gate_resume_contract(
     agent_command: str | None,
     registry_path: Path,
     runtime_root: Path,
+    registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Describe how an operator decision may resume work without replaying stale state."""
     if decision not in OPERATOR_GATE_DECISIONS:
@@ -126,6 +152,7 @@ def build_operator_gate_resume_contract(
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
+        registry=registry,
     )
     resulting_action = recommended_action
     validation = (
@@ -153,6 +180,7 @@ def build_operator_gate_resume_contract(
         "resulting_action": resulting_action,
         "validation_after_resume": validation,
     }
+    validate_public_safe_text = _resolve("validate_public_safe_text")
     for label, value in (
         ("created_state_ref", contract["created_state_ref"]),
         ("freshness_check", contract["freshness_check"]),
@@ -161,7 +189,9 @@ def build_operator_gate_resume_contract(
         ("validation_after_resume", contract["validation_after_resume"]),
     ):
         validate_public_safe_text(label, str(value))
-    validate_local_control_text("resulting_action", str(contract["resulting_action"]))
+    _resolve("validate_local_control_text")(
+        "resulting_action", str(contract["resulting_action"])
+    )
     validate_public_safe_text("interrupt_payload.question", operator_question)
     return contract
 
@@ -178,6 +208,7 @@ def compact_operator_gate(
 ) -> dict[str, Any]:
     if decision not in OPERATOR_GATE_DECISIONS:
         raise ValueError(f"decision must be one of: {', '.join(sorted(OPERATOR_GATE_DECISIONS))}")
+    validate_public_safe_text = _resolve("validate_public_safe_text")
     for label, value in (
         ("gate", gate),
         ("operator_question", operator_question),
@@ -187,7 +218,7 @@ def compact_operator_gate(
     ):
         validate_public_safe_text(label, value)
     payload: dict[str, Any] = {
-        "recorded_at": recorded_at or now_local(),
+        "recorded_at": recorded_at or _resolve("now_local")(),
         "gate": gate,
         "decision": decision,
         "operator_question": operator_question,
@@ -310,46 +341,62 @@ def record_operator_gate(
     dry_run: bool,
     sync_global: bool = True,
 ) -> dict[str, Any]:
-    safe_goal_id = validate_goal_id_path_segment(goal_id)
-    validate_public_safe_text("gate", gate)
-    validate_public_safe_text("reason_summary", reason_summary)
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override)
-    projection_route, compact_projection_route = prepare_material_projection_route(
+    safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
+    safe_gate = str(gate or "").strip()
+    if not safe_gate:
+        raise ValueError("gate is required")
+    safe_reason_summary = str(reason_summary or "").strip()
+    if not safe_reason_summary:
+        raise ValueError("reason_summary is required")
+    validate_public_safe_text = _resolve("validate_public_safe_text")
+    validate_public_safe_text("gate", safe_gate)
+    validate_public_safe_text("reason_summary", safe_reason_summary)
+    registry = _resolve("load_registry")(registry_path)
+    registry_goal = find_registry_goal(registry, safe_goal_id)
+    if registry_goal is None:
+        raise ValueError(f"goal_id not found in registry: {safe_goal_id}")
+    runtime_root = _resolve("resolve_runtime_root")(
+        registry,
+        runtime_root_override,
+        registry_path=registry_path,
+    )
+    projection_route, compact_projection_route = _resolve(
+        "prepare_material_projection_route"
+    )(
         registry_path=registry_path,
         goal_id=safe_goal_id,
         source_runtime_root=runtime_root,
         sync_global=sync_global,
     )
-    registry_goal = find_registry_goal(registry, safe_goal_id)
-    question = operator_question or default_operator_question(safe_goal_id, gate)
+    question = operator_question or default_operator_question(safe_goal_id, safe_gate)
     command = agent_command
     if command is None and decision == "approve":
-        command = default_agent_command(safe_goal_id, gate)
+        command = default_agent_command(safe_goal_id, safe_gate)
     operator_gate = compact_operator_gate(
         recorded_at=recorded_at,
-        gate=gate,
+        gate=safe_gate,
         decision=decision,
         operator_question=question,
-        reason_summary=reason_summary,
+        reason_summary=safe_reason_summary,
         follow_up=follow_up,
         agent_command=command,
     )
     classification = classification_for_decision(decision)
     action = recommended_action or default_recommended_action(decision=decision, agent_command=command)
-    validate_local_control_text("recommended_action", action)
-    generated_at = now_local()
-    stem = f"{run_file_stem(generated_at)}-operator-gate"
+    _resolve("validate_local_control_text")("recommended_action", action)
+    generated_at = _resolve("now_local")()
+    stem = f"{_resolve('run_file_stem')(generated_at)}-operator-gate"
     resume_contract = build_operator_gate_resume_contract(
         goal_id=safe_goal_id,
         run_id=stem,
-        gate=gate,
+        gate=safe_gate,
         decision=decision,
         operator_question=question,
         recommended_action=action,
         agent_command=command,
         registry_path=registry_path,
         runtime_root=runtime_root,
+        registry=registry,
     )
     record = build_operator_gate_record(
         goal_id=safe_goal_id,
@@ -401,8 +448,8 @@ def record_operator_gate(
             runs_dir.mkdir(parents=True, exist_ok=True)
             json_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             markdown_path.write_text(render_operator_gate_markdown(payload) + "\n", encoding="utf-8")
-            append_run_index_record(index_path, index_record)
-    projection_result = finalize_material_projection(
+            _resolve("append_run_index_record")(index_path, index_record)
+    projection_result = _resolve("finalize_material_projection")(
         registry_path=registry_path,
         source_runtime_root=runtime_root,
         goal_id=safe_goal_id,

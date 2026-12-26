@@ -18,7 +18,10 @@ from ..goals.goal_vision import (
     GOAL_VISION_TOTAL_LIMIT,
 )
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
-from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
+from ..work_items.delivery_outcome import (
+    DELIVERY_OUTCOME_CHOICES,
+    MATERIAL_DELIVERY_OUTCOMES,
+)
 from ..work_items.progress_result import (
     PROGRESS_OBSERVATION_SCHEMA_VERSION,
     ProgressResultClass,
@@ -43,25 +46,23 @@ TURN_EXECUTION_BOUNDARY_RULE = (
     "Obey execution_policy and task_orchestration_contract when supplied. "
 )
 
-CHECKPOINTED_WRITE_APPROVAL_RULE = (
-    "The boundary's checkpointed_boundary_authority records existing write approval "
-    "only within its active_write_scope. It satisfies the write approval requirement "
-    "for those scopes; other scopes, publish, and production actions retain their gates."
+ADMITTED_TASK_SCOPE_RULE = (
+    "Proceed within the admitted task by default. Honor explicit restrictions, denials and revocations. "
+    "Do not invent extra approval steps. Use write scopes for coordination and conflict checks. "
+    "The Loop and host set execution permissions."
 )
 
+
 PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
-    "Keep summary, recommended_action, next_action, vision_unchanged_reason, work_evidence and "
-    "validation_evidence public-safe. Replace absolute local paths with workspace-relative paths "
-    "or logical artifact labels. Omit raw transcripts, credentials, private network addresses, "
+    "Keep every field public-safe. Use workspace-relative paths or labels, never local absolute paths. Omit raw transcripts, credentials, private network addresses, "
     "raw SSH targets and file:// URLs. Verified ordinary public URLs required by the task are allowed."
 )
 
 ORDINARY_WORK_SEGMENT_RULE = (
     "Check the direction first. one_step means one work segment, not one operation. "
-    "Within the admitted task, execution_profile, permissions and available budget, "
-    "prefer the largest coherent work segment you can reliably complete and verify with your capabilities. "
-    "Keep related steps toward the same verifiable outcome in one Todo. "
-    "Split work at independent outcomes or necessary dependency, approval or validation boundaries."
+    "Within admission, execution_profile, permissions and budget prefer the largest coherent work "
+    "segment you can reliably complete and verify with your capabilities. Keep the same verifiable "
+    "outcome in one Todo; split at independent outcomes or dependency, approval or validation boundaries."
 )
 
 WORK_CONTEXT_UNAVAILABLE_RULE = (
@@ -71,11 +72,22 @@ WORK_CONTEXT_UNAVAILABLE_RULE = (
 )
 
 
+WORKFLOW_SKILLS_ROUTING_RULE = (
+    "Use available skills as relevant: `loopx-project` for lifecycle, registry and material "
+    "Goal/acceptance changes, `loopx-self-repair` for runtime/projection drift, "
+    "`loopx-doc-registry`, `loopx-pr-review`, `loopx-pr-program`, `loopx-benchmark`, "
+    "`loopx-performance-diagnosis`."
+)
+
+
 def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") -> str:
-    """Explicit boundary separating outer-settled Turn hosts from self-settling CLI loops."""
+    """Align managed Turn LoopX CLI autonomy with `loopx quota` while reconciling outer settlement."""
     return (
-        f"Do not write LoopX state, spend quota or apply scheduler changes; "
-        f"{owner} owns those effects."
+        "Within Goal authority, you may use available LoopX CLI state commands directly "
+        "(todo add/update/claim/complete, lark-inbox, project refresh-state), aligned with loopx quota mode. "
+        f"Decide if the selected Todo is complete. Leave the selected Todo's commit to {owner}. "
+        "Do not run todo complete "
+        "for that Todo or refresh-state, quota spend-slot or scheduler ack/fail for this Turn."
     )
 
 
@@ -147,15 +159,11 @@ def detail_read_boundary_instruction(
         )
         return (
             "Read the supplied task_context before dependent work. "
-            "The host has validated the complete original observation and derived this task view. "
-            "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
-            "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. "
+            "Host-validated detail_ref.captured_decision records Goal/Agent/Turn and source hash, "
+            "not a prerequisite filesystem read for inline evidence. Sandbox access may fail. "
             + detail_read
-            + "Never rerun admission to recover the original context. "
-            "Other required reads remain mandatory. "
-            "Missing or invalid original evidence still holds dependent work and closure; "
-            "inline delivery grants no new permissions."
+            + "Never rerun admission for context. Keep other required reads. Missing or invalid "
+            "evidence blocks dependent work and closure. Inline data grants no permissions."
         )
     detail_read = override_instruction or captured_context_read_instruction(detail) or (
         "For required additional detail, use detail_ref.full_decision from the "
@@ -226,10 +234,8 @@ _PROGRESS_RESULT_CLASS_CHOICES = " | ".join(
 )
 
 HOST_RESULT_VISION_DELTA_GUIDANCE = (
-    "If the Goal path is unchanged and no Vision update is needed, use vision_unchanged_reason "
-    "and leave agent_vision_json empty. For a nonempty agent_vision_json, include a supported, "
-    "nonempty Vision field such as vision_patch.last_patch_summary. Put path_delta beside "
-    "vision_patch. path_delta must contain outcome, "
+    "In agent_vision_json include a supported nonempty field such as vision_patch.last_patch_summary "
+    "and sibling path_delta with outcome, "
     "nonempty prior_assumption and observed_reality, and at least one nonempty item "
     "in retained, changed or stopped. When path_delta_mode is unchanged, "
     "path_delta.outcome must be continue or no_change. "
@@ -244,126 +250,131 @@ HOST_RESULT_VISION_DELTA_GUIDANCE = (
     f"evidence_refs <={GOAL_PATH_DELTA_LIST_LIMITS['evidence_refs'][0]}x<={GOAL_PATH_DELTA_LIST_LIMITS['evidence_refs'][1]})."
 )
 
+MATERIAL_REPLAN_OUTCOME_RULE = (
+    "For material_replan with empty replan_successor_json or a new Todo, "
+    "use path_delta.outcome=replan even if a route ends."
+)
+
 MATERIAL_PATH_DELTA_MODE_RULE = (
-    "For those material results, set path_delta_mode=material_replan and "
-    "result_kind=replan_required only when this Turn changes a prior assumption, "
-    "route, scope, acceptance rule, or stops prior work; then provide a complete "
-    "bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and "
-    "leave vision_unchanged_reason empty."
+    "path_delta_mode=material_replan only for assumption/route/scope/acceptance changes or retirement: "
+    "result_kind=replan_required, complete bounded agent_vision_json with goal_path_delta_v0, "
+    "empty vision_unchanged_reason. "
+    f"{MATERIAL_REPLAN_OUTCOME_RULE}"
 )
 
 UNCHANGED_PATH_DELTA_MODE_RULE = (
-    "For routine continuation, retry, successor creation, or no-change replanning, "
-    "explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with "
-    "vision_unchanged_reason and empty agent_vision_json, or record new "
-    "progress/completion evidence in a fresh agent_vision_json packet with "
-    "path_delta.outcome continue or no_change and empty vision_unchanged_reason."
+    "Same-path continuation/retry/replan/successor: path_delta_mode=unchanged. "
+    "Reuse checkpoint with vision_unchanged_reason and empty agent_vision_json, "
+    "or supply fresh agent_vision_json with empty vision_unchanged_reason."
+)
+
+REPLAN_SUCCESSOR_CHOICES = (
+    "For todo_lifecycle_settlement with every trigger already settled by its original completion key, "
+    "leave replan_successor_json empty and supply fresh evidence-linked agent_vision_json with stride_decision. "
+    "For new work set replan_successor_json to "
+    '{"schema_version":"turn_replan_successor_v0","mode":"create_successor",'
+    '"text":"...","priority":"P1","action_kind":"implement|validate|research|submit|repair",'
+    '"target_key":"<kebab-key>"} with text <= 600 chars and optional outcome_id for an uncovered outcome. '
+    'Only when all Goal acceptance requirements are satisfied or exhausted may you use '
+    '{"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"}. '
+    "This alone requires path_delta_mode=material_replan, agent_vision.state=no_followup "
+    "and path_delta.outcome=stop. "
 )
 
 AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
-    "On a Todo-less autonomous_replan Turn, material results MUST set "
-    "result_kind=replan_required (which may use path_delta_mode=unchanged when "
-    "continuing the same Goal path via a successor, or path_delta_mode=material_replan "
-    "when changing direction). When autonomous_replan_obligation or "
-    "replan_action_packet requires new_runnable_successor (or "
-    "resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON "
-    '{"schema_version":"turn_replan_successor_v0","mode":"create_successor",'
-    '"text":"...","priority":"P1","action_kind":"implement|validate|research|submit|repair",'
-    '"target_key":"<kebab-key>"} (with optional "outcome_id" to link an uncovered Goal '
-    'outcome) when useful in-scope work remains, OR '
-    '{"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"} paired '
-    'with path_delta_mode=material_replan, agent_vision.state="no_followup", and '
-    'path_delta.outcome="stop" only when all Goal acceptance requirements are satisfied '
-    'or exhausted; otherwise leave replan_successor_json="". Keep '
-    "replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json "
-    "modifies any durable vision field (vision_summary, role_scope, success_bar, "
-    'non_goals), include path_delta with schema_version="goal_path_delta_v0" and '
-    'outcome="replan" (or omit agent_vision_json and set vision_unchanged_reason when '
-    "vision is unchanged)."
+    "Todo-less autonomous_replan material results require result_kind=replan_required. "
+    "For new_runnable_successor alone or resolution_mode=todo_lifecycle_settlement: "
+    f"{REPLAN_SUCCESSOR_CHOICES}"
+    "For another admitted outcome leave replan_successor_json empty. "
+    "A fresh agent_vision_json replaces the packet. For continue/no_change preserve durable "
+    "vision_patch fields, including acceptance_summary. Editing or dropping one requires material_replan."
 )
 
 PROGRESS_OBSERVATION_RULE = (
-    "When replan_action_packet requires a semantic delta, return "
-    f"progress_observation_json as a JSON-encoded {PROGRESS_OBSERVATION_SCHEMA_VERSION} with "
-    f"result_class ({_PROGRESS_RESULT_CLASS_CHOICES}), the observed surface_id/hypothesis_id/"
-    "probe_kind or blocker_id/coverage_scope_id fields. When supplied, use 1-12 evidence_ids "
-    "(1-128 chars, alphanumeric first, then alphanumerics or ._:/-). Report only independently "
-    "checked evidence; a plan summary or a vision change alone cannot substitute for the "
-    "required observation. Otherwise leave this field empty."
+    f"Encode {PROGRESS_OBSERVATION_SCHEMA_VERSION} in progress_observation_json for "
+    "delivery_outcome=outcome_gap or a required replan_action_packet semantic delta. "
+    "Gaps need result_class=blocked, work_item_id matching the Todo or "
+    "replan obligation, blocker_id and 1-12 independently checked evidence_ids. No completion. "
+    f"Other deltas use result_class ({_PROGRESS_RESULT_CLASS_CHOICES}) and observed "
+    "surface_id/hypothesis_id/probe_kind or blocker_id/coverage_scope_id. "
+    "IDs match [A-Za-z0-9][A-Za-z0-9._:/-]{0,127}. Summaries do not qualify."
 )
 
 EXECUTION_PROFILE_EVIDENCE_RULE = (
-    "For those material results, preserve the actual delivery_batch_scale and "
-    "delivery_outcome selected from the signed execution_profile's work and outcome "
-    "requirements. Return work_evidence and validation_evidence as separate non-empty "
-    "arrays of short public-safe strings; name the artifact or observed work in the "
-    "first and the independent command or readback in the second. For legacy requests "
-    "without execution_profile, use null when evidence is not supplied. For stop "
-    "results, set both evidence fields to null."
+    "Material results: preserve actual delivery_batch_scale and delivery_outcome per signed "
+    "execution_profile. Give non-empty short public-safe work_evidence (artifact or observed work); "
+    "validation_evidence is optional (null or array). "
+    "Use null for missing legacy evidence without execution_profile, both null for stops."
+)
+
+STRUCTURED_RESULT_RULE = (
+    "When finished, return only one JSON object with result_kind and the applicable public-safe fields. "
+    "No Markdown fence. Omit unused optional fields."
 )
 
 STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
-    " Because execution_profile is present, every material result must "
-    "also return work_evidence and validation_evidence as separate arrays "
-    "of 1-8 short public-safe strings (<=240 characters each, <=1200 "
-    "characters total per field). Name the artifact or observation as work "
-    "evidence and the command or readback that checked it as validation "
-    "evidence. Omit both fields for wait, user_action_required and "
-    "iteration_failed."
+    "- work_evidence: material work requires 1-8 public-safe strings (<=240 characters each, "
+    "<=1200 total). validation_evidence is optional. Omit both for wait, user_action_required "
+    "and iteration_failed."
 )
 
 
-def build_codex_material_result_instructions() -> tuple[str, ...]:
-    """Assemble Codex CLI material-result instructions from shared canonical rules."""
+SELECTED_TODO_RESULT_RULE = (
+    "validated_completion requires all selected Todo requirements met. "
+    "An open Goal or scale target does not expand this Todo. "
+    "Verified partial work: validated_progress with remaining check or iteration in next_action."
+)
+
+
+def build_codex_material_result_instructions(
+    checked: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Use Core's dispatch decision. Historical envelopes lack this check."""
     return (
-        "Return only the schema-constrained result. Use validated_completion when the "
-        "selected Todo's full requirements are met; the adapter runs its declared "
-        "completion validation and durably completes it before accountable writeback. "
-        "Use validated_progress for partial work; progress alone never completes a Todo. "
-        "Neither result proves Goal closure. For validated_progress, validated_completion, "
-        "repair_required, or replan_required, fill every material field with public-safe evidence.",
+        f"Schema result only. {SELECTED_TODO_RESULT_RULE} "
+        "Adapter validates and durably closes completed Todos before writeback. "
+        "Fill all material fields with public-safe evidence for validated_progress, "
+        "validated_completion, repair_required and replan_required. "
+        "Leave progress_observation_json empty unless required.",
         EXECUTION_PROFILE_EVIDENCE_RULE,
         PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         MATERIAL_PATH_DELTA_MODE_RULE,
         UNCHANGED_PATH_DELTA_MODE_RULE,
-        AUTONOMOUS_REPLAN_SUCCESSOR_RULE,
+        AUTONOMOUS_REPLAN_SUCCESSOR_RULE if checked is None or checked["replan_admitted"]
+        else 'Leave replan_successor_json="" on ordinary work Turns.',
         PROGRESS_OBSERVATION_RULE,
     )
+
+
+_SETTLEABLE_DELIVERY_OUTCOME_CHOICES: tuple[str, ...] = tuple(
+    choice
+    for choice in DELIVERY_OUTCOME_CHOICES
+    if choice in {item.value for item in MATERIAL_DELIVERY_OUTCOMES}
+)
 
 
 def build_structured_result_schema_rules(
     *, allow_completion: bool, has_execution_profile: bool, include_replan_rules: bool = True,
 ) -> str:
     """Assemble structured-host JSON output-schema rules from shared canonical rules."""
-    replan_fields = (
-        f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
-        f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
-        if include_replan_rules
-        else (
-            f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
-            "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
-        )
-    )
     return (
-        "When finished, return only one JSON object (no Markdown fence) with "
-        "these public-safe fields:\n"
-        "- result_kind: one of validated_progress | "
+        f"{STRUCTURED_RESULT_RULE}\n"
+        "- result_kind: choose one. Material: validated_progress | "
         + ("validated_completion | " if allow_completion else "")
-        + "repair_required | "
-        "replan_required | user_action_required | wait | iteration_failed\n"
-        "- classification: short label (<=120 chars)\n"
-        "- summary: what changed or why stopped (<=400 chars)\n"
-        "- recommended_action: the bounded follow-up recommendation (<=1200 chars)\n"
-        "- next_action: the concrete next step (<=1200 chars)\n"
+        + "repair_required | replan_required. Stop: wait | user_action_required | iteration_failed\n"
+        + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE + "\n" if has_execution_profile else "")
+        + "- summary: what changed or why stopped (<=400 chars, optional for wait)\n"
+        "- next_action: concrete next step (<=1200 chars). For wait, give the reason and resume condition here once.\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
-        f"- delivery_outcome (material results): {' | '.join(DELIVERY_OUTCOME_CHOICES)}\n"
-        "- vision_unchanged_reason: why a material result's goal path is unchanged "
-        "(<=240 chars)\n"
-        + replan_fields
-        + "For material result kinds (validated_progress, repair_required, and "
-        + ("validated_completion, " if allow_completion else "")
-        + "replan_required), describe the path outcome. "
-        f"{MATERIAL_PATH_DELTA_MODE_RULE} {UNCHANGED_PATH_DELTA_MODE_RULE} "
+        f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
+        "- vision_unchanged_reason: for material work on the same path without a Vision update, "
+        "explain why (<=240 chars) and omit path_delta_mode and agent_vision_json.\n"
+        + (SELECTED_TODO_RESULT_RULE + "\n" if allow_completion else "")
+        + f"{PROGRESS_OBSERVATION_RULE} Otherwise omit progress_observation_json.\n"
+        + (AUTONOMOUS_REPLAN_SUCCESSOR_RULE + "\n" if include_replan_rules else "")
+        + "For a fresh Vision on the same path use path_delta_mode=unchanged with agent_vision_json "
+        "and omit vision_unchanged_reason. "
+        f"{MATERIAL_PATH_DELTA_MODE_RULE} "
         f"{HOST_RESULT_VISION_DELTA_GUIDANCE} These fields "
         "describe the result only; they grant no authority. For stop results "
         "(wait, user_action_required, iteration_failed), omit both "
@@ -374,5 +385,4 @@ def build_structured_result_schema_rules(
         "iteration_failed when this iteration failed without authorizing a "
         "retry or successor. "
         f"{PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE}"
-        + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE if has_execution_profile else "")
     )

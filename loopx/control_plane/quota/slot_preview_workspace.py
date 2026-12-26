@@ -156,18 +156,6 @@ def settlement_workspace_requirement(
     )
 
 
-def workspace_requirement_value(
-    requirement_payload: Mapping[str, object] | None,
-    delivery_workspace_causality: Mapping[str, object] | None,
-) -> str:
-    """Extract the effective requirement string from workspace causality payloads."""
-    return str(
-        (requirement_payload or {}).get("requirement")
-        or (delivery_workspace_causality or {}).get("requirement")
-        or ""
-    )
-
-
 def missing_delivery_workspace_preview(
     *,
     delivery_workspace_causality: dict[str, str] | None,

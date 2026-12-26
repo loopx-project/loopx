@@ -205,7 +205,7 @@ clearing, or history rewriting. Deleting a working directory does not retract al
 
 ## 2. Verify the installation, not only the command name {#verify-installation}
 
-The book's baseline requires Python 3.11+ and Node.js 22.22.3+. Code blocks here use a POSIX shell.
+The book's baseline requires Python 3.11+ and Node.js 24.21.0+. Code blocks here use a POSIX shell.
 Native Windows PowerShell 7 users should use equivalent steps in the
 [installation guide](/loopx/docs/guides/installing-loopx/); WSL is not required just for this tutorial.
 

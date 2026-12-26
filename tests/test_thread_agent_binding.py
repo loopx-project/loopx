@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from loopx.cli import main as cli_main
-from loopx.global_registry import global_registry_path
+from loopx.global_registry import global_registry_path, sync_project_registry_to_global
 from loopx.control_plane.runtime.public_safety import validate_public_safe_value
 from loopx.thread_agent_binding import (
     ROUTE_MULTIPLE_CANDIDATES,
@@ -630,6 +630,60 @@ def test_project_binding_resolution_fails_closed_across_goals(tmp_path: Path) ->
     assert resolved["agent_id"] is None
 
 
+@pytest.fixture
+def binding_registries(tmp_path: Path) -> tuple[Path, Path]:
+    source = _registry(tmp_path, ["agent-a"])
+    data = json.loads(source.read_text())
+    data["goals"][0]["repo"] = str(tmp_path)
+    source.write_text(json.dumps(data))
+    runtime = tmp_path / "runtime"
+    assert sync_project_registry_to_global(
+        registry_path=source, runtime_root_override=str(runtime), goal_id="goal"
+    )["ok"]
+    return source, global_registry_path(runtime)
+
+
+def _binding_cli(global_path: Path, command: str, surface: str, thread: str, agent: str):
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli_main([
+            "--runtime-root", str(global_path.parent), "--registry", str(global_path),
+            "--format", "json", command, "--goal-id", "goal", "--thread-id", thread,
+            "--host-surface", surface, "--agent-id", agent, "--execute",
+        ])
+    return code, json.loads(output.getvalue())
+
+
+def test_workbench_threads_preserve_native_binding_in_both_registries(binding_registries):
+    source, global_path = binding_registries
+    expected = []
+    for surface, thread in [
+        ("codex-app", "native"), ("workbench", "thread-1"),
+        ("workbench", "thread-2"), ("workbench", "thread-3"),
+    ]:
+        code, result = _binding_cli(global_path, "bind-agent-thread", surface, thread, "agent-a")
+        assert code == 0, result
+        assert result["registration_readback"]["verified"] is True
+        expected.append({"host_surface": surface, "thread_id": thread, "agent_id": "agent-a"})
+        for path in (source, global_path):
+            rows = json.loads(path.read_text())["goals"][0]["coordination"]["thread_agent_bindings"]
+            assert sorted(rows, key=lambda row: row["thread_id"]) == expected
+
+
+@pytest.mark.parametrize("command", ["bind-agent-thread", "unbind-agent-thread"])
+def test_unregistered_agent_has_a_typed_cli_error(binding_registries, command):
+    source, global_path = binding_registries
+    with pytest.raises(ValueError) as exc:
+        bind_thread_agent_in_registry(
+            registry_path=source, goal_id="goal", host_surface="workbench",
+            thread_id="thread-1", agent_id="agent-b", execute=True,
+        )
+    code, result = _binding_cli(global_path, command, "workbench", "thread-1", "agent-b")
+    assert code != 0 and result["ok"] is False
+    assert result["error_kind"] == "agent_not_registered"
+    assert result["error"] == str(exc.value)
+
+
 def test_binding_is_idempotent_and_conflicts_fail_closed(tmp_path: Path) -> None:
     path = _registry(tmp_path, ["agent-a", "agent-b"])
     first = _bind_native_dsh_thread(
@@ -1038,3 +1092,308 @@ def test_antigravity_thread_bindings_bridge_agy_and_antigravity_app_with_conflic
         )["agent_id"]
         == "agent-a"
     )
+
+
+def test_bind_and_unbind_global_authority_goal_without_project_source_registry(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(parents=True)
+    global_path = global_registry_path(runtime)
+    global_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "global_registry_v0",
+                "registry_role": "global-local",
+                "goals": [
+                    {
+                        "id": "goal",
+                        "repo": str(tmp_path / "repo"),
+                        "status": "active",
+                        "coordination": {
+                            "registered_agents": ["agent-a"],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code, bound = _binding_cli(global_path, "bind-agent-thread", "workbench", "thread-global-1", "agent-a")
+    assert code == 0, bound
+    assert bound["ok"] is True
+    assert bound["registration_readback"] == {"verified": True}
+    assert bound["global_sync"]["ok"] is True
+    assert bound["global_sync"]["enabled"] is False
+    stored = json.loads(global_path.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+    assert stored == [{"host_surface": "workbench", "thread_id": "thread-global-1", "agent_id": "agent-a"}]
+
+    code_unb, unbound = _binding_cli(global_path, "unbind-agent-thread", "workbench", "thread-global-1", "agent-a")
+    assert code_unb == 0, unbound
+    assert unbound["ok"] is True
+    assert unbound["registration_readback"] == {"verified": True}
+    assert json.loads(global_path.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"] == []
+
+
+def test_bind_agent_thread_respects_explicit_standalone_registry_without_runtime_root(
+    tmp_path: Path,
+) -> None:
+    standalone = _registry(tmp_path, ["agent-a"])
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli_main([
+            "--registry", str(standalone),
+            "--format", "json",
+            "bind-agent-thread",
+            "--goal-id", "goal",
+            "--thread-id", "thread-standalone",
+            "--host-surface", "workbench",
+            "--agent-id", "agent-a",
+            "--execute",
+        ])
+    result = json.loads(output.getvalue())
+    assert code == 0, result
+    assert result["ok"] is True
+    assert result["registration_readback"] == {"verified": True}
+    assert result["global_sync"] == {"enabled": False, "ok": True, "wrote": False}
+    rows = json.loads(standalone.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+    assert rows == [{"host_surface": "workbench", "thread_id": "thread-standalone", "agent_id": "agent-a"}]
+
+
+def test_bind_agent_thread_fails_closed_with_typed_error_kinds_for_broken_routes(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(parents=True)
+    global_path = global_registry_path(runtime)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside" / ".loopx" / "registry.json"
+    outside.parent.mkdir(parents=True)
+    outside.write_text(json.dumps({"goals": []}), encoding="utf-8")
+    empty_project_reg = repo / ".loopx" / "registry.json"
+    empty_project_reg.parent.mkdir(parents=True)
+    empty_project_reg.write_text(json.dumps({"goals": []}), encoding="utf-8")
+
+    global_path.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "goal-outside",
+                        "repo": str(repo),
+                        "source_registry": str(outside),
+                        "coordination": {"registered_agents": ["agent-a"]},
+                    },
+                    {
+                        "id": "goal-missing-file",
+                        "repo": str(repo),
+                        "source_registry": str(repo / ".loopx" / "missing-sub" / "registry.json"),
+                        "coordination": {"registered_agents": ["agent-a"]},
+                    },
+                    {
+                        "id": "goal-absent-in-source",
+                        "repo": str(repo),
+                        "source_registry": str(empty_project_reg),
+                        "coordination": {"registered_agents": ["agent-a"]},
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def run_for(goal_id: str):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli_main([
+                "--runtime-root", str(runtime), "--registry", str(global_path),
+                "--format", "json", "bind-agent-thread",
+                "--goal-id", goal_id, "--thread-id", "t1",
+                "--host-surface", "workbench", "--agent-id", "agent-a", "--execute",
+            ])
+        return code, json.loads(output.getvalue())
+
+    c1, r1 = run_for("goal-outside")
+    assert c1 != 0 and r1["error_kind"] == "source_registry_invalid"
+    c2, r2 = run_for("goal-missing-file")
+    assert c2 != 0 and r2["error_kind"] == "source_registry_invalid"
+    c3, r3 = run_for("goal-absent-in-source")
+    assert c3 != 0 and r3["error_kind"] == "source_registry_goal_missing"
+    c4, r4 = run_for("goal-nonexistent")
+    assert c4 != 0 and r4["error_kind"] == "goal_not_found"
+    # None of the failed routes mutated global_path
+    for g in json.loads(global_path.read_text(encoding="utf-8"))["goals"]:
+        assert "thread_agent_bindings" not in g["coordination"]
+
+
+def _default_runtime_project_and_global_registries(tmp_path: Path) -> tuple[Path, Path]:
+    from loopx import paths
+
+    repo = tmp_path / "repo"
+    source = _registry(repo, ["agent-a"])
+    data = json.loads(source.read_text(encoding="utf-8"))
+    data["goals"][0]["repo"] = str(repo)
+    assert "common_runtime_root" not in data
+    source.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    runtime = paths.DEFAULT_RUNTIME_ROOT
+    assert sync_project_registry_to_global(
+        registry_path=source, runtime_root_override=str(runtime), goal_id="goal"
+    )["ok"]
+    return source, global_registry_path(runtime)
+
+
+def _run_cli_json(argv: list[str]) -> tuple[int, dict[str, object]]:
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli_main(["--format", "json", *argv])
+    return code, json.loads(output.getvalue())
+
+
+def test_bind_agent_thread_explicit_project_registry_syncs_when_global_registers_goal(
+    tmp_path: Path,
+) -> None:
+    source, global_path = _default_runtime_project_and_global_registries(tmp_path)
+
+    code, bound = _run_cli_json([
+        "--registry", str(source),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-s8",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert code == 0, bound
+    assert bound["ok"] is True
+    assert bound["global_sync"]["ok"] is True
+    assert bound["global_sync"]["wrote"] is True
+    assert bound["registration_readback"] == {"verified": True}
+
+    expected = [{"host_surface": "workbench", "thread_id": "thread-s8", "agent_id": "agent-a"}]
+    for path in (source, global_path):
+        rows = json.loads(path.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+        assert rows == expected
+
+    res_code, resolved = _run_cli_json([
+        "--registry", str(global_path),
+        "resolve-agent-thread",
+        "--host-surface", "workbench",
+        "--thread-id", "thread-s8",
+    ])
+    assert res_code == 0, resolved
+    assert resolved["status"] == "bound"
+    assert resolved["goal_id"] == "goal"
+    assert resolved["agent_id"] == "agent-a"
+
+
+def test_unbind_agent_thread_explicit_project_registry_without_runtime_root_clears_global(
+    tmp_path: Path,
+) -> None:
+    source, global_path = _default_runtime_project_and_global_registries(tmp_path)
+
+    bind_code, bound = _run_cli_json([
+        "--runtime-root", str(global_path.parent),
+        "--registry", str(source),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-unbind",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert bind_code == 0, bound
+    assert bound["global_sync"]["wrote"] is True
+
+    unbind_code, unbound = _run_cli_json([
+        "--registry", str(source),
+        "unbind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-unbind",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert unbind_code == 0, unbound
+    assert unbound["ok"] is True
+    assert unbound["global_sync"]["ok"] is True
+    assert unbound["global_sync"]["wrote"] is True
+    assert unbound["registration_readback"] == {"verified": True}
+
+    for path in (source, global_path):
+        rows = json.loads(path.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+        assert rows == []
+
+    res_code, resolved = _run_cli_json([
+        "--registry", str(global_path),
+        "resolve-agent-thread",
+        "--host-surface", "workbench",
+        "--thread-id", "thread-unbind",
+    ])
+    assert res_code == 0, resolved
+    assert resolved["status"] == "missing"
+
+
+def test_bind_agent_thread_explicit_project_registry_ignores_colliding_global_goal_from_other_repo(
+    tmp_path: Path,
+) -> None:
+    _source_a, global_path = _default_runtime_project_and_global_registries(tmp_path)
+    global_before = global_path.read_bytes()
+
+    repo_b = tmp_path / "repo-b"
+    source_b = _registry(repo_b, ["agent-b"])
+    data_b = json.loads(source_b.read_text(encoding="utf-8"))
+    data_b["goals"][0]["repo"] = str(repo_b)
+    assert "common_runtime_root" not in data_b
+    source_b.write_text(json.dumps(data_b) + "\n", encoding="utf-8")
+
+    code, bound = _run_cli_json([
+        "--registry", str(source_b),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-b",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-b",
+        "--execute",
+    ])
+    assert code == 0, bound
+    assert bound["ok"] is True
+    assert bound["global_sync"] == {"enabled": False, "ok": True, "wrote": False}
+    assert bound["registration_readback"] == {"verified": True}
+
+    rows_b = json.loads(source_b.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+    assert rows_b == [{"host_surface": "workbench", "thread_id": "thread-b", "agent_id": "agent-b"}]
+    assert global_path.read_bytes() == global_before
+
+
+def test_bind_agent_thread_standalone_registry_succeeds_when_default_global_is_corrupt(
+    tmp_path: Path,
+) -> None:
+    from loopx import paths
+
+    global_path = global_registry_path(paths.DEFAULT_RUNTIME_ROOT)
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text("{not-valid-json\n", encoding="utf-8")
+
+    standalone = _registry(tmp_path / "standalone", ["agent-a"])
+    code, bound = _run_cli_json([
+        "--registry", str(standalone),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-standalone-corrupt-global",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert code == 0, bound
+    assert bound["ok"] is True
+    assert bound["global_sync"] == {"enabled": False, "ok": True, "wrote": False}
+    assert bound["registration_readback"] == {"verified": True}
+
+    rows = json.loads(standalone.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+    assert rows == [{
+        "host_surface": "workbench",
+        "thread_id": "thread-standalone-corrupt-global",
+        "agent_id": "agent-a",
+    }]

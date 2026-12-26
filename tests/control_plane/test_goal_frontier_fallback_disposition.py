@@ -22,7 +22,7 @@ from loopx.control_plane.testing.quota_fixtures import (
     quota_todo_item,
     quota_todo_summary,
 )
-from loopx.control_plane.todos.projection import todo_advancement_frontier_counts
+from loopx.control_plane.todos.todo_semantics import todo_advancement_frontier_counts
 from loopx.control_plane.todos.summary_item import todo_planning_source_items
 from loopx.quota import build_quota_should_run
 

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
 from typing import Any
 
 OPERATOR_INBOX_URGENCY_SCHEMA_VERSION = "operator_inbox_urgency_v0"
@@ -17,126 +15,12 @@ QUESTION_SIGNAL_PATTERN = re.compile(
 
 @dataclass(frozen=True)
 class OperatorInboxSourceContract:
-    config_schema_version: str
-    event_schema_version: str
-    processed_schema_version: str
-    message_id_pattern: re.Pattern[str]
-    event_id_pattern: re.Pattern[str]
-    sender_profile_pattern: re.Pattern[str]
-    required_sender_identity: str
+    """Map validated provider observations to the shared urgency vocabulary."""
+
     reply_flag_field: str
     operator_display_name_field: str
-    destination_field: str
-    destination_pattern: re.Pattern[str]
     attachment_count_field: str
     addressed_flag_field: str | None = None
-
-
-def _safe_inbox_path(project: Path, raw_path: object) -> Path:
-    relative = PurePosixPath(str(raw_path or "").strip().replace("\\", "/"))
-    if (
-        not relative.parts
-        or relative.is_absolute()
-        or ".." in relative.parts
-        or relative.parts[:2] != (".loopx", "inbox")
-    ):
-        raise ValueError("operator inbox path must stay under .loopx/inbox")
-    resolved = (project / Path(*relative.parts)).resolve()
-    try:
-        resolved.relative_to(project)
-    except ValueError as exc:
-        raise ValueError("operator inbox path escapes the project") from exc
-    return resolved
-
-
-def _read_mapping(path: Path) -> Mapping[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, Mapping):
-        raise TypeError(f"operator inbox JSON must be an object: {path.name}")
-    return payload
-
-
-def _pending_events(
-    inbox: Path,
-    *,
-    source_contract: OperatorInboxSourceContract,
-) -> list[dict[str, Any]]:
-    processed_path = inbox / "processed.json"
-    processed: set[str] = set()
-    try:
-        processed_payload = _read_mapping(processed_path)
-    except FileNotFoundError:
-        pass
-    else:
-        if (
-            processed_payload.get("schema_version")
-            != source_contract.processed_schema_version
-        ):
-            raise ValueError("operator inbox processed-state schema is invalid")
-        message_ids = processed_payload.get("message_ids")
-        if not isinstance(message_ids, list):
-            raise ValueError("operator inbox processed message_ids must be a list")
-        processed = {
-            str(value)
-            for value in message_ids
-            if source_contract.message_id_pattern.fullmatch(str(value))
-        }
-
-    events: dict[str, dict[str, Any]] = {}
-    for path in sorted(inbox.glob("*.json")) if inbox.is_dir() else []:
-        if path.name == "processed.json":
-            continue
-        try:
-            payload = _read_mapping(path)
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            continue
-        message_id = str(payload.get("message_id") or "").strip()
-        event_id = str(payload.get("event_id") or message_id).strip()
-        parent_id = str(payload.get("parent_id") or "").strip()
-        root_id = str(payload.get("root_id") or "").strip()
-        has_reply_target = bool(
-            source_contract.message_id_pattern.fullmatch(parent_id)
-            or (
-                source_contract.message_id_pattern.fullmatch(root_id)
-                and root_id != message_id
-            )
-        )
-        content = " ".join(str(payload.get("content") or "").split())[:1200]
-        raw_attachment_count = payload.get(source_contract.attachment_count_field, 0)
-        if (
-            isinstance(raw_attachment_count, bool)
-            or not isinstance(raw_attachment_count, int)
-            or not 0 <= raw_attachment_count <= 50
-        ):
-            continue
-        attachment_count = raw_attachment_count
-        if (
-            payload.get("schema_version") != source_contract.event_schema_version
-            or not source_contract.message_id_pattern.fullmatch(message_id)
-            or not source_contract.event_id_pattern.fullmatch(event_id)
-            or (not content and attachment_count == 0)
-        ):
-            continue
-        event = {
-            "message_id": message_id,
-            "create_time": str(payload.get("create_time") or "")[:40],
-            "content": content,
-            "attachment_count": attachment_count,
-            "reply_context_verified": payload.get("reply_context_verified") is True,
-            "reply_to_operator": bool(
-                payload.get("reply_context_verified") is True
-                and has_reply_target
-                and payload.get(source_contract.reply_flag_field) is True
-            ),
-        }
-        if source_contract.addressed_flag_field is not None:
-            event["addressed_to_operator"] = bool(
-                payload.get(source_contract.addressed_flag_field) is True
-            )
-        events.setdefault(message_id, event)
-    return [
-        event for message_id, event in events.items() if message_id not in processed
-    ]
 
 
 def _parse_event_time(value: object) -> datetime | None:
@@ -199,138 +83,65 @@ def operator_inbox_attention_kind(
 
 def project_operator_inbox_urgency(
     *,
-    project: str | Path,
-    config_path: str | Path,
+    config: Mapping[str, Any],
+    pending: Iterable[Mapping[str, Any]],
     source_contract: OperatorInboxSourceContract,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Project provider-owned inbox files into a content-free control-plane read model."""
+    """Reduce validated observations without retaining message bodies or reading provider files."""
 
-    root = Path(project).expanduser().resolve()
-    path = Path(config_path).expanduser()
-    path = (path if path.is_absolute() else root / path).resolve()
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise ValueError("operator inbox config must stay inside the project") from exc
-    config = _read_mapping(path)
-    if config.get("schema_version") != source_contract.config_schema_version:
-        raise ValueError("operator inbox config schema is invalid")
-    enabled = config.get("enabled") is True
-    capture_scope = str(config.get("capture_scope") or "addressed_only").strip()
-    if capture_scope not in CAPTURE_SCOPES:
-        raise ValueError("operator inbox capture_scope is invalid")
-    reply = config.get("reply")
-    if reply is not None and not isinstance(reply, Mapping):
-        raise ValueError("operator inbox reply config must be an object")
-    reply = reply if isinstance(reply, Mapping) else {}
-    reply_enabled = reply.get("enabled") is True
-    operator_display_name = " ".join(
-        str(reply.get(source_contract.operator_display_name_field) or "").split()
-    )[:100]
-    sender_profile = str(reply.get("sender_profile") or "").strip()
-    sender_identity = str(reply.get("sender_identity") or "").strip()
-    destination = str(reply.get(source_contract.destination_field) or "").strip()
-    if reply_enabled and (
-        not source_contract.sender_profile_pattern.fullmatch(sender_profile)
-        or sender_profile.lower() == "default"
-        or sender_identity != source_contract.required_sender_identity
-        or not operator_display_name
-        or not source_contract.destination_pattern.fullmatch(destination)
-    ):
-        raise ValueError(
-            "enabled operator inbox reply does not satisfy its source contract"
-        )
-    material_review = config.get("material_review")
-    if material_review is not None and not isinstance(material_review, Mapping):
-        raise ValueError("operator inbox material_review config must be an object")
-    material_review = (
-        material_review if isinstance(material_review, Mapping) else {}
-    )
-    material_review_enabled = material_review.get("enabled") is True
-    raw_drain_limit = material_review.get("drain_limit", 20)
-    if (
-        isinstance(raw_drain_limit, bool)
-        or not isinstance(raw_drain_limit, int)
-        or not 1 <= raw_drain_limit <= 100
-    ):
-        raise ValueError("operator inbox material_review drain_limit is invalid")
-    if material_review_enabled and capture_scope != "configured_chat_all":
-        raise ValueError(
-            "operator inbox material_review requires configured_chat_all capture"
-        )
-    if not enabled:
-        return {
-            "schema_version": OPERATOR_INBOX_URGENCY_SCHEMA_VERSION,
-            "enabled": False,
-            "pending_count": 0,
-            "direct_question_count": 0,
-            "direct_mention_count": 0,
-            "reply_to_operator_count": 0,
-            "attention_required_count": 0,
-            "reply_due": False,
-            "material_review_count": 0,
-            "material_attachment_count": 0,
-            "material_review_due": False,
-            "material_review_drain_limit": raw_drain_limit,
-            "local_private_content_returned": False,
-        }
-
-    inbox = _safe_inbox_path(root, config.get("inbox_dir"))
-    pending = _pending_events(
-        inbox,
-        source_contract=source_contract,
-    )
-    kinds = [
-        operator_inbox_attention_kind(
-            event,
-            operator_display_name=operator_display_name,
-            capture_scope=capture_scope,
-        )
-        for event in pending
-    ]
-    direct_question_count = kinds.count("direct_question")
-    direct_mention_count = kinds.count("direct_mention")
-    reply_to_operator_count = kinds.count("reply_to_operator")
-    attention_required_count = (
-        direct_question_count + direct_mention_count + reply_to_operator_count
-    )
-    material_review_events = [
-        event
-        for event, kind in zip(pending, kinds, strict=True)
-        if kind is None
-    ]
-    material_review_count = len(material_review_events)
-    material_attachment_count = sum(
-        int(event.get("attachment_count") or 0)
-        for event in material_review_events
-    )
-    parsed_times = [
-        parsed
-        for event in pending
-        if (parsed := _parse_event_time(event.get("create_time"))) is not None
-    ]
-    oldest = min(parsed_times) if parsed_times else None
-    current = (now or datetime.now(UTC)).astimezone(UTC)
-    return {
+    material = config["material_review"]
+    reply = config["reply"]
+    capture_scope = config["capture_scope"]
+    result: dict[str, Any] = {
         "schema_version": OPERATOR_INBOX_URGENCY_SCHEMA_VERSION,
-        "enabled": True,
-        "thread_complete": capture_scope == "configured_chat_all",
-        "pending_count": len(pending),
-        "direct_question_count": direct_question_count,
-        "direct_mention_count": direct_mention_count,
-        "reply_to_operator_count": reply_to_operator_count,
-        "attention_required_count": attention_required_count,
-        "oldest_pending_at": oldest.isoformat() if oldest else None,
-        "oldest_pending_age_seconds": (
-            max(0, int((current - oldest).total_seconds())) if oldest else None
-        ),
-        "reply_due": bool(attention_required_count > 0 and reply_enabled),
-        "material_review_count": material_review_count,
-        "material_attachment_count": material_attachment_count,
-        "material_review_due": bool(
-            material_review_enabled and material_review_count > 0
-        ),
-        "material_review_drain_limit": raw_drain_limit,
+        "enabled": config["enabled"],
+        "pending_count": 0,
+        "direct_question_count": 0,
+        "direct_mention_count": 0,
+        "reply_to_operator_count": 0,
+        "attention_required_count": 0,
+        "reply_due": False,
+        "material_review_count": 0,
+        "material_attachment_count": 0,
+        "material_review_due": False,
+        "material_review_drain_limit": material["drain_limit"],
         "local_private_content_returned": False,
     }
+    if not config["enabled"]:
+        return result
+
+    oldest: datetime | None = None
+    for event in pending:
+        result["pending_count"] += 1
+        parsed = _parse_event_time(event.get("create_time"))
+        if parsed is not None and (oldest is None or parsed < oldest):
+            oldest = parsed
+        normalized = {
+            "content": event.get("content"),
+            "reply_context_verified": event.get("reply_context_verified"),
+            "reply_to_operator": event.get(source_contract.reply_flag_field),
+        }
+        if source_contract.addressed_flag_field is not None:
+            normalized["addressed_to_operator"] = event.get(source_contract.addressed_flag_field)
+        kind = operator_inbox_attention_kind(
+            normalized,
+            operator_display_name=reply[source_contract.operator_display_name_field],
+            capture_scope=capture_scope,
+        )
+        if kind is None:
+            result["material_review_count"] += 1
+            result["material_attachment_count"] += event[source_contract.attachment_count_field]
+        else:
+            result[kind + "_count"] += 1
+            result["attention_required_count"] += 1
+
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    result.update(
+        thread_complete=capture_scope == "configured_chat_all",
+        oldest_pending_at=oldest.isoformat() if oldest else None,
+        oldest_pending_age_seconds=max(0, int((current - oldest).total_seconds())) if oldest else None,
+        reply_due=reply["enabled"] and result["attention_required_count"] > 0,
+        material_review_due=material["enabled"] and result["material_review_count"] > 0,
+    )
+    return result

@@ -50,7 +50,7 @@ from .slash_command_files import (
     target_status as _target_status,
 )
 from .slash_commands import build_slash_command_catalog
-from .zcode_goal_mode import zcode_home as _zcode_home
+from .hosts.zcode_goal_mode import zcode_home as _zcode_home
 
 SCHEMA_VERSION = "loopx_slash_command_install_v0"
 OPENCODE_GOAL_DEPENDENCIES = {
@@ -226,7 +226,7 @@ def _command_prompt_specs(
                 line
                 for line in [
                     "Visible command arguments: `$ARGUMENTS`.",
-                    "Identify the exact current host surface (codex-app, trae_app, codex-app-ssh, codex-ide-plugin, codex-cli-tui, opencode, opencode2, traex-cli, pi, gemini-cli, cursor-agent, zcode, antigravity-app, agy, kiro-cli, deepseek-harness, or ark-managed-agent).",
+                    "Identify the exact current host surface (codex-app, trae_app, codex-app-ssh, codex-ide-plugin, codex-cli-tui, opencode, opencode2, traex-cli, pi, gemini-cli, cursor-agent, zcode, antigravity-app, agy, kiro-cli, or deepseek-harness).",
                     _loopx_start_goal_arguments_instruction(
                         cli_bin=cli_bin,
                         host_surface=None,
@@ -489,7 +489,6 @@ def materialize_loopx_entry_skill(
 
     if host_surface not in {
         None,
-        "ark-managed-agent",
         "deepseek-harness-native",
         "agy",
         "antigravity-app",
@@ -519,17 +518,6 @@ def materialize_loopx_entry_skill(
                 "argument_hint": "[task text]",
                 "instructions": _dsh_native_loopx_instructions(cli_bin=cli_bin),
             }
-        elif host_surface:
-            instructions = list(spec["instructions"])
-            instructions[1] = (
-                "This entry skill is installed for the exact current host "
-                f"`{host_surface}`; do not infer or substitute another host surface."
-            )
-            instructions[2] = _loopx_start_goal_arguments_instruction(
-                cli_bin=cli_bin,
-                host_surface=host_surface,
-            )
-            spec = {**spec, "instructions": instructions}
         content = _command_skill_content(
             spec,
             surface=(
@@ -635,7 +623,7 @@ def _provisioned_mcp_interpreter() -> str | None:
     dedicated venv and one `mcp` dependency.
     """
     try:
-        from loopx.claude_goal_mode.scripts import install as claude_install
+        from loopx.hosts.claude_goal_mode.scripts import install as claude_install
     except ImportError:
         return None
     try:
@@ -670,7 +658,7 @@ def _mcp_command_for_script(script: Path) -> tuple[str, str] | None:
 def _loopx_mcp_command() -> tuple[str, str] | None:
     """The shared Claude-profile server Cursor registers."""
     try:
-        from loopx.claude_goal_mode.scripts import install as claude_install
+        from loopx.hosts.claude_goal_mode.scripts import install as claude_install
     except ImportError:
         return None
     return _mcp_command_for_script(Path(claude_install._p("mcp", "loopx_mcp.py")))

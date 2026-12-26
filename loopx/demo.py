@@ -1,17 +1,33 @@
 from __future__ import annotations
 
 from pathlib import Path
+from importlib import import_module
+import stat
 from typing import Any
 
-from .bootstrap import (
-    DEFAULT_DOMAIN,
-    bootstrap_project,
-)
-from .paths import select_default_runtime_root
-from .quota import build_quota_should_run
-from .state_refresh import refresh_state_run
-from .status import collect_status
-from .control_plane.todos.mutation_api import add_goal_todo
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_DOMAIN": (".bootstrap", "DEFAULT_DOMAIN"),
+    "bootstrap_project": (".bootstrap", "bootstrap_project"),
+    "select_default_runtime_root": (".paths", "select_default_runtime_root"),
+    "validate_goal_id_path_segment": (".paths", "validate_goal_id_path_segment"),
+    "build_quota_should_run": (".quota", "build_quota_should_run"),
+    "refresh_state_run": (".state_refresh", "refresh_state_run"),
+    "collect_status": (".status", "collect_status"),
+    "add_goal_todo": (".control_plane.todos.mutation_api", "add_goal_todo"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DEFAULT_DEMO_PROJECT = Path("/tmp/loopx-demo")
@@ -46,19 +62,93 @@ def _first_queue_item(status_payload: dict[str, Any], goal_id: str) -> dict[str,
     return None
 
 
+def _require_non_blank_text(value: object, *, flag: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{flag} must be non-empty text without NUL")
+    return value
+
+
+def _check_directory_ancestors(target: Path, *, flag: str) -> None:
+    for parent in target.parents:
+        try:
+            parent_lstat = parent.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise ValueError(f"{flag} parent path is not accessible") from exc
+        if stat.S_ISLNK(parent_lstat.st_mode):
+            try:
+                parent_stat = parent.stat()
+            except FileNotFoundError as exc:
+                raise ValueError(f"{flag} has a broken symlink parent") from exc
+            except NotADirectoryError as exc:
+                raise ValueError(f"{flag} has a non-directory parent") from exc
+            except OSError as exc:
+                raise ValueError(f"{flag} parent path could not be resolved") from exc
+            if not stat.S_ISDIR(parent_stat.st_mode):
+                raise ValueError(f"{flag} has a non-directory parent")
+        elif not stat.S_ISDIR(parent_lstat.st_mode):
+            raise ValueError(f"{flag} has a non-directory parent")
+
+
+def validate_demo_directory_target(raw: str | Path, *, flag: str) -> Path:
+    raw_text = str(raw) if isinstance(raw, Path) else raw
+    if not isinstance(raw_text, str) or not raw_text.strip() or "\0" in raw_text:
+        raise ValueError(f"{flag} must be a non-empty directory path without NUL")
+    try:
+        target = Path(raw_text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {flag}: could not expand user home directory") from exc
+    _check_directory_ancestors(target, flag=flag)
+    try:
+        lstat_res = target.lstat()
+    except FileNotFoundError:
+        return target.resolve()
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} has a non-directory parent") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+    if stat.S_ISLNK(lstat_res.st_mode):
+        try:
+            target_stat = target.stat()
+        except FileNotFoundError as exc:
+            raise ValueError(f"{flag} is a broken symlink") from exc
+        except NotADirectoryError as exc:
+            raise ValueError(f"{flag} has a non-directory parent") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} could not be resolved") from exc
+        if not stat.S_ISDIR(target_stat.st_mode):
+            raise ValueError(f"{flag} must be a directory, not a file")
+    elif not stat.S_ISDIR(lstat_res.st_mode):
+        raise ValueError(f"{flag} must be a directory, not a file")
+    return target.resolve()
+
+
 def run_demo(
     *,
-    project: Path,
-    runtime_root: Path | None,
+    project: Path | str,
+    runtime_root: Path | str | None,
     goal_id: str,
     objective: str,
     user_todo: str,
     agent_todo: str,
 ) -> dict[str, Any]:
-    project = project.expanduser().resolve()
-    runtime_root = runtime_root.expanduser().resolve() if runtime_root else select_default_runtime_root()
+    goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
+    objective = _require_non_blank_text(objective, flag="--objective")
+    user_todo = _require_non_blank_text(user_todo, flag="--user-todo")
+    agent_todo = _require_non_blank_text(agent_todo, flag="--agent-todo")
+    project = validate_demo_directory_target(project, flag="--project")
+    runtime_root = (
+        validate_demo_directory_target(runtime_root, flag="--runtime-root")
+        if runtime_root is not None
+        else _resolve("select_default_runtime_root")()
+    )
     registry_path = project / ".loopx" / "registry.json"
     goal_doc = project / "GOAL.md"
+    if goal_doc.is_symlink() and not goal_doc.exists():
+        raise ValueError("GOAL.md inside --project is a broken symlink")
+    if goal_doc.exists() and not goal_doc.is_file():
+        raise ValueError("GOAL.md inside --project must be a file, not a directory")
     project.mkdir(parents=True, exist_ok=True)
     if goal_doc.exists():
         goal_doc_action = "kept-existing"
@@ -66,13 +156,13 @@ def run_demo(
         goal_doc.write_text(f"{objective}\n", encoding="utf-8")
         goal_doc_action = "created"
 
-    bootstrap = bootstrap_project(
+    bootstrap = _resolve("bootstrap_project")(
         project=project,
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
         objective=objective,
-        domain=DEFAULT_DOMAIN,
+        domain=_resolve("DEFAULT_DOMAIN"),
         role="controller",
         parent_goal_id=None,
         state_file=None,
@@ -88,6 +178,7 @@ def run_demo(
         dry_run=False,
         sync_global=False,
     )
+    add_goal_todo = _resolve("add_goal_todo")
     user_todo_payload = add_goal_todo(
         registry_path=registry_path,
         goal_id=goal_id,
@@ -103,7 +194,7 @@ def run_demo(
         role="agent",
         text=agent_todo,
     )
-    refresh = refresh_state_run(
+    refresh = _resolve("refresh_state_run")(
         registry_path=registry_path,
         runtime_root_override=str(runtime_root),
         goal_id=goal_id,
@@ -114,13 +205,13 @@ def run_demo(
         dry_run=False,
         sync_global=False,
     )
-    status_payload = collect_status(
+    status_payload = _resolve("collect_status")(
         registry_path=registry_path,
         runtime_root_override=str(runtime_root),
         limit=5,
         goal_id=goal_id,
     )
-    quota = build_quota_should_run(status_payload, goal_id=goal_id)
+    quota = _resolve("build_quota_should_run")(status_payload, goal_id=goal_id)
     queue_item = _first_queue_item(status_payload, goal_id)
     state_file = bootstrap.get("state_file")
     return {

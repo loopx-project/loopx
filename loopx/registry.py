@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, cast
 
 import json
@@ -9,15 +10,97 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .authority import authority_registry_summary
-from .control_plane import compact_control_plane_policy, control_plane_policy_summary
-from .control_plane.goals.contract_health import contract_error_diagnostic
-from .control_plane.projects.registry_codec import load_registry
-from .execution_profile import compact_execution_profile, execution_profile_summary
-from .file_lock import write_json_atomic
-from .explore_graph import compact_explore_graph_policy
-from .orchestration import compact_orchestration_policy, orchestration_policy_summary
-from .presentation.markdown import markdown_code, markdown_table_row, markdown_table_separator
+
+def authority_registry_summary(*args: Any, **kwargs: Any) -> Any:
+    from .authority import authority_registry_summary as _authority_registry_summary
+
+    return _authority_registry_summary(*args, **kwargs)
+
+
+def compact_control_plane_policy(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane import compact_control_plane_policy as _compact_control_plane_policy
+
+    return _compact_control_plane_policy(*args, **kwargs)
+
+
+def control_plane_policy_summary(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane import control_plane_policy_summary as _control_plane_policy_summary
+
+    return _control_plane_policy_summary(*args, **kwargs)
+
+
+def goal_activation_state(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.goals.activation import goal_activation_state as _goal_activation_state
+
+    return _goal_activation_state(*args, **kwargs)
+
+
+def contract_error_diagnostic(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.goals.contract_health import (
+        contract_error_diagnostic as _contract_error_diagnostic,
+    )
+
+    return _contract_error_diagnostic(*args, **kwargs)
+
+
+def load_registry(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.projects.registry_codec import load_registry as _load_registry
+
+    return _load_registry(*args, **kwargs)
+
+
+def compact_execution_profile(*args: Any, **kwargs: Any) -> Any:
+    from .execution_profile import compact_execution_profile as _compact_execution_profile
+
+    return _compact_execution_profile(*args, **kwargs)
+
+
+def execution_profile_summary(*args: Any, **kwargs: Any) -> Any:
+    from .execution_profile import execution_profile_summary as _execution_profile_summary
+
+    return _execution_profile_summary(*args, **kwargs)
+
+
+def write_json_atomic(*args: Any, **kwargs: Any) -> Any:
+    from .file_lock import write_json_atomic as _write_json_atomic
+
+    return _write_json_atomic(*args, **kwargs)
+
+
+def compact_explore_graph_policy(*args: Any, **kwargs: Any) -> Any:
+    from .explore_graph import compact_explore_graph_policy as _compact_explore_graph_policy
+
+    return _compact_explore_graph_policy(*args, **kwargs)
+
+
+def compact_orchestration_policy(*args: Any, **kwargs: Any) -> Any:
+    from .orchestration import compact_orchestration_policy as _compact_orchestration_policy
+
+    return _compact_orchestration_policy(*args, **kwargs)
+
+
+def orchestration_policy_summary(*args: Any, **kwargs: Any) -> Any:
+    from .orchestration import orchestration_policy_summary as _orchestration_policy_summary
+
+    return _orchestration_policy_summary(*args, **kwargs)
+
+
+def markdown_code(*args: Any, **kwargs: Any) -> Any:
+    from .presentation.markdown import markdown_code as _markdown_code
+
+    return _markdown_code(*args, **kwargs)
+
+
+def markdown_table_row(*args: Any, **kwargs: Any) -> Any:
+    from .presentation.markdown import markdown_table_row as _markdown_table_row
+
+    return _markdown_table_row(*args, **kwargs)
+
+
+def markdown_table_separator(*args: Any, **kwargs: Any) -> Any:
+    from .presentation.markdown import markdown_table_separator as _markdown_table_separator
+
+    return _markdown_table_separator(*args, **kwargs)
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -69,6 +152,16 @@ def stable_path_key(path: Path) -> str:
         return str(path.expanduser())
 
 
+def validated_registry_goals(payload: Mapping[str, Any]) -> list[Any]:
+    """Return the validated ``goals`` list or raise on a non-list ``goals`` field."""
+    if "goals" not in payload:
+        return []
+    goals = payload["goals"]
+    if not isinstance(goals, list):
+        raise ValueError("goals must be a list")
+    return goals
+
+
 def registry_goals(registry: dict[str, Any]) -> list[dict[str, Any]]:
     goals = registry.get("goals")
     if not isinstance(goals, list):
@@ -99,14 +192,22 @@ _GIT_PROBE_TIMEOUT_SECONDS = 1.5
 _GIT_PROBE_DRAIN_SECONDS = 1.0
 
 
-def _definitely_outside_git_worktree(probe_dir: Path) -> bool:
+def _definitely_outside_git_worktree(probe_dir: Path) -> bool | None:
+    """None requests explicit root discovery. Only Git decides worktree membership."""
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
-        return False
+        return None
     try:
         current = probe_dir.resolve(strict=True)
     except OSError:
-        return False
-    return not any(os.path.lexists(parent / ".git") for parent in (current, *current.parents))
+        return None
+    ceilings = os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
+    past_ceiling = False
+    for parent in (current, *current.parents):
+        if str(parent) in ceilings:
+            past_ceiling = True
+        if os.path.lexists(parent / ".git"):
+            return None if past_ceiling else False
+    return True
 
 
 def _release_probe_pipes(process: subprocess.Popen[str]) -> None:
@@ -186,7 +287,8 @@ def _registry_git_probe(path: Path) -> dict[str, Any]:
     # same registry more than once per command, so avoid a guaranteed-failing
     # subprocess while retaining the Git path for worktrees, submodules, and
     # explicit environment overrides.
-    if _definitely_outside_git_worktree(probe_dir):
+    outside = _definitely_outside_git_worktree(probe_dir)
+    if outside:
         if shutil.which("git") is None:
             return unavailable()
         return {
@@ -198,24 +300,46 @@ def _registry_git_probe(path: Path) -> dict[str, Any]:
             "worktree_root_recorded": False,
         }
 
-    root = run_git("rev-parse", "--show-toplevel")
-    if root is None or root.returncode != 0:
-        return {**unavailable(), "worktree_discovery_unknown": True}
+    # check-ignore requires a worktree, so a normal answer establishes discovery.
+    # Its default index matching can select a sibling for a name like a[1].
+    # Ask only for ignore rules, then check the literal index entry separately.
+    lookup_dir = probe_dir
+    rel_path = f"./{path.name}"
+    ignored_result = None
+    if (
+        outside is False and not path.is_symlink() and not path.is_dir()
+        and not os.environ.get("GIT_COMMON_DIR") and not os.environ.get("GIT_INDEX_FILE")
+    ):
+        ignored_result = run_git("check-ignore", "--no-index", "-q", "--", rel_path)
+        if ignored_result is None:
+            return {**unavailable(), "worktree_discovery_unknown": True}
+    if ignored_result is None or ignored_result.returncode not in (0, 1):
+        # Resolve aliases and explicit worktrees from the root. An ignore-rule
+        # error must not suppress an otherwise available tracking decision.
+        root = run_git("rev-parse", "--show-toplevel")
+        if root is None or root.returncode != 0:
+            return {**unavailable(), "worktree_discovery_unknown": True}
+        lookup_dir = Path(root.stdout.removesuffix("\n"))
+        try:
+            rel_path = "./" + os.path.relpath(path.resolve(), lookup_dir)
+        except (OSError, ValueError):
+            return {**unavailable(), "inside_worktree": True}
+        if ignored_result is None:
+            ignored_result = run_git("check-ignore", "--no-index", "-q", "--", rel_path, cwd=lookup_dir)
 
-    root_path = Path(root.stdout.strip())
-    try:
-        rel_path = os.path.relpath(path.resolve(), root_path)
-    except (OSError, ValueError):
-        rel_path = path.name
-    tracked_result = run_git("ls-files", "--error-unmatch", "--", rel_path, cwd=root_path)
-    ignored_result = run_git("check-ignore", "-q", "--", rel_path, cwd=root_path)
+    tracked_result = run_git(
+        "--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel_path, cwd=lookup_dir,
+    )
     tracking_available = tracked_result is not None and tracked_result.returncode in (0, 1)
     return {
         "available": tracking_available,
         "probe_status": "ok" if tracking_available else "git_unavailable",
         "inside_worktree": True,
         "tracked": tracked_result is not None and tracked_result.returncode == 0,
-        "ignored": ignored_result is not None and ignored_result.returncode == 0,
+        "ignored": (
+            tracked_result is not None and tracked_result.returncode == 1
+            and ignored_result is not None and ignored_result.returncode == 0
+        ),
         "worktree_root_recorded": False,
     }
 
@@ -296,7 +420,7 @@ def _boundary_kind_from_classification(classification: str) -> str:
     }.get(classification, "unknown_registry_boundary")
 
 
-def inspect_registry_boundary(path: Path) -> dict[str, Any]:
+def inspect_registry_boundary(path: Path, *, registry: dict[str, Any] | None = None) -> dict[str, Any]:
     expanded = path.expanduser()
     if not expanded.exists():
         return {
@@ -307,7 +431,7 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
             "exists": False,
             "error": "registry file does not exist",
         }
-    payload = load_registry(expanded)
+    payload = registry if registry is not None else load_registry(expanded)
     markers = registry_private_markers(payload)
     classification = classify_registry_boundary(expanded, payload, markers)
     git = _registry_git_probe(expanded)
@@ -330,9 +454,9 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
     if classification == "public_safe_projection" and not github_push_allowed:
         risks.append("public_safe_projection_is_not_runtime_publish_artifact")
 
-    goal_count = len(registry_goals(payload))
+    goals = registry_goals(payload)
     authority_source_count = 0
-    for goal in registry_goals(payload):
+    for goal in goals:
         sources = goal.get("authority_sources")
         if isinstance(sources, list):
             authority_source_count += len(sources)
@@ -350,7 +474,7 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
         "registry_role": _registry_role(payload) or None,
         "classification": classification,
         "boundary_kind": _boundary_kind_from_classification(classification),
-        "goal_count": goal_count,
+        "goal_count": len(goals),
         "authority_source_count": authority_source_count,
         "private_marker_count": len(markers),
         "private_markers": markers,
@@ -371,7 +495,7 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
     }
 
 
-def inspect_registry(path: Path) -> dict[str, Any]:
+def inspect_registry(path: Path, *, registry: dict[str, Any] | None = None) -> dict[str, Any]:
     from .quota import goal_quota_config
 
     if not path.exists():
@@ -381,10 +505,8 @@ def inspect_registry(path: Path) -> dict[str, Any]:
             "error": "registry file does not exist",
         }
 
-    payload = load_registry(path)
-    goals = payload.get("goals") or []
-    if not isinstance(goals, list):
-        raise ValueError("goals must be a list")
+    payload = registry if registry is not None else load_registry(path)
+    goals = validated_registry_goals(payload)
 
     inspected_goals: list[dict[str, Any]] = []
     status_counts: dict[str, int] = {}
@@ -491,11 +613,22 @@ def inspect_registry(path: Path) -> dict[str, Any]:
                 goal_id=goal_id or None,
             )
 
+        try:
+            activation_state = goal_activation_state(raw_goal).value
+        except ValueError:
+            activation_state = None
+            add_problem(
+                "registry_goal_invalid_activation",
+                f"{goal_id or '<missing>'}: invalid Goal activation",
+                goal_id=goal_id or None,
+            )
+
         inspected_goals.append(
             {
                 "id": goal_id,
                 "domain": raw_goal.get("domain"),
                 "status": status,
+                "activation_state": activation_state,
                 "role": raw_goal.get("role") or "controller",
                 "parent_goal_id": raw_goal.get("parent_goal_id"),
                 "repo": repo_text,

@@ -228,7 +228,7 @@ class GoalModeMCPControlPlane:
         return self.should_run()
 
     def host_prompt(self) -> str:
-        from .claude_goal_mode.scripts.goalmode_cmd import loop_execution_content
+        from .hosts.claude_goal_mode.scripts.goalmode_cmd import loop_execution_content
         state = self.state()
         goal_id, agent_id = state.get("goal_id"), state.get("agent_id")
         if not goal_id or not agent_id:
@@ -354,6 +354,8 @@ class GoalModeMCPControlPlane:
 def create_fastmcp_server(
     config: GoalModeMCPConfig,
     context_resolver: ContextResolver,
+    *,
+    closeout_resolver: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ):
     try:
         from mcp.server.fastmcp import FastMCP
@@ -365,6 +367,21 @@ def create_fastmcp_server(
         ) from exc
 
     control = GoalModeMCPControlPlane(config, context_resolver)
+    # The binding locates the existing claim. Core still verifies its receipt,
+    # expiry and identity. Never redirect an old claim to the registry default.
+    claimed: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+
+    def settlement_control(todo_id: str, agent_id: str, reference: str | None = None):
+        if closeout_resolver is None or control.state():
+            return control
+        pinned = claimed.get((todo_id, agent_id))
+        if not pinned or (reference is not None and reference != pinned[0]):
+            return control
+        binding = closeout_resolver(pinned[1])
+        if not binding or binding != pinned[1]:
+            return control
+        return GoalModeMCPControlPlane(config, lambda: binding)
+
     completion_arguments = frozenset(inspect.signature(control.complete_task).parameters)
 
     class GoalModeServer(FastMCP):
@@ -401,7 +418,19 @@ def create_fastmcp_server(
     @server.tool()
     def claim_task(todo_id: str, agent_id: str) -> str:
         """Claim one Todo; retain its claim_operation_id for updates and completion."""
-        return control.claim_task(todo_id, agent_id)
+        if closeout_resolver is None:
+            return control.claim_task(todo_id, agent_id)
+        binding = control.state()
+        result = GoalModeMCPControlPlane(config, lambda: binding).claim_task(todo_id, agent_id)
+        try:
+            payload = json.loads(result)
+        except ValueError:
+            return result
+        if isinstance(payload, dict) and payload.get("ok") is True:
+            reference = payload.get("claim_operation_id")
+            if isinstance(reference, str) and reference:
+                claimed[todo_id, agent_id] = (reference, binding)
+        return result
 
     @server.tool()
     def review_task_vision(
@@ -420,7 +449,7 @@ def create_fastmcp_server(
         still requires a successor, no_followup asserts no remaining scoped work.
         An unchanged reason requires an existing valid vision. Recheck should_run.
         """
-        return control.review_task_vision(todo_id, agent_id, agent_vision, vision_unchanged_reason, read_context_id)
+        return settlement_control(todo_id, agent_id).review_task_vision(todo_id, agent_id, agent_vision, vision_unchanged_reason, read_context_id)
 
     @server.tool()
     def complete_task(
@@ -449,8 +478,9 @@ def create_fastmcp_server(
         When a settled result includes result_details, use its command to read
         the original receipt if more detail is needed.
         """
-        claude_binding = control.state() if config.legacy_host_surface == "claude_code" else None
-        output = control.complete_task(
+        target = settlement_control(todo_id, agent_id, claim_operation_id or "")
+        claude_binding = target.state() if config.legacy_host_surface == "claude_code" else None
+        output = target.complete_task(
             todo_id,
             agent_id,
             evidence,

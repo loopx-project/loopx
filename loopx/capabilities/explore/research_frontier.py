@@ -5,12 +5,11 @@ work authority is performed while projecting research evidence.
 """
 from __future__ import annotations
 
-from typing import Any, Iterator, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from .machine_defaults import resolve_explore_goal
 
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
 from pathlib import Path
 
 from ...control_plane.work_items.autonomous_replan_obligation import build_autonomous_replan_obligation_payload
@@ -204,39 +203,3 @@ def attach_research_execution_projection(
         if len(gaps) > 3:
             facts.append(f"{len(gaps) - 3} additional execution candidates omitted")
         node["research_summary"] = "\n".join([node.get("research_summary") or "", *facts]).strip()
-
-
-@contextmanager
-def hold_research_completion_evidence(
-    *, registry_path: Path, runtime_root: Path, goal_id: str, todo: Mapping[str, Any],
-    state_text: str, actor_agent_id: str | None,
-) -> Iterator[dict[str, Any] | None]:
-    """Legacy writer transport; the same typed rule guards canonical commits."""
-    from ...history import load_registry
-    from ...materials import find_registry_goal
-    from ...file_lock import exclusive_file_lock
-    from .result_log import build_explore_result_projection, explore_result_log_path, load_explore_result_events_strict
-    if not (todo.get("action_kind") == "joint_probe" or todo.get("explore_result_node_refs")
-            or todo.get("replan_obligation_id") or todo.get("capability_binding_ref")):
-        yield None
-        return
-    goal = find_registry_goal(load_registry(registry_path), goal_id) or {}
-    harness = (resolve_explore_goal(goal, runtime_root).get("spawn_policy") or {}).get("explore_harness") or {}
-    policy = _research_result("explore.research.composition_policy", {"harness": harness})
-    if not policy["enabled"] or todo.get("status") == "done" or todo.get("role") == "user":
-        yield None
-        return
-    todos = read_research_todo_history(runtime_root=runtime_root, goal=goal, state_text=state_text)
-    path = explore_result_log_path(runtime_root, goal_id)
-    with exclusive_file_lock(path, operation="research-legacy-completion"):
-        events = load_explore_result_events_strict(path, goal_id=goal_id)
-        projection = build_explore_result_projection(events, goal_id=goal_id)
-        frontier = build_research_composition_frontier(projection,
-            candidate_sources=[{"node_id": e["result_id"], "research_observation": e["research_observation"]}
-                               for e in events if e.get("research_observation")],
-            harness=harness, todos=todos, agent_id=actor_agent_id or todo.get("claimed_by"))
-        guard = _research_result("explore.research.completion", {"frontier": frontier,
-            "todo": _research_todo_facts(todo), "actor_agent_id": actor_agent_id, "goal_id": goal_id})
-        if guard["allowed"] is not True:
-            raise ValueError(str(guard["reason"]))
-        yield guard["evidence"]

@@ -16,9 +16,9 @@ import pytest
 
 from test_original_task_entry import cart_host as cart_host
 from test_new_goal_storage_defaults import environment as environment
-from loopx.chat_actions import ChatActionService
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.actions import ChatActionService
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.chat_turn_acceptance import CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
@@ -67,6 +67,71 @@ def wait_for_creation_turn(controller, session_id, operation_id, *, timeout=15):
 def task_row(runtime, todo_id):
     authority = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="cart-repair", include_leases=True)
     return next(row for row in authority["todos"] if row["todo_id"] == todo_id)
+
+
+@pytest.mark.parametrize("agent,permission", [
+    ("codex", "workspace_write_on_confirmation"), ("pi", "workspace_write_on_confirmation"),
+    ("agy-cli", "workspace_write_on_confirmation"),
+    ("codex", "read_only"), ("opencode", "read_only"),
+])
+def test_workbench_creation_retains_only_confirmed_writes(environment, cart_host, tmp_path, monkeypatch, agent, permission):
+    from loopx.agent_registry import load_goal_from_registry
+    from test_managed_turn_oar_agy import _FakeOarClient, _install_fake_cli
+
+    environment[0]("sqlite")
+    _, request, controller, _, _, runtime = cart_host
+    if agent != "codex":
+        _install_fake_cli(tmp_path, "agy" if agent == "agy-cli" else agent, monkeypatch)
+    status, preview = request("/api/actions/preview", {"action_kind": "goal.create",
+        "summary": "Repair cart", "idempotency_key": "workbench-create",
+        "context": {"kind": "goal_channel", "goal_id": "workspace"}, "normalized_parameters": {
+            "goal_id": "cart-repair", "title": "Cart repair", "workspace_ref": "current",
+            "agent_id": agent, "open_session": False, "permission": permission,
+            "initial_todos": ["Repair cart.py."]}})
+    assert status == 201, preview
+    proposal_id = preview["proposal"]["proposal_id"]
+    for _ in range(2):
+        status, applied = request(f"/api/actions/{proposal_id}/apply", {})
+        assert status in {200, 202}, applied
+        receipt = applied["proposal"]["receipt"]
+        assert applied["turn"] is None and "original_task_request" not in receipt
+        assert "session_id" not in receipt["resource_ids"] and not controller.store.list_sessions()
+    coordination = load_goal_from_registry(controller.registry_path, "cart-repair")["coordination"]
+    expected = [] if permission == "read_only" else ["**"]
+    assert coordination["write_scope"] == expected
+    entries = coordination.get("checkpointed_boundary_authority", [])
+    assert [(row["decision_id"], row["write_scope"], row["status"]) for row in entries] == (
+        [(proposal_id, expected, "active")] if expected else [])
+    todo = task_row(runtime, receipt["resource_ids"]["todo_ids"][0])
+    assert (todo.get("required_write_scopes") or []) == expected
+
+    # Separate Loop, opened after Goal creation. Its own session permission applies.
+    # Explicit read-only launch through managed-handoff is covered by the HTTP launch suite.
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    answer = json.dumps({"result_kind": "wait", "classification": "observation",
+        "summary": "Reviewed cart.py.", "next_action": "Verify the checks."})
+    fake = _FakeOarClient(responses=[answer])
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake)
+    policies = []
+    def observe_policy(self, prompt, sink, policy, **kwargs):
+        policies.append(policy)
+        return {"message": answer}
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", observe_policy)
+    assert receipt["resource_ids"]["managed_agent_id"] == agent
+    status, opened = request("/api/chat/sessions", {"goal_id": "cart-repair", "managed_agent_id": agent,
+        "agent_id": agent, "mode": "resume_latest"})
+    assert status in {200, 201}, opened
+    sid = opened["session_id"]
+    status, ack = request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": agent, "operation_id": "verify"})
+    assert status == 202, ack
+    done = controller.wait_for_turn(session_id=sid, turn_id=ack["turn"]["turn_id"], timeout_sec=20)
+    assert done["status"] == "completed" and done["response"]["native_loopx"]["result_kind"] == "wait", done
+    if agent == "codex":
+        assert [policy["type"] for policy in policies] == ["workspaceWrite"]
+    else:
+        events = controller.store.events_after(sid, done["turn_id"], None)
+        policy, = [evt["payload"]["sandbox_policy"] for evt in events if evt["kind"] == "turn.started"]
+        assert policy["admittedWriteScope"] == "workspace_write"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -318,8 +383,8 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.creation_queue import consume_creation_request, resume_creation_requests
 store = ChatSessionStore(Path(sys.argv[1]), startup_maintenance=False)
 actions = ChatActionStore(Path(sys.argv[2]))

@@ -15,10 +15,11 @@ from pathlib import Path
 
 import pytest
 
-from loopx import chat_store, file_lock
+from loopx import file_lock
+from loopx.chat import store as chat_store
 from loopx.chat import endpoints as chat_endpoints
 from loopx.extensions.lark import private_json
-from loopx.kunluncode_goal_mode.context import read_binding, write_binding
+from loopx.hosts.kunluncode_goal_mode.context import read_binding, write_binding
 from loopx.registry import atomic_write_json
 
 

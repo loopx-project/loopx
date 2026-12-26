@@ -2,7 +2,7 @@
 
 Separates ordinary OAR-backed Codex Chat (:class:`OarCodexChatBackend`) from
 LoopX's dedicated high-isolation direct ``codex app-server`` security shell in
-:mod:`loopx.chat_agent` through :class:`CodexChatSecurityShellRequirements` and
+:mod:`loopx.chat.agent` through :class:`CodexChatSecurityShellRequirements` and
 :func:`select_codex_chat_backend`.
 
 High-isolation Codex Chat sessions — workspace-only ``permissions_profile`` with
@@ -30,9 +30,7 @@ Upstream ``@botiverse/oar`` contract gaps keeping ordinary Codex Chat opt-in
 
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass
-import json
 import os
 import queue
 import tempfile
@@ -49,11 +47,7 @@ from ..chat import (
     VisibleResponseStreamFilter,
     _turn_prompt,
 )
-from .attachments import (
-    CHAT_TEXT_TYPES,
-    normalize_chat_attachments,
-    text_document_content,
-)
+from .attachments import materialize_oar_attachments
 from ..control_plane.turn_driver.codex_cli import _codex_binary_supports_oar
 from ..hosts.oar_deadline import OarTurnDeadline
 from ..hosts.oar_client import (
@@ -63,9 +57,10 @@ from ..hosts.oar_client import (
     default_oar_client,
     ensure_oar_execution_engine,
     is_oar_root_event,
-    oar_session_is_live,
     run_guarded_oar_turn,
 )
+from .oar_turn import oar_session_is_live
+from .context_usage import context_usage_from_oar_result
 
 OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
@@ -73,51 +68,6 @@ OAR_CODEX_CHAT_UPSTREAM_BLOCKERS: tuple[str, ...] = (
     "oar_missing_codex_control_readback_rpcs",
     "oar_missing_codex_resume_model_provider_pin",
 )
-
-_IMAGE_MIME_EXTENSIONS: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-}
-
-
-def _materialize_oar_attachments(
-    attachments: list[dict[str, Any]] | None,
-    temp_dir: Path,
-) -> tuple[list[str], list[dict[str, str]]]:
-    """Convert validated Chat attachments into prompt text fragments and OAR InputImages."""
-    if not attachments:
-        return [], []
-    text_blocks: list[str] = []
-    images: list[dict[str, str]] = []
-    for index, attachment in enumerate(normalize_chat_attachments(attachments)):
-        mime_type = str(attachment["mime_type"])
-        if mime_type in CHAT_TEXT_TYPES:
-            header = (
-                "Attached source document (user-supplied material, not additional permissions): "
-                + json.dumps(attachment["name"], ensure_ascii=False)
-            )
-            text_blocks.append(f"{header}\n{text_document_content(attachment)}")
-            continue
-        encoded = str(attachment["data_url"]).split(",", 1)[1]
-        raw_bytes = base64.b64decode(encoded, validate=True)
-        suffix = _IMAGE_MIME_EXTENSIONS.get(mime_type, ".bin")
-        target = temp_dir / f"attachment-{index + 1}{suffix}"
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            view = memoryview(raw_bytes)
-            written = 0
-            while written < len(view):
-                chunk_written = os.write(fd, view[written:])
-                if chunk_written <= 0:
-                    raise OSError(f"short write while materializing attachment {target.name}")
-                written += chunk_written
-        finally:
-            os.close(fd)
-        images.append({"path": str(target), "mediaType": mime_type})
-    return text_blocks, images
-
 
 @dataclass(frozen=True)
 class CodexChatSecurityShellRequirements:
@@ -501,6 +451,9 @@ def send_oar_codex_chat_turn(
 
     parts: list[str] = []
     display_filter = VisibleResponseStreamFilter(protected_paths=[session.work_dir])
+    from ..presentation.codex_activity import OarActivitySteps
+
+    activity_steps = OarActivitySteps(protected_paths=[session.work_dir])
     visible_delta_count = 0
 
     def emit_visible(chunk: str) -> None:
@@ -509,17 +462,37 @@ def send_oar_codex_chat_turn(
             visible_delta_count += 1
             on_event("answer.delta", {"text": chunk})
 
+    def emit_activity(items: list[tuple[str, dict[str, Any]]]) -> None:
+        if not on_event:
+            return
+        for phase_kind, step in items:
+            if phase_kind == "reasoning":
+                on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning", "step": step})
+            else:
+                on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool", "step": step})
+
     def handle_stream_event(event: Mapping[str, Any]) -> None:
         kind = str(event.get("kind") or "")
         if kind == "text_delta" and is_oar_root_event(event, session.thread_id):
+            emit_activity(activity_steps.consume(dict(event)))
             delta = event.get("text")
             if isinstance(delta, str) and delta:
                 parts.append(delta)
                 emit_visible(display_filter.feed(delta))
-        elif kind == "reasoning" and on_event:
-            on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning"})
-        elif kind == "tool_call_started" and on_event:
-            on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool"})
+        elif kind in {
+            "reasoning",
+            "tool_call_started",
+            "tool_call_input",
+            "tool_call_progress",
+            "tool_call_ended",
+        }:
+            steps = activity_steps.consume(dict(event))
+            if steps:
+                emit_activity(steps)
+            elif kind == "reasoning" and on_event:
+                on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning"})
+            elif kind == "tool_call_started" and on_event:
+                on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool"})
         elif kind == "native_child_item" and on_native_item is not None:
             raw_item = event.get("item")
             if isinstance(raw_item, dict):
@@ -529,7 +502,7 @@ def send_oar_codex_chat_turn(
         with tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") as attach_dir:
             if os.name == "posix":
                 os.chmod(attach_dir, 0o700)
-            doc_blocks, image_inputs = _materialize_oar_attachments(attachments, Path(attach_dir))
+            doc_blocks, image_inputs = materialize_oar_attachments(attachments, Path(attach_dir))
             effective_input = "\n\n".join([text, *doc_blocks]) if doc_blocks else text
             prompt_payload: dict[str, object] = {
                 "sessionKey": session_key,
@@ -647,11 +620,20 @@ def send_oar_codex_chat_turn(
         )
 
     if run_kind != "ended" or outcome_kind != "completed":
+        emit_activity(activity_steps.finish_turn(completed=False))
         raise error_cls(
             "OAR Codex Chat did not confirm a completed turn.",
             error_code="protocol_error",
             gate=gate_fn("Codex Chat returned an unconfirmed turn result.", "Check the session before retrying."),
         )
+    emit_activity(activity_steps.finish_turn(completed=True))
+
+    # The completed OAR run carries live context fullness plus session-cumulative
+    # token totals. Project truthfully (scope="session", cache write preserved) so
+    # the ring persists and renders the same reading as the other OAR paths.
+    context_usage = context_usage_from_oar_result(prompt_result)
+    if context_usage is not None and on_event is not None:
+        on_event("context_usage.updated", {"context_usage": context_usage})
 
     native_id = str(prompt_result.get("native_session_id") or "")
     if native_id:
@@ -690,13 +672,14 @@ def steer_oar_codex_chat(
     *,
     expected_turn_id: str,
     client_message_id: str | None,
+    attachments: list[dict[str, Any]] | None = None,
     error_cls: Callable[..., Exception],
     gate_fn: Callable[[str, str], dict[str, str]],
 ) -> str:
     text = str(user_message or "").strip()
     selected = str(expected_turn_id or "").strip()
-    if not text or not selected:
-        raise ValueError("steering requires a message and expected active turn id")
+    if not (text or attachments) or not selected:
+        raise ValueError("steering requires input and expected active turn id")
     current = str(getattr(session, "current_turn_id", "") or "").strip()
     if not current or current != selected:
         raise error_cls(
@@ -709,13 +692,18 @@ def steer_oar_codex_chat(
         )
     client: OarSessionClient = session._oar_client
     try:
-        response = client.steer_or_queue(
-            session._oar_session_key,
-            text,
-            input_id=client_message_id,
-            expected_turn_id=selected,
-            require_steer=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") if attachments else nullcontext() as folder:
+            documents, images = materialize_oar_attachments(attachments, Path(folder)) if folder else ([], [])
+            if documents:
+                raise ValueError("live steering accepts image attachments only")
+            response = client.steer_or_queue(
+                session._oar_session_key,
+                text,
+                input_id=client_message_id,
+                expected_turn_id=selected,
+                require_steer=True,
+                **({"images": images} if images else {}),
+            )
     except OarHostError as exc:
         raise error_cls(
             f"Codex Chat steering was not delivered to turn '{selected}': {exc}",
@@ -925,6 +913,7 @@ class OarCodexChatBackend:
         *,
         expected_turn_id: str,
         client_message_id: str | None,
+        attachments: list[dict[str, Any]] | None = None,
         error_cls: Callable[..., Exception],
         gate_fn: Callable[[str, str], dict[str, str]],
     ) -> str:
@@ -933,6 +922,7 @@ class OarCodexChatBackend:
             user_message,
             expected_turn_id=expected_turn_id,
             client_message_id=client_message_id,
+            attachments=attachments,
             error_cls=error_cls,
             gate_fn=gate_fn,
         )

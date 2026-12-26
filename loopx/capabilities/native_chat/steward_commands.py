@@ -6,12 +6,14 @@ Arguments are constructed by the host, never accepted from a model or HTTP body.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ...agent_registry import load_goal_from_registry
+from ...control_plane.todos.list_readback import list_goal_todos
 from .steward_triage import (
     StewardFastPathError,
     build_portfolio_triage_projection,
@@ -98,6 +100,38 @@ def native_goal_source(controller: _GoalSourceController, goal_id: str) -> tuple
     return Path(route["source_registry"]), Path(route["source_runtime_root"])
 
 
+def native_agent_todos(
+    controller: _GoalSourceController, actor: Mapping[str, object], execution_holds: set[str] | None = None,
+) -> list[dict[str, object]]:
+    """Read the agent's existing Todo view from its declared Goal source."""
+    goal_id = str(actor["goal_id"])
+    registry_path, root = native_goal_source(controller, goal_id)
+    result = list_goal_todos(
+        registry_path=registry_path,
+        runtime_root_arg=str(root),
+        goal_id=goal_id,
+        agent_id=str(actor["agent_id"]),
+        role="agent", execution_holds=execution_holds,
+    )
+    raw_todos = result["todos"]
+    if not isinstance(raw_todos, Sequence) or isinstance(raw_todos, (str, bytes)):
+        raise TypeError("todos payload must be a sequence")
+    rows = [{str(k): v for k, v in row.items()} for row in raw_todos if isinstance(row, Mapping)]
+    workspace = actor.get("workspace_path")
+    if execution_holds is not None and isinstance(workspace, str) and workspace:
+        from ...control_plane.agents.workspace_guard import repository_execution_holds
+
+        targets = [row for row in rows if row.get("task_repository") and row.get("todo_id")
+                   and row.get("claimed_by") == actor["agent_id"] and row.get("status") == "open"
+                   and row.get("task_class") == "advancement_task"]
+        if targets:
+            goal = load_goal_from_registry(registry_path, goal_id)
+            if goal is None:
+                raise ValueError("the managed Goal is unavailable")
+            execution_holds.update(repository_execution_holds(goal, str(actor["agent_id"]), targets, Path(workspace)))
+    return rows
+
+
 def native_goal_periodic_report_config(controller: _GoalSourceController, goal_id: str) -> Mapping[str, object]:
     registry_path, _ = native_goal_source(controller, goal_id)
     goal = load_goal_from_registry(registry_path, goal_id)
@@ -111,6 +145,10 @@ def native_command(
     argv: list[str],
     *,
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
+    guard_workspace: Path | None = None,
+    guard_turn_host: str | None = None,
+    claim_expected_provider_revision: str | None = None,
+    claim_expected_registry_sha256: str | None = None,
 ) -> dict[str, Any]:
     if argv and argv[0] == "triage":
         try:
@@ -157,11 +195,22 @@ def native_command(
         "runtime_root_arg": str(runtime_root),
         "print_payload": lambda payload, *_args: result.update(payload)}
     if args.command == "todo":
-        code = handle_todo_command(args, **kwargs, format_name="json",
-            append_cli_rollout_event=append_cli_rollout_event)
+        code = handle_todo_command(
+            args, **kwargs, format_name="json",
+            append_cli_rollout_event=append_cli_rollout_event,
+            claim_expected_provider_revision=claim_expected_provider_revision,
+            claim_expected_registry_sha256=claim_expected_registry_sha256,
+        )
     elif args.command == "quota":
+        if guard_turn_host is not None:
+            from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
+
+            args._turn_scheduler_context = scheduler_execution_context_for_turn(
+                host=guard_turn_host, execution_mode="isolated-headless",
+            )
         code = handle_quota_command(
             args,
+            guard_workspace=guard_workspace,
             **kwargs,
             append_cli_rollout_event=append_cli_rollout_event,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
@@ -173,6 +222,265 @@ def native_command(
     return result
 
 
+def _adopt_same_agent_claim_lease(
+    controller: Any,
+    *,
+    todo_args: list[str],
+    owner: str,
+    retained: Mapping[str, Any],
+    new_idempotency_key: str,
+) -> dict[str, Any]:
+    """Atomically transfer the calling agent's preparation claim lease to this Turn's execution key."""
+    existing_key = str(retained.get("idempotency_key") or "").strip()
+    if not existing_key:
+        raise ValueError("active task lease is missing its idempotency_key")
+    transferred = native_command(
+        controller,
+        [
+            "task-lease",
+            "transfer",
+            *todo_args,
+            "--owner",
+            owner,
+            "--idempotency-key",
+            existing_key,
+            "--new-owner",
+            owner,
+            "--new-idempotency-key",
+            new_idempotency_key,
+            "--expected-version",
+            str(retained["version"]),
+        ],
+    ).get("lease")
+    if not isinstance(transferred, dict):
+        raise ValueError("native task lease transfer did not return a lease")
+    return transferred
+
+
+_CLAIM_PREPARATION_LEASE_KEY_RE = re.compile(r"^claim-[0-9a-f]{64}$")
+
+
+def is_preparation_lease_key(key: object) -> bool:
+    return _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(str(key or "").strip()) is not None
+
+
+def _is_adoptable_same_agent_claim_lease(
+    request: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    retained: Any,
+    *,
+    owner: str,
+) -> bool:
+    """Return True only for the same agent's canonical `todo claim` preparation lease."""
+    if request.get("work_kind") == "report":
+        return False
+    if observed.get("active") is not True or not isinstance(retained, dict):
+        return False
+    if retained.get("owner") != owner:
+        return False
+    return is_preparation_lease_key(retained.get("idempotency_key"))
+
+
+def _has_active_unsettled_turn_for_claim(
+    controller: Any,
+    request: Mapping[str, Any],
+    *,
+    owner: str,
+    registry_path: Path | None = None,
+    runtime_root: Path | None = None,
+) -> bool:
+    """Fail closed when another unsettled Turn already owns this agent's claimed Todo."""
+    from ...control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+
+    goal_id = str(request["actor"]["goal_id"])
+    todo_id = str(request["todo_id"])
+    target_turn = str(request["turn_instance_id"])
+    if registry_path is None or runtime_root is None:
+        registry_path, runtime_root = native_goal_source(controller, goal_id)
+    owed = owed_host_turn_recovery(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=owner,
+    )
+    if not isinstance(owed, Mapping):
+        return False
+    prior_turn = str(owed.get("prior_turn_instance_id") or owed.get("turn_instance_id") or "").strip()
+    if prior_turn and prior_turn == target_turn:
+        return False
+    prior_todo = str(owed.get("todo_id") or "").strip()
+    return not prior_todo or prior_todo == todo_id
+
+
+def _try_adopt_claim_lease(
+    controller: Any,
+    request: Mapping[str, Any],
+    *,
+    todo_args: list[str],
+    owner: str,
+    expected_claim_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Atomically check unsettled Turn ownership and CAS-transfer a claim lease under the admission lock."""
+    from ...file_lock import exclusive_cross_runtime_file_lock
+    from ...rollout_event_log import rollout_event_log_path
+
+    goal_id = str(request["actor"]["goal_id"])
+    target_key = str(request["turn_instance_id"])
+    registry_path, runtime_root = native_goal_source(controller, goal_id)
+    log_path = rollout_event_log_path(runtime_root, goal_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_cross_runtime_file_lock(log_path, operation="steward_adopt_claim_lease"):
+        observed = native_command(controller, ["task-lease", "inspect", *todo_args])
+        retained = observed.get("lease")
+        if not isinstance(retained, dict):
+            return None
+        if (
+            observed.get("active") is True
+            and retained.get("owner") == owner
+            and retained.get("idempotency_key") == target_key
+        ):
+            return retained
+        if not _is_adoptable_same_agent_claim_lease(request, observed, retained, owner=owner):
+            return None
+        if (
+            expected_claim_key is not None
+            and str(retained.get("idempotency_key") or "").strip() != expected_claim_key
+        ):
+            return None
+        if _has_active_unsettled_turn_for_claim(
+            controller,
+            request,
+            owner=owner,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+        ):
+            return None
+        # Adoption changes the execution key before the managed Turn runs
+        # its normal guard. Check the receiver using the same preparation
+        # owner now, while a refusal still leaves the original lease intact.
+        if retained.get("write_workspace") is not None:
+            from ...control_plane.quota.execution_preparation import project_selected_todo_execution_preparation
+
+            workspace = request["actor"].get("workspace_path")
+            if not isinstance(workspace, str) or not Path(workspace).is_absolute():
+                raise ValueError("a worktree-bound claim requires the managed session workspace")
+            preparation = project_selected_todo_execution_preparation(
+                runtime_root=runtime_root, registry_path=registry_path, goal_id=goal_id, agent_id=owner,
+                selected_todo={"todo_id": request["todo_id"]}, workspace_path=Path(workspace),
+            )
+            if preparation is None:
+                raise ValueError("the original task lease could not be verified")
+            if preparation["delivery_allowed"] is not True:
+                raise NativeStewardCommandError({
+                    "ok": False, "error_code": preparation["reason_code"], "error": preparation.get("reason"),
+                })
+            if preparation.get("lease_epoch") != retained["lease_epoch"] or preparation.get("lease_proof") != {
+                "idempotency_key": retained["idempotency_key"], "expected_version": retained["version"],
+            }:
+                raise ValueError("the original task execution lease changed")
+        return _adopt_same_agent_claim_lease(
+            controller,
+            todo_args=todo_args,
+            owner=owner,
+            retained=retained,
+            new_idempotency_key=target_key,
+        )
+
+
+def _bind_native_claim_lease(
+    controller: Any,
+    request: Mapping[str, Any],
+    *,
+    todo_args: list[str],
+    owner: str,
+    claimed_lease: dict[str, Any],
+) -> dict[str, Any]:
+    """Bind a freshly claimed preparation lease to this Turn's execution key before handoff."""
+    target_key = str(request["turn_instance_id"])
+    claim_key = str(claimed_lease.get("idempotency_key") or "").strip()
+    if request.get("work_kind") == "report":
+        return claimed_lease
+    if claim_key == target_key:
+        return claimed_lease
+    if not is_preparation_lease_key(claim_key):
+        raise NativeStewardCommandError({
+            "ok": False,
+            "error_code": "todo_lease_conflict",
+            "error": "Todo already has an active execution lease held by another Turn",
+        })
+    adopted = _try_adopt_claim_lease(
+        controller,
+        request,
+        todo_args=todo_args,
+        owner=owner,
+        expected_claim_key=claim_key,
+    )
+    if adopted is not None:
+        return adopted
+    raise NativeStewardCommandError({
+        "ok": False,
+        "error_code": "todo_lease_conflict",
+        "error": "claim preparation lease is already bound to an unsettled or competing Turn",
+    })
+
+
+def _acquire_claim_args_lease(
+    controller: Any,
+    request: Mapping[str, Any],
+    turn_id: str,
+    *,
+    goal_args: list[str],
+    todo_args: list[str],
+    claim_args: list[str],
+) -> dict[str, Any]:
+    """Only prepare a task against the same snapshot that admitted the claim."""
+    from ...control_plane.coordination.authority_source_capture import authority_registry_source
+
+    actor = request["actor"]
+    owner = str(actor["agent_id"])
+    registry_path, _ = native_goal_source(controller, str(actor["goal_id"]))
+    # A local mutex cannot fence independent CLI claims or explicit Turns.
+    # The canonical Todo transaction guards both the provider and its routing.
+    with authority_registry_source(registry_path) as registry:
+        observed = native_command(controller, ["task-lease", "inspect", *todo_args])
+    lease = observed.get("lease")
+    if observed.get("active") is True:
+        if isinstance(lease, dict) and lease.get("owner") == owner:
+            if lease.get("idempotency_key") == request["turn_instance_id"]:
+                return lease
+            if _is_adoptable_same_agent_claim_lease(request, observed, lease, owner=owner):
+                return _bind_native_claim_lease(
+                    controller, request, todo_args=todo_args, owner=owner, claimed_lease=lease,
+                )
+        raise NativeStewardCommandError({
+            "ok": False,
+            "error_code": "todo_lease_conflict",
+            "error": "Todo already has an active execution lease held by another Turn or owner",
+        })
+    revision = observed.get("provider_revision")
+    if observed.get("active") is not False or not isinstance(revision, str) or not revision:
+        raise ValueError("native task preparation requires a versioned lease inspection")
+    operation_id = f"todo-claim:native-turn:{turn_id}"
+    claim = native_command(
+        controller, [*claim_args, "--claim-operation-id", operation_id],
+        claim_expected_provider_revision=revision,
+        claim_expected_registry_sha256=str(registry["sha256"]),
+    )
+    if claim.get("claim_operation_id") != operation_id:
+        raise ValueError("native task preparation did not return its original claim")
+    receipts = native_command(controller, ["todo", "receipt", *goal_args, "--operation-id", operation_id])["receipts"]
+    lease = receipts[0]["result"].get("lease") if len(receipts) == 1 else None
+    if not isinstance(lease, dict):
+        raise ValueError("native task preparation could not read back its original lease")
+    return _bind_native_claim_lease(
+        controller,
+        request,
+        todo_args=todo_args,
+        owner=owner,
+        claimed_lease=lease,
+    )
+
+
 def acquire_steward_task_lease(
     controller: Any,
     request: Mapping[str, Any],
@@ -181,24 +489,32 @@ def acquire_steward_task_lease(
     recovery: bool,
     admission_retry: bool,
     claim_args: list[str] | None,
+    recovery_binding: tuple[Mapping[str, object], str] | None = None,
 ) -> dict[str, Any]:
     """Use the original claim or lease for native Steward work."""
     actor = request["actor"]
     goal_args = ["--goal-id", actor["goal_id"]]
     todo_args = [*goal_args, "--todo-id", request["todo_id"]]
     if claim_args is not None:
-        operation_id = f"todo-claim:native-turn:{turn_id}"
-        claim = native_command(controller, [*claim_args, "--claim-operation-id", operation_id])
-        if claim.get("claim_operation_id") != operation_id:
-            raise ValueError("native task preparation did not return its original claim")
-        receipts = native_command(controller, ["todo", "receipt", *goal_args, "--operation-id", operation_id])["receipts"]
-        lease = receipts[0]["result"].get("lease") if len(receipts) == 1 else None
-        if not isinstance(lease, dict):
-            raise ValueError("native task preparation could not read back its original lease")
-        return lease
+        return _acquire_claim_args_lease(
+            controller,
+            request,
+            turn_id,
+            goal_args=goal_args,
+            todo_args=todo_args,
+            claim_args=claim_args,
+        )
 
     observed = native_command(controller, ["task-lease", "inspect", *todo_args])
     retained = observed.get("lease")
+    if recovery_binding is not None:
+        expected, key = recovery_binding
+        if not recovery or not key or not isinstance(retained, dict) or retained != expected:
+            raise ValueError("the original task lease changed during settlement recovery")
+        if observed.get("active") is not False:
+            if observed.get("active") is True and retained.get("idempotency_key") == key:
+                return retained
+            raise ValueError("another execution holds the task lease")
     if request.get("resume_turn_key") and not recovery:
         # The launch guard independently verifies the original generation.
         if (observed.get("active") is not True or not isinstance(retained, dict)
@@ -206,11 +522,29 @@ def acquire_steward_task_lease(
                 or retained.get("idempotency_key") != request["turn_instance_id"]):
             raise ValueError("the original report launch lease is no longer active")
         return retained
+    if (
+        not recovery
+        and not request.get("resume_turn_key")
+        and _is_adoptable_same_agent_claim_lease(
+            request,
+            observed,
+            retained,
+            owner=str(actor["agent_id"]),
+        )
+    ):
+        adopted = _try_adopt_claim_lease(
+            controller,
+            request,
+            todo_args=todo_args,
+            owner=str(actor["agent_id"]),
+        )
+        if adopted is not None:
+            return adopted
 
     version = retained["version"] if retained else 0
     suffix = (".validation-recovery." + str(version) if recovery else
         ".admission-retry." + turn_id if admission_retry else "")
-    idempotency_key = request["turn_instance_id"] + suffix
+    idempotency_key = recovery_binding[1] if recovery_binding else request["turn_instance_id"] + suffix
     if (
         not suffix
         and observed.get("active") is not True
@@ -231,8 +565,6 @@ def acquire_steward_task_lease(
                 actor["agent_id"],
                 "--idempotency-key",
                 key,
-                "--ttl-seconds",
-                "3600",
                 "--expected-version",
                 str(version),
             ],
@@ -322,7 +654,9 @@ class ExternalStewardCommissionMixin:
                 "canonical_acceptance_attested": False})
         return facts
 
-    def todo_confirmation_reply(self, request_ref: str, response: dict[str, Any]) -> str:
+    def todo_confirmation_reply(
+        self, request_ref: str, response: dict[str, Any], *, terminal_delivery_started: bool = False,
+    ) -> str:
         """Project the completed reply and optional Todo or PR-merge preview through Core.
 
         The original request journal freezes expiry and idempotency before IO.
@@ -344,17 +678,33 @@ class ExternalStewardCommissionMixin:
             selected = self.bindings.resolve(binding_id=row["binding_id"], **row["source"])
             if selected["binding"]["context_kind"] != "steward":
                 return message
+            cached_reply = row.get("todo_confirmation_reply")
+            if protected is not None and terminal_delivery_started and cached_reply is not None:
+                return str(cached_reply)
             if self.actions is None:
-                return message + ("\n\n受保护操作尚未执行：当前宿主的确认入口不可用。" if protected and not proposals else "\n\n待办尚未写入：当前宿主的确认入口不可用。")
-            if row.get("todo_confirmation_reply") is not None:
-                return str(row["todo_confirmation_reply"])
+                if protected is not None:
+                    return "当前宿主的确认入口不可用，无法创建预览。"
+                return message + "\n\n待办尚未写入：当前宿主的确认入口不可用。"
+            if cached_reply is not None:
+                reply = str(cached_reply)
+                if protected is None or row.get("todo_confirmation_reply_host_only") is True:
+                    return reply
+                # The old producer joined the exact stored model reply and host blocks
+                # with a blank line. Recover the host blocks without issuing a new preview.
+                host_reply = reply.removeprefix(f"{message}\n\n")
+                if host_reply == reply or not host_reply.strip():
+                    host_reply = "无法核对旧合并预览的宿主结果。请在原对话重新生成预览。"
+                row.update(todo_confirmation_reply=host_reply, todo_confirmation_reply_host_only=True)
+                _ext._atomic_write_json(path, row)
+                return host_reply
             context = selected["context"]
             if "todo_confirmation_created_at" not in row:
                 row["todo_confirmation_created_at"] = _ext.datetime.now(timezone.utc).isoformat()
                 _ext._atomic_write_json(path, row)
             created = row["todo_confirmation_created_at"]
             proposal_context = _steward_proposal_context(context, created, dt_cls=_ext.datetime)
-            lines = [message]
+            # A model proposal precedes validation. Only the host can report its outcome.
+            lines = [message] if protected is None else []
             for index, todo in enumerate(proposals):
                 try:
                     request = {"action_kind": "todo.create", "summary": str(todo["text"]),
@@ -384,6 +734,8 @@ class ExternalStewardCommissionMixin:
                     created=created, expiry=proposal_context["expires_at"], protected=protected))
             reply_text = "\n\n".join(lines)
             row["todo_confirmation_reply"] = reply_text
+            if protected is not None:
+                row["todo_confirmation_reply_host_only"] = True
             _ext._atomic_write_json(path, row)
             return reply_text
 
@@ -393,7 +745,7 @@ class ExternalStewardCommissionMixin:
         No provider owns Goal authority or a second scheduler. Confirmation is
         persisted before the canonical action service performs any write.
         """
-        from ...chat_actions import ProtectedActionGate, goal_workspace_ref
+        from ...chat.actions import ProtectedActionGate, goal_workspace_ref
         from ...control_plane.effect_runtime import effect_runtime_result
         from . import external_conversations as _ext, steward_pr_merge
 

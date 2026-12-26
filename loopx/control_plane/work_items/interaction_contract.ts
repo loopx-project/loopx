@@ -1,6 +1,6 @@
 import {completeGoalNarrative} from "./goal_context_source.ts";
 import {actionSelectionNeedsRecovery} from "./action_selection_admission.ts";
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {hasGoalAcceptanceBasis} from "../goals/acceptance_contract.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {projectTurnStartUnavailableContext} from "../capability_hooks.ts";
 import { createHash } from "node:crypto";
@@ -226,6 +226,13 @@ export function selectPrimaryActionInstruction(value: unknown, mode: string): st
     if (work.obligation === "repair_monitor_schedule_metadata") {
       const label = text(work, "action_label"), id = text(work, "selected_todo_id");
       if (label) return id ? `${id}: ${label}` : label;
+    }
+    if (
+      !text(work, "selected_todo_id")
+      && requireStringArray(work.reason_codes, "reason_codes").includes("supervised_peer_health_alert")
+    ) {
+      const alertAction = text(work, "action_text") || text(facts, "recommended_action");
+      if (alertAction) return alertAction;
     }
     const gate = object("capability_gate");
     if (gate.action === "run" && count(gate, "runnable_count")) {
@@ -542,7 +549,10 @@ export function projectInteractionExecution(value: unknown): InteractionExecutio
   if (Object.hasOwn(request, "primary_action_facts")) {
     const packet = requireJsonObject(request.selection_packet, "selection packet");
     if (!actionSelectionNeedsRecovery(packet, {must_attempt: mustAttempt, delivery_allowed: deliveryAllowed})) {
-      decision.primary_action = selectPrimaryActionInstruction(request.primary_action_facts, mode);
+      decision.primary_action = mode === "autonomous_replan" && action === EffectiveAction.NORMAL_RUN && deliveryAllowed
+        ? "Use the writeback contract to decide whether to reassess. If retaining this Todo, execute and validate it now. "
+          + "Settle once with the decision, evidence and actual delivery classification."
+        : selectPrimaryActionInstruction(request.primary_action_facts, mode);
     }
   }
   return decision;
@@ -860,7 +870,11 @@ function interactionRequiredReads(request: JsonObject): JsonObject {
     "goal_acceptance", "Use the canonical goal_objective before the older source text. Only if your adoption is missing/stale, review your own work, reconcile Todo/Vision changes, then use adopt-objective with your Agent id, exact revision/digest, own objective_work_digest and review_summary. New execution is held until your adoption. Other peers adopt independently; existing Turn settlement/release remains available. Preserve root acceptance, permissions and stops. Adopt once per objective revision, never per Turn or work/peer update. Reuse complete inline context without extra reads/writes.");
   if (checksPresent || request.goal_outcomes_present === true) add(`${prefix} --format json goal-acceptance inspect --goal-id ${goalArg}`,
     "goal_acceptance", request.goal_outcomes_present === true ? FULL_OUTCOME_READ_GUIDANCE : "Read full configured objective, non-goals and criteria with scope/revision. Scoped acceptance does not replace Goal intent or prove completion; Removed or changed checks require a fresh guard.");
-  const todoId = hasReplan ? null : selectedWorkTodoId(request);
+  if (request.goal_acceptance_tree_present === true) add(`${prefix} --format json goal-acceptance inspect --goal-id ${goalArg}`,
+    "goal_acceptance", "Use the current acceptance tree gates and metrics. Guidance alone cannot establish completion.");
+  const combined = deliveryAllowed && request.effective_action === EffectiveAction.NORMAL_RUN
+    && jsonObject(request.arbitration_facts)?.mode === "autonomous_replan";
+  const todoId = hasReplan && !combined ? null : selectedWorkTodoId(request);
   if (todoId) add(`${prefix} --format json todo list --goal-id ${goalArg} --todo-id ${shellQuote(todoId)}`,
     "selected_todo", "Read full current requirements and status/claim. Require one matching active Todo; missing, ambiguous or changed work requires a fresh guard. A summary cannot replace this read.");
   return {required_reads: reads};
@@ -1026,7 +1040,10 @@ export function projectInteractionWorkContext(request: JsonObject): JsonObject {
         && sourceMatchesSelection;
     }
     if (valid && read.source === "goal_acceptance") {
-      valid = (!!configuredGoalChecks(jsonObject(content!.goal_acceptance_contract)) || !!jsonObject(content!.goal_acceptance_contract)?.outcome_requirements || !!jsonObject(content!.goal_acceptance_contract)?.goal_objective);
+      const contract = jsonObject(content!.goal_acceptance_contract);
+      const goal = jsonObject(request.source_context)?.goal_id;
+      valid = hasGoalAcceptanceBasis(contract) && (contract?.acceptance_tree == null ||
+        typeof goal === "string" && jsonObject(contract.acceptance_tree)?.goal_id === goal);
     }
     if (valid && read.source === "selected_todo") {
       content = compactTodoContextSource(content!);

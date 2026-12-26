@@ -27,8 +27,13 @@ from .decision_capture import (
 from .native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     NATIVE_CONTEXT_LARGE_OUTPUT_BYTES, NATIVE_CONTEXT_HISTORY_TOKENS, NATIVE_CONTEXT_OUTPUT_ENV,
-    NATIVE_CONTEXT_STDIO_CONFIG_KEY,
+    NATIVE_CONTEXT_STDIO_CONFIG_KEY, NATIVE_CONTEXT_OUTPUT_GUIDANCE,
     native_context_page_budget, private_capture_supported,
+    CONTEXT_DELIVERY_SCENARIOS,
+    CONTEXT_DELIVERY_SETTINGS as CONTEXT_DELIVERY_SETTINGS,
+    DELTA_DELIVERY_SETTINGS as DELTA_DELIVERY_SETTINGS,
+    context_delivery_activation as context_delivery_activation,
+    context_delivery_for_arguments as context_delivery_for_arguments,
 )
 from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.execution_preparation import native_preparation_workspace, native_workspace_digest
@@ -37,11 +42,6 @@ from .codex_execution_preparation import (
     native_claim_operation_id,
 )
 
-# Native adapter activation reuses scheduler-owned host declarations. These
-# settings are presentation opt-ins, never host authentication or authority.
-CONTEXT_DELIVERY_SETTINGS = ("off", "on", "auto")
-DELTA_DELIVERY_SETTINGS = ("off", "auto")
-CONTEXT_DELIVERY_SCENARIOS = ("codex_benchmark_heartbeat", "codex_app_heartbeat", "codex_app_ssh_goal")
 CONTEXT_LIFECYCLE_HOOKS = CODEX_CLI_HOOKS_HOST_CAPABILITIES.hook_events
 
 
@@ -53,97 +53,6 @@ def native_context_event_eligible(event: Mapping[str, Any]) -> bool:
     """Reject subagent hooks before parent-session context or lease effects."""
     agent_id = event.get("agent_id")
     return not (isinstance(agent_id, str) and agent_id)
-
-
-def context_delivery_for_arguments(args: Any, *, codex_machine_preference: bool = False) -> dict[str, Any]:
-    """One declaration adapter for explicit CLI and inherited machine opt-ins."""
-    fields = {key: getattr(args, key, None) for key in ("host_surface", "scheduler_owner", "execution_mode")}
-    profiles = [value for value in (getattr(args, "runtime_profile", None),
-        "codex_app_heartbeat" if getattr(args, "codex_app", False) else None,
-        "trae_app" if getattr(args, "trae_app", False) else None,
-        "antigravity_app" if getattr(args, "antigravity_app", False) else None) if value is not None]
-    setting = getattr(args, "context_delivery", None)
-    setting = ("off" if os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off" else "auto") if setting is None else setting
-    delta = getattr(args, "delta_delivery", None)
-    if len(profiles) > 1:
-        return context_delivery_activation(setting, delta_delivery=delta)
-    return context_delivery_activation(setting, runtime_profile=profiles[0] if profiles else None,
-        scheduler_execution_context=fields if any(fields.values()) else None,
-        benchmark_mode=os.environ.get("LOOPX_EXECUTION_MODE")
-            if os.environ.get("LOOPX_CONTEXT_DELIVERY") == "on" else None,
-        codex_machine_preference=codex_machine_preference, delta_delivery=delta)
-
-
-def context_delivery_activation(setting: str, *, runtime_profile: str | None = None,
-                                scheduler_execution_context: dict[str, Any] | None = None,
-                                benchmark_mode: str | None = None,
-                                codex_machine_preference: bool = False,
-                                delta_delivery: str | None = None) -> dict[str, Any]:
-    from ..scheduler.execution_context import (
-        ExecutionMode, HostSurface, SchedulerOwner, resolve_scheduler_execution_context,
-        scheduler_execution_context_for_runtime_profile,
-    )
-
-    if setting not in CONTEXT_DELIVERY_SETTINGS:
-        raise ValueError("context-delivery must be off, on or auto")
-    if delta_delivery is not None and delta_delivery not in DELTA_DELIVERY_SETTINGS:
-        raise ValueError("delta-delivery must be off or auto")
-    scenario = None
-    captured_file_host = None
-    # A lone legacy off is raw. An explicit pair can qualify Delta on the
-    # full document without opting into progressive presentation.
-    if delta_delivery == "auto" or (delta_delivery is None and setting != "off"):
-        # Conflicting declarations cannot activate transport. The scheduler
-        # owner still validates execution; this adapter does not repair it.
-        if runtime_profile is not None and scheduler_execution_context is not None:
-            resolution = resolve_scheduler_execution_context(None)
-        elif runtime_profile is not None:
-            resolution = scheduler_execution_context_for_runtime_profile(runtime_profile)
-        else:
-            resolution = resolve_scheduler_execution_context(scheduler_execution_context)
-        context = resolution.context if resolution.ok else None
-        if context is not None:
-            # An inherited Codex preference cannot activate other hosts.
-            if codex_machine_preference and context.host_surface in {
-                HostSurface.ARK_MANAGED_AGENT, HostSurface.TRAE_APP, HostSurface.ANTIGRAVITY_APP,
-                HostSurface.CLAUDE_CODE, HostSurface.KUNLUNCODE, HostSurface.KIRO_CLI,
-                HostSurface.LOCAL_SCHEDULER,
-            }:
-                context = None
-            if (context is not None and context.host_surface is HostSurface.CODEX_APP
-                    and context.scheduler_owner is SchedulerOwner.HOST_AUTOMATION
-                    and context.execution_mode is ExecutionMode.HOSTED_AUTOMATION):
-                scenario = "codex_app_heartbeat"
-            elif (context is not None and context.host_surface is HostSurface.CODEX_APP_SSH
-                    and context.scheduler_owner is SchedulerOwner.AGENT_CLI_LOOP
-                    and context.execution_mode is ExecutionMode.INTERACTIVE):
-                scenario = "codex_app_ssh_goal"
-            elif (context is not None and context.host_surface is HostSurface.GENERIC_CLI
-                    and context.scheduler_owner is SchedulerOwner.AGENT_CLI_LOOP
-                    and context.execution_mode is ExecutionMode.INTERACTIVE
-                    and benchmark_mode == "heartbeat"):
-                scenario = "codex_benchmark_heartbeat"
-            elif (context is not None and context.scheduler_owner is SchedulerOwner.HOST_AUTOMATION
-                    and context.execution_mode is ExecutionMode.HOSTED_AUTOMATION and setting == "on"):
-                from ...hosts.capabilities import builtin_captured_file_host
-
-                captured_file_host = builtin_captured_file_host(context.host_surface.value)
-                if captured_file_host is not None:
-                    scenario = context.host_surface.value
-        if scenario is None and setting == "on":
-            raise ValueError(
-                "--context-delivery on requires a supported declared run mode: "
-                "Codex App heartbeat (--codex-app or --runtime-profile codex_app_heartbeat), "
-                "Codex App SSH Goal (--runtime-profile codex_app_ssh_goal), "
-                "the Codex benchmark heartbeat worker, or Antigravity App (--antigravity_app). "
-                "Missing, contradictory or unsupported "
-                "declarations are rejected; use --context-delivery off for ordinary full delivery."
-            )
-    return {"requested": setting, "enabled": scenario is not None, "scenario": scenario,
-        "progressive_enabled": setting != "off", "delta_delivery": "auto" if scenario else "off",
-        "reason": "supported_declared_run_mode" if scenario else "progressive_only" if setting != "off" else "disabled",
-        "supported_scenarios": list(CONTEXT_DELIVERY_SCENARIOS) + ([scenario] if captured_file_host else []),
-        **({"captured_file_host": captured_file_host} if captured_file_host is not None else {})}
 
 
 def _read(path: Path, *, private: bool = True) -> dict[str, Any]:
@@ -471,13 +380,6 @@ def _context_continuation_instructions(command: str) -> str:
     )
 
 
-# Both persistent setup and post-compaction recovery must describe the nested
-# output budgets. The hook may be the only instruction retained after loss.
-_NATIVE_CONTEXT_OUTPUT_GUIDANCE = (
-    "For 64000-byte pages request reader max_output_tokens=22000 and code-mode exec pragma max_output_tokens=24000. "
-)
-
-
 def codex_context_recovery_instructions(directory: str, *, goal_id: str, agent_id: str,
                                          cli_argv: list[str], session_root: bool = False,
                                          page_output_bytes: int = NATIVE_CONTEXT_PAGE_OUTPUT_BYTES) -> str:
@@ -492,7 +394,7 @@ def codex_context_recovery_instructions(directory: str, *, goal_id: str, agent_i
         _context_continuation_instructions(command) +
         CONTEXT_CAPTURE_NAVIGATION_GUIDANCE + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE +
         ("The generated native configuration supports 64000-byte context-read outputs and a 20000-token history limit. "
-         + _NATIVE_CONTEXT_OUTPUT_GUIDANCE +
+         + NATIVE_CONTEXT_OUTPUT_GUIDANCE +
          "Read one continuation per tool call. "
          if page_output_bytes == NATIVE_CONTEXT_LARGE_OUTPUT_BYTES else "") +
         "For code-mode reads, size batches against both direct-result and retained-history output limits; "
@@ -709,7 +611,7 @@ def _resolve_codex_context_hook_output(
             "LoopX model-context baseline invalidated. Saved files remain available. "
             + continuation_text
             + CONTEXT_CAPTURE_SELECTION_GUIDANCE
-            + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
+            + NATIVE_CONTEXT_OUTPUT_GUIDANCE
             + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE
         )
         try:
@@ -775,7 +677,15 @@ def _restore_legacy_preparation_capabilities(
         if original and all(original.get(key) == action.get(key) for key in (
             "goal_id", "agent_id", "todo_id", "turn_instance_id", "authority_route",
         )):
-            return {**action, "runtime_available_capabilities": original["runtime_available_capabilities"]}
+            return {
+                **action,
+                "runtime_available_capabilities": original["runtime_available_capabilities"],
+                **(
+                    {"caller_guidance": original["caller_guidance"]}
+                    if "caller_guidance" not in action and "caller_guidance" in original
+                    else {}
+                ),
+            }
     return {**action, "readback_only": True, "runtime_capability_capture_unavailable": True}
 
 
@@ -1028,8 +938,12 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
         # These observations originate only below, after byte/source checks.
         page = {key: value for key, value in page.items() if key not in ("read_sections", "source_sha256")}
         source = state.get("source_recovery")
-        if isinstance(source, dict) and source.get("selection_preview") is True and page.get("ok") is True:
-            continue  # Candidate pages do not establish observed work context.
+        preview = isinstance(source, dict) and source.get("selection_preview") is True
+        if preview and page.get("ok") is True:
+            pending = state.get("pending")
+            if not isinstance(pending, dict) or not pending.get("full_read_sections") or not (
+                    "reference_file" in page or "selection_sha256" in page):
+                continue  # No eligible pinned selection. Never observe a candidate as a full input.
         if (any(key in page for key in ("selection_sha256", "selected_pointers", "list_fields", "reference_file"))
                 or isinstance(source, dict) and page.get("sha256") == source.get("sha256")
                 and page.get("sha256") != (state.get("recovery") or {}).get("sha256")):
@@ -1074,8 +988,8 @@ def _discard_recovery(root: Path) -> None:
 
 
 def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], surface: str,
-                               payload: dict[str, Any]) -> bool:
-    """Suspend observation for candidate selection, preserving only a matching work scope."""
+                               payload: dict[str, Any], *, observe: bool) -> tuple[bool, dict[str, Any]]:
+    """Keep prior work and the current preview separate until the next scope is known."""
     selected = payload.get("selected_todo")
     read_scope = {**scope, "surface": surface,
         "todo_id": selected.get("todo_id") if isinstance(selected, dict) else None}
@@ -1090,13 +1004,19 @@ def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], sur
         and isinstance(previous_scope.get("todo_id"), str)
         and {**previous_scope, "todo_id": read_scope["todo_id"]} == read_scope
     )
-    # A recommendation is not a Todo switch. Suspend observation
-    # while showing candidates, then compare the actual bound scope.
+    pending = state.get("pending")
+    # Compare the actual bound scope before offering any preview evidence.
     if not retained_scope and previous_scope != read_scope:
         for key in ("consumed_pointers", "confirmed_read_sections", "section_reads", "selected_resume"):
             state.pop(key, None)
+        if isinstance(pending, dict):
+            pending.pop("preview_sections", None)
         state["read_scope"] = read_scope
-    return selection_preview
+    elif observe and not selection_preview and isinstance(pending, dict):
+        preview = pending.get("preview_sections")
+        if isinstance(preview, dict) and preview:
+            return False, {"preview_sections": preview}
+    return selection_preview, {}
 
 
 def _native_context_request(state: dict[str, Any], scope: dict[str, Any], capture_id: str) -> dict[str, Any]:
@@ -1332,13 +1252,16 @@ def _record_native_delivery(root: Path, state: dict[str, Any], result: dict[str,
             from .native_selection_layout import native_opening_prefix_threshold
 
             context = transaction["context"]
-            prefix_threshold = (native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
-                if prefix_layout_output_bytes is not None and context.get("normal_delivery_allowed") is True else None)
+            prefix_threshold = native_opening_prefix_threshold(read_plan, prefix_layout_output_bytes)
             pinned = observed_first_read_reference(directory, result["target"], recovery,
                 context, plan, read_plan, prefix_layout_minimum_bytes=prefix_threshold)
             if pinned is not None:
                 reference, opening = pinned
                 state["pending"]["observed_first_read"] = reference
+                # The typed owner has checked the binding and the current
+                # source. Publish only proofs actually used by the pinned read.
+                state["consumed_pointers"] = {**state.get("consumed_pointers", {}), **plan["reused"]}
+                state["confirmed_read_sections"] = list(state["consumed_pointers"])
                 if opening is not None and read_plan is not None:
                     read_plan = {**read_plan, "observed_opening": opening}
         _save(root, state)
@@ -1433,7 +1356,10 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
-                selection_preview = _prepare_native_read_scope(state, scope, surface, payload)
+                # Legacy direct native callers omitted the presentation option.
+                progressive = progressive_enabled is not False
+                observe = progressive and not file_backed_only
+                selection_preview, preview = _prepare_native_read_scope(state, scope, surface, payload, observe=observe)
                 request = _native_context_request(state, scope, capture_id)
                 if check_saved_source:
                     # Snapshot a file baseline, then retire implicit recovery
@@ -1460,8 +1386,6 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     # Live and historical callers keep their original
                     # recovery checkpoint before optional planning.
                     publish_recovery(recovery)
-                # Legacy direct native callers omitted the presentation option.
-                progressive = progressive_enabled is not False
                 presentation = progressive or selection_command_args_template is not None
                 first_read_output_bytes = (
                     output_bytes
@@ -1472,9 +1396,11 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     transaction = prepare_context_delivery(payload, scope=scope, capture_id=capture_id,
                         surface=surface, baseline=request.get("baseline"),
                         retained=request.get("retained"), continuity=request.get("continuity"),
-                        include_initial_read_plan=include_initial_read_plan and progressive, native_projection={
+                        include_initial_read_plan=include_initial_read_plan and (progressive or surface == "managed_model_input"),
+                        native_projection={
                             "path": recovery["path"], "sha256": recovery["sha256"],
                             "source_path": recovery["path"],
+                            **preview,
                             **({"selection_command_args_template": selection_command_args_template}
                                 if selection_command_args_template is not None else {}),
                             **({"captured_decision": captured_decision} if captured_decision is not None else {}),
@@ -1484,7 +1410,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None,
                         consumed_pointers=None if selection_preview else state.get("consumed_pointers"),
-                        observe_first_read=progressive and not file_backed_only and not selection_preview,
+                        observe_first_read=observe and not selection_preview,
                         include_vision_detail=include_vision_detail,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)
@@ -1504,7 +1430,8 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                         max_page_output_bytes=max_page_output_bytes)
                 if check_saved_source:
                     state.pop("candidate", None)
-                result: dict[str, Any] = transaction["delivery"] if presentation else transaction
+                result: dict[str, Any] = transaction["delivery"] if presentation else dict(transaction)
+                result.pop("initial_read_plan", None)  # Invocation-only, never part of a captured baseline.
                 result["recovery"] = recovery
                 with publication_guard():
                     if check_saved_source or projected:

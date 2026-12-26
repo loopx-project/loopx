@@ -291,8 +291,16 @@ def receipt_bound_delegation_successor_candidate(
     agent_todo_summary: PayloadView | None,
     agent_todo_items: Iterable[PayloadView] | None,
 ) -> Payload | None:
-    """Qualify the original delegation review using current canonical work."""
-    if review is None or review.get("kind") != "unlinked_incoming_delegation" or not obligation_id:
+    """Qualify the original delegation or executor-handoff review using current canonical work."""
+    if (
+        review is None
+        or review.get("kind") not in (
+            "unlinked_incoming_delegation",
+            "executor_handoff_replan_required",
+            "held_frontier_bypass",
+        )
+        or not obligation_id
+    ):
         return None
     candidates = [
         item for item in agent_todo_items or ()

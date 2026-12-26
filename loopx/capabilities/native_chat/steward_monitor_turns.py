@@ -1,24 +1,33 @@
-"""Session/turn identity, retry classification, scope storage, and typed protocols."""
+"""Steward session lookup, attempt recovery, retry classification and typed protocols."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
-import hashlib
-import json
+from itertools import count
 from pathlib import Path
-from typing import Literal, NoReturn, Protocol, overload
+import time
+from typing import NoReturn, Protocol
 
-from ...chat_store import ChatSessionStore, _atomic_write_json
+from ...chat.store import ChatSessionStore, _atomic_write_json
 from ...control_plane.runtime.time import timestamp_age_at_least
-from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
 from .steward_followup_reconcile import (
-    TURN_DELIVERY_EFFECT_FIELDS as _TURN_DELIVERY_EFFECT_FIELDS,
-    has_no_turn_delivery_effects as _has_no_turn_delivery_effects,
+    classify_native_payload_effects,
     has_steward_delivery_output as _has_steward_delivery_output,
-    is_reconciled_zero_write_terminal_followup_turn as _is_reconciled_zero_write_terminal_followup_turn,
+    followup_interruption_code,
+    terminal_followup_outcome,
+    resolve_followup_journal_runtime_root,
 )
 from .steward_monitor_scope import (
+    STEWARD_BACKGROUND_CHANNEL_PREFIX as STEWARD_BACKGROUND_CHANNEL_PREFIX,
+    STEWARD_BACKGROUND_SESSION_PREFIX as STEWARD_BACKGROUND_SESSION_PREFIX,
+    actor_steward_binding_id as actor_steward_binding_id,
+    advancement_turn_id as advancement_turn_id,
+    monitor_turn_id as monitor_turn_id,
+    steward_background_channel_id as steward_background_channel_id,
+    steward_background_session_id as steward_background_session_id,
+    steward_monitor_delivery_dir as steward_monitor_delivery_dir,
+    steward_monitor_snapshot_path as steward_monitor_snapshot_path,
     _MONITOR_TARGET_KEY_RE as _MONITOR_TARGET_KEY_RE,
     normalize_steward_monitor_scope as normalize_steward_monitor_scope,
     read_steward_monitor_scope as read_steward_monitor_scope,
@@ -30,173 +39,44 @@ from .steward_monitor_scope import (
 
 TARGET = "steward-portfolio-watch"
 FOLLOWUP_TARGET_PREFIX = "steward-monitor-followup:"
-STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background."
-STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background."
 ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = 60
 ADVANCEMENT_ADMISSION_RETRY_SUFFIX = ".admission-retry"
 ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX = ".precommit-retry"
+ADVANCEMENT_QUOTA_RETRY_PREFIX = ".quota-retry."
 
 
 class StewardTodoRecord(dict[str, object]):
     """Typed dict container for Steward monitor and follow-up Todo items."""
 
-    @overload
-    def __getitem__(
-        self,
-        key: Literal[
-            "todo_id",
-            "target_key",
-            "next_due_at",
-            "status",
-            "created_at",
-            "updated_at",
-            "note",
-            "task_class",
-            "claimed_by",
-            "priority",
-        ],
-        /,
-    ) -> str: ...
-
-    @overload
-    def __getitem__(self, key: str, /) -> object: ...
-
-    def __getitem__(self, key: str, /) -> object:
-        return super().__getitem__(key)
-
-    @overload
-    def get(
-        self,
-        key: Literal[
-            "todo_id",
-            "target_key",
-            "next_due_at",
-            "status",
-            "created_at",
-            "updated_at",
-            "note",
-            "task_class",
-            "claimed_by",
-            "priority",
-            "result_hash",
-            "text",
-            "task_repository",
-            "cadence",
-            "action_kind",
-        ],
-        default: str | None = None,
-        /,
-    ) -> str | None: ...
-
-    @overload
-    def get(
-        self, key: Literal["resume_ready"], default: bool | None = None, /
-    ) -> bool | None: ...
-
-    @overload
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-    def get(self, key: str, default: object = None, /) -> object:
-        return super().get(key, default)
-
 
 class StewardTurnRecord(dict[str, object]):
     """Typed dict container for persisted Steward Chat turn records."""
 
-    @overload
-    def __getitem__(self, key: Literal["session_id", "turn_id"], /) -> str: ...
-
-    @overload
-    def __getitem__(self, key: str, /) -> object: ...
-
-    def __getitem__(self, key: str, /) -> object:
-        return super().__getitem__(key)
-
-    @overload
-    def get(
-        self,
-        key: Literal["loopx_request", "response"],
-        default: dict[str, object] | None = None,
-        /,
-    ) -> dict[str, object] | None: ...
-
-    @overload
-    def get(
-        self,
-        key: Literal["status", "error_code", "error", "completed_at"],
-        default: str | None = None,
-        /,
-    ) -> str | None: ...
-
-    @overload
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-    def get(self, key: str, default: object = None, /) -> object:
-        return super().get(key, default)
-
 
 class StewardSessionStoreProtocol(Protocol):
-    def _locked_session_path(
-        self, session_id: str, operation: str
-    ) -> AbstractContextManager[Path]: ...
-
+    def _locked_session_path(self, session_id: str, operation: str) -> AbstractContextManager[Path]: ...
     def create_session(
-        self,
-        *,
-        goal_id: str | None,
-        agent_id: str,
-        adapter_kind: str,
-        upstream_thread_id: str,
-        channel_id: str | None = None,
-        session_id: str | None = None,
-        executor_endpoint_id: str | None = None,
-        steward_context: None = None,
+        self, *, goal_id: str | None, agent_id: str, adapter_kind: str, upstream_thread_id: str,
+        channel_id: str | None = None, session_id: str | None = None,
+        executor_endpoint_id: str | None = None, steward_context: None = None,
     ) -> object: ...
-
     def load_session(self, session_id: str) -> Mapping[str, object] | None: ...
-
-    def turn_for_client(
-        self, session_id: str, client_turn_id: str
-    ) -> Mapping[str, object] | None: ...
-
-    def load_turn(
-        self, session_id: str, turn_id: str
-    ) -> Mapping[str, object] | None: ...
-
+    def turn_for_client(self, session_id: str, client_turn_id: str) -> Mapping[str, object] | None: ...
+    def load_turn(self, session_id: str, turn_id: str) -> Mapping[str, object] | None: ...
     def queued_turns(self, session_id: str) -> Sequence[Mapping[str, object]]: ...
-
     def list_sessions(self) -> Sequence[Mapping[str, object]]: ...
-
-    def append_event(
-        self,
-        session_id: str,
-        turn_id: str,
-        *,
-        kind: str,
-        payload: dict[str, object],
-    ) -> object: ...
+    def append_event(self, session_id: str, turn_id: str, *, kind: str, payload: dict[str, object]) -> object: ...
 
 
 class StewardBindingsProtocol(Protocol):
     path: Path
-
     def resolve(
-        self,
-        *,
-        binding_id: str,
-        session: dict[str, object],
-        include_observation: bool,
-        origin: str,
-        source_ref: object,
-        sender_ref: object,
-        private_human_message: bool,
-        session_context: object,
+        self, *, binding_id: str, session: dict[str, object], include_observation: bool,
+        origin: str, source_ref: object, sender_ref: object,
+        private_human_message: bool, session_context: object,
     ) -> dict[str, object]: ...
-
     def read(self) -> Mapping[str, object]: ...
-
     def _core(self, command: str, payload: dict[str, object]) -> dict[str, object]: ...
-
     def steward_scope(self, session: dict[str, object]) -> list[str] | None: ...
 
 
@@ -215,97 +95,40 @@ class StewardControllerProtocol(Protocol):
     lock: AbstractContextManager[object]
     closed: StewardClosedSignalProtocol
     project_contexts: StewardProjectContextsProtocol
-
     def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None: ...
 
 
 class StewardHostProtocol(Protocol):
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
-
     def _admit(
-        self,
-        request: dict[str, object],
-        *,
-        turn: dict[str, object] | None = None,
+        self, request: dict[str, object], *, turn: dict[str, object] | None = None,
         observed: dict[str, object] | None = None,
     ) -> Mapping[str, object]: ...
 
 
 class StewardMonitorProtocol(Protocol):
     def todos(self, actor: Mapping[str, object]) -> list[StewardTodoRecord]: ...
-
-    def due_monitors(
-        self,
-        actor: Mapping[str, object],
-        *,
-        todos: Sequence[StewardTodoRecord] | None = None,
-    ) -> list[StewardTodoRecord]: ...
-
-    def runnable_advancement_todos(
-        self,
-        actor: Mapping[str, object],
-        *,
-        todos: Sequence[StewardTodoRecord] | None = None,
-    ) -> list[StewardTodoRecord]: ...
+    def due_monitors(self, actor: Mapping[str, object], *, todos: Sequence[StewardTodoRecord] | None = None) -> list[StewardTodoRecord]: ...
+    def runnable_advancement_todos(self, actor: Mapping[str, object], *, todos: Sequence[StewardTodoRecord] | None = None) -> list[StewardTodoRecord]: ...
 
 
-class StewardReadTodosFn(Protocol):
-    def __call__(self, actor: Mapping[str, object]) -> list[StewardTodoRecord]: ...
+StewardReadTodosFn = Callable[[Mapping[str, object]], list[StewardTodoRecord]]
+StewardReleaseLeaseFn = Callable[[Mapping[str, object], Mapping[str, object], Mapping[str, object]], None]
+StewardNativeCommandFn = Callable[[StewardControllerProtocol, list[str]], dict[str, object]]
 
 
 class StewardAcquireLeaseFn(Protocol):
     def __call__(
-        self,
-        actor: Mapping[str, object],
-        todo: Mapping[str, object],
-        key: str,
-        *,
-        expected_version: int | None = None,
-    ) -> dict[str, object]: ...
-
-
-class StewardReleaseLeaseFn(Protocol):
-    def __call__(
-        self,
-        actor: Mapping[str, object],
-        todo: Mapping[str, object],
-        lease: Mapping[str, object],
-    ) -> None: ...
-
-
-class StewardNativeCommandFn(Protocol):
-    def __call__(
-        self, controller: StewardControllerProtocol, argv: list[str]
+        self, actor: Mapping[str, object], todo: Mapping[str, object], key: str, *, expected_version: int | None = None,
     ) -> dict[str, object]: ...
 
 
 def _coerce_turn_record(raw: Mapping[str, object] | None) -> StewardTurnRecord | None:
-    if not isinstance(raw, Mapping):
-        return None
-    return StewardTurnRecord({str(k): v for k, v in raw.items()})
+    return StewardTurnRecord({str(k): v for k, v in raw.items()}) if isinstance(raw, Mapping) else None
 
 
 def _coerce_dict(raw: object) -> dict[str, object]:
-    if not isinstance(raw, Mapping):
-        return {}
-    return {str(k): v for k, v in raw.items()}
-
-
-def steward_background_session_id(binding_id: str) -> str:
-    return f"{STEWARD_BACKGROUND_SESSION_PREFIX}{binding_id}"
-
-
-def steward_background_channel_id(binding_id: str) -> str:
-    return f"{STEWARD_BACKGROUND_CHANNEL_PREFIX}{binding_id}"
-
-
-def actor_steward_binding_id(actor: Mapping[str, object]) -> str | None:
-    if actor.get("schema_version") != "loopx_steward_managed_actor_v0":
-        return None
-    goal_id = str(actor.get("goal_id") or "")
-    if not goal_id.startswith("steward-agent-"):
-        return None
-    return goal_id.removeprefix("steward-agent-") or None
+    return {str(k): v for k, v in raw.items()} if isinstance(raw, Mapping) else {}
 
 
 def lookup_steward_monitor_turn(
@@ -343,7 +166,7 @@ def ensure_steward_background_session(
     binding_id: str,
     parent_session: Mapping[str, object],
 ) -> dict[str, object]:
-    from ...chat_store import utc_now
+    from ...chat.store import utc_now
 
     saved = parent_session.get("steward_context")
     if not isinstance(saved, Mapping):
@@ -416,29 +239,8 @@ class StewardObservationAdapter:
         raise ValueError("native watch observations do not invoke a model")
 
 
-def monitor_turn_id(todo: Mapping[str, object]) -> str:
-    # The native deadline, not a wall-clock tick, names this attempt. Restart
-    # observes its original Core request; it never replays an unknown attempt.
-    identity = json.dumps([todo["todo_id"], todo["next_due_at"]], sort_keys=True)
-    digest = hashlib.sha256(identity.encode()).hexdigest()[:40]
-    return f"monitor.{digest}"
-
-
-def advancement_turn_id(todo: Mapping[str, object]) -> str:
-    """Stable Turn instance identity per Todo revision for Steward follow-ups."""
-    stamp = todo.get("updated_at") or todo.get("created_at") or "0"
-    note = str(todo.get("note") or "")
-    basis: list[object] = [todo["todo_id"], stamp]
-    if note.startswith("rearm-followup:"):
-        basis.append(note)
-    return (
-        "advancement."
-        + hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:40]
-    )
-
-
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
-    "resume_failed", "runtime_unavailable", "model_auth_unavailable",
+    "resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted",
 })
 _PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES = (
     "the native steward operation was not committed: coordination_operation_identity_mismatch:",
@@ -464,8 +266,7 @@ def _zero_write_advancement_response(
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
-    version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
-    return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
+    return nl if _past_precommit_cooldown(turn, now) and classify_native_payload_effects(nl) == "zero_write" else None
 
 
 def _is_zero_write_wait_advancement_turn(
@@ -474,11 +275,10 @@ def _is_zero_write_wait_advancement_turn(
     """Return True when a completed follow-up Turn returned result_kind='wait' with zero writes."""
     resp = turn.get("response")
     nl = resp.get("native_loopx") if turn.get("status") == "completed" and isinstance(resp, Mapping) and not _has_steward_delivery_output(turn) else None
-    effects = nl.get("effects") if isinstance(nl, Mapping) else None
     return (
-        isinstance(nl, Mapping) and nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION) == LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+        isinstance(nl, Mapping)
         and _past_precommit_cooldown(turn, now) and nl.get("ok") is True and nl.get("status") == "stopped"
-        and nl.get("result_kind") == "wait" and isinstance(effects, Mapping) and _has_no_turn_delivery_effects(effects)
+        and nl.get("result_kind") == "wait" and classify_native_payload_effects(nl) == "zero_write"
     )
 
 
@@ -524,27 +324,33 @@ def _is_precommit_retryable_advancement_turn(
     nl = _zero_write_advancement_response(turn, now=now)
     if nl is None:
         return False
+    from .managed_retry import quota_cooldown_due_ms
+    due_ms = quota_cooldown_due_ms(turn)
+    now_ms = int((now if now is not None else time.time()) * 1000)
+    if due_ms is not None and due_ms > now_ms:
+        return False
     effects = nl.get("effects")
+    if nl.get("error_code") == "action_selection_required":
+        choice = nl.get("agent_selection")
+        return (
+            nl.get("selection_required") is True and nl.get("resume_turn_key") is None
+            and isinstance(choice, Mapping) and choice.get("host_invoked") is True and choice.get("todo_id") is None
+            and isinstance(effects, Mapping) and effects.get("host_invoked") is True
+        )
     if nl.get("error_code") == "turn_todo_selection_deferred":
         refusal = nl.get("selection_rejection")
         return (
             isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
             and refusal.get("reason_code") == "autonomous_replan"
             and isinstance(effects, Mapping) and effects.get("host_invoked") is True
-            and _has_no_turn_delivery_effects(effects)
         )
-    if nl.get("status") != "failed" or nl.get("result_kind") not in {"validation_failed", "host_failure"}:
+    # A rejected bound worker may already have acted. Only Core can open a
+    # fresh task window after checking its receipt against the original journal.
+    request = turn.get("loopx_request")
+    if (turn.get("_automatic_continuation") is True and isinstance(request, Mapping)
+            and request.get("todo_id") and nl.get("validation_stage") == "host_result_contract"):
         return False
-    receipt = nl.get("receipt")
-    eligibility = (receipt.get("commit_eligibility") if isinstance(receipt, Mapping) else None) or {}
-    recorded_effects = effects or {}
-    if not isinstance(eligibility, Mapping) or not isinstance(recorded_effects, Mapping):
-        return False
-    if nl.get("schema_version") == LOOPX_TURN_EXECUTION_SCHEMA_VERSION:
-        return _has_no_turn_delivery_effects(recorded_effects)
-    # Unversioned Chat records may only carry a writeback refusal or partial effects.
-    historical_refusal = eligibility.get("writeback") is False or recorded_effects.get("state_written") is False
-    return historical_refusal and not any(recorded_effects.get(key) is True for key in _TURN_DELIVERY_EFFECT_FIELDS)
+    return nl.get("status") == "failed" and nl.get("result_kind") in {"validation_failed", "host_failure"}
 
 
 def _is_zero_effect_selection_deferred_advancement_turn(
@@ -558,7 +364,6 @@ def _is_zero_effect_selection_deferred_advancement_turn(
         nl is not None and nl.get("error_code") == "turn_todo_selection_deferred"
         and isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
         and isinstance(effects, Mapping) and effects.get("host_invoked") is False
-        and _has_no_turn_delivery_effects(effects)
     )
 
 
@@ -576,17 +381,35 @@ def _cached_turn_lookup(
     return cache[token]
 
 
-def _resolve_advancement_turn_id_with_cache(
+def resolve_advancement_attempt_id(
     store: StewardSessionStoreProtocol,
     actor: Mapping[str, object],
-    todo: Mapping[str, object],
+    base: str,
     *,
     now: float | None = None,
     cache: dict[str, Mapping[str, object] | None],
+    controller: StewardControllerProtocol | None = None,
+    recheck: Callable[[str, Mapping[str, object]], bool] | None = None,
 ) -> str | None:
     from .steward_turn import native_steward_client_id
 
-    base = advancement_turn_id(todo)
+    def reconciled(token: str, turn: Mapping[str, object]) -> bool:
+        root, failed = resolve_followup_journal_runtime_root(controller, actor)
+        return not failed and terminal_followup_outcome(
+            store, actor, token, turn, runtime_root=root,
+            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
+        ) == "zero_write"
+
+    def is_selection_required(turn: Mapping[str, object]) -> bool:
+        resp = turn.get("response")
+        nl = resp.get("native_loopx") if isinstance(resp, Mapping) else None
+        return (
+            turn.get("status") == "completed"
+            and not _has_steward_delivery_output(turn)
+            and isinstance(nl, Mapping)
+            and nl.get("error_code") == "action_selection_required"
+        )
+
     existing = _cached_turn_lookup(
         store, actor, base, cache, native_steward_client_id
     )
@@ -594,13 +417,20 @@ def _resolve_advancement_turn_id_with_cache(
         return base
     primary_token = base
     if _is_zero_effect_selection_deferred_advancement_turn(existing, now=now):
+        if not reconciled(base, existing):
+            return None
         primary_token = base + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
         existing = _cached_turn_lookup(
             store, actor, primary_token, cache, native_steward_client_id
         )
         if existing is None:
             return primary_token
-    if not _is_precommit_retryable_advancement_turn(existing, now=now):
+    if recheck is not None and is_selection_required(existing):
+        # The selector may have saved an observation (state_written=True); let
+        # managed admission decide whether primary -> .precommit-retry is legal.
+        if not _past_precommit_cooldown(existing, now) or not recheck(primary_token, existing):
+            return None
+    elif not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
         return None
     retry_token = primary_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
     retry_existing = _cached_turn_lookup(
@@ -608,15 +438,16 @@ def _resolve_advancement_turn_id_with_cache(
     )
     if retry_existing is None:
         return retry_token
-    if _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now):
+    deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)
+    if deferred or is_selection_required(retry_existing):
         retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
-        if (
-            _cached_turn_lookup(
-                store, actor, retry_admission_token, cache, native_steward_client_id
-            )
-            is None
-        ):
-            return retry_admission_token
+        found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
+        if found is None:
+            # The selector may have saved an observation. Only managed
+            # admission can distinguish that from a delivery effect.
+            check = reconciled if deferred else recheck
+            if check and check(retry_token, retry_existing):
+                return retry_admission_token
     return None
 
 
@@ -625,21 +456,76 @@ def resolve_advancement_turn_id(
     actor: Mapping[str, object],
     todo: Mapping[str, object],
     *,
-    now: float | None = None,
+    now: float | None = None, controller: StewardControllerProtocol | None = None,
 ) -> str | None:
     """Resolve the active attempt id or bounded post-cooldown deferral/pre-commit retries."""
-    return _resolve_advancement_turn_id_with_cache(
-        store, actor, todo, now=now, cache={}
+    return resolve_advancement_attempt_id(
+        store, actor, advancement_turn_id(todo), now=now, cache={}, controller=controller
     )
 
 
-_FOLLOWUP_ATTEMPT_SUFFIXES = (
+ADVANCEMENT_ATTEMPT_SUFFIXES = (
     "",
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
 )
+
+
+def is_advancement_attempt_suffix(suffix: str) -> bool:
+    """Validate canonical advancement retry suffixes including numbered quota retries."""
+    if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
+        return True
+    if not suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX):
+        return False
+    ordinal = suffix[len(ADVANCEMENT_QUOTA_RETRY_PREFIX):]
+    return ordinal.isascii() and ordinal.isdecimal() and not ordinal.startswith("0")
+
+
+def numbered_retry_operations(operation: str) -> Iterator[str]:
+    """Callers stop at the first missing attempt, never at a persisted ordinal."""
+    from ...turn_identity import MANAGED_OPERATION_ID_RE
+
+    for attempt in count(1):
+        token = f"{operation}{ADVANCEMENT_QUOTA_RETRY_PREFIX}{attempt}"
+        if not MANAGED_OPERATION_ID_RE.fullmatch(token):
+            return
+        yield token
+
+
+def latest_advancement_attempt(
+    store: StewardSessionStoreProtocol,
+    actor: Mapping[str, object],
+    operation: str,
+    cache: dict[str, Mapping[str, object] | None],
+    *,
+    index: object | None = None,
+) -> tuple[str, Mapping[str, object]] | None:
+    """Return the latest persisted attempt (including .precommit-retry and .quota-retry.N) for one slot."""
+    from .steward_turn import native_steward_client_id
+
+    latest_quota: tuple[str, Mapping[str, object]] | None = None
+    for token in numbered_retry_operations(operation):
+        expected_client = native_steward_client_id(actor, token)
+        turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+        if turn is None or turn.get("client_turn_id") != expected_client:
+            break
+        latest_quota = (token, turn)
+    if latest_quota is not None:
+        return latest_quota
+    indexed_progress = getattr(index, "progress", None)
+    for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):
+        token = operation + suffix
+        if not suffix or (isinstance(indexed_progress, Mapping) and ("managed." + token) not in indexed_progress):
+            turn = cache.get(token)
+        else:
+            expected_client = native_steward_client_id(actor, token)
+            found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+            turn = found if (found is not None and found.get("client_turn_id") == expected_client) else None
+        if turn is not None:
+            return token, turn
+    return None
 
 
 def _open_monitor_followup_attempts(
@@ -650,80 +536,57 @@ def _open_monitor_followup_attempts(
     if todo.get("status") != "open" or todo.get("task_class") != "advancement_task" or not str(todo.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX):
         return None
     cache: dict[str, Mapping[str, object] | None] = {}
-    if _resolve_advancement_turn_id_with_cache(store, actor, todo, now=now, cache=cache) is not None:
-        return None
     base = advancement_turn_id(todo)
-    attempts = [(base + s, t) for s in _FOLLOWUP_ATTEMPT_SUFFIXES if (t := _cached_turn_lookup(store, actor, base + s, cache, native_steward_client_id)) is not None]
+    if resolve_advancement_attempt_id(store, actor, base, now=now, cache=cache) is not None:
+        return None
+    attempts = [(base + s, t) for s in ADVANCEMENT_ATTEMPT_SUFFIXES if (t := _cached_turn_lookup(store, actor, base + s, cache, native_steward_client_id)) is not None]
+    for token, turn in attempts:
+        if followup_interruption_code(turn) and (
+            turn.get("client_turn_id") != native_steward_client_id(actor, token)
+            or todo.get("claimed_by") != actor.get("agent_id")
+            or not todo.get("unblocks_todo_id")
+            or todo.get("target_key") != FOLLOWUP_TARGET_PREFIX + str(todo["unblocks_todo_id"])
+        ):
+            return None
     return attempts or None
 
 
 def is_exhausted_zero_write_followup_todo(
     store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *,
-    now: float | None = None, runtime_root: Path | None = None,
+    now: float | None = None, runtime_root: Path | None = None, allow_terminal_rearm: bool = False,
 ) -> bool:
-    """Return True when an open monitor follow-up exhausted its per-revision retries with reconciled zero writes."""
+    """Check the entire attempt chain once, including orphaned native attempts on an unchanged poll."""
     attempts = _open_monitor_followup_attempts(store, actor, todo, now=now)
-    return attempts is not None and all(
-        (
-            _is_precommit_retryable_advancement_turn(t, now=now)
-            or _is_zero_effect_selection_deferred_advancement_turn(t, now=now)
-            or _is_zero_write_wait_advancement_turn(t, now=now)
-        )
-        and _is_reconciled_zero_write_terminal_followup_turn(
-            store, actor, attempt_id, t,
-            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(t),
-            runtime_root=runtime_root,
-        )
-        for attempt_id, t in attempts
-    )
+    if not attempts:
+        return False
+    for token, turn in attempts:
+        if not allow_terminal_rearm and not (
+            _is_precommit_retryable_advancement_turn(turn, now=now)
+            or _is_zero_effect_selection_deferred_advancement_turn(turn, now=now)
+            or _is_zero_write_wait_advancement_turn(turn, now=now)
+            or (followup_interruption_code(turn) and _past_precommit_cooldown(turn, now))
+        ):
+            return False
+        if terminal_followup_outcome(
+            store, actor, token, turn, runtime_root=runtime_root, todo_id=str(todo["todo_id"]),
+            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
+        ) != "zero_write":
+            return False
+    return True
 
 
 def is_terminal_rearmable_followup_todo(
     store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *,
     now: float | None = None, runtime_root: Path | None = None,
 ) -> bool:
-    """Return True when an open follow-up has only reconciled terminal zero-write prior turns."""
-    attempts = _open_monitor_followup_attempts(store, actor, todo, now=now)
-    return attempts is not None and all(
-        _is_reconciled_zero_write_terminal_followup_turn(
-            store, actor, attempt_id, turn,
-            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
-            runtime_root=runtime_root,
-        )
-        for attempt_id, turn in attempts
-    )
-
-
-def steward_monitor_snapshot_path(
-    runtime_root: Path, goal_id: str, todo_id: str
-) -> Path:
-    return (
-        Path(runtime_root).expanduser().resolve()
-        / "steward-monitors"
-        / goal_id
-        / f"{todo_id}.latest.json"
-    )
-
-
-def steward_monitor_delivery_dir(runtime_root: Path, goal_id: str) -> Path:
-    safe_goal = str(goal_id or "").strip()
-    if not safe_goal or "/" in safe_goal or "\\" in safe_goal or ".." in safe_goal:
-        raise ValueError("invalid monitor delivery goal_id")
-    return (
-        Path(runtime_root).expanduser().resolve()
-        / "steward-monitors"
-        / safe_goal
-        / "deliveries"
+    """A fresh signal may also retry other terminal zero-write outcomes."""
+    return is_exhausted_zero_write_followup_todo(
+        store, actor, todo, now=now, runtime_root=runtime_root, allow_terminal_rearm=True,
     )
 
 
 _GOVERNANCE_TASK_CONTEXT_KEYS = frozenset({
-    "goal_id",
-    "agent_identity",
-    "execution_profile",
-    "task_scope",
-    "mode",
-    "state",
+    "goal_id", "agent_identity", "execution_profile", "task_scope", "mode", "state",
 })
 
 

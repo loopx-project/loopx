@@ -8,13 +8,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import threading
 from typing import Any, Callable
 from urllib import request
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from .agent import CodexChatAgentError, _host_tool_gate
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError, OarSessionClient, default_oar_client, is_oar_root_event,
@@ -22,6 +23,7 @@ from ..hosts.oar_client import (
 
 
 from .oar_turn import OarChatTurn, OarChatTurns
+from .context_usage import context_usage_from_oar_result
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -172,14 +174,21 @@ class ClaudeCodeAdapter:
     oar_client: OarSessionClient | None = None
     oar_runtime_id: str = "claude"
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _accepts_images: bool = field(default=False, init=False, repr=False)
     _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
+    idle_timeout_sec: float | None = None
+    hard_timeout_sec: float | None = None
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
 
     @property
     def upstream_thread_id(self) -> str:
         return self.session_id
+
+    @property
+    def accepts_images(self) -> bool:
+        return self._accepts_images
 
     @classmethod
     def start(
@@ -192,6 +201,8 @@ class ClaudeCodeAdapter:
         context_summary: str = "",
         model: str | None = None,
         oar_client: OarSessionClient | None = None,
+        idle_timeout_sec: float | None = None,
+        hard_timeout_sec: float | None = None,
     ) -> "ClaudeCodeAdapter":
         resolved = claude_bin if Path(claude_bin).is_absolute() and Path(claude_bin).exists() else shutil.which(claude_bin)
         if not resolved:
@@ -210,6 +221,7 @@ class ClaudeCodeAdapter:
             model=model,
             resumed=bool(resume_thread_id),
             oar_client=oar_client,
+            idle_timeout_sec=idle_timeout_sec, hard_timeout_sec=hard_timeout_sec,
         )
 
     def capabilities(self) -> dict[str, Any]:
@@ -259,6 +271,8 @@ class ClaudeCodeAdapter:
                     f"Claude Code OAR session failed to open ({exc.code}); retry this session.",
                 ) from exc
             self._oar_session_key = str(opened["session_key"])
+            capabilities = opened.get("capabilities")
+            self._accepts_images = isinstance(capabilities, dict) and capabilities.get("images") is True
             self._oar_unhealthy = False
             native_id = str(opened.get("native_session_id") or "")
             if native_id:
@@ -269,7 +283,20 @@ class ClaudeCodeAdapter:
         with self._turns.start() as turn:
             return self._start_turn_oar(message, event_sink, turn)
 
-    def _start_turn_oar(self, message: str, event_sink: EventSink, turn: OarChatTurn) -> dict[str, Any]:
+    def start_turn_with_attachments(
+        self, message: str, event_sink: EventSink, attachments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        from .attachments import materialize_oar_attachments
+
+        with tempfile.TemporaryDirectory(prefix="loopx-claude-attach-") as folder:
+            _, images = materialize_oar_attachments(attachments, Path(folder), images_only=True)
+            with self._turns.start() as turn:
+                return self._start_turn_oar(message, event_sink, turn, images=images)
+
+    def _start_turn_oar(
+        self, message: str, event_sink: EventSink, turn: OarChatTurn,
+        *, images: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
         client, session_key = self._ensure_oar_session()
         event_sink("turn.started", {"upstream_turn_id": turn.id})
         event_sink("agent.phase", {"label": "正在连接 Claude Code"})
@@ -301,11 +328,14 @@ class ClaudeCodeAdapter:
         # an exited process may have already run tools without producing any text.
         missing_session = {"session_not_found", "oar_session_not_found", "session_released", "disposed", "oar_session_archived"}
         for attempt in range(2):
+            if images and not self._accepts_images:
+                raise ValueError("This Claude runtime did not advertise image input. No message was sent.")
             try:
                 prompt_result = turn.prompt(
-                    client, session_key, lambda: {"sessionKey": session_key, "input": prompt_text},
+                    client, session_key, lambda: {"sessionKey": session_key, "input": prompt_text,
+                                                  **({"images": images} if images else {})},
                     on_event=on_stream_event,
-                    timeout=600.0,
+                    timeout=self.hard_timeout_sec, idle_timeout=self.idle_timeout_sec,
                 )
             except OarHostError as exc:
                 terminal = (
@@ -362,6 +392,9 @@ class ClaudeCodeAdapter:
                 )
             reason = str(outcome.get("reason") or prompt_result.get("reason") or "turn did not complete")
             raise _provider_error("Claude Code", f"Claude Code turn failed: {reason}")
+        context_usage = context_usage_from_oar_result(prompt_result)
+        if context_usage is not None:
+            event_sink("context_usage.updated", {"context_usage": context_usage})
         result_text = str(prompt_result.get("text") or "")
         return self._finalize_turn(parts, result_text, display_filter, visible_delta_count, event_sink)
 
@@ -501,6 +534,16 @@ class DirectModelAdapter:
                     {"model": self.model, "input": messages, "tools": _read_only_tools("openai"), "tool_choice": "auto"},
                     {"content-type": "application/json", "authorization": f"Bearer {self.api_key}"},
                 )
+                if payload.get("status") == "incomplete":
+                    details = payload.get("incomplete_details")
+                    reason = details.get("reason") if isinstance(details, dict) else None
+                    if reason == "max_output_tokens":
+                        action = "The response hit the output limit. Shorten the request or select another model."
+                    elif reason == "content_filter":
+                        action = "A content filter stopped the response. Review the request before continuing."
+                    else:
+                        action = "The response was incomplete. Review the request before continuing."
+                    raise _provider_error("OpenAI", action)
                 output = payload.get("output")
                 rows = output if isinstance(output, list) else []
                 calls = [item for item in rows if isinstance(item, dict) and item.get("type") == "function_call"]

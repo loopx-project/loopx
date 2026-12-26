@@ -4,6 +4,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+import shlex
 import shutil
 import sys
 from typing import Iterator, Mapping, Sequence
@@ -46,6 +47,19 @@ def loopx_cli_argv(cli_bin: str | None = None) -> list[str]:
     # The executable selects this process; the option preserves that selection
     # when its returned commands start another process.
     return [program] if program == "loopx" else [program, "--cli-bin", program]
+
+
+def route_next_action_command(payload: dict[str, object], argv: Sequence[str]) -> None:
+    """Bind the existing recovery action to the invoking CLI and its source."""
+    raw = payload.get("next_action_command")
+    if not isinstance(raw, str):
+        return
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        return
+    if tokens and tokens[0] == "loopx":
+        payload["next_action_command"] = shlex.join([*argv, *tokens[1:]])
 
 
 def validate_context_reader_route(route: object) -> list[str]:
@@ -93,6 +107,65 @@ def cli_option_args(flag: str, value: object) -> list[str]:
     return [f"{flag}={text}"] if text.startswith("-") else [flag, text]
 
 
+def pin_cli_path(raw_path: str | Path) -> str:
+    """Anchor an explicit CLI path to the invoking cwd without stripping spaces or folding `..` before symlinks."""
+    text = str(raw_path)
+    if not text or any(ord(c) < 32 for c in text):
+        return text
+    return str(Path(text).expanduser().absolute())
+
+
+def explicit_global_cli_argv(
+    args: object,
+    *,
+    registry_path: Path | None = None,
+    registry_was_supplied: bool = False,
+    registry_override: str | None = None,
+    runtime_root_override: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Render the invoking LoopX CLI prefix plus explicit global source flags.
+
+    Generated migration, snapshot, and fallback commands must target the exact
+    same registry and runtime root even when copied into another working
+    directory, while keeping default invocations concise when no explicit
+    source override was supplied.
+    """
+    source_env = os.environ if env is None else env
+    argv = list(loopx_cli_argv())
+    raw_registry = getattr(args, "registry", None)
+    env_registry = source_env.get("LOOPX_REGISTRY", "").strip()
+    if registry_override is not None:
+        reg_override = (
+            "@host-global"
+            if registry_override == "@host-global"
+            else pin_cli_path(registry_override)
+        )
+        argv.extend(cli_option_args("--registry", reg_override))
+    elif registry_was_supplied or bool(env_registry):
+        if str(raw_registry) == "@host-global" or (not registry_was_supplied and env_registry == "@host-global"):
+            reg_value: str | None = "@host-global"
+        elif registry_path is not None:
+            reg_value = pin_cli_path(registry_path)
+        elif isinstance(raw_registry, str) and raw_registry.strip():
+            reg_value = pin_cli_path(raw_registry)
+        elif env_registry:
+            reg_value = pin_cli_path(env_registry)
+        else:
+            reg_value = None
+        if reg_value is not None:
+            argv.extend(cli_option_args("--registry", reg_value))
+    runtime_root = (
+        runtime_root_override
+        if runtime_root_override is not None
+        else getattr(args, "runtime_root", None)
+    )
+    if isinstance(runtime_root, str) and runtime_root.strip():
+        resolved_runtime = pin_cli_path(runtime_root)
+        argv.extend(cli_option_args("--runtime-root", resolved_runtime))
+    return argv
+
+
 def current_loopx_cli_argv(*, preserve_override: bool = True) -> list[str]:
     """Pin captured readers to this installed release or explicit CLI.
 
@@ -126,6 +199,52 @@ def current_loopx_cli_argv(*, preserve_override: bool = True) -> list[str]:
             return loopx_cli_argv(str(launcher))
 
     return [sys.executable, "-m", "loopx.entrypoint"]
+
+
+def compact_context_reader_route(route: list[str], *, bound: bool) -> list[str]:
+    """Keep the executable once if the next process will recover the same route."""
+    if not route or route[1:] != ["--cli-bin", route[0]] or not os.path.isabs(route[0]):
+        return route
+    implicit = current_loopx_cli_argv(preserve_override=False)
+    if implicit == route:
+        return route[:1]
+    # Only a reference with a stored route can recover the caller's exact
+    # spelling after a same-file match. Ordinary cursors must retain aliases.
+    if bound:
+        launcher = Path(__file__).resolve().parents[1] / "scripts" / "loopx"
+        if same_context_reader_route(implicit, route) or same_context_reader_route([str(launcher)], route):
+            return route[:1]
+    return route
+
+
+def candidate_discovery_argv(goal_id: str) -> list[str]:
+    """Bounded non-binding queue read shared by Quota and managed Turns."""
+    return ["todo", "list", "--goal-id", goal_id, "--role", "agent", "--status", "open", "--limit", "50"]
+
+
+def managed_todo_read(context: Mapping[str, object], goal_ref: object) -> str | None:
+    """Pin the installed CLI, agent and Goal instance to the checked local context."""
+    from .install_contract import render_host_cli_command
+
+    identity = context.get("agent_identity")
+    if not isinstance(identity, Mapping):
+        return None
+    agent, goal = identity.get("agent_id"), context.get("goal_id")
+    registry, runtime = context.get("registry"), context.get("runtime_root")
+    if not (isinstance(goal, str) and goal and isinstance(agent, str) and agent
+            and isinstance(registry, str) and Path(registry).is_absolute()
+            and isinstance(runtime, str) and Path(runtime).is_absolute()):
+        return None
+    argv = [*current_loopx_cli_argv(), "--registry", registry, "--runtime-root", runtime,
+            "--format", "json", *candidate_discovery_argv(goal), "--agent-id", agent]
+    if goal_ref is not None:
+        if not isinstance(goal_ref, Mapping) or goal_ref.get("goal_id") != goal:
+            return None
+        instance = goal_ref.get("goal_instance_id")
+        if not isinstance(instance, str) or not instance:
+            return None
+        argv.extend(["--goal-instance-id", instance])
+    return render_host_cli_command(argv)
 
 
 def resolve_command_path(

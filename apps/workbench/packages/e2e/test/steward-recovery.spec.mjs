@@ -20,7 +20,7 @@ test('after a dropped stream or a lost history read, the steward still sends the
     let historyReads = 0;
     await page.route('**/api/loopx/status.json*', (route) => json(route, 200, { run_history: { goals: [] }, served_at: new Date().toISOString() }));
     await page.route('**/api/loopx/api/chat/sessions', (route) => json(route, 200, { session_id: 's1' }));
-    await page.route('**/api/loopx/api/chat/sessions/s1', (route) => {
+    await page.route(/\/api\/loopx\/api\/chat\/sessions\/s1(?:\?.*)?$/, (route) => {
       historyReads++;
       // The first read opens the conversation; the one after the second turn fails; then the core is back.
       if (historyReads === 2) return json(route, 500, { error: 'history_unavailable' });
@@ -67,7 +67,7 @@ test('a steward opened while the core was down opens its conversation once the c
       ? json(route, 502, { error: 'loopx_core_unavailable' })
       : json(route, 200, { run_history: { goals: [] }, served_at: new Date().toISOString() })));
     await page.route('**/api/loopx/api/chat/sessions', (route) => { opened++; return json(route, 200, { session_id: 's2' }); });
-    await page.route('**/api/loopx/api/chat/sessions/s2', (route) => json(route, 200, { messages: [] }));
+    await page.route(/\/api\/loopx\/api\/chat\/sessions\/s2(?:\?.*)?$/, (route) => json(route, 200, { messages: [] }));
     await openUi(page, daemon);
     await page.goto(daemon.base + '/#/steward');
     await page.locator('.steward-chat-failure').waitFor();

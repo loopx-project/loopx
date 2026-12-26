@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from email.message import Message
 import json
 import os
 from pathlib import Path
@@ -286,16 +287,21 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
 
     package, core = owned_package
     core.name = "loopx-core"
+    metadata = Message()
+    metadata["Name"] = install_owner.WORKSPACE_DISTRIBUTION
+    metadata["Version"] = manifest.__version__
+    metadata["Requires-Dist"] = f"loopx-core=={manifest.__version__}"
     owner_file = package / "python_install_owner.py"
     owner_file.write_text("python")
     asset = core.files.pop()
-    store_file = package / "chat_store.py"
+    store_file = package / "chat/store.py"
+    store_file.parent.mkdir(exist_ok=True)
     store_file.write_text("store")
-    store_item = SimpleNamespace(as_posix=lambda: "loopx/chat_store.py", locate=lambda: store_file)
+    store_item = SimpleNamespace(as_posix=lambda: "loopx/chat/store.py", locate=lambda: store_file)
     workspace = SimpleNamespace(
         name=install_owner.WORKSPACE_DISTRIBUTION,
         version=manifest.__version__,
-        metadata={"Version": manifest.__version__},
+        metadata=metadata,
         files=[asset, store_item],
         read_text=lambda _name: None,
     )
@@ -308,14 +314,14 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
     monkeypatch.setattr(
         install_owner,
         "find_spec",
-        lambda module: SimpleNamespace(origin=str(store_file)) if module == "loopx.chat_store" else None,
+        lambda module: SimpleNamespace(origin=str(store_file)) if module == "loopx.chat.store" else None,
     )
     assert install_owner.builtin_capability_installed(
-        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat.store",), builtin_cli_present=False,
     )
     (package / "web/chat/index.html").unlink()
     assert not install_owner.builtin_capability_installed(
-        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat.store",), builtin_cli_present=False,
     )
 
 
@@ -332,22 +338,22 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
             return [entry for entry in super().files or () if entry.locate().is_file()]
 
     site = tmp_path / "site-packages"
-    package = site / "loopx"
-    (package / "web/chat").mkdir(parents=True)
     files = {
         "loopx/release_manifest.py": "python",
         "loopx/python_install_owner.py": "owner",
-        "loopx/chat_store.py": "store",
+        "loopx/chat/store.py": "store",
         "loopx/web/chat/bundle-manifest.json": '{"files":{}}',
     }
     for rel, content in files.items():
+        (site / rel).parent.mkdir(parents=True, exist_ok=True)
         (site / rel).write_text(content, encoding="utf-8")
 
     def _make_dist(name: str, owned: list[str]):
         dist_info = site / f"{name.replace('-', '_')}-{manifest.__version__}.dist-info"
         dist_info.mkdir(parents=True, exist_ok=True)
+        requires = f"Requires-Dist: loopx-core=={manifest.__version__}\n" if name == install_owner.WORKSPACE_DISTRIBUTION else ""
         (dist_info / "METADATA").write_text(
-            f"Metadata-Version: 2.1\nName: {name}\nVersion: {manifest.__version__}\n",
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {manifest.__version__}\n{requires}",
             encoding="utf-8",
         )
         (dist_info / "RECORD").write_text(
@@ -358,7 +364,7 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     core = _make_dist("loopx-core", ["loopx/release_manifest.py", "loopx/python_install_owner.py"])
     workspace = _make_dist(
         install_owner.WORKSPACE_DISTRIBUTION,
-        ["loopx/chat_store.py", "loopx/web/chat/bundle-manifest.json"],
+        ["loopx/chat/store.py", "loopx/web/chat/bundle-manifest.json"],
     )
 
     def _lookup(name: str):
@@ -376,28 +382,37 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     monkeypatch.setattr(
         install_owner,
         "find_spec",
-        lambda module: SimpleNamespace(origin=str(site / "loopx/chat_store.py"))
-        if module == "loopx.chat_store"
+        lambda module: SimpleNamespace(origin=str(site / "loopx/chat/store.py"))
+        if module == "loopx.chat.store"
         else None,
     )
 
     before = manifest.release_runtime_identity()
     assert before["package_fingerprint"].startswith("sha256:")
     assert install_owner.builtin_capability_installed(
-        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat.store",), builtin_cli_present=False,
     )
+
+    record = next(site.glob("loopx_workspace-*.dist-info/RECORD"))
+    original = record.read_bytes()
+    record.write_bytes(original + b"loopx/broken\x00path.py,,\n")
+    assert not install_owner.builtin_capability_installed(
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat.store",), builtin_cli_present=False,
+    )
+    assert "package_fingerprint" not in manifest.release_runtime_identity()
+    record.write_bytes(original)
 
     bundle_manifest = site / "loopx/web/chat/bundle-manifest.json"
     bundle_manifest.unlink()
     assert all(p.as_posix() != "loopx/web/chat/bundle-manifest.json" for p in workspace.files or ())
     assert not install_owner.builtin_capability_installed(
-        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat.store",), builtin_cli_present=False,
     )
     assert "package_fingerprint" not in manifest.release_runtime_identity()
 
     bundle_manifest.write_text('{"files":{}}', encoding="utf-8")
     assert install_owner.builtin_capability_installed(
-        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat.store",), builtin_cli_present=False,
     )
     assert manifest.release_runtime_identity() == before
 

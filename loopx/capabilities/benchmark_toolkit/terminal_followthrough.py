@@ -7,7 +7,6 @@ process, stops a solver, deletes a container, or invents scoring qualification.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,7 +15,7 @@ from ...control_plane.effect_runtime import (
     EffectRuntimeConflict, EffectRuntimeRejected, EffectRuntimeRemoteError,
     EffectRuntimeStartupError, effect_runtime_result,
 )
-from ...domain_state import _replace_domain_state_jsonl
+from ...domain_state import locked_domain_state_jsonl
 from ...file_lock import exclusive_file_lock
 from ...registry import atomic_write_json
 from .concurrency_envelope import (
@@ -96,11 +95,12 @@ def reconcile_benchmark_terminal(
     }
     if not execute:
         return result
-    with ExitStack() as stack:
-        for path in (envelope_path, board_path):
-            stack.enter_context(exclusive_file_lock(
-                path, agent_id=agent_id, operation="benchmark_terminal_reconcile",
-            ))
+    with (
+        exclusive_file_lock(envelope_path, agent_id=agent_id, operation="benchmark_terminal_reconcile"),
+        locked_domain_state_jsonl(
+            board_path, agent_id=agent_id, operation="benchmark_terminal_reconcile",
+        ) as replace_board,
+    ):
         # The policy subprocess never holds ledger locks. Reject any state
         # change since its exact input snapshot, then commit under both locks.
         if (read_benchmark_concurrency_envelope(envelope_path) != envelope
@@ -110,7 +110,7 @@ def reconcile_benchmark_terminal(
             # Preserve other rows and the established domain-state key format.
             next_rows = [row if benchmark_experiment_board_row_key(item) == key else item
                          for item in rows]
-            _replace_domain_state_jsonl(board_path, [
+            replace_board([
                 {**item, "domain_state_key": benchmark_experiment_board_row_key(item)}
                 for item in next_rows
             ])

@@ -5,8 +5,9 @@ import {canonicalAuthorityJson, canonicalAuthoritySha256, authorityUnicodeCompar
 import {COORDINATION_STATE_CONTRACT} from "../coordination/coordination_state_contract.generated.ts";
 import {compactPythonWhitespace, stripPythonWhitespace, normalizeTodoAgent} from "../coordination/todo_agents.ts";
 import {legacyTodoPriority} from "./priority.ts";
+import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {normalizeTodoNoFollowup} from "./completion_state.ts";
-import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "./resume_condition.ts";
+import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, todoResumeWhenMatchesWireGrammar} from "./resume_condition.ts";
 import {normalizeTodoDecisionScope} from "./decision_metadata.ts";
 import {normalizeTodoCapabilities, normalizeTodoRepository} from "./work_requirements.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -99,7 +100,10 @@ export function readResume(value: unknown): string | null {
   const known = normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, resume_when: candidate});
   if (known) return known;
   const lowered = candidate.toLowerCase();
-  return !lowered.startsWith("resume_at:") && /^[a-z][a-z0-9_-]{0,31}(?::[a-z0-9_.:@-]{1,96})?$/.test(lowered) ? lowered : null;
+  // Quota and status treat any persisted wire resume_when as a gate until
+  // resume_ready. Keep historical tokens that match the contract grammar,
+  // including `#`, `/`, and targets longer than the old 96-character fallback.
+  return todoResumeWhenMatchesWireGrammar(lowered) ? lowered : null;
 }
 
 export function readScope(value: unknown): JsonObject | null {
@@ -248,13 +252,50 @@ export function handoffSource(item: JsonObject): JsonObject {
     goal_id: "", source: "", legacy_id: todoId ? null : legacyHandoffId(item)};
 }
 
+function createdAtMicros(value: JsonObject): bigint | null {
+  return typeof value.created_at === "string" ? parseTodoTimestampMicros(value.created_at.trim()) : null;
+}
+
+function creationTodoId(value: JsonObject): string {
+  return typeof value.todo_id === "string" ? value.todo_id : "";
+}
+
+/**
+ * Display positions in creation order. Providers store Todos by `todo_id`, a
+ * content hash, so the stored order says nothing about the order in which a
+ * planner wrote equal-priority steps. `created_at` carries microseconds and
+ * mixed UTC offsets, so it is compared as an exact instant through the shared
+ * Todo timestamp codec (the Markdown projection uses its Python peer).
+ * Missing or invalid times sort last. Equal instants and unusable times then
+ * break ties by `todo_id`, the same fallback as that projection; a duplicate
+ * id keeps stored order.
+ */
+function creationPositions(values: JsonObject[]): number[] {
+  const created = values.map(createdAtMicros);
+  const order = values.map((_, offset) => offset).sort((left, right) => {
+    const a = created[left]!, b = created[right]!;
+    if (a !== b) {
+      if (a === null) return 1;
+      if (b === null) return -1;
+      return a < b ? -1 : 1;
+    }
+    return authorityUnicodeCompare(creationTodoId(values[left]!), creationTodoId(values[right]!))
+      || left - right;
+  });
+  const positions = new Array<number>(values.length);
+  order.forEach((offset, rank) => { positions[offset] = rank + 1; });
+  return positions;
+}
+
 /** Provider records are already decoded. This changes presentation, never authority. */
 export function canonicalTodoReadItems(values: JsonObject[]): JsonObject[] {
+  const positions = creationPositions(values);
   return values.map((value, offset) => {
     const archived = value.archive_state === "archive", native = value.schema_version === "todo_domain_record_v0";
-    const row = {...value, ...(archived ? {source_section: "Completed Work Archive", index: offset + 1} : {}),
+    const index = positions[offset]!;
+    const row = {...value, ...(archived ? {source_section: "Completed Work Archive", index} : {}),
       ...(native ? {schema_version: "todo_item_v0", source_section: archived ? "Completed Work Archive" :
-        value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue", index: offset + 1} : {})};
+        value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue", index} : {})};
     return row;
   });
 }
@@ -276,6 +317,31 @@ export function structureCanonicalTodo(item: JsonObject, role: unknown, section:
     ...(parsed.priority ? {priority: parsed.priority, title: compactTodoReadText(parsed.title, limit)} : {})};
 }
 
+export function readTodoBooleanFlag(value: unknown): boolean | null {
+  if (typeof value === "boolean") return value;
+  const token = compactPythonWhitespace(text(value || "")).toLowerCase();
+  switch (token) {
+    case "1":
+    case "true":
+    case "yes":
+    case "y":
+    case "global_gate":
+    case "global-gate":
+      return true;
+    case "0":
+    case "false":
+    case "no":
+    case "n":
+      return false;
+    default:
+      return null;
+  }
+}
+
+export function isGlobalGateEnabled(value: unknown): boolean {
+  return readTodoBooleanFlag(value) === true;
+}
+
 function readMetadata(item: JsonObject): JsonObject {
   const result = {...item};
   for (const key of ["created_by", "claimed_by", "bound_agent", "blocks_agent"]) {
@@ -283,11 +349,8 @@ function readMetadata(item: JsonObject): JsonObject {
     if (normalized !== null) result[key] = normalized;
   }
   for (const key of ["global_gate", "goal_bound"]) {
-    const value = item[key];
-    if (typeof value === "boolean") continue;
-    const token = compactPythonWhitespace(text(value || "")).toLowerCase();
-    if (["1", "true", "yes", "y", "global_gate", "global-gate"].includes(token)) result[key] = true;
-    else if (["0", "false", "no", "n"].includes(token)) result[key] = false;
+    const parsedFlag = readTodoBooleanFlag(item[key]);
+    if (parsedFlag !== null) result[key] = parsedFlag;
   }
   const excluded = readExcludedAgents(item.excluded_agents);
   if (excluded.length) result.excluded_agents = excluded;

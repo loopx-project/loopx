@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, overload
 
-from ...chat_manager import MANAGER_AGENT_OBJECTIVE
-from ...chat_store import attached_live_steering_unavailable
+from ...chat.manager import MANAGER_AGENT_OBJECTIVE
+from ...chat.store import session_live_steering_supported
 from ...control_plane.collaboration import conversation_reply_context
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
@@ -123,7 +123,7 @@ from .team_plan_confirmation import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeController
 
 
 class _StreamProcess(Protocol):
@@ -749,7 +749,7 @@ def _bound_topic_session(
     channel_id = str(route.get("manager_channel_id") or "") if manager else f"goal.{goal_id}"
     if (
         not isinstance(session, Mapping) or session.get("status") == "closed"
-        or (route.get("ingress_mode") == "live_steering" and attached_live_steering_unavailable(session))
+        or (route.get("ingress_mode") == "live_steering" and not session_live_steering_supported(session))
         or (not manager and session.get("goal_id") != goal_id)
         or session.get("agent_id") != agent_id or session.get("channel_id") != channel_id
     ):
@@ -762,11 +762,12 @@ def capture_topic_mention(
 ) -> dict[str, object]:
     """Read the bound Session/Turn without opening or resuming an executor."""
     session = _bound_topic_session(route, runtime_controller)
+    steerable = session_live_steering_supported(session, controller=runtime_controller)
     return {
         "connection_id": route.get("connection_id"),
         "session_id": route.get("session_id"),
         "binding_matches": session is not None,
-        "target_turn_id": (session or {}).get("active_turn_id") or None,
+        "target_turn_id": ((session or {}).get("active_turn_id") or None) if steerable else None,
     }
 
 
@@ -866,10 +867,13 @@ def answer_lark_goal_topic(
         if isinstance(payload, Mapping) and isinstance(payload.get("text"), str):
             body = payload["text"]
         target_turn_id = capture.get("target_turn_id")
+        live_steerable = session_live_steering_supported(current, controller=runtime_controller)
         decision = deliver_native_mention(
             runtime_controller, session_id=session_id, ingress_id=client_turn_id,
             target_turn_id=str(target_turn_id) if isinstance(target_turn_id, str) and target_turn_id else None,
             binding_matches=binding_matches,
+            live_steering_supported=live_steerable,
+            queue_attachments_supported=False,
             text_only=route.get("native_mention_text_only") is True,
             may_deliver_new=route.get("native_mention_fresh") is True,
             steering_text=(reply_context + "\n\n" if reply_context else "") + body,
@@ -905,7 +909,7 @@ def answer_lark_goal_topic(
                 except Exception:
                     # A lost provider response may follow a successful send.
                     # Read the Chat owner's receipt without sending again.
-                    from ...chat_runtime import STEERING_NOT_DELIVERED_CODES
+                    from ...chat.runtime import STEERING_NOT_DELIVERED_CODES
 
                     receipt = runtime_controller.store.steering_receipt(session_id, client_turn_id) or {}
                     code = receipt.get("error_code")
@@ -1002,7 +1006,7 @@ def _inbox_config(
             "chat_id": chat_id,
             "placement_policy": "source_context",
             "editorial_style": "bullet_points_preferred",
-            "received_reaction_policy": "retain" if route.get("conversation_kind") == "manager" else "transient",
+            "received_reaction_policy": "retain",
         },
     }
     config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

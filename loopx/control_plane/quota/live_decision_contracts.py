@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 JsonMap = dict[str, object]
 JsonMapView = Mapping[str, object]
 HostObservationResolver = Callable[..., Mapping[str, object]]
+HostTurnInterruptObserver = Callable[..., Mapping[str, object]]
 BoundedResearchFrontierProjector = Callable[..., Mapping[str, object] | None]
 ProgressReviewContextReader = Callable[[dict[str, object], Path], dict[str, object] | None]
 OperatorInboxUrgencyProjector = Callable[..., dict[str, object]]
@@ -203,6 +204,14 @@ def non_negative_int(value: object) -> int:
     raise TypeError(
         f"int() argument must be a string, a bytes-like object or a real number, not {type(value).__name__!r}"
     )
+
+
+def require_str_list(value: object, message: str) -> list[str]:
+    """Validate a list of strings or fail closed with RuntimeError."""
+
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return cast(list[str], value)
+    raise RuntimeError(message)
 
 
 def resolve_root_pair(registry_path: Path, runtime_root: Path) -> tuple[str, str]:

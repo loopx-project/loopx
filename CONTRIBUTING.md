@@ -160,8 +160,11 @@ uv run --extra test loopx canary premerge --from-git-diff             # selects 
 Before pushing, run the full local equivalent of CI:
 
 ```bash
-uv run --extra test python -m ruff check tests loopx/canary loopx/control_plane loopx/domain_packs loopx/presentation
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-request-lint.toml loopx packages scripts apps
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-transport-lint.toml loopx packages/*/src
+uv run --extra test python -m ruff check tests loopx scripts packages
 uv run --extra test python -m mypy
+uv run --extra test python -m mypy --no-incremental --follow-imports=silent loopx/cli_commands/todo_event.py loopx/control_plane/todos/markdown.py
 uv run --extra test python examples/control_plane/cli-output-budget-regression-smoke.py
 uv run --extra test python -m pytest -q
 uv run --extra test loopx canary premerge --from-git-diff
@@ -172,6 +175,17 @@ git diff --check
 Choose focused smokes and broader canaries by change risk; do not run every
 public smoke or a live model call for every patch. The quality guide explains
 the CI, local/manual, and release-only boundaries.
+
+Distinguish PR-scoped verification from permanent regression tests before adding
+new test files: one-off profiling, equivalence checks, and cold-import counts
+belong in PR evidence, and a well-evidenced PR does not require a new permanent
+unit test. When permanent coverage is warranted—especially for permissions,
+privacy, money/quota spend, persistence, concurrency, idempotency, irreversible
+operations, data corruption, or necessary cold-start isolation—extend an
+existing suite or shared harness rather than copy-pasting per-PR boilerplate.
+Multi-PR performance series must demonstrate real user/CLI entrypoint gains and
+marginal-value stop conditions; see
+[test retention and batch performance discipline](docs/development/testing-and-quality.md#test-retention--batch-performance-discipline--测试保留依据与批量性能优化纪律).
 
 ### What CI runs on a pull request
 
@@ -200,13 +214,12 @@ fixing it there.
 | --- | --- | --- | --- |
 | `python-tests.yml` | every PR (tiered: lightweight PR vs full nightly/`main`/`merge_group`/`ci:full`) | yes (`merge-gate`) | fast lint, mypy, kernel contracts, TypeScript core/coverage on PRs; browser lanes on UI changes; full 6-shard pytest, minimum Node.js, Windows PowerShell, Stage 2C on full runs |
 | `dco.yml` | every PR | yes (`Sign-off`) | `Signed-off-by` on contribution commits; verified GitHub-generated two-parent merges are exempt |
-| `ci-maintenance.yml` | opened, reopened, edited, updated or closed PR (`pull_request_target`, trusted base code only) | no | inspects potential stale PR comparisons without mutating the head or target; cancels obsolete Python qualification runs after rechecking the PR and source branch |
+| `ci-maintenance.yml` | opened, reopened, edited, updated or closed PR (`pull_request`, no code checkout) | no | inspects potential stale PR comparisons on same-repository and fork PRs without mutating the head or target; cancels obsolete same-repository Python qualification runs after rechecking the PR and source branch (fork PR lanes retire via `Python Tests` concurrency and read-only PR freshness checks) |
 | `dependency-review.yml` | every PR | no | dependency changes introduced by the PR |
 | `package-smoke.yml` | `packages/**`, distribution tests, extension entrypoints, and `pyproject.toml` (plus `main` push and nightly schedule) | no | `loopx-core` and extension packages install, entrypoints, and example schemas |
 | `release-artifacts.yml` | release, installer, packaging metadata, and browser recovery paths (plus `release` and read-only nightly schedule) | no | release identity and a release build from this source |
 | `split-release-candidate.yml` | no (manual, existing Python prerelease tag) | no | same-version split wheels and sdists, checksum manifest, and offline install. [Migration and rollback checks](packages/loopx-meta/README.md#switch-from-a-monolithic-installation) |
 | `runtime-snapshots.yml` | runtime artifact, installer, and updater paths | no | qualified, revision-addressed runtime archives and the main channel pointer |
-| `ark-turn.yml` | Turn driver and collaboration paths | no | optional Ark Turn package, stdio MCP, and DSH parity |
 | `memt-turn.yml` | optional MemT package, Turn driver, lock, and packaging paths | no | explicit optional dependency installation, complete adapter workflow, stdio MCP, and driver binding |
 | `dsh-plugin.yml` | DSH plugin and distribution workflow paths | no | Linux/Windows package install and uninstall, typed host contracts, and Linux real LoopX/web runtime admission |
 | `dsh-plugin-publish.yml` | no (manual, published plugin tag) | no | merged release identity, immutable npm package publication, and distribution readback |

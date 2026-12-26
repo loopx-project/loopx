@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -21,17 +22,28 @@ from .journal_store import (
     project_host_attempt_usage,
     turn_journal_path,
 )
-from .replan_successor import is_todoless_autonomous_replan_plan, validation_retry_reinvokes_host
+from .replan_successor import (
+    REPLAN_SUCCESSOR_TEXT_MAX_CHARS,
+    is_todoless_autonomous_replan_plan,
+    plan_requires_replan_successor,
+    validation_retry_reinvokes_host,
+)
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
-from .transaction import TRANSACTION_PHASES
+from .transaction import HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS, LOOPX_TURN_RESULT_SCHEMA_VERSION, TRANSACTION_PHASES
 from .turn_journal_runtime import interpret_turn_journal_projection
 
 
 LOOPX_TURN_RECOVERY_AUDIT_SCHEMA_VERSION = "loopx_turn_recovery_audit_v0"
 CLI_START_REPLAY_GUIDANCE = "Use --resume-turn-instance-id to inspect or recover the original Turn."
+
+_REPLAN_FIELD_REPAIR = (
+    f"Fix the rejected fields. Keep replan_successor_json.text <= {REPLAN_SUCCESSOR_TEXT_MAX_CHARS} chars. "
+    "When changing durable vision fields, include path_delta with "
+    "schema_version='goal_path_delta_v0' and outcome='replan'."
+)
 
 
 @dataclass(frozen=True)
@@ -350,15 +362,51 @@ def _is_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
 
 
 def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
-    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
-    from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS, compact_text
+    from ..runtime.public_safety import compact_text
+    from .host_candidate import redact_turn_detail
 
-    text = str(raw or "").strip()
-    for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
-        text = pattern.sub("<local-path-redacted>", text)
-    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
-        return "private diagnostic omitted"
-    return compact_text(text, limit=limit)
+    return compact_text(redact_turn_detail(raw), limit=limit)
+
+
+def supplement_missing_gap(
+    result: dict[str, Any], *, turn_key: str, todo_id: str, native_id: str,
+    invoke: Callable[..., dict[str, Any]], guard: Callable[[], AbstractContextManager[None]],
+) -> dict[str, Any]:
+    """One observation-only readback in the original thread before outer validation."""
+    if (not todo_id or result.get("turn_key") != turn_key
+            or result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION
+            or result.get("result_kind") != "validated_progress"
+            or result.get("completed_phases") != list(TRANSACTION_PHASES[:2])
+            or result.get("delivery_outcome") != "outcome_gap"
+            or result.get("progress_observation_json", "") != ""
+            or not (result.get("work_evidence") or result.get("validation_evidence"))):
+        return result
+
+    from ..quota.execution_prompt_rules import PROGRESS_OBSERVATION_RULE
+
+    fields = {
+        "turn_key": {"type": "string", "enum": [turn_key]},
+        "progress_observation_json": {"type": "string", "maxLength": HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS},
+    }
+    prompt = (
+        "Your last outcome_gap lacks its blocked observation. Return only turn_key and "
+        "progress_observation_json from evidence already verified in this thread. No tools, further work "
+        "or changes. Leave the field empty if the blocker or its evidence is unknown. "
+        + PROGRESS_OBSERVATION_RULE + "\n"
+        + json.dumps({"turn_key": turn_key, "work_item_id": todo_id}, separators=(",", ":"))
+    )
+    answer = invoke(
+        {"turn_key": turn_key}, input_text=prompt, session_id=native_id, sandbox="read-only", launch_guard=guard,
+        mcp_server=None, write_directory=None, write_context={},
+        result_schema={"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields},
+        store_session=lambda observed: observed, discard_session=lambda: None,
+        finish_result=lambda value, _: value,
+    )
+    # Never accept a revised outcome, work claim, task, or settlement from this reply.
+    with guard():
+        if set(answer) != set(fields) or answer.get("turn_key") != turn_key:
+            return result
+        return {**result, "progress_observation_json": answer["progress_observation_json"]}
 
 
 def host_result_contract_retry_remediation(
@@ -370,17 +418,26 @@ def host_result_contract_retry_remediation(
 
     if journal.get("validation_stage") == "host_result_contract":
         reason = str(journal.get("reason") or "").strip()
-        detail = f" ({_redact_remediation_detail(reason, limit=200)})" if reason else ""
+        detail = f" ({_redact_remediation_detail(reason, limit=600)})" if reason else ""
         if autonomous_replan:
             if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
                 return None
+            from ..quota.execution_prompt_rules import MATERIAL_REPLAN_OUTCOME_RULE, REPLAN_SUCCESSOR_CHOICES
+
+            successor = (
+                REPLAN_SUCCESSOR_CHOICES
+                if plan_requires_replan_successor(plan)
+                else 'For an admitted outcome needing no successor, leave replan_successor_json="". '
+            )
             return (
                 f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
-                "Set result_kind='replan_required' and supply a valid replan_successor_json "
-                "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
-                "with agent_vision.state='no_followup' and path_delta.outcome='stop'; when supplying "
-                "agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
-                "fields, or leave agent_vision_json='' and set vision_unchanged_reason)."
+                "Do not replay the rejected JSON unchanged: fix the rejected fields before returning the JSON result. "
+                "Replace absolute local paths or private identifiers in evidence with workspace-relative paths or "
+                "logical artifact labels. "
+                f"For material results set result_kind='replan_required'. {successor}{MATERIAL_REPLAN_OUTCOME_RULE} "
+                "With agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
+                "fields. For an unchanged path without new vision, leave agent_vision_json='' and set "
+                "vision_unchanged_reason."
             )
         return (
             f"Prior host_result_contract failed{detail}. "
@@ -414,9 +471,7 @@ def host_result_contract_retry_remediation(
             )
             return (
                 f"Prior autonomous_replan validation failed: {safe_summary}. "
-                "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
-                "changing durable vision fields include path_delta with "
-                f"schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json).{stride_hint}"
+                f"{_REPLAN_FIELD_REPAIR}{stride_hint}"
             )
         return (
             f"Prior task validation failed: {safe_summary}. "
@@ -438,7 +493,7 @@ def host_result_contract_retry_remediation(
         if autonomous_replan:
             return (
                 f"Prior autonomous_replan writeback was rejected: {safe_reason}. "
-                "Fix the rejected vision/path_delta or replan payload before retrying."
+                f"{_REPLAN_FIELD_REPAIR}"
             )
         return (
             f"Prior durable writeback was rejected: {safe_reason}. "

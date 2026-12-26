@@ -3,33 +3,52 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import math
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .chat import normalize_agent_response
-from .chat_store import (
-    CHAT_SESSION_MODE_ATTACHED,
-    CHAT_SESSION_MODE_MANAGED,
-    ChatSessionStore,
-)
-from .control_plane.effect_runtime import effect_runtime_result
-from .control_plane.collaboration import conversation_scope
-from .control_plane.goals.source_session_registry_state import (
-    current_goal_ref,
-    guard_path,
-)
-from .control_plane.projects.registry_codec import (
-    SOURCE_SESSION_PROFILE_ID,
-    load_project_registry,
-)
-from .control_plane.todos.contract import normalize_todo_claimed_by
-from .file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
-from .registry import find_registry_goal
-from .thread_agent_binding import resolve_thread_agent_binding
+
+if TYPE_CHECKING:
+    from .chat.store import ChatSessionStore
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "normalize_agent_response": (".chat", "normalize_agent_response"),
+    "CHAT_SESSION_MODE_ATTACHED": (".chat.store", "CHAT_SESSION_MODE_ATTACHED"),
+    "CHAT_SESSION_MODE_MANAGED": (".chat.store", "CHAT_SESSION_MODE_MANAGED"),
+    "ChatSessionStore": (".chat.store", "ChatSessionStore"),
+    "effect_runtime_result": (".control_plane.effect_runtime", "effect_runtime_result"),
+    "conversation_scope": (".control_plane.collaboration", "conversation_scope"),
+    "current_goal_ref": (".control_plane.goals.source_session_registry_state", "current_goal_ref"),
+    "guard_path": (".control_plane.goals.source_session_registry_state", "guard_path"),
+    "SOURCE_SESSION_PROFILE_ID": (".control_plane.projects.registry_codec", "SOURCE_SESSION_PROFILE_ID"),
+    "load_project_registry": (".control_plane.projects.registry_codec", "load_project_registry"),
+    "normalize_todo_claimed_by": (".control_plane.todos.contract", "normalize_todo_claimed_by"),
+    "exclusive_cross_runtime_file_lock": (".file_lock", "exclusive_cross_runtime_file_lock"),
+    "exclusive_file_lock": (".file_lock", "exclusive_file_lock"),
+    "find_registry_goal": (".registry", "find_registry_goal"),
+    "resolve_thread_agent_binding": (".thread_agent_binding", "resolve_thread_agent_binding"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise KeyError(name)
+    module_name, attr_name = target
+    module = importlib.import_module(module_name, __package__)
+    return getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 ATTACHED_SESSION_BROKER_SCHEMA_VERSION = "loopx_attached_agent_session_broker_v0"
 ATTACHED_SESSION_ADAPTER_KIND = "attached_host_session"
@@ -52,14 +71,14 @@ def _binding_lock_path(
 
 
 def _registered_agent(goal: dict[str, Any], agent_id: str) -> str:
-    normalized = normalize_todo_claimed_by(agent_id)
+    normalized = _lazy("normalize_todo_claimed_by")(agent_id)
     if not normalized:
         raise ValueError("agent_id must be a public-safe registered Agent id")
     coordination = goal.get("coordination")
     coordination = coordination if isinstance(coordination, dict) else {}
     registered = coordination.get("registered_agents")
     registered_ids = {
-        normalize_todo_claimed_by(item)
+        _lazy("normalize_todo_claimed_by")(item)
         for item in (registered if isinstance(registered, list) else [])
     }
     if normalized not in registered_ids:
@@ -74,7 +93,7 @@ def _require_bound_host(
     host_surface: str,
     host_session_id: str,
 ) -> None:
-    binding = resolve_thread_agent_binding(
+    binding = _lazy("resolve_thread_agent_binding")(
         goal,
         host_surface=host_surface,
         thread_id=host_session_id,
@@ -131,7 +150,7 @@ def _lifecycle_decision(
             raise RuntimeError("Chat lifecycle admission requires a Session")
         facts["session"] = _session_fact(session)
         facts["turn"] = _turn_fact(session, turn)
-    decision = effect_runtime_result(
+    decision = _lazy("effect_runtime_result")(
         "goal.chat_session.lifecycle.decide",
         facts,
     )
@@ -147,8 +166,8 @@ def _strict_registry(
 ) -> dict[str, Any] | None:
     if registry_path is None or not registry_path.exists():
         return None
-    registry = load_project_registry(registry_path)
-    return registry if registry.get("profile_id") == SOURCE_SESSION_PROFILE_ID else None
+    registry = _lazy("load_project_registry")(registry_path)
+    return registry if registry.get("profile_id") == _lazy("SOURCE_SESSION_PROFILE_ID") else None
 
 
 def _source_registry_path_or_legacy(
@@ -180,7 +199,7 @@ def _source_registry_path_or_legacy(
 def load_attached_session_registry(registry_path: Path) -> dict[str, Any]:
     """Load the source-aware registry for this qualified owner only."""
 
-    return load_project_registry(registry_path)
+    return _lazy("load_project_registry")(registry_path)
 
 
 def _select_current_session(
@@ -233,13 +252,13 @@ def _bind_source_session(
     channel_id: str | None,
     execute: bool,
 ) -> dict[str, Any]:
-    guard = guard_path(registry_path, goal_id)
-    with exclusive_cross_runtime_file_lock(
+    guard = _lazy("guard_path")(registry_path, goal_id)
+    with _lazy("exclusive_cross_runtime_file_lock")(
         guard,
         operation="source_session_goal_lifetime",
     ):
-        registry = load_project_registry(registry_path)
-        current_ref, goal = current_goal_ref(registry, goal_id=goal_id)
+        registry = _lazy("load_project_registry")(registry_path)
+        current_ref, goal = _lazy("current_goal_ref")(registry, goal_id=goal_id)
         normalized_agent = _registered_agent(goal, agent_id)
         _require_bound_host(
             goal=goal,
@@ -254,7 +273,7 @@ def _bind_source_session(
             agent_id=normalized_agent,
             channel_id=selected_channel,
         )
-        with exclusive_file_lock(
+        with _lazy("exclusive_file_lock")(
             lock_path,
             agent_id="loopx-chat",
             operation="bind_attached_agent_session",
@@ -269,7 +288,7 @@ def _bind_source_session(
             )
             if latest is not None:
                 exact_match = (
-                    latest.get("session_mode") == CHAT_SESSION_MODE_ATTACHED
+                    latest.get("session_mode") == _lazy("CHAT_SESSION_MODE_ATTACHED")
                     and latest.get("host_surface") == host_surface
                     and latest.get("upstream_thread_id") == host_session_id
                     and latest.get("executor_endpoint_id") == executor_endpoint_id
@@ -300,7 +319,7 @@ def _bind_source_session(
                         "executor_endpoint_id": executor_endpoint_id,
                         "host_surface": host_surface,
                         "channel_id": selected_channel,
-                        "session_mode": CHAT_SESSION_MODE_ATTACHED,
+                        "session_mode": _lazy("CHAT_SESSION_MODE_ATTACHED"),
                     },
                 }
             session = store.create_session(
@@ -312,7 +331,7 @@ def _bind_source_session(
                 upstream_thread_id=host_session_id,
                 upstream_mode=ATTACHED_SESSION_UPSTREAM_MODE,
                 channel_id=selected_channel,
-                session_mode=CHAT_SESSION_MODE_ATTACHED,
+                session_mode=_lazy("CHAT_SESSION_MODE_ATTACHED"),
                 host_surface=host_surface,
                 attached_capabilities={
                     "live_steering": False,
@@ -364,7 +383,7 @@ def bind_attached_agent_session(
 ) -> dict[str, Any]:
     """Bind one existing host session without starting or resuming an adapter."""
 
-    if registry.get("profile_id") == SOURCE_SESSION_PROFILE_ID:
+    if registry.get("profile_id") == _lazy("SOURCE_SESSION_PROFILE_ID"):
         if registry_path is None:
             raise ValueError("source-session attached binding requires registry_path")
         return _bind_source_session(
@@ -378,7 +397,7 @@ def bind_attached_agent_session(
             channel_id=channel_id,
             execute=execute,
         )
-    goal = find_registry_goal(registry, goal_id)
+    goal = _lazy("find_registry_goal")(registry, goal_id)
     if goal is None:
         raise ValueError(f"goal_id not found in registry: {goal_id}")
     normalized_agent = _registered_agent(goal, agent_id)
@@ -395,7 +414,7 @@ def bind_attached_agent_session(
         agent_id=normalized_agent,
         channel_id=selected_channel,
     )
-    with exclusive_file_lock(
+    with _lazy("exclusive_file_lock")(
         lock_path,
         agent_id="loopx-chat",
         operation="bind_attached_agent_session",
@@ -407,7 +426,7 @@ def bind_attached_agent_session(
         )
         if latest is not None:
             exact_match = (
-                latest.get("session_mode") == CHAT_SESSION_MODE_ATTACHED
+                latest.get("session_mode") == _lazy("CHAT_SESSION_MODE_ATTACHED")
                 and latest.get("host_surface") == host_surface
                 and latest.get("upstream_thread_id") == host_session_id
                 and latest.get("executor_endpoint_id") == executor_endpoint_id
@@ -439,7 +458,7 @@ def bind_attached_agent_session(
                     "executor_endpoint_id": executor_endpoint_id,
                     "host_surface": host_surface,
                     "channel_id": selected_channel,
-                    "session_mode": CHAT_SESSION_MODE_ATTACHED,
+                    "session_mode": _lazy("CHAT_SESSION_MODE_ATTACHED"),
                 },
             }
         session = store.create_session(
@@ -450,7 +469,7 @@ def bind_attached_agent_session(
             upstream_thread_id=host_session_id,
             upstream_mode=ATTACHED_SESSION_UPSTREAM_MODE,
             channel_id=selected_channel,
-            session_mode=CHAT_SESSION_MODE_ATTACHED,
+            session_mode=_lazy("CHAT_SESSION_MODE_ATTACHED"),
             host_surface=host_surface,
             attached_capabilities={
                 "live_steering": False,
@@ -481,7 +500,7 @@ def _require_attached_host(
     session = store.load_session(session_id)
     if session is None or (session.get("status") == "closed" and not allow_closed):
         raise KeyError("attached Agent session was not found")
-    if session.get("session_mode") != CHAT_SESSION_MODE_ATTACHED:
+    if session.get("session_mode") != _lazy("CHAT_SESSION_MODE_ATTACHED"):
         raise ValueError("the selected Session is not an attached host session")
     if (
         session.get("host_surface") != host_surface
@@ -504,7 +523,7 @@ def _attached_session_lifetime(
     session = store.load_session(session_id)
     if session is None or (session.get("status") == "closed" and not allow_closed):
         raise KeyError("attached Agent session was not found")
-    if session.get("session_mode") != CHAT_SESSION_MODE_ATTACHED:
+    if session.get("session_mode") != _lazy("CHAT_SESSION_MODE_ATTACHED"):
         raise ValueError("the selected Session is not an attached host session")
     goal_id = str(session.get("goal_id") or "")
     source_registry_path = _source_registry_path_or_legacy(
@@ -518,20 +537,20 @@ def _attached_session_lifetime(
         yield session, None, None
         return
 
-    with exclusive_cross_runtime_file_lock(
-        guard_path(source_registry_path, goal_id),
+    with _lazy("exclusive_cross_runtime_file_lock")(
+        _lazy("guard_path")(source_registry_path, goal_id),
         operation="source_session_goal_lifetime",
     ):
-        registry = load_project_registry(source_registry_path)
+        registry = _lazy("load_project_registry")(source_registry_path)
         session = store.load_session(session_id)
         if session is None or (session.get("status") == "closed" and not allow_closed):
             raise KeyError("attached Agent session was not found")
-        if session.get("session_mode") != CHAT_SESSION_MODE_ATTACHED:
+        if session.get("session_mode") != _lazy("CHAT_SESSION_MODE_ATTACHED"):
             raise ValueError("the selected Session is not an attached host session")
-        if registry.get("profile_id") != SOURCE_SESSION_PROFILE_ID:
+        if registry.get("profile_id") != _lazy("SOURCE_SESSION_PROFILE_ID"):
             yield session, None, None
             return
-        current_ref, _goal = current_goal_ref(registry, goal_id=goal_id)
+        current_ref, _goal = _lazy("current_goal_ref")(registry, goal_id=goal_id)
         yield session, registry, current_ref
 
 
@@ -546,8 +565,8 @@ def managed_session_goal_commit(
     if (
         session is None
         or session.get("status") == "closed"
-        or session.get("session_mode") != CHAT_SESSION_MODE_MANAGED
-        or conversation_scope(session)["kind"] != "owner_goal"
+        or session.get("session_mode") != _lazy("CHAT_SESSION_MODE_MANAGED")
+        or _lazy("conversation_scope")(session)["kind"] != "owner_goal"
     ):
         return nullcontext
     goal_id = str(session.get("goal_id") or "")
@@ -560,30 +579,30 @@ def managed_session_goal_commit(
     )
     if source_registry_path is None:
         return nullcontext
-    registry = load_project_registry(source_registry_path)
-    if registry.get("profile_id") != SOURCE_SESSION_PROFILE_ID:
+    registry = _lazy("load_project_registry")(source_registry_path)
+    if registry.get("profile_id") != _lazy("SOURCE_SESSION_PROFILE_ID"):
         return nullcontext
     original_identity = (goal_id, session.get("goal_instance_id"))
 
     @contextmanager
     def commit() -> Iterator[object]:
-        with exclusive_cross_runtime_file_lock(
-            guard_path(source_registry_path, goal_id),
+        with _lazy("exclusive_cross_runtime_file_lock")(
+            _lazy("guard_path")(source_registry_path, goal_id),
             operation="source_session_goal_lifetime",
         ):
-            registry = load_project_registry(source_registry_path)
+            registry = _lazy("load_project_registry")(source_registry_path)
             session = store.load_session(session_id)
             if session is None or session.get("status") == "closed":
                 raise KeyError("chat session was not found")
-            if session.get("session_mode") != CHAT_SESSION_MODE_MANAGED:
+            if session.get("session_mode") != _lazy("CHAT_SESSION_MODE_MANAGED"):
                 raise ValueError("the selected Session is not a managed runtime session")
             if (
-                registry.get("profile_id") != SOURCE_SESSION_PROFILE_ID
+                registry.get("profile_id") != _lazy("SOURCE_SESSION_PROFILE_ID")
                 or (session.get("goal_id"), session.get("goal_instance_id"))
                 != original_identity
             ):
                 raise ValueError("managed Chat session rejected: stale_goal_instance")
-            current_ref, _goal = current_goal_ref(registry, goal_id=goal_id)
+            current_ref, _goal = _lazy("current_goal_ref")(registry, goal_id=goal_id)
             _lifecycle_decision(
                 operation="admit",
                 registry=registry,
@@ -624,13 +643,13 @@ def select_current_attached_session(
             False,
         )
     assert source_registry_path is not None
-    guard = guard_path(source_registry_path, goal_id)
-    with exclusive_cross_runtime_file_lock(
+    guard = _lazy("guard_path")(source_registry_path, goal_id)
+    with _lazy("exclusive_cross_runtime_file_lock")(
         guard,
         operation="source_session_goal_lifetime",
     ):
-        registry = load_project_registry(registry_path)
-        current_ref, _goal = current_goal_ref(registry, goal_id=goal_id)
+        registry = _lazy("load_project_registry")(registry_path)
+        current_ref, _goal = _lazy("current_goal_ref")(registry, goal_id=goal_id)
         session = _select_current_session(
             store=store,
             registry=registry,
@@ -641,7 +660,7 @@ def select_current_attached_session(
         )
         if (
             session is not None
-            and session.get("session_mode") != CHAT_SESSION_MODE_ATTACHED
+            and session.get("session_mode") != _lazy("CHAT_SESSION_MODE_ATTACHED")
         ):
             raise ValueError(
                 "source-session managed Chat is not qualified for execution"
@@ -736,7 +755,7 @@ def _enqueue_attached_agent_turn_under_grant(
             from .capabilities.native_chat.conversation_bindings import validate_external_agent_turn
             observed_registry = registry or (load_registry(registry_path) if registry_path else {})
             validate_external_agent_turn(store=store, session=session,
-                goal=find_registry_goal(observed_registry, session["goal_id"]),
+                goal=_lazy("find_registry_goal")(observed_registry, session["goal_id"]),
                 turn={"origin": origin, "external_agent_target": external_agent_target})
         if registry is None or current_ref is None:
             return store.create_queued_turn(
@@ -776,7 +795,7 @@ def enqueue_attached_agent_turn(*, store: ChatSessionStore, registry_path: Path 
                   external_agent_target=external_agent_target)
     if external_agent_target is None:
         return _enqueue_attached_agent_turn_under_grant(**kwargs)
-    with exclusive_file_lock(store.root / "conversation-bindings.json", operation="admit_attached_audience"):
+    with _lazy("exclusive_file_lock")(store.root / "conversation-bindings.json", operation="admit_attached_audience"):
         return _enqueue_attached_agent_turn_under_grant(**kwargs)
 
 
@@ -809,7 +828,7 @@ def _claim_attached_turn_under_grant(
         from .registry import load_registry
         from .capabilities.native_chat.conversation_bindings import validate_external_agent_turn
         observed_registry = registry or (load_registry(registry_path) if registry_path and registry_path.exists() else {})
-        goal = find_registry_goal(observed_registry, session["goal_id"])
+        goal = _lazy("find_registry_goal")(observed_registry, session["goal_id"])
         def validate(turn: dict[str, Any]) -> None:
             validate_external_agent_turn(store=store, session=session, goal=goal, turn=turn)
         if registry is None or current_ref is None:
@@ -849,7 +868,7 @@ def _claim_attached_turn_once(**kwargs: Any) -> dict[str, Any] | None:
     # Lock order: audience grants -> source Goal lifetime -> canonical queue.
     # A revocation cannot race a not-yet-claimed private message into execution.
     store = kwargs["store"]
-    with exclusive_file_lock(store.root / "conversation-bindings.json", operation="claim_attached_audience"):
+    with _lazy("exclusive_file_lock")(store.root / "conversation-bindings.json", operation="claim_attached_audience"):
         return _claim_attached_turn_under_grant(**kwargs)
 
 
@@ -937,7 +956,7 @@ def complete_attached_agent_turn(
         host_session_id=host_session_id,
         allow_closed=True,
     )
-    normalized_response = normalize_agent_response(
+    normalized_response = _lazy("normalize_agent_response")(
         response,
         protected_paths=(store.root,),
     )

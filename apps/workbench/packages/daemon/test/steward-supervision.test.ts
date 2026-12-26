@@ -5,6 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
@@ -13,12 +15,12 @@ import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import {
+  StewardSupervisionService,
   classifyTurnError,
   closeoutWaitsOnNobody,
   computeTransientRetryDelayMs,
   detectNoProgressLoop,
   extractVerifiedFreeTextQuestion,
-  parseReviewFindingsTag,
   parseWorkerCloseout,
 } from '../src/steward-supervision.js';
 import type { StoredEvent } from '../src/events.js';
@@ -139,12 +141,6 @@ async function createSupervisionHarness(opts: {
   startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
-  periodicSummaryIntervalMs?: number;
-  independentReviewer?: ConstructorParameters<typeof StewardLedgerService>[0]['supervision'] extends infer S
-    ? S extends { independentReviewer?: infer R }
-      ? R
-      : never
-    : never;
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-supervision-'));
   const workdir = join(dir, 'repo-main');
@@ -161,9 +157,7 @@ async function createSupervisionHarness(opts: {
     startTimer: opts.startTimer ?? false,
     autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
     noProgressThreshold: opts.noProgressThreshold ?? 5,
-    ...(opts.periodicSummaryIntervalMs !== undefined ? { periodicSummaryIntervalMs: opts.periodicSummaryIntervalMs } : {}),
     now: () => clockMs,
-    ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
   };
   if (!opts.omitEnabledOption) {
     supervisionOpts.enabled = opts.enabled ?? true;
@@ -207,7 +201,7 @@ async function createSupervisionHarness(opts: {
   };
 }
 
-test('pure rules: closeout parser, error classifier, no_progress loop detector, verbatim question & review tag', () => {
+test('pure rules: closeout parser, error classifier, no_progress loop detector, verbatim question', () => {
   // 1. XML & Markdown closeout parsing (last block wins; always agent_reported)
   const xmlCloseout = parseWorkerCloseout(`Done!
 <closeout status="done" merged="no" deployed="n/a">
@@ -241,6 +235,20 @@ verified: pytest tests/test_csv.py (12/12 passed)
   assert.equal(closeoutWaitsOnNobody(mdCloseout), false);
 
   // 2. Error classification & backoff (permanent wins over transient; 429 starts at 60s)
+  for (const ms of [400, 401, 403, 413, 429]) {
+    const reason = `HTTP 503 timeout after ${ms} ms`;
+    assert.deepEqual(classifyTurnError(reason), { kind: 'transient', throttled: false, reason });
+  }
+  assert.equal(classifyTurnError('upstream returned 401.5 ms (HTTP 503)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 ms (request id: abc)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 Payload Too Larger').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 request ID').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed (413 request ID)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream returned 403').kind, 'permanent');
+  assert.equal(classifyTurnError('upstream Forbidden').kind, 'permanent');
+  assert.equal(classifyTurnError('upstream returned 403 ms, request ID 401').kind, 'transient');
+  assert.equal(classifyTurnError('timeout after 401 ms').kind, 'transient');
+  assert.equal(classifyTurnError('upstream response status=403: timeout').kind, 'permanent');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').kind, 'transient');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').throttled, true);
   assert.equal(computeTransientRetryDelayMs(0, true), 60_000);
@@ -295,12 +303,6 @@ verified: pytest tests/test_csv.py (12/12 passed)
 
   // Optional polite offer without closeout is also ignored
   assert.equal(extractVerifiedFreeTextQuestion('全部处理完毕。还有其他需要帮忙的吗？', null), null);
-
-  // 5. Review findings tag parser
-  assert.deepEqual(parseReviewFindingsTag('Looks good.\n<review-findings count="2" blocking="1"/>'), {
-    count: 2,
-    blocking: 1,
-  });
 });
 
 function toolLoopEvents(
@@ -426,6 +428,39 @@ test('no_progress alerts use plain language and clear on same-turn progress or s
   }
 });
 
+test('revoking an older task preserves the next authorized retry on a reused thread', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    const { dispatch, supervision } = h.ledger;
+    const first = (await dispatch.taskPlan({
+      tasks: [{ title: 'First', objective: 'check the first draft', cwd: h.workdir, readonly: true }],
+    })).tasks[0]!;
+    await waitFor(() => dispatch.getTask(first.id)?.status === 'idle');
+    supervision.grantTaskSupervision(first.id);
+
+    h.adapter.enqueue(async () => { throw new Error('HTTP 429 Too Many Requests'); });
+    const { task: second } = await dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: first.threadId!, message: 'check the revision',
+    });
+    assert.notEqual(second.id, first.id);
+    assert.equal(second.threadId, first.threadId);
+    await waitFor(() => dispatch.getTask(second.id)?.status === 'failed');
+    supervision.grantTaskSupervision(second.id);
+    assert.equal((await supervision.tick(h.now())).retriesScheduled, 1);
+    const scheduled = supervision.status().scheduledRetries;
+    assert.equal(scheduled.length, 1);
+
+    supervision.revokeTaskSupervision(first.id);
+    assert.ok(supervision.getTaskGrant(first.id)?.revokedAt);
+    assert.equal(supervision.getTaskGrant(second.id)?.revokedAt, null);
+    assert.deepEqual(supervision.status().scheduledRetries, scheduled);
+    h.advanceMs(61_000);
+    assert.equal((await supervision.tick(h.now())).retriesTriggered, 1);
+    await waitFor(() => dispatch.getTask(second.id)?.status === 'idle');
+    assert.equal(h.store.listTurns(first.threadId!).length, 3);
+  } finally { await h.cleanup(); }
+});
+
 test('30s rule-first tick: 429 exponential auto-retry applies only to Steward tasks, leaves ordinary chats untouched, and fails fast on permanent errors', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: false });
   try {
@@ -487,22 +522,55 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
       false,
     );
 
-    // Case C: Steward task hitting permanent auth error never schedules automatic retry; surfaces permanent_error alert card immediately.
-    h.adapter.enqueue(async () => { throw new Error('401 Unauthorized: Invalid API key'); });
-    const planAuth = await h.ledger.dispatch.taskPlan({
-      tasks: [{ title: 'Auth Error', objective: 'run auth task', cwd: h.workdir, readonly: true }],
-    });
-    const thAuthId = planAuth.tasks[0]!.threadId!;
-    h.ledger.supervision.grantTaskSupervision(planAuth.tasks[0]!.id);
-    await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
+    for (const message of [
+      'Error code: 503 - {"error":{"message":"Service Unavailable"}}',
+      'Error code: 500 - {"error":{"message":"Internal Server Error"}}',
+    ]) {
+      const before = h.adapter.prompts.length;
+      h.adapter.enqueue(async () => { throw new Error(message); });
+      const [task] = (await h.ledger.dispatch.taskPlan({
+        tasks: [{ title: message, objective: 'retry service', cwd: h.workdir, readonly: true }],
+      })).tasks;
+      h.ledger.supervision.grantTaskSupervision(task!.id);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'error');
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesScheduled, 1);
+      h.advanceMs(61_000);
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesTriggered, 1);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'idle');
+      assert.equal(h.adapter.prompts.length, before + 2);
+    }
 
-    const t3 = await h.ledger.supervision.tick(h.now());
-    assert.equal(t3.retriesScheduled, 0);
-    const surfAuth = await h.ledger.inbox.surface(h.now());
-    assert.equal(
-      surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
-      true,
-    );
+    // Case C: Steward task hitting permanent error never schedules automatic retry; surfaces permanent_error alert card immediately.
+    for (const message of [
+      '401 Unauthorized: Invalid API key',
+      'upstream returned 403 Forbidden',
+      'upstream request failed (413 Payload Too Large)',
+      'upstream request failed: 413 Payload Too Large',
+      'upstream request failed: 413 Payload Too Large: request body exceeds limit',
+      'upstream request failed: 413 Payload Too Large (request id: abc)',
+      'upstream request failed: 413 Request Entity Too Large (request id: abc)',
+      'upstream request failed: 413 Content Too Large (request id: abc)',
+    ]) {
+      const before = h.adapter.prompts.length;
+      h.adapter.enqueue(async () => { throw new Error(message); });
+      const planAuth = await h.ledger.dispatch.taskPlan({
+        tasks: [{ title: message, objective: 'run auth task', cwd: h.workdir, readonly: true }],
+      });
+      const thAuthId = planAuth.tasks[0]!.threadId!;
+      h.ledger.supervision.grantTaskSupervision(planAuth.tasks[0]!.id);
+      await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
+
+      const t3 = await h.ledger.supervision.tick(h.now());
+      assert.equal(t3.retriesScheduled, 0);
+      const surfAuth = await h.ledger.inbox.surface(h.now());
+      assert.equal(
+        surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
+        true,
+      );
+      h.advanceMs(61_000);
+      await h.ledger.supervision.tick(h.now());
+      assert.equal(h.adapter.prompts.length, before + 1);
+    }
   } finally {
     await h.cleanup();
   }
@@ -584,13 +652,9 @@ test('30s rule-first tick: no_progress loop detection and verbatim free-text que
   }
 });
 
-test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd failure, records local project memory, and injects into next dispatch', async () => {
+test('idle observation preserves evidence and only explicit steward decisions consume rework rounds', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: true });
   try {
-    // 3 consecutive unsatisfactory worker turns:
-    // Turn 1: untested -> auto rework #1
-    // Turn 2: still missing -> auto rework #2
-    // Turn 3: still missing -> escalates to owner (NO 3rd auto rework!)
     h.adapter.enqueue(
       async (_input, hooks) => {
         hooks.emit({
@@ -635,36 +699,42 @@ test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd fa
     const threadId = plan.tasks[0]!.threadId!;
     h.ledger.supervision.grantTaskSupervision(taskId);
 
-    // Verify first worker prompt includes structured closeout contract and NEVER touches repo AGENTS.md/CLAUDE.md.
+    // A normal dispatch asks for evidence without injecting a management template.
     await waitFor(() => h.adapter.prompts.length >= 1);
-    assert.equal(h.adapter.prompts[0]!.includes('<closeout status='), true);
+    assert.doesNotMatch(h.adapter.prompts[0]!, /<closeout|AGENTS\.md/);
+    assert.match(h.adapter.prompts[0]!, /report verifiable evidence/);
     assert.equal(existsSync(join(h.workdir, 'AGENTS.md')), false);
     assert.equal(existsSync(join(h.workdir, 'CLAUDE.md')), false);
 
-    // Turn 1 settles -> tick triggers automatic rework round 1.
-    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
-    const tick1 = await h.ledger.supervision.tick(h.now());
-    assert.equal(tick1.reviewsRun, 1);
-    assert.equal(tick1.reworksSent, 1);
-    assert.equal(tick1.escalations, 0);
-
-    // Turn 2 settles -> tick triggers automatic rework round 2.
-    await waitFor(() => h.adapter.prompts.length >= 2);
-    assert.equal(h.adapter.prompts[1]!.includes('第 1/2 轮'), true);
-    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
-    const tick2 = await h.ledger.supervision.tick(h.now());
-    assert.equal(tick2.reviewsRun, 1);
-    assert.equal(tick2.reworksSent, 1);
-    assert.equal(tick2.escalations, 0);
-
-    // Turn 3 settles -> cap (2 reworks) reached -> escalates to owner, does NOT auto-send round 3!
-    await waitFor(() => h.adapter.prompts.length >= 3);
-    assert.equal(h.adapter.prompts[2]!.includes('第 2/2 轮'), true);
-    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
-    const tick3 = await h.ledger.supervision.tick(h.now());
-    assert.equal(tick3.reviewsRun, 1);
-    assert.equal(tick3.reworksSent, 0);
-    assert.equal(tick3.escalations, 1);
+    for (const round of [1, 2, 3]) {
+      await waitFor(() => h.adapter.prompts.length === round && h.ledger.dispatch.getTask(taskId)?.status === 'idle');
+      const turn = h.store.latestStartedTurn(threadId)!.turnId;
+      const response = await fetch(`http://127.0.0.1:${h.port}/api/steward/supervision/tick`, { method: 'POST' });
+      assert.equal(response.status, 200);
+      const tick = await response.json() as { reviewsRun: number; reworksSent: number; escalations: number };
+      assert.equal(tick.reviewsRun, 1);
+      assert.equal(tick.reworksSent, 0);
+      assert.equal(tick.escalations, 0);
+      assert.equal(h.adapter.prompts.length, round);
+      const report = h.ledger.supervision.listTaskReviews(taskId)[0]!;
+      assert.equal(report.verdict, 'pending_verification');
+      assert.equal(report.round, round);
+      assert.equal(report.turnId, turn);
+      assert.equal(report.closeout?.verification, 'agent_reported');
+      if (round === 1) assert.equal(report.closeout?.verified, 'untested');
+      else assert.ok(report.closeout?.missing);
+      assert.equal((await h.ledger.supervision.tick(h.now())).reviewsRun, 0);
+      const decision = await callUnixSocket(h.cred.socketPath, {
+        method: 'steward_task_review',
+        params: { task_id: taskId, expected_last_turn_id: turn, verdict: 'rework', summary: 'Check E2E' },
+      }, h.cred.token);
+      assert.equal(decision.status, 200);
+      assert.equal(decision.json.result.verdict, round === 3 ? 'escalated' : 'rework');
+      if (round < 3) {
+        await waitFor(() => h.adapter.prompts.length === round + 1);
+        assert.ok(h.adapter.prompts[round]!.includes(`第 ${round}/2 轮`));
+      }
+    }
     assert.equal(h.adapter.prompts.length, 3);
 
     // Surface shows review_escalated in needsYou and removes it from stewardReviewing (each item once!).
@@ -755,14 +825,14 @@ test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd fa
     });
     await waitFor(() => h.adapter.prompts.length >= 5);
     assert.equal(h.adapter.prompts[4]!.includes('Recent local project memory'), false);
-    assert.equal(h.ledger.supervision.listTaskReviews(taskId).length, 4);
+    assert.equal(h.ledger.supervision.listTaskReviews(taskId).length, 7);
     assert.ok(threadId);
   } finally {
     await h.cleanup();
   }
 });
 
-test('default daemon path without independent reviewer holds task pending_verification (never completes or writes steward_accepted from self-report)', async () => {
+test('default daemon path holds task pending_verification (never completes or writes steward_accepted from self-report)', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: true });
   try {
     // Synthetic worker only reads notes and claims done, while the promised report.md does NOT exist and workspace is clean.
@@ -798,7 +868,7 @@ test('default daemon path without independent reviewer holds task pending_verifi
     await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
     assert.equal(existsSync(join(h.workdir, 'report.md')), false);
 
-    // Run supervision tick on default daemon instance (no independentReviewer wired).
+    // Run supervision tick on default daemon instance.
     const tickRes = await h.ledger.supervision.tick(h.now());
     assert.equal(tickRes.reviewsRun, 1);
     assert.equal(tickRes.reworksSent, 0);
@@ -849,65 +919,48 @@ test('default daemon path without independent reviewer holds task pending_verifi
   }
 });
 
-test('configured independent reviewer can accept verified deliverables and write steward_accepted project memory', async () => {
-  let reviewerInvoked = 0;
-  const h = await createSupervisionHarness({
-    autoReviewOnIdle: true,
-    independentReviewer: async ({ task }) => {
-      reviewerInvoked += 1;
-      return {
-        verdict: 'accepted',
-        summary: `独立核验 ${task.doneWhen.length} 项交付物全部存在并通过`,
-        findings: [],
-        reviewerThreadId: 'rev-thread-1',
-        rawReviewText: 'All criteria verified.\n<review-findings count="0" blocking="0"/>',
-      };
-    },
-  });
+test('no verdict on HTTP or socket cannot dispatch rework even for an empty report', async () => {
+  const h = await createSupervisionHarness();
   try {
-    h.adapter.enqueue(async (_input, hooks) => {
-      hooks.emit({
-        type: 'message.delta',
-        data: {
-          text: '<closeout status="done" merged="no" deployed="n/a">\ndid: Implemented fix\nverified: tests pass\n</closeout>',
-        },
-      });
-      return { stopReason: 'end_turn' };
+    h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
+    const { tasks: [task] } = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Report', objective: 'Check patch', cwd: h.workdir, doneWhen: ['verified'] }],
     });
-
-    const plan = await h.ledger.dispatch.taskPlan({
-      tasks: [{ title: 'Verified delivery', objective: 'Ship verified patch', cwd: h.workdir, doneWhen: ['tests pass'] }],
+    const id = task!.id;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const response = await fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/${id}/review`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict: 'invalid', forceEscalate: true, summary: 'approved' }),
     });
-    const taskId = plan.tasks[0]!.id;
-    h.ledger.supervision.grantTaskSupervision(taskId);
-    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
-
-    const tickRes = await h.ledger.supervision.tick(h.now());
-    assert.equal(tickRes.reviewsRun, 1);
-    assert.equal(reviewerInvoked, 1);
-    assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'completed');
-    const reviews = h.ledger.supervision.listTaskReviews(taskId);
-    assert.equal(reviews[0]!.verdict, 'accepted');
-    assert.equal(reviews[0]!.reviewerThreadId, 'rev-thread-1');
-    const mem = h.ledger.supervision.memory.list({ projectRoot: h.workdir });
-    assert.equal(mem.length, 1);
-    assert.equal(mem[0]!.verification, 'steward_accepted');
+    assert.equal(response.status, 200);
+    const report = await response.json() as { verdict: string; summary: string };
+    assert.equal(report.verdict, 'pending_verification');
+    assert.notEqual(report.summary, 'approved');
+    const read = await callUnixSocket(h.cred.socketPath, {
+      method: 'steward_task_review', params: { task_id: id },
+    }, h.cred.token);
+    assert.equal(read.status, 200);
+    assert.equal(read.json.result.verdict, 'pending_verification');
+    assert.equal(h.ledger.supervision.listTaskReviews(id).length, 1);
+    assert.equal(h.adapter.prompts.length, 1);
+    assert.equal(h.ledger.dispatch.getTask(id)?.status, 'idle');
+    assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 0);
   } finally {
     await h.cleanup();
   }
 });
 
-test('supervision admission: default on (unconfigured), explicit global off, constructor disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
+test('supervision admission: default off (unconfigured), explicit global off, constructor disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
   // 1. Unconfigured default (matches production index.ts assembly: supervision.enabled omitted):
-  //    MUST read back enabled=true by default, still block ungranted standalone tasks,
+  //    MUST read back enabled=false by default, still block ungranted standalone tasks,
   //    and immediately stop when explicitly turned OFF via GeneralSettings.
   const hDefault = await createSupervisionHarness({ omitEnabledOption: true, autoReviewOnIdle: false });
   try {
     const base = `http://127.0.0.1:${hDefault.port}`;
     const gs = await fetch(`${base}/api/general-settings`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(gs.supervisionEnabled, true);
+    assert.equal(gs.supervisionEnabled, false);
     const st = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(st.enabled, true);
+    assert.equal(st.enabled, false);
 
     hDefault.adapter.enqueue(async () => {
       throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
@@ -1062,6 +1115,7 @@ test('supervision admission: default on (unconfigured), explicit global off, con
       body: JSON.stringify({ reason: 'owner_cancelled_supervision' }),
     });
     assert.equal(revokeRes.status, 200);
+    assert.equal(hLive.ledger.supervision.status().scheduledRetries.length, 0);
     hLive.advanceMs(120_000);
     const tickAfterRevoke = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
       (r) => r.json() as Promise<Record<string, any>>,
@@ -1121,6 +1175,187 @@ test('supervision admission: default on (unconfigured), explicit global off, con
   }
 });
 
+test('overlapping reviews of the same worker report persist one pending verdict', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Report prepared.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Report', objective: 'prepare report', cwd: h.workdir, doneWhen: ['report reviewed'] }],
+    });
+    const id = plan.tasks[0]!.id;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const service = h.ledger.supervision;
+    const [first, second] = await Promise.all([service.reviewTask(id), service.reviewTask(id)]);
+    assert.equal(first.verdict, 'pending_verification');
+    assert.equal(first.id, second.id);
+    assert.deepEqual(service.listTaskReviews(id).map(row => row.id), [first.id]);
+    assert.equal(h.ledger.dispatch.getTask(id)?.status, 'idle');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+function interceptEvidence(service: StewardLedgerService['supervision'], read: () => Promise<string | null>) {
+  (service as unknown as { collectReadonlyGitEvidence: typeof read }).collectReadonlyGitEvidence = read;
+}
+
+test('overlapping observations retry a failed evidence read and share one pending record', async () => {
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const h = await createSupervisionHarness();
+  interceptEvidence(h.ledger.supervision, async () => {
+    if (++calls === 1) throw new Error('evidence unavailable');
+    await gate;
+    return 'git status: clean';
+  });
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Report', objective: 'prepare report', cwd: h.workdir, doneWhen: ['report reviewed'] }],
+    });
+    const id = plan.tasks[0]!.id;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const service = h.ledger.supervision;
+    service.grantTaskSupervision(id);
+    const failed = await Promise.allSettled([service.reviewTask(id), service.reviewTask(id)]);
+    assert.ok(failed.every(r => r.status === 'rejected' && r.reason.message === 'evidence unavailable'));
+    assert.equal(calls, 1);
+    assert.equal(service.listTaskReviews(id).length, 0);
+
+    const owner = fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/${id}/review`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    await waitFor(() => calls === 2);
+    const tick = await service.tick(h.now());
+    assert.equal(tick.reviewsRun, 0);
+    const joined = service.reviewTask(id, { forceEscalate: true, recordMemory: false });
+    release();
+    const response = await owner;
+    assert.equal(response.status, 200);
+    const review = await joined;
+    assert.equal((await response.json() as { id: string }).id, review.id);
+    assert.equal(review.verdict, 'pending_verification');
+    assert.equal(review.gitEvidence, 'git status: clean');
+    assert.equal(tick.reworksSent, 0);
+    assert.equal(calls, 2);
+    assert.deepEqual(service.listTaskReviews(id).map(row => row.id), [review.id]);
+    assert.equal(h.adapter.prompts.length, 1);
+    assert.equal(h.store.listTurns(plan.tasks[0]!.threadId!).length, 1);
+  } finally {
+    release();
+    await h.cleanup();
+  }
+});
+
+test('a new worker Turn cannot inherit an outstanding review of its predecessor', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const observed: Array<string | null> = [];
+  const h = await createSupervisionHarness();
+  let thread = '';
+  interceptEvidence(h.ledger.supervision, async () => {
+    observed.push(h.store.latestStartedTurn(thread)?.turnId ?? null);
+    if (observed.length === 1) await gate;
+    return null;
+  });
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Revise', objective: 'revise report', cwd: h.workdir, doneWhen: ['verified'] }],
+    });
+    const { id, threadId } = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const service = h.ledger.supervision;
+    thread = threadId!;
+    const earlier = assert.rejects(service.reviewTask(id), /task_review_inactive/);
+    await waitFor(() => observed.length === 1);
+    await h.manager.startTurn(threadId!, { text: 'Revise the original report' });
+    await waitFor(() => h.store.listTurns(threadId!).length === 2 && h.store.getThread(threadId!)?.status === 'idle');
+    const current = service.reviewTask(id);
+    await waitFor(() => observed.length === 2);
+    release();
+    await earlier;
+    const review = await current;
+    assert.notEqual(observed[0], observed[1]);
+    assert.equal(review.turnId, observed[1]);
+    assert.equal(review.verdict, 'pending_verification');
+    assert.deepEqual(service.listTaskReviews(id).map(row => row.id), [review.id]);
+    assert.equal(service.memory.list({ projectRoot: h.workdir }).length, 0);
+  } finally {
+    release();
+    await h.cleanup();
+  }
+});
+
+test('socket review binds an explicit decision to the listed task Turn', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Report', objective: 'prepare report', cwd: h.workdir, doneWhen: ['verified'] }],
+    });
+    const { id, threadId } = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const turn = h.ledger.dispatch.getTask(id)!.lastTurnId!;
+    assert.ok(turn);
+    const review = (expected: unknown, verdict = 'accepted') => callUnixSocket(h.cred.socketPath, {
+      method: 'steward_task_review', params: { task_id: id, expected_last_turn_id: expected, verdict },
+    }, h.cred.token);
+    for (const expected of ['obsolete', null, '']) {
+      for (const verdict of ['accepted', 'rework']) {
+        assert.equal((await review(expected, verdict)).status, 409);
+      }
+    }
+    assert.equal(h.store.listTurns(threadId!).length, 1);
+    assert.deepEqual(h.ledger.supervision.listTaskReviews(id), []);
+    assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 0);
+    assert.equal((await review(turn)).status, 200);
+    assert.deepEqual(h.ledger.supervision.listTaskReviews(id).map(row => row.turnId), [turn]);
+  } finally { await h.cleanup(); }
+});
+
+test('an owner verdict cannot settle a replacement Turn while evidence is being read', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Report', objective: 'prepare report', cwd: h.workdir, doneWhen: ['verified'] }],
+    });
+    const { id, threadId } = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(id)?.status === 'idle');
+    const service = h.ledger.supervision;
+    const reader = service as unknown as { collectReadonlyGitEvidence(cwd: string): Promise<string | null> };
+    const read = reader.collectReadonlyGitEvidence.bind(service);
+    let reading = false;
+    reader.collectReadonlyGitEvidence = async cwd => {
+      reading = true;
+      await gate;
+      return read(cwd);
+    };
+    const accept = () => fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/${id}/review`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict: 'accepted', summary: 'Report checked' }),
+    });
+    const stale = accept();
+    await waitFor(() => reading);
+    await h.manager.startTurn(threadId!, { text: 'Revise the report' });
+    await waitFor(() => h.store.listTurns(threadId!).length === 2 && h.store.getThread(threadId!)?.status === 'idle');
+    release();
+    assert.equal((await stale).status, 409);
+    assert.equal(h.ledger.dispatch.getTask(id)?.status, 'idle');
+    assert.deepEqual(service.listTaskReviews(id), []);
+    assert.equal(service.memory.list({ projectRoot: h.workdir }).length, 0);
+    assert.equal((await accept()).status, 200);
+    assert.equal(h.ledger.dispatch.getTask(id)?.status, 'completed');
+    assert.deepEqual(service.listTaskReviews(id).map(row => row.turnId), [h.store.latestStartedTurn(threadId!)!.turnId]);
+  } finally {
+    release();
+    await h.cleanup();
+  }
+});
+
 test('in-flight automatic review re-verifies grant, global switch, turn, and explicit manual acceptance before committing', async () => {
   const runScenario = async (intervention: 'revoke' | 'disable_global' | 'user_turn' | 'manual_accept' | 'none') => {
     let releaseReview!: () => void;
@@ -1129,21 +1364,13 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
     const reviewGate = new Promise<void>((r) => { releaseReview = r; });
     let reviewCalls = 0;
 
-    const h = await createSupervisionHarness({
-      omitEnabledOption: true,
-      autoReviewOnIdle: true,
-      independentReviewer: async () => {
-        reviewCalls += 1;
-        if (reviewCalls === 1) {
-          enteredReview();
-          await reviewGate;
-        }
-        return {
-          verdict: 'accepted',
-          summary: 'independent check passed',
-          findings: [],
-        };
-      },
+    const h = await createSupervisionHarness({ omitEnabledOption: true, autoReviewOnIdle: true });
+    interceptEvidence(h.ledger.supervision, async () => {
+      if (++reviewCalls === 1) {
+        enteredReview();
+        await reviewGate;
+      }
+      return 'git status: clean';
     });
     const base = `http://127.0.0.1:${h.port}`;
     try {
@@ -1186,7 +1413,7 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
       });
       assert.equal(grantRes.status, 200);
 
-      // Start HTTP tick and wait until it is inside independentReviewer.
+      // Start HTTP tick and wait until it is reading evidence.
       const tickPromise = fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' });
       await reviewEntered;
 
@@ -1235,7 +1462,9 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
         );
       }
 
-      // Release stale independent reviewer approval.
+      // The review endpoint must observe the running round without starting another read.
+      const duplicate = intervention === 'none' ? h.ledger.supervision.reviewTask(taskId) : null;
+      // Release the pending evidence read.
       releaseReview();
       const tickRes = await tickPromise;
       assert.equal(tickRes.status, 200);
@@ -1245,10 +1474,14 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
       const memoriesAfter = h.ledger.supervision.memory.list({ projectRoot: h.workdir });
 
       if (intervention === 'none') {
-        assert.equal(taskAfter.status, 'completed');
+        const observed = await duplicate!;
+        assert.equal(reviewCalls, 1);
+        assert.equal(observed.id, reviewsAfter[0]!.id);
+
+        assert.equal(taskAfter.status, 'idle');
         assert.equal(reviewsAfter.length, 1);
-        assert.equal(reviewsAfter[0]!.verdict, 'accepted');
-        assert.ok(memoriesAfter.some((m) => m.verification === 'steward_accepted'));
+        assert.equal(reviewsAfter[0]!.verdict, 'pending_verification');
+        assert.equal(memoriesAfter.length, 0);
       } else if (intervention === 'manual_accept') {
         assert.equal(taskAfter.status, 'completed', 'explicit owner acceptance must stay completed');
         assert.equal(reviewsAfter.length, 1, 'stale automatic callback must not append a second review');
@@ -1277,8 +1510,8 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
         if (intervention === 'user_turn') {
           const secondTick = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' });
           assert.equal(secondTick.status, 200);
-          assert.equal(h.ledger.dispatch.getTask(taskId)!.status, 'completed');
-          assert.equal(h.ledger.supervision.listTaskReviews(taskId).length, 1);
+          assert.equal(h.ledger.dispatch.getTask(taskId)!.status, 'idle');
+          assert.equal(h.ledger.supervision.listTaskReviews(taskId)[0]?.verdict, 'pending_verification');
         }
       }
     } finally {
@@ -1293,10 +1526,9 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
   await runScenario('none');
 });
 
-test('periodic patrol summary reports settled/blocked loop tasks once in Chinese when main thread is idle, deduplicates, and stays silent when nothing needs attention', async () => {
+test('settled tasks remain visible without posting patrol digests', async () => {
   const h = await createSupervisionHarness({
     autoReviewOnIdle: false,
-    periodicSummaryIntervalMs: 60_000,
   });
   try {
     const mainThread = await h.manager.createThread({
@@ -1307,8 +1539,7 @@ test('periodic patrol summary reports settled/blocked loop tasks once in Chinese
     });
 
     // 1. No child tasks yet -> completely silent.
-    const emptyTick = await h.ledger.supervision.tick();
-    assert.equal(emptyTick.patrolSummariesSent, 0);
+    await h.ledger.supervision.tick();
 
     // 2. Dispatch a child task bound to this main conversation and let it finish into idle (unaccepted).
     h.adapter.enqueue(async (_input, hooks) => {
@@ -1334,37 +1565,20 @@ test('periodic patrol summary reports settled/blocked loop tasks once in Chinese
     const childTask = plan.tasks[0]!;
     await waitFor(() => h.ledger.dispatch.getTask(childTask.id)?.status === 'idle');
 
-    // First tick emits one concise Chinese periodic summary into the idle main thread.
-    h.adapter.enqueue(async (_input, hooks) => {
-      hooks.emit({ type: 'message.delta', data: { text: '已收到巡检汇报。' } });
-      return { stopReason: 'end_turn' };
-    });
-    const firstTick = await h.ledger.supervision.tick();
-    assert.equal(firstTick.patrolSummariesSent, 1);
-
-    await waitFor(() => h.store.getThread(mainThread.id)?.status === 'idle');
-    const summaryEvent = h.store.db
-      .prepare(`SELECT kind, detail FROM steward_supervision_events WHERE thread_id = ? AND kind = 'periodic_patrol_summary' ORDER BY id DESC LIMIT 1`)
-      .get(mainThread.id) as { kind: string; detail: string } | undefined;
-    assert.ok(summaryEvent, 'expected periodic_patrol_summary event on main thread');
-    assert.match(summaryEvent.detail, /巡检汇总/);
-    assert.match(summaryEvent.detail, /Build image gallery lightbox/);
-
-    // Second tick with identical state does NOT duplicate even after interval advances.
-    h.advanceMs(120_000);
-    const dupTick = await h.ledger.supervision.tick();
-    assert.equal(dupTick.patrolSummariesSent, 0);
-
-    // Pause loop supervision -> silent even if another task settles.
     h.ledger.supervision.setLoopAutoSupervision({
-      goalId: 'goal-patrol-summary',
-      parentThreadId: mainThread.id,
-      enabled: false,
-      reason: 'test_pause',
+      goalId: 'goal-patrol-summary', parentThreadId: mainThread.id, enabled: true,
     });
+    await h.ledger.supervision.tick();
     h.advanceMs(120_000);
-    const pausedTick = await h.ledger.supervision.tick();
-    assert.equal(pausedTick.patrolSummariesSent, 0);
+    await h.ledger.supervision.tick();
+    assert.equal(h.ledger.dispatch.getTask(childTask.id)?.status, 'idle');
+    assert.equal(h.store.listTurns(mainThread.id).length, 0);
+    assert.equal(h.store.db.prepare(
+      "SELECT 1 FROM steward_supervision_events WHERE kind='periodic_patrol_summary'",
+    ).get(), undefined);
+    assert.equal(h.store.db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE name='steward_loop_patrol_digest'",
+    ).get(), undefined);
   } finally {
     await h.cleanup();
   }
@@ -1450,7 +1664,8 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
     assert.equal(surface.loopSupervisionPaused, true);
     assert.equal(surface.loopSupervisionPausedReason, 'auth_expired');
     assert.equal(surface.loopStandingSupervision?.source, 'chat_input');
-    const alertCard = surface.inlineCards.find(
+    assert.equal(surface.inlineCards.some(c => c.kind === 'supervision_alert'), false);
+    const alertCard = (await h.ledger.inbox.surface(h.now())).inlineCards.find(
       (c) => c.kind === 'supervision_alert' && c.threadId === authThreadId,
     );
     assert.ok(alertCard && alertCard.kind === 'supervision_alert');
@@ -1458,23 +1673,13 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
     assert.equal(alertCard.agentId, 'codex');
     assert.equal(alertCard.reloginMode, 'terminal');
 
-    // Plain dismiss without resumeAuthFence must NOT lift the auth_expired loop pause fence.
-    h.ledger.supervision.dismissAlert(authThreadId);
-    assert.equal(
-      h.ledger.supervision.isLoopAutoSupervisionPaused({ goalId: 'goal-oauth-fence', parentThreadId: mainThread.id }),
-      true,
-    );
-
-    // Trigger another auth_expired alert on a fresh turn, then complete relogin with resumeAuthFence=true -> fence lifts!
-    h.adapter.enqueue(async () => {
-      throw new Error('invalid_grant: OAuth refresh token expired');
+    // An explicit relogin may resume the matching automatic pause.
+    const resumed = h.ledger.supervision.dismissAlert(authThreadId, {
+      expectedAlertId: alertCard.id,
+      resumeAuthFence: true,
     });
-    await h.ledger.dispatch.agentSend({ threadId: authThreadId, message: 'retry' });
-    await waitFor(() => h.store.getThread(authThreadId)?.status === 'error');
-    await h.ledger.supervision.tick(h.now());
-    const resumed = h.ledger.supervision.dismissAlert(authThreadId, { resumeAuthFence: true });
     assert.equal(resumed.dismissed, true);
-    assert.equal(resumed.resumedLoopScopeKey, 'goal:goal-oauth-fence');
+    assert.equal(resumed.resumedLoopScopeKey, armed.scopeKey);
     const policyResumed = h.ledger.supervision.getLoopSupervisionPolicy({
       goalId: 'goal-oauth-fence',
       parentThreadId: mainThread.id,
@@ -1483,6 +1688,13 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
     assert.equal(policyResumed?.pausedReason, null);
     assert.equal(policyResumed?.standingIntent?.source, 'chat_input');
 
+    // A new failure creates an alert while authorized. A later owner revoke takes priority.
+    h.adapter.enqueue(async () => {
+      throw new Error('OAuth token expired; please run /login');
+    });
+    await h.ledger.dispatch.agentSend({ threadId: authThreadId, message: 'retry2' });
+    await waitFor(() => h.store.getThread(authThreadId)?.status === 'error');
+    await h.ledger.supervision.tick(h.now());
     // Negative boundary: resumeAuthFence=true must NEVER override an explicit owner revoke.
     h.ledger.supervision.setLoopAutoSupervision({
       goalId: 'goal-oauth-fence',
@@ -1490,15 +1702,12 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
       enabled: false,
       reason: 'owner_revoked_in_loop',
     });
-    // Manually grant the single thread to reproduce a direct auth failure while loop is owner-revoked.
-    h.ledger.supervision.grantTaskSupervision(authPlan.tasks[0]!.id, { actions: ['retry', 'continue'], scopeCwd: h.workdir });
-    h.adapter.enqueue(async () => {
-      throw new Error('OAuth token expired; please run /login');
+    const secondAlert = h.ledger.supervision.getActiveAlerts().find((a) => a.threadId === authThreadId);
+    assert.ok(secondAlert);
+    const notResumed = h.ledger.supervision.dismissAlert(authThreadId, {
+      expectedAlertId: secondAlert.id,
+      resumeAuthFence: true,
     });
-    await h.ledger.dispatch.agentSend({ threadId: authThreadId, message: 'retry2' });
-    await waitFor(() => h.store.getThread(authThreadId)?.status === 'error');
-    await h.ledger.supervision.tick(h.now());
-    const notResumed = h.ledger.supervision.dismissAlert(authThreadId, { resumeAuthFence: true });
     assert.equal(notResumed.resumedLoopScopeKey, undefined);
     const stillOwnerPaused = h.ledger.supervision.getLoopSupervisionPolicy({
       goalId: 'goal-oauth-fence',
@@ -1582,8 +1791,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     assert.equal(surfaceBefore.loopStandingSupervision?.armedAt, armedAt);
     assert.equal(surfaceBefore.loopStandingSupervision?.source, 'chat_input');
 
-    // 3. Even if a task had an older revoked grant from before armedAt (or was dispatched without an open browser),
-    // daemon tick() reconciles standing supervision automatically while respecting post-arm revocations.
+    // 3. Dispatch with no browser, then simulate interruption before the grant.
     h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
     const plan = await h.ledger.dispatch.taskPlan({
       returnRoute: { channel: 'main_conversation', goalId: 'goal-server-standing', parentThreadId: mainThread.id, originId: mainThread.id },
@@ -1593,16 +1801,45 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     await waitFor(() => h.store.getThread(plan.tasks[0]!.threadId!)?.status === 'idle');
     assert.ok(h.ledger.supervision.getTaskGrant(taskId)?.revokedAt === null);
 
+    h.ledger.dispatch.setSupervisionHooks(null);
+    h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
+    const gap = await h.ledger.dispatch.taskPlan({
+      returnRoute: { channel: 'main_conversation', goalId: 'goal-server-standing', parentThreadId: mainThread.id, originId: mainThread.id },
+      tasks: [{ title: 'Interrupted admission', objective: 'read the file', cwd: h.workdir, readonly: true }],
+    });
+    const gapId = gap.tasks[0]!.id;
+    await waitFor(() => h.store.getThread(gap.tasks[0]!.threadId!)?.status === 'idle');
+    assert.equal(h.ledger.supervision.getTaskGrant(gapId), null);
+    h.ledger.dispatch.setSupervisionHooks(h.ledger.supervision);
+
     // Explicitly revoke this task AFTER armedAt -> tick() must respect the revocation and NOT re-grant it.
     h.advanceMs(5_000);
     h.ledger.supervision.revokeTaskSupervision(taskId, 'owner_revoked_single_task');
+    const restart = new StewardSupervisionService({
+      store: h.store, manager: h.manager, dispatch: h.ledger.dispatch, dataDir: h.dataDir,
+      now: h.now, enabled: true, startTimer: false,
+    });
+    try {
+      await restart.tick(h.now());
+      await restart.tick(h.now());
+      for (const id of [gapId, taskId]) {
+        assert.equal(restart.status().recentEvents.filter((e) =>
+          e.taskId === id && e.kind === 'supervision_grant_created').length, 1);
+      }
+      const filtered = await reqJson('GET', '/api/steward/supervision/grants?taskId=' + gapId);
+      assert.equal(filtered.json.grants.length, 1);
+      assert.equal(filtered.json.grants[0].taskId, gapId);
+      assert.deepEqual(filtered.json.grants[0].actions, ['retry', 'continue']);
+    } finally {
+      restart.dispose();
+    }
     await h.ledger.supervision.tick(h.now());
     assert.ok(
       h.ledger.supervision.getTaskGrant(taskId)?.revokedAt !== null,
       'per-task revocation after armedAt must be respected by daemon tick reconciliation',
     );
 
-    // Re-arming standing supervision at a newer timestamp supersedes older revocations on next tick.
+    // Reopening the loop or restarting the daemon must never undo individual revocations.
     h.advanceMs(5_000);
     h.ledger.supervision.setLoopAutoSupervision({
       goalId: 'goal-server-standing',
@@ -1611,7 +1848,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
       source: 'top_bar',
     });
     await h.ledger.supervision.tick(h.now());
-    assert.equal(h.ledger.supervision.getTaskGrant(taskId)?.revokedAt, null);
+    assert.ok(h.ledger.supervision.getTaskGrant(taskId)?.revokedAt);
 
     // 4. Revoking the loop clears standingIntent on server.
     const revokeRes = await reqJson('POST', '/api/steward/supervision/loop', {
@@ -1622,6 +1859,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     });
     assert.equal(revokeRes.status, 200);
     assert.equal(revokeRes.json.standingIntent, null);
+    assert.deepEqual(revokeRes.json.revokedTaskIds, [gapId]);
     const surfaceAfter = await h.ledger.inbox.surface({
       nowMs: h.now(),
       goalId: 'goal-server-standing',
@@ -1737,9 +1975,9 @@ test('outer steward supervision never retries or continues LoopX Goal-bound thre
           ? {
               ...t,
               loopx: {
-                goalId: 'personal-loopx-maintenance',
+                goalId: 'sample-project-maintenance',
                 goalAgentId: 'pi',
-                managedAgentId: 'edgebench-analysis-20261004',
+                managedAgentId: 'sample-validation-agent',
                 goalInstanceId: null,
                 workspace: t.cwd,
                 permission: 'workspace_auto' as const,
@@ -1805,7 +2043,7 @@ test('pre-scan ignores non-admitted Goal-bound thread failures so admitted non-G
           ? {
               ...t,
               loopx: {
-                goalId: 'personal-loopx-maintenance',
+                goalId: 'sample-project-maintenance',
                 goalAgentId: 'codex',
                 managedAgentId: 'codex-seat',
                 goalInstanceId: null,
@@ -1826,6 +2064,203 @@ test('pre-scan ignores non-admitted Goal-bound thread failures so admitted non-G
     assert.equal(tick2.retriesTriggered, 1, 'excluded Goal thread failure must not cancel admitted non-Goal sibling retry');
     assert.equal(h.ledger.supervision.getActiveAlerts().length, 0);
   } finally {
+    await h.cleanup();
+  }
+});
+
+for (const size of [128, 1024]) {
+  test(`quiescent ticks skip collection snapshots with ${size} bindings and detect equal-size changes`, async () => {
+    const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+    try {
+      await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Local' });
+      const binding = {
+        goalId: 'example', goalInstanceId: 'one', permission: 'read_only', workspace: h.workdir,
+        goalAgentId: 'codex', managedAgentId: null,
+      };
+      writeFileSync(join(h.dataDir, 'loopx-threads.json'), JSON.stringify(
+        Object.fromEntries(Array.from({ length: size }, (_, i) => [`bound-${i}`, binding])),
+      ));
+      const loopx = new LoopxService({
+        dataDir: h.dataDir, dirs: h.manager.dirs, adapters: new Map([['codex', h.adapter]]),
+        cli: { command: [process.execPath, join(import.meta.dirname, 'fixtures/fake-loopx.mjs')] },
+      });
+      loopx.attach(h.manager);
+      h.manager.loopx = loopx;
+      assert.equal(loopx.bindings.entries().length, size);
+      const tick = () => h.ledger.supervision.tick(h.now());
+      await tick();
+      await tick();
+      const reads = { bindings: 0, approvals: 0, inputs: 0, roots: 0, scans: 0 };
+      const entries = loopx.bindings.entries.bind(loopx.bindings);
+      const approvals = h.manager.listPendingApprovals.bind(h.manager);
+      const inputs = h.manager.inputs.listPending.bind(h.manager.inputs);
+      const roots = h.manager.dirs.roots.bind(h.manager.dirs);
+      const threads = h.manager.listThreads.bind(h.manager);
+      loopx.bindings.entries = () => {
+        const snapshot = entries();
+        reads.bindings += snapshot.length;
+        return snapshot;
+      };
+      h.manager.listPendingApprovals = () => { reads.approvals++; return approvals(); };
+      h.manager.inputs.listPending = () => { reads.inputs++; return inputs(); };
+      h.manager.dirs.roots = () => { reads.roots++; return roots(); };
+      h.manager.listThreads = (...args) => { reads.scans++; return threads(...args); };
+      for (let i = 0; i < 10; i++) await tick();
+      assert.deepEqual(reads, { bindings: 0, approvals: 0, inputs: 0, roots: 0, scans: 0 });
+
+      const wakeOnce = async () => {
+        const before = reads.scans;
+        await tick();
+        assert.equal(reads.scans, before + 1);
+        await tick();
+        assert.equal(reads.scans, before + 1);
+      };
+      loopx.bindings.update('bound-0', { goalInstanceId: 'two' });
+      await wakeOnce();
+      loopx.bindings.update('bound-0', { permission: 'workspace_auto' });
+      await wakeOnce();
+      const extra = join(h.dir, 'extra');
+      mkdirSync(extra);
+      const undo = h.manager.dirs.add(extra);
+      await wakeOnce();
+      undo();
+      await wakeOnce();
+      h.manager.dirs.add(extra);
+      await wakeOnce();
+      h.manager.dirs.remove(extra);
+      await wakeOnce();
+      const writer = new DatabaseSync(join(h.dataDir, 'hub.db'));
+      try {
+        writer.exec("INSERT INTO hub_settings (key, value) VALUES ('external-test', 'true')");
+      } finally {
+        writer.close();
+      }
+      await wakeOnce();
+    } finally {
+      h.manager.loopx = null;
+      await h.cleanup();
+    }
+  });
+}
+
+test('quiescent local supervision tick short-circuits in O(1) until DB state or due retry changes', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    let listThreadsCalls = 0;
+    let listTurnEventsCalls = 0;
+    const origListThreads = h.manager.listThreads.bind(h.manager);
+    h.manager.listThreads = (opts?: any) => {
+      listThreadsCalls += 1;
+      return origListThreads(opts);
+    };
+    const origListTurnEvents = h.store.listTurnEvents.bind(h.store);
+    h.store.listTurnEvents = (...args: Parameters<typeof origListTurnEvents>) => {
+      listTurnEventsCalls += 1;
+      return origListTurnEvents(...args);
+    };
+
+    // 1. Initial tick reconciles grants once; subsequent idle ticks on empty store do 0 thread/event scans.
+    await h.ledger.supervision.tick(h.now());
+    listThreadsCalls = 0;
+    listTurnEventsCalls = 0;
+    await h.ledger.supervision.tick(h.now() + 30_000);
+    await h.ledger.supervision.tick(h.now() + 60_000);
+    assert.equal(listThreadsCalls, 0, 'empty store quiescent ticks must not scan threads');
+    assert.equal(listTurnEventsCalls, 0, 'empty store quiescent ticks must not scan turn events');
+
+    // 2. Settled open thread: first tick scans once, repeated quiescent ticks do 0 thread/event scans.
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: { text: '<closeout status="done">\ndid: Fixed bug\nverified: unit tests pass\n</closeout>' },
+      });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Idle Worker', objective: 'fix bug', cwd: h.workdir, readonly: true }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+
+    const firstScan = await h.ledger.supervision.tick(h.now() + 90_000);
+    assert.equal(firstScan.closeoutsParsed, 1);
+    assert.ok(listThreadsCalls >= 1);
+
+    listThreadsCalls = 0;
+    listTurnEventsCalls = 0;
+    await h.ledger.supervision.tick(h.now() + 120_000);
+    await h.ledger.supervision.tick(h.now() + 150_000);
+    assert.equal(listThreadsCalls, 0, 'settled open-thread quiescent ticks must short-circuit in O(1)');
+    assert.equal(listTurnEventsCalls, 0, 'settled open-thread quiescent ticks must not re-read turn events');
+
+    // 3. Transient failure schedules a retry; advancing clock past next_retry_at wakes tick without new DB writes.
+    h.adapter.enqueue(async () => {
+      throw new Error('HTTP 503 Service Unavailable');
+    });
+    const { task: second } = await h.ledger.dispatch.sessionHandoff({
+      mode: 'continue',
+      targetKind: 'workbench_thread',
+      targetId: task.threadId!,
+      message: 'verify retry',
+      readonly: true,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(second.id)?.status === 'failed');
+    h.ledger.supervision.grantTaskSupervision(second.id);
+
+    const scheduled = await h.ledger.supervision.tick(h.now());
+    assert.equal(scheduled.retriesScheduled, 1);
+
+    // Before retry deadline, idle tick still short-circuits.
+    listThreadsCalls = 0;
+    await h.ledger.supervision.tick(h.now() + 5_000);
+    assert.equal(listThreadsCalls, 0, 'tick before next_retry_at deadline must remain quiescent');
+
+    // Once deadline passes, tick wakes up and triggers the due retry.
+    h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
+    h.advanceMs(20_000);
+    const triggered = await h.ledger.supervision.tick(h.now());
+    assert.equal(triggered.retriesTriggered, 1);
+    assert.ok(listThreadsCalls >= 1);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('an external reopen during a scan is processed on the next tick exactly once', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  const writer = new DatabaseSync(join(h.dataDir, 'hub.db'));
+  try {
+    await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Local' });
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: { text: '<closeout status="done">\ndid: Fixed bug\nverified: unit tests pass\n</closeout>' },
+      });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Worker', objective: 'fix bug', cwd: h.workdir, readonly: true }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    const setDone = writer.prepare('UPDATE threads SET done_at = ? WHERE id = ?');
+    setDone.run(new Date(h.now()).toISOString(), task.threadId!);
+    const list = h.manager.listThreads.bind(h.manager);
+    let scans = 0;
+    h.manager.listThreads = (...args) => {
+      const rows = list(...args);
+      // The scan already captured the closed thread. No further writes will wake the ledger.
+      if (++scans === 1) setDone.run(null, task.threadId!);
+      return rows;
+    };
+
+    const tick = () => h.ledger.supervision.tick(h.now());
+    assert.equal((await tick()).closeoutsParsed, 0);
+    assert.equal((await tick()).closeoutsParsed, 1);
+    assert.equal((await tick()).closeoutsParsed, 0);
+    assert.equal(scans, 2);
+  } finally {
+    writer.close();
     await h.cleanup();
   }
 });

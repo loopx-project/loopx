@@ -1,6 +1,6 @@
 """Thin persistent Keep-Alive Python client for LoopX's TS OarSessionHost daemon.
 
-Deep fusion of LoopX x OAR (@botiverse/oar@0.144.0):
+LoopX integration with @botiverse/oar.
 - Launches and reuses the standalone Node 24 ``session_host_server.ts`` daemon
   over loopback NDJSON/TCP with persistent Keep-Alive connections.
 - Supports both unary RPCs and live NDJSON streaming RPCs (``prompt_stream``)
@@ -17,7 +17,6 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext, supp
 from dataclasses import dataclass
 import errno
 import hashlib
-import inspect
 import json
 import logging
 import os
@@ -31,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from types import EllipsisType, TracebackType
+from types import EllipsisType
 import uuid
 from typing import IO, TYPE_CHECKING, Protocol, TypedDict
 import weakref
@@ -48,6 +47,15 @@ from ..control_plane.runtime.private_permissions import (
     require_private_path,
 )
 from ..file_lock import exclusive_cross_runtime_file_lock
+from .oar_error_details import RESUME_CWD_ERROR_CODES, resume_cwd_reason_from_error
+from .oar_guarded_turn import (
+    OAR_PROMPT_SOCKET_GRACE_SECONDS as OAR_PROMPT_SOCKET_GRACE_SECONDS,
+    _call_abort_with_fence as _call_abort_with_fence,
+    _inject_turn_id as _inject_turn_id,
+    _resolve_guarded_turn_id as _resolve_guarded_turn_id,
+    abort_streaming_oar_turn as abort_streaming_oar_turn,
+    run_guarded_oar_turn as run_guarded_oar_turn,
+)
 
 if TYPE_CHECKING:
     from .oar_deadline import OarTurnDeadline
@@ -67,7 +75,6 @@ OAR_EXECUTION_ENGINE_ENV = "LOOPX_EXECUTION_ENGINE"
 OAR_LEGACY_ENGINE_REMOVED_CODE = "oar_legacy_engine_removed"
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 STARTUP_WAIT_SECONDS = 15.0
-OAR_PROMPT_SOCKET_GRACE_SECONDS = 15.0
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_STARTUP_STDERR_BYTES = 8 * 1024
 _PRIVATE_HOST_ENV_KEYS = frozenset({
@@ -88,11 +95,17 @@ class OarHostError(RuntimeError):
 
     def __init__(
         self, code: str, message: str, *, failure_kind: str | None = None, recovery_kind: str | None = None,
+        reason: str | None = None, resume_cwd_reason: str | None = None,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.failure_kind = failure_kind
         self.recovery_kind = recovery_kind
+        self.details = dict(details) if details is not None else None
+        resolved = resume_cwd_reason or reason or (
+            resume_cwd_reason_from_error({"details": details}) if details is not None else None)
+        self.reason = self.resume_cwd_reason = resolved
 
 
 def _rpc_timeout(limit: float, deadline: float | None) -> float:
@@ -141,15 +154,6 @@ def _bound_live_status(telemetry: dict[str, object], key: str) -> dict[str, obje
             and telemetry.get("exited") is not True):
         return status
     return None
-
-
-def oar_session_is_live(client: OarSessionClient, session_key: str) -> bool:
-    """Check a bound Chat handle without starting another daemon."""
-    try:
-        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
-    except (OarHostError, OSError):
-        return False
-    return _bound_live_status(telemetry, session_key) is not None
 
 
 def public_oar_status(telemetry: dict[str, object], key: str) -> dict[str, object]:
@@ -277,6 +281,31 @@ def oar_package_manifest_path() -> Path:
     """Match Node's preference for the wheel's adjacent dependency bundle."""
     embedded = _server_entrypoint().parent / "node_modules" / "@botiverse" / "oar" / "package.json"
     return embedded if embedded.is_file() else _repo_root() / "node_modules" / "@botiverse" / "oar" / "package.json"
+
+
+def _read_package_json(path: Path) -> dict[str, object]:
+    try:
+        package = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return package if isinstance(package, dict) else {}
+
+
+def _oar_dependency() -> tuple[str | None, str | None]:
+    """Source checkouts must run the pinned adapter. Wheels ship their own bundle."""
+    path = oar_package_manifest_path()
+    raw = _read_package_json(path).get("version")
+    version = raw if isinstance(raw, str) and raw else None
+    root = _repo_root()
+    if path == root / "node_modules" / "@botiverse" / "oar" / "package.json":
+        deps = _read_package_json(root / "package.json").get("dependencies")
+        pin = deps.get("@botiverse/oar") if isinstance(deps, dict) else None
+        if not version or pin != version:
+            return version, (
+                f"@botiverse/oar {version or 'not installed'} does not match the checkout "
+                f"({pin or 'missing pin'}). Run npm ci in the checkout before starting a session."
+            )
+    return version, None if version else "@botiverse/oar not installed"
 
 
 _FINGERPRINT_CACHE_LOCK = threading.Lock()
@@ -530,7 +559,12 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
     code = str(err.get("code") or "oar_host_error")
     message = str(err.get("message") or "OAR Session Host request failed")
     failure_kind: str | None = None
-    if code in {"oar_session_not_found", "oar_resume_cwd_mismatch"}:
+    if code in {
+        "oar_session_not_found",
+        "oar_resume_cwd_mismatch",
+        "oar_resume_cwd_unlisted",
+        "oar_resume_cwd_unverified",
+    }:
         failure_kind = "session_missing"
     elif code in {
         "oar_unsupported_session_option",
@@ -543,7 +577,10 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
         failure_kind = "contract_rejected"
     elif code == "transport_lost":
         failure_kind = "transport_lost"
-    return OarHostError(code, message, failure_kind=failure_kind)
+    details = err.get("details")
+    reason = resume_cwd_reason_from_error(err) if code in RESUME_CWD_ERROR_CODES else None
+    return OarHostError(code, message, failure_kind=failure_kind, reason=reason,
+                        details=details if isinstance(details, Mapping) else None)
 
 
 def _decode_result(decoded: object) -> dict[str, object]:
@@ -828,6 +865,9 @@ class OarSessionClient:
 
     def _ensure_daemon(self, *, deadline: float | None = None) -> OarHostEndpoint:
         self._containment.reap_exited()
+        _, error = _oar_dependency()
+        if error:
+            raise OarHostError("oar_host_unavailable", error, failure_kind="contract_rejected")
         fingerprint = _source_fingerprint()
         _ensure_private_runtime_dir(self._runtime_dir)
         suffix = "-scripted" if self._allow_scripted_runtime else ""
@@ -1557,8 +1597,12 @@ class OarSessionClient:
         input_id: str | None = None,
         expected_turn_id: str | None = None,
         require_steer: bool = False,
+        images: list[dict[str, str]] | None = None,
     ) -> dict[str, object]:
-        params: dict[str, object] = {"session_key": session_key, "input": text}
+        # Older hosts require a string. A structured input fails closed there
+        # instead of acknowledging only the caption and dropping the images.
+        params: dict[str, object] = {"session_key": session_key,
+            "input": {"input": text, "images": images} if images else text}
         if input_id is not None:
             params["input_id"] = input_id
         if expected_turn_id is not None:
@@ -1635,8 +1679,29 @@ class OarSessionClient:
     ) -> dict[str, object]:
         if timeout is not None:
             return self._timed_cleanup("oar.close_session", {"session_key": session_key}, timeout)
-        return self._exchange("oar.close_session", {"session_key": session_key},
-                              timeout=None, control_channel=True, existing_host_only=existing_host_only)
+        deadline = time.monotonic() + self._timeout
+
+        def close() -> dict[str, object]:
+            return self._exchange("oar.close_session", {"session_key": session_key},
+                                  timeout=_rpc_timeout(self._timeout, deadline), control_channel=True,
+                                  existing_host_only=existing_host_only)
+
+        try:
+            return close()
+        except OSError:
+            if not existing_host_only:
+                raise
+            # A retiring adapter drops the key. Only retry a lost request if
+            # the same Hub still reports that idle handle. Absence is not a
+            # disposal receipt and must not authorize checkout removal.
+            try:
+                observed = self.session_telemetry(session_key, status_only=True, timeout=_rpc_timeout(self._timeout, deadline))
+            except (OarHostError, OSError):
+                observed = {}
+            status = _bound_live_status(observed, session_key)
+            if status is None or status["kind"] != "idle":
+                raise
+            return close()
 
     def shutdown(self) -> dict[str, object]:
         graceful = False
@@ -1651,270 +1716,6 @@ class OarSessionClient:
         """Force-terminate any daemon process tree owned by this client."""
         self.close_transport()
         self._containment.terminate_and_close()
-
-
-def _call_abort_with_fence(
-    client: object,
-    session_key: str,
-    *,
-    expected_turn_id: str,
-    timeout: float,
-) -> dict[str, object]:
-    if isinstance(client, OarSessionClient):
-        return client.abort(session_key, expected_turn_id=expected_turn_id, timeout=timeout)
-    abort_fn = getattr(client, "abort")
-    kwargs: dict[str, object] = {}
-    try:
-        params = inspect.signature(abort_fn).parameters
-        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if has_var_kw or "expected_turn_id" in params:
-            kwargs["expected_turn_id"] = expected_turn_id
-        if has_var_kw or "timeout" in params:
-            kwargs["timeout"] = timeout
-    except (TypeError, ValueError):
-        pass
-    reply = abort_fn(session_key, **kwargs)
-    return reply if isinstance(reply, dict) else {}
-
-
-def abort_streaming_oar_turn(
-    client: object, session_key: str, turn_id: str, stream_done: threading.Event,
-    *, retry_timeout: float = 5.0, rpc_timeout: float = 5.0,
-) -> None:
-    """Cancel only this dispatch; its control frame may arrive ahead of its prompt."""
-    deadline = time.monotonic() + max(0.1, retry_timeout)
-    reason = "no_active_turn"
-    while not stream_done.is_set():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            reply = _call_abort_with_fence(
-                client, session_key, expected_turn_id=turn_id, timeout=min(max(0.25, rpc_timeout), remaining),
-            )
-        except OarHostError as exc:
-            if exc.code == "oar_turn_mismatch" or exc.code in OAR_TERMINAL_SESSION_REJECTIONS:
-                return
-            raise
-        outcome = reply.get("outcome")
-        if isinstance(outcome, dict) and outcome.get("kind") == "accepted":
-            return
-        if not isinstance(outcome, dict) or outcome.get("code") != "no_active_turn":
-            reason = str(outcome.get("code") or outcome.get("kind")) if isinstance(outcome, dict) else "invalid response"
-            break
-        stream_done.wait(min(0.025, remaining))
-    if not stream_done.is_set():
-        raise OarHostError("oar_abort_unconfirmed", f"OAR did not confirm cancellation of turn '{turn_id}' ({reason})",
-                           failure_kind="transport_lost")
-
-
-def _resolve_guarded_turn_id(
-    prompt_params: dict[str, object] | Callable[[], dict[str, object]],
-    explicit_turn_id: str | None,
-) -> str:
-    if isinstance(explicit_turn_id, str) and explicit_turn_id.strip():
-        return explicit_turn_id.strip()
-    if isinstance(prompt_params, dict):
-        wire_turn = prompt_params.get("turn_id", prompt_params.get("turnId"))
-        if isinstance(wire_turn, str) and wire_turn.strip():
-            return wire_turn.strip()
-    return f"oar-turn-{uuid.uuid4().hex[:12]}"
-
-
-def _inject_turn_id(payload: dict[str, object], turn_id: str) -> dict[str, object]:
-    wire_turn = payload.get("turn_id", payload.get("turnId"))
-    if isinstance(wire_turn, str) and wire_turn.strip() == turn_id:
-        if "turn_id" in payload:
-            return payload
-        return {**payload, "turn_id": turn_id}
-    return {**payload, "turn_id": turn_id}
-
-
-def run_guarded_oar_turn(
-    client: object,
-    session_key: str,
-    prompt_params: dict[str, object] | Callable[[], dict[str, object]],
-    *,
-    turn_id: str | None = None,
-    deadline: OarTurnDeadline | None = None,
-    on_event: StreamEventCallback | None = None,
-    idle_timeout: float | None = None,
-    launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
-    check_running: Callable[[], None] | None = None,
-    check_interval: float = 0.25,
-    abort_retry_timeout: float = 5.0,
-    abort_rpc_timeout: float = 5.0,
-    socket_grace_seconds: float = OAR_PROMPT_SOCKET_GRACE_SECONDS,
-    watcher_name: str = "loopx-oar-turn-watch",
-) -> dict[str, object]:
-    """Execute one guarded streaming OAR turn on ``OarSessionClient`` or a test double."""
-    allocated_turn_id = _resolve_guarded_turn_id(prompt_params, turn_id)
-    has_deadline = deadline is not None and deadline.expires_at is not None
-    connect_timeout = deadline.remaining() if has_deadline and deadline is not None else None
-    stream_timeout = (
-        deadline.stream_timeout(grace_seconds=socket_grace_seconds)
-        if has_deadline and deadline is not None
-        else None
-    )
-
-    if callable(prompt_params) or has_deadline:
-        def _prepare_payload() -> dict[str, object]:
-            base = prompt_params() if callable(prompt_params) else dict(prompt_params)
-            resolved = (
-                deadline.prompt_params(base)
-                if has_deadline and deadline is not None and "timeoutMs" not in base
-                else dict(base)
-            )
-            return _inject_turn_id(resolved, allocated_turn_id)
-
-        stream_params: dict[str, object] | Callable[[], dict[str, object]] = _prepare_payload
-    else:
-        stream_params = _inject_turn_id(dict(prompt_params), allocated_turn_id)
-
-    state_lock = threading.Lock()
-    dispatch_state = "pending"
-    stream_done = threading.Event()
-    stop_watch = threading.Event()
-    cancel_event = threading.Event()
-    admission_error: list[BaseException] = []
-    abort_error: list[BaseException] = []
-    is_real_client = isinstance(client, OarSessionClient)
-
-    def _abort_active_turn() -> None:
-        try:
-            abort_streaming_oar_turn(
-                client, session_key, allocated_turn_id, stream_done,
-                retry_timeout=abort_retry_timeout, rpc_timeout=abort_rpc_timeout,
-            )
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("OAR guarded turn abort failed for session=%s turn=%s: %s", session_key, allocated_turn_id, exc)
-            abort_error.append(exc)
-            cancel_event.set()
-
-    def _watch_running() -> None:
-        interval = max(0.01, float(check_interval))
-        while not stop_watch.wait(interval):
-            if check_running is None:
-                return
-            try:
-                check_running()
-            except BaseException as exc:  # noqa: BLE001
-                with state_lock:
-                    if not admission_error:
-                        admission_error.append(exc)
-                wait_deadline = time.monotonic() + (5.0 if is_real_client else 0.05)
-                while not stream_done.is_set():
-                    with state_lock:
-                        state = dispatch_state
-                    if state == "aborted_before_send":
-                        return
-                    if state != "pending":
-                        break
-                    if not is_real_client and time.monotonic() >= wait_deadline:
-                        break
-                    stream_done.wait(0.01)
-                if stream_done.is_set():
-                    return
-                _abort_active_turn()
-                return
-
-    effective_launch_guard: Callable[[], AbstractContextManager[object]] | None = launch_guard
-    if check_running is not None:
-        @contextmanager
-        def _guarded_dispatch() -> Iterator[None]:
-            nonlocal dispatch_state
-            guard_cm = launch_guard() if launch_guard is not None else nullcontext()
-            try:
-                guard_cm.__enter__()
-            except BaseException:
-                with state_lock:
-                    dispatch_state = "aborted_before_send"
-                raise
-            exc_info: tuple[type[BaseException] | None, BaseException | None, TracebackType | None] = (
-                None,
-                None,
-                None,
-            )
-            try:
-                with state_lock:
-                    if admission_error:
-                        dispatch_state = "aborted_before_send"
-                        raise admission_error[0]
-                    dispatch_state = "sending"
-                # When an owning launch_guard is supplied, entering it already
-                # validates Goal admission while holding the non-reentrant
-                # registry lock; calling check_running() inside that fence
-                # self-deadlocks on the same file lock.
-                if launch_guard is None:
-                    try:
-                        check_running()
-                    except BaseException as exc:  # noqa: BLE001
-                        with state_lock:
-                            if not admission_error:
-                                admission_error.append(exc)
-                            dispatch_state = "aborted_before_send"
-                        raise
-                yield
-                with state_lock:
-                    dispatch_state = "sent"
-            except BaseException:
-                exc_info = sys.exc_info()
-                raise
-            finally:
-                guard_cm.__exit__(*exc_info)
-
-        effective_launch_guard = _guarded_dispatch
-
-    watcher: threading.Thread | None = None
-    if check_running is not None:
-        watcher = threading.Thread(target=_watch_running, name=watcher_name, daemon=True)
-        watcher.start()
-
-    stream_kwargs: dict[str, object] = {"timeout": stream_timeout}
-    if on_event is not None:
-        stream_kwargs["on_event"] = on_event
-    if idle_timeout is not None:
-        stream_kwargs["idle_timeout"] = idle_timeout
-    if effective_launch_guard is not None:
-        stream_kwargs["launch_guard"] = effective_launch_guard
-    if is_real_client:
-        if connect_timeout is not None:
-            stream_kwargs["connect_timeout"] = connect_timeout
-        if check_running is not None:
-            stream_kwargs["cancel_event"] = cancel_event
-
-    prompt_result: dict[str, object] | None = None
-    stream_exc: BaseException | None = None
-    try:
-        prompt_stream_fn = getattr(client, "prompt_stream")
-        prompt_result = prompt_stream_fn(stream_params, **stream_kwargs)
-    except BaseException as exc:  # noqa: BLE001
-        stream_exc = exc
-    finally:
-        stream_done.set()
-        stop_watch.set()
-        if watcher is not None:
-            watcher.join(timeout=max(2.0, abort_retry_timeout + 1.0))
-
-    if abort_error:
-        cause = abort_error[0]
-        if isinstance(cause, OarHostError) and cause.code == "oar_abort_unconfirmed":
-            raise cause
-        raise OarHostError(
-            "oar_abort_unconfirmed",
-            f"OAR could not confirm cancellation of turn '{allocated_turn_id}': {cause}",
-            failure_kind="transport_lost",
-        ) from cause
-    if admission_error:
-        if stream_exc is not None and stream_exc is not admission_error[0]:
-            raise admission_error[0] from stream_exc
-        raise admission_error[0]
-    if stream_exc is not None:
-        raise stream_exc
-    if check_running is not None:
-        check_running()
-    assert prompt_result is not None
-    return prompt_result
 
 
 _DEFAULT_CLIENT_LOCK = threading.Lock()
@@ -1934,21 +1735,20 @@ def default_oar_client() -> OarSessionClient:
 def collect_oar_runtime_readiness() -> dict[str, object]:
     """Non-throwing readiness summary for ``loopx doctor`` and diagnostics."""
     probe = probe_node()
-    pkg_path = oar_package_manifest_path()
-    oar_version: str | None = None
-    if pkg_path.is_file():
-        try:
-            oar_version = str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "") or None
-        except (OSError, json.JSONDecodeError):
-            oar_version = None
+    return oar_runtime_readiness(node_ready=probe.ready, node_status=probe.status, version=probe.version)
+
+
+def oar_runtime_readiness(*, node_ready: bool, node_status: str, version: str | None) -> dict[str, object]:
+    """Use the caller's Node observation so doctor only probes the runtime once."""
+    oar_version, dependency_error = _oar_dependency()
     legacy_error = legacy_execution_engine_env_error()
-    ready = probe.ready and oar_version is not None and legacy_error is None
+    ready = node_ready and dependency_error is None and legacy_error is None
     result: dict[str, object] = {
         "schema_version": "loopx_oar_readiness_v0",
         "ready": ready,
         "engine_selected": True,
-        "node_status": probe.status,
-        "detected_node_version": probe.version,
+        "node_status": node_status,
+        "detected_node_version": version,
         "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
@@ -1956,6 +1756,8 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
             "windows_job_object" if os.name == "nt" else "posix_process_group"
         ),
     }
+    if dependency_error is not None:
+        result["oar_dependency_error"] = dependency_error
     if legacy_error is not None:
         result["legacy_engine_error"] = legacy_error
     return result

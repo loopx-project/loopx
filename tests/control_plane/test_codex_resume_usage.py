@@ -82,6 +82,7 @@ def indexed_rollout(tmp_path, monkeypatch):
     None, "other_prompt", "extra_turn", "missing_response", "foreign_request",
     "conflicting_duplicate", "wrong_model", "partial_record", "replaced_file", "rewritten_prefix",
     "different_terminal", "old_turn_counter",
+    "completed_alias", "early_completion", "foreign_completion", "failed_completion", "aborted",
 ])
 def test_only_the_bound_appended_attempt_supplies_resumed_usage(tmp_path, indexed_rollout, changed):
     capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
@@ -89,7 +90,17 @@ def test_only_the_bound_appended_attempt_supplies_resumed_usage(tmp_path, indexe
     rows = _attempt()
     terminal = {"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112}
     expected_prompt = PROMPT
-    if changed == "other_prompt":
+    if changed == "completed_alias":
+        rows[-1]["payload"]["type"] = "task_completed"
+    elif changed == "early_completion":
+        rows.insert(4, _event("task_completed", turn_id=TURN, root_turn_id=TURN))
+    elif changed == "foreign_completion":
+        rows[-1] = _event("task_completed", turn_id=TURN, root_turn_id="other")
+    elif changed == "failed_completion":
+        rows[-1] = _event("task_completed", turn_id=TURN, root_turn_id=TURN, error="failed")
+    elif changed == "aborted":
+        rows[-1]["payload"]["type"] = "turn_aborted"
+    elif changed == "other_prompt":
         expected_prompt = "A different admitted work packet."
     elif changed == "extra_turn":
         rows.extend([_event("task_started", turn_id="later", root_turn_id="later"),
@@ -117,7 +128,7 @@ def test_only_the_bound_appended_attempt_supplies_resumed_usage(tmp_path, indexe
         stream.write(records[:-1] if changed == "partial_record" else records)
     observed = capture.read_attempt(expected_prompt, terminal, model="fixture-model")
     assert observed == ({"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
-                        if changed is None else None)
+                        if changed in (None, "completed_alias") else None)
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
@@ -159,7 +170,7 @@ def test_app_send_reconciles_lazily_created_first_rollout(
 ):
     from contextlib import contextmanager, nullcontext
 
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
     from loopx.extensions import process_runtime
     from tests.test_chat_agent import _FakeAppServerProcess, _stub_app_server_process
 

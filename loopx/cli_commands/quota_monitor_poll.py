@@ -2,27 +2,63 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
+import importlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..control_plane.agents.agent_scope_frontier import AgentScopeFrontierAction
-from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired
-from ..control_plane.capability_hooks import InteractionProjectionHookRegistration, TurnStartContextProjector
-from ..control_plane.goals.goal_vision_wait import exact_blocked_successor_wait_state
-from ..control_plane.quota.effective_action import EffectiveAction
-from ..control_plane.quota.error_codes import HeartbeatReceiptIdentityConflictError
-from ..control_plane.quota.heartbeat_receipt import (
-    find_heartbeat_receipt,
-    heartbeat_receipt_settlement_todo_id,
-)
-from ..control_plane.scheduler.arbitration import monitor_quiet_stall_observation_required
-from ..control_plane.scheduler.execution_context import (
-    SchedulerExecutionContextResolution,
-)
-
 if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import TurnStartContextProjector
+    from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired
+    from ..control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
     from .quota_action_selection import RequestedQuotaActionSelection
-    from .quota_context import QuotaCommandContext
+    from .quota_context import LiveAdmissionInputs, QuotaCommandContext
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "AgentScopeFrontierAction": ("..control_plane.agents.agent_scope_frontier", "AgentScopeFrontierAction"),
+    "CanonicalAuthorityRequired": ("..control_plane.coordination.local_authority", "CanonicalAuthorityRequired"),
+    "TurnStartContextProjector": ("..control_plane.capability_hooks", "TurnStartContextProjector"),
+    "exact_blocked_successor_wait_state": (
+        "..control_plane.goals.goal_vision_wait",
+        "exact_blocked_successor_wait_state",
+    ),
+    "EffectiveAction": ("..control_plane.quota.effective_action", "EffectiveAction"),
+    "HeartbeatReceiptIdentityConflictError": (
+        "..control_plane.quota.error_codes",
+        "HeartbeatReceiptIdentityConflictError",
+    ),
+    "find_heartbeat_receipt": ("..control_plane.quota.heartbeat_receipt", "find_heartbeat_receipt"),
+    "heartbeat_receipt_settlement_todo_id": (
+        "..control_plane.quota.heartbeat_receipt",
+        "heartbeat_receipt_settlement_todo_id",
+    ),
+    "monitor_quiet_stall_observation_required": (
+        "..control_plane.scheduler.arbitration",
+        "monitor_quiet_stall_observation_required",
+    ),
+    "SchedulerExecutionContextResolution": (
+        "..control_plane.scheduler.execution_context",
+        "SchedulerExecutionContextResolution",
+    ),
+}
+
+
+def _resolve(name: str) -> object:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> object:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _receipt_bound_monitor_todo_id(
@@ -34,7 +70,7 @@ def _receipt_bound_monitor_todo_id(
 ) -> str | None:
     if not turn_instance_id:
         return None
-    receipt = find_heartbeat_receipt(
+    receipt = _resolve("find_heartbeat_receipt")(
         runtime_root,
         goal_id=args.goal_id,
         agent_id=args.agent_id,
@@ -42,13 +78,13 @@ def _receipt_bound_monitor_todo_id(
         goal_ref=goal_ref,
     )
     if receipt is None:
-        raise HeartbeatReceiptIdentityConflictError(
+        raise _resolve("HeartbeatReceiptIdentityConflictError")(
             "turn-scoped monitor-poll requires a committed heartbeat receipt; "
             "run quota should-run with the same --turn-instance-id first"
         )
-    todo_id = heartbeat_receipt_settlement_todo_id(receipt)
+    todo_id = _resolve("heartbeat_receipt_settlement_todo_id")(receipt)
     if todo_id is None:
-        raise HeartbeatReceiptIdentityConflictError(
+        raise _resolve("HeartbeatReceiptIdentityConflictError")(
             "turn-scoped monitor-poll requires a heartbeat receipt bound to a Todo"
         )
     return todo_id
@@ -65,7 +101,7 @@ def record_quota_monitor_poll_for_cli(
         Mapping[str, object] | SchedulerExecutionContextResolution | None
     ),
     operator_inbox_urgency_projector: Callable[..., dict[str, object]],
-    status_reloader: Callable[[], dict[str, object]],
+    status_reloader: Callable[[], dict[str, object]] | None,
     monitor_poll_recorder: Callable[..., dict[str, object]],
     goal_ref: Mapping[str, object] | None = None,
     original_receipt_only: bool = False,
@@ -180,7 +216,7 @@ def record_automatic_heartbeat_stall(
     registry_path: Path,
     runtime_root_arg: str | None,
     context: QuotaCommandContext,
-    interaction_projection_hooks: tuple[InteractionProjectionHookRegistration, ...],
+    admission_inputs: LiveAdmissionInputs,
     turn_start_hook_dispatch: Mapping[str, object] | None,
     action_selection: RequestedQuotaActionSelection,
     cache_metadata: object,
@@ -205,12 +241,12 @@ def record_automatic_heartbeat_stall(
         goal_ref=goal_ref,
     )
     action = payload.get("effective_action")
-    automatic_wait = action == EffectiveAction.MONITOR_QUIET_SKIP.value or (
-        action == AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value
-        and bool(exact_blocked_successor_wait_state(payload))
+    automatic_wait = action == _resolve("EffectiveAction").MONITOR_QUIET_SKIP.value or (
+        action == _resolve("AgentScopeFrontierAction").AGENT_SCOPE_WAIT.value
+        and bool(_resolve("exact_blocked_successor_wait_state")(payload))
     )
     if existing_stall is None and (
-        not automatic_wait or not monitor_quiet_stall_observation_required(payload)
+        not automatic_wait or not _resolve("monitor_quiet_stall_observation_required")(payload)
     ):
         workspace_stall = payload.get("workspace_guard_stall")
         observed_stall = (
@@ -224,11 +260,6 @@ def record_automatic_heartbeat_stall(
             cache_metadata,
             observed_stall or "not_applicable",
         )
-    from ..capabilities.explore.composition_frontier import (
-        project_live_explore_composition_frontier,
-    )
-    from ..capabilities.progress_review.context import external_progress_review_context
-
     poll = monitor_poll_recorder(
         status_payload,
         goal_id=args.goal_id,
@@ -241,7 +272,7 @@ def record_automatic_heartbeat_stall(
         goal_ref=goal_ref,
         scheduler_execution_context=context.scheduler_context,
         operator_inbox_urgency_projector=context.operator_inbox_urgency_projector,
-        bounded_research_frontier_projector=project_live_explore_composition_frontier,
+        bounded_research_frontier_projector=admission_inputs["bounded_research_frontier_projector"],
     )
     if not poll.get("ok"):
         raise RuntimeError(
@@ -258,19 +289,14 @@ def record_automatic_heartbeat_stall(
     )
     rebuilt = decision_builder(
         reloaded,
-        goal_id=args.goal_id,
-        agent_id=args.agent_id,
         available_capabilities=args.available_capabilities,
         include_scheduler_detail="scheduler" in context.detail_sections,
         include_agent_todo_detail="agent-todos" in context.detail_sections,
         codex_app_current_rrule=args.app_automation_current_rrule,
-        registry_path=registry_path,
-        runtime_root=context.runtime_root,
         host_observation_resolver=host_observation_resolver,
         scheduler_execution_context=context.scheduler_context,
         operator_inbox_urgency_projector=context.operator_inbox_urgency_projector,
-        bounded_research_frontier_projector=project_live_explore_composition_frontier,
-        progress_review_context_reader=external_progress_review_context,
+        **admission_inputs,
         receipt_bound_todo_id=action_selection.receipt_bound_todo_id,
         receipt_bound_replan_obligation_id=(
             action_selection.receipt_bound_replan_obligation_id
@@ -279,7 +305,6 @@ def record_automatic_heartbeat_stall(
             action_selection.retained_todo_id_for_decision
         ),
         turn_instance_id=turn_id,
-        interaction_projection_hooks=interaction_projection_hooks,
         turn_start_hook_dispatch=turn_start_hook_dispatch,
         turn_context_projector=turn_context_projector,
         goal_ref=goal_ref,

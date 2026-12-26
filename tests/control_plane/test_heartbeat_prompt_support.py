@@ -22,7 +22,6 @@ from loopx.control_plane.heartbeat.budget import (
     prompt_budget_text,
 )
 from loopx.control_plane.heartbeat.host import (
-    uses_ark_managed_agent_goal_host,
     uses_native_goal_host_loop,
 )
 from loopx.control_plane.heartbeat.rules import SCOPE_BOUNDED_WORK_RULE
@@ -231,13 +230,6 @@ def test_host_detection_prefers_runtime_profile() -> None:
         )
         is False
     )
-    assert (
-        uses_ark_managed_agent_goal_host(
-            runtime_profile="ark_managed_agent_goal",
-            scheduler_execution_context=None,
-        )
-        is True
-    )
 
 
 def test_visible_goal_capability_projection_filters_control_vocabulary() -> None:
@@ -361,6 +353,25 @@ def test_thin_body_only_separates_present_policy_sections(memory_enabled: bool) 
     assert len(sections) == (3 if memory_enabled else 2)
     if memory_enabled:
         assert "--reward-memory-reflection-json" in sections[1]
+
+
+@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
+def test_visible_chat_reply_exception_survives_quiet_output_guidance(mode: str) -> None:
+    payload = build_heartbeat_prompt(
+        goal_id="quiet-reply-fixture",
+        agent_id="worker-a",
+        runtime_profile="codex_app_heartbeat",
+        **{mode: True},
+    )
+    body = payload["task_body"]
+    assert "DONT_NOTIFY: no chat text" in body
+    assert "silent completion" in body
+    assert "required host quiet result in full" in body
+    assert "never bare DONT_NOTIFY as chat" in body
+    assert "1-3 concise progress lines" in body
+    assert "1 idle line" in body
+    assert "Under `DONT_NOTIFY`, stay quiet after the work." not in body
+    assert "otherwise stay quiet" not in body
 
 
 def test_brief_diagnostics_keep_only_the_selected_prompt_command() -> None:

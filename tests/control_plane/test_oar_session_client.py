@@ -255,6 +255,57 @@ def test_managed_open_socket_owns_only_its_workbench_session(
         observer.close_transport()
 
 
+@pytest.mark.parametrize("delivered", [False, True])
+def test_retiring_session_reconciles_a_lost_close(tmp_path: Path, monkeypatch, delivered: bool) -> None:
+    client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
+    exchange = client._exchange
+    calls = []
+
+    def interrupted(method, params, **kwargs):
+        if method in ("oar.close_session", "oar.session_telemetry"):
+            assert kwargs["existing_host_only"] and params["session_key"] == key
+            calls.append(method)
+            if len(calls) == 1:
+                if delivered:
+                    exchange(method, params, **kwargs)
+                raise ConnectionResetError("lost transport")
+        return exchange(method, params, **kwargs)
+
+    try:
+        options = {"runtimeId": "scripted", "cwd": str(tmp_path)}
+        key = str(client.open_session(options)["session_key"])
+        receiver = client.open_session(options)["session_key"]
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "_exchange", interrupted)
+            if delivered:
+                with pytest.raises(ConnectionResetError):
+                    client.close_session(key, existing_host_only=True)
+            else:
+                assert client.close_session(key, existing_host_only=True)["closed"] is True
+        assert calls == ["oar.close_session", "oar.session_telemetry"] + ([] if delivered else ["oar.close_session"])
+        assert [row["session_key"] for row in client.list_sessions()["sessions"]] == [receiver]
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+@pytest.mark.parametrize("key, state", [("other", "idle"), ("original", "running")])
+def test_retiring_session_requires_the_same_idle_handle(monkeypatch, key, state) -> None:
+    client = OarSessionClient()
+    calls = []
+
+    def exchange(method, params, **kwargs):
+        calls.append(method)
+        if method == "oar.close_session":
+            raise ConnectionResetError("lost transport")
+        return {"session_key": key, "status": {"kind": state}}
+
+    monkeypatch.setattr(client, "_exchange", exchange)
+    with pytest.raises(ConnectionResetError):
+        client.close_session("original", existing_host_only=True)
+    assert calls == ["oar.close_session", "oar.session_telemetry"]
+
+
 def test_status_only_never_restarts_a_lost_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime_dir = tmp_path / "oar"
     client = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)
@@ -334,8 +385,35 @@ def test_collect_oar_runtime_readiness_reports_node_and_package() -> None:
     assert snap["schema_version"] == "loopx_oar_readiness_v0"
     assert snap["minimum_node_version"] == "24.21.0"
     assert snap["oar_package_installed"] is True
-    assert snap["oar_version"] == "0.144.0"
+    assert snap["oar_version"] == "0.145.0"
     assert snap["ready"] is True
+
+
+def test_source_oar_pin_checked_before_daemon_launch_or_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.doctor import _oar_runtime_doctor_check, _oar_runtime_from_effect_readiness
+
+    monkeypatch.setattr(oar_client, "_repo_root", lambda: tmp_path)
+    (tmp_path / "package.json").write_text('{"dependencies":{"@botiverse/oar":"2.0.0"}}')
+    installed = oar_client.oar_package_manifest_path()
+    installed.parent.mkdir(parents=True)
+    installed.write_text('{"version":"1.0.0"}')
+    snapshot = collect_oar_runtime_readiness()
+    assert snapshot["oar_package_installed"] and not snapshot["ready"]
+    effect = _oar_runtime_from_effect_readiness({"status": "ready"})
+    assert not effect["ready"]
+    assert "npm ci" in _oar_runtime_doctor_check(effect, {})["detail"]
+    client = OarSessionClient(runtime_dir=tmp_path / "isolated")
+    with pytest.raises(OarHostError, match="npm ci"):
+        client.open_session({"runtimeId": "codex", "cwd": str(tmp_path)})
+    assert not (tmp_path / "isolated").exists()
+    installed.write_text('{"version":"2.0.0"}')
+    assert collect_oar_runtime_readiness()["ready"]
+    wheel = oar_client._server_entrypoint().parent / installed.relative_to(tmp_path)
+    wheel.parent.mkdir(parents=True)
+    wheel.write_text('{"version":"3.0.0"}')
+    installed.write_text('{"version":"1.0.0"}')
+    bundled = collect_oar_runtime_readiness()
+    assert bundled["ready"] and bundled["oar_version"] == "3.0.0"
 
 
 def test_acp_command_promotion_detects_oar_native_runtimes() -> None:
@@ -364,6 +442,8 @@ def test_build_oar_codex_session_params_enforces_sandbox_and_write_dir(tmp_path:
     assert params["permissionMode"] == "workspace_write"
     assert params["writeDirectory"] == str(tmp_path / "src")
     assert params["resume"] == "thread-abc"
+    if os.name == "posix":
+        assert 'shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio"' in params["launchArgs"]
     assert params["outputSchema"] == {"type": "object"}
     assert params["mcpServers"][0]["name"] == "loopx_delegation"
     assert params["mcpServers"][0]["env"] == {"LOOPX_TURN_KEY": "sha256:abc"}

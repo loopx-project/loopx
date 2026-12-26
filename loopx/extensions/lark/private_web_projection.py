@@ -17,7 +17,8 @@ from ...capabilities.native_chat.file_discovery import (
     file_change_fingerprint,
     iter_directory_entries,
 )
-from ...chat_store import CHAT_MESSAGE_SCHEMA_VERSION, ChatSessionStore, TERMINAL_TURN_STATES, _atomic_write_json
+from ...chat.attachments import CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_MAX_MB, CHAT_IMAGE_MAX_TOTAL_MB
+from ...chat.store import CHAT_MESSAGE_SCHEMA_VERSION, ChatSessionStore, TERMINAL_TURN_STATES, _atomic_write_json
 from ...file_lock import exclusive_file_lock, try_exclusive_file_lock
 from ...presentation.markdown import markdown_scalar
 from ...presentation.renderers.conversation_status_markdown import render_conversation_status
@@ -567,7 +568,7 @@ def _status_text(snapshot: dict[str, Any], *, help_requested: bool) -> str:
                  f"\n执行器：{markdown_scalar(snapshot['executor_endpoint_id'])}"
                  f"\n观察时间：{markdown_scalar(snapshot['observed_at'])}"
                  "\n工作区、执行器与解绑：本机 Chat → 设置 → Lark。变更或解绑会重新核验授权；已受理工作不会迁移到新会话。"
-                 "\n可直接发送图片或图文消息（PNG/JPEG/GIF/WebP，最多 4 张，单张 5 MB、合计 12 MB）。文件与音视频暂不支持；选择原宿主 Agent 后仅支持文字。")
+                 f"\n可直接发送图片或图文消息（PNG/JPEG/GIF/WebP，最多 {CHAT_IMAGE_MAX_COUNT} 张，单张 {CHAT_IMAGE_MAX_MB} MB、合计 {CHAT_IMAGE_MAX_TOTAL_MB} MB）。文件与音视频暂不支持；选择原宿主 Agent 后仅支持文字。")
         if steward:
             text += "\n新委托：/delegate --tokens N 具体目标；读完预览后从原私聊发送完整 /confirm。/cancel 取消预览；/stop-commission 和 /resume-commission 使用原回执中的完整命令。"
     return text

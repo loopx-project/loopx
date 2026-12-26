@@ -985,7 +985,7 @@ class ChatLoopXMode:
                         or not isinstance(arguments["document"], dict)):
                     raise ValueError("prepare_check requires only a stable operation_id and document")
                 from ..control_plane.goals.acceptance_actions import prepare_acceptance_check
-                from ..chat_action_store import ActionConflictError
+                from ..control_plane.collaboration.action_store import ActionConflictError
 
                 try:
                     result = prepare_acceptance_check(
@@ -1185,9 +1185,9 @@ def pump_delegation_wakes(
     limit: int = 20,
 ) -> list[dict[str, Any]]:
     """One restart-safe tick; returns the receipts it changed."""
-    # Imported here: chat_runtime imports this module, and collaboration_mcp
+    # Imported here: chat.runtime imports this module, and collaboration_mcp
     # is already a lazy dependency of LoopXMode.
-    from ..chat_runtime import ChatTurnAcceptanceUnavailableError
+    from .runtime import ChatTurnAcceptanceUnavailableError
     from ..collaboration_mcp import execution_row_path, record_wake, wake_receipt
     from ..control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError
 
@@ -1257,11 +1257,23 @@ class DelegationWakeService:
         self.goal_context = goal_context
         self.interval = interval
         self.stop = threading.Event()
+        self._wake_cond = threading.Condition()
+        self._wake_requested = False
         self.thread = threading.Thread(
             target=self.run, daemon=True, name="loopx-delegation-wakes"
         )
 
+    def notify(self) -> None:
+        """Request one immediate pump tick without bypassing admission or failure deadlines."""
+        with self._wake_cond:
+            self._wake_requested = True
+            self._wake_cond.notify_all()
+
     def start(self) -> DelegationWakeService:
+        try:
+            setattr(self.controller, "_steward_monitor_pump_notify", self.notify)
+        except (AttributeError, TypeError):
+            pass
         self.thread.start()
         return self
 
@@ -1280,8 +1292,18 @@ class DelegationWakeService:
                 pump_steward_monitors(self.controller, cancelled=self.stop.is_set)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 _LOG.warning("Native steward monitor unavailable; original work retained")
-            self.stop.wait(self.interval)
+            with self._wake_cond:
+                if not self.stop.is_set() and not self._wake_requested:
+                    self._wake_cond.wait(self.interval)
+                self._wake_requested = False
 
     def close(self) -> None:
-        self.stop.set()
+        if getattr(self.controller, "_steward_monitor_pump_notify", None) == self.notify:
+            try:
+                setattr(self.controller, "_steward_monitor_pump_notify", None)
+            except (AttributeError, TypeError):
+                pass
+        with self._wake_cond:
+            self.stop.set()
+            self._wake_cond.notify_all()
         self.thread.join(timeout=3)

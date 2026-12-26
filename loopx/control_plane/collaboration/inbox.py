@@ -74,7 +74,7 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None, protect_rec
     # Full source pages may exceed the ordinary wire even when every record is legal.
     snapshot = request["operation"] in {"pending", "turn_start", "receiver_read", "returns"}
     snapshot = snapshot or len(request.get("rows", [])) > 1 or any(
-        request.get(option) is True for option in ("include_agenda", "return_statuses_only")
+        request.get(option) is True for option in ("include_agenda", "include_return_statuses", "return_statuses_only")
     )
     try:
         result = effect_runtime_result("collaboration.inbox.read", facts, large_local_snapshot=snapshot)
@@ -378,17 +378,12 @@ def _pending_result(root, snapshot, scope, operation_cursor):
 
 
 
-def _pending_receipt_states(runtime_root, rows):
-    return read_inbox_transaction(runtime_root, {
-        "operation": "receipt_states", "rows": rows,
-    })["items"]
-
-
-def controlled_request_readback(root: Path, row: dict[str, Any]) -> dict[str, Any] | None:
-    """Reuse the actual inbox/result owners for every current request surface."""
-    if "request_control" not in row:
-        return None
-    return _pending_receipt_states(root, [row])[0]
+def request_receipt_snapshot(root: Path, row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read the validated result chain and delivery statuses for the same result keys."""
+    snapshot = read_inbox_transaction(root, {
+        "operation": "receipt_states", "rows": [row], "include_return_statuses": True,
+    })
+    return snapshot["items"][0], snapshot["return_items"][0]
 
 
 @effect_runtime_request_scope()
@@ -508,7 +503,17 @@ def _entry(root: Path, goal_id: str | None, agent_id: str | None, request_id: st
     target = {"recipient": recipient} if recipient is not None else _target(goal_id, agent_id, scope)
     identity = {"recipient": recipient} if recipient is not None else _record_identity(goal_id, agent_id, scope)
     read = _read if include_peer else _read_file
-    row = read(_root(root) / "entries" / _hash(target) / (request_id + ".json"))
+    path = _root(root) / "entries" / _hash(target) / (request_id + ".json")
+    try:
+        row = read(path)
+    except FileNotFoundError as exc:
+        if exc.filename != str(path):
+            raise
+        # Missing and differently addressed requests are indistinguishable here.
+        raise FileNotFoundError(
+            "Request unavailable here. Check your inbox for the request ID. "
+            "A task handoff does not transfer the original request."
+        ) from None
     if any(
         row.get(k) != v
         for k, v in {**identity, "request_id": request_id}.items()
@@ -599,6 +604,37 @@ def return_witness_directory(root: Path) -> str:
         raise ValueError("return witness directory must be outside the runtime backup")
     return str(resolved)
 
+def _output_basis(root, scope, row, selection):
+    """Read only the linked task and verifier observations under the request lock."""
+    from .goal_instance_scope import registered_request_root
+
+    if scope is None or row.get("source_kind") != "peer" or "recipient" in row:
+        raise ValueError("checked output requires a registered local peer request")
+    registered_request_root(scope.registry_path, root)
+    links, error = _receipt(root, "links", row)
+    todo_id = selection["todo_id"]
+    if error or todo_id not in links.get("todo_ids", []):
+        raise ValueError("checked output requires an existing request link to this Todo")
+    return checked_output_basis(root, scope.registry_path, scope.goal_id, todo_id, agent_id=row["agent_id"])
+
+
+def checked_output_basis(root, registry_path, goal_id, todo_id, *, agent_id=None):
+    """Pass the same completion and oracle observations to publication and Task history."""
+    from ..goals.acceptance import inspect_goal_acceptance
+
+    basis = inspect_goal_acceptance(registry_path=registry_path, goal_id=goal_id,
+        runtime_root=str(root), agent_id=agent_id, todo_id=todo_id)
+    todo = basis.get("todo") or {}
+    contract = basis["goal_acceptance_contract"]
+    return {
+        "todo": {k: todo.get(k) for k in ("todo_id", "status", "done", "claimed_by",
+                                          "last_actor_agent_id", "completion_result")},
+        "criterion_ids": (basis.get("completion_requirements") or {}).get("criterion_ids"),
+        "goal_acceptance_contract": {k: contract.get(k) for k in (
+            "status", "digest", "revision", "criteria", "verification")},
+    }
+
+
 @effect_runtime_request_scope()
 def record_result(
     root,
@@ -612,6 +648,9 @@ def record_result(
     attachments: list[dict[str, Any]] | None = None,
     request_revision: int | None = None,
     remaining_work: dict[str, str] | None = None,
+    expected_previous_result_key: str | None = None,
+    include_replay: bool = False,
+    checked_output: dict[str, str] | None = None,
 ):
     """Persist a receiver conclusion; the transport adapter validates its audience."""
     request_id = row["request_id"]
@@ -651,7 +690,12 @@ def record_result(
                 "decision": decision.get("decision"), "update_id": update_id,
                 "request_revision": request_revision, "legacy_assessment": decision or None,
                 "attachments": attachments,
+                **({"checked_output": checked_output,
+                    "output_basis": _output_basis(root, scope, row, checked_output)}
+                   if checked_output is not None else {}),
                 "remaining_work": remaining_work,
+                **({"expected_previous_result_key": expected_previous_result_key}
+                   if expected_previous_result_key is not None else {}),
                 "results": observations,
             })
         except EffectRuntimeRejected as exc:
@@ -674,6 +718,7 @@ def record_result(
                 _write(path, result)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
+        **({"replay": plan["replay"]} if include_replay else {}),
         **({"result_key": plan["result_key"]} if update_id is not None or "request_revision" in plan else {}),
         **({key: plan[key] for key in ("request_revision", "current_request_revision")} if "request_revision" in plan else {}),
     }
@@ -712,6 +757,7 @@ def inspect_result_identity(reply, row, path, *, include_peer=True,
             "request": row, "phase": reply.get("phase"), "text": reply.get("text"),
             "decision": reply.get("decision"), "update_id": reply.get("update_id"),
             "attachments": reply.get("attachments"),
+            "checked_output": reply.get("checked_output"),
             "remaining_work": reply.get("remaining_work"),
             "request_revision": reply.get("request_revision"), "legacy_assessment": legacy.get("value"),
             "results": observations,
@@ -734,7 +780,7 @@ def _result_observation(key, value):
         "key": key,
         "value": {field: value[field] for field in (
             "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
-            "decision", "result_key", "previous_result_key", "update_id", "attachments",
+            "decision", "result_key", "previous_result_key", "update_id", "attachments", "checked_output",
             "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id",
         ) if field in value},
         "text_chars": len(text),

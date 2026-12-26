@@ -21,7 +21,52 @@ export type Account = {
 export type ApiRole = "disabled" | "fallback" | "primary";
 export type Policy = { enabled: boolean; slots: string[]; cooldown_seconds: number;
   restart_clients?: boolean; force_quit_clients?: boolean; api_fallback?: boolean;
-  steward_api_role?: ApiRole };
+  steward_api_role?: ApiRole; managed_subscription_failover?: boolean };
+
+function remainingFirst(allowed: string[], active: string, accounts: Account[]) {
+  const index = allowed.indexOf(active);
+  const order = index >= 0 ? [...allowed.slice(index + 1), ...allowed.slice(0, index + 1)] : [...allowed];
+  const candidates = order.flatMap(slot => {
+    const candidate = accounts.find(a => a.slot === slot && a.availability === "available");
+    const used = [candidate?.primary_used, candidate?.secondary_used].filter(number);
+    return slot !== active && candidate && used.length
+      ? [{ slot, remaining: 100 - Math.max(...used) }] : [];
+  });
+  // The most constrained reported window limits subscription work. Stable sort
+  // retains the configured ring for ties; missing observations never rank.
+  return candidates.sort((a, b) => b.remaining - a.remaining)[0]?.slot;
+}
+
+/** New conversations require the requested slot. Only a saved preference
+ * may use the owner's explicitly enabled subscription-only fallback. */
+export function conversationSubscriptions({native, now, preferred}: {
+  native: Record<string, any>; now: number; preferred?: string;
+}): {slots: string[]; fallback?: string} {
+  const slots: unknown = native?.policy?.slots;
+  if (native?.policy?.enabled !== true || native.observer?.state !== "healthy"
+      || native.login_matches !== true || native.recovery_required !== false || native.api_active !== false
+      || !Number.isFinite(now) || !Array.isArray(slots)
+      || !Array.isArray(native.slots) || !Array.isArray(native.accounts)) return {slots: []};
+  const fresh = [...new Set(slots)].flatMap((slot): Account[] => {
+    if (typeof slot !== "string" || !/^[a-z][a-z0-9-]{0,23}$/.test(slot) || slot === "openai-api"
+        || !native.slots.includes(slot)) return [];
+    const rows = native.accounts.filter((a: Account) => a?.slot === slot);
+    const row = rows[0];
+    return rows.length === 1 && Number.isFinite(row.observed_at)
+      && row.observed_at <= now && now - row.observed_at <= 120 ? [row] : [];
+  });
+  // The observer describes the desktop login. Resolve conversation capacity
+  // from each approved slot without treating uncertainty as exhaustion.
+  const active = fresh.find(a => a.slot === native.active_slot);
+  if (native.action !== "ready" && !(native.action === "quota_unknown" && active?.availability === "unknown"))
+    return {slots: []};
+  const available = fresh.filter(a => a.availability === "available").map(a => a.slot);
+  const fallback = preferred && native.policy.managed_subscription_failover === true
+    && fresh.some(a => a.slot === preferred && a.availability === "exhausted"
+      && number(a.reset_at) && a.reset_at > now)
+    ? remainingFirst(fresh.map(a => a.slot), preferred, fresh) : undefined;
+  return fallback ? {slots: available, fallback} : {slots: available};
+}
 
 /** Billing priority belongs to the consumer, not the model or credential. */
 export function apiRole(policy: Policy | undefined, consumer: string): ApiRole {
@@ -239,19 +284,9 @@ export function decide(input: {
   }
   const cooldown = input.last_switch_at == null ? 0 : input.last_switch_at + input.policy.cooldown_seconds;
   if (!input.manual_slot && cooldown > input.now) return output("cooldown", null, cooldown);
-  const index = allowed.indexOf(input.active);
-  const order = index >= 0 ? [...allowed.slice(index + 1), ...allowed.slice(0, index + 1)] : [...allowed];
-  const candidates = order.flatMap(slot => {
-    const candidate = accounts.find(a => a.slot === slot && a.availability === "available");
-    const used = [candidate?.primary_used, candidate?.secondary_used].filter(number);
-    return slot !== input.active && candidate && used.length
-      ? [{ slot, remaining: 100 - Math.max(...used) }] : [];
-  });
-  // The most constrained reported window limits subscription work. Stable sort
-  // retains the configured ring for ties; missing observations never rank.
   const target = input.manual_slot
     ? [input.manual_slot].find(slot => slot !== input.active && allowed.includes(slot))
-    : candidates.sort((a, b) => b.remaining - a.remaining)[0]?.slot;
+    : remainingFirst(allowed, input.active, accounts);
   if (target) return output("switch", target);
   if (!input.manual_slot && onApi) {
     if (input.policy.api_fallback !== true) return output("api_disabled_active", null, input.now + 60);

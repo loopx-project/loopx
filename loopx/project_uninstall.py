@@ -1,37 +1,65 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from importlib import import_module
 import os
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .control_plane.coordination.shadow_management import (
-    shadow_maintenance_lock_target,
-)
-from .control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
-from .control_plane.projects.registry_codec import (
-    load_registry,
-    project_registry_transaction,
-)
-from .control_plane.runtime.time import now_local_iso, utc_timestamp
-from .file_lock import exclusive_cross_runtime_file_lock
-from .global_registry import GlobalRegistryReduction, mutate_global_registry
-from .paths import (
-    global_registry_path,
-    resolve_runtime_root,
-    select_default_runtime_root,
-)
-from .registry import read_json, registry_goals
-from .runtime import validate_goal_id_path_segment
+if TYPE_CHECKING:
+    from .global_registry import GlobalRegistryReduction
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "shadow_maintenance_lock_target": (
+        ".control_plane.coordination.shadow_management",
+        "shadow_maintenance_lock_target",
+    ),
+    "CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS": (
+        ".control_plane.effect_runtime",
+        "CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS",
+    ),
+    "load_registry": (".control_plane.projects.registry_codec", "load_registry"),
+    "project_registry_transaction": (
+        ".control_plane.projects.registry_codec",
+        "project_registry_transaction",
+    ),
+    "now_local_iso": (".control_plane.runtime.time", "now_local_iso"),
+    "utc_timestamp": (".control_plane.runtime.time", "utc_timestamp"),
+    "exclusive_cross_runtime_file_lock": (
+        ".file_lock",
+        "exclusive_cross_runtime_file_lock",
+    ),
+    "GlobalRegistryReduction": (".global_registry", "GlobalRegistryReduction"),
+    "mutate_global_registry": (".global_registry", "mutate_global_registry"),
+    "global_registry_path": (".paths", "global_registry_path"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "select_default_runtime_root": (".paths", "select_default_runtime_root"),
+    "read_json": (".registry", "read_json"),
+    "registry_goals": (".registry", "registry_goals"),
+    "validate_goal_id_path_segment": (".runtime", "validate_goal_id_path_segment"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _now_local() -> str:
-    return now_local_iso()
+    return _resolve("now_local_iso")()
 
 
 def _timestamp() -> str:
-    return utc_timestamp()
+    return _resolve("utc_timestamp")()
 
 
 def _copy_backup(path: Path, *, label: str, dry_run: bool) -> str | None:
@@ -235,9 +263,10 @@ def _selected_goals(
     *,
     requested_goal_ids: list[str] | None,
 ) -> list[dict[str, Any]]:
-    goals = registry_goals(registry)
+    goals = _resolve("registry_goals")(registry)
     if not requested_goal_ids:
         return goals
+    validate_goal_id_path_segment = _resolve("validate_goal_id_path_segment")
     requested = {
         validate_goal_id_path_segment(goal_id) for goal_id in requested_goal_ids
     }
@@ -254,7 +283,7 @@ def _remove_local_goals(
     target_goal_ids: set[str],
 ) -> tuple[dict[str, Any], int, int]:
     goals = registry.get("goals")
-    before = len(registry_goals(registry))
+    before = len(_resolve("registry_goals")(registry))
     if not isinstance(goals, list):
         payload = dict(registry)
         payload["goals"] = []
@@ -278,7 +307,7 @@ def _remove_global_goals(
     target_goal_ids: set[str],
 ) -> tuple[dict[str, Any], list[str], list[str], int, int]:
     goals = global_registry.get("goals")
-    before = len(registry_goals(global_registry))
+    before = len(_resolve("registry_goals")(global_registry))
     if not isinstance(goals, list):
         payload = dict(global_registry)
         payload["goals"] = []
@@ -322,7 +351,7 @@ def _uninstall_global_registry_reduction(
     )
     if not removed:
         payload = current
-    return GlobalRegistryReduction(
+    return _resolve("GlobalRegistryReduction")(
         payload=payload,
         receipt={
             "removed": removed,
@@ -347,9 +376,13 @@ def uninstall_project(
     if not registry_path.exists():
         raise FileNotFoundError(f"project registry does not exist: {registry_path}")
     registry_path = registry_path.resolve()
-    project_registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(project_registry, runtime_root_override)
-    global_path = global_registry_path(runtime_root)
+    project_registry = _resolve("load_registry")(registry_path)
+    runtime_root = _resolve("resolve_runtime_root")(
+        project_registry,
+        runtime_root_override,
+        registry_path=registry_path,
+    )
+    global_path = _resolve("global_registry_path")(runtime_root)
     if global_path.exists() and registry_path == global_path.resolve():
         raise ValueError(
             "uninstall-project refused to operate on the global registry; "
@@ -367,10 +400,10 @@ def uninstall_project(
         project_registry,
         target_goal_ids=target_goal_ids,
     )
-    retained_goals = registry_goals(new_project_registry)
+    retained_goals = _resolve("registry_goals")(new_project_registry)
 
     global_preview = _uninstall_global_registry_reduction(
-        read_json(global_path) if global_path.exists() else {},
+        _resolve("read_json")(global_path) if global_path.exists() else {},
         source_registry=registry_path,
         target_goal_ids=target_goal_ids,
     )
@@ -429,6 +462,11 @@ def uninstall_project(
     if execute:
         canonical_runtime_root = global_path.expanduser().resolve().parent
         with ExitStack() as stack:
+            exclusive_cross_runtime_file_lock = _resolve(
+                "exclusive_cross_runtime_file_lock"
+            )
+            shadow_maintenance_lock_target = _resolve("shadow_maintenance_lock_target")
+            authority_timeout = _resolve("CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS")
             for goal_id in sorted(target_goal_ids):
                 stack.enter_context(
                     exclusive_cross_runtime_file_lock(
@@ -437,7 +475,7 @@ def uninstall_project(
                             goal_id,
                         ),
                         operation="project_uninstall_canonical",
-                        timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+                        timeout_seconds=authority_timeout,
                     )
                 )
             if archive_state:
@@ -457,7 +495,7 @@ def uninstall_project(
                 label="project-uninstall-backup",
                 dry_run=False,
             )
-            with project_registry_transaction(
+            with _resolve("project_registry_transaction")(
                 registry_path,
                 operation="project_uninstall_local_registry",
             ) as transaction:
@@ -469,7 +507,7 @@ def uninstall_project(
                     removed_local_registry_file = transaction.remove()
                 else:
                     wrote_local_registry = transaction.commit(locked_registry)
-            global_mutation = mutate_global_registry(
+            global_mutation = _resolve("mutate_global_registry")(
                 global_path,
                 "project_uninstall_global_registry",
                 lambda current: _uninstall_global_registry_reduction(
@@ -492,7 +530,7 @@ def uninstall_project(
         "dry_run": dry_run,
         "execute": execute,
         "registry": str(registry_path),
-        "runtime_root": str(runtime_root or select_default_runtime_root()),
+        "runtime_root": str(runtime_root or _resolve("select_default_runtime_root")()),
         "global_registry": str(global_path),
         "goal_ids": sorted(target_goal_ids),
         "local_registry_goal_count_before": local_before,

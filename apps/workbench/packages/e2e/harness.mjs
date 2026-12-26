@@ -11,6 +11,7 @@ import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { browserTestBlocker } from '../../scripts/browser-preflight.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const repoRoot = join(here, '..');
@@ -245,6 +246,8 @@ export function launchBrowser() {
     '/usr/bin/google-chrome-stable',
   ];
   return (async () => {
+    const blocker = browserTestBlocker();
+    if (blocker) throw new Error(blocker);
     try {
       return inChinese(await chromium.launch({ headless: true, args: ['--no-sandbox'] }));
     } catch {
@@ -270,6 +273,12 @@ export async function openUi(page, daemon) {
   await page.locator('.sidebar-inner').waitFor({ state: 'attached', timeout: 15_000 });
   // Without a saved token the page opens on the demo workspace; connecting is the way in from there.
   if (await page.locator('.demo-bar').count()) await connect(page, daemon.token);
+}
+
+/** Start conversation tests in Chat even on a fresh profile that defaults to Loops. */
+export async function openConversationUi(page, daemon) {
+  await page.addInitScript(() => localStorage.setItem('calli.sidebar.kindFilter', 'ordinary'));
+  await openUi(page, daemon);
 }
 
 /** Connects the demo page to the hub through the connect dialog, and waits for the demo to go. */

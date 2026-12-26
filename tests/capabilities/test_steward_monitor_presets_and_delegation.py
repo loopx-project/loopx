@@ -24,7 +24,7 @@ from loopx.capabilities.native_chat.steward_monitor_config import (
     authorized_goals_for_steward_presets,
 )
 from loopx.capabilities.native_chat.steward_monitor_signals import collect_signal_monitor
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.todos.mutation_api import update_goal_todo
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -37,6 +37,7 @@ def _fake_signal_controller(tmp_path: Path, registry_path: Path) -> Any:
     return SimpleNamespace(
         coordination_runtime_root=tmp_path,
         registry_path=registry_path,
+        store=SimpleNamespace(load_session=lambda sid: {"session_id": sid, "channel_id": "manager"}),
         project_contexts=SimpleNamespace(
             conversation_bindings=SimpleNamespace(
                 _core=lambda op, payload: effect_runtime_result(op, payload),
@@ -69,7 +70,7 @@ def test_collect_signal_monitor_delegation_filter_lifecycle_and_fail_closed(
         },
     )
     controller = _fake_signal_controller(runtime_root, registry_path)
-    actor = {"goal_id": goal_id, "agent_id": "steward"}
+    actor = {"goal_id": goal_id, "agent_id": "steward", "session_id": "session-1"}
     todo: dict[str, Any] = {
         "todo_id": "todo_delegation_1",
         "target_key": target_key,
@@ -105,7 +106,8 @@ def test_collect_signal_monitor_delegation_filter_lifecycle_and_fail_closed(
         limit: int = 12,
         **_kwargs: Any,
     ) -> dict[str, Any]:
-        del root, reg, channel_id
+        del root, reg
+        assert channel_id == "manager" and _kwargs["source_session_id"] == "session-1"
         assert owner_scope is True
         assert goal_ids == ["alpha-goal"]
         if fail_tracking["raise"]:
@@ -113,21 +115,13 @@ def test_collect_signal_monitor_delegation_filter_lifecycle_and_fail_closed(
         page = current_rows[offset : offset + limit]
         return {
             "observed_at": current_time["value"].isoformat(),
-            "rows": [dict(r) for r in page],
+            "rows": [dict(r, inbox_state=r.get("inbox_state", "delivered")) for r in page],
             "matched": len(current_rows),
             "coverage": {"scan_complete": True, "unreadable": 0},
         }
 
-    def fake_readbacks(_root: Any, _reg: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [{**row, "inbox_state": row.get("inbox_state", "delivered")} for row in rows]
-
     monkeypatch.setattr(steward_monitor_signals, "now_utc", lambda: current_time["value"])
     monkeypatch.setattr("loopx.capabilities.manager_context.tracking.query", fake_query)
-    monkeypatch.setattr(
-        "loopx.capabilities.manager_context.inspection.handoff_receipt_readbacks",
-        fake_readbacks,
-    )
-
     # T+1h: healthy baseline -> no follow-up wakeup, snapshot written with 4 buckets.
     obs1, follow1 = collect_signal_monitor(
         controller,
@@ -406,6 +400,19 @@ def test_http_steward_monitor_standard_presets_toggle_custom_isolation_and_legac
         )
         assert code == 200 and applied["applied"] is True
         assert applied["monitor"]["target_key"] == "steward-portfolio-watch"
+        assert [p["enabled"] for p in applied["presets"]] == [True, False, True]
+        assert read_steward_monitor_scope(
+            runtime.coordination_runtime_root, actor["goal_id"], "steward-delegation-followthrough"
+        ) is None
+        opt_in = {
+            "binding_id": binding["binding_id"],
+            "operation": "enable",
+            "presets": [{"preset_id": "steward-delegation-followthrough", "enabled": True}],
+        }
+        code, preview = request(route, {**opt_in, "execute": False})
+        assert code == 200
+        code, applied = request(route, {**opt_in, "plan_id": preview["plan"]["plan_id"], "execute": True})
+        assert code == 200 and applied["applied"] is True
         assert [p["enabled"] for p in applied["presets"]] == [True, True, True]
         assert [p["cadence_minutes"] for p in applied["presets"]] == [120, 720, 1440]
 

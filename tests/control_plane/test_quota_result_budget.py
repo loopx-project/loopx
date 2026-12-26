@@ -84,6 +84,7 @@ def test_result_capture_rejects_public_or_symlink_root(tmp_path, symlink):
         public.chmod(0o700)
         (tmp_path / "context-delivery").symlink_to(public, target_is_directory=True)
     else:
+        public.chmod(0o755)  # Exercise the public directory even with a private umask.
         public.rename(tmp_path / "context-delivery")
     with pytest.raises(QuotaDecisionTransportError):
         budgeted_settlement_result(original, runtime_root=tmp_path, output_bytes=8192)

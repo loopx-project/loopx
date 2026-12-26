@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { isFastSpeed, type AgentInfo, type Api, type ModelOption } from '../api';
+import { isFastSpeed, type AgentInfo, type Api, type DraftModelPreference, type MemberDefault, type ModelOption } from '../api';
 import { usageSummary, type Usage, type UsageSample } from '../timeline';
+import { usageSampleParts, type UsagePart } from '../loopx/context-usage';
 import { compactTokens, ContextTotals, percentLabel } from './SessionStats';
 import { EFFORT_LABELS, PERMISSION_LABELS, PERMISSION_ORDER, permissionHint } from '../permissions';
-import { AgentMark, ContextRing, IconBolt, IconEffortGauge, IconCompress, IconList, IconChevronRight, IconRefresh, IconCheck, IconChevron, IconFolder, IconHand, IconPlus, IconShield, IconShieldAlert, IconSparkle, IconWorktree } from './icons';
+import { AgentMark, ContextRing, IconBolt, IconEffortGauge, IconCompress, IconList, IconChevronRight, IconRefresh, IconCheck, IconChevron, IconFolder, IconHand, IconPlus, IconSearch, IconShield, IconShieldAlert, IconSparkle, IconWorktree } from './icons';
 import { Popover } from './Popover';
 import { EffortSlider } from './EffortSlider';
 import { AgentQuota } from './AgentQuota';
@@ -86,6 +87,34 @@ export function PermissionPicker({ modes, value, onChange, canAsk, openSignal, q
   );
 }
 
+/** The model and thinking effort for one instance's members: a quiet mark until something is chosen. */
+export function MemberModel({ agent, models, value, permission, part, onNeed, onChange, onPermission }: {
+  agent: AgentInfo; models: ModelOption[]; value: MemberDefault; onNeed: (agent: string, refresh?: boolean) => void; onChange: (value: MemberDefault) => void;
+  /** The level in force, and how to change it; left out where the agent has no levels. */
+  permission?: string; onPermission?: (mode: string) => void;
+  /** One half only, drawn as the composer's own control rather than a quiet line: a member's box sits like the lead's. */
+  part?: 'permission' | 'model';
+}) {
+  useEffect(() => { if (part !== 'permission') onNeed(agent.id); }, [agent.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const efforts = agent.capabilities.effortLevels ?? [];
+  const quiet = part ? undefined : agent.label;
+  return (<>
+    {part !== 'model' && permission && onPermission && <PermissionPicker quietFor={quiet} modes={agent.capabilities.permissionModes} value={permission} canAsk={agent.capabilities.approvals ?? true} onChange={onPermission} />}
+    {part !== 'permission' && <ModelPicker
+      quietFor={quiet}
+      catalog={agent.capabilities.modelCatalog}
+      models={models}
+      model={value.model}
+      efforts={efforts}
+      effort={value.effort}
+      onOpen={() => onNeed(agent.id, true)}
+      // An effort the newly picked model does not take goes back to the default with it.
+      onModel={(model) => onChange({ ...value, model, effort: value.effort && effortsForModel(models, model, efforts).includes(value.effort) ? value.effort : null })}
+      onEffort={(effort) => onChange({ ...value, effort })}
+    />}
+  </>);
+}
+
 interface ModelProps {
   preferenceStatus?: 'loading' | 'ready' | 'error';
   onRetryPreference?: () => void;
@@ -128,6 +157,18 @@ export function resolveModel(models: ModelOption[], id: string | null): ModelOpt
       ?? models.find((m) => m.efforts?.some((e) => `${m.id}-${e}` === id));
   }
   return models.find((m) => m.id === AGENT_DEFAULT) ?? models.find((m) => m.isDefault);
+}
+
+export function fitDraftModelPreference(value: DraftModelPreference, models: ModelOption[], effortLevels: string[], canSpeed: boolean): DraftModelPreference {
+  const resolved = value.model && models.length > 0 ? resolveModel(models, value.model) : undefined;
+  const impliedEffort = value.model && resolved && resolved.id !== value.model ? value.model.slice(resolved.id.length + 1) : null;
+  const model = value.model && models.length > 0 ? (resolved?.id ?? null) : value.model;
+  const levels = effortsForModel(models, model, effortLevels);
+  const rawEffort = value.effort ?? impliedEffort;
+  const effort = rawEffort && (levels.includes(rawEffort) || (models.length === 0 && effortLevels.length === 0)) ? rawEffort : null;
+  const speeds = speedsForModel(models, model);
+  const speed = canSpeed && value.speed && (models.length === 0 || speeds.some((option) => option.id === value.speed)) ? value.speed : null;
+  return { model, effort, speed };
 }
 
 /** What the default currently points at, when the agent says. */
@@ -204,12 +245,12 @@ export function effortsForModel(models: ModelOption[], model: string | null, fal
  * (stored as null), so there is never a second, duplicate default row.
  */
 export function modelRows(models: ModelOption[], now = Date.now()): Array<{ value: string | null; label: string; hint?: string }> {
-  const rest = models.filter((m) => m.id !== AGENT_DEFAULT).map((m) => ({ value: m.id, label: m.label, hint: [hasModelQueue(m) ? modelStatusLabel(m, now) : '', m.description, m.speeds?.some(isFastSpeed) ? t('pickers.canAccelerate') : ''].filter(Boolean).join(' · ') || undefined }));
+  const rest = models.filter((m) => m.id !== AGENT_DEFAULT).map((m) => ({ value: m.id, label: m.label, hint: [hasModelQueue(m) ? modelStatusLabel(m, now) : '', m.description, m.fullName, m.speeds?.some(isFastSpeed) ? t('pickers.canAccelerate') : ''].filter(Boolean).join(' · ') || undefined }));
   const target = defaultTarget(models);
   const defaultModel = resolveModel(models, null);
   const status = hasModelQueue(defaultModel) ? modelStatusLabel(defaultModel, now) : '';
   const first = target
-    ? { value: null, label: status ? `${t('pickers.default')} · ${target}` : t('pickers.default'), hint: status || t('pickers.currently', target) }
+    ? { value: null, label: status ? `${t('pickers.default')} · ${target}` : t('pickers.default'), hint: status || [t('pickers.currently', target), defaultModel?.fullName].filter(Boolean).join(' · ') }
     : { value: null, label: t('pickers.defaultModel'), hint: t('pickers.agentModel') };
   return [first, ...rest];
 }
@@ -331,27 +372,40 @@ function ModelControl({ models, model, efforts, effort, onModel, onEffort, speed
   const canAccelerate = Boolean(fastSpeed && standardSpeed);
   const accelerated = speeds.some(s => s.id === speed && isFastSpeed(s));
   const [showModels, setShowModels] = useState(levels.length === 0 && !canAccelerate);
+  const [query, setQuery] = useState('');
   const [preview, setPreview] = useState<string | null | undefined>(undefined);
   const impliedEffort = !effort && model && selectedModel && selectedModel.id !== model && model.startsWith(selectedModel.id + '-') ? model.slice(selectedModel.id.length + 1) : null;
   const effectiveEffort = effort ?? impliedEffort;
   const selected = effectiveEffort && levels.includes(effectiveEffort) ? effectiveEffort : null;
   const shown = preview === undefined ? selected : preview;
   const checkedModel = model === AGENT_DEFAULT ? null : (selectedModel && model !== null ? selectedModel.id : model);
+  const normalizedQuery = models.length > 10 ? query.trim().toLowerCase() : '';
+  const rows = showModels ? modelRows(models, now) : [];
+  const filteredRows = normalizedQuery
+    ? rows.filter((row) => `${row.label} ${row.value ?? ''} ${row.hint ?? ''}`.toLowerCase().includes(normalizedQuery))
+    : rows;
   return showModels ? (
     <>
       <div className="model-list-head">
-        {(levels.length > 0 || canAccelerate) && <button type="button" className="icon-btn model-back" aria-label={t('pickers.backToEffort')} onClick={() => setShowModels(false)}><IconChevron size={16} /></button>}
+        {(levels.length > 0 || canAccelerate) && <button type="button" className="icon-btn model-back" aria-label={t('pickers.backToEffort')} onClick={() => { setQuery(''); setShowModels(false); }}><IconChevron size={16} /></button>}
         <span>{t('pickers.chooseModel')}</span>
         {onOpen && <button type="button" className="icon-btn model-refresh" aria-label={t('pickers.refreshModels')} title={t('pickers.refreshModels')} onClick={onOpen}><IconRefresh size={15} /></button>}
       </div>
+      {models.length > 10 && (
+        <label className="pop-search">
+          <IconSearch size={15} />
+          <input aria-label={t('personal.searchModels')} placeholder={t('personal.searchModels')} value={query} onChange={(e) => setQuery(e.target.value)} />
+        </label>
+      )}
       <div className="pop-scroll">
-        {modelRows(models, now).map((row) => (
+        {filteredRows.map((row) => (
           <button key={row.value ?? 'default'} type="button" role="menuitemradio" aria-checked={row.value === checkedModel} className="pop-item compact"
-            onClick={() => { onModel(row.value); setPreview(undefined); setShowModels(false); }}>
+            onClick={() => { onModel(row.value); setPreview(undefined); setQuery(''); setShowModels(false); }}>
             <span className="pop-item-text"><span className="pop-item-label">{row.label}</span><span className="pop-item-hint">{row.hint}</span></span>
             {row.value === checkedModel && <span className="pop-item-check"><IconCheck size={16} /></span>}
           </button>
         ))}
+        {normalizedQuery && filteredRows.length === 0 && <p className="pop-note">{t('common.noMatch')}</p>}
       </div>
     </>
   ) : (
@@ -642,25 +696,43 @@ export function AgentPickerMenu({ api, agents, supports, value, onChange, accoun
 }
 
 /**
- * The composition of the latest model request, as the agent itself reported it — no category is
- * estimated. Only fields the sample actually carries become cells; a reported zero is a real
- * zero, so zero-value parts stay off the row.
+ * The composition of the latest model request (or a session-cumulative OAR
+ * total), as the agent itself reported it — no category is estimated. Only
+ * fields the sample actually carries become cells; a reported zero is a real
+ * zero, so zero-value parts stay off the row. A single positive part would be a
+ * meaningless 100% share, so the whole sample stays off in that case.
  */
 function ContextSample({ sample }: { sample: UsageSample }) {
-  const parts: Array<{ key: string; label: string; value: number; seg: string }> = [];
-  if (sample.cacheRead) parts.push({ key: 'read', label: t('stats.cacheRead'), value: sample.cacheRead, seg: 's-read' });
-  if (sample.cacheWrite) parts.push({ key: 'write', label: t('stats.cacheWrite'), value: sample.cacheWrite, seg: 's-write' });
-  const uncached = sample.input != null && sample.cacheRead != null && sample.cacheWrite != null
-    ? sample.input - sample.cacheRead - sample.cacheWrite : undefined;
-  if (uncached != null && uncached > 0) parts.push({ key: 'uncached', label: t('stats.uncached'), value: uncached, seg: 's-uncached' });
-  if (sample.output) parts.push({ key: 'output', label: t('stats.output'), value: sample.output, seg: 's-output' });
-  if (parts.length === 0) return null;
+  const labelFor: Record<UsagePart['key'], string> = {
+    cacheRead: t('stats.cacheRead'),
+    cacheWrite: t('stats.cacheWrite'),
+    uncached: t('stats.uncached'),
+    input: t('stats.input'),
+    output: t('stats.output'),
+  };
+  const segFor: Record<UsagePart['key'], string> = {
+    cacheRead: 's-read',
+    cacheWrite: 's-write',
+    uncached: 's-uncached',
+    // Plain input uses the same uncached-input swatch family.
+    input: 's-uncached',
+    output: 's-output',
+  };
+  const parts = usageSampleParts(sample).map((part) => ({
+    ...part,
+    label: labelFor[part.key],
+    seg: segFor[part.key],
+  }));
+  if (parts.length < 2) return null;
   const total = parts.reduce((sum, part) => sum + part.value, 0);
   // Three parts read as one row of tiles; four would squeeze the labels at that width, so they
   // pair into two rows instead.
   const columns = parts.length >= 4 ? 2 : parts.length;
+  const scopeLabel = sample.scope === 'session'
+    ? t('pickers.contextTotals')
+    : sample.model ? t('pickers.contextLastRequest', sample.model) : t('pickers.contextLastRequestShort');
   return <>
-    <div className="usage-request-label">{sample.model ? t('pickers.contextLastRequest', sample.model) : t('pickers.contextLastRequestShort')}</div>
+    <div className="usage-request-label">{scopeLabel}</div>
     <div className="usage-cells" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
       {parts.map((part) => (
         <div key={part.key} className="usage-cell" title={part.label}>
@@ -757,7 +829,7 @@ export function UsageMeter({ usage, sample, api, threadId, onCompact, onContext,
       label={t('pickers.contextUsage')}
       align="end"
       panelClassName={`context-usage-panel${high ? ' high' : ''}`}
-      triggerClassName={`usage${high ? ' high' : ''}${percent === null ? ' unknown' : ''}`}
+      triggerClassName={`usage usage-trigger${high ? ' high' : ''}${percent === null ? ' unknown' : ''}`}
       triggerLabel={label}
       triggerTitle={label + (high ? t('pickers.contextHigh') : '')}
       trigger={<ContextRing percent={percent} size={20} />}

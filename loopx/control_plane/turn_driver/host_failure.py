@@ -4,9 +4,35 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+import re
 from typing import Any
 
+from ...hosts.errors import CodexChatAgentError, UNSUPPORTED_MODEL_ERROR_CODE
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
+
+
+_QUOTA_RESET_DURATION_RE = re.compile(
+    r"(?:resets?\s+(?:in|after)|retry[\s-]+after:?|try\s+again\s+in)\s+"
+    r"(?=\d)(?:(?P<h>\d{1,3})h\s*)?(?:(?P<m>\d{1,3})m\s*)?(?:(?P<s>\d{1,5})s)?\b",
+    re.IGNORECASE,
+)
+
+
+def extract_quota_reset_seconds(text: str | None) -> int | None:
+    """Transport the numeric hint. quotaCooldownSeconds alone sets the wait."""
+    if not text:
+        return None
+    match = _QUOTA_RESET_DURATION_RE.search(text)
+    if match is None:
+        return None
+    if not any(match.group(unit) for unit in ("h", "m", "s")):
+        return None
+    parsed = (
+        int(match.group("h") or 0) * 3600
+        + int(match.group("m") or 0) * 60
+        + int(match.group("s") or 0)
+    )
+    return parsed or None
 
 
 PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(
@@ -27,6 +53,36 @@ HOST_FAILURE_KINDS = frozenset(
         "transport_lost",
         "unknown",
     }
+)
+_NON_RETRYABLE_OUTER_ERROR_CODES = frozenset(
+    {
+        UNSUPPORTED_MODEL_ERROR_CODE,
+        "interrupted",
+        "oar_abort_unconfirmed",
+        "oar_session_busy",
+        "protocol_error",
+    }
+)
+_CHAT_ERROR_CODE_FAILURE_KINDS: dict[str, str] = {
+    "agent_endpoint_unavailable": "contract_rejected",
+    "hard_timeout": "executor_timeout",
+    "idle_timeout": "executor_timeout",
+    "native_goal_adapter_mismatch": "contract_rejected",
+    "session_closed": "session_missing",
+    "session_not_found": "session_missing",
+    "transport_disconnected": "transport_lost",
+}
+_KNOWN_CHAT_ERROR_CODES = frozenset(
+    HOST_FAILURE_KINDS
+    | _NON_RETRYABLE_OUTER_ERROR_CODES
+    | frozenset(_CHAT_ERROR_CODE_FAILURE_KINDS)
+    | frozenset(
+        {
+            "host_gate",
+            "input_too_large",
+            "runtime_error",
+        }
+    )
 )
 class BuiltInHostError(RuntimeError):
     """A public-safe built-in host failure classification."""
@@ -58,6 +114,14 @@ def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | N
         return request
     if session_id is None or native_session_digest(session_id) != session["native_session_sha256"]:
         raise BuiltInHostError("failed_turn_native_session_binding_changed", failure_kind="contract_rejected")
+    return without_recovery_native_session(request)
+
+
+def without_recovery_native_session(request: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Project prompt input for adapters that select the session after rendering."""
+    session = request.get("session")
+    if not isinstance(session, Mapping) or "native_session_sha256" not in session:
+        return request
     return {**request, "session": {field: value for field, value in session.items() if field != "native_session_sha256"}}
 
 
@@ -227,3 +291,63 @@ def project_host_failure(journal: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(failure, Mapping)
         else {}
     )
+
+
+def turn_host_error_code(exc: Exception) -> str | None:
+    """Translate the Chat transport code once for both selector and worker."""
+    code = getattr(exc, "error_code", None)
+    if not isinstance(code, str) or not code:
+        return None
+    if isinstance(exc, CodexChatAgentError) and code == "usage_limit_exceeded":
+        return "quota_exhausted"
+    return code
+
+
+def quota_reset_fields(exc: Exception, code: object) -> dict[str, int]:
+    if code != "quota_exhausted":
+        return {}
+    seconds = extract_quota_reset_seconds(str(exc))
+    if seconds is None and exc.__cause__ is not None:
+        seconds = extract_quota_reset_seconds(str(exc.__cause__))
+    return {"quota_reset_seconds": seconds} if seconds is not None else {}
+
+
+def host_runner_exception_observation(exc: Exception) -> dict[str, Any]:
+    """Project a runner failure without copying provider messages or unlisted codes."""
+    normalized_code = (turn_host_error_code(exc) or "").strip().lower()
+    safe_code = normalized_code if normalized_code in _KNOWN_CHAT_ERROR_CODES else None
+    exc_name = type(exc).__name__
+    observation = {
+        "ok": False,
+        "reason": f"{exc_name}:{safe_code}" if safe_code is not None else exc_name,
+        "returncode": None,
+        "failure_kind": _host_runner_failure_kind(exc, safe_code),
+    }
+    if isinstance(exc, CodexChatAgentError):
+        if safe_code is not None:
+            observation["error_code"] = safe_code
+        observation.update(quota_reset_fields(exc, observation["failure_kind"]))
+    return observation
+
+
+def _host_runner_failure_kind(exc: Exception, safe_code: str | None) -> str:
+    if safe_code in _NON_RETRYABLE_OUTER_ERROR_CODES:
+        return "unknown"
+
+    if safe_code is not None and safe_code in HOST_FAILURE_KINDS:
+        return safe_code
+
+    direct_kind = getattr(exc, "failure_kind", None)
+    if isinstance(direct_kind, str) and direct_kind in HOST_FAILURE_KINDS and direct_kind != "unknown":
+        return direct_kind
+
+    is_timeout = (
+        isinstance(exc, TimeoutError)
+        or type(exc).__name__ == "CodexChatTimeoutError"
+        or getattr(exc, "native_routing_timeout", False) is True
+    )
+    if is_timeout:
+        return "executor_timeout"
+    if safe_code is not None and safe_code in _CHAT_ERROR_CODE_FAILURE_KINDS:
+        return _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
+    return "unknown"

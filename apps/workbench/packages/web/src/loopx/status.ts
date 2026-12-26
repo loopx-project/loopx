@@ -4,6 +4,7 @@
  * The full dashboard projection is much larger; grow this only when a shipped page needs more.
  */
 
+import type { GoalActivity } from '../../../daemon/src/adapters/loopx/goal-progress';
 import { t } from '../i18n';
 import { parseObservation, type Observation } from './acceptance';
 import { loopxApiPath } from './host-url';
@@ -13,10 +14,15 @@ export interface HostTurnThread {
   host: string;
   state: 'turn_open' | 'idle' | 'archived' | 'unknown';
   lastEventAt: string | null;
+  reason?: string | null;
+  turnStartedAt?: string | null;
+  lastTurnEndedAt?: string | null;
 }
 
 export interface HostTurnObservation {
   observedAt: string;
+  /** All bindings were observed, even if a retained binding has an unknown Turn state. */
+  bindingsComplete?: boolean;
   complete: boolean;
   threads: HostTurnThread[];
 }
@@ -29,6 +35,44 @@ export function countHostTurnStates(hostTurns: HostTurnObservation | null | unde
   };
 }
 
+export interface GoalSubagentRunItem {
+  runId: string | null;
+  goalId: string | null;
+  parentRunId: string | null;
+  spawnedByGoalId: string | null;
+  agentRole: string | null;
+  state: string | null;
+  claimId: string | null;
+  approvalState: string | null;
+  handoffSummary: string | null;
+  quotaSpendSlots: number;
+}
+
+export interface GoalSubagentActivity {
+  source: string;
+  parentGoalId: string;
+  childCount: number;
+  visibleChildCount: number;
+  completedCount: number;
+  activeCount: number;
+  quotaSpendSlots: number;
+  items: GoalSubagentRunItem[];
+}
+
+export interface GoalHostWorkerObservationRow {
+  agentId: string;
+  status: 'replan_paused' | 'replan_outcome_unknown';
+  obligationId: string;
+  turnInstanceId: string | null;
+  observedAt: string;
+}
+
+export interface GoalHostWorkerObservations {
+  goalId: string;
+  readStatus: 'read' | 'stale' | 'unreadable';
+  rows: GoalHostWorkerObservationRow[];
+}
+
 export interface MonitorQueueSummary {
   count: number;
   dueCount: number;
@@ -37,7 +81,7 @@ export interface MonitorQueueSummary {
 }
 
 /** One goal as the sidebar and the work page's overview show it. */
-export interface LoopxGoal {
+export interface LoopxGoal extends GoalActivity {
   goalId: string;
   parentId: string | null;
   title: string;
@@ -46,6 +90,8 @@ export interface LoopxGoal {
   activationState: string;
   lifecyclePhase: string | null;
   updatedAt: string | null;
+  latestOutcome?: string | null;
+  activeRun?: boolean;
   /** The agents the core says may work this Goal, when it says any. */
   agents: string[];
   /** Registration in Core, independent of host eligibility. */
@@ -54,6 +100,8 @@ export interface LoopxGoal {
   acceptance?: Observation | null;
   /** Observed host turns attached by Core (`host_thread_activity`). */
   hostTurns?: HostTurnObservation | null;
+  subagentActivity?: GoalSubagentActivity | null;
+  hostWorkerObservations?: GoalHostWorkerObservations | null;
 }
 
 /** One attention-queue row: what the core says is waiting, and on whom. */
@@ -108,7 +156,7 @@ export interface LoopxStatus {
 }
 
 /** Why no status is shown. The three states a person can tell apart. */
-export type LoopxStatusFailure = { kind: 'not-connected' } | { kind: 'unavailable'; detail: string } | { kind: 'bad-data'; detail: string };
+export type LoopxStatusFailure = { kind: 'not-connected' } | { kind: 'unavailable'; detail: string; retryable?: boolean } | { kind: 'bad-data'; detail: string };
 
 export type LoopxStatusState =
   | { state: 'loading' }
@@ -133,17 +181,15 @@ export function sortGoalTree(goals: LoopxGoal[]): LoopxGoal[] {
   return out;
 }
 
-/** Resolve the active Steward monitoring Goal, preferring the bound steward's declared Goal ID. */
+/** A missing or stopped bound Goal cannot authorize a different steward's monitors. */
 export function resolveStewardMonitorGoal(
   goals: LoopxGoal[],
-  preferredGoalId?: string | null,
+  boundGoalId?: string | null,
 ): LoopxGoal | null {
-  const active = goals.filter(goal => goal.activationState !== 'stopped');
-  if (preferredGoalId) {
-    const exact = active.find(goal => goal.goalId === preferredGoalId);
-    if (exact) return exact;
-  }
-  return active.find(goal => goal.goalId.startsWith('steward-agent-')) ?? null;
+  if (boundGoalId === null) return null;
+  const matching = goals.filter(goal => goal.activationState !== 'stopped'
+    && (boundGoalId === undefined ? goal.goalId.startsWith('steward-agent-') : goal.goalId === boundGoalId));
+  return matching.length === 1 ? matching[0] : null;
 }
 
 /** The goals whose attention rows wait on the person, not on an agent or the outside. */
@@ -198,7 +244,29 @@ interface RawNotification {
   last_notified_at?: string | null;
 }
 
+interface RawRun {
+  goal_id?: string;
+  generated_at?: string;
+  failure_summary?: string;
+  evidence_summary?: string;
+  progress_observation?: string;
+  merge_decision?: string;
+  pr_url?: string;
+  result_status?: string;
+}
+
+function latestOutcome(goal: RawGoal): Pick<LoopxGoal, 'updatedAt' | 'latestOutcome'> {
+  const run = goal.latest_status_run ?? (Array.isArray(goal.latest_runs) ? goal.latest_runs[0] : null);
+  if (!run || run.goal_id && run.goal_id !== goal.id) return { updatedAt: text(goal.updated_at) };
+  const outcome = text(run.failure_summary) ?? text(run.merge_decision) ?? text(run.evidence_summary)
+    ?? text(run.pr_url) ?? text(run.progress_observation) ?? (run.result_status === 'failed' ? t('turns.failed') : null);
+  return { updatedAt: text(goal.updated_at) ?? text(run.generated_at), latestOutcome: outcome };
+}
+
 interface RawGoal {
+  active_run?: RawRun;
+  latest_status_run?: RawRun;
+  latest_runs?: RawRun[];
   id?: string;
   parent_goal_id?: string | null;
   display_name?: string;
@@ -212,6 +280,67 @@ interface RawGoal {
   zcode_goal_eligible_agent_ids?: unknown;
   acceptance_observation?: unknown;
   host_thread_activity?: unknown;
+  subagent_activity?: unknown;
+  host_worker_observations?: unknown;
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function count(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function timestamp(value: unknown): string | null {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+export function parseSubagentActivity(value: unknown): GoalSubagentActivity | null {
+  const { source, parent_goal_id, child_count, visible_child_count, completed_count, active_count, quota_spend_slots, items } = recordOf(value);
+  const parentGoalId = text(parent_goal_id);
+  if (source !== 'run_history' || !parentGoalId || !Array.isArray(items) || !items.length ||
+      !count(child_count) || !count(visible_child_count) || !count(completed_count) || !count(active_count) ||
+      !count(quota_spend_slots) || visible_child_count !== items.length || child_count < visible_child_count ||
+      active_count + completed_count > child_count) return null;
+  const runs: GoalSubagentRunItem[] = [];
+  for (const raw of items) {
+    const row = recordOf(raw);
+    const runId = text(row.run_id), agentRole = text(row.agent_role), state = text(row.state);
+    const slots = row.quota_spend_slots ?? 0;
+    if ((!runId && !agentRole && !state) || !count(slots)) return null;
+    runs.push({ runId, agentRole, state, goalId: text(row.goal_id), parentRunId: text(row.parent_run_id),
+      spawnedByGoalId: text(row.spawned_by_goal_id), claimId: text(row.claim_id), approvalState: text(row.approval_state),
+      handoffSummary: text(row.handoff_summary), quotaSpendSlots: slots });
+  }
+  return { source, parentGoalId, childCount: child_count, visibleChildCount: visible_child_count,
+    completedCount: completed_count, activeCount: active_count, quotaSpendSlots: quota_spend_slots, items: runs };
+}
+
+export function parseHostWorkerObservations(value: unknown): GoalHostWorkerObservations | null {
+  const raw = recordOf(value);
+  const goalId = text(raw.goal_id), readStatus = raw.read_status;
+  if (!goalId || !Array.isArray(raw.rows) ||
+      (readStatus !== 'read' && readStatus !== 'stale' && readStatus !== 'unreadable')) return null;
+  const rows: GoalHostWorkerObservationRow[] = [];
+  for (const item of raw.rows) {
+    const row = recordOf(item);
+    const agentId = text(row.agent_id), obligationId = text(row.obligation_id), observedAt = timestamp(row.observed_at);
+    if (!agentId || !obligationId || !observedAt || (row.turn_instance_id != null && typeof row.turn_instance_id !== 'string') ||
+        (row.status !== 'replan_paused' && row.status !== 'replan_outcome_unknown')) return null;
+    rows.push({ agentId, obligationId, observedAt, status: row.status, turnInstanceId: text(row.turn_instance_id) });
+  }
+  return { goalId, readStatus, rows };
+}
+
+export function parseGoalActivity(goal?: RawGoal) {
+  const children = parseSubagentActivity(goal?.subagent_activity);
+  const workers = parseHostWorkerObservations(goal?.host_worker_observations);
+  return {
+    hostTurns: parseHostTurns(goal?.host_thread_activity),
+    subagentActivity: children?.parentGoalId === goal?.id ? children : null,
+    hostWorkerObservations: workers?.goalId === goal?.id ? workers : null,
+  };
 }
 
 export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null {
@@ -239,13 +368,18 @@ export function parseHostTurns(activityRaw: unknown): HostTurnObservation | null
       agent: row.agent_id,
       host: row.host_surface,
       state,
-      lastEventAt: typeof row.last_event_at === 'string' && Number.isFinite(Date.parse(row.last_event_at)) ? row.last_event_at : null,
+      lastEventAt: timestamp(row.last_event_at),
+      ...('reason' in row && { reason: text(row.reason) }),
+      ...('turn_started_at' in row && { turnStartedAt: timestamp(row.turn_started_at) }),
+      ...('last_turn_ended_at' in row && { lastTurnEndedAt: timestamp(row.last_turn_ended_at) }),
     });
   }
+  const bindingsComplete = activity.completeness === 'complete' && threads.length === activity.threads.length;
   return {
     observedAt: activity.observed_at,
     threads,
-    complete: activity.completeness === 'complete' && threads.length === activity.threads.length && threads.every(row => row.state !== 'unknown'),
+    bindingsComplete,
+    complete: bindingsComplete && threads.every(row => row.state !== 'unknown'),
   };
 }
 
@@ -310,6 +444,16 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
+function registration(coordination: RawGoal['coordination']): Pick<LoopxGoal, 'registeredAgents'> {
+  if (!coordination || typeof coordination !== 'object' || Array.isArray(coordination)) return {};
+  // Bootstrap omits the roster until the first registration. A missing
+  // coordination record or an invalid roster cannot establish that fact.
+  if (!Object.hasOwn(coordination, 'registered_agents')) return { registeredAgents: [] };
+  const roster = coordination.registered_agents;
+  return Array.isArray(roster) && roster.every((id): id is string => typeof id === 'string' && !!id.trim())
+    ? { registeredAgents: roster } : {};
+}
+
 /** Parse the narrow slice; anything unexpected says so instead of guessing. */
 export function parseLoopxStatus(payload: unknown): LoopxStatus {
   if (typeof payload !== 'object' || payload === null) throw new Error('status is not an object');
@@ -327,14 +471,15 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
     status: String(goal.status ?? goal.activation_state ?? 'unknown'),
     activationState: String(goal.activation_state ?? 'unknown'),
     lifecyclePhase: text(goal.lifecycle_phase),
-    updatedAt: text(goal.updated_at),
-    ...(Array.isArray(goal.coordination?.registered_agents) && goal.coordination.registered_agents.every((id): id is string => typeof id === 'string' && !!id)
-      ? { registeredAgents: goal.coordination.registered_agents } : {}),
+    ...latestOutcome(goal),
+    ...(goal.active_run?.result_status === 'running' && (!goal.active_run.goal_id || goal.active_run.goal_id === goal.id)
+      ? { activeRun: true } : {}),
+    ...registration(goal.coordination),
     agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
       ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
       : [],
     acceptance: parseObservation(goal.acceptance_observation),
-    hostTurns: parseHostTurns(goal.host_thread_activity),
+    ...parseGoalActivity(goal),
   })).filter(goal => goal.goalId && goal.status !== 'legacy-runtime');
   const attentionQueue = (record.attention_queue ?? {}) as Record<string, unknown>;
   const rawAttention = Array.isArray(attentionQueue.items) ? (attentionQueue.items as RawAttention[]) : [];
@@ -365,34 +510,97 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
   return { goals, attention, notifications, observedAt: text(record.served_at) ?? new Date().toISOString() };
 }
 
+/** Local dispatch summaries never alter the Core proxy or the Core status contract. */
+async function addGoalActivity(goals: LoopxGoal[], host: string, headers: Record<string, string>, signal?: AbortSignal) {
+  for (let offset = 0; offset < goals.length; offset += 40) {
+    const batch = goals.slice(offset, offset + 40);
+    const query = new URLSearchParams(batch.map(goal => ['goal_id', goal.goalId]));
+    const timeout = AbortSignal.timeout(2500);
+    const response = await fetch(host + '?' + query, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (!response.ok) return;
+    const { goals: rows } = await response.json();
+    if (!Array.isArray(rows)) return;
+    for (const goal of batch) {
+      const row = rows.find(item => item?.goalId === goal.goalId);
+      const counts = row?.executionTasks;
+      if (counts && [counts.total, counts.running, counts.awaitingReview, counts.failed, counts.completed]
+        .every(n => Number.isSafeInteger(n) && n >= 0) && counts.total > 0 && typeof counts.updatedAt === 'string'
+        && counts.total >= counts.running + counts.awaitingReview + counts.failed + counts.completed) {
+        goal.executionTasks = counts;
+      }
+      if (typeof row?.latestProgress === 'string' && !/\/data\d+\//.test(row.latestProgress)) {
+        goal.latestProgress = row.latestProgress.slice(0, 220);
+        if (typeof row.progressAt === 'string') goal.progressAt = row.progressAt;
+      }
+    }
+  }
+}
+
 /** Fetch and classify. 404 means the proxy is not serving the core yet; that is a state, not an error. */
-export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
+export async function fetchLoopxStatus(options: {
+  url?: string; token?: string; hostId?: string | null; signal?: AbortSignal;
+  directoryRead?: string;
+  onDirectory?: (status: LoopxStatus) => void;
+} = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal });
+  const activityPath = loopxApiPath('/api/loopx/goal-surfaces', options.hostId);
+  // Fetch can fail before headers or while consuming the body. Keep this
+  // classification local to I/O so malformed data never enables recovery.
+  const readFailed = (error: unknown): never => {
+    options.signal?.throwIfAborted();
+    if (error instanceof TypeError) throw new LoopxStatusError('unavailable', error.message, true);
+    throw error;
+  };
+  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), {
+    headers: options.directoryRead ? { ...headers, 'X-LoopX-Directory-Read': options.directoryRead } : headers,
+    signal: options.signal, priority: 'low',
+  }).catch(readFailed);
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {
     // The proxy's own word for "the Python service is down"; keep it, it says more than the status code.
     const body = await response.json().catch(() => null);
-    throw new LoopxStatusError('unavailable', body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : 'the LoopX core service is down');
+    const detail = body && typeof body === 'object' && 'error' in body
+      ? String((body as { error: unknown }).error) : 'the LoopX core service is down';
+    throw new LoopxStatusError('unavailable', detail, true);
   }
-  if (!response.ok) throw new LoopxStatusError('unavailable', `status answered ${response.status}`);
+  if (!response.ok) throw new LoopxStatusError('unavailable', `status answered ${response.status}`, response.status >= 500);
+  let status: LoopxStatus;
   try {
-    return parseLoopxStatus(await response.json());
+    status = parseLoopxStatus(await response.json().catch(readFailed));
   } catch (error) {
+    options.signal?.throwIfAborted();
+    if (error instanceof LoopxStatusError) throw error;
     throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
   }
+  if (!options.url && status.goals.length) {
+    options.signal?.throwIfAborted();
+    if (options.onDirectory) {
+      options.onDirectory(status);
+      // Activity enriches rows in place. Never mutate the snapshot already shown.
+      status = { ...status, goals: status.goals.map(goal => ({ ...goal })) };
+    }
+    // Older hubs may not serve local activity. The scoped Core rows remain usable.
+    await addGoalActivity(status.goals, activityPath, headers, options.signal).catch(() => {});
+    options.signal?.throwIfAborted();
+  }
+  return status;
 }
 
 export class LoopxStatusError extends Error {
-  constructor(readonly kind: LoopxStatusFailure['kind'], detail: string) {
+  constructor(readonly kind: LoopxStatusFailure['kind'], detail: string, readonly retryable?: boolean) {
     super(detail);
   }
 }
 
 export function loopxFailureOf(error: unknown): LoopxStatusFailure {
-  if (error instanceof LoopxStatusError) return { kind: error.kind, detail: error.message };
+  if (error instanceof LoopxStatusError) {
+    if (error.kind === 'unavailable' && error.retryable) {
+      return { kind: error.kind, detail: error.message, retryable: true };
+    }
+    return { kind: error.kind, detail: error.message };
+  }
   return { kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
 }
 

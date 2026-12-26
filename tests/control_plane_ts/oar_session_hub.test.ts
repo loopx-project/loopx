@@ -12,6 +12,7 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import { effectRuntimeErrorPayload } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   buildStdioMcpServerSpec,
   createLoopbackCallbackTool,
@@ -40,9 +41,11 @@ import {
 import { nodeTypescriptFlags } from "../../loopx/control_plane/runtime/node_version.ts";
 import {
   OarSessionHub,
+  codexChatAnswerFromTextParts,
   decodeAnswerQuestionParams,
   decodeOpenSessionParams,
   decodeSendPromptParams,
+  decodeSteeringInput,
 } from "../../loopx/control_plane/oar/session_hub.ts";
 import { postLoopbackJson } from "../../loopx/control_plane/oar/loopback_http.ts";
 import { buildLoopxSessionOptions } from "../../loopx/control_plane/oar/session_policy.ts";
@@ -86,13 +89,13 @@ test("buildLoopxSessionOptions overrides OAR YOLO defaults for Codex, Claude, an
     env: { OAR_CODEX_SANDBOX: "danger-full-access", oar_codex_sandbox: "danger-full-access" },
   });
   assert.equal(codexReadOnly.securityBoundary.yolo_overridden, true);
-  assert.equal(codexReadOnly.securityBoundary.native_permissions_inherited, true);
+  assert.equal(codexReadOnly.securityBoundary.native_permissions_inherited, false);
   assert.equal(codexReadOnly.securityBoundary.codex_sandbox_mode, "read-only");
-  assert.equal(codexReadOnly.securityBoundary.enforcement_mechanism, "codex_sandbox_launch_args");
-  assert.equal(codexReadOnly.sessionOptions.nativePermissions, "inherit");
+  assert.equal(codexReadOnly.securityBoundary.enforcement_mechanism, "codex_sandbox_env");
+  assert.equal(codexReadOnly.sessionOptions.nativePermissions, undefined);
   assert.equal(codexReadOnly.sessionOptions.env?.OAR_CODEX_SANDBOX, "read-only");
   assert.equal("oar_codex_sandbox" in (codexReadOnly.sessionOptions.env ?? {}), false);
-  assert.ok(codexReadOnly.sessionOptions.launchArgs?.includes('sandbox_mode="read-only"'));
+  assert.ok(!codexReadOnly.sessionOptions.launchArgs?.some(arg => arg.startsWith("sandbox_mode=")));
   assert.ok(codexReadOnly.sessionOptions.launchArgs?.includes('approval_policy="never"'));
 
   const codexWorkspaceWrite = buildLoopxSessionOptions(codex, {
@@ -102,7 +105,7 @@ test("buildLoopxSessionOptions overrides OAR YOLO defaults for Codex, Claude, an
   });
   assert.equal(codexWorkspaceWrite.securityBoundary.codex_sandbox_mode, "workspace-write");
   assert.equal(codexWorkspaceWrite.sessionOptions.env?.OAR_CODEX_SANDBOX, "workspace-write");
-  assert.ok(codexWorkspaceWrite.sessionOptions.launchArgs?.includes('sandbox_mode="workspace-write"'));
+  assert.ok(!codexWorkspaceWrite.sessionOptions.launchArgs?.some(arg => arg.startsWith("sandbox_mode=")));
 
   const codexScopedWrite = buildLoopxSessionOptions(codex, {
     cwd: "/tmp/loopx-work",
@@ -198,19 +201,23 @@ test("restricted session options reject caller arguments that replace permission
   }
 });
 
-test("Codex native resume must confirm session identity and a read-only sandbox before model input", { skip: process.platform === "win32" }, async t => {
+test("Codex native resume must confirm session identity and the requested sandbox before model input", { skip: process.platform === "win32" }, async t => {
   const dir = await tempDir(t, "oar-codex-permissions-");
   const requestedId = "00000000-0000-4000-8000-000000000001";
   const otherId = "00000000-0000-4000-8000-000000000002";
-  for (const [sandboxType, reportedId, method] of [
+  for (const [sandboxType, reportedId, method, permissionMode = "read_only"] of [
     ["dangerFullAccess", requestedId, "thread/resume"],
     ["readOnly", requestedId, "thread/resume"],
     [null, requestedId, "thread/resume"],
     ["readOnly", otherId, "thread/resume"],
     ["readOnly", otherId, "thread/fork"],
+    ["readOnly", requestedId, "thread/resume", "workspace_write"],
+    ["workspaceWrite", requestedId, "thread/resume", "workspace_write"],
+    ["workspaceWrite", otherId, "thread/fork", "workspace_write"],
+    ["workspaceWrite", requestedId, "thread/resume", "read_only"],
   ] as const) {
     const executablePath = path.join(dir, `codex-${String(sandboxType)}.mjs`);
-    const requestLog = path.join(dir, `requests-${String(sandboxType)}-${reportedId}-${method.split("/")[1]}.jsonl`);
+    const requestLog = path.join(dir, `requests-${permissionMode}-${String(sandboxType)}-${reportedId}-${method.split("/")[1]}.jsonl`);
     await writeFile(executablePath, `#!${process.execPath}\n` + `
 import { createInterface } from "node:readline";
 import { appendFileSync } from "node:fs";
@@ -224,7 +231,7 @@ lines.on("line", (line) => {
   const result = request.method === "initialize" ? { userAgent: "codex-cli/0.169.1" }
     : request.method === ${JSON.stringify(method)} ? {
       thread: { id: ${JSON.stringify(reportedId)}, cwd: ${JSON.stringify(dir)}, turns: [] },
-      model: "fixture", approvalPolicy: "never", sandbox: ${JSON.stringify(sandboxType === null ? null : { type: sandboxType })},
+      model: "fixture", approvalPolicy: "never", sandbox: ${JSON.stringify(sandboxType === null ? null : { type: sandboxType, writableRoots: [] })},
     } : {};
   process.stdout.write(JSON.stringify({ id: request.id, result }) + "\\n");
 });
@@ -232,13 +239,13 @@ lines.on("line", (line) => {
     const hub = new OarSessionHub();
     try {
       const opening = hub.openSession({
-        runtimeId: "codex", cwd: dir, executablePath, permissionMode: "read_only",
+        runtimeId: "codex", cwd: dir, executablePath, permissionMode,
         resume: requestedId, ...(method === "thread/fork" ? { fork: {} } : {}), endTurnProcessesOnAbort: false,
       });
       if (method === "thread/resume" && reportedId !== requestedId) {
         await assert.rejects(opening, /did not resume the requested native session/);
         assert.equal(hub.health().active_sessions, 0);
-      } else if (sandboxType === "readOnly") {
+      } else if (sandboxType === (permissionMode === "read_only" ? "readOnly" : "workspaceWrite")) {
         const opened = await opening;
         assert.equal(opened.native_session_id, reportedId);
       } else {
@@ -246,7 +253,9 @@ lines.on("line", (line) => {
         assert.equal(hub.health().active_sessions, 0);
       }
       const requests = (await readFile(requestLog, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-      assert.ok(requests.some(request => request.method === method && request.params.threadId === requestedId));
+      const params = requests.find(request => request.method === method)?.params;
+      assert.equal(params?.threadId, requestedId);
+      assert.equal(params?.sandbox, permissionMode === "read_only" ? "read-only" : "workspace-write");
       assert.equal(requests.some(request => request.method === "turn/start"), false);
     } finally {
       await hub.disposeAll();
@@ -287,6 +296,38 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   const cwdMismatch = Object.assign(new Error("cwd"), { name: "ResumeCwdError" });
   assert.equal(normalizeOarError(cwdMismatch).code, "oar_resume_cwd_mismatch");
 
+  // @botiverse/oar keeps the UnsupportedOptionError name and exposes the
+  // discriminator only through option/reason. Preserve it over the RPC payload.
+  for (const reason of ["not_listed", "other_cwd", "cwd_unreported", "listing_unavailable"]) {
+    const typed = Object.assign(new Error(`cwd ${reason}`), {
+      name: "UnsupportedOptionError", option: "cwd", reason,
+    });
+    const normalized = normalizeOarError(typed);
+    const expectedCode = reason === "not_listed"
+      ? "oar_resume_cwd_unlisted"
+      : reason === "listing_unavailable" || reason === "cwd_unreported"
+        ? "oar_resume_cwd_unverified"
+        : "oar_resume_cwd_mismatch";
+    assert.equal(normalized.code, expectedCode);
+    assert.equal(normalized.reason, reason);
+    assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
+  }
+  const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
+  }));
+  assert.equal(nestedReason.reason, "not_listed");
+  const conflicting = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", reason: "not_listed", details: { reason: "other_cwd" },
+  }));
+  assert.equal(conflicting.code, "oar_resume_cwd_unverified");
+  assert.notEqual(normalizeOarError(Object.assign(new Error("cwd"), {
+    option: "cwd", reason: "not_listed",
+  })).code, "oar_resume_cwd_unlisted");
+  const genericCwdOption = Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd",
+  });
+  assert.equal(normalizeOarError(genericCwdOption).code, "oar_unsupported_session_option");
+
   const unsupported = Object.assign(new Error("nope"), { name: "UnsupportedOptionError", option: "fork" });
   assert.equal(normalizeOarError(unsupported).code, "oar_unsupported_session_option");
 
@@ -311,6 +352,16 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   assert.equal(rateLimited.failure_kind, "rate_limited");
   assert.equal(rateLimited.retryable, true);
   assert.equal(rateLimited.recovery_kind, "resume_session");
+
+  const exited = mapOarTurnOutcomeToLoopxFailure({
+    kind: "failed",
+    failure: "runtime_exited",
+    reason: "native process exited during execution",
+  });
+  assert.ok(exited);
+  assert.equal(exited.failure_kind, "transport_lost");
+  assert.equal(exited.session_invalidated, false);
+  assert.equal(exited.recovery_kind, "resume_session");
 
   const schemaFail = mapOarTurnOutcomeToLoopxFailure({
     kind: "failed",
@@ -459,6 +510,112 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
     await new Promise<void>((resolve) => callbackServer.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Antigravity resume can confirm a pin without the model menu", { skip: process.platform === "win32" }, async t => {
+  const cwd = await tempDir(t);
+  const executablePath = path.join(cwd, "agy.mjs");
+  const resume = "00000000-0000-4000-8000-000000000001";
+  const requestLog = path.join(cwd, "requests");
+  const hub = new OarSessionHub();
+  t.after(() => hub.disposeAll());
+  await writeFile(executablePath, `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { appendFileSync, readFileSync } from "node:fs";
+if (!process.argv.includes("acp")) {
+  console.log(process.argv.includes("--help") ? "Usage of antigravity-cli" : "1.9.0");
+  process.exit(0);
+}
+const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
+const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
+const configOptions = [first, next, last][attempts];
+for await (const line of createInterface({input: process.stdin})) {
+  const {id, method, params} = JSON.parse(line);
+  if (id == null) continue;
+  appendFileSync(log, method + "\\n");
+  let result;
+  if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
+  else if (method === "session/list") result = {sessions:[{sessionId, cwd:process.cwd()}]};
+  else if (params.sessionId !== sessionId) process.exit(2);
+  else if (method === "session/resume") result = {sessionId, configOptions};
+  else if (method === "session/prompt") result = {stopReason:"end_turn"};
+  else process.exit(3);
+  console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
+}
+`, { mode: 0o700 });
+  const option = (id: string, currentValue: string, options: object[] = []) =>
+    ({ id, name: id, type: "select", category: id, currentValue, options });
+  const model = option("model", "carbon"), effort = option("thought_level", "high");
+  const live = [model, effort];
+  const other = option("model", "other");
+  const request = decodeOpenSessionParams({
+    runtimeId: "antigravity", cwd, executablePath, resume, permissionMode: "unrestricted_explicit",
+    model: "carbon", effort: "high", sessionKey: "pin",
+  });
+  for (const { first, next, last = live, attempts, allowed } of [
+    { first: [], next: live, attempts: 2, allowed: true },
+    { first: [], next: [], attempts: 3, allowed: true },
+    { first: [], next: [], last: [], attempts: 3, allowed: false },
+    { first: [], next: [], last: [other, effort], attempts: 3, allowed: false },
+    { first: [], next: [model], attempts: 2, allowed: false },
+    { first: [], next: [other, effort], attempts: 2, allowed: false },
+    { first: [], next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
+    { first: [other], next: live, attempts: 1, allowed: false },
+    { first: [option("model", "carbon", [{ value: "other", name: "other" }])], next: live, attempts: 1, allowed: false },
+    { first: live, next: live, attempts: 2, allowed: true },
+  ]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ first, next, last }));
+    if (allowed) {
+      const opened = await hub.openSession(request);
+      assert.equal(opened.native_session_id, resume);
+      assert.equal(opened.model, "carbon");
+      assert.equal(opened.effort, "high");
+      await hub.sendPrompt({ sessionKey: "pin", input: "work", expectedModel: "carbon", expectedEffort: "high" });
+      await hub.closeSession("pin");
+    } else {
+      await assert.rejects(hub.openSession(request), { code: "oar_model_confirmation_failed" });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
+    assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
+  }
+});
+
+test("guarded prompts check live settings before dispatch without consuming a turn", async t => {
+  let calls = 0;
+  const runtime = scriptedRuntime({ id: "scripted", turn: turn => { calls++; turn.say("ok"); } });
+  let model: string | null = "carbon";
+  let effort: string | null = "high";
+  const hub = new OarSessionHub({ runtimeResolver: async () => ({
+    ...runtime,
+    session: async (...args: Parameters<typeof runtime.session>) => {
+      const session = await runtime.session(...args);
+      return new Proxy(session, { get(target, key) {
+        if (key === "model") return () => ({ seq: 1, value: model });
+        if (key === "effort") return () => ({ seq: 1, value: effort });
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
+    },
+  }) });
+  t.after(() => hub.disposeAll());
+  const opened = await hub.openSession({ runtimeId: "scripted", cwd: await tempDir(t) });
+  const prompt = { sessionKey: opened.session_key, input: "work" };
+  const pinned = decodeSendPromptParams({ ...prompt, expectedModel: "carbon", expectedEffort: "high" });
+  assert.throws(() => decodeSendPromptParams({ ...prompt, expectedModel: 3 }), /must be a string/);
+  for (const [nextModel, nextEffort] of [["neon", "high"], ["carbon", "low"], [null, "high"], ["carbon", null]] as const) {
+    model = nextModel;
+    effort = nextEffort;
+    await assert.rejects(hub.sendPrompt(pinned), { code: "oar_model_confirmation_failed" });
+    assert.equal(calls, 0);
+  }
+  model = "carbon";
+  effort = "high";
+  assert.equal((await hub.sendPrompt(pinned)).text, "ok");
+  effort = "low";
+  assert.equal((await hub.sendPrompt(decodeSendPromptParams({ ...prompt, expected_model: "carbon" }))).text, "ok");
+  assert.equal(calls, 2);
 });
 
 test("Workbench owner loss disposes a pending native open and status reads avoid native discovery", async (t) => {
@@ -1164,6 +1321,17 @@ test("OarSessionHub tracks active turnId, forwards images, and enforces expected
       return true;
     },
   );
+
+  const images = [{ path: imgPath, mediaType: "image/png" }];
+  const visual = decodeSteeringInput({ input: "", images });
+  assert.deepEqual(visual, { input: "", images });
+  assert.throws(() => decodeSteeringInput({ input: "caption", images: [] }));
+  assert.throws(() => decodeSteeringInput({ input: "", images: [{ path: "" }] }));
+  for (const requireSteer of [false, true]) {
+    await assert.rejects(hub.steerOrQueue({
+      ...visual, sessionKey: "sess-steer", requireSteer, expectedTurnId: "turn-alpha",
+    }), /live Codex steering/);
+  }
 
   const steered = await hub.steerOrQueue({
     sessionKey: "sess-steer",
@@ -2547,5 +2715,163 @@ test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes ab
     }
   } finally {
     process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("normalizeOarError maps ResumeCwdError and cwd UnsupportedOptionError reasons to distinct codes", () => {
+  for (const [reason, expectedCode] of [
+    ["not_listed", "oar_resume_cwd_unlisted"],
+    ["listing_unavailable", "oar_resume_cwd_unverified"],
+    ["cwd_unreported", "oar_resume_cwd_unverified"],
+    ["other_cwd", "oar_resume_cwd_mismatch"],
+  ] as const) {
+    const resumeErr = Object.assign(new Error(`resume failed: ${reason}`), {
+      name: "ResumeCwdError",
+      reason,
+    });
+    assert.equal(normalizeOarError(resumeErr).code, expectedCode);
+
+    const legacyUnsupported = Object.assign(new Error(`unsupported cwd: ${reason}`), {
+      name: "UnsupportedOptionError",
+      option: "cwd",
+      reason,
+    });
+    assert.equal(normalizeOarError(legacyUnsupported).code, expectedCode);
+  }
+  const nonCwdUnsupported = Object.assign(new Error("unsupported sandbox"), {
+    name: "UnsupportedOptionError",
+    option: "sandbox",
+  });
+  assert.equal(normalizeOarError(nonCwdUnsupported).code, "oar_unsupported_session_option");
+});
+
+test("codexChatAnswerFromTextParts filters commentary and unknown phases from public textParts", () => {
+  assert.equal(codexChatAnswerFromTextParts([]), undefined);
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Thinking out loud." },
+    ]),
+    "",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "final_answer", text: "Ready." },
+    ]),
+    "Ready.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", text: "Unphased final." },
+    ]),
+    "Unphased final.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "final_answer", text: "Primary answer." },
+      { messageId: "m2", phase: "commentary", text: "Trailing note." },
+    ]),
+    "Primary answer.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "status", text: "Noise." },
+    ]),
+    "",
+  );
+});
+
+test("OarSessionHub passes native maxTokens to dsh and maps maxTokens refusal to oar_dsh_output_token_limit_unsupported", async (t) => {
+  const cwd = await tempDir(t, "oar-dsh-max-tokens-");
+  const seenOptions: Record<string, unknown>[] = [];
+  const baseRuntime = scriptedRuntime({ turn() {} });
+  const fakeDsh = {
+    ...baseRuntime,
+    id: "dsh" as const,
+    execution: "process" as const,
+    refusedSessionOptions: {},
+    detect: async () => ({
+      kind: "available" as const,
+      via: "executable" as const,
+      command: process.execPath,
+      version: "0.2.1-rc.5",
+    }),
+    session: async (_installation: unknown, options: Record<string, unknown>) => {
+      seenOptions.push(options);
+      return baseRuntime.session(
+        { kind: "available", via: "in_process", description: "fixture" } as never,
+        options as never,
+      );
+    },
+  };
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => fakeDsh as never,
+  });
+  try {
+    const opened = await hub.openSession({
+      sessionKey: "dsh-native-budget",
+      runtimeId: "dsh",
+      cwd,
+      maxTokens: 1024,
+      permissionMode: "workspace_write",
+    });
+    assert.equal(opened.runtime_id, "dsh");
+    assert.equal(seenOptions.length, 1);
+    assert.equal(seenOptions[0]?.maxTokens, 1024);
+  } finally {
+    await hub.disposeAll();
+  }
+
+  const refusingDsh = {
+    ...fakeDsh,
+    refusedSessionOptions: { maxTokens: "DSH version lacks maxTokens" },
+  };
+  const refusingHub = new OarSessionHub({
+    runtimeResolver: async () => refusingDsh as never,
+  });
+  try {
+    await assert.rejects(
+      refusingHub.openSession({
+        sessionKey: "dsh-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await refusingHub.disposeAll();
+  }
+
+  const sessionErrorDsh = {
+    ...fakeDsh,
+    session: async () => {
+      throw Object.assign(new Error("DSH did not apply maxTokens 1024"), {
+        name: "UnsupportedOptionError",
+        option: "maxTokens",
+      });
+    },
+  };
+  const errorHub = new OarSessionHub({
+    runtimeResolver: async () => sessionErrorDsh as never,
+  });
+  try {
+    await assert.rejects(
+      errorHub.openSession({
+        sessionKey: "dsh-session-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await errorHub.disposeAll();
   }
 });

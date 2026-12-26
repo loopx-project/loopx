@@ -151,16 +151,6 @@ export interface StewardBoardCounts {
   monitorCount: number;
 }
 
-export interface StewardQuietPill {
-  lane: 'needs_you' | 'in_progress' | 'pending_review';
-  count: number;
-  tone: 'attention' | 'live' | 'neutral';
-  labelKey:
-    | 'loopx.stewardBoard.laneNeedsYou'
-    | 'loopx.stewardBoard.laneInProgress'
-    | 'loopx.stewardBoard.lanePendingReview';
-}
-
 export interface StewardBoardTopbarBadge {
   lane: StewardBoardLaneId;
   count: number;
@@ -177,9 +167,6 @@ export interface StewardBoardModel {
   };
   /** Lane IDs that currently have visible content (empty lanes are omitted). */
   visibleLanes: StewardBoardLaneId[];
-  /** At most 2 quiet pills rendered above the Steward composer (empty when all counts are 0). */
-  quietPills: StewardQuietPill[];
-  /** Single authoritative topbar badge consistent with quietPills and board headers. */
   topbarBadge: StewardBoardTopbarBadge | null;
   hasLedgerContent: boolean;
   generatedAt: string | null;
@@ -617,33 +604,6 @@ export function buildStewardBoardModel(input: BuildStewardBoardInput): StewardBo
   if (counts.pendingReviewTotalCount > 0) visibleLanes.push('pending_review');
   if (hasLedgerContent) visibleLanes.push('ledger_monitors');
 
-  // Quiet bottom pills: at most 2 pills (0 when nothing urgent/active/recent-review).
-  const quietPills: StewardQuietPill[] = [];
-  if (counts.needsYouCount > 0) {
-    quietPills.push({
-      lane: 'needs_you',
-      count: counts.needsYouCount,
-      tone: 'attention',
-      labelKey: 'loopx.stewardBoard.laneNeedsYou',
-    });
-  }
-  if (counts.inProgressCount > 0) {
-    quietPills.push({
-      lane: 'in_progress',
-      count: counts.inProgressCount,
-      tone: 'live',
-      labelKey: 'loopx.stewardBoard.laneInProgress',
-    });
-  } else if (counts.pendingReviewRecentCount > 0) {
-    quietPills.push({
-      lane: 'pending_review',
-      count: counts.pendingReviewRecentCount,
-      tone: 'neutral',
-      labelKey: 'loopx.stewardBoard.lanePendingReview',
-    });
-  }
-
-  // Single authoritative topbar badge matching the leading quiet pill & board lane header.
   let topbarBadge: StewardBoardTopbarBadge | null = null;
   if (counts.needsYouCount > 0) {
     topbarBadge = { lane: 'needs_you', count: counts.needsYouCount, tone: 'attention' };
@@ -661,7 +621,6 @@ export function buildStewardBoardModel(input: BuildStewardBoardInput): StewardBo
     inProgress,
     pendingReview: { recent, staleBacklog },
     visibleLanes,
-    quietPills,
     topbarBadge,
     hasLedgerContent,
     generatedAt: surface?.generatedAt ?? null,
@@ -685,55 +644,61 @@ export function useStewardSurface(
   refreshTick: number,
   pollIntervalMs = 4000,
 ): StewardSurfaceState {
-  const [surface, setSurface] = useState<StewardSurfaceSnapshot | null>(null);
+  const [reading, setReading] = useState<{
+    api: Api;
+    surface: StewardSurfaceSnapshot | null;
+    error: string | null;
+  }>();
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [localTick, setLocalTick] = useState(0);
-  const apiRef = useRef(api);
-  if (apiRef.current !== api) {
-    apiRef.current = api;
-  }
-
-  useEffect(() => {
-    setSurface(null);
-    setError(null);
-  }, [api]);
+  const request = useRef<() => void>();
+  const reload = useCallback(() => request.current?.(), []);
+  useEffect(() => { setReading(undefined); }, [api]);
 
   useEffect(() => {
     if (!active || !api || api.demo || typeof api.stewardSurface !== 'function') {
       setLoading(false);
       return;
     }
-    let alive = true;
-    const ctrl = new AbortController();
-    const fetchOnce = (initial: boolean) => {
-      if (initial) setLoading(true);
-      api
-        .stewardSurface(ctrl.signal)
-        .then((snap) => {
-          if (!alive || ctrl.signal.aborted) return;
-          setSurface(snap);
-          setError(null);
-          setLoading(false);
-        })
-        .catch((err) => {
-          if (!alive || ctrl.signal.aborted) return;
-          setError(err instanceof Error ? err.message : String(err));
-          setLoading(false);
-        });
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending = false;
+    let again = false;
+
+    // Poll after settlement. A user action or a burst of Todo changes during
+    // a slow read needs one fresh snapshot, without restarting the read.
+    const read = async (foreground: boolean) => {
+      if (pending) { again = true; return; }
+      pending = true;
+      clearTimeout(timer);
+      if (foreground) setLoading(true);
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
+        const surface = await api.stewardSurface(signal);
+        signal.throwIfAborted();
+        setReading({ api, surface, error: null });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const error = err instanceof Error ? err.message : String(err);
+        setReading(prev => ({ api, surface: prev?.api === api ? prev.surface : null, error }));
+      }
+      pending = false;
+      setLoading(false);
+      if (again) {
+        again = false;
+        void read(false);
+      } else if (pollIntervalMs > 0) {
+        timer = setTimeout(() => void read(false), pollIntervalMs);
+      }
     };
-    fetchOnce(true);
-    const timer = pollIntervalMs > 0 ? setInterval(() => fetchOnce(false), pollIntervalMs) : null;
+    request.current = () => { void read(true); };
     return () => {
-      alive = false;
-      ctrl.abort();
-      if (timer) clearInterval(timer);
+      request.current = undefined;
+      clearTimeout(timer);
+      controller.abort();
     };
-  }, [api, active, refreshTick, localTick, pollIntervalMs]);
+  }, [api, active, pollIntervalMs]);
+  useEffect(reload, [api, active, pollIntervalMs, refreshTick, reload]);
 
-  const reload = useCallback(() => {
-    setLocalTick((n) => n + 1);
-  }, []);
-
-  return { surface, loading, error, reload };
+  const current = reading?.api === api ? reading : undefined;
+  return { surface: current?.surface ?? null, loading, error: current?.error ?? null, reload };
 }

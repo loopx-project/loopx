@@ -1,18 +1,48 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+import importlib
 import json
 import math
 from pathlib import Path
 import time
+from typing import Any
 
-from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
-from ..control_plane.runtime.status_projection_cache import (
-    resolve_status_projection_cache_runtime_root,
-)
-from ..turn_identity import normalize_turn_instance_id
-from .turn_rendering import render_loopx_turn_journal_inspection_markdown
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "resolve_goal_command_source": (
+        "..control_plane.runtime.runtime_projection_route",
+        "resolve_goal_command_source",
+    ),
+    "resolve_status_projection_cache_runtime_root": (
+        "..control_plane.runtime.status_projection_cache",
+        "resolve_status_projection_cache_runtime_root",
+    ),
+    "normalize_turn_instance_id": ("..turn_identity", "normalize_turn_instance_id"),
+    "render_loopx_turn_journal_inspection_markdown": (
+        ".turn_rendering",
+        "render_loopx_turn_journal_inspection_markdown",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -41,7 +71,7 @@ def handle_turn_journal_inspection(
     )
 
     try:
-        instance = normalize_turn_instance_id(args.turn_instance_id)
+        instance = _resolve("normalize_turn_instance_id")(args.turn_instance_id)
         identity = (args.goal_id, args.agent_id, instance if instance is not None else args.turn_key)
         session_id = args.match_codex_controller_session
         discover = all(value is None for value in identity)
@@ -62,10 +92,10 @@ def handle_turn_journal_inspection(
         elif not all(identity):
             address = "Turn instance ID" if instance is not None else "Turn key"
             raise ValueError(f"Goal, Agent and {address} must be specified together")
-        registry_path, runtime_root_arg = resolve_goal_command_source(
+        registry_path, runtime_root_arg = _resolve("resolve_goal_command_source")(
             registry_path, runtime_root_arg, args.goal_id,
         )
-        runtime_root = resolve_status_projection_cache_runtime_root(
+        runtime_root = _resolve("resolve_status_projection_cache_runtime_root")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
@@ -85,6 +115,7 @@ def handle_turn_journal_inspection(
         contract_fields = {}
         scope = "todo"
         session_host = "codex-cli"
+        session_file = None
         if args.retry_failed_turn:
             plan = load_loopx_turn_plan_from_journal(
                 runtime_root, goal_id=args.goal_id, turn_key=args.turn_key,
@@ -94,6 +125,27 @@ def handle_turn_journal_inspection(
             # The retained plan, not the operator's current default host, owns
             # the failed Turn's session namespace. Legacy plans remain Codex.
             session_host = str((plan.get("host") or {}).get("kind", "codex-cli"))
+            executor = plan.get("managed_executor")
+            if session_host == "dsh" and isinstance(executor, Mapping):
+                from ..hosts.capabilities import builtin_native_session_file
+
+                session_file = builtin_native_session_file(
+                    session_host, managed_operation="operation_transport" in executor,
+                )
+            elif session_host == "oar" and "oar_runtime" in plan:
+                from ..control_plane.turn_driver.oar_turn_host import (
+                    normalize_oar_turn_runtime_id, oar_turn_session_file,
+                )
+
+                session_file = oar_turn_session_file(normalize_oar_turn_runtime_id(plan["oar_runtime"]))
+
+        def resolve_session(turn_envelope: Mapping[str, Any]) -> dict[str, Any] | None:
+            return codex_cli_session_binding(
+                runtime_root, session_scope=scope, host=session_host,
+                session_file=session_file, include_native_session_digest=True, read_only=True,
+                **(contract_fields or {"turn_envelope": turn_envelope}),
+            )
+
         fmt = output_format(args)
         if args.watch:
             interval = args.watch_interval
@@ -107,7 +159,7 @@ def handle_turn_journal_inspection(
                 print_payload(
                     payload,
                     fmt,
-                    render_loopx_turn_journal_inspection_markdown,
+                    _resolve("render_loopx_turn_journal_inspection_markdown"),
                 )
                 return 1
 
@@ -122,21 +174,13 @@ def handle_turn_journal_inspection(
                         **attachment,
                         retry_failed=bool(args.retry_failed_turn),
                         require_decision_capture=True,
-                        session_binding_resolver=(
-                            lambda turn_envelope: codex_cli_session_binding(
-                                runtime_root,
-                                session_scope=scope,
-                                host=session_host,
-                                include_native_session_digest=True,
-                                **(contract_fields or {"turn_envelope": turn_envelope}),
-                            )
-                        ),
+                        session_binding_resolver=resolve_session,
                     )
                     if payload.get("ok") is not True:
                         print_payload(
                             payload,
                             fmt,
-                            render_loopx_turn_journal_inspection_markdown,
+                            _resolve("render_loopx_turn_journal_inspection_markdown"),
                         )
                         return 1
 
@@ -144,7 +188,7 @@ def handle_turn_journal_inspection(
                         print_payload(
                             payload,
                             fmt,
-                            render_loopx_turn_journal_inspection_markdown,
+                            _resolve("render_loopx_turn_journal_inspection_markdown"),
                         )
                         return 1
 
@@ -201,15 +245,7 @@ def handle_turn_journal_inspection(
             **attachment,
             retry_failed=bool(args.retry_failed_turn),
             require_decision_capture=True,
-            session_binding_resolver=(
-                lambda turn_envelope: codex_cli_session_binding(
-                    runtime_root,
-                    session_scope=scope,
-                    host=session_host,
-                    include_native_session_digest=True,
-                    **(contract_fields or {"turn_envelope": turn_envelope}),
-                )
-            ),
+            session_binding_resolver=resolve_session,
         )
         if discover:
             payload["controller_turn"] = original
@@ -228,6 +264,6 @@ def handle_turn_journal_inspection(
     print_payload(
         payload,
         output_format(args),
-        render_loopx_turn_journal_inspection_markdown,
+        _resolve("render_loopx_turn_journal_inspection_markdown"),
     )
     return 0 if payload.get("ok") else 1

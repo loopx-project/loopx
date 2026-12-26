@@ -1,56 +1,104 @@
 from __future__ import annotations
 
+from importlib import import_module
 import os
 from pathlib import Path
 from typing import Any
 
-from .agent_registry import registered_agent_ids_from_registry
-from .bootstrap_command_pack import (
-    resolve_bootstrap_activation_registry,
-    resolve_bootstrap_project_route,
-)
-from .capabilities.change_quality.policy import change_quality_goal_policy
-from .host_loop_activation import (
-    agent_type_uses_host_managed_skills,
-    build_host_loop_activation_packet,
-    normalize_agent_type,
-    render_agent_type_catalog_markdown,
-    scheduler_command_binding_for_agent_type,
-)
-from .history import load_registry
-from .install_contract import NO_CLONE_INSTALL_URL
-from .hosts.kiro_cli import (
-    KIRO_CLI_GOAL_CLEAR_COMMAND,
-    KIRO_CLI_GOAL_COMPLETION_TOOL,
-    KIRO_CLI_GOAL_DEFAULT_MAX_ITERATIONS,
-    kiro_cli_goal_invocation,
-)
-from .hosts.kiro_cli import (
-    SKILLS_ROOT_LABEL as KIRO_CLI_SKILLS_ROOT_LABEL,
-)
-from .project_prompt import (
-    host_command,
-    render_available_capability_args,
-    render_codex_cli_install_preflight,
-    render_optional_cli_arg,
-    render_quota_guard_command,
-    shell_arg,
-    shell_arg_for_host,
-)
-from .registry import registry_goals
-from .skill_install_readback import (
-    ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
-    configured_host_skills_dir,
-    inspect_skill_install_readback,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_from_registry": (
+        ".agent_registry",
+        "registered_agent_ids_from_registry",
+    ),
+    "resolve_bootstrap_activation_registry": (
+        ".bootstrap_command_pack",
+        "resolve_bootstrap_activation_registry",
+    ),
+    "resolve_bootstrap_project_route": (
+        ".bootstrap_command_pack",
+        "resolve_bootstrap_project_route",
+    ),
+    "validate_optional_bootstrap_inputs": (
+        ".bootstrap_command_pack",
+        "validate_optional_bootstrap_inputs",
+    ),
+    "change_quality_goal_policy": (
+        ".capabilities.change_quality.policy",
+        "change_quality_goal_policy",
+    ),
+    "agent_type_uses_host_managed_skills": (
+        ".host_loop_activation",
+        "agent_type_uses_host_managed_skills",
+    ),
+    "build_host_loop_activation_packet": (
+        ".host_loop_activation",
+        "build_host_loop_activation_packet",
+    ),
+    "normalize_agent_type": (".host_loop_activation", "normalize_agent_type"),
+    "render_agent_type_catalog_markdown": (
+        ".host_loop_activation",
+        "render_agent_type_catalog_markdown",
+    ),
+    "scheduler_command_binding_for_agent_type": (
+        ".host_loop_activation",
+        "scheduler_command_binding_for_agent_type",
+    ),
+    "load_registry": (".history", "load_registry"),
+    "KIRO_CLI_GOAL_CLEAR_COMMAND": (".hosts.kiro_cli", "KIRO_CLI_GOAL_CLEAR_COMMAND"),
+    "KIRO_CLI_GOAL_COMPLETION_TOOL": (
+        ".hosts.kiro_cli",
+        "KIRO_CLI_GOAL_COMPLETION_TOOL",
+    ),
+    "KIRO_CLI_GOAL_DEFAULT_MAX_ITERATIONS": (
+        ".hosts.kiro_cli",
+        "KIRO_CLI_GOAL_DEFAULT_MAX_ITERATIONS",
+    ),
+    "kiro_cli_goal_invocation": (".hosts.kiro_cli", "kiro_cli_goal_invocation"),
+    "KIRO_CLI_SKILLS_ROOT_LABEL": (".hosts.kiro_cli", "SKILLS_ROOT_LABEL"),
+    "host_command": (".project_prompt", "host_command"),
+    "render_available_capability_args": (
+        ".project_prompt",
+        "render_available_capability_args",
+    ),
+    "render_codex_cli_install_preflight": (
+        ".project_prompt",
+        "render_codex_cli_install_preflight",
+    ),
+    "render_optional_cli_arg": (".project_prompt", "render_optional_cli_arg"),
+    "render_quota_guard_command": (".project_prompt", "render_quota_guard_command"),
+    "shell_arg_for_host": (".project_prompt", "shell_arg_for_host"),
+    "registry_goals": (".registry", "registry_goals"),
+    "REQUIRED_HOST_SKILL_IDS": (".skill_install_readback", "REQUIRED_HOST_SKILL_IDS"),
+    "configured_host_skills_dir": (
+        ".skill_install_readback",
+        "configured_host_skills_dir",
+    ),
+    "inspect_skill_install_readback": (
+        ".skill_install_readback",
+        "inspect_skill_install_readback",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SCHEMA_VERSION = "loopx_agent_onboarding_v0"
 HOST_SKILL_DELIVERY_SCHEMA_VERSION = "loopx_host_skill_delivery_v0"
-REQUIRED_HOST_SKILL_IDS = ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS
 CHANGE_QUALITY_SKILL_ID = "loopx-change-quality"
 
 
 def _surface_install_command(agent_type: str, cli_bin: str, project: str) -> str | None:
+    host_command = _resolve("host_command")
     if agent_type in {"codex-app", "codex-app-ssh", "codex-ide-plugin", "codex-cli"}:
         return f"{host_command(cli_bin)} slash-commands --install --surface codex"
     if agent_type == "claude-code":
@@ -78,7 +126,7 @@ def _surface_install_command(agent_type: str, cli_bin: str, project: str) -> str
         # when agent-onboard runs from any cwd.
         return (
             f"{host_command(cli_bin)} slash-commands --install --surface pi "
-            f"--pi-project {shell_arg_for_host(project)}"
+            f"--pi-project {_resolve('shell_arg_for_host')(project)}"
         )
     return None
 
@@ -109,8 +157,9 @@ def _project_skill_command(
     cli_bin: str,
     execute: bool = False,
 ) -> str:
+    shell_arg_for_host = _resolve("shell_arg_for_host")
     parts = [
-        host_command(cli_bin),
+        _resolve("host_command")(cli_bin),
         "project-skill",
         command,
         "--project",
@@ -166,7 +215,7 @@ def _skill_delivery_contract(
                     ),
                 }
             )
-    if not agent_type_uses_host_managed_skills(agent_type):
+    if not _resolve("agent_type_uses_host_managed_skills")(agent_type):
         return {
             "schema_version": HOST_SKILL_DELIVERY_SCHEMA_VERSION,
             "mode": "surface_managed",
@@ -176,28 +225,26 @@ def _skill_delivery_contract(
             "active_project_skill_ids": active_project_skills,
             "project_skill_commands": project_skill_commands,
         }
+    required_host_skill_ids = _resolve("REQUIRED_HOST_SKILL_IDS")
     required_skill_ids = [
-        *REQUIRED_HOST_SKILL_IDS,
+        *required_host_skill_ids,
         *active_project_skills,
     ]
-    ark_managed_agent = agent_type == "ark-managed-agent"
     dsh_native = agent_type == "deepseek-harness-native"
     filesystem_readback = (
-        inspect_skill_install_readback(
+        _resolve("inspect_skill_install_readback")(
             skills_dir=host_skills_dir,
-            required_skill_ids=REQUIRED_HOST_SKILL_IDS,
+            required_skill_ids=required_host_skill_ids,
             source_root=Path(__file__).resolve().parents[1],
         )
-        if ark_managed_agent or dsh_native
+        if dsh_native
         else None
     )
     return {
         "schema_version": HOST_SKILL_DELIVERY_SCHEMA_VERSION,
         "mode": "host_managed",
         "owner": (
-            "loopx_install_script"
-            if ark_managed_agent
-            else "dsh_loopx_plugin"
+            "dsh_loopx_plugin"
             if dsh_native
             else "custom_agent_host"
         ),
@@ -212,44 +259,21 @@ def _skill_delivery_contract(
         "required_skill_ids": required_skill_ids,
         "active_project_skill_ids": active_project_skills,
         "delivery_options": [
-            *(["fixed_install_script"] if ark_managed_agent else []),
             *(["dsh_loopx_init_command"] if dsh_native else []),
             "host_skill_manifest",
             "prompt_injection",
         ],
         **(
             {
-                "preferred_delivery": "fixed_install_script",
+                "preferred_delivery": "dsh_loopx_init_command",
                 "onboarding_role": "read_only_verifier",
                 "onboarding_required_for_install": False,
-                "install_script": "scripts/install-local.sh",
-                "no_clone_install_command": (
-                    f"curl -fsSL {NO_CLONE_INSTALL_URL}"
-                    " | env "
-                    f"LOOPX_SKILLS_DIR={shell_arg(f'{project}/.agents/skills')} "
-                    "LOOPX_ENTRY_HOST_SURFACE=ark-managed-agent "
-                    "LOOPX_INSTALL_SLASH_COMMANDS=0 bash"
-                ),
-                "skills_dir_env": "LOOPX_SKILLS_DIR",
-                "entry_host_surface_env": "LOOPX_ENTRY_HOST_SURFACE",
-                "entry_host_surface": "ark-managed-agent",
-                "target_layout": f"{project}/.agents/skills",
-                "fixed_installer_skill_ids": REQUIRED_HOST_SKILL_IDS,
-                "filesystem_readback": filesystem_readback,
+                "install_command": "/loopx-init",
+                "entry_host_surface": "deepseek-harness-native",
+                "target_layout": "~/.agents/skills",
             }
-            if ark_managed_agent
-            else (
-                {
-                    "preferred_delivery": "dsh_loopx_init_command",
-                    "onboarding_role": "read_only_verifier",
-                    "onboarding_required_for_install": False,
-                    "install_command": "/loopx-init",
-                    "entry_host_surface": "deepseek-harness-native",
-                    "target_layout": "~/.agents/skills",
-                }
-                if dsh_native
-                else {}
-            )
+            if dsh_native
+            else {}
         ),
         "source_repository": "https://github.com/loopx-project/loopx",
         "source_directories": [
@@ -308,12 +332,13 @@ def _bootstrap_pack_command(
         "kiro-cli": "kiro-cli",
         "deepseek-harness": "deepseek-harness",
         "deepseek-harness-native": "deepseek-harness-native",
-        "ark-managed-agent": "ark-managed-agent",
         "manual": "shell",
         "other-agent": "other-agent",
     }
+    shell_arg_for_host = _resolve("shell_arg_for_host")
     parts = [
-        host_command(cli_bin) + render_optional_cli_arg("--runtime-root", runtime_root),
+        _resolve("host_command")(cli_bin)
+        + _resolve("render_optional_cli_arg")("--runtime-root", runtime_root),
         "bootstrap-command-pack",
         "--project",
         shell_arg_for_host(project),
@@ -393,16 +418,16 @@ def _start_instruction(agent_type: str) -> str:
     if agent_type == "kiro-cli":
         return (
             f"Run `/loopx <task>` (the LoopX skill installed in "
-            f"`{KIRO_CLI_SKILLS_ROOT_LABEL}`); after todo writeback, bind the "
-            f"objective with the native `{kiro_cli_goal_invocation()}` command, "
+            f"`{_resolve('KIRO_CLI_SKILLS_ROOT_LABEL')}`); after todo writeback, bind the "
+            f"objective with the native `{_resolve('kiro_cli_goal_invocation')()}` command, "
             f"stating the todo's acceptance criteria inside the goal statement "
             f"because the host derives them from it, and taking N from the "
             f"remaining quota slots (host default is "
-            f"{KIRO_CLI_GOAL_DEFAULT_MAX_ITERATIONS}; "
-            f"`{KIRO_CLI_GOAL_CLEAR_COMMAND}` cancels). "
+            f"{_resolve('KIRO_CLI_GOAL_DEFAULT_MAX_ITERATIONS')}; "
+            f"`{_resolve('KIRO_CLI_GOAL_CLEAR_COMMAND')}` cancels). "
             f"Start every turn and native goal iteration with `quota "
             f"should-run`, and settle through the built-in "
-            f"`{KIRO_CLI_GOAL_COMPLETION_TOOL}` tool only after LoopX writeback "
+            f"`{_resolve('KIRO_CLI_GOAL_COMPLETION_TOOL')}` tool only after LoopX writeback "
             f"so its completion contract cites the same evidence."
         )
     if agent_type == "deepseek-harness":
@@ -418,11 +443,6 @@ def _start_instruction(agent_type: str) -> str:
             "Install the DSH LoopX plugin, run `/loopx-init`, then invoke the `loopx` "
             "skill with the task text. The plugin driver continues the exact live "
             "DSH session only after `quota should-run` admits another step."
-        )
-    if agent_type == "ark-managed-agent":
-        return (
-            "Use `$loopx <task>` as the ordinary task entry; after its todo "
-            "writeback, submit the generated Goal task body exactly once."
         )
     if agent_type == "manual":
         return "Use the CLI packet and wire an external scheduler, or run quota/status/todo commands manually."
@@ -445,19 +465,24 @@ def build_agent_onboarding_packet(
     runtime_root_arg: str | None = None,
     explicit_project_registry: Path | None = None,
 ) -> dict[str, Any]:
-    canonical_agent_type = normalize_agent_type(agent_type)
-    runtime_root_override, (inspection, _) = resolve_bootstrap_project_route(
+    canonical_agent_type = _resolve("normalize_agent_type")(agent_type)
+    goal_id, agent_id, cli_bin = _resolve("validate_optional_bootstrap_inputs")(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        cli_bin=cli_bin,
+    )
+    runtime_root_override, (inspection, _) = _resolve("resolve_bootstrap_project_route")(
         project, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
         explicit_project_registry=explicit_project_registry if canonical_agent_type == "codex-app" else None,
     )
     resolved_project = str(inspection["project"])
     resolved_goal_id = str(inspection["goal_id"])
     registry_path = Path(str(inspection["registry"]))
-    registry = load_registry(registry_path) if registry_path.exists() else {}
+    registry = _resolve("load_registry")(registry_path) if registry_path.exists() else {}
     goal = next(
         (
             item
-            for item in registry_goals(registry)
+            for item in _resolve("registry_goals")(registry)
             if str(item.get("id") or "") == resolved_goal_id
         ),
         {},
@@ -479,7 +504,7 @@ def build_agent_onboarding_packet(
     )
     active_project_skill_ids = (
         [CHANGE_QUALITY_SKILL_ID]
-        if change_quality_goal_policy(goal)["enabled"]
+        if _resolve("change_quality_goal_policy")(goal)["enabled"]
         else []
     )
     skill_delivery = _skill_delivery_contract(
@@ -487,18 +512,18 @@ def build_agent_onboarding_packet(
         project=resolved_project,
         cli_bin=cli_bin,
         active_project_skill_ids=active_project_skill_ids,
-        host_skills_dir=configured_host_skills_dir(os.environ),
+        host_skills_dir=_resolve("configured_host_skills_dir")(os.environ),
     )
-    registered_agents = registered_agent_ids_from_registry(
+    registered_agents = _resolve("registered_agent_ids_from_registry")(
         registry_path,
         resolved_goal_id,
     )
-    activation_registry = resolve_bootstrap_activation_registry(
+    activation_registry = _resolve("resolve_bootstrap_activation_registry")(
         canonical_agent_type, registry_path,
         connected=inspection.get("connection_state") == "connected",
         runtime_root_override=runtime_root_override,
     )
-    host_loop_activation = build_host_loop_activation_packet(
+    host_loop_activation = _resolve("build_host_loop_activation_packet")(
         agent_type=canonical_agent_type,
         goal_id=resolved_goal_id,
         cli_bin=cli_bin,
@@ -526,21 +551,26 @@ def build_agent_onboarding_packet(
         available_capabilities=normalized_available_capabilities,
         runtime_root=runtime_root_override,
     )
+    host_command = _resolve("host_command")
+    render_optional_cli_arg = _resolve("render_optional_cli_arg")
+    shell_arg_for_host = _resolve("shell_arg_for_host")
     commands: dict[str, Any] = {
-        "doctor_or_install": render_codex_cli_install_preflight(
+        "doctor_or_install": _resolve("render_codex_cli_install_preflight")(
             cli_bin=cli_bin,
             doctor_agent_type=canonical_agent_type,
         ),
         "bootstrap_command_pack": bootstrap_pack_command,
         "quota_guard": (
-            render_quota_guard_command(
+            _resolve("render_quota_guard_command")(
                 resolved_goal_id,
                 cli_bin=cli_bin,
                 registry_path=activation_registry,
                 runtime_root=runtime_root_override,
                 agent_id=str(selected_agent_id) if selected_agent_id else None,
                 available_capabilities=normalized_available_capabilities,
-                **scheduler_command_binding_for_agent_type(canonical_agent_type),
+                **_resolve("scheduler_command_binding_for_agent_type")(
+                    canonical_agent_type
+                ),
             )
             if activation_allowed
             else None
@@ -556,7 +586,9 @@ def build_agent_onboarding_packet(
                 if selected_agent_id
                 else ""
             )
-            + render_available_capability_args(normalized_available_capabilities)
+            + _resolve("render_available_capability_args")(
+                normalized_available_capabilities
+            )
         ),
     }
     if install_command:
@@ -625,7 +657,16 @@ def build_agent_onboarding_packet(
 
 def render_agent_onboarding_markdown(payload: dict[str, Any]) -> str:
     if not payload.get("ok"):
-        return render_agent_type_catalog_markdown(payload)
+        if isinstance(payload.get("agent_type_catalog"), dict):
+            return _resolve("render_agent_type_catalog_markdown")(payload)
+        return "\n".join(
+            [
+                "# LoopX Agent Onboarding Error",
+                "",
+                f"- ok: `{payload.get('ok')}`",
+                f"- error: {payload.get('error')}",
+            ]
+        )
     commands = payload.get("commands") if isinstance(payload.get("commands"), dict) else {}
     activation = (
         payload.get("host_loop_activation")

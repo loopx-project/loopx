@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import (
     EffectRuntimePermanentIOError,
     EffectRuntimeStartupError,
@@ -152,9 +152,312 @@ def test_readiness_is_independent_of_blocked_capability_discovery(monkeypatch):
     assert len(results) == 1
 
 
+def test_chat_readiness_reports_bound_scan_roots_file_and_discovers_added_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.chat.server import serve_chat
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    fixed_root = tmp_path / "fixed-root"
+    fixed_root.mkdir()
+    outside_project = tmp_path / "outside-project"
+    outside_project.mkdir()
+    workdirs_file = tmp_path / "workbench-data" / "workdirs.json"
+    workdirs_file.parent.mkdir(parents=True)
+
+    observed: list[tuple[dict[str, object], set[str], set[str]]] = []
+    real_serve_forever = ChatHTTPServer.serve_forever
+
+    def probe_live_server(self: ChatHTTPServer, *_args, **_kwargs) -> None:
+        thread = threading.Thread(target=real_serve_forever, args=(self,), daemon=True)
+        thread.start()
+        try:
+            payload = json.loads(
+                _request(self.server_port, method="GET", origin=None, path="/api/chat/readiness").read()
+            )
+            before = {
+                item["workspace_path"]
+                for item in self.runtime_controller.project_contexts.available()
+            }
+            workdirs_file.write_text(json.dumps([str(outside_project)]), encoding="utf-8")
+            after = {
+                item["workspace_path"]
+                for item in self.runtime_controller.project_contexts.available()
+            }
+            observed.append((payload, before, after))
+        finally:
+            if workdirs_file.exists():
+                workdirs_file.unlink()
+            self.shutdown()
+            thread.join(5)
+
+    monkeypatch.setattr(ChatHTTPServer, "serve_forever", probe_live_server)
+    serve_chat(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=tmp_path / "runtime-unbound",
+        scan_roots=[fixed_root],
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+    serve_chat(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=tmp_path / "runtime-bound",
+        scan_roots=[fixed_root],
+        scan_roots_file=workdirs_file,
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+
+    (unbound_payload, unbound_before, unbound_after), (bound_payload, bound_before, bound_after) = observed
+    assert "scan_roots_file" not in unbound_payload
+    assert bound_payload["scan_roots_file"] == str(workdirs_file.resolve())
+    outside_resolved = str(outside_project.resolve())
+    assert outside_resolved not in unbound_before
+    assert outside_resolved not in unbound_after
+    assert outside_resolved not in bound_before
+    assert outside_resolved in bound_after
+
+
+def test_macos_launchagent_scan_roots_file_recovery_and_real_chat_preview(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import plistlib
+    import shlex
+    import subprocess
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("macOS LaunchAgent script test requires POSIX shell")
+
+    from loopx.chat.action_normalization import WorkspaceNotGranted
+    from loopx.chat.server import serve_chat
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "macos-dashboard-launchagent.sh"
+    home = tmp_path / "home"
+    fake_bin = tmp_path / "fake-bin"
+    static_root = tmp_path / "static-projects"
+    static_project = static_root / "existing-project"
+    outside_project = tmp_path / "outside-project"
+    unlisted_project = tmp_path / "unlisted-project"
+    runtime_root = tmp_path / "chat-runtime"
+    registry = tmp_path / "custom-registry.json"
+    workdirs_file = tmp_path / "workbench-data" / "workdirs.json"
+    assets_dir = tmp_path / "assets"
+    for path in (home, fake_bin, static_project, outside_project, unlisted_project, runtime_root, workdirs_file.parent, assets_dir):
+        path.mkdir(parents=True, exist_ok=True)
+    (static_project / "README.md").write_text("# Existing\n", encoding="utf-8")
+    (outside_project / "README.md").write_text("# Outside\n", encoding="utf-8")
+    (unlisted_project / "README.md").write_text("# Unlisted\n", encoding="utf-8")
+    (assets_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    registry.write_text(json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": []}), encoding="utf-8")
+    workdirs_file.write_text(json.dumps([str(outside_project)]), encoding="utf-8")
+
+    for name, body in (
+        ("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n"),
+        ("launchctl", "#!/bin/sh\nexit 0\n"),
+        (
+            "curl",
+            '#!/bin/sh\necho \'{"ok":true,"schema_version":"loopx_chat_capabilities_v1","status_contract":{"schema_version":2,"producer":"loopx status"},"runtime_identity":{"schema_version":"loopx_runtime_identity_v1","package_version":"2.4.3","release_id":"test-rel","source_revision":"test-rev"}}\'\n',
+        ),
+        ("codex", "#!/bin/sh\nexit 0\n"),
+        ("claude", "#!/bin/sh\nexit 0\n"),
+        (
+            "loopx",
+            "#!/bin/sh\n"
+            'if [ "$1" = "--format" ] && [ "$2" = "json" ] && [ "$3" = "doctor" ]; then '
+            'echo \'{"ok":true,"service_runtime_identity":{"schema_version":"loopx_runtime_identity_v1","package_version":"2.4.3","release_id":"test-rel","source_revision":"test-rev"}}\'; exit 0; fi\n'
+            "exit 0\n",
+        ),
+    ):
+        tool = fake_bin / name
+        tool.write_text(body, encoding="utf-8")
+        tool.chmod(0o755)
+
+    def run_launchagent(action: str, extra_env: dict[str, str] | None = None) -> dict[str, object]:
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "LOOPX_REPO_ROOT": str(repo_root),
+            "LOOPX_BIN_DIR": str(fake_bin),
+            "LOOPX_PYTHON": sys.executable,
+            "LOOPX_GLOBAL_REGISTRY": str(registry),
+            "LOOPX_CHAT_RUNTIME_ROOT": str(runtime_root),
+            "LOOPX_CHAT_SCAN_PATHS_JSON": json.dumps([str(static_root)]),
+            "LOOPX_CHAT_IDLE_TIMEOUT_SECONDS": "",
+            "LOOPX_CHAT_HARD_TIMEOUT_SECONDS": "",
+            "CODEX_HOME": str(tmp_path / "codex-home"),
+            "LOOPX_CHAT_CODEX_HOME": str(tmp_path / "chat-codex-home"),
+        }
+        env.pop("LOOPX_CHAT_SCAN_ROOTS_FILE", None)
+        if extra_env:
+            env.update(extra_env)
+        subprocess.run([str(script), action], cwd=repo_root, env=env, check=True, capture_output=True, text=True)
+        plist_path = home / "Library" / "LaunchAgents" / "com.loopx.chat.plist"
+        with plist_path.open("rb") as stream:
+            return plistlib.load(stream)
+
+    def parse_chat_flags(plist: dict[str, object]) -> tuple[list[Path], Path | None]:
+        program_args = plist["ProgramArguments"]
+        assert isinstance(program_args, list) and len(program_args) == 3
+        words = shlex.split(str(program_args[2]))
+        scan_paths: list[Path] = []
+        scan_roots_file: Path | None = None
+        for idx, word in enumerate(words):
+            if word == "--scan-path":
+                scan_paths.append(Path(words[idx + 1]))
+            elif word == "--scan-roots-file":
+                scan_roots_file = Path(words[idx + 1])
+        return scan_paths, scan_roots_file
+
+    # 1. Fresh install has KeepAlive + static --scan-path, no dynamic --scan-roots-file.
+    install_plist = run_launchagent("install")
+    assert install_plist["KeepAlive"] is True
+    assert install_plist["EnvironmentVariables"]["LOOPX_GLOBAL_REGISTRY"] == str(registry)
+    assert install_plist["EnvironmentVariables"]["LOOPX_CHAT_RUNTIME_ROOT"] == str(runtime_root.resolve())
+    assert install_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == ""
+    install_scan_paths, install_roots_file = parse_chat_flags(install_plist)
+    assert install_scan_paths == [static_root.resolve()]
+    assert install_roots_file is None
+
+    # 2. Plain restart keeps original registry/runtime and does not widen access silently.
+    restart_plist = run_launchagent("restart")
+    assert restart_plist["EnvironmentVariables"]["LOOPX_GLOBAL_REGISTRY"] == str(registry)
+    assert restart_plist["EnvironmentVariables"]["LOOPX_CHAT_RUNTIME_ROOT"] == str(runtime_root.resolve())
+    assert restart_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == ""
+    restart_scan_paths, restart_roots_file = parse_chat_flags(restart_plist)
+    assert restart_scan_paths == [static_root.resolve()]
+    assert restart_roots_file is None
+
+    # 3. Managed recovery sets LOOPX_CHAT_SCAN_ROOTS_FILE, preserves registry/store, and survives plain restart.
+    recovered_plist = run_launchagent("restart", {"LOOPX_CHAT_SCAN_ROOTS_FILE": str(workdirs_file)})
+    assert recovered_plist["EnvironmentVariables"]["LOOPX_GLOBAL_REGISTRY"] == str(registry)
+    assert recovered_plist["EnvironmentVariables"]["LOOPX_CHAT_RUNTIME_ROOT"] == str(runtime_root.resolve())
+    assert recovered_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == str(workdirs_file.resolve())
+    preserved_plist = run_launchagent("restart")
+    assert preserved_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == str(workdirs_file.resolve())
+    recovered_scan_paths, recovered_roots_file = parse_chat_flags(preserved_plist)
+    assert recovered_scan_paths == [static_root.resolve()]
+    assert recovered_roots_file == workdirs_file.resolve()
+
+    # Exercise real Chat readiness, existing-session continuity, and goal.create preview
+    # with both unbound and recovered plist flags against the same preserved store.
+    existing_session_id: str | None = None
+    results: list[dict[str, object]] = []
+    real_serve_forever = ChatHTTPServer.serve_forever
+
+    def probe_preview(self: ChatHTTPServer, *_args, **_kwargs) -> None:
+        nonlocal existing_session_id
+        if existing_session_id is None:
+            created = self.chat_store.create_session(
+                goal_id="existing-goal",
+                agent_id="codex",
+                adapter_kind="codex_cli",
+                upstream_thread_id="thread-existing-launchagent",
+            )
+            existing_session_id = str(created["session_id"])
+        thread = threading.Thread(target=real_serve_forever, args=(self,), daemon=True)
+        thread.start()
+        try:
+            readiness = json.loads(
+                _request(self.server_port, method="GET", origin=None, path="/api/chat/readiness").read()
+            )
+            sessions_payload = json.loads(
+                _request(self.server_port, method="GET", origin=None, path="/api/chat/sessions").read()
+            )
+            session_ids = [
+                str(item.get("session_id"))
+                for item in sessions_payload.get("sessions", [])
+                if isinstance(item, dict)
+            ]
+            def try_preview(workspace: Path, key: str) -> str:
+                try:
+                    proposal = self.action_service.preview(
+                        {
+                            "action_kind": "goal.create",
+                            "context": {"kind": "manager", "goal_id": None},
+                            "idempotency_key": key,
+                            "summary": f"Create goal in {workspace.name}",
+                            "normalized_parameters": {
+                                "goal_id": f"goal-{key}",
+                                "title": workspace.name,
+                                "objective": "Verify LaunchAgent scan roots",
+                                "agent_id": "codex",
+                                "open_session": False,
+                                "workspace_path": str(workspace),
+                            },
+                        }
+                    )
+                    return "ok" if proposal.get("proposal_id") else "missing_preview"
+                except WorkspaceNotGranted:
+                    return "denied"
+
+            results.append(
+                {
+                    "readiness": readiness,
+                    "session_ids": session_ids,
+                    "static": try_preview(static_project, "static-case"),
+                    "outside": try_preview(outside_project, "outside-case"),
+                    "unlisted": try_preview(unlisted_project, "unlisted-case"),
+                }
+            )
+        finally:
+            self.shutdown()
+            thread.join(5)
+
+    monkeypatch.setattr(ChatHTTPServer, "serve_forever", probe_preview)
+    serve_chat(
+        registry_path=registry,
+        runtime_root_override=runtime_root,
+        scan_roots=install_scan_paths,
+        scan_roots_file=install_roots_file,
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+    serve_chat(
+        registry_path=registry,
+        runtime_root_override=runtime_root,
+        scan_roots=recovered_scan_paths,
+        scan_roots_file=recovered_roots_file,
+        host="127.0.0.1",
+        port=0,
+        assets_dir=assets_dir,
+    )
+
+    unbound_res, recovered_res = results
+    assert existing_session_id is not None
+    assert "scan_roots_file" not in unbound_res["readiness"]
+    assert existing_session_id in unbound_res["session_ids"]
+    assert unbound_res["static"] == "ok"
+    assert unbound_res["outside"] == "denied"
+    assert unbound_res["unlisted"] == "denied"
+
+    assert recovered_res["readiness"]["scan_roots_file"] == str(workdirs_file.resolve())
+    assert existing_session_id in recovered_res["session_ids"]
+    assert recovered_res["static"] == "ok"
+    assert recovered_res["outside"] == "ok"
+    assert recovered_res["unlisted"] == "denied"
+
+    # Explicit empty env clears the persisted binding cleanly.
+    cleared_plist = run_launchagent("restart", {"LOOPX_CHAT_SCAN_ROOTS_FILE": ""})
+    assert cleared_plist["EnvironmentVariables"]["LOOPX_CHAT_SCAN_ROOTS_FILE"] == ""
+    _, cleared_roots_file = parse_chat_flags(cleared_plist)
+    assert cleared_roots_file is None
+
+
 def test_chat_keeps_its_startup_identity_after_package_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     current = {"schema_version": "loopx_runtime_identity_v1", "package_fingerprint": "sha256:original"}
-    monkeypatch.setattr("loopx.chat_server.release_runtime_identity", lambda: dict(current))
+    monkeypatch.setattr("loopx.chat.server.release_runtime_identity", lambda: dict(current))
     server, thread = _start_server()
     try:
         current["package_fingerprint"] = "sha256:replacement"
@@ -778,6 +1081,248 @@ def test_workspace_directory_states_no_warning_for_a_present_registry(tmp_path) 
         assert payload["goals"] == []
         assert payload["contract"]["warnings"] == []
         assert payload["contract"]["summary"]["warnings"] == 0
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_owner_confirmed_typed_chat_action_closes_and_supersedes_unclaimed_multi_agent_todos(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.todos.mutation_api import add_goal_todo
+    from loopx.global_registry import sync_project_registry_to_global
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_authority,
+        isolate_sqlite_runtime,
+    )
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime = tmp_path / "runtime"
+    project = tmp_path / "project"
+    state = project / ".loopx" / "goals" / "goal-multi" / "ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("# Multi-Agent Goal\n\n## Agent Todo\n\n## User Todo\n", encoding="utf-8")
+    registry = project / ".loopx" / "registry.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({
+        "schema_version": "0.1",
+        "common_runtime_root": str(runtime),
+        "goals": [{
+            "id": "goal-multi",
+            "display_name": "Multi-Agent Goal",
+            "domain": "steward-hygiene",
+            "status": "active",
+            "repo": str(project),
+            "state_file": str(state.relative_to(project)),
+            "adapter": {"kind": "generic_project_goal_v0", "status": "connected"},
+            "authority_sources": [],
+            "coordination": {
+                "agent_model": "peer_v1",
+                "registered_agents": ["agent-a", "agent-b", "agent-c"],
+            },
+        }],
+    }), encoding="utf-8")
+    initialize_canonical_authority(
+        runtime,
+        "goal-multi",
+        build_todo_runtime_shadow_projection(goal_id="goal-multi", handoff_mode="hard_lease", todos=[]),
+        state_path=state,
+        provider="sqlite",
+    )
+    assert sync_project_registry_to_global(
+        registry_path=registry,
+        runtime_root_override=str(runtime),
+        goal_id="goal-multi",
+        dry_run=False,
+    )["ok"]
+    active_id = str(add_goal_todo(
+        registry_path=registry,
+        goal_id="goal-multi",
+        role="agent",
+        text="Active claimed lane",
+        priority="P0",
+        claimed_by="agent-a",
+        agent_id="agent-a",
+    )["todo_id"])
+    dup_id = str(add_goal_todo(
+        registry_path=registry,
+        goal_id="goal-multi",
+        role="agent",
+        text="Duplicate unclaimed lane",
+        priority="P0",
+        excluded_agents=["agent-a", "agent-b"],
+        agent_id="agent-c",
+    )["todo_id"])
+    merged_id = str(add_goal_todo(
+        registry_path=registry,
+        goal_id="goal-multi",
+        role="agent",
+        text="Already satisfied unclaimed lane",
+        priority="P0",
+        excluded_agents=["agent-a", "agent-b"],
+        agent_id="agent-c",
+    )["todo_id"])
+    server, thread = _start_server()
+    server.action_store = ChatActionStore(tmp_path / "actions")
+    server.action_service = ChatActionService(
+        store=server.action_store,
+        registry_path=runtime / "registry.global.json",
+        runtime_root_override=runtime,
+    )
+    try:
+        # 1. Claimed Todo still rejects actorless completion with actor_required,
+        #    non-terminal edit on an unclaimed Todo still requires a registered actor,
+        #    and supersede without successor_todo_ids fails normalization.
+        claimed_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Attempt to close claimed task without actor",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": active_id,
+                    "operation": "complete",
+                    "note": "Should not close claimed task",
+                    "no_followup": True,
+                },
+                "context": {},
+                "idempotency_key": "claimed-denied",
+            }).encode(),
+        )
+        claimed_payload = json.loads(claimed_resp.read())
+        assert claimed_resp.status == 400
+        assert claimed_payload["error_code"] == "actor_required"
+
+        edit_unclaimed_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Attempt actorless priority edit on unclaimed task",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": dup_id,
+                    "operation": "edit",
+                    "priority": "P2",
+                },
+                "context": {},
+                "idempotency_key": "edit-unclaimed-denied",
+            }).encode(),
+        )
+        edit_unclaimed_payload = json.loads(edit_unclaimed_resp.read())
+        assert edit_unclaimed_resp.status == 400
+        assert edit_unclaimed_payload["error_code"] == "actor_not_registered"
+
+        missing_succ_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Supersede without successor_todo_ids",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": dup_id,
+                    "operation": "supersede",
+                },
+                "context": {},
+                "idempotency_key": "supersede-missing-successor",
+            }).encode(),
+        )
+        missing_succ_payload = json.loads(missing_succ_resp.read())
+        assert missing_succ_resp.status == 400
+        assert missing_succ_payload["error_code"] == "invalid_action_preview"
+
+        # 2. Unclaimed duplicate Todo with excluded_agents succeeds via supersede preview + apply.
+        sup_preview_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Supersede duplicate unclaimed Todo",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": dup_id,
+                    "operation": "supersede",
+                    "successor_todo_ids": [active_id],
+                    "note": "Duplicate of active lane",
+                },
+                "context": {},
+                "idempotency_key": "owner-supersede-dup",
+            }).encode(),
+        )
+        sup_preview = json.loads(sup_preview_resp.read())
+        assert sup_preview_resp.status == 201, sup_preview
+        sup_id = sup_preview["proposal"]["proposal_id"]
+        sup_apply_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path=f"/api/actions/{sup_id}/apply",
+            body=b"{}",
+        )
+        sup_applied = json.loads(sup_apply_resp.read())
+        assert sup_apply_resp.status == 200, sup_applied
+        assert sup_applied["proposal"]["status"] == "applied", sup_applied
+        assert sup_applied["proposal"]["receipt"]["outcome"] == "todo_superseded"
+
+        # 3. Unclaimed already-merged Todo with excluded_agents succeeds via complete preview + apply.
+        cmp_preview_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Complete already-merged unclaimed Todo",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": merged_id,
+                    "operation": "complete",
+                    "note": "Delivered in PR #11621",
+                    "evidence": "https://github.com/loopx-project/loopx/pull/11621",
+                    "no_followup": True,
+                },
+                "context": {},
+                "idempotency_key": "owner-complete-merged",
+            }).encode(),
+        )
+        cmp_preview = json.loads(cmp_preview_resp.read())
+        assert cmp_preview_resp.status == 201, cmp_preview
+        cmp_id = cmp_preview["proposal"]["proposal_id"]
+        cmp_apply_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path=f"/api/actions/{cmp_id}/apply",
+            body=b"{}",
+        )
+        cmp_applied = json.loads(cmp_apply_resp.read())
+        assert cmp_apply_resp.status == 200, cmp_applied
+        assert cmp_applied["proposal"]["status"] == "applied", cmp_applied
+        assert cmp_applied["proposal"]["receipt"]["outcome"] == "todo_completed"
+
+        after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-multi", include_leases=True)
+        assert after is not None
+        by_id = {item["todo_id"]: item for item in after["todos"]}
+        assert by_id[active_id]["status"] == "open"
+        assert by_id[dup_id]["status"] == "done"
+        assert by_id[dup_id]["successor_todo_ids"] == [active_id]
+        assert by_id[merged_id]["status"] == "done"
+        assert by_id[merged_id]["evidence"] == "https://github.com/loopx-project/loopx/pull/11621"
+        assert str(tmp_path) not in json.dumps(sup_applied)
+        assert str(tmp_path) not in json.dumps(cmp_applied)
     finally:
         server.shutdown()
         thread.join(timeout=5)

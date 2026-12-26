@@ -75,8 +75,9 @@ export interface Usage {
 
 /** One model request's token accounting, as the agent reported it (the daemon's UsageSample, mirrored). */
 export interface UsageSample {
-  /** request: one model call; update: a native counter delta that stands for the latest call. */
-  scope: 'request' | 'update';
+  /** request: one model call; update: a native counter delta that stands for the latest call;
+   *  session: a session-cumulative total projected from OAR (not one request). */
+  scope: 'request' | 'update' | 'session';
   model?: string;
   input?: number;
   output?: number;
@@ -351,7 +352,9 @@ export function channelRows(channel: TurnChannel, text: string): Array<{ kind: '
 
 export type Item =
   | { kind: 'handover-summary'; key: string; turnId: string; target: string; done: boolean; version: number }
-  | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean }
+  | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean;
+      /** A Goal permission auto-refusal: the timeline says what was blocked and how to allow it. */
+      readonlyRefusal?: boolean; permission?: string }
   | { kind: 'model-switch'; key: string; turnId: string; model: string; previous: string; reason: string }
   | { kind: 'quota-resume'; key: string; turnId: string | null; resetsAt?: string }
   | { kind: 'turn-retry'; key: string; turnId: string | null; attempt: number; max: number }
@@ -362,7 +365,7 @@ export type Item =
    */
   | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
-  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; childTaskReport?: ChildTaskReport; at?: string }
+  | { kind: 'user'; steered?: boolean; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; childTaskReport?: ChildTaskReport; at?: string }
   /** The turn's answer: the text after everything the agent did. */
   | { kind: 'assistant'; key: string; turnId: string; text: string; done: boolean }
   /**
@@ -383,6 +386,7 @@ export type Item =
       /** From the turn's start to its end; until it ends, to the last thing that happened. */
       startedAt: string;
       endedAt: string | null;
+      replyAt?: string;
       /** Precomputed local image paths observed in this work block (for collapsed history folds). */
       images?: string[];
       done: boolean;
@@ -480,14 +484,56 @@ export function withQuote(quote: string, body: string): string {
   return rest ? `${quoted}\n\n${rest}` : quoted;
 }
 
-/** A passage picked out of the conversation to talk about, with what the user says about it. */
+/** An image quoted out of the conversation to refer to in the next message. */
+export type NoteImage =
+  | { kind: 'file'; path: string }
+  | { kind: 'attachment'; id: string }
+  | { kind: 'url'; url: string };
+
+const ATTACHMENT_IMAGE = /^attachment:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function formatNoteImage(image: NoteImage): string {
+  return image.kind === 'attachment' ? `attachment:${image.id}` : image.kind === 'url' ? image.url : image.path;
+}
+
+export function parseNoteImage(raw: string): NoteImage | undefined {
+  const value = raw.trim();
+  if (!value) return undefined;
+  const att = ATTACHMENT_IMAGE.exec(value);
+  if (att) return { kind: 'attachment', id: att[1] };
+  if (/^https?:\/\//i.test(value)) return { kind: 'url', url: value };
+  return { kind: 'file', path: value };
+}
+
+export function noteImageKey(image: NoteImage): string {
+  return `${image.kind}:${formatNoteImage(image)}`;
+}
+
+export function noteImageLabel(image: NoteImage, fallback = 'image'): string {
+  if (image.kind === 'attachment') return fallback;
+  if (image.kind === 'url') {
+    try {
+      const last = new URL(image.url).pathname.split('/').filter(Boolean).pop();
+      return last ? decodeURIComponent(last) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  return image.path.split(/[\\/]/).pop()?.trim() || fallback;
+}
+
+/** A passage or image picked out of the conversation to talk about, with what the user says about it. */
 export interface Note {
   quote: string;
-  /** Optional: a passage can go along on its own. */
+  /** Optional: a passage or image can go along on its own. */
   comment: string;
   /** The thread-relative path the passage was picked out of, when it is a file's text. Parsed by
    * the agent as the 文件： line, so the note can be found in the file without line numbers. */
   file?: string;
+  /** An image quoted out of the conversation, serialised as the 图片： line. */
+  image?: NoteImage;
+  /** 1-based indices into the message's attached images bound to this note, serialised as 附图：图片 X. */
+  attachedImages?: number[];
   /** The earlier conversation of a handover chain the passage was picked out of. The agent cannot
    * see that one, so the note says where to read it; the person sees the note as any other. */
   source?: NoteSource;
@@ -500,10 +546,42 @@ export interface NoteSource { threadId: string; turnId: string; elsewhere?: bool
 
 const NOTE_HEAD = /^\[注释 (\d+)\]$/;
 const NOTE_FILE = '文件：';
+const NOTE_IMAGE = '图片：';
+const NOTE_ATTACHED = '附图：';
+const NOTE_ATTACHED_ITEM = /^图片\s*([1-9]\d*)$/;
+const MAX_ATTACHED_IMAGE_INDEX = 9999;
 const NOTE_COMMENT = '评论：';
 const NOTE_ELSEWHERE = '另一个会话';
 const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history (\S+) --turn (\S+) 读$/;
 const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_ELSEWHERE : '交接前的会话'}，原文和上下文用 loopx-context history ${source.threadId} --turn ${source.turnId} 读`;
+
+function normalizeAttachedImages(indices?: readonly number[]): number[] | undefined {
+  if (!indices?.length) return undefined;
+  const unique = [...new Set(indices.filter((n) => Number.isSafeInteger(n) && n >= 1 && n <= MAX_ATTACHED_IMAGE_INDEX))].sort((a, b) => a - b);
+  return unique.length ? unique : undefined;
+}
+
+export function formatNoteAttachedImages(indices: readonly number[]): string {
+  return indices.map((n) => `图片 ${n}`).join('、');
+}
+
+export function parseNoteAttachedImages(raw: string): number[] | undefined {
+  const parts = raw.split(/[、,，]/).map((part) => part.trim());
+  if (!parts.length || parts.some((part) => !part)) return undefined;
+  const indices: number[] = [];
+  const seen = new Set<number>();
+  for (const part of parts) {
+    const match = NOTE_ATTACHED_ITEM.exec(part);
+    if (!match) return undefined;
+    const value = Number(match[1]);
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_ATTACHED_IMAGE_INDEX || seen.has(value)) {
+      return undefined;
+    }
+    seen.add(value);
+    indices.push(value);
+  }
+  return indices.sort((a, b) => a - b);
+}
 
 /**
  * A message with numbered notes in front, in plain text any agent reads and can refer back to
@@ -511,6 +589,8 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  *
  *   [注释 1]
  *   文件：writing/题目.md
+ *   图片：docs/metrics/overview-q4.png
+ *   附图：图片 1、图片 2
  *   来源：交接前的会话，原文和上下文用 loopx-context history THREAD --turn TURN 读
  *   > the passage
  *   评论：what the user says about it
@@ -519,13 +599,24 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  */
 export function withNotes(notes: Note[], body: string): string {
   const blocks = notes.map((note, i) => {
-    const quoted = note.quote
-      .trim()
-      .split('\n')
-      .map((line) => `> ${line}`.trimEnd())
-      .join('\n');
+    const trimmed = note.quote.trim();
+    const quoted = trimmed
+      ? trimmed
+          .split('\n')
+          .map((line) => `> ${line}`.trimEnd())
+          .join('\n')
+      : '';
     const comment = note.comment.trim().replace(/\s*\n\s*/g, ' ');
-    return [`[注释 ${i + 1}]`, ...(note.file ? [NOTE_FILE + note.file] : []), ...(note.source ? [sourceLine(note.source)] : []), quoted, ...(comment ? [NOTE_COMMENT + comment] : [])].join('\n');
+    const attachedImages = normalizeAttachedImages(note.attachedImages);
+    return [
+      `[注释 ${i + 1}]`,
+      ...(note.file ? [NOTE_FILE + note.file] : []),
+      ...(note.image ? [NOTE_IMAGE + formatNoteImage(note.image)] : []),
+      ...(attachedImages ? [NOTE_ATTACHED + formatNoteAttachedImages(attachedImages)] : []),
+      ...(note.source ? [sourceLine(note.source)] : []),
+      ...(quoted ? [quoted] : []),
+      ...(comment ? [NOTE_COMMENT + comment] : []),
+    ].join('\n');
   });
   const rest = body.trim();
   return [...blocks, ...(rest ? [rest] : [])].join('\n\n');
@@ -543,13 +634,17 @@ export function splitNotes(text: string): { notes: Note[]; body: string } {
     i += 1;
     let file: string | undefined;
     if (i < lines.length && lines[i].startsWith(NOTE_FILE)) file = lines[i++].slice(NOTE_FILE.length).trim() || undefined;
+    let image: NoteImage | undefined;
+    if (i < lines.length && lines[i].startsWith(NOTE_IMAGE)) image = parseNoteImage(lines[i++].slice(NOTE_IMAGE.length));
+    let attachedImages: number[] | undefined;
+    if (i < lines.length && lines[i].startsWith(NOTE_ATTACHED)) attachedImages = parseNoteAttachedImages(lines[i++].slice(NOTE_ATTACHED.length));
     const found = i < lines.length ? NOTE_SOURCE_LINE.exec(lines[i]) : null;
     if (found) i += 1;
     const quoted: string[] = [];
     while (i < lines.length && lines[i].startsWith('>')) quoted.push(lines[i++].replace(/^>\s?/, ''));
     let comment = '';
     if (i < lines.length && lines[i].startsWith(NOTE_COMMENT)) comment = lines[i++].slice(NOTE_COMMENT.length).trim();
-    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
+    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(attachedImages ? { attachedImages } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
     end = i;
   }
   if (notes.length === 0) return { notes, body: text };
@@ -642,6 +737,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   let running = false;
   let usage: Usage | null = null;
   let lastSample: UsageSample | null = null;
+  let lastReplyAt: string | undefined;
   let waiting: Extract<Item, { kind: 'waiting' }> | null = null;
 
   type Work = Extract<Item, { kind: 'work' }>;
@@ -737,7 +833,11 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       running = !marker.done;
       continue;
     }
-    if (ev.type === 'agent.notice') { items.push({ kind: 'notice', key, turnId: turn, text: String(ev.data.text ?? ''), confirmation: Boolean(ev.data.confirmation) }); continue; }
+    if (ev.type === 'agent.notice') {
+      items.push({ kind: 'notice', key, turnId: turn, text: String(ev.data.text ?? ''), confirmation: Boolean(ev.data.confirmation),
+        ...(ev.data.readonlyRefusal === true ? { readonlyRefusal: true, ...(typeof ev.data.permission === 'string' ? { permission: ev.data.permission } : {}) } : {}) });
+      continue;
+    }
     if (ev.type === 'handover.model') { items.push({ kind: 'model-switch', key, turnId: turn, model: String(ev.data.model ?? ''), previous: String(ev.data.previous ?? ''), reason: String(ev.data.reason ?? 'near') }); continue; }
     if (ev.type === 'handover.resume') { items.push({ kind: 'quota-resume', key, turnId: turn, ...(ev.data.resetsAt ? { resetsAt: String(ev.data.resetsAt) } : {}) }); continue; }
     if (ev.type === 'turn.retry') { items.push({ kind: 'turn-retry', key, turnId: turn, attempt: Number(ev.data.attempt ?? 1) || 1, max: Number(ev.data.max ?? 1) || 1 }); continue; }
@@ -753,6 +853,15 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     }
 
     switch (ev.type) {
+      case 'turn.steered': {
+        if (open.turn === turn) {
+          if (open.answer) open.answer.done = true;
+          open.answer = null;
+          open.work = null;
+        }
+        items.push({ kind: 'user', key, turnId: turn, text: String(ev.data.text ?? ''), images: Array.isArray(ev.data.images) ? ev.data.images : [], at: ev.ts, steered: true });
+        break;
+      }
       case 'turn.started': {
         // A turn the agent started itself begins with its own output, so there is nothing to wait for.
         waiting = ev.data.imported || ev.data.fromTerminal || ev.data.source === 'background' ? null : {
@@ -798,6 +907,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           items.push(open.answer);
         }
         open.answer.text += String(ev.data.text ?? '');
+        lastReplyAt = ev.ts;
         break;
 
       case 'message.replace': {
@@ -808,7 +918,10 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           target.text = target.text.slice(0, -previous.length) + text;
           return true;
         };
-        if (open.answer?.turnId === turn && replace(open.answer)) break;
+        if (open.answer?.turnId === turn && replace(open.answer)) {
+          lastReplyAt = ev.ts;
+          break;
+        }
         for (const item of [...items].reverse()) {
           if (item.turnId !== turn || item.kind !== 'work') continue;
           const note = [...item.entries].reverse().find(entry => entry.kind === 'note' && entry.text.endsWith(previous));
@@ -1121,6 +1234,9 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   }
   const withSummaries = addTurnSummaries(visibleItems, finished, stopped);
   const awaitingApproval = running && visibleItems.some((it) => (it.kind === 'approval' && it.decision === null) || (it.kind === 'input' && it.answer === null));
+  if (open.work && open.answer?.turnId === open.work.turnId && open.answer.text.trim() && !awaitingApproval) {
+    open.work.replyAt = lastReplyAt;
+  }
   return {
     items: withVoiceItems(withSummaries, events, speech),
     lastSeq,
@@ -1304,10 +1420,21 @@ export function durationLabel(startedAt: string, endedAt: string | null): string
   return wholeDurationLabel((Date.parse(endedAt) - Date.parse(startedAt)) / 1000);
 }
 
+// Allow short gaps between streamed chunks. Silence only changes the label, never turn ownership.
+export function workWaitDuration(work: Extract<Item, { kind: 'work' }>, now: string, busy: boolean): string {
+  if (!work.timed || busy || !work.replyAt) return '';
+  const seconds = (Date.parse(now) - Date.parse(work.replyAt)) / 1000;
+  return seconds >= 15 ? wholeDurationLabel(seconds) : '';
+}
+
 /** A tool call's own duration. Short calls keep one decimal, so instant calls do not all read "0s". */
 export function stepDurationLabel(startedAt?: string, endedAt?: string): string {
   if (!startedAt || !endedAt) return '';
-  const secs = Math.max(0, (Date.parse(endedAt) - Date.parse(startedAt)) / 1000);
+  return stepElapsedLabel(Date.parse(endedAt) - Date.parse(startedAt));
+}
+
+export function stepElapsedLabel(milliseconds: number): string {
+  const secs = Math.max(0, milliseconds / 1000);
   if (secs < 10) return t('duration.seconds', secs.toFixed(1));
   return wholeDurationLabel(secs);
 }
@@ -1346,15 +1473,10 @@ export function stepStatusLabel(step: Step): string {
 /** A call that has started and not come back yet. */
 export const stepActive = (step: Step) => step.status === 'in_progress' || step.status === 'pending';
 
-/**
- * A turn's work as it is laid out: what the agent said on the way, and between those remarks the
- * stretches of thinking and tool calls. A stretch of several calls is shown as one line that
- * counts them, so a long turn reads as what was said, not as every command that was run.
- */
+/** Only adjacent tools share a disclosure. Every other event keeps its place. */
 export type WorkSection =
-  | { kind: 'note'; key: string; text: string }
-  | Extract<WorkEntry, { kind: 'compaction' }>
-  | { kind: 'run'; key: string; entries: Extract<WorkEntry, { kind: 'thought' | 'step' }>[]; steps: Step[] };
+  | Exclude<WorkEntry, { kind: 'step' }>
+  | { kind: 'run'; key: string; steps: Step[] };
 
 export function compactionLabel(entry: Extract<WorkEntry, { kind: 'compaction' }>): string {
   switch (entry.status) {
@@ -1370,17 +1492,16 @@ export function compactionLabel(entry: Extract<WorkEntry, { kind: 'compaction' }
 export function workSections(entries: WorkEntry[]): WorkSection[] {
   const out: WorkSection[] = [];
   for (const entry of entries) {
-    if (entry.kind === 'note' || entry.kind === 'compaction') {
+    if (entry.kind !== 'step') {
       out.push(entry);
       continue;
     }
     let run = out[out.length - 1];
     if (run?.kind !== 'run') {
-      run = { kind: 'run', key: `run-${entry.kind === 'step' ? entry.step.id : entry.thought.key}`, entries: [], steps: [] };
+      run = { kind: 'run', key: `run-${entry.step.id}`, steps: [] };
       out.push(run);
     }
-    run.entries.push(entry);
-    if (entry.kind === 'step') run.steps.push(entry.step);
+    run.steps.push(entry.step);
   }
   return out;
 }
@@ -1426,6 +1547,8 @@ const RUN_GROUPS: Array<{ kinds: string[]; say: (n: number) => string }> = [
   { kinds: ['search'], say: (n) => t('run.search', n) },
   { kinds: ['fetch'], say: (n) => t('run.fetch', n) },
   { kinds: ['edit', 'write'], say: (n) => t('run.edit', n) },
+  // Core reports file-change operations without a full set of path identities.
+  { kinds: ['file_change'], say: (n) => t('run.fileChanges', n) },
   { kinds: ['create'], say: (n) => t('run.create', n) },
   { kinds: ['delete'], say: (n) => t('run.delete', n) },
   { kinds: ['move'], say: (n) => t('run.move', n) },
@@ -1447,9 +1570,14 @@ export function runSummary(steps: Step[]): { text: string; kind: string } {
   const known = new Set(RUN_GROUPS.flatMap((g) => g.kinds));
   for (const group of RUN_GROUPS) {
     const calls = steps.filter((s) => group.kinds.includes(s.kind));
-    // Three edits to one file changed one file. A call that does not say what it wrote counts as one.
-    const files = new Set(calls.flatMap((s) => (s.diffs.length ? s.diffs.map((d) => d.path) : [`call:${s.id}`])));
-    count(group.kinds[0], group.kinds[0] === 'edit' ? files.size : calls.length, group.say);
+    const kind = group.kinds[0];
+    if (kind === 'edit') {
+      // Three edits to one file changed one file. A call that does not say what it wrote counts as one.
+      const files = new Set(calls.flatMap((s) => (s.diffs.length ? s.diffs.map((d) => d.path) : [`call:${s.id}`])));
+      count(kind, files.size, group.say);
+    } else {
+      count(kind === 'file_change' ? 'edit' : kind, calls.length, group.say);
+    }
   }
   count('other', steps.filter((s) => !known.has(s.kind)).length, (n) => t('run.other', n));
   return { text: parts.length ? t('run.summary', parts) : '', kind: lead.kind };

@@ -5,7 +5,10 @@ import { turnOutcome } from './lifecycle.js';
 import { HttpError } from './errors.js';
 import { diffStats } from './history-diff.js';
 import { realpath } from 'node:fs/promises';
+import { isSubagentSpawnTool, projectSubagentTool, type ProjectedSubagentTool } from './subagent-tool.js';
 import { outputPath } from './outputs.js';
+
+export type { ProjectedSubagentTool } from './subagent-tool.js';
 
 /** Read-model events are explicitly distinct from the complete event log. */
 export interface HistoryEvent extends Omit<StoredEvent, 'type'> { type: string }
@@ -31,7 +34,7 @@ const visibleVoice = (table: string) => `NOT (${table}.type='voice.message' AND 
 interface TurnBoundaries { silentTurnIds: string; turnIds: string[] }
 const eventOf = (r: Row): HistoryEvent => ({ threadId: r.thread_id, turnId: r.turn_id, seq: r.seq, type: r.type, ts: r.ts, data: JSON.parse(r.data) });
 const isWork = (e: HistoryEvent) => e.type === 'history.thought' || e.type === 'context.compaction' || e.type === 'history.tool.start';
-const isBoundary = (e: HistoryEvent) => ['input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
+const isBoundary = (e: HistoryEvent) => ['turn.steered', 'input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
 const hasOutput = (output: unknown, content: unknown): boolean => {
   if (output !== undefined && output !== null && output !== '') return true;
   if (typeof content === 'string') return content.length > 0;
@@ -87,6 +90,16 @@ function extractToolImagePaths(data: Record<string, any>): string[] {
 export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEvent[]; blocks: Map<number, HistoryEvent[]> } {
   const summary: HistoryEvent[] = [];
   const blocks = new Map<number, HistoryEvent[]>();
+  const blockCalls = new Map<number, Map<string, ProjectedSubagentTool>>();
+  const recordCall = (seq: number, value: unknown) => {
+    const call = value as ProjectedSubagentTool | undefined;
+    if (!call?.callId) return;
+    const calls = blockCalls.get(seq) ?? new Map<string, ProjectedSubagentTool>();
+    if (calls.size < 16 || calls.has(call.callId)) {
+      calls.set(call.callId, { ...calls.get(call.callId), ...call });
+      blockCalls.set(seq, calls);
+    }
+  };
   const blockImages = new Map<number, string[]>();
   const recordBlockImages = (seq: number, imgs: unknown) => {
     if (!Array.isArray(imgs) || imgs.length === 0) return;
@@ -131,6 +144,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
         block.data.count = Number(block.data.count) + 1;
         tools.set(String(ev.data.id), { block, data: { ...ev.data } });
         recordBlockImages(block.seq, ev.data.images);
+        recordCall(block.seq, ev.data.subagent);
       }
       continue;
     }
@@ -142,6 +156,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
         tool.block.data.version = ev.seq;
         tool.block.data.endedAt = ev.ts;
         recordBlockImages(tool.block.seq, ev.data.images);
+        recordCall(tool.block.seq, ev.data.subagent);
       }
       continue;
     }
@@ -162,6 +177,8 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
   }
   for (const ev of summary) {
     if (ev.type !== 'history.work') continue;
+    const calls = blockCalls.get(ev.seq);
+    if (calls) ev.data.subagents = [...calls.values()];
     const imgs = blockImages.get(ev.seq);
     if (imgs && imgs.length) ev.data.images = imgs;
   }
@@ -259,10 +276,34 @@ export class HistoryStore {
       this.db.prepare('UPDATE history_details SET version=?, input_seq=?, output_seq=?, diff_seq=?, end_seq=? WHERE thread_id=? AND turn_id=? AND id=?')
         .run(Math.max(seq, detail.version), inputSeq, outputSeq, diffSeq, Math.max(seq, detail.end_seq), threadId, turnId, detail.id);
       const projected: Record<string, unknown> = { id: data.id, detail: { turnId, id: detail.id, version: seq } };
-      for (const field of ['kind', 'status', 'title']) if (data[field]) projected[field] = String(data[field]).slice(0, 240);
-      if (diffs.length) projected.files = diffs.map(p => ({ path: String(p.path ?? ''), created: typeof p.oldText !== 'string', ...diffStats(typeof p.oldText === 'string' ? p.oldText : null, typeof p.newText === 'string' ? p.newText : ''), detail: { turnId, id: detail!.id, version: seq } }));
-      const images = extractToolImagePaths(data);
-      if (images.length) projected.images = images;
+      const start = ev.type === 'tool.start';
+      const prior = !start && this.db.prepare(`SELECT data FROM history_rows
+        WHERE thread_id=? AND turn_id=? AND seq=? AND type='history.tool.start'
+          AND json_extract(data, '$.tool') IN ('invoke_subagent', 'spawn_agent', 'spawnAgent')`).get(threadId, turnId, detail.id);
+      if (start ? isSubagentSpawnTool(data.tool) : prior) {
+        // Generic titles and image discovery can echo the delegated prompt.
+        if (start) projected.tool = String(data.tool);
+        const first = prior ? JSON.parse(String(prior.data)) : undefined;
+        const call = projectSubagentTool(ev.type, data, ev.ts, first?.subagent);
+        if (data.kind) projected.kind = String(data.kind).slice(0, 240);
+        if (call) {
+          projected.subagent = call;
+          projected.status = call.status;
+          // Store can supersede update rows before the next snapshot arrives. Keep identity on the start.
+          if (first && (call.conversationId !== first.subagent?.conversationId || call.role !== first.subagent?.role ||
+              call.typeName !== first.subagent?.typeName)) {
+            const { conversationId, role, typeName } = call;
+            Object.assign(first.subagent, { conversationId, role, typeName });
+            this.db.prepare('UPDATE history_rows SET data=? WHERE thread_id=? AND seq=?')
+              .run(JSON.stringify(first), threadId, detail.id);
+          }
+        }
+      } else {
+        for (const field of ['kind', 'status', 'title']) if (data[field]) projected[field] = String(data[field]).slice(0, 240);
+        if (diffs.length) projected.files = diffs.map(p => ({ path: String(p.path ?? ''), created: typeof p.oldText !== 'string', ...diffStats(typeof p.oldText === 'string' ? p.oldText : null, typeof p.newText === 'string' ? p.newText : ''), detail: { turnId, id: detail!.id, version: seq } }));
+        const images = extractToolImagePaths(data);
+        if (images.length) projected.images = images;
+      }
       view = { ...ev, type: `history.${ev.type}`, data: projected };
     } else if (ev.type === 'reasoning.delta' && turnId) {
       const prior = this.db.prepare("SELECT * FROM history_details WHERE thread_id=? AND turn_id=? AND kind='thought' AND end_seq=?")
@@ -640,11 +681,20 @@ export class HistoryStore {
   async since(thread: string, after: number): Promise<{ events: HistoryEvent[]; turns: string[]; snapshotSeq: number }> {
     const snapshotSeq = this.latest(thread);
     const turns = (this.db.prepare('SELECT DISTINCT turn_id FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NOT NULL').all(thread, after, snapshotSeq) as { turn_id: string }[]).map(r => r.turn_id);
+    // A goal control can start before startup recovery records the interrupted turn.
+    // Replaying other late endings would close a newer turn in the live timeline.
+    const interrupted = this.db.prepare(`SELECT * FROM events
+      WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NOT NULL
+        AND type='turn.error' AND json_extract(data, '$.code')='interrupted'`)
+      .all(thread, after, snapshotSeq) as unknown as Row[];
+    const interruptions = new Map(interrupted.map(row => [row.turn_id, row]));
     const events: HistoryEvent[] = [];
     for (const turn of turns) {
       const { start, end } = this.bounds(thread, turn);
       const until = Math.min(end, snapshotSeq + 1);
       events.push(...this.turnView(thread, turn, start, until).filter(e => e.turnId === turn));
+      const interruption = interruptions.get(turn);
+      if (interruption && interruption.seq >= end) events.push(eventOf(interruption));
     }
     const global = this.db.prepare('SELECT * FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NULL AND ' + visibleVoice('events') + ' ORDER BY seq').all(thread, after, snapshotSeq) as unknown as Row[];
     events.push(...global.map(eventOf));

@@ -34,6 +34,9 @@ __all__ = [
     "build_exact_release_commit_qualification",
     "classify_semver_transition",
     "collect_release_source_identity",
+    "clean_release_revision",
+    "required_release_verify_tree_packs",
+    "validate_release_verify_tree",
     "parse_semver_tuple",
     "render_exact_release_commit_qualification_markdown",
     "validate_evaluation_document",
@@ -55,6 +58,7 @@ REQUIRED_QUALIFICATION_IDS = (
     "mypy",
     "risk_canary",
     "full_public",
+    "verify_tree",
     "install_upgrade_host",
     "public_boundary",
     "doubao_actual_default",
@@ -65,6 +69,7 @@ EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION = {
     "mypy": "mypy_summary_v0",
     "risk_canary": "loopx_premerge_validation_gate_v0",
     "full_public": "smoke_fleet_health_v0",
+    "verify_tree": "release_verify_tree_summary_v0",
     "install_upgrade_host": "release_install_upgrade_host_summary_v1",
     "public_boundary": "loopx_public_boundary_check_v0",
     "doubao_actual_default": "actual_default_model_behavior_portfolio_v0",
@@ -95,9 +100,9 @@ _CHECK_FIELDS = {
 
 
 def _exact_fields(value: Mapping[str, Any], allowed: set[str], *, field: str) -> None:
-    unknown = set(value) - allowed
-    if unknown:
-        raise ValueError(f"{field} contains unknown fields: {sorted(unknown)}")
+    # Undeclared field names can themselves contain private test data.
+    if set(value) - allowed:
+        raise ValueError(f"{field} contains unknown fields")
 
 
 def _token(value: Any, *, field: str) -> str:
@@ -388,6 +393,47 @@ def _validator(qualification_id: str) -> _SummaryValidator:
     return validators[qualification_id]
 
 
+def _verify_tree_facts(params: dict[str, Any]) -> Mapping[str, Any]:
+    from ..effect_runtime import effect_runtime_result
+
+    try:
+        value = effect_runtime_result("verify_tree.release", params)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise ValueError("VerifyTree release verification unavailable") from exc
+    if not isinstance(value, Mapping):
+        raise ValueError("VerifyTree release verification returned no result")
+    return value
+
+
+def required_release_verify_tree_packs() -> list[str]:
+    """Read the offline release profile from the same owner that checks its evidence."""
+    packs = _verify_tree_facts({"operation": "requirements"}).get("pack_ids")
+    if not isinstance(packs, list) or not packs or not all(isinstance(item, str) for item in packs):
+        raise ValueError("VerifyTree release profile unavailable")
+    return packs
+
+
+def reusable_verify_tree_pack(
+    report: object, *, pack: str, commit: str, pin: str, digest: object,
+) -> bool:
+    """Check one full pack with the release decoder, without granting release eligibility."""
+    return _verify_tree_facts({
+        "operation": "verify_checkpoint", "pack_id": pack, "candidate_core_sha": commit,
+        "summary": {"pinned_tree_sha": pin, "packs": [report]}, "result_digest": digest,
+    }).get("reusable") is True
+
+
+def validate_release_verify_tree(summary: object, *, commit: str, digest: object) -> list[str]:
+    """Use the same release evidence check before writing or accepting a receipt."""
+    verified = _verify_tree_facts({
+        "operation": "verify", "summary": summary, "candidate_core_sha": commit, "result_digest": digest,
+    })
+    issues = verified.get("issues")
+    if verified.get("valid") is not True or not isinstance(issues, list):
+        raise ValueError("verify_tree requires all offline packs with matching evidence digests")
+    return issues
+
+
 def _normalize_check(
     qualification_id: str,
     value: Any,
@@ -415,7 +461,13 @@ def _normalize_check(
             f"qualifications.{qualification_id}.result_schema_version must be "
             f"{expected_result_schema}"
         )
-    summary, summary_issues = _validator(qualification_id)(value.get("summary"))
+    if qualification_id == "verify_tree":
+        summary = value.get("summary")
+        summary_issues = validate_release_verify_tree(
+            summary, commit=source["git_commit"], digest=value.get("result_digest"),
+        )
+    else:
+        summary, summary_issues = _validator(qualification_id)(value.get("summary"))
     source_mismatches = []
     for field in _SOURCE_FIELDS:
         if source[field] != candidate[field]:
@@ -446,6 +498,7 @@ def build_exact_release_commit_qualification(
     evaluation_json: Path | None = None,
     repo_root: Path | None = None,
     verify_git_tags: bool = False,
+    diagnostic_only: bool = False,
 ) -> dict[str, Any]:
     """Validate exact-source release evidence without executing checks or publishing."""
 
@@ -465,9 +518,8 @@ def build_exact_release_commit_qualification(
     if not isinstance(raw_qualifications, Mapping):
         raise ValueError("manifest.qualifications must be an object")
     allowed_ids = set(REQUIRED_QUALIFICATION_IDS)
-    unknown_ids = sorted(set(raw_qualifications) - allowed_ids)
-    if unknown_ids:
-        raise ValueError(f"manifest.qualifications contains unknown ids: {unknown_ids}")
+    if set(raw_qualifications) - allowed_ids:
+        raise ValueError("manifest.qualifications contains unknown ids")
 
     required_ids = list(REQUIRED_QUALIFICATION_IDS)
     missing = sorted(set(required_ids) - set(raw_qualifications))
@@ -493,6 +545,18 @@ def build_exact_release_commit_qualification(
     if candidate["git_dirty"]:
         source_mismatches.append("candidate:git_dirty")
 
+    candidate_semver = parse_semver_tuple(candidate["package_version"])
+    inferred_transition = classify_semver_transition(
+        candidate["package_version"], prior_stable_version
+    )
+    requires_formal_evaluation = (
+        candidate_semver >= (2, 5, 0) and candidate_semver[2] == 0
+    ) or (
+        prior_stable_version is not None
+        and bool(prior_stable_version.strip())
+        and inferred_transition in {"major", "minor"}
+    )
+
     evaluation_gate: dict[str, Any] | None = None
     if evaluations_dir is not None:
         evaluation_gate = dict(
@@ -505,9 +569,31 @@ def build_exact_release_commit_qualification(
                 verify_git_tags=verify_git_tags,
             )
         )
+    elif requires_formal_evaluation and not diagnostic_only:
+        missing_eval_issues = ["missing_evaluations_dir_for_formal_release"]
+        if prior_stable_version is None or not prior_stable_version.strip():
+            missing_eval_issues.append("missing_prior_stable_version_for_formal_release")
+        evaluation_gate = {
+            "schema_version": RELEASE_EVALUATION_GATE_RECEIPT_SCHEMA_VERSION,
+            "ready": False,
+            "transition_kind": inferred_transition,
+            "candidate_version": candidate["package_version"],
+            "prior_stable_version": prior_stable_version,
+            "inherited_from": None,
+            "evaluation_path": None,
+            "a_scale_score": None,
+            "b_scale_score": None,
+            "issues": sorted(set(missing_eval_issues)),
+        }
 
     evaluation_ready = evaluation_gate is None or evaluation_gate.get("ready") is True
-    ready = not missing and not failures and not source_mismatches and evaluation_ready
+    ready = (
+        not missing
+        and not failures
+        and not source_mismatches
+        and evaluation_ready
+        and not diagnostic_only
+    )
     if source_mismatches:
         decision = "hold_source_mismatch"
     elif missing:
@@ -516,6 +602,8 @@ def build_exact_release_commit_qualification(
         decision = "hold_failed_qualification"
     elif not evaluation_ready:
         decision = "hold_evaluation_gate_failed"
+    elif diagnostic_only:
+        decision = "diagnostic_only_not_for_release"
     else:
         decision = "ready_for_owner_release"
     receipt: dict[str, Any] = {
@@ -542,6 +630,8 @@ def build_exact_release_commit_qualification(
             "local_paths_recorded": False,
         },
     }
+    if diagnostic_only:
+        receipt["diagnostic_only"] = True
     if evaluation_gate is not None:
         receipt["evaluation_gate"] = evaluation_gate
     return receipt
@@ -557,6 +647,16 @@ def _git(repo_root: Path, *args: str) -> str:
     if completed.returncode != 0:
         raise ValueError("release source identity is unavailable from Git")
     return completed.stdout.strip()
+
+
+def clean_release_revision(repo_root: Path, *, tracked_path: str | None = None) -> str:
+    """Require the exact checkout root, including any script selected for execution."""
+    if (Path(_git(repo_root, "rev-parse", "--show-toplevel")).resolve() != repo_root
+            or _git(repo_root, "status", "--porcelain", "--untracked-files=all")):
+        raise ValueError("release verification requires a clean repository root")
+    if tracked_path:
+        _git(repo_root, "ls-files", "--error-unmatch", "--", tracked_path)
+    return _git(repo_root, "rev-parse", "HEAD")
 
 
 def _checkout_package_version(repo_root: Path) -> str:
@@ -583,7 +683,8 @@ def collect_release_source_identity(repo_root: Path) -> dict[str, Any]:
 
 
 def render_exact_release_commit_qualification_markdown(payload: dict[str, Any]) -> str:
-    candidate = payload.get("candidate") if isinstance(payload.get("candidate"), dict) else {}
+    raw_candidate = payload.get("candidate")
+    candidate = raw_candidate if isinstance(raw_candidate, dict) else {}
     lines = [
         "# Exact Release Commit Qualification",
         "",

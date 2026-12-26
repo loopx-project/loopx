@@ -1,3 +1,4 @@
+import { loginCacheStorage } from './login-storage';
 import type { PlanQuota } from './api';
 
 const KEY = 'calli.quota.v1';
@@ -6,7 +7,7 @@ const MAX_READINGS = 100;
 /** Only successful readings are stored; their original timestamps stay visible while refreshing. */
 function readings(): Record<string, PlanQuota> {
   try {
-    const data = JSON.parse(localStorage.getItem(KEY) ?? '{}');
+    const data = JSON.parse(loginCacheStorage().getItem(KEY) ?? '{}');
     if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
     return Object.fromEntries(Object.entries(data).filter(([, value]) => {
       const q = value as PlanQuota | null;
@@ -34,12 +35,12 @@ export function rememberQuota(url: string, quota: PlanQuota): void {
   try {
     const entries = Object.entries({ ...readings(), [url]: quota });
     entries.sort((a, b) => Date.parse(b[1].checkedAt) - Date.parse(a[1].checkedAt));
-    localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(entries.slice(0, MAX_READINGS))));
+    loginCacheStorage().setItem(KEY, JSON.stringify(Object.fromEntries(entries.slice(0, MAX_READINGS))));
   } catch {
     // The API client still keeps its reading in memory when browser storage is unavailable.
   }
 }
 
 export function clearQuotaCache(): void {
-  try { localStorage.removeItem(KEY); } catch { /* Storage may be disabled. */ }
+  try { loginCacheStorage().removeItem(KEY); } catch { /* Storage may be disabled. */ }
 }

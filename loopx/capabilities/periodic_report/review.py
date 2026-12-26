@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
     from ..native_chat.conversation_bindings import ChatConversationBindings
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
@@ -77,7 +77,10 @@ def _validate_managed_feedback_session(*, registry_path: Path, goal_id: str, age
     )
 
 
-def resolve_default_report_feedback_route(goal_id: str, bindings: ChatConversationBindings | None) -> dict[str, str] | None:
+def resolve_default_report_feedback_route(goal_id: str, bindings: ChatConversationBindings | None,
+                                          *, for_submission: bool = False) -> dict[str, str] | None:
+    from ...chat.store import ChatSessionBusyError
+
     if bindings is None:
         return None
     try:
@@ -88,6 +91,10 @@ def resolve_default_report_feedback_route(goal_id: str, bindings: ChatConversati
         if not isinstance(context, dict) or not isinstance(context.get("binding_id"), str):
             return None
         return {"kind": "bound", "session_id": str(steward["session_id"]), "binding_id": context["binding_id"]}
+    except ChatSessionBusyError:
+        if for_submission:
+            raise
+        return None
     except (ValueError, OSError, RuntimeError):
         return None
 
@@ -95,7 +102,8 @@ def resolve_default_report_feedback_route(goal_id: str, bindings: ChatConversati
 def project_report_feedback_route(*, registry_path: Path, goal_id: str, agent_id: str,
                                   source_session_id: str | None,
                                   session_store: ChatSessionStore | None,
-                                  bindings: ChatConversationBindings | None) -> dict[str, dict[str, str] | None]:
+                                  bindings: ChatConversationBindings | None,
+                                  for_submission: bool = False) -> dict[str, dict[str, str] | None]:
     """Project the authorized destination, explicit unavailability, or a manual draft."""
     from ...agent_registry import load_goal_from_registry
     from .goal_configuration import configuration_summary, managed_session_report_destination
@@ -104,18 +112,18 @@ def project_report_feedback_route(*, registry_path: Path, goal_id: str, agent_id
     if goal is None:
         return {"feedback_route": None}
     configured = configuration_summary(goal) or {}
-    try:
-        if source_session_id is not None or configured.get("route_ref"):
-            # An explicit but unavailable route never changes the audience.
-            session_id = source_session_id or managed_session_report_destination(configured)
-            if session_id is None or session_store is None:
-                return {"feedback_route": None}
-            _validate_managed_feedback_session(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
-                                               session_id=session_id, store=session_store)
-            return {"feedback_route": {"kind": "managed", "session_id": session_id}}
-        route = resolve_default_report_feedback_route(goal_id, bindings)
+    if source_session_id is None and not configured.get("route_ref"):
+        route = resolve_default_report_feedback_route(goal_id, bindings, for_submission=for_submission)
         # The existing Dashboard contract uses absence for a user-selected draft.
         return {"feedback_route": route} if route is not None else {}
+    try:
+        # An explicit but unavailable route never changes the audience.
+        session_id = source_session_id or managed_session_report_destination(configured)
+        if session_id is None or session_store is None:
+            return {"feedback_route": None}
+        _validate_managed_feedback_session(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+                                           session_id=session_id, store=session_store)
+        return {"feedback_route": {"kind": "managed", "session_id": session_id}}
     except (ValueError, OSError, RuntimeError):
         # A missing grant affects feedback only. Keep the verified material readable.
         return {"feedback_route": None}
@@ -138,7 +146,7 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
     from ...control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     source = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
     if session_id is not None:
-        from ...chat_store import ChatSessionStore
+        from ...chat.store import ChatSessionStore
 
         _validate_managed_feedback_session(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
                                            session_id=session_id,
@@ -147,12 +155,15 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
     material = {"bundle": bundle, "source_session_id": session_id}
     review_title = bundle["document"]["title"]
     if cadence_window is not None:
-        if session_id is not None or cadence_window.get("goal_id") != goal_id or cadence_window.get("agent_id") != agent_id:
+        if cadence_window.get("goal_id") != goal_id or cadence_window.get("agent_id") != agent_id:
             raise ValueError("Scheduled Steward review requires the original Goal and reporter")
-        material["cadence_window"] = _review_window_ref(cadence_window)
+        if session_id is None:
+            material["cadence_window"] = _review_window_ref(cadence_window)
         due = datetime.fromisoformat(cadence_window["due_at"]).astimezone(ZoneInfo(cadence_window["schedule"]["timezone"]))
         # A recurring report may use the same title while earlier reviews are
-        # still open. The local deadline distinguishes their User Todos.
+        # still open. The local deadline distinguishes their User Todos. A
+        # session-bound review keeps its original material binding so an
+        # interrupted publication still reconciles with the same edition.
         review_title = f"{review_title} · {due:%Y-%m-%d %H:%M %z}"
     if len(_encoded(material)) > MAX_BUNDLE_BYTES:
         raise ValueError("Report material exceeds its reading bound")
@@ -195,7 +206,8 @@ def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id:
 
 def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str, todo_id: str,
                        session_store: ChatSessionStore | None = None,
-                       bindings: ChatConversationBindings | None = None) -> dict[str, Any]:
+                       bindings: ChatConversationBindings | None = None,
+                       for_submission: bool = False) -> dict[str, Any]:
     source = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root), goal_id=goal_id, todo_id=todo_id)
     todo = source.get("todo")
     rows = effect_runtime_result("presentation.report_review.project", {"goal_id": goal_id, "todos": [todo]})["items"]
@@ -220,7 +232,8 @@ def read_report_review(*, registry_path: Path, runtime_root: Path, goal_id: str,
     feedback_route: dict[str, dict[str, str] | None] = {"feedback_route": None}
     if isinstance(owner, str) and owner and (session_store is not None or bindings is not None):
         feedback_route = project_report_feedback_route(registry_path=registry_path, goal_id=goal_id, agent_id=owner,
-            source_session_id=session_id, session_store=session_store, bindings=bindings)
+            source_session_id=session_id, session_store=session_store, bindings=bindings,
+            for_submission=for_submission)
     return {"ok": True, "goal_id": goal_id, "review": row, "todo": todo,
         "source_session_id": session_id, **feedback_route,
         **({"cadence_window": material["cadence_window"]} if "cadence_window" in material else {}),

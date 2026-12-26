@@ -1,7 +1,7 @@
 /**
  * Presentation-side host family resolution.
  *
- * Mirrors the backend rule in `loopx/chat_actions.py`: the family token must be
+ * Mirrors the backend rule in `loopx/chat/actions.py`: the family token must be
  * the whole id or end at a `-` delimiter. A substring match displayed an
  * unrelated `kiroscope-worker` as "Kiro CLI" even after the backend correctly
  * kept it independent, which is wrong owner attribution wherever the label is

@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AGENT_CONTEXT_PHASES, projectAgentContext, type AgentContextProvider } from "../../loopx/control_plane/agent_context.ts";
+import { AGENT_CONTEXT_PHASES, projectAgentContext, type AgentContextInput, type AgentContextProvider } from "../../loopx/control_plane/agent_context.ts";
+import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { readFileSync } from "node:fs";
 import { evaluateGoalAgentContext } from "../../loopx/control_plane/goal_agent_context.ts";
 import { evaluateSubagentContext, projectDelegationContext } from "../../loopx/control_plane/subagent_context.ts";
+
+const asObj = (value: unknown): JsonObject => value as JsonObject;
+const asObjs = (value: unknown): JsonObject[] => value as JsonObject[];
+const firstContribution = (packet: JsonObject | null): JsonObject => asObjs(packet!.contributions)[0];
+const emptyInput: AgentContextInput = { phase: "before_plan", scope: {}, capabilities: {}, observations: {} };
 
 const scope = { goal_id: "goal-a", agent_id: "parent", todo_id: "todo-a" };
 const policy = { mode: "multi_subagent", spawn_allowed: true, max_children: 2,
@@ -32,14 +38,15 @@ test("all phases supply coordinator guidance without claiming adoption or execut
     assert.equal(packet.delivery, "projected");
     assert.equal(packet.target, "coordinator");
     assert.equal(packet.authority, "guidance_only");
-    const contribution = (packet.contributions as Record<string, any>[])[0];
-    assert.deepEqual(contribution.facts.model_preference, policy.model_config);
-    if (phase === "after_delegate_result") assert.equal(contribution.facts.receipt_observation, "not_supplied");
+    const contribution = firstContribution(packet);
+    const contributionFacts = asObj(contribution.facts);
+    assert.deepEqual(contributionFacts.model_preference, policy.model_config);
+    if (phase === "after_delegate_result") assert.equal(contributionFacts.receipt_observation, "not_supplied");
   }
 });
 
 test("stable context ids bind phase, scope, content and policy revision", () => {
-  const id = (value: any) => value.contributions[0].context_id;
+  const id = (value: JsonObject | null) => firstContribution(value).context_id;
   const original = projectAgentContext(input, [provider]);
   assert.equal(id(original), id(projectAgentContext(input, [provider])));
   for (const patch of [{ phase: "before_delegate" }, { scope: { ...scope, goal_id: "goal-b" } }]) {
@@ -48,7 +55,7 @@ test("stable context ids bind phase, scope, content and policy revision", () => 
   assert.notEqual(id(original), id(projectAgentContext(input, [{ ...provider, revision: "v2" }])));
   for (const patch of [{ guidance: ["Inspect contradictory evidence."] }, { facts: { observed: 1 } }]) {
     assert.notEqual(id(original), id(projectAgentContext(input, [{ ...provider,
-      produce: () => ({ ...provider.produce({} as any, {}), ...patch }),
+      produce: () => ({ ...provider.produce(emptyInput, {}), ...patch }),
     }])));
   }
 });
@@ -56,16 +63,16 @@ test("stable context ids bind phase, scope, content and policy revision", () => 
 test("provider failures, forged control fields and oversize context are isolated", () => {
   for (const produce of [
     () => { throw new Error("private credential text"); },
-    () => ({ ...provider.produce({} as any, {}), scope: { goal_id: "other" } }),
-    () => ({ ...provider.produce({} as any, {}), action: "approve" }),
-    () => ({ ...provider.produce({} as any, {}), facts: { text: "x".repeat(4096) } }),
-    () => ({ ...provider.produce({} as any, {}), guidance: [] }),
+    () => ({ ...provider.produce(emptyInput, {}), scope: { goal_id: "other" } }),
+    () => ({ ...provider.produce(emptyInput, {}), action: "approve" }),
+    () => ({ ...provider.produce(emptyInput, {}), facts: { text: "x".repeat(4096) } }),
+    () => ({ ...provider.produce(emptyInput, {}), guidance: [] }),
   ]) {
     const packet = projectAgentContext(input, [
       { ...provider, hookId: "example.bad", produce }, provider,
     ])!;
-    assert.equal((packet.contributions as any[]).length, 1);
-    assert.equal((packet.failures as any[]).length, 1);
+    assert.equal(asObjs(packet.contributions).length, 1);
+    assert.equal(asObjs(packet.failures).length, 1);
     assert.ok(!JSON.stringify(packet).includes("private credential"));
     assert.deepEqual(packet.scope, scope);
   }
@@ -76,7 +83,7 @@ test("one provider cannot mutate the dispatcher or another provider inputs", () 
     produce(value) { value.scope.goal_id = "other"; value.capabilities.example = null;
       return provider.produce(value, {}); } }, provider])!;
   assert.deepEqual(packet.scope, scope);
-  assert.equal((packet.contributions as any[]).length, 2);
+  assert.equal(asObjs(packet.contributions).length, 2);
   assert.deepEqual(input.scope, scope);
 });
 
@@ -87,10 +94,10 @@ test("aggregate budget and duplicate producer ids remain bounded", () => {
     }),
   })))!;
   assert.ok(Buffer.byteLength(JSON.stringify(packet)) <= 3072);
-  assert.ok((packet.failures as any[]).length > 0);
+  assert.ok(asObjs(packet.failures).length > 0);
   const duplicate = projectAgentContext(input, [provider, provider])!;
-  assert.equal((duplicate.contributions as any[]).length, 1);
-  assert.equal((duplicate.failures as any[]).length, 1);
+  assert.equal(asObjs(duplicate.contributions).length, 1);
+  assert.equal(asObjs(duplicate.failures).length, 1);
 });
 
 test("unknown phases and missing coordinator scope fail before invoking a provider", () => {
@@ -104,7 +111,7 @@ test("return phase projects reconciliation counts without copying raw child mate
       reconciliation_counts: { planned: 2, observed: 1, incomplete: 1, bad: "secret" },
       child_response: "private original text",
     } })!;
-  const facts = (packet.contributions as any[])[0].facts;
+  const facts = asObj(firstContribution(packet).facts);
   assert.equal(facts.receipt_observation, "host_reconciled");
   assert.deepEqual(facts.reconciliation_counts, { planned: 2, observed: 1, incomplete: 1 });
   assert.ok(!JSON.stringify(packet).includes("private original text"));
@@ -133,15 +140,17 @@ test("delegation routes and explicit result receipts are bounded public-safe fac
   };
   const before = evaluateSubagentContext({ phase: "before_plan", scope,
     orchestration: policy, observations: { delegation_context: delegationContext } })!;
-  const beforeFacts = (before.contributions as any[])[0].facts;
-  assert.equal(beforeFacts.delegation_context.projected_count, 1);
-  assert.equal(beforeFacts.delegation_context.entrypoint, "loopx delegation");
-  assert.equal(beforeFacts.delegation_context.execution_scope, "bound_delegation");
-  assert.equal(beforeFacts.delegation_context.preflight, "required");
-  assert.equal(beforeFacts.delegation_context.routes[0].readiness, "unknown");
-  assert.equal(beforeFacts.delegation_context.routes[0].runtime_readiness, "ready");
-  assert.equal(beforeFacts.delegation_context.routes[0].execution_profile, "model-a@high");
-  assert.equal(beforeFacts.delegation_context.operation_receipts, undefined);
+  const beforeFacts = asObj(firstContribution(before).facts);
+  const beforeDelegation = asObj(beforeFacts.delegation_context);
+  const beforeRoute = asObjs(beforeDelegation.routes)[0];
+  assert.equal(beforeDelegation.projected_count, 1);
+  assert.equal(beforeDelegation.entrypoint, "loopx delegation");
+  assert.equal(beforeDelegation.execution_scope, "bound_delegation");
+  assert.equal(beforeDelegation.preflight, "required");
+  assert.equal(beforeRoute.readiness, "unknown");
+  assert.equal(beforeRoute.runtime_readiness, "ready");
+  assert.equal(beforeRoute.execution_profile, "model-a@high");
+  assert.equal(beforeDelegation.operation_receipts, undefined);
   assert.ok(!JSON.stringify(before).includes("credential"));
   assert.ok(!JSON.stringify(before).includes("/private/worktree"));
   assert.ok(!JSON.stringify(before).includes("raw child material"));
@@ -154,7 +163,7 @@ test("delegation routes and explicit result receipts are bounded public-safe fac
         private_result: "raw child material",
       },
     } } })!;
-  const afterFacts = (after.contributions as any[])[0].facts;
+  const afterFacts = asObj(firstContribution(after).facts);
   assert.equal(afterFacts.delegation_context, undefined);
   assert.deepEqual(afterFacts.delegation_receipts, {
     configuration_state: "ready",
@@ -185,12 +194,14 @@ test("maximum delegation directory stays within provider budget", () => {
         },
       } })!;
     assert.deepEqual(packet.failures, []);
-    const [contribution] = packet.contributions as Record<string, any>[];
-    const delegation = contribution.facts.delegation_context;
-    assert.deepEqual(contribution.facts.model_preference, model_config);
-    assert.ok(delegation.projected_count >= 2 && delegation.projected_count <= 6);
-    assert.equal(delegation.routes.length, delegation.projected_count);
-    assert.equal(delegation.routes_truncated, delegation.projected_count < 6 || undefined);
+    const contribution = firstContribution(packet);
+    const contributionFacts = asObj(contribution.facts);
+    const delegation = asObj(contributionFacts.delegation_context);
+    const projectedCount = delegation.projected_count as number;
+    assert.deepEqual(contributionFacts.model_preference, model_config);
+    assert.ok(projectedCount >= 2 && projectedCount <= 6);
+    assert.equal(asObjs(delegation.routes).length, projectedCount);
+    assert.equal(delegation.routes_truncated, projectedCount < 6 || undefined);
     assert.ok(Buffer.byteLength(JSON.stringify(contribution)) <= 2048);
     assert.ok(Buffer.byteLength(JSON.stringify(packet)) <= 3072);
   }
@@ -217,12 +228,12 @@ test("planning progressively discloses probe scope without crowding out a second
         observed_at: "2026-09-19T04:20:00+00:00", authorized_count: 2, projected_count: 2, routes},
     }})!;
     assert.deepEqual(packet.failures, []);
-    const [contribution] = packet.contributions as Record<string, any>[];
-    const context = contribution.facts.delegation_context;
+    const contribution = firstContribution(packet);
+    const context = asObj(asObj(contribution.facts).delegation_context);
     assert.equal(context.projected_count, 2);
     assert.equal(context.preflight, "required");
-    assert.deepEqual(context.routes.map((route: any) => route.probe_scope), ["probing_interpreter", undefined]);
-    assert.deepEqual(context.routes.map((route: any) => route.readiness), ["blocked", "unknown"]);
+    assert.deepEqual(asObjs(context.routes).map(route => route.probe_scope), ["probing_interpreter", undefined]);
+    assert.deepEqual(asObjs(context.routes).map(route => route.readiness), ["blocked", "unknown"]);
     assert.ok(Buffer.byteLength(JSON.stringify(context)) <= 900);
     assert.ok(Buffer.byteLength(JSON.stringify(contribution)) <= 2048);
     assert.ok(!JSON.stringify(packet).includes("/private/interpreter"));
@@ -239,11 +250,11 @@ test("coordinator participation guidance survives all bounded lifecycle projecti
       model_config: { model: "m".repeat(160), reasoning_effort: "max" },
     } })!;
     assert.deepEqual(packet.failures, []);
-    const [contribution] = packet.contributions as Record<string, any>[];
+    const contribution = firstContribution(packet);
     assert.equal(contribution.revision, "v8");
     assert.equal(packet.authority, "guidance_only");
     if (phase === "after_delegate_result") {
-      assert.match(contribution.guidance.join(" "), /stop same-Turn spawn\/followup retries/);
+      assert.match((contribution.guidance as string[]).join(" "), /stop same-Turn spawn\/followup retries/);
     }
     assert.ok(Buffer.byteLength(JSON.stringify(contribution)) <= 2048);
     assert.ok(Buffer.byteLength(JSON.stringify(packet)) <= 3072);
@@ -253,7 +264,7 @@ test("coordinator participation guidance survives all bounded lifecycle projecti
 test("configured child limit stays distinct from typed native host capacity", () => {
   const before = evaluateSubagentContext({ phase: "before_plan", scope,
     orchestration: { ...policy, max_children: 6 } })!;
-  const beforeFacts = (before.contributions as Record<string, any>[])[0].facts;
+  const beforeFacts = asObj(firstContribution(before).facts);
   assert.equal(beforeFacts.max_children, 6);
   assert.deepEqual(beforeFacts.capacity_contract, {
     schema_version: "multi_subagent_capacity_v0",
@@ -271,8 +282,8 @@ test("configured child limit stays distinct from typed native host capacity", ()
         raw_error: "private host detail",
       },
     } })!;
-  const afterFacts = (after.contributions as Record<string, any>[])[0].facts;
-  assert.equal(afterFacts.capacity_contract.live_availability, "capacity_exhausted");
+  const afterFacts = asObj(firstContribution(after).facts);
+  assert.equal(asObj(afterFacts.capacity_contract).live_availability, "capacity_exhausted");
   assert.deepEqual(afterFacts.native_host_capacity, {
     schema_version: "native_subagent_capacity_observation_v0",
     operation: "followup",
@@ -296,9 +307,9 @@ test("configured child limit stays distinct from typed native host capacity", ()
         outcome: "succeeded",
       },
     } })!;
-  const succeededFacts = (succeeded.contributions as Record<string, any>[])[0].facts;
-  assert.equal(succeededFacts.capacity_contract.live_availability, "attempt_observed");
-  assert.equal(succeededFacts.native_host_capacity.retry_same_turn, undefined);
+  const succeededFacts = asObj(firstContribution(succeeded).facts);
+  assert.equal(asObj(succeededFacts.capacity_contract).live_availability, "attempt_observed");
+  assert.equal(asObj(succeededFacts.native_host_capacity).retry_same_turn, undefined);
 });
 
 test("durable native child report is bounded and does not claim host attestation", () => {
@@ -320,10 +331,11 @@ test("durable native child report is bounded and does not claim host attestation
         raw_host_result: "private result",
       },
     } })!;
-  const facts = (packet.contributions as Record<string, any>[])[0].facts;
-  assert.equal(facts.native_child_activity.host_attested, false);
-  assert.equal(facts.native_child_activity.launched_count, 1);
-  assert.equal(facts.native_child_activity.retry_same_turn, false);
+  const facts = asObj(firstContribution(packet).facts);
+  const activity = asObj(facts.native_child_activity);
+  assert.equal(activity.host_attested, false);
+  assert.equal(activity.launched_count, 1);
+  assert.equal(activity.retry_same_turn, false);
   assert.equal(facts.native_receipt_observation, "coordinator_reported");
   assert.ok(!JSON.stringify(packet).includes("private result"));
 });
@@ -337,10 +349,10 @@ test("host receipt provenance survives projection without raw child content", ()
         observation, host_attested: true, configured_limit: 3, launched_count: 1,
         attempted_count: 1, parent_accepted_count: 1, raw_host_result: "private child result",
       } } })!;
-    const facts = (packet.contributions as Record<string, any>[])[0].facts;
-    assert.equal(facts.native_child_activity.observation, observation);
-    assert.equal(facts.native_child_activity.host_attested, observation === "host_observed");
-    assert.equal(facts.native_child_activity.parent_accepted_count, 1);
+    const activity = asObj(asObj(firstContribution(packet).facts).native_child_activity);
+    assert.equal(activity.observation, observation);
+    assert.equal(activity.host_attested, observation === "host_observed");
+    assert.equal(activity.parent_accepted_count, 1);
     assert.ok(!JSON.stringify(packet).includes("private child result"));
   }
 });
@@ -357,9 +369,9 @@ const binding = (index: number, extra: Record<string, unknown> = {}) => ({
   workspace: `/workspace/worker-${index}`, host_args: ["--host", "generic-cli"], timeout_seconds: 60,
   output_refs: ["result.json"], ...extra,
 });
-const delegationFacts = (bindings: Record<string, unknown>[], extra: Record<string, unknown> = {}) => ({
+const delegationFacts = (bindings: readonly unknown[], extra: Record<string, unknown> = {}) => ({
   config: { schema_version: "loopx_local_delegation_v0", bindings }, config_error: null,
-  registered_agent_ids: ["coordinator", ...bindings.map(row => row.agent_id)],
+  registered_agent_ids: ["coordinator", ...bindings.map(row => (row && typeof row === "object" ? (row as JsonObject).agent_id : undefined))],
   executors: [{ host_args: ["--host", "generic-cli"], executor: genericExecutor }],
   operation_inventory: null, ...extra,
 });
@@ -374,15 +386,19 @@ const blocked = (phase = "before_plan") => ({
 });
 
 test("delegation facts preserve the pinned migration contract across guidance revisions", (t) => {
-  for (const [name, scenario] of Object.entries<any>(fixture.scenarios)) {
+  type ScenarioFixture = {
+    observed_at: string; phase: string; orchestration: unknown;
+    delegation_facts: unknown; expected_context: JsonObject;
+  };
+  for (const [name, scenario] of Object.entries<ScenarioFixture>(fixture.scenarios as Record<string, ScenarioFixture>)) {
     t.mock.timers.enable({ apis: ["Date"], now: Date.parse(scenario.observed_at) });
     const packet = evaluateGoalAgentContext({ phase: scenario.phase, scope: fixture.scope,
       orchestration: scenario.orchestration, observations: {}, delegation_facts: scenario.delegation_facts });
     // The fixture preserves the pre-migration observation, not a permanent
     // wording freeze. Guidance/revision are deliberately versioned; context id
     // content binding is covered separately above.
-    const factsOnly = (value: any) => ({ ...value, contributions: value.contributions.map(
-      ({ guidance, revision, context_id, ...observation }: any) => observation,
+    const factsOnly = (value: JsonObject | null) => ({ ...value, contributions: asObjs(value!.contributions).map(
+      ({ guidance: _guidance, revision: _revision, context_id: _contextId, ...observation }) => observation,
     ) });
     assert.deepEqual(factsOnly(packet), factsOnly(scenario.expected_context), name);
     t.mock.timers.reset();
@@ -395,15 +411,18 @@ test("native guidance keeps binding preflight scoped even when delegation is una
       orchestration: { ...policy, model_config: null }, observations: {}, delegation_facts })!;
     assert.equal(packet.authority, "guidance_only");
     assert.deepEqual(packet.failures, []);
-    const [{ guidance, facts }] = packet.contributions as Record<string, any>[];
+    const contribution = firstContribution(packet);
+    const guidance = contribution.guidance as string[];
+    const facts = asObj(contribution.facts);
     assert.match(guidance.join(" "), /authorized host-native tools directly/);
     assert.match(guidance.join(" "), /Only bound delegation needs its entrypoint and runtime\/profile\/budget preflight/);
     assert.match(guidance.join(" "), /never silently substitute runtime\/model/i);
-    assert.equal(facts.capacity_contract.live_availability, "not_observed");
+    assert.equal(asObj(facts.capacity_contract).live_availability, "not_observed");
     if (facts.delegation_context) {
-      assert.equal(facts.delegation_context.execution_scope, "bound_delegation");
-      assert.equal(facts.delegation_context.preflight, "required");
-      assert.deepEqual(facts.delegation_context.routes, []);
+      const delegation = asObj(facts.delegation_context);
+      assert.equal(delegation.execution_scope, "bound_delegation");
+      assert.equal(delegation.preflight, "required");
+      assert.deepEqual(delegation.routes, []);
     }
   }
 });
@@ -428,18 +447,20 @@ test("return context keeps native capacity stops and receipt sources with a long
       },
     } })!;
   assert.deepEqual(packet.failures, []);
-  const [contribution] = packet.contributions as Record<string, any>[];
-  const guidance = contribution.guidance.join(" ");
+  const contribution = firstContribution(packet);
+  const guidance = (contribution.guidance as string[]).join(" ");
+  const facts = asObj(contribution.facts);
   assert.match(guidance, /Missing\/rejected receipts can't prove completion/);
   assert.match(guidance, /Opinions aren't independent evidence/);
-  assert.deepEqual(contribution.facts.model_preference, model_config);
-  assert.equal(contribution.facts.native_host_capacity.retry_same_turn, false);
-  assert.equal(contribution.facts.native_child_activity.host_attested, false);
-  assert.equal(contribution.facts.native_child_activity.parent_accepted_count, 1);
-  assert.equal(contribution.facts.receipt_observation, "not_supplied");
-  assert.equal(contribution.facts.delegation_receipts.operation_receipts.observed, 7);
-  assert.equal(contribution.facts.delegation_receipts.operation_receipts.accepted, 1);
-  assert.equal(contribution.facts.delegation_context, undefined);
+  assert.deepEqual(facts.model_preference, model_config);
+  assert.equal(asObj(facts.native_host_capacity).retry_same_turn, false);
+  assert.equal(asObj(facts.native_child_activity).host_attested, false);
+  assert.equal(asObj(facts.native_child_activity).parent_accepted_count, 1);
+  assert.equal(facts.receipt_observation, "not_supplied");
+  const receipts = asObj(asObj(facts.delegation_receipts).operation_receipts);
+  assert.equal(receipts.observed, 7);
+  assert.equal(receipts.accepted, 1);
+  assert.equal(facts.delegation_context, undefined);
   assert.ok(!JSON.stringify(packet).includes("raw child material"));
   assert.ok(Buffer.byteLength(JSON.stringify(contribution)) <= 2048);
   assert.ok(Buffer.byteLength(JSON.stringify(packet)) <= 3072);
@@ -471,7 +492,8 @@ test("ready routes derive readiness once from the executor fact and join one pro
   assert.ok(!JSON.stringify(context).includes("/workspace/"));
   const ready = project(delegationFacts([binding(0)], {
     executors: [{ host_args: ["--host", "generic-cli"], executor: { ...genericExecutor, available: true } }] }));
-  assert.deepEqual([ready.routes[0].runtime_readiness, ready.routes[0].readiness], ["ready", "unknown"]);
+  const readyRoute = asObjs(ready.routes)[0];
+  assert.deepEqual([readyRoute.runtime_readiness, readyRoute.readiness], ["ready", "unknown"]);
 });
 
 test("runtime availability does not admit uninspected delegation or expose host configuration", () => {
@@ -496,7 +518,7 @@ test("runtime availability does not admit uninspected delegation or expose host 
   const packet = evaluateGoalAgentContext({ phase: "before_plan", scope: { ...scope, agent_id: "coordinator" },
     orchestration: policy, delegation_facts: facts })!;
   assert.deepEqual(packet.failures, []);
-  assert.equal((packet.contributions as any[])[0].facts.delegation_context.projected_count, 1);
+  assert.equal(asObj(asObj(firstContribution(packet).facts).delegation_context).projected_count, 1);
   const encoded = JSON.stringify(packet);
   for (const privateValue of ["host_args", "output_refs", projectPath, "/workspace/", "PRIVATE_"]) {
     assert.ok(!encoded.includes(privateValue), privateValue);
@@ -524,7 +546,7 @@ for (const runnerConfigured of [false, true]) {
       executors: [{ host_args: ["--host", "dsh"], executor }],
     });
     const context = project(facts);
-    const route = context.routes[0];
+    const route = asObjs(context.routes)[0];
     assert.equal(route.probe_scope, executor.runtime_probe.scope);
     assert.equal(route.runtime_readiness, runnerConfigured ? "ready" : "blocked");
     assert.equal(route.readiness, runnerConfigured ? "unknown" : "blocked");
@@ -537,9 +559,10 @@ for (const runnerConfigured of [false, true]) {
     const packet = evaluateGoalAgentContext({ phase: "before_plan", scope: { ...scope, agent_id: "coordinator" },
       orchestration: policy, delegation_facts: facts })!;
     assert.deepEqual(packet.failures, []);
-    const projected = (packet.contributions as any[])[0].facts.delegation_context;
-    assert.equal(projected.routes[0].probe_scope, executor.runtime_probe.scope);
-    assert.equal(projected.routes[0].readiness, runnerConfigured ? "unknown" : "blocked");
+    const projected = asObj(asObj(firstContribution(packet).facts).delegation_context);
+    const projectedRoute = asObjs(projected.routes)[0];
+    assert.equal(projectedRoute.probe_scope, executor.runtime_probe.scope);
+    assert.equal(projectedRoute.readiness, runnerConfigured ? "unknown" : "blocked");
     assert.equal(projected.preflight, "required");
     assert.ok(!JSON.stringify(packet).includes("PRIVATE_"));
   });
@@ -549,7 +572,7 @@ test("requester-scoped directory ignores other requesters and blocks on unregist
   const foreign = binding(9, { id: "foreign", requesters: ["someone-else"] });
   const scoped = project(delegationFacts([binding(0), foreign]));
   assert.equal(scoped.authorized_count, 1);
-  assert.deepEqual(scoped.routes.map((route: any) => route.binding_id), ["binding-0"]);
+  assert.deepEqual(asObjs(scoped.routes).map(route => route.binding_id), ["binding-0"]);
   for (const facts of [
     delegationFacts([binding(0)], { registered_agent_ids: ["coordinator"] }),
     delegationFacts([binding(0)], { registered_agent_ids: ["worker-0"] }),
@@ -579,7 +602,7 @@ test("malformed or unreadable facts degrade to a blocked observation instead of 
   const packet = evaluateGoalAgentContext({ phase: "before_plan", scope, orchestration: policy,
     delegation_facts: "garbage" })!;
   assert.deepEqual(packet.failures, []);
-  assert.equal((packet.contributions as any[])[0].facts.delegation_context.configuration_state, "blocked");
+  assert.equal(asObj(asObj(firstContribution(packet).facts).delegation_context).configuration_state, "blocked");
 });
 
 test("operation receipts are summarized only in the result phase with the Python key order", () => {
@@ -600,9 +623,9 @@ test("operation receipts are summarized only in the result phase with the Python
   const packet = evaluateGoalAgentContext({ phase: "after_delegate_result",
     scope: { ...scope, agent_id: "coordinator" }, orchestration: policy,
     delegation_facts: delegationFacts([binding(0)], { operation_inventory: inventory }) })!;
-  const facts = (packet.contributions as any[])[0].facts;
+  const facts = asObj(firstContribution(packet).facts);
   assert.equal(facts.delegation_context, undefined);
-  assert.deepEqual(facts.delegation_receipts, { configuration_state: "ready", observed_at: facts.delegation_receipts.observed_at,
+  assert.deepEqual(facts.delegation_receipts, { configuration_state: "ready", observed_at: asObj(facts.delegation_receipts).observed_at,
     operation_receipts: after.operation_receipts });
 });
 
@@ -611,7 +634,7 @@ test("routes stay within the six-route and 900-byte budgets with truncation mark
   const context = project(delegationFacts(bindings));
   assert.equal(context.authorized_count, 8);
   assert.ok(Number(context.projected_count) >= 1 && Number(context.projected_count) <= 6);
-  assert.equal((context.routes as any[]).length, context.projected_count);
+  assert.equal(asObjs(context.routes).length, context.projected_count);
   assert.ok(Buffer.byteLength(JSON.stringify(context)) <= 900);
   assert.equal(context.routes_truncated, true);
   assert.equal(Buffer.byteLength(JSON.stringify(project(delegationFacts(bindings.slice(0, 2))))) <= 900, true);
@@ -626,23 +649,23 @@ test("a signed planning observation replayed by the host wins over fresh facts",
       runtime_id: "generic-cli", readiness: "unknown" }] };
   const packet = evaluateGoalAgentContext({ phase: "before_delegate", scope, orchestration: policy,
     observations: { delegation_context: signed }, delegation_facts: delegationFacts([binding(0)]) })!;
-  const context = (packet.contributions as any[])[0].facts.delegation_context;
+  const context = asObj(asObj(firstContribution(packet).facts).delegation_context);
   assert.deepEqual(context.routes, [{ binding_id: "signed", agent_id: "reviewer", todo_id: "todo-review",
     runtime_id: "generic-cli", readiness: "unknown", runtime_readiness: "unknown" }]);
   const none = evaluateGoalAgentContext({ phase: "before_plan", scope, orchestration: policy, delegation_facts: null })!;
-  assert.equal((none.contributions as any[])[0].facts.delegation_context, undefined);
+  assert.equal(asObj(firstContribution(none).facts).delegation_context, undefined);
 });
 
 test("replayed routes keep the exact legacy field semantics of the signed observation", () => {
-  const replay = (route: Record<string, unknown>) => {
+  const replay = (route: Record<string, unknown>): JsonObject => {
     const packet = evaluateGoalAgentContext({ phase: "before_delegate", scope, orchestration: policy,
       observations: { delegation_context: { schema_version: "loopx_delegation_context_v0", configuration_state: "ready",
         observed_at: observedAt, authorized_count: 1, projected_count: 1, routes: [route] } } })!;
-    return (packet.contributions as any[])[0].facts.delegation_context;
+    return asObj(asObj(firstContribution(packet).facts).delegation_context);
   };
   const base = { binding_id: "signed", agent_id: "reviewer", todo_id: "todo-review" };
   // No executor_kind: the key stays absent; it is never defaulted on replay.
-  assert.deepEqual(replay({ ...base, runtime_id: "generic-cli", readiness: "unknown" }).routes[0],
+  assert.deepEqual(asObjs(replay({ ...base, runtime_id: "generic-cli", readiness: "unknown" }).routes)[0],
     { ...base, runtime_id: "generic-cli", readiness: "unknown", runtime_readiness: "unknown" });
   // A missing runtime_id drops the route and marks truncation, as before.
   const dropped = replay({ ...base, readiness: "unknown" });
@@ -650,8 +673,8 @@ test("replayed routes keep the exact legacy field semantics of the signed observ
     [1, 0, [], true]);
   // readiness is authoritative on replay; runtime_readiness never rewrites it.
   for (const [readiness, runtimeReadiness] of [["blocked", "ready"], ["unknown", "blocked"]] as const) {
-    assert.deepEqual(replay({ ...base, runtime_id: "dsh", executor_kind: "managed",
-      readiness, runtime_readiness: runtimeReadiness }).routes[0],
+    assert.deepEqual(asObjs(replay({ ...base, runtime_id: "dsh", executor_kind: "managed",
+      readiness, runtime_readiness: runtimeReadiness }).routes)[0],
       { ...base, runtime_id: "dsh", readiness, runtime_readiness: runtimeReadiness, executor_kind: "managed" });
   }
 });

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {spawnSync} from "node:child_process";
 import {mkdtemp, rm, readdir, writeFile, rename} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
@@ -48,7 +49,7 @@ async function verifyLeaseSelection(store: AuthorityStore): Promise<void> {
   assert.equal(snapshot.store_identity, (full.snapshot as JsonObject).store_identity);
   assert.notEqual(snapshot.query_sha256, (full.snapshot as JsonObject).query_sha256);
   const after = {snapshot, todo_offset: 0, lease_offset: 1};
-  const last = await readCanonicalSnapshotFromStore({...request, lease_todo_ids: ids.toReversed(), after}, store);
+  const last = await readCanonicalSnapshotFromStore({...request, lease_todo_ids: [...ids].reverse(), after}, store);
   assert.deepEqual(last.leases, (page.leases as JsonObject[]).slice(1));
   await assert.rejects(readCanonicalSnapshotFromStore({...request,
     lease_todo_ids: [...ids.slice(0, 2), "todo_different_missing_lease"], after}, store), /canonical snapshot changed/);
@@ -62,6 +63,23 @@ for (const provider of (qualifiedSqlite ? ["file", "sqlite"] : ["file"]) as ("fi
     const {store} = await fixture(t, provider);
     await verifyLeaseSelection(store);
   });
+  for (const state of ["active", "retiring"] as const) {
+    test(`${provider}: exact Todo snapshot rejects foreign and retiring lifetimes (${state})`, async t => {
+      const {store} = await fixture(t, provider);
+      const {projection} = productionScaleCoordinationFixture("goal-a", "native");
+      const ref = {goal_id: "goal-a", goal_instance_id: "ginst_" + "a".repeat(32)};
+      projection.goal_acceptance_lifecycle = {schema_version: "loopx_goal_acceptance_lifecycle_v0", state, goal_ref: ref};
+      await seedSnapshot(store, projection);
+      const before = await store.loadAuthority();
+      const request = snapshotRequest({include_leases: false, goal_ref: ref});
+      const read = (extra: JsonObject) => readCanonicalSnapshotFromStore({...request, ...extra}, store);
+      await assert.rejects(read({goal_ref: {...ref, goal_instance_id: "ginst_" + "b".repeat(32)}}), /lifetime/);
+      await assert.rejects(read({include_leases: true}), /read-only/);
+      if (state === "retiring") await assert.rejects(read({}), /lifetime/);
+      else assert.equal((await read({})).status, "page");
+      assert.deepEqual(await store.loadAuthority(), before);
+    });
+  }
   for (const defect of ["manifest", "digest"] as const) {
     test(`${provider}: invalid projection is distinct from an invalid snapshot request (${defect})`, async t => {
       const root = await mkdtemp(join(tmpdir(), "snapshot-invalid-projection-"));
@@ -94,6 +112,54 @@ for (const provider of (qualifiedSqlite ? ["file", "sqlite"] : ["file"]) as ("fi
   }
 }
 if (qualifiedSqlite) {
+  test("stdio reuses SQLite handles across snapshots and drains them on EOF", async t => {
+    const root = await mkdtemp(join(tmpdir(), "snapshot-stdio-"));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    assert.equal((await selectLocalSqliteAuthority(root, "goal-a", true)).ok, true);
+    await engageCanonicalRoute(root);
+    const store = new SqliteAuthorityStore(localAuthorityProviderPaths(root, "goal-a").sqlite, "goal-a");
+    const projection = authorityProjectionFixture("goal-a", [{todo_id: "todo_work", role: "agent",
+      status: "open", done: false, text: "Read the handbook", task_class: "advancement_task", archive_state: "active"}]);
+    await seedSnapshot(store, projection);
+    const params = snapshotRequest({runtime_root: root});
+    const input = ["first", "second"].map(request_id => JSON.stringify({
+      schema_version: "loopx_effect_runtime_request_v0", token: "snapshot-fixture", request_id,
+      method: "coordination.local_authority.todo_snapshot", params,
+    }) + "\n").join("");
+    const run = (override?: string) => {
+      const env: NodeJS.ProcessEnv = {...process.env, LOOPX_EFFECT_RUNTIME_TOKEN: "snapshot-fixture"};
+      if (override === undefined) delete env.LOOPX_SQLITE_POOL;
+      else env.LOOPX_SQLITE_POOL = override;
+      // Observe the process-local pool after the real entrypoint has returned, before exit hooks run.
+      const child = spawnSync(process.execPath, ["--no-warnings", "--experimental-sqlite",
+        "--experimental-strip-types", "--input-type=module", "-e", `
+          import {sqliteAuthorityPoolStats} from "./loopx/control_plane/coordination/sqlite_authority_pool.ts";
+          process.argv[2] = "snapshot-fixture";
+          await import("./loopx/control_plane/effect_runtime_stdio.ts");
+          console.log(JSON.stringify(sqliteAuthorityPoolStats()));
+        `], {env, input, encoding: "utf8", timeout: 30_000});
+      assert.equal(child.status, 0, child.stderr);
+      const [first, second, stats] = child.stdout.trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual([first.request_id, second.request_id], ["first", "second"]);
+      assert.equal(first.result.status, "page");
+      assert.deepEqual(first.result.todos, projection.todos);
+      assert.deepEqual(second.result, first.result);
+      assert.equal(stats.idleCount, 0);
+      return {result: first.result, stats};
+    };
+    const pooled = run();
+    const direct = run("0");
+    assert.equal(pooled.stats.enabled, process.platform !== "win32");
+    if (pooled.stats.enabled) {
+      // Multiple acquisitions inside one RPC must not mask reopening on the next RPC.
+      assert.equal(pooled.stats.misses, 1);
+      assert.ok(pooled.stats.hits > 0);
+    }
+    assert.equal(direct.stats.enabled, false);
+    assert.equal(direct.stats.hits, 0);
+    assert.deepEqual(pooled.result, direct.result);
+  });
+
   test("selected SQLite snapshot retains the complete independent read contract", async t => {
     const {store} = await fixture(t, "sqlite");
     const source = productionScaleCoordinationFixture("goal-a", "native");

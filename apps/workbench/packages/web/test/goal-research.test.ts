@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as React from 'react';
-import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalResearch } from '../src/components/GoalResearch';
 import type { LoopxGoal } from '../src/loopx/status';
@@ -1414,7 +1414,7 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       node_id: '',
       title: 'Kernel Vectorization Route',
       summary: 'Active experiment node',
-      status: 'completed',
+      status: 'resolved',
       node_kind: 'experiment',
       recorded_at: '2026-12-10T01:00:00Z',
     }),
@@ -1453,6 +1453,21 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       status: 'refuted',
       recorded_at: '2026-12-10T04:00:00Z',
       evidence_refs: ['artifact:same-id-old-ref'],
+      execution_observation: {
+        schema_version: 'explore_execution_observation_v0',
+        candidate_sha256: 'b'.repeat(64),
+        input_revision: 'rev-s1',
+        planned_method_id: 'global_lock',
+        executed_method_id: 'sharded_queue',
+        change_reason: 'Contention on shared queue',
+        elapsed_seconds: 0,
+        limit_seconds: null,
+        search_iterations: 0,
+        stop_reason: null,
+        evidence_refs: ['artifact:same-id-old-ref'],
+        result_ref: 'artifact:same-id-old-ref',
+        result_candidate_sha256: 'b'.repeat(64),
+      },
     }),
     makeFinding({
       event_id: 'ev-same-new',
@@ -1476,6 +1491,19 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       status: 'confirmed',
       recorded_at: '2026-12-10T06:00:00Z',
       evidence_refs: ['artifact:goal-level-budget-ref'],
+      execution_observation: {
+        schema_version: 'explore_execution_observation_v0',
+        candidate_sha256: 'c'.repeat(64),
+        input_revision: 'rev-goal-1',
+        planned_method_id: 'holdout_check',
+        executed_method_id: 'holdout_check',
+        change_reason: null,
+        elapsed_seconds: null,
+        limit_seconds: 60,
+        search_iterations: null,
+        stop_reason: 'budget',
+        evidence_refs: ['artifact:goal-level-budget-ref'],
+      },
     }),
   ];
 
@@ -1487,6 +1515,17 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
       renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
       await tick();
     });
+
+    const observationText = (scope: ReactTestInstance) =>
+      scope.findAllByType('dd').flatMap(dd => dd.children.filter(child => typeof child === 'string')).join(' ');
+    const savedFindings = renderer!.root.findByProps({ className: 'goal-research-findings' });
+    const revisions = savedFindings.findAllByProps({ className: 'goal-research-revisions' });
+    const sameId = revisions.find(group => group.findAllByType('strong').some(title =>
+      title.children.includes('Same-ID Early Decision (v1)')));
+    assert.ok(sameId);
+    assert.match(observationText(sameId), /sharded_queue/);
+    assert.match(observationText(savedFindings), /holdout_check/);
+    assert.equal(observationText(savedFindings).match(/sharded_queue/g)?.length, 1);
 
     // A. Clicking the node marker shows ONLY the 2 current active findings (`Cross-ID Confirmed Attempt v2` & `Same-ID Current Decision (v2)`) in active `.goal-research-focus-finding`, while `Cross-ID Refuted Attempt v1` is moved into `goal-research-superseded-lineage`!
     const nodeMarker = renderer!.root.find(
@@ -1534,6 +1573,13 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     );
     const histFocusJson = JSON.stringify(renderer!.toJSON());
     assert.match(histFocusJson, /artifact:same-id-old-ref/);
+    const detail = observationText(selectedHist);
+    assert.match(detail, /sharded_queue/);
+    assert.ok(detail.includes('0s / ' + t('loopx.research.unmeasured')));
+    assert.doesNotMatch(detail, /0%/);
+    assert.match(histFocusJson, /global_lock/);
+    assert.match(histFocusJson, /Contention on shared queue/);
+    assert.ok(histFocusJson.includes('b'.repeat(64)));
     assert.match(histFocusJson, new RegExp(t('loopx.research.timeline.selectedDecisionBadge')));
 
     // C. Clicking the unlinked Goal-level decision row (`ev-goal-level-decision`, `node_id: ''`) opens the focus panel and shows its source decision & `artifact:goal-level-budget-ref`, and `[Return to whole map]` restores focus to that decision button!
@@ -1555,6 +1601,11 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     const goalDecJson = JSON.stringify(renderer!.toJSON());
     assert.match(goalDecJson, /Goal-Level Evaluation Budget Reallocation/);
     assert.match(goalDecJson, /artifact:goal-level-budget-ref/);
+    assert.ok(goalDecJson.includes(t('loopx.research.unmeasured') + ' / 60s'));
+    assert.match(goalDecJson, /holdout_check/);
+    assert.ok(goalDecJson.includes(t('loopx.research.timeline.iterations', t('loopx.research.unmeasured'))));
+    assert.doesNotMatch(observationText(selectedGoalDec), /sharded_queue/);
+    assert.match(observationText(selectedGoalDec), /holdout_check/);
 
     const returnBtn = renderer!.root.findByProps({ 'data-testid': 'goal-research-return-map' });
     await act(async () => {
@@ -1567,4 +1618,65 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
   }
+});
+
+for (const higher of [true, false]) test(`recorded comparison reference preserves ranking, missing values and selection identity (${higher})`, async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const calls: string[] = [];
+  const records = [5, 9, 0, null, 3, 0.500049, 0.500051, 1e-12, 2e-12, 1.2345e-8].map((value, index) => makeFinding({
+    event_id: `record-${index}`, result_id: `finding-${index}`, title: `Measurement-${index}`,
+    measurements: [{ metric: 'quality', value, unit: 'points', higher_is_better: higher,
+      comparison_scope: 'fixed', input_revision: 'input', evaluation_ref: 'method',
+      candidate_ref: index === 4 ? 'candidate-0' : `candidate-${index}`, evidence_ref: 'result:synthetic' }],
+  }));
+  globalThis.fetch = async (input, init) => {
+    calls.push(String(input)); assert.equal(init?.method ?? 'GET', 'GET');
+    return Response.json({ ok: true, goal_id: 'g-res', items: records, total: records.length, next_cursor: null });
+  };
+  const text = (node: ReactTestInstance | string): string => typeof node === 'string' ? node : node.children.map(text).join('');
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' })); await tick(); });
+    const group = () => renderer!.root.findByProps({ className: 'goal-research-group' });
+    const row = (title: string) => group().findAllByType('tr').find(r => text(r).includes(title))!;
+    const delta = (title: string) => text(row(title).findAllByType('td')[2]);
+    const leaders = () => group().findAllByType('tr').filter(r => r.props.className === 'is-leader').map(text);
+    const beforeLeaders = leaders().map(s => s.split('Measurement')[1]);
+    const choose = async (title: string) => {
+      await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+      const option = group().find(n => n.type === 'button' && n.props.className === 'pop-item' && text(n).includes(title));
+      await act(async () => option.props.onClick());
+    };
+    await choose('Measurement-0');
+    assert.equal(delta('Measurement-1'), `${higher ? '+4' : '-4'} points`);
+    assert.equal(delta('Measurement-0'), '0 points');
+    assert.equal(delta('Measurement-3'), '—');
+    assert.deepEqual(leaders().map(s => s.split('Measurement')[1]), beforeLeaders);
+    await choose('Measurement-4'); // Same candidate ref, distinct immutable measurement.
+    assert.equal(delta('Measurement-1'), `${higher ? '+6' : '-6'} points`);
+    await choose('Measurement-2');
+    assert.equal(delta('Measurement-1'), `${higher ? '+9' : '-9'} points`);
+    await choose('Measurement-0');
+    const search = renderer!.root.find(n => n.type === 'input' && n.props.type === 'search');
+    await act(async () => search.props.onChange({ target: { value: 'Measurement-1' } }));
+    assert.equal(delta('Measurement-1'), '—');
+    assert.match(text(group()), new RegExp(t('loopx.research.referenceMissingHint')));
+    await act(async () => search.props.onChange({ target: { value: '' } }));
+    assert.equal(delta('Measurement-1'), `${higher ? '+4' : '-4'} points`);
+    await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+    const unknown = group().find(n => n.type === 'button' && n.props.className === 'pop-item' && text(n).includes('Measurement-3'));
+    assert.equal(unknown.props.disabled, true);
+    await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+    await choose('Measurement-5');
+    assert.equal(delta('Measurement-6'), `${higher ? '+' : '-'}2e-6 points`);
+    assert.equal(delta('Measurement-5'), '0 points');
+    assert.equal(delta('Measurement-3'), '—');
+    await choose('Measurement-6');
+    assert.equal(delta('Measurement-5'), `${higher ? '-' : '+'}2e-6 points`);
+    await choose('Measurement-7');
+    assert.equal(delta('Measurement-8'), `${higher ? '+' : '-'}1e-12 points`);
+    await choose('Measurement-2');
+    assert.equal(delta('Measurement-9'), `${higher ? '+' : '-'}1.23e-8 points`);
+    assert.equal(calls.length, 1, 'reference and filters never fetch or write');
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });

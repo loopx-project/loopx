@@ -312,24 +312,67 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
     assert dict(captured[0].env or {}) == expected
 
 
-@pytest.mark.parametrize("option", ["missing_distribution", "different_versions", "missing_resume", "external_binary"])
-def test_dsh_session_profile_requires_matched_bundled_resume_capability(monkeypatch, option):
-    from importlib.metadata import PackageNotFoundError
+@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.zstd"])
+@pytest.mark.parametrize("generation", [3, 4])
+@pytest.mark.parametrize("lineage_version", [1, 2])
+def test_unbound_dsh_resume_refuses_only_matching_sdk_history(tmp_path, generation, lineage_version, suffix):
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    context = {"mode": "resume"}
+    request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": context}}
+    native_id = f"dsh-lineage-v{lineage_version}-" + "a" * 64
+    home = tmp_path / "home"
+    args = dict(provider="deepseek-official", model="m", reasoning_effort="high", max_tokens=2048,
+                workspace="/project/a b/🚀", session_root=home, env={}, session_id=native_id)
+    project = home / "sessions" / "--project-a~0020b-~D83D~DE80--"
+    history = project / native_id / f"session.v{generation}{suffix}"
+    history.parent.mkdir(parents=True)
+    history.with_name("session.lock").touch()
+    other = project / ("dsh-lineage-v1-" + "b" * 64)
+    other.mkdir()
+    (other / history.name).touch()
 
-    def installed(distribution):
-        if option == "missing_distribution" and distribution.endswith("-bin"):
-            raise PackageNotFoundError(distribution)
-        if option == "different_versions" and distribution.endswith("-bin"):
-            return "0.2.2rc2"
-        return "0.2.3a3"
+    def prepare():
+        return turn_dsh_host._prepare_dsh_session(tmp_path, None, request, lineage, args)
 
-    harness = SimpleNamespace()
-    if option != "missing_resume":
-        harness.resume_session = lambda _id: None
-    monkeypatch.setattr(session_profile, "version", installed)
-    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(DeepSeekHarness=harness))
-    arguments = {"runtime_bin": "/fixture/custom-dsh"} if option == "external_binary" else {}
-    assert session_profile.dsh_session_profile_digest(arguments) is None
+    assert prepare().store_created is not None
+    history.write_bytes(b"opaque")
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_missing"):
+        prepare()
+    context["mode"] = "fresh"
+    assert prepare() is None
+    assert history.read_bytes() == b"opaque"
+    context["mode"] = "resume"
+    history.parent.rename(project / "original")
+    history.parent.symlink_to(project / "absent", target_is_directory=True)
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_missing"):
+        prepare()
+    assert not (tmp_path / "goals").exists()
+
+
+def test_dsh_profile_preserves_oar_bindings_and_refuses_sdk_history(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.codex_sessions import _session_path, _store_codex_cli_session
+
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    arguments = dict(
+        provider="deepseek-official", model="fixture-model", reasoning_effort="high", max_tokens=2048,
+        workspace="work", session_root="state", env={"DEEPSEEK_BASE_URL": "https://example.invalid"},
+    )
+    # Pre-convergence digests for the same settings. The ordinary file is shared across engines.
+    oar = "58476c01aa9a4ef669290a300ab4e85ab09f42d99b2fdb31675051330fce7ed7"
+    sdk = "d8039a37dbb8e070ee797da81f94a2ed58d9806dceeb0b11e3b52be49345fed7"
+    assert session_profile.dsh_session_profile_digest(arguments) == oar
+    lineage = {"goal_id": "fixture-goal", "agent_id": "fixture-agent", "todo_id": "todo_fixture"}
+    request = {"work_contract": {}, "session": {"action": "resume", "context_policy": {"mode": "resume"}}}
+    session_file = turn_dsh_host.DSH_SDK_SESSION_FILE
+    _store_codex_cli_session(
+        tmp_path, lineage=lineage, host="dsh", session_id="old-native",
+        session_profile_digest=sdk, session_file=session_file,
+    )
+    path = _session_path(tmp_path, lineage, session_file=session_file)
+    before = path.read_bytes()
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_changed"):
+        turn_dsh_host._prepare_dsh_session(tmp_path, None, request, lineage, arguments)
+    assert path.read_bytes() == before
 
 
 def test_dsh_goal_mode_is_a_first_class_subpackage() -> None:
@@ -427,6 +470,66 @@ def test_parse_model_json_tolerates_prose_and_fences() -> None:
     assert turn_host_adapter.parse_model_json(prose) == payload
     assert turn_host_adapter.parse_model_json("") is None
     assert turn_host_adapter.parse_model_json("no json at all") is None
+
+
+def test_parse_model_json_ignores_incidental_prose_json_and_picks_last_turn_result() -> None:
+    # Markdown answer containing an incidental inline JSON snippet must NOT be
+    # misclassified as a malformed Turn result (unsupported_host_result_kind).
+    steered_markdown = (
+        "已完成排查与修复：\n"
+        "- `personal-bots-builder` 卡在 `{\"todo_id\":\"todo_d758d77aec774f739c61f977\"}` 的旧选择记录。\n"
+        "- 服务状态确认：\n```json\n{\"status\": \"ok\", \"pid\": 90083}\n```\n"
+    )
+    assert turn_host_adapter.parse_model_json(steered_markdown) is None
+    built = turn_host_adapter.build_result(_signed_request(), turn_host_adapter.parse_model_json(steered_markdown))
+    assert built["classification"] == "no_typed_host_result"
+
+    # Inline backtick-quoted Turn-result examples inside prose must also stay prose.
+    inline_example = '根因是旧逻辑把 `{"result_kind": "wait"}` 当成了完整结果，已修复。'
+    assert turn_host_adapter.parse_model_json(inline_example) is None
+
+    # Prose containing an earlier incidental object BEFORE the real Turn result
+    # must extract the real Turn result instead of failing across both objects.
+    prose_with_prefix = (
+        'Verified server payload {"status": "ok"} first.\n\n'
+        '{"result_kind": "validated_progress", "summary": "all checks passed"}'
+    )
+    assert turn_host_adapter.parse_model_json(prose_with_prefix) == {
+        "result_kind": "validated_progress",
+        "summary": "all checks passed",
+    }
+
+    # Fenced Turn result after prose with minor trailing comma still repairs cleanly.
+    fenced_after_prose = (
+        'Summary complete.\n```json\n{"result_kind": "wait", "summary": "blocked",}\n```'
+    )
+    assert turn_host_adapter.parse_model_json(fenced_after_prose) == {
+        "result_kind": "wait",
+        "summary": "blocked",
+    }
+
+    # Whole-message JSON without result_kind stays diagnosable as unsupported_host_result_kind.
+    whole_missing_kind = turn_host_adapter.parse_model_json('{"summary": "forgot result_kind"}')
+    assert whole_missing_kind == {"summary": "forgot result_kind"}
+    assert (
+        turn_host_adapter.build_result(_signed_request(), whole_missing_kind)["classification"]
+        == "unsupported_host_result_kind"
+    )
+
+
+def test_parse_model_json_collapses_only_identical_whole_turn_echoes() -> None:
+    parse = turn_host_adapter.parse_model_json
+    result = {"result_kind": "validated_progress", "summary": 'same }{ "quoted"', "work_evidence": ["one"]}
+    raw = json.dumps(result)
+    assert parse(raw * 2) == result
+    assert parse(raw + "\r\n " + raw + "\t" + raw) == result
+    for other in (
+        raw[:-1], raw + " trailing", json.dumps({**result, "result_kind": "wait"}),
+        json.dumps({**result, "work_evidence": ["two"]}), json.dumps(result, indent=2),
+    ):
+        assert parse(raw + other) is None
+    assert parse('{"summary":"incidental"}' * 2) is None
+    assert parse((raw[:-1] + ",}") * 2) is None
 
 
 def test_parse_model_json_repairs_minor_delimiters_and_preserves_strings() -> None:
@@ -627,7 +730,7 @@ def test_shared_host_fails_closed_without_profile_evidence() -> None:
 
     assert result["result_kind"] == "wait"
     assert result["classification"] == "missing_host_execution_evidence"
-    assert "work_evidence and validation_evidence" in result["next_action"]
+    assert "work_evidence" in result["next_action"]
     verdict = validate_loopx_turn_host_result(_turn_plan(request), result)
     assert verdict["ok"], verdict["errors"]
 
@@ -636,11 +739,11 @@ def test_shared_host_fails_closed_without_profile_evidence() -> None:
     ("change", "expected_error"),
     [
         ({"work_evidence": "artifact:change"}, "work_evidence must be an array"),
-        ({"validation_evidence": [""]}, "validation_evidence must contain"),
+        ({"work_evidence": [""]}, "work_evidence must contain"),
         ({"work_evidence": ["x" * 241]}, "work_evidence items"),
         (
-            {"validation_evidence": [f"check:{index}" for index in range(9)]},
-            "validation_evidence must contain at most 8 items",
+            {"work_evidence": [f"artifact:{index}" for index in range(9)]},
+            "work_evidence must contain at most 8 items",
         ),
         (
             {"work_evidence": ["/Users/example/private.txt"]},
@@ -788,7 +891,7 @@ def test_stop_candidates_cannot_declare_work_or_validation_evidence(kind: str) -
 
     verdict = validate_loopx_turn_host_result(_turn_plan(_signed_request()), result)
     assert not verdict["ok"]
-    assert "work/validation evidence" in " ".join(verdict["errors"])
+    assert "work evidence" in " ".join(verdict["errors"])
 
 
 @pytest.mark.parametrize(("kind", "with_profile", "evidence"), [
@@ -863,14 +966,18 @@ def test_codex_material_evidence_keeps_profile_and_legacy_rules(kind, with_profi
         value.pop(field)
     else:
         value[field] = evidence
-    if with_profile and (evidence is None or evidence == "missing"):
+    if with_profile and field == "work_evidence" and (evidence is None or evidence == "missing"):
         with pytest.raises(BuiltInHostError, match="codex_material_result_missing_evidence"):
             normalize_codex_result(request, value)
         return
     adapted = normalize_codex_result(request, value)
     assert adapted == value
     verdict = validate_loopx_turn_host_result(_turn_plan(request), adapted)
-    expected = evidence is None or evidence == "missing" or isinstance(evidence, list) and bool(evidence)
+    expected = (
+        True
+        if field == "validation_evidence"
+        else (evidence is None or evidence == "missing" or isinstance(evidence, list) and bool(evidence))
+    )
     assert verdict["ok"] is expected, verdict["errors"]
 
 
@@ -879,6 +986,37 @@ def _turn_plan(request: dict) -> dict:
         "transaction": {"turn_key": request["turn_key"]},
         "turn_envelope": request["turn_envelope"],
     }
+
+
+def test_ordinary_result_omits_placeholders_without_losing_delivery_or_evidence() -> None:
+    request = _signed_request(execution_profile={"work_kind": "engineering_change"})
+    authority = turn_host_adapter.extract_turn_authority(request)
+    prompt = turn_host_adapter.render_prompt(authority)
+    assert "omit path_delta_mode and agent_vision_json" in prompt
+    assert "omit progress_observation_json" in prompt
+    assert "empty agent_vision_json" not in prompt and "Else leave empty" not in prompt
+    assert "create_successor" not in prompt
+    ordinary = {
+        "result_kind": "validated_progress", "summary": "Updated both adapters.",
+        "next_action": "Check the packaged build.", "vision_unchanged_reason": "Same adapters.",
+        "delivery_batch_scale": "multi_surface", "delivery_outcome": "primary_goal_outcome",
+        "work_evidence": ["Both adapters changed."], "validation_evidence": ["Both fixtures passed."],
+    }
+
+    def validate(**changes):
+        result = turn_host_adapter.build_result(request, {**ordinary, **changes})
+        return validate_loopx_turn_host_result(_turn_plan(request), result)
+
+    compact = validate()
+    assert compact["ok"] and compact == validate(
+        path_delta_mode="unchanged", agent_vision_json="", progress_observation_json="",
+    )
+    normalized = compact["result"]
+    assert normalized["path_delta_mode"] == "unchanged"
+    for key in ("delivery_batch_scale", "delivery_outcome", "work_evidence", "validation_evidence"):
+        assert normalized[key] == ordinary[key]
+    assert not validate(path_delta_mode="material_replan")["ok"]
+    assert not validate(delivery_outcome="outcome_gap")["ok"]
 
 
 @pytest.mark.parametrize(
@@ -977,7 +1115,7 @@ def test_nontext_candidate_fields_reach_the_executor_without_coercion(field, val
     adapted = turn_host_adapter.build_result(request, {**valid, field: value})
     assert type(adapted[field]) is type(value) and adapted[field] == value
     # The generic host route must reject the same raw JSON type even without
-    # the shared DSH/Ark adapter. A transport cannot repair malformed meaning.
+    # the shared DSH adapter. A transport cannot repair malformed meaning.
     direct = {**turn_host_adapter.build_result(request, valid), field: value}
     for result in (adapted, direct):
         verdict = validate_loopx_turn_host_result(_turn_plan(request), result)

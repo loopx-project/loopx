@@ -15,6 +15,10 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from examples.legacy_dashboard_paths import legacy_dashboard_relpath  # noqa: E402
+
 DOC = REPO_ROOT / "docs" / "product" / "runtimes" / "codex-cli" / "codex-cli-no-clone-release-verification.md"
 FIRST_RUN_DOC = REPO_ROOT / "docs" / "product" / "runtimes" / "codex-cli" / "codex-cli-first-run-rehearsal.md"
 PRODUCT_README = (
@@ -216,11 +220,12 @@ def main() -> None:
         with tarfile.open(archive, "w:gz") as tar:
             for name in (
                 "loopx",
+                "packages/loopx-lark/src",
                 "scripts",
                 "skills",
                 "docs",
                 "examples",
-                "apps/presentation/dashboard",
+                legacy_dashboard_relpath(REPO_ROOT),
                 "package.json",
                 "package-lock.json",
                 "README.md",
@@ -229,8 +234,12 @@ def main() -> None:
             ):
                 add_tree(tar, REPO_ROOT, name)
 
-        env = os.environ.copy()
-        env.pop("PYTHONPATH", None)
+        # Install every supported host under the fixture, including slash commands.
+        env = {
+            key: value for key, value in os.environ.items()
+            if key in {"PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+                       "npm_config_cache", "NPM_CONFIG_CACHE"}
+        }
         if not env.get("npm_config_cache") and not env.get("NPM_CONFIG_CACHE"):
             host_npm_cache = Path.home() / ".npm"
             if host_npm_cache.is_dir():
@@ -238,12 +247,18 @@ def main() -> None:
         env.update(
             {
                 "HOME": str(home),
+                "LOOPX_USAGE_PING": "0",
+                "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
+                "LOOPX_REGISTRY": str(home / ".loopx" / "registry.global.json"),
+                "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
                 "CODEX_HOME": str(home / ".codex"),
                 "LOOPX_BIN_DIR": str(home / ".local" / "bin"),
                 "LOOPX_RELEASES_DIR": str(releases_dir),
                 "LOOPX_SHELL_PROFILE": str(home / ".profile"),
                 "LOOPX_ARCHIVE_URL": f"file://{archive}",
+                "LOOPX_INSTALL_DESKTOP_APP": "0",
                 "LOOPX_INSTALL_CANARY": "0",
+                "LOOPX_INSTALL_WORKBENCH": "0",
                 "LOOPX_PYTHON": sys.executable,
                 "CODEX_CALLED_MARKER": str(codex_called_marker),
                 "PATH": f"{fake_bin}:{env.get('PATH', '')}",

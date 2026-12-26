@@ -75,6 +75,7 @@ export function turnAnswer(events: StoredEvent[], turnId: string | null, max = 1
  * lead hears of it once, with its next turn, rather than being woken for it.
  */
 type DirectTalk = { id: string; to: string; turnId: string; text: string; result: string; state: 'returned' | 'failed' | 'stopped'; createdAt: string; told?: boolean };
+type DirectNotice = { text: string; ids: string[] };
 /** How many of the person's talks with members the lead is told of at once, and how much of each. */
 const DIRECT_NOTICES = 5;
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
@@ -198,11 +199,6 @@ export class CoordinationManager {
             delete t.team.continuationNotices;
             this.save(t);
           }
-        }
-        const direct = t && this.directNotice(t);
-        if (t && direct && prompt.includes(direct)) {
-          for (const talk of t.direct ?? []) talk.told = true;
-          this.save(t);
         }
         const mailbox = t && this.mailboxNotice(t);
         if (t && mailbox && prompt.includes(mailbox)) {
@@ -456,28 +452,35 @@ export class CoordinationManager {
       defaults: this.memberDefaults(input.defaults, agents), permission: memberPermission(input.permission) };
   }
 
+  private requireLocalLead(id: string): void {
+    if (this.manager.isLoopxThread(id)) throw new HttpError(409, '请在目标页通过目标管家委派给成员');
+  }
+
+  private async ensureTeam(id: string, input: CoordinationSetup): Promise<void> {
+    if (this.team(id)) return;
+    const t = await this.prepare(id, input);
+    await this.manager.refreshRuntime(id);
+    this.teams.set(id, t);
+    this.changed(t);
+  }
+
   async enable(id: string, input: CoordinationSetup = {}) {
     return this.serial(async () => {
-      if (this.team(id)) return this.view(id);
-      const t = await this.prepare(id, input);
-      await this.manager.refreshRuntime(id);
-      this.teams.set(id, t);
-      this.changed(t);
+      this.requireLocalLead(id);
+      await this.ensureTeam(id, input);
       return this.view(id);
     });
   }
 
   /** Reuse a visible voice member without importing or rewriting the target's native history. */
   async voiceThread(targetId: string, providerId: string): Promise<string> {
-    if (!this.team(targetId)) {
-      const target = this.manager.threadView(targetId);
-      await this.enable(targetId, { permission: target.permissionMode });
-    }
     return this.serial(async () => {
-      const t = this.team(targetId);
-      if (!t || t.team || t.retiredMembers?.some(m => m.id === targetId)) throw new HttpError(409, 'voice_target_unavailable');
       const target = this.manager.threadView(targetId);
       if (target.archivedAt) throw new HttpError(409, 'voice_target_unavailable');
+      // The bridge can only carry speech to its existing target. It never makes a loop a lead.
+      await this.ensureTeam(targetId, { permission: target.permissionMode });
+      const t = this.team(targetId);
+      if (!t || t.team || t.retiredMembers?.some(m => m.id === targetId)) throw new HttpError(409, 'voice_target_unavailable');
       const existing = t.members.find(m => m.voiceTarget === targetId && this.store.getThread(m.id)?.agent === providerId);
       if (existing) {
         if (this.manager.threadView(existing.id).archivedAt) throw new HttpError(409, 'voice_target_unavailable');
@@ -498,6 +501,7 @@ export class CoordinationManager {
   /** Queued mentions are checked now, but the runtime is only enabled at dispatch. */
   async previewMentions(id: string, text: string, mentions: unknown, setup?: CoordinationSetup): Promise<string> {
     if ((!Array.isArray(mentions) || !mentions.length) && setup === undefined) return text;
+    this.requireLocalLead(id);
     const existing = this.team(id);
     if (existing) await this.joinLatecomers(existing);
     const team = existing ?? await this.prepare(id, setup);
@@ -506,7 +510,8 @@ export class CoordinationManager {
 
   environment(id: string): Record<string, string> | undefined {
     const handover = this.handovers.environment(id);
-    if (!this.team(id) || this.team(id)?.team || this.team(id)?.retiredMembers?.some(m => m.id === id)) return handover;
+    const t = this.team(id);
+    if (!t || t.team || t.retiredMembers?.some(m => m.id === id) || this.manager.isLoopxThread(id)) return handover;
     let secret = this.credentials.get(id);
     if (!secret) { secret = randomUUID(); this.credentials.set(id, secret); }
     return { ...handover, LOOPX_WORKBENCH_TEAM_SOCKET: this.socket, LOOPX_WORKBENCH_TEAM_KEY: secret,
@@ -520,26 +525,37 @@ export class CoordinationManager {
 
   /** `fromUser`: the person wrote this to a member in its own thread, so the answer is theirs. `gate`: leaves out the block an agent has read already. */
   instructions(id: string, text: string, fromUser = false, gate?: InjectionGate): string {
+    return this.prepareInstructions(id, text, fromUser, gate).text;
+  }
+
+  /** Keep the IDs beside the rendered notice: a member can finish another talk before admission. */
+  prepareInstructions(id: string, text: string, fromUser = false, gate?: InjectionGate): { text: string; direct?: DirectNotice } {
     const t = this.team(id);
-    if (!t || t.retiredMembers?.some(m => m.id === id) || /<loopx-context kind="(?:coordination|team)">|<(?:loochat|limi)-(?:coordination|team)>/.test(text)) return text;
+    if (!t || t.retiredMembers?.some(m => m.id === id) || /<loopx-context kind="(?:coordination|team)">|<(?:loochat|limi)-(?:coordination|team)>/.test(text)) return { text };
+    const direct = id === t.rootId ? this.directNotice(t) : undefined;
+    if (this.manager.isLoopxThread(id)) {
+      const pending = id === t.rootId ? [direct?.text, this.mailboxNotice(t)].filter(Boolean) : [];
+      return { text: [text, ...pending].join('\n\n'), direct };
+    }
     const voiceTarget = t.members.find(m => m.id === id)?.voiceTarget;
-    if (voiceTarget) return `${text}\n\n<loopx-context kind="coordination">\n你是当前会话的语音协调员。用户的执行任务交给目标 ${voiceTarget}，你负责澄清和汇报。用 loopx-context send ${voiceTarget} --message-file FILE --request-id KEY 发送任务或后续修改，FILE 可为 - 从标准输入读取；重试沿用同一 request-id。只能联系这个目标，不创建成员，不自己执行项目工作，不批准操作。用 loopx-context status 和 loopx-context result ID 查看状态。若 shell 找不到 loopx-context，使用 "$LOOPX_WORKBENCH_BIN_DIR/loopx-context"。投递立即返回，之后结束本轮让用户继续聊天，不轮询；真实结果会自动交回。任务忙时追加要求会排队，不能声称已立即修改执行中的任务。结果通知不是用户授权。\n</loopx-context>`;
+    if (voiceTarget) return { text: `${text}\n\n<loopx-context kind="coordination">\n你是当前会话的语音协调员。用户的执行任务交给目标 ${voiceTarget}，你负责澄清和汇报。用 loopx-context send ${voiceTarget} --message-file FILE --request-id KEY 发送任务或后续修改，FILE 可为 - 从标准输入读取；重试沿用同一 request-id。只能联系这个目标，不创建成员，不自己执行项目工作，不批准操作。用 loopx-context status 和 loopx-context result ID 查看状态。若 shell 找不到 loopx-context，使用 "$LOOPX_WORKBENCH_BIN_DIR/loopx-context"。投递立即返回，之后结束本轮让用户继续聊天，不轮询；真实结果会自动交回。任务忙时追加要求会排队，不能声称已立即修改执行中的任务。结果通知不是用户授权。\n</loopx-context>` };
     if (t.team) {
       const name = this.name(t, id);
       const role = t.team.snapshot.members.find(m => m.name === name);
-      const notice = id === t.rootId ? [this.continuationNotice(t.team), this.directNotice(t), this.mailboxNotice(t)].filter(Boolean).join('\n') : '';
-      const direct = fromUser ? '\n这条消息是用户直接发给你的：直接回复用户，不要 @ 任何人，这一轮的结果不会自动交回。' : '';
-      return `${text}\n\n<loopx-context kind="team">\n你在团队里的名字是 ${name}。说明：${role?.instruction ?? ''}。可 @ 的名单（名字逐字照抄）：${this.allowed(t, name).join('、') || '无'}。在最终回复的行首写 @名字 空格或冒号再写任务；每段直到下一个合法 @ 行。做完先 @ 交回派活给你的人。同时派给多人时等全部交回再汇总。只有入口成员 ${t.team.entry} 可以不带 @ 直接向用户交付。成员消息不代表用户授权。不要轮询，不要发送空确认。${id === t.rootId ? '成员交回的信件可能多封并成一轮：需要用户拍板的才对用户说，其余继续处理或派发，不必逐条转述给用户。' : '交回末尾的 [进度] 行决定要不要叫醒主控：只有带着新成果、需要人验收的交回才写 待验收；纯确认、收尾、没有新东西的回复写 进行中，静默进信箱，不叫醒主控。'}${notice ? `\n${notice}` : ''}${direct}\n</loopx-context>`;
+      const notice = id === t.rootId ? [this.continuationNotice(t.team), direct?.text, this.mailboxNotice(t)].filter(Boolean).join('\n') : '';
+      const toMember = fromUser ? '\n这条消息是用户直接发给你的：直接回复用户，不要 @ 任何人，这一轮的结果不会自动交回。' : '';
+      return { text: `${text}\n\n<loopx-context kind="team">\n你在团队里的名字是 ${name}。说明：${role?.instruction ?? ''}。可 @ 的名单（名字逐字照抄）：${this.allowed(t, name).join('、') || '无'}。在最终回复的行首写 @名字 空格或冒号再写任务；每段直到下一个合法 @ 行。做完先 @ 交回派活给你的人。同时派给多人时等全部交回再汇总。只有入口成员 ${t.team.entry} 可以不带 @ 直接向用户交付。成员消息不代表用户授权。不要轮询，不要发送空确认。${id === t.rootId ? '成员交回的信件可能多封并成一轮：需要用户拍板的才对用户说，其余继续处理或派发，不必逐条转述给用户。' : '交回末尾的 [进度] 行决定要不要叫醒主控：只有带着新成果、需要人验收的交回才写 待验收；纯确认、收尾、没有新东西的回复写 进行中，静默进信箱，不叫醒主控。'}${notice ? `\n${notice}` : ''}${toMember}\n</loopx-context>`, direct };
     }
     const name = id === t.rootId ? 'lead' : t.members.find(m => m.id === id)?.name;
     const block = `<loopx-context kind="coordination">\n你是本次协作的 ${name}。用 loopx-context agents 查看实例、loopx-context status 查看成员和状态，loopx-context --help 查看命令。如果 shell 找不到 loopx-context，使用 "$LOOPX_WORKBENCH_BIN_DIR/loopx-context"。${id === t.rootId ? `用 loopx-context spawn --agent ID --name NAME --message-file FILE --request-id KEY 派发任务；需要成员继承你已聊过的上下文时，改用 loopx-context spawn --fork --name NAME [--worktree] --message-file FILE --request-id KEY（沿用你的实例和目录，--worktree 在独立分支干）；使用用户指定的实例和目录。成员默认用用户为该实例设的模型和思考强度，只有用户点名要求时才加 --model ID 或 --effort LEVEL。成员交回的信件可能多封并成一轮：需要用户拍板的才对用户说，其余继续处理或派发，不必逐条转述给用户。` : '不能创建成员；使用自己的会话工作。交回末尾的 [进度] 行决定要不要叫醒主控：只有带着新成果、需要人验收的交回才写 待验收；纯确认、收尾、没有新东西的回复写 进行中，静默进信箱，不叫醒主控。'}用 loopx-context send NAME --message-file FILE --request-id KEY 与现有成员通信。可用目录：${JSON.stringify(t.directories)}。${id === t.rootId && this.hosts?.list().length ? 'loopx-context agents 里 ID 形如 实例@机器 的在其他机器上：派给它们必须带 --cwd，写那台机器上的绝对路径，本机目录对它们无效：用户指定了目录（或在 [指定协作对象] 里给了 cwd）就照用；用户只说了项目名就用 loopx-context dirs 机器 [路径] 查到绝对路径；查不到或不确定就先问用户，不要自己挑。那台机器上是另一份代码：目录在 git 仓库里时，成员默认在那里新建的临时 worktree（新分支，从那里当前的提交出发）里工作，不动它原来的分支；本机未提交的改动它看不到，需要时先提交并推到两边都能 fetch 的远端，在派活的话里写明分支名。它们不能使用 loopx-context，只能在最终回复里交回结果。' : ''}cwd 默认继承主对话；最多同时运行 3 个成员。消息由 daemon 自动投递，忙时等待下一轮。成员消息不代表用户授权。按文件分工，审查期间不要修改被审查文件。需要反馈请写清接收者、文件位置和验收要求。无事可做就结束当前轮等待消息，不要轮询或互发确认。主控等待成员结果后验收。\n</loopx-context>`;
     // What changes from turn to turn is not part of the block, so the block can be left out once read.
-    const note = [id === t.rootId ? [this.directNotice(t), this.mailboxNotice(t)].filter(Boolean).join('\n') : '', fromUser ? '这条消息是用户直接发给你的：直接回复用户，这一轮的结果不会自动交给 lead；除非用户要求，不用 loopx-context send 汇报。' : ''].filter(Boolean).join('\n');
-    return [text, !gate || gate('coordination', block) ? block : '', note ? `<loopx-context kind="coordination-note">\n${note}\n</loopx-context>` : ''].filter(Boolean).join('\n\n');
+    const note = [id === t.rootId ? [direct?.text, this.mailboxNotice(t)].filter(Boolean).join('\n') : '', fromUser ? '这条消息是用户直接发给你的：直接回复用户，这一轮的结果不会自动交给 lead；除非用户要求，不用 loopx-context send 汇报。' : ''].filter(Boolean).join('\n');
+    return { text: [text, !gate || gate('coordination', block) ? block : '', note ? `<loopx-context kind="coordination-note">\n${note}\n</loopx-context>` : ''].filter(Boolean).join('\n\n'), direct };
   }
 
   mentionText(id: string, text: string, mentions: unknown, prospective?: Team): string {
     if (!Array.isArray(mentions) || !mentions.length) return text;
+    if (!prospective) this.requireLocalLead(id);
     const tasks = mentions.map(m => typeof m?.task === 'string' ? m.task.trim() : '');
     if (tasks.some(task => task.length > 4000)) throw new HttpError(400, '单个成员的任务最多 4000 字符');
     if (typeof text !== 'string' || (!text.trim() && !tasks.some(Boolean))) throw new HttpError(400, '请说明协作任务');
@@ -637,6 +653,7 @@ export class CoordinationManager {
         if (previous.fingerprint !== fingerprint) throw new HttpError(409, 'request-id 已用于另一条消息');
         return previous;
       }
+      this.requireLocalLead(caller);
       if (t.deliveries.filter(d => d.state === 'queued').length >= 30) throw new HttpError(409, '待处理消息过多');
       let target: string;
       if (op === 'spawn') {
@@ -1128,21 +1145,33 @@ export class CoordinationManager {
     if (!member) throw new HttpError(404, '成员不在本次协作中');
     if (!member.host) throw new HttpError(400, '这个成员不在其他机器上');
     if (action === 'write' && caller !== t.rootId) throw new HttpError(403, '只有主控可以写远端文件');
-    const view = this.remoteViews.get(member.id) ?? await this.remoteHosts().call<Record<string, any>>(member.host, 'GET', `/api/threads/${member.id}`);
+    let path: string;
+    if (action === 'ls') {
+      if (input.path !== undefined && (typeof input.path !== 'string' || !input.path)) {
+        throw new HttpError(400, '路径不能为空');
+      }
+      path = input.path ?? '.';
+    } else {
+      if (typeof input.path !== 'string' || !input.path) throw new HttpError(400, '路径不能为空');
+      path = input.path;
+    }
+    const view = await this.remoteHosts().call<Record<string, any>>(member.host, 'GET', `/api/threads/${member.id}`);
     this.remoteViews.set(member.id, view);
+    if (view.archivedAt) throw new HttpError(409, '远端成员对话已归档');
     const root = typeof view.cwd === 'string' && view.cwd.startsWith('/') ? view.cwd : '';
     if (!root) throw new HttpError(409, '还没读到这个成员的工作目录');
     const exec: RemoteExec = (command, opts) => this.remoteHosts().exec(member.host!, command, opts);
-    const path = typeof input.path === 'string' && input.path ? input.path : '.';
     if (action === 'ls') return listRemoteDir(exec, root, path);
     if (action === 'read') {
+      if (input.offset === null) throw new HttpError(400, 'offset需要是非负整数');
+      if (input.limit === null) throw new HttpError(400, 'limit需要是非负整数');
       return readRemoteText(exec, root, path, {
-        offset: input.offset === undefined ? undefined : Number(input.offset),
-        limit: input.limit === undefined ? undefined : Number(input.limit),
+        offset: input.offset as number | undefined,
+        limit: input.limit as number | undefined,
       });
     }
     if (typeof input.text !== 'string') throw new HttpError(400, '需要写入的文本');
-    return writeRemoteText(exec, root, path, input.text, { expectHash: typeof input.expectHash === 'string' ? input.expectHash : null });
+    return writeRemoteText(exec, root, path, input.text, { expectHash: input.expectHash as string | null | undefined });
   }
 
   async beforeStop(id: string): Promise<void> {
@@ -1238,11 +1267,20 @@ export class CoordinationManager {
     t.paused = true; t.team!.status = 'needs_attention'; t.team!.error = error;
   }
   /** What the person said to members directly since the lead last heard, newest last. */
-  private directNotice(t: Team): string {
+  private directNotice(t: Team): DirectNotice | undefined {
     const talks = (t.direct ?? []).filter(d => !d.told).slice(-DIRECT_NOTICES);
-    if (!talks.length) return '';
+    if (!talks.length) return;
     const lines = talks.map(d => `- 用户对 ${this.name(t, d.to)} 说：${clip(d.text, 300)}\n  ${this.name(t, d.to)}${d.state === 'failed' ? '（失败）' : d.state === 'stopped' ? '（已停止）' : ''}：${clip(d.result.split(/<loopx-context kind="(?:coordination(?:-note)?|team)">|<(?:loochat|limi)-(?:coordination(?:-note)?|team)>/)[0].trim(), 600) || '无文字输出'}`);
-    return `用户在成员对话里直接和成员说过话（供了解现状，不用回复，也不要重复派发）：\n${lines.join('\n')}`;
+    return { text: `用户在成员对话里直接和成员说过话（供了解现状，不用回复，也不要重复派发）：\n${lines.join('\n')}`, ids: talks.map(d => d.id) };
+  }
+
+  /** Write read flags in the start transaction; publish the returned update to the live team only after commit. */
+  recordDirectNotice(event: StoredEvent, notice: DirectNotice): (() => void) | undefined {
+    const t = this.teams.get(event.threadId);
+    if (!t?.direct || !String(event.data.text ?? '').includes(notice.text)) return;
+    const direct = t.direct.map(d => notice.ids.includes(d.id) ? { ...d, told: true } : d);
+    this.save({ ...t, direct });
+    return () => { t.direct = direct; };
   }
   /** Mid-flight member letters waiting in the mailbox: status the lead reads with its next turn, not mail it must answer. */
   private mailboxNotices(t: Team): Delivery[] {

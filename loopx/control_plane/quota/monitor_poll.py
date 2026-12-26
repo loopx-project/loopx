@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
+from ..runtime.json_clone import clone_json_mapping
 from pathlib import Path
 
 from ...agent_registry import registered_agent_ids_from_registry
@@ -22,6 +22,7 @@ from ..todos.external_wait_contract import (
 from ..todos.todo_semantics import todo_item_task_class
 from .accounting_admission import quota_accounting_admission
 from .decision_summary import compact_quota_decision, quota_decision_agent_id
+from .effective_action import EffectiveAction
 from .monitor_poll_lease_transport import (
     Payload as Payload,
     PayloadView as PayloadView,
@@ -81,6 +82,10 @@ def _monitor_candidate(value: object) -> Payload | None:
 
 def _due_monitor_candidates(before: PayloadView) -> list[Payload]:
     contract = _mapping(before.get("work_lane_contract"))
+    if not contract and before.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value:
+        # Project due facts for independent observations only. The heartbeat
+        # still carries the replan obligation and no monitor instruction.
+        return _summary_due_monitors(before)
     if contract.get("must_attempt_work") is not True:
         return []
     if contract.get("obligation") == "attempt_due_monitor":
@@ -98,6 +103,10 @@ def _due_monitor_candidates(before: PayloadView) -> list[Payload]:
     reason_codes = contract.get("reason_codes")
     if not isinstance(reason_codes, list) or "due_monitor_context" not in reason_codes:
         return []
+    return _summary_due_monitors(before)
+
+
+def _summary_due_monitors(before: PayloadView) -> list[Payload]:
     summary = _mapping(before.get("agent_todo_summary"))
     candidates: list[Payload] = []
     for value in _list_items(summary.get("monitor_due_items")):
@@ -135,13 +144,25 @@ def _decision_packet(
     agent_id = quota_decision_agent_id(before_dict)
     lane = _mapping(before.get("work_lane_contract"))
     due_candidates = _due_monitor_candidates(before)
+    # The compact summary displays one due watch. If it is cooling down,
+    # the pump can legitimately schedule a different explicit target.
+    summary = _mapping(before.get("agent_todo_summary"))
+    check_omitted = (
+        not lane and before.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+        and bool(agent_id and todo_id and target_key and todo_id_explicit and due_candidates)
+        and (_opt_int(summary.get("monitor_due_count")) or 0) > len(due_candidates)
+        and all(row.get("todo_id") != todo_id for row in due_candidates)
+    )
     registry_due = resolve_due_monitor_candidate(
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
         todo_id=todo_id,
         target_key=target_key,
+        selection_identity=_mapping(before.get("agent_identity")) if check_omitted else None,
     )
+    if check_omitted and (candidate := _monitor_candidate(registry_due)):
+        due_candidates.append(candidate)
     if registry_due:
         registry_due["todo_id_explicit"] = todo_id_explicit and todo_id is not None
     if authorized_due_monitor_poll is False:
@@ -525,7 +546,7 @@ def record_quota_monitor_poll_for_decision(
                 goal_ref=goal_ref, source_admission=source_admission,
             )
 
-        after_status = deepcopy(_mapping(status_payload))
+        after_status = clone_json_mapping(_mapping(status_payload))
         if not (safe_todo_id or safe_target_key):
             return _native_result(request_for("commit")), after_status
 

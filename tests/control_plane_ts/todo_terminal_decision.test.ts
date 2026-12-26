@@ -208,7 +208,7 @@ test("delegated update is action/reason bound, not a general ownership bypass", 
 });
 
 test("mutation protocol cannot masquerade as completion or smuggle boolean strings", () => {
-  const minimal = mutation();
+  const minimal: Record<string, unknown> = mutation();
   for (const key of ["allow_user_gate_auto_acquire", "decision_target", "decision_outcome",
     "lease_idempotency_key", "lease_expected_version"]) delete minimal[key];
   assert.equal(evaluateCoordinationTodoMutationDecision(minimal).outcome, "apply");
@@ -674,5 +674,150 @@ test("retired legacy policy cannot authorize fresh lifecycle or execution proof"
       assert.equal(result.next_lease, null);
       assert.equal(result.next_todo_status, null);
     }
+  }
+});
+
+test("unscoped zero-agent hard-lease goals allow unowned unleased terminal transitions and fail closed on boundaries", () => {
+  const unownedBase = {
+    registered_agents: [],
+    handoff_mode: "hard_lease",
+    actor_agent_id: null,
+    lease: null,
+  };
+  for (const command of ["complete", "supersede"] as const) {
+    for (const todoPatch of [
+      {role: "agent", status: "open", task_class: "advancement_task"},
+      {role: "agent", status: "deferred", task_class: "advancement_task"},
+      {role: "user", status: "open", task_class: "user_action"},
+      {role: "user", status: "open", task_class: "user_gate"},
+    ]) {
+      const accepted = evaluateCoordinationTodoTerminalDecision(request({
+        ...unownedBase,
+        command,
+        authority_action: command,
+        allow_user_gate_auto_acquire: todoPatch.task_class === "user_gate",
+        todo: {...request().todo as object, ...todoPatch, claimed_by: null, bound_agent: null, blocks_agent: null, excluded_agents: []},
+      }));
+      assert.equal(accepted.outcome, "apply");
+      assert.equal(accepted.code, "terminal_transition");
+      assert.equal(accepted.authority_mode, "single_agent_compatibility");
+      assert.equal(accepted.lease_fence, "not_required");
+      assert.equal(accepted.next_lease, null);
+    }
+  }
+
+  const unownedTodo = {...request().todo as object, claimed_by: null, bound_agent: null, blocks_agent: null, excluded_agents: []};
+  const retainedLease = {
+    present: true,
+    active: false,
+    status: "released",
+    owner: "former-agent",
+    idempotency_key: "old-lease",
+    version: 2,
+    lease_epoch: 1,
+    write_scopes: [],
+  };
+  for (const [override, expectedCode] of [
+    [{registered_agents: ["agent-a"]}, "handoff_mode_requires_lease"],
+    [{registered_agents: ["agent-a", "agent-b"]}, "actor_required"],
+    [{actor_agent_id: "ghost"}, "actor_not_registered"],
+    [{todo: {...unownedTodo, claimed_by: "former-agent"}}, "actor_required"],
+    [{todo: {...unownedTodo, bound_agent: "former-agent"}}, "actor_required"],
+    [{todo: {...unownedTodo, blocks_agent: "former-agent"}}, "actor_required"],
+    [{todo: {...unownedTodo, excluded_agents: ["former-agent"]}}, "actor_required"],
+    [{lease_idempotency_key: "stale-key"}, "handoff_mode_requires_lease"],
+    [{lease_expected_version: 1}, "handoff_mode_requires_lease"],
+    [{lease: retainedLease}, "handoff_mode_requires_lease"],
+    [{lease: {...retainedLease, status: "active", active: false}}, "handoff_mode_requires_lease"],
+    [{lease: {...retainedLease, status: "active", active: true}}, "handoff_mode_lease_claim_divergence"],
+    [{handoff_mode: "legacy"}, "handoff_mode_retired"],
+  ] as const) {
+    const denied = evaluateCoordinationTodoTerminalDecision(request({
+      ...unownedBase,
+      todo: unownedTodo,
+      ...override,
+    }));
+    assert.equal(denied.outcome, "rejected");
+    assert.equal(denied.code, expectedCode);
+  }
+
+  const ownershipDenied = evaluateCoordinationTodoMutationDecision(mutation({
+    registered_agents: [],
+    handoff_mode: "hard_lease",
+    actor_agent_id: null,
+    ownership_mutation: true,
+    clear_claim: true,
+    todo: unownedTodo,
+  }));
+  assert.equal(ownershipDenied.outcome, "rejected");
+  assert.equal(ownershipDenied.code, "handoff_mode_requires_lease");
+});
+
+test("owner-confirmed typed Chat actions close or supersede unclaimed unleased Todos without bypassing claims or active leases", () => {
+  const excludedUnclaimedTodo = {
+    ...(request().todo as object),
+    role: "agent",
+    status: "open",
+    claimed_by: null,
+    bound_agent: null,
+    blocks_agent: null,
+    excluded_agents: ["agent-a", "agent-b"],
+  };
+  const inactiveHistoricalLease = {
+    present: true,
+    active: false,
+    status: "expired",
+    owner: "agent-a",
+    idempotency_key: "expired-lease",
+    version: 3,
+    lease_epoch: 1,
+    write_scopes: [],
+    acquire_ttl_seconds: null,
+  };
+
+  for (const command of ["complete", "supersede"] as const) {
+    const allowed = evaluateCoordinationTodoTerminalDecision(request({
+      command,
+      authority_action: command,
+      handoff_mode: "hard_lease",
+      registered_agents: ["agent-a", "agent-b", "agent-c"],
+      actor_agent_id: null,
+      authority_reason: "owner-confirmed typed Chat action",
+      todo: excludedUnclaimedTodo,
+      lease: inactiveHistoricalLease,
+    }));
+    assert.equal(allowed.outcome, "apply");
+    assert.equal(allowed.code, "terminal_transition");
+    assert.equal(allowed.authority_mode, "owner_confirmed_unclaimed_override");
+    assert.equal(allowed.lease_fence, "not_required");
+    assert.equal(allowed.next_todo_status, "done");
+    assert.deepEqual(allowed.next_lease, {
+      ...inactiveHistoricalLease,
+      active: false,
+      status: "released",
+    });
+  }
+
+  // Claimed, actively leased, fence-forged, or unauthenticated requests remain rejected.
+  for (const [override, expectedCode] of [
+    [{todo: {...excludedUnclaimedTodo, claimed_by: "agent-c"}}, "actor_required"],
+    [{lease: {...inactiveHistoricalLease, active: true, status: "active"}}, "actor_required"],
+    [{lease_idempotency_key: "forged-fence"}, "actor_required"],
+    [{authority_reason: "arbitrary-cli-reason"}, "actor_required"],
+    [{actor_agent_id: "agent-a"}, "actor_excluded"],
+  ] as const) {
+    const denied = evaluateCoordinationTodoTerminalDecision(request({
+      command: "complete",
+      authority_action: "complete",
+      handoff_mode: "hard_lease",
+      registered_agents: ["agent-a", "agent-b", "agent-c"],
+      actor_agent_id: null,
+      authority_reason: "owner-confirmed typed Chat action",
+      todo: excludedUnclaimedTodo,
+      lease: null,
+      ...override,
+    }));
+    assert.equal(denied.outcome, "rejected");
+    assert.equal(denied.code, expectedCode);
   }
 });

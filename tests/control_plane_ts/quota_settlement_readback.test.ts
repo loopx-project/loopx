@@ -537,6 +537,34 @@ function request(runtimeRoot: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
+test("prior Turn discovery checks explicit debit terms before accepting a settled snapshot", async () => {
+  const root = await fixture({writeback: true, spend: true});
+  try {
+    const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
+    const events = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    const guard = events.find(event => event.event_kind === "quota_should_run");
+    Object.assign(guard.details, {closeout_required: true, quota_spend_source: "heartbeat"});
+    const receipt = events.find(event => event.event_kind === "quota_spend");
+    const input = request(root, {pending_closeout: true, turn_instance_id: null, todo_id: null});
+    const preflight = () => preflightPriorHostTurnCloseout({
+      ...input, schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+    });
+    for (const terms of [{}, {slots: 1, source: "heartbeat"}, {slots: 2}, {source: "visible-goal"}]) {
+      receipt.details = {settlement_effect_id: identity.effect_id, ...terms};
+      await writeFile(log, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+      if (terms.slots === 2 || terms.source === "visible-goal") {
+        const conflict = /original Turn admission and quota spend receipt disagree/;
+        await assert.rejects(readQuotaSettlement({...input, include_record_bodies: false}), conflict);
+        await assert.rejects(readQuotaSettlement({...input, turn_instance_id: turnId}), conflict);
+        await assert.rejects(preflight(), conflict);
+      } else {
+        assert.equal((await readQuotaSettlement(input)).found, false);
+        assert.equal((await preflight()).status, "none");
+      }
+    }
+  } finally {await rm(root, {recursive: true, force: true});}
+});
+
 test("pending closeout survives maintenance and reads one original receipt snapshot", async t => {
   for (const entry of [
     {state: "writeback_required"},
@@ -1236,6 +1264,12 @@ test("accepted semantic progress settles its Turn while the Todo stays open", as
   };
   const cases = [
     {name: "paid progress", spend: true, expected: "settled"},
+    ...["primary_goal_outcome", "outcome_gap", "surface_only"].map(delivery_outcome => ({
+      name: `matched semantic ${delivery_outcome}`, spend: true, patch: {delivery_outcome},
+      checkpoint: {...checkpoint, triggers: [{kind: "material_delivery_outcome", delivery_outcome}]},
+      expected: delivery_outcome === "primary_goal_outcome" ? "settled" : "open",
+    })),
+    {name: "wrong progress trigger", spend: true, patch: {delivery_outcome: "primary_goal_outcome"}, expected: "open"},
     {name: "spend still required", spend: false, expected: "settlement_pending"},
     {name: "missing writeback receipt", spend: true, remove: "refresh_state", expected: "settlement_pending"},
     {name: "missing spend receipt", spend: true, remove: "quota_spend", expected: "settlement_pending"},

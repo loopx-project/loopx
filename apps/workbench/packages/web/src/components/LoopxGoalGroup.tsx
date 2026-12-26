@@ -1,9 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import { fetchGoalBar, goalOf, type GoalBarRead } from '../loopx/launch';
-import { goalStatusInfo, goalTodoProgress, selectGoalSummary } from '../loopx/goal-summary';
+import {
+  activateGoalAutoContinue,
+  coreAutoContinueUpgrade,
+  fetchGoalBar,
+  goalOf,
+  LoopxError,
+  type GoalAgentCapability,
+  type GoalBarRead,
+} from '../loopx/launch';
+import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalProgress, selectGoalSummary } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import type { Thread } from '../api';
 import { t } from '../i18n';
+import { Dialog } from './Dialog';
 import { GoalLifecycle } from './GoalLifecycle';
 import { IconCrab, IconPanelRight } from './icons';
 
@@ -21,6 +30,9 @@ export function LoopxGoalGroup({
   onChanged,
   detailOpen = false,
   onOpenDetail,
+  ownerView = false,
+  goalCaps,
+  onActivateUncertain,
 }: {
   token: string | undefined;
   thread: Thread;
@@ -31,11 +43,34 @@ export function LoopxGoalGroup({
   detailOpen?: boolean;
   /** Opens (or toggles) the right-side Goal detail sidebar. */
   onOpenDetail?: () => void;
+  /** True only for a permanent local-owner session. */
+  ownerView?: boolean;
+  /** Daemon-reported Goal agent capabilities. */
+  goalCaps?: readonly GoalAgentCapability[];
+  /** Optional hook to surface uncertain managed launch activation in the conversation banner. */
+  onActivateUncertain?: (message: string) => void;
 }) {
   const info = thread.loopxInfo;
-  const bound = Boolean(goalOf(thread));
+  const binding = goalOf(thread);
+  const bound = Boolean(binding);
   const [read, setRead] = useState<GoalBarRead | null>(null);
   const [revision, setRevision] = useState(0);
+  const [activating, setActivating] = useState(false);
+  const [confirmReviewed, setConfirmReviewed] = useState<string | null>(null);
+  const [activateError, setActivateError] = useState<string | null>(null);
+  const [activateNotice, setActivateNotice] = useState<string | null>(null);
+  const activatingRef = useRef(false);
+  const activeThreadRef = useRef<string | null>(thread.id);
+  activeThreadRef.current = thread.id;
+  // Reset per-thread activation state on thread switch and clear active ref on unmount.
+  useEffect(() => {
+    activatingRef.current = false;
+    setActivating(false);
+    setConfirmReviewed(null);
+    setActivateError(null);
+    setActivateNotice(null);
+    return () => { activeThreadRef.current = null; };
+  }, [thread.id]);
   // A scoped effect rejects late reads from a previous conversation or lifecycle refresh.
   useEffect(() => {
     setRead(null);
@@ -69,9 +104,50 @@ export function LoopxGoalGroup({
     attention,
     freshness: read?.freshness ?? null,
   });
-  const hint = selectGoalSummary(title, [state?.summary, attention?.topTodo?.text, attention?.nextAction]);
+  const hint = selectGoalSummary(title, [goal?.latestOutcome, state?.summary, attention?.topTodo?.text, attention?.nextAction]);
   const progress = goalTodoProgress(state, attention);
   const changed = () => { setRevision((value) => value + 1); onChanged(); };
+  const upgrade = info.missing
+    ? null
+    : coreAutoContinueUpgrade(binding, thread.agent, goal?.activationState, goalCaps, ownerView);
+  const activateBusy = thread.status === 'running' || activating;
+
+  const runActivate = async (unrestrictedExecutor?: string) => {
+    if (activatingRef.current) return;
+    const targetThreadId = thread.id;
+    activatingRef.current = true;
+    setActivating(true);
+    setActivateError(null);
+    setActivateNotice(null);
+    try {
+      const done = await activateGoalAutoContinue(
+        token,
+        targetThreadId,
+        unrestrictedExecutor ? { unrestrictedExecutor } : {},
+      );
+      if (activeThreadRef.current !== targetThreadId) return;
+      setConfirmReviewed(null);
+      if (done.delivery === 'uncertain') {
+        const notice = t('loopx.goal.checkManagedLaunch');
+        setActivateNotice(notice);
+        onActivateUncertain?.(notice);
+      }
+      changed();
+    } catch (cause) {
+      if (activeThreadRef.current !== targetThreadId) return;
+      const msg = cause instanceof LoopxError
+        ? cause.message
+        : unrestrictedExecutor
+          ? t('loopx.goal.checkManagedLaunch')
+          : cause instanceof Error ? cause.message : String(cause);
+      setActivateError(msg);
+    } finally {
+      if (activeThreadRef.current === targetThreadId) {
+        activatingRef.current = false;
+        setActivating(false);
+      }
+    }
+  };
 
   return (
     <section className="overview-group open loopx-group" aria-label={t('loopx.panel.title')}>
@@ -91,11 +167,11 @@ export function LoopxGoalGroup({
             </span>
           )}
         </div>
-        <strong className={`loopx-group-name${info.missing ? ' gone' : ''}`} title={title}>{title}</strong>
+        <strong className={`loopx-group-name${info.missing ? ' gone' : ''}`} title={title}>{title && goalDisplayTitle(title)}</strong>
         {!info.missing && (
           <div className="loopx-group-body">
             {hint && <div className="loopx-card-hint" title={hint}>{hint}</div>}
-            {progress && (
+            {hasMeaningfulGoalProgress(progress) && (
               <div
                 className="loopx-card-progress"
                 aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}
@@ -112,9 +188,30 @@ export function LoopxGoalGroup({
             )}
             {bound && !read && !goal && <p className="loopx-group-note" role="status">{t('loopx.goal.reading')}</p>}
             {read?.freshness === 'unavailable' && <p className="loopx-group-note" role="status">{t('loopx.goal.stateUnavailable')}</p>}
+            {activateNotice && <p className="loopx-group-note" role="status">{activateNotice}</p>}
+            {activateError && !confirmReviewed && <p className="loopx-group-note goal-failure" role="alert">{activateError}</p>}
             <div className="overview-goal-actions loopx-card-actions">
               {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
                 <GoalLifecycle token={token} goal={goal} onChanged={changed} />
+              )}
+              {upgrade && (
+                <button
+                  type="button"
+                  className="tool-btn loopx-activate-continue"
+                  data-testid="goal-activate-auto-continue"
+                  disabled={activateBusy}
+                  onClick={() => {
+                    if (upgrade.kind === 'reviewed') {
+                      setActivateError(null);
+                      setActivateNotice(null);
+                      setConfirmReviewed(upgrade.executorId);
+                    } else {
+                      void runActivate();
+                    }
+                  }}
+                >
+                  <span>{activating ? t('loopx.goal.activatingAutoContinue') : t('loopx.goal.activateAutoContinue')}</span>
+                </button>
               )}
               <button
                 type="button"
@@ -130,6 +227,19 @@ export function LoopxGoalGroup({
           </div>
         )}
       </div>
+      {confirmReviewed && (
+        <Dialog
+          title={t('loopx.goal.activateAutoContinue')}
+          confirmLabel={activating ? t('loopx.goal.activatingAutoContinue') : t('loopx.goal.activateAutoContinue')}
+          confirmDisabled={activateBusy}
+          cancelDisabled={activating}
+          onConfirm={() => void runActivate(confirmReviewed)}
+          onCancel={() => { setConfirmReviewed(null); setActivateError(null); }}
+        >
+          <p className="dialog-message">{t('loopx.goal.activateReviewedWarning', binding?.managedAgentId ?? confirmReviewed)}</p>
+          {activateError && <p className="goal-failure" role="alert">{activateError}</p>}
+        </Dialog>
+      )}
     </section>
   );
 }

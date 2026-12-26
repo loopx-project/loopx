@@ -31,6 +31,18 @@ const LINE = String.raw`(?::(\d{1,7})(?::(\d{1,5}))?(?:[-–]\d{1,7})?|#L(\d{1,7
 const PATH = String.raw`((?:file://[ \t\n]*|file:[ \t\n]*)?)(~(?:/${SEG})+/?|/${SEG}(?:/${SEG})+/?|[A-Za-z0-9_.@\-]+(?:/${SEG})+\.[A-Za-z][A-Za-z0-9]{0,7})${LINE}`;
 // A label is not a word: the look-behind is asked of what stands before it, and the path right after `file:` alone.
 const TEXT = new RegExp(String.raw`(?<![A-Za-z0-9_/:.\-~])${PATH}(?![A-Za-z0-9_/\-])`, 'gu');
+const INLINE_FILE = new RegExp(String.raw`^([A-Za-z0-9_@\-][A-Za-z0-9_.@\-]*\.[A-Za-z][A-Za-z0-9]{0,7})${LINE}$`);
+
+/** Matches a standalone filename inside inline code (e.g. `styles.css`, `sidebar.spec.mjs:12`). */
+export function findInlineFileRef(value: string): PathRef | undefined {
+  const m = INLINE_FILE.exec(value);
+  if (!m) return undefined;
+  const path = m[1]!;
+  if (!path || path.includes('..')) return undefined;
+  const num = (s?: string) => (s ? Number(s) : undefined);
+  const line = num(m[2] ?? m[4]);
+  return { start: 0, end: value.length, path, text: value, line: line || undefined };
+}
 
 /** The paths in a text, in order, at most `limit`. */
 export function findPathRefs(text: string, limit = 40): PathRef[] {
@@ -77,4 +89,18 @@ export function splitAtRefs<T extends { start: number; end: number }>(text: stri
   }
   out.push(text.slice(at));
   return out;
+}
+
+/** A web address in plain text, as a person writes it: up to the first space or closing mark. */
+const WEB_ADDRESS = /https?:\/\/[^\s<>()\[\]{}'"`，。；！？、）】》]+/gi;
+const addressRefs = (text: string): PathRef[] =>
+  [...text.matchAll(WEB_ADDRESS)].map(match => {
+    // A sentence's stop after it is not part of the address.
+    let end = match.index! + match[0].length;
+    while (end > match.index! && /[.,;:!?]/.test(text[end - 1]!)) end--;
+    return { start: match.index!, end, path: '', text: text.slice(match.index!, end) + (match[0].endsWith(')') ? ')' : ''), url: text.slice(match.index!, end) };
+  });
+
+export function findMessageRefs(text: string): PathRef[] {
+  return [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end);
 }

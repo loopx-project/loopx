@@ -17,9 +17,13 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const state = process.env.LOOPX_WORKBENCH_FAKE_STATE ?? process.env.LOOCHAT_FAKE_STATE ?? here;
 const url = process.argv.at(-1);
+if (url.includes('/api/threads') && !process.argv.includes('Authorization: Bearer test-token')) {
+  if (process.argv.includes('%{http_code}')) process.stdout.write('401');
+  process.exit(22);
+}
 const mode = readFileSync(join(state, 'mode'), 'utf8').trim();
 
-if (mode === 'down' || mode === 'downonce') {
+if (mode === 'down' || mode === 'downonce' || (mode === 'archive-down' && url.endsWith('?archived=1'))) {
   if (mode === 'downonce') writeFileSync(join(state, 'mode'), 'up');
   console.error('curl-fake: connection refused (down)');
   process.exit(7);
@@ -46,6 +50,7 @@ socket.on('data', (chunk) => {
   if (split !== -1) {
     socket.destroy();
     process.stdout.write(body.slice(split + 4));
+    if (process.argv.includes('%{http_code}')) process.stdout.write('200');
     process.exit(0);
   }
 });

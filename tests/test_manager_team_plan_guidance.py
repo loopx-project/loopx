@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from loopx.chat_manager import manager_skill_text
+from loopx.chat.manager import manager_skill_text
 
 
 def test_manager_guidance_orders_one_team_preview_before_any_effect() -> None:
@@ -75,6 +75,21 @@ def test_the_owner_visible_failure_does_not_guess_why_the_host_failed() -> None:
         error_code = "some_future_code"
 
     assert manager_failure_reply(_Unknown("x"))[0] == "processing_failed"
+
+
+def test_a_refused_model_is_named_in_the_manager_reply_and_never_replayed() -> None:
+    """The Lark manager paths learn a refusal by code alone, and name its repair."""
+
+    from loopx.extensions.lark.manager_context import manager_failure_reply
+    from loopx.hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE, CodexChatAgentError
+
+    refused = CodexChatAgentError("private provider diagnostic", gate=None, error_code=UNSUPPORTED_MODEL_ERROR_CODE)
+    for error in (refused, {"error_code": UNSUPPORTED_MODEL_ERROR_CODE}):
+        code, text = manager_failure_reply(error, preparation_recovery=True)
+        assert code == UNSUPPORTED_MODEL_ERROR_CODE
+        assert "不支持会话所选的模型" in text and "换一个当前账户可用的模型" in text
+        assert "不会自动重放" in text and "接续" not in text
+        assert "private" not in text and "管家处理失败" not in text
 
 
 @pytest.mark.parametrize("info", [

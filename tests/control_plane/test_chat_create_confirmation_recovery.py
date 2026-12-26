@@ -10,20 +10,26 @@ from threading import Event, Thread
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.capabilities.native_chat import steward_monitor, steward_monitor_scope
 from loopx.chat import apply_todo_review_preview, build_todo_review_preview, todo_action_create, todo_creation
 from loopx.chat.todo_source import ChatTodoSourceChanged
-from loopx.chat_action_store import ActionConflictError, ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "chat-create-confirmation-recovery-runtime"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
 def confirmation(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(
         tmp_path, provider=request.param, registered_agents=["agent-a", "agent-b"],
     )
@@ -84,7 +90,7 @@ def test_lost_chat_confirmation_recovers_original_create(confirmation, monkeypat
     proposal_id = _preview(service, kind, "original-confirmation")
     lost = _interrupt_after_create(service, monkeypatch, kind)
     confirmed_at = datetime.now(timezone.utc)
-    monkeypatch.setattr("loopx.chat_actions.now_utc", lambda: confirmed_at)
+    monkeypatch.setattr("loopx.chat.actions.now_utc", lambda: confirmed_at)
     with pytest.raises(OSError, match="after provider commit"):
         service.apply(proposal_id)
     after_commit = _snapshot(runtime)
@@ -95,7 +101,7 @@ def test_lost_chat_confirmation_recovers_original_create(confirmation, monkeypat
 
     # Advance the time and registration revision without changing the source.
     registry.write_text(registry.read_text() + "\n")
-    monkeypatch.setattr("loopx.chat_actions.now_utc", lambda: confirmed_at + timedelta(minutes=5))
+    monkeypatch.setattr("loopx.chat.actions.now_utc", lambda: confirmed_at + timedelta(minutes=5))
     reopened = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"),
                                  registry_path=registry)
     recovered = reopened.apply(proposal_id)["proposal"]
@@ -497,7 +503,7 @@ def test_monitor_replay_preserves_scope_only_edit_at_same_revision(confirmation,
 
 @contextmanager
 def _chat_http_server(service: ChatActionService):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
@@ -572,6 +578,90 @@ def _scoped_monitor_edit_payload(
         "context": {"kind": "goal", "goal_id": "goal-a"},
         "idempotency_key": key,
     }
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_monitor_edit_requires_the_live_claim_and_preserves_the_poll_window(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    from loopx.control_plane.work_items.task_lease import inspect_task_lease, release_task_lease
+
+    registry, runtime, _ = promoted_create_fixture(
+        tmp_path, provider=provider, registered_agents=["agent-a", "agent-b"], handoff_mode="hard_lease",
+    )
+    service = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"), registry_path=registry)
+    with _chat_http_server(service) as port:
+        def preview(payload):
+            return _http_post_json(port, "/api/actions/preview", payload)
+
+        def apply(proposal):
+            return _http_post_json(port, "/api/actions/" + proposal["proposal_id"] + "/apply")
+
+        code, created = preview(_scoped_monitor_create_payload("claimed-monitor", cadence="6h"))
+        assert code == 201
+        code, applied = apply(created["proposal"])
+        assert code == 200
+        todo_id = applied["proposal"]["receipt"]["resource_ids"]["todo_id"]
+        route = dict(registry_path=registry, runtime_root=runtime, goal_id="goal-a", todo_id=todo_id)
+
+        def snapshot():
+            return list_goal_todos(registry_path=registry, runtime_root_arg=str(runtime),
+                                   goal_id="goal-a", todo_id=todo_id, role="agent")["todo"]
+
+        def scope():
+            return steward_monitor_scope.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+
+        def edit(key, **changes):
+            request = _scoped_monitor_edit_payload(todo_id, key)
+            params = request["normalized_parameters"]
+            for field in ("target", "cadence", "stop_condition"):
+                params.pop(field)
+            params.update(changes)
+            return request
+
+        def refused(payload, reason):
+            status, error = preview(payload)
+            assert status == 400 and error["error_code"] == reason
+
+        original, previous = snapshot(), scope()
+        refused(edit("no-proof"), "handoff_mode_requires_lease")
+        claim = update_goal_todo(
+            registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a", todo_id=todo_id,
+            agent_id="agent-a", claimed_by="agent-a", role="agent", claim_only=True,
+            manage_execution=True, claim_operation_id="monitor-claim",
+        )
+        ref = claim["claim_operation_id"]
+        lease = inspect_task_lease(**route)["lease"]
+        refused(edit("wrong-claim", claim_operation_id="unknown"), "claim_execution_unavailable")
+        refused(edit("wrong-actor", claim_operation_id=ref, agent_id="agent-b"), "claim_execution_unavailable")
+        for bad in (True, None, ""):
+            refused(edit("malformed", claim_operation_id=bad), "invalid_action_preview")
+        for operation in ("stop", "pause", "resume", "run_now"):
+            refused(edit(operation, operation=operation, claim_operation_id=ref), "invalid_action_preview")
+        request = edit("matching-claim", claim_operation_id=ref)
+        code, valid = preview(request)
+        assert code == 201, valid
+        assert valid["proposal"]["normalized_parameters"] == request["normalized_parameters"]
+        assert scope() == previous and inspect_task_lease(**route)["lease"] == lease
+        assert snapshot() == original
+        code, done = apply(valid["proposal"])
+        assert code == 200 and done["proposal"]["status"] == "applied", done
+        receipt = done["proposal"]["receipt"]
+        assert receipt["signal_scope_status"] == "applied"
+        assert receipt["current_signal_scope"] == scope() == request["normalized_parameters"]["signal_scope"]
+        assert scope() != previous
+        after = snapshot()
+        for key in ("todo_id", "text", "status", "claimed_by", "cadence", "next_due_at", "result_hash"):
+            assert after.get(key) == original.get(key)
+        retry = edit("revoked-claim", claim_operation_id=ref, signal_scope=previous)
+        code, pending = preview(retry)
+        assert code == 201
+        release_task_lease(**route, owner="agent-a", idempotency_key=lease["idempotency_key"],
+                           expected_version=lease["version"])
+        code, stale = apply(pending["proposal"])
+        assert code == 409 and stale["proposal"]["status"] == "stale"
+        assert apply(valid["proposal"])[1]["proposal"]["receipt"] == receipt
+        assert scope() == receipt["current_signal_scope"]
+        assert not inspect_task_lease(**route)["active"]
 
 
 def test_real_chat_http_monitor_create_replay_interleaving_preserves_later_edit(

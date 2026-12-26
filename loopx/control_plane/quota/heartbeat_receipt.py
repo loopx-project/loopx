@@ -23,6 +23,7 @@ from .error_codes import (
     HeartbeatReceiptIdentityConflictError,
     TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE,
 )
+from .live_decision_contracts import mapping_or_empty
 from .semantic_replan_guard_merge import (
     SEMANTIC_REPLAN_REVIEW_FIELDS,
     append_repaired_identity_upgrade_receipt,
@@ -30,9 +31,13 @@ from .semantic_replan_guard_merge import (
     merge_semantic_replan_guard_details,
     repair_orphaned_identity_upgrade_heartbeat_receipt as repair_orphaned_identity_upgrade_heartbeat_receipt,  # noqa: F401
     repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent as repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent,  # noqa: F401
+    replan_capability_receipt_details,
+    replan_review_receipt_details,
     strip_semantic_replan_companions,
 )
 from .settlement_workspace_causality import (
+    build_delivery_workspace_causality,
+    delivery_workspace_causality_event_fields,
     delivery_workspace_causality_from_event_details,
 )
 from .spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
@@ -283,8 +288,11 @@ def find_heartbeat_receipt(
 
 def _host_dispatch_receipt_fields(
     identity: SettlementIdentity, previous_details: object, turn_key: str | None,
-) -> dict[str, str]:
+    *, progress_writeback_only: bool = False,
+) -> dict[str, object]:
     """Keep an idempotent journal locator on the original settlement binding."""
+    if progress_writeback_only and (not turn_key or identity.binding_kind != SettlementBindingKind.TODO):
+        raise ValueError("Validated progress requires a Todo and its original journal key")
     if turn_key is None:
         return {}
     from ..turn_driver.journal_store import TURN_KEY_RE
@@ -300,12 +308,42 @@ def _host_dispatch_receipt_fields(
         if isinstance(previous_details, Mapping) else None
     )
     if previous_key == turn_key:
+        # Never narrow an existing full dispatch to a single Todo.
+        if (not progress_writeback_only and isinstance(previous_details, Mapping)
+                and previous_details.get("progress_writeback_only") is True):
+            return {"progress_writeback_only": False}
         return {}
     if previous_key is not None:
         raise HeartbeatReceiptIdentityConflictError(
             "Turn heartbeat receipt belongs to another Host dispatch journal"
         )
-    return {"host_dispatch_turn_key": turn_key}
+    fields: dict[str, object] = {"host_dispatch_turn_key": turn_key}
+    if progress_writeback_only:
+        fields["progress_writeback_only"] = True
+    return fields
+
+
+def heartbeat_plan_identity(decision: Mapping[str, object]) -> Mapping[str, object]:
+    contract = mapping_or_empty(decision.get("interaction_contract"))
+    cli = mapping_or_empty(contract.get("cli_channel"))
+    return mapping_or_empty(mapping_or_empty(cli.get("settlement_plan")).get("identity"))
+
+
+def heartbeat_interaction_details(decision: Mapping[str, object]) -> dict[str, object]:
+    """Keep unknown channel facts distinct from explicit false and from a legacy guard."""
+    contract = mapping_or_empty(decision.get("interaction_contract"))
+    channel = mapping_or_empty(contract.get("agent_channel"))
+    flags = {
+        "ok": decision.get("ok"),
+        "should_run": decision.get("should_run"),
+        "must_attempt_work": channel.get("must_attempt"),
+        "delivery_allowed": channel.get("delivery_allowed"),
+        "quiet_noop_allowed": channel.get("quiet_noop_allowed"),
+    }
+    return {
+        "interaction_mode": contract.get("mode") or "",
+        **{key: value if isinstance(value, bool) else None for key, value in flags.items()},
+    }
 
 
 def heartbeat_admission_resume_details(
@@ -332,6 +370,79 @@ def heartbeat_admission_next_action_details(
     return {"admission_next_action_basis": basis}
 
 
+def _turn_admission_workspace_causality_update(
+    *,
+    todo_id: str | None,
+    selected_todo_at_admission: Mapping[str, object] | None,
+    observed_bound: bool,
+    effective_details: Mapping[str, object],
+) -> dict[str, str]:
+    """Resolve delivery-workspace causality fields to persist on Turn admission or non-delivery backfill."""
+    if (
+        todo_id is None
+        or not isinstance(selected_todo_at_admission, Mapping)
+        or selected_todo_at_admission.get("todo_id") != todo_id
+    ):
+        return {}
+    causality = build_delivery_workspace_causality(
+        selected_todo_at_admission,
+        source="selected_todo_contract",
+    )
+    if causality is None:
+        return {}
+    fields = delivery_workspace_causality_event_fields(causality)
+    if not observed_bound:
+        return fields
+    if (
+        fields.get("delivery_workspace_requirement") == "not_required"
+        and "delivery_workspace_requirement" not in effective_details
+    ):
+        return fields
+    return {}
+
+
+def _require_retained_turn_guard(
+    details: Mapping[str, object], obligation_id: str | None, capability_guard: Mapping[str, object] | None,
+) -> None:
+    """Rebinding lease or dispatch metadata must not change the original guard."""
+    raw = details["semantic_replan_obligation_id"]
+    retained = normalize_todo_replan_obligation_id(raw)
+    if str(raw or "").strip() and retained is None:
+        raise HeartbeatReceiptIdentityConflictError("Turn heartbeat receipt has a malformed semantic replan guard")
+    if retained != obligation_id:
+        raise HeartbeatReceiptIdentityConflictError("Turn heartbeat receipt belongs to another semantic replan guard")
+    if capability_guard is not None and any(
+        details.get(key) != value for key, value in replan_capability_receipt_details(capability_guard).items()
+    ):
+        raise HeartbeatReceiptIdentityConflictError("Turn heartbeat receipt belongs to another capability guard")
+
+
+def _turn_review_admission(
+    identity: SettlementIdentity, obligation_id: str | None, decision: Mapping[str, object],
+) -> dict[str, object]:
+    """Freeze interaction facts only for the admitted review and its own work."""
+    review = replan_review_receipt_details(
+        decision.get("autonomous_replan_obligation"), agent_id=identity.agent_id,
+        semantic_replan_obligation_id=obligation_id,
+    )
+    if not review or decision.get("goal_id") != identity.goal_id:
+        return review
+    plan = heartbeat_plan_identity(decision)
+    if identity.todo_id is None:
+        if identity.replan_obligation_id == obligation_id and plan == identity.as_dict():
+            review.update(heartbeat_interaction_details(decision))
+    # Direct Turn admission can omit the CLI settlement plan. Never import a
+    # sibling's grant or derive it from a matching lease alone.
+    elif (not plan or plan == identity.as_dict()) and (
+        mapping_or_empty(decision.get("agent_identity")).get("agent_id") == identity.agent_id
+        and mapping_or_empty(decision.get("selected_todo")).get("todo_id") == identity.todo_id
+        and decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+        and decision.get("normal_delivery_allowed") is True
+    ):
+        review["delivery_allowed"] = heartbeat_interaction_details(decision)["delivery_allowed"]
+    return review
+
+
 def ensure_turn_heartbeat_settlement_receipt(
     runtime_root: Path,
     identity: SettlementIdentity,
@@ -345,7 +456,9 @@ def ensure_turn_heartbeat_settlement_receipt(
     prepared_lease_required: bool = False,
     selected_todo_at_admission: Mapping[str, object] | None = None,
     agent_lane_at_admission: object = None,
+    decision_at_admission: Mapping[str, object] | None = None,
     host_dispatch_turn_key: str | None = None,
+    progress_writeback_only: bool = False,
     goal_ref: Mapping[str, object] | None = None,
     before_bind: Callable[[], None] | None = None,
 ) -> dict[str, object]:
@@ -400,7 +513,9 @@ def ensure_turn_heartbeat_settlement_receipt(
             raise HeartbeatReceiptIdentityConflictError(TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE)
         previous_details = effective.get("details") if effective is not None and observed is not None else None
         effective_details = previous_details if isinstance(previous_details, Mapping) else {}
-        dispatch_fields = _host_dispatch_receipt_fields(identity, effective_details, host_dispatch_turn_key)
+        dispatch_fields = _host_dispatch_receipt_fields(
+            identity, effective_details, host_dispatch_turn_key, progress_writeback_only=progress_writeback_only,
+        )
         previous_source = effective_details.get("quota_spend_source")
         if previous_source is not None and quota_spend_source not in (None, previous_source):
             raise HeartbeatReceiptIdentityConflictError(
@@ -420,6 +535,12 @@ def ensure_turn_heartbeat_settlement_receipt(
         else:
             rebound_lease_fields = None
         preserved_details: dict[str, object] = {}
+        causality_fields = _turn_admission_workspace_causality_update(
+            todo_id=identity.todo_id,
+            selected_todo_at_admission=selected_todo_at_admission,
+            observed_bound=observed is not None,
+            effective_details=effective_details,
+        )
         if effective is not None:
             if observed is not None:
                 preserved_details = dict(effective_details)
@@ -427,45 +548,25 @@ def ensure_turn_heartbeat_settlement_receipt(
                     all(effective_details.get(k) == v for k, v in rebound_lease_fields.items())
                     and (task_lease_epoch is not None or "prepared_lease_epoch" not in effective_details)
                 )
-                binding_unchanged = lease_unchanged and not dispatch_fields
+                binding_unchanged = (
+                    lease_unchanged
+                    and not dispatch_fields
+                    and not causality_fields
+                )
                 if not semantic_replan_guard_scoped:
                     if binding_unchanged:
                         return effective
                 elif "semantic_replan_obligation_id" in effective_details:
-                    raw_existing_guard = effective_details.get(
-                        "semantic_replan_obligation_id"
+                    _require_retained_turn_guard(
+                        effective_details, normalized_semantic_replan_obligation_id, semantic_replan_capability_guard,
                     )
-                    existing_guard = normalize_todo_replan_obligation_id(
-                        raw_existing_guard
-                    )
-                    if (
-                        str(raw_existing_guard or "").strip()
-                        and existing_guard is None
-                    ):
-                        raise HeartbeatReceiptIdentityConflictError(
-                            "Turn heartbeat receipt has a malformed semantic replan guard"
-                        )
-                    if existing_guard != normalized_semantic_replan_obligation_id:
-                        raise HeartbeatReceiptIdentityConflictError(
-                            "Turn heartbeat receipt belongs to another semantic replan guard"
-                        )
-                    if semantic_replan_capability_guard is not None and any(
-                        effective_details.get(source) != semantic_replan_capability_guard[field]
-                        for source, field in (
-                            ("semantic_replan_capability_id", "capability_id"),
-                            ("semantic_replan_gap_id", "gap_id"),
-                            ("semantic_replan_frontier_revision", "frontier_revision"),
-                        )
-                    ):
-                        raise HeartbeatReceiptIdentityConflictError(
-                            "Turn heartbeat receipt belongs to another capability guard"
-                        )
                     if binding_unchanged:
                         return effective
 
-        details = {
+        details: dict[str, object] = {
             **preserved_details,
             **dispatch_fields,
+            **causality_fields,
             "turn_instance_id": identity.turn_instance_id,
             "todo_id": str(identity.todo_id or ""),
             "replan_obligation_id": str(identity.replan_obligation_id or ""),
@@ -480,7 +581,12 @@ def ensure_turn_heartbeat_settlement_receipt(
             "source": "loopx_turn_run_once",
         }
         if observed is None:
-            # Freeze the first Todo-bound admission, including after identityless discovery.
+            # Freeze the admitted review before host work. Only Quota requalification
+            # may upgrade an already bound receipt from a fresh decision.
+            if semantic_replan_guard_scoped and semantic_replan_capability_guard is None and decision_at_admission:
+                details.update(_turn_review_admission(
+                    identity, normalized_semantic_replan_obligation_id, decision_at_admission,
+                ))
             details.update(heartbeat_admission_resume_details(
                 todo_id=identity.todo_id, selected_todo=selected_todo_at_admission,
             ))
@@ -504,9 +610,7 @@ def ensure_turn_heartbeat_settlement_receipt(
                 normalized_semantic_replan_obligation_id or ""
             )
             if semantic_replan_capability_guard is not None:
-                details["semantic_replan_capability_id"] = semantic_replan_capability_guard["capability_id"]
-                details["semantic_replan_gap_id"] = semantic_replan_capability_guard["gap_id"]
-                details["semantic_replan_frontier_revision"] = semantic_replan_capability_guard["frontier_revision"]
+                details.update(replan_capability_receipt_details(semantic_replan_capability_guard))
             elif normalized_semantic_replan_obligation_id is None:
                 details = strip_semantic_replan_companions(details)
         if (source := previous_source or quota_spend_source) is not None:

@@ -53,6 +53,7 @@ from loopx.control_plane.turn_driver.host_binding import managed_executor_bindin
 from loopx.control_plane.turn_driver.settlement import execute_turn_driver_settlement
 from loopx.control_plane.turn_driver.transaction import TRANSACTION_PHASES
 from loopx.file_lock import exclusive_cross_runtime_file_lock
+from loopx.hosts.errors import CodexChatAgentError
 
 
 INSTANCE_A = "ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -738,6 +739,100 @@ def test_new_material_host_result_requires_qualifying_settlement(kind: str, outc
     assert validation["ok"] is False
     assert outcome in " ".join(validation["errors"])
     assert validation["result"]["delivery_outcome"] == outcome
+
+
+
+def _blocked_result(plan, **overrides):
+    observation = {
+        "schema_version": "typed_progress_observation_v0", "result_class": "blocked",
+        "work_item_id": "todo_fixture0001", "blocker_id": "dependency",
+        "evidence_ids": ["fixture:unavailable"], **overrides,
+    }
+    return {**_host_result(plan), "delivery_outcome": "outcome_gap",
+            "progress_observation_json": json.dumps(observation)}
+
+
+@pytest.mark.parametrize("changes", [
+    {"work_item_id": "other"}, {"result_class": "advanced"}, {"blocker_id": ""},
+    {"evidence_ids": []}, {"evidence_ids": [""]}, {"work_item_id": ""},
+])
+def test_blocker_requires_original_binding_and_evidence(changes) -> None:
+    plan = _plan()
+    assert not validate_loopx_turn_host_result(plan, _blocked_result(plan, **changes))["ok"]
+    completion = {**_blocked_result(plan), "result_kind": "validated_completion"}
+    assert not validate_loopx_turn_host_result(plan, completion, completion_lifecycle_configured=True)["ok"]
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "foreign", "different", "owed", "paid"])
+def test_blocked_writeback_requires_quota_closeout_before_scheduler(tmp_path: Path, fault) -> None:
+    plan = _plan()
+    result = _blocked_result(plan)
+    candidate = validate_loopx_turn_host_result(plan, result)
+    assert candidate["ok"], candidate["errors"]
+    calls = []
+    transaction = plan["transaction"]
+    identity = transaction["settlement_plan"]["identity"]
+    closeout = {
+        "effect_id": identity["effect_id"], "replay_phase": "settled",
+        "observation_fingerprint": candidate["result"]["progress_observation"]["fingerprint"],
+        "progress": {"schema_version": "quota_settlement_progress_v0", "state": "settled",
+                     "next_step": None, "closeout_kind": "typed_blocked_writeback_no_spend"},
+    }
+    if fault == "foreign":
+        closeout["effect_id"] = "unrelated"
+    if fault == "different":
+        closeout["observation_fingerprint"] = "other"
+    if fault == "owed":
+        closeout["progress"]["next_step"] = "quota_spend"
+    if fault == "paid":
+        closeout["progress"].pop("closeout_kind")
+
+    def writeback(_result):
+        calls.append("writeback")
+        return {"ok": True, "appended": True,
+                **({"quota_closeout": closeout} if fault != "missing" else {})}
+
+    def scheduler(receipt):
+        calls.append("scheduler")
+        assert receipt == closeout
+        return {"completed": calls.count("scheduler") > 1, "acknowledged": False}
+
+    def host_runner(_request):
+        calls.append("host")
+        return result
+
+    kwargs = dict(
+        host_runner=host_runner, project=tmp_path, runtime_root=tmp_path / "runtime",
+        goal_id="fixture-goal", timeout_seconds=5, execute=True, task_validator=_passing_validator,
+        writeback=writeback, spend=lambda: pytest.fail("blocked work cannot debit quota"), scheduler=scheduler,
+    )
+    first = run_loopx_turn_once(plan, **kwargs)
+    if fault:
+        assert first["status"] == "failed" and first["result_kind"] == "writeback_failed"
+        assert calls == ["host", "writeback"]
+        assert "durable_writeback" in _journal(tmp_path / "runtime")["effect_attempts"]
+        return
+    assert first["status"] == "scheduler_action_required"
+    assert first["receipt"]["next_phase"] == "scheduler_apply"
+    assert first["effects"]["state_written"] and not first["effects"]["quota_spent"]
+    settled = run_loopx_turn_once(plan, **kwargs)
+    replay = run_loopx_turn_once(plan, **kwargs)
+    for execution in (settled, replay):
+        assert execution["status"] == execution["receipt"]["status"] == "committed"
+        assert execution["receipt"]["closeout_kind"] == "typed_blocked_writeback_no_spend"
+        assert not execution["receipt"]["commit_eligibility"]["quota_spend"]
+        assert "quota_spend" not in execution["receipt"]["completed_phases"]
+        assert execution["quota_slot_spend_count"] == 0
+    assert calls == ["host", "writeback", "scheduler", "scheduler"]
+    assert replay["replayed"] is True
+    journal = _journal(tmp_path / "runtime")
+    assert "quota_spend" not in journal
+    inspected = turn_executor.inspect_loopx_turn_journal(
+        tmp_path / "runtime", goal_id="fixture-goal", agent_id="codex-fixture",
+        turn_key=transaction["turn_key"],
+    )
+    assert inspected["journal_consistent"]
+    assert inspected["recorded_effects"]["quota_spent"] is False
 
 
 def _continued_vision(*, outcome: str = "continue") -> dict[str, object]:
@@ -2968,12 +3063,16 @@ def test_run_once_recovers_saved_host_result_from_validation_without_host_retry(
     }
 
 
+@pytest.mark.parametrize("overflow", [False, True])
 def test_run_once_resumes_after_writeback_without_duplicate_effects(
-    tmp_path: Path,
+    tmp_path: Path, overflow: bool,
 ) -> None:
     plan = _plan()
     result_path = tmp_path / "result.json"
-    result_path.write_text(json.dumps(_host_result(plan)), encoding="utf-8")
+    result = _host_result(plan)
+    if overflow:
+        result["summary"] = "文" * 444
+    result_path.write_text(json.dumps(result), encoding="utf-8")
     count_path = tmp_path / "host-count"
     calls = {"writeback": 0, "spend": 0, "scheduler": 0}
     writeback, healthy_spend, scheduler = _callbacks(calls)
@@ -3777,6 +3876,38 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
     assert "retry_remediation" not in seen_requests[0]
 
 
+def test_validation_evidence_is_ungated_and_auto_redacts_local_paths() -> None:
+    plan = _plan()
+    base = _host_result(plan, kind="validated_progress")
+    base["work_evidence"] = ["artifact:public-change"]
+
+    # Local absolute paths, empty strings, oversize lists, and null/omitted validation_evidence
+    # never reject Turn settlement, while local paths are automatically redacted in-place.
+    with_local_path = {
+        **base,
+        "validation_evidence": [
+            "uv run pytest passed",
+            "checked /Users/example/Developer/repo/out.json and /tmp/probe-run/log.txt",
+            "",
+            *[f"probe:{idx}" for idx in range(10)],
+        ],
+    }
+    verdict = validate_loopx_turn_host_result(plan, with_local_path)
+    assert verdict["ok"] is True, verdict["errors"]
+    cleaned = verdict["result"]["validation_evidence"]
+    assert len(cleaned) == 8
+    assert cleaned[0] == "uv run pytest passed"
+    assert "/Users/example" not in cleaned[1]
+    assert "/tmp/probe-run" not in cleaned[1]
+    assert "<local-path-redacted>" in cleaned[1]
+
+    for omitted_variant in (None, [], "not-a-list"):
+        variant = {**base, "validation_evidence": omitted_variant}
+        verdict_omitted = validate_loopx_turn_host_result(plan, variant)
+        assert verdict_omitted["ok"] is True, verdict_omitted["errors"]
+        assert "validation_evidence" not in verdict_omitted["result"]
+
+
 @pytest.mark.parametrize("code", ["goal_launch_not_allowed"])
 def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     tmp_path: Path, code: str,
@@ -3846,6 +3977,60 @@ def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     assert calls == {"host": 3, "writeback": 1, "spend": 1, "scheduler": 1}
 
 
+@pytest.mark.parametrize(
+    "raised, reason, error_code",
+    [
+        (
+            CodexChatAgentError(
+                "执行器当前不支持会话所选的模型，本轮未完成。", gate=None, error_code="unsupported_model",
+            ),
+            "CodexChatAgentError:unsupported_model",
+            "unsupported_model",
+        ),
+        (CodexChatAgentError("generic fallback", gate=None), "CodexChatAgentError:host_gate", "host_gate"),
+        (RuntimeError("private provider diagnostic"), "RuntimeError", None),
+    ],
+)
+def test_an_in_process_host_exception_keeps_only_its_typed_code(
+    tmp_path: Path, raised: Exception, reason: str, error_code: str | None,
+) -> None:
+    from loopx.capabilities.native_chat.turn_feedback import incomplete_turn_feedback
+
+    plan = _plan()
+    runtime_root = tmp_path / "runtime"
+    calls = {"writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def host_runner(_request: Mapping[str, object]) -> dict[str, object]:
+        raise raised
+
+    failed = run_loopx_turn_once(
+        plan, host_runner=host_runner, project=tmp_path, runtime_root=runtime_root,
+        goal_id="fixture-goal", timeout_seconds=5, execute=True, task_validator=_passing_validator,
+        writeback=writeback, spend=spend, scheduler=scheduler,
+    )
+    assert failed["ok"] is False and failed["status"] == "failed"
+    assert failed["result_kind"] == "host_failure"
+    assert failed["reason"] == reason
+    assert failed.get("error_code") == error_code
+    assert "private provider" not in json.dumps(failed)
+    assert failed["effects"]["host_invoked"] is True and failed["effects"]["state_written"] is False
+    journal = _journal(runtime_root)
+    assert journal["status"] == "failed" and journal["reason"] == reason
+    assert journal["host_failure"] == {
+        "schema_version": "loopx_turn_host_failure_v0", "kind": "unknown", "attempt": 1, "retryable": False,
+    }
+    assert calls == {"writeback": 0, "spend": 0, "scheduler": 0}
+    # The Turn reply names a refused model; every other code keeps the recorded generic text.
+    reply = incomplete_turn_feedback(failed)
+    assert reply == (
+        "本轮执行失败。执行器当前不支持会话所选的模型。本次调用已调用执行器，未写回任务状态。"
+        "请为该执行器换一个当前账户可用的模型，或修正它的默认模型后再继续。"
+        if error_code == "unsupported_model" else
+        "本轮执行失败。本次调用已调用执行器，未写回任务状态。"
+    )
+
+
 @pytest.mark.parametrize("code", ["stale_goal_instance"])
 def test_post_dispatch_runtime_rejection_leaves_journal_unsettled(
     tmp_path: Path, code: str,
@@ -3876,3 +4061,99 @@ def test_post_dispatch_runtime_rejection_leaves_journal_unsettled(
     journal = _journal(runtime_root)
     assert journal["status"] == "in_progress"
     assert "host_failure" not in journal
+
+
+def test_optional_summary_overflow_preserves_validated_fields_and_checks_the_tail() -> None:
+    plan = _plan()
+    candidate = _host_result(plan)
+    original = validate_loopx_turn_host_result(plan, candidate)
+    assert original["ok"]
+    boundary = "文" * 400
+    for text in (boundary, boundary + "文", "文" * 444):
+        supplied = {**candidate, "summary": text}
+        checked = validate_loopx_turn_host_result(plan, supplied)
+        assert checked["ok"], checked["errors"]
+        expected = dict(original["result"])
+        if text == boundary:
+            expected["summary"] = text
+        else:
+            expected.pop("summary", None)
+        assert checked["result"] == expected
+        assert supplied["summary"] == text
+
+    over = boundary + "!"
+    for change in (
+        {"summary": over + " token=" + "x" * 24},
+        {"summary": 444},
+        {"classification": "x" * 121},
+        {"delivery_outcome": "outcome_gap"},
+    ):
+        checked = validate_loopx_turn_host_result(plan, {**candidate, "summary": over, **change})
+        assert not checked["ok"], change
+    assert not validate_loopx_turn_host_result(plan, {**candidate, "summary": over}, from_journal=True)["ok"]
+
+
+def test_codex_observed_completion_requires_independent_acceptance_before_checkpoint():
+    from loopx.control_plane.turn_driver.host_recovery import _accept_codex_completion
+
+    plan = _codex_plan()
+    plan["work_contract"] = plan["turn_envelope"]
+    candidate = _host_result(plan, kind="validated_completion")
+    candidate.update(work_evidence=["artifact:result"], validation_evidence=["check:independent"])
+    journal = {"turn_key": candidate["turn_key"], "host_attempt_count": 1}
+    snapshots = []
+
+    def recover(result, digest="a" * 64, status="passed"):
+        return _accept_codex_completion(
+            journal, plan, {"candidate": result, "native_session_sha256": "a" * 64},
+            session_binding_resolver=lambda _: {"native_session_sha256": digest},
+            task_validator=lambda *_: {"status": status, "validator_kind": "fixture", "summary": "Independent artifact check."},
+            completion_lifecycle_configured=True, persist_journal=snapshots.append,
+        )
+
+    assert not recover(candidate, status="failed")
+    assert not recover(candidate, digest="b" * 64)
+    assert not recover({**candidate, "turn_key": "sha256:" + "f" * 64})
+    assert not recover({**candidate, "work_evidence": []})
+    assert not recover(_host_result(plan))
+    assert not snapshots and "host_result" not in journal
+    assert recover(candidate)
+    assert [entry["completed_phases"] for entry in snapshots] == [
+        ["host_execute", "typed_result"], ["host_execute", "typed_result", "validation"],
+    ]
+    assert journal["host_attempt_count"] == 1 and journal["task_validation"]["ok"]
+
+
+def test_fresh_wait_preserves_the_whole_condition_and_pins_only_optional_prose(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    from loopx.capabilities.native_chat.steward_turn_execution import _managed_answer
+    from loopx.control_plane.turn_driver.host_candidate import normalize_turn_evidence_candidate
+
+    key = "sha256:" + "a" * 64
+    detail = "x" * 400 + " Do not submit the order."
+    action = "a" * 1180 + " until verified."
+    original = {"result_kind": "wait", "summary": detail, "next_action": action}
+
+    def normalize(**changes: str) -> dict[str, object]:
+        return normalize_turn_evidence_candidate(
+            {**original, **changes}, turn_key=key, runtime_root_resolver=lambda: tmp_path,
+        )
+
+    for change in (
+        {"summary": "x" * 400}, {"summary": detail + " " + str(tmp_path / "private.data")},
+        {"next_action": " "}, {"next_action": "a" * 1201}, {"turn_key": "sha256:" + "b" * 64},
+        {"result_kind": "user_action_required"}, {"result_kind": "iteration_failed"},
+        {"result_kind": "validated_progress"},
+    ):
+        assert normalize(**change) == {**original, **change}
+    assert not (tmp_path / "context-delivery").exists()
+    assert normalize_turn_evidence_candidate(original, turn_key=key) == original
+    assert normalize_turn_evidence_candidate(original, runtime_root_resolver=lambda: tmp_path) == original
+    repaired = normalize()
+    capture, = (tmp_path / "context-delivery").glob("recovery-*/required-context.json")
+    data = capture.read_bytes()
+    assert json.loads(data) == {"turn_key": key, "evidence": {"summary": [detail]}}
+    assert repaired == {**original, "summary": "sha256:" + sha256(data).hexdigest()}
+    assert _managed_answer(repaired) == action
+    assert _managed_answer(original) == detail

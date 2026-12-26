@@ -18,6 +18,7 @@ from ..goals.goal_frontier.semantic_history import (
     latest_autonomous_replan_ack_from_status_payload,
 )
 from ..goals.goal_vision_read_model import parse_vision_todo_delta_entries
+from ..runtime.run_context_retention import goal_semantic_history_from_runs
 from ..status.autonomous_replan_projection import (
     AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS,
     autonomous_replan_obligation_from_runs,
@@ -27,6 +28,7 @@ from ..todos.quota_summary import (
     select_quota_todo_summaries_with_terminal,
 )
 from ..todos.succession_warning import todo_succession_gap_items
+from ..todos.todo_semantics import todo_scoped_runnable_advancement_count
 from .autonomous_replan_ack import (
     drop_unowned_recorded_replan_acks,
     historical_ack_candidates_with_writeback_order,
@@ -311,6 +313,7 @@ def _build_writeback_projection_context(
     guard_semantic_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None,
     receipt_bound_guard_turn_instance_id: str | None,
+    staged_successor_id: str | None,
     receipt_bound_replan_review: Mapping[str, Any] | None,
     goal_ref: Mapping[str, Any] | None,
     admission_event_id: str | None,
@@ -332,6 +335,7 @@ def _build_writeback_projection_context(
                     **(registry_goal or {}),
                     "id": goal_id,
                     "latest_runs": owned_history,
+                    "semantic_history": goal_semantic_history_from_runs(owned_history),
                 }
             ]
         },
@@ -379,6 +383,7 @@ def _build_writeback_projection_context(
         goal_status=str((registry_goal or {}).get("status") or "active"),
         receipt_bound_replan_obligation_id=(guard_semantic_replan_obligation_id if guard_scoped else None),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        staged_successor_id=staged_successor_id if guard_scoped else None,
         receipt_bound_replan_review=receipt_bound_replan_review if guard_scoped else None,
         preferred_todo_id=settlement_todo_id,
         agent_profile=(
@@ -413,6 +418,7 @@ def qualify_replan_writeback(
     guard_capability: Mapping[str, Any] | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     admission_event_id: str | None = None,
     replan_source_route: Mapping[str, Any] | None = None,
@@ -449,10 +455,12 @@ def qualify_replan_writeback(
     raw_user_todos = todo_projection.get("user_todos")
     raw_agent_todos = todo_projection.get("agent_todos")
     backlog_hygiene_out: dict[str, Any] = {}
+    bound_work_todo_id = settlement_todo_id if guard_scoped and guard_semantic_replan_obligation_id else None
     user_todos, agent_todos, agent_todo_source_items = select_quota_todo_summaries_with_terminal(
         raw_user_todos,
         raw_agent_todos,
         agent_identity=agent_identity,
+        bound_work_todo_id=bound_work_todo_id,
         consume_backlog_hygiene=True,
         backlog_hygiene_out=backlog_hygiene_out,
     )
@@ -486,6 +494,7 @@ def qualify_replan_writeback(
         guard_semantic_replan_obligation_id=guard_semantic_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        staged_successor_id=staged_successor_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         goal_ref=goal_ref,
         admission_event_id=admission_event_id,
@@ -555,7 +564,8 @@ def qualify_replan_writeback(
                 goal_acceptance_contract=(
                     contract if isinstance(contract := (agent_todos or {}).get("goal_acceptance_contract"), Mapping) else None
                 ),
-                todo_items=agent_todo_source_items,
+                todo_items=agent_todo_source_items, staged_successor_id=staged_successor_id,
+                receipt_bound_replan_obligation_id=guard_semantic_replan_obligation_id if staged_successor_id else None,
                 preferred_todo_id=settlement_todo_id,
             )
     if not obligation:
@@ -579,7 +589,12 @@ def qualify_replan_writeback(
         progress_observation=progress_observation,
         agent_vision=agent_vision,
         history_runs=newest_first_runs,
+        bound_work_todo_id=bound_work_todo_id,
+        runnable_bound_todo_id=(agent_todos or {}).get("runnable_bound_todo_id"),
         recovering_writeback_path=recovering_writeback_path,
+        open_runnable_advancement_count=todo_scoped_runnable_advancement_count(
+            agent_todos, agent_id=safe_agent_id,
+        ),
     )
     qualify_todo_stride_meta_goal_writeback(
         agent_vision=agent_vision, semantic_delta=semantic_delta, status_payload=status_payload,
@@ -642,6 +657,7 @@ def enforce_open_replan_writeback(
     guard_semantic_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     admission_event_id: str | None = None,
     todo_fields: dict[str, Any] | None = None,
@@ -683,6 +699,7 @@ def enforce_open_replan_writeback(
         guard_capability=guard_capability,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        staged_successor_id=staged_successor_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         admission_event_id=admission_event_id,
         replan_source_route=replan_source_route, replan_explore_reader=replan_explore_reader,
@@ -734,6 +751,7 @@ def qualify_refresh_replan_writeback(
     settlement_guard_semantic_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     admission_event_id: str | None = None,
     newest_first_runs: list[dict[str, Any]],
@@ -826,11 +844,14 @@ def qualify_refresh_replan_writeback(
         ),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
+        staged_successor_id=staged_successor_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         admission_event_id=admission_event_id,
         replan_source_route=replan_source_route, replan_explore_reader=replan_explore_reader,
         goal_ref=goal_ref,
     )
+    if (agent_vision or {}).get("periodic_review") is not None and not (semantic_delta or {}).get("periodic_review"):
+        raise ValueError("periodic_review must match a qualified periodic work receipt")
     if recorded_stride_meta_goal({"agent_vision": agent_vision}) is not None and (
         not semantic_delta or "fresh_vision_path_outcome" not in semantic_delta.get("satisfying_outcomes", [])
     ):

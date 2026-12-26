@@ -19,7 +19,16 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DASHBOARD_DIR = REPO_ROOT / "apps" / "presentation" / "dashboard"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from examples.legacy_dashboard_paths import (  # noqa: E402
+    LEGACY_DASHBOARD_CANDIDATES,
+    legacy_dashboard_dir,
+    legacy_dashboard_relpath,
+)
+
+DASHBOARD_RELPATH = legacy_dashboard_relpath(REPO_ROOT)
+DASHBOARD_DIR = legacy_dashboard_dir(REPO_ROOT)
 
 COMMON_NODE_PATHS = [
     "/opt/homebrew/bin",
@@ -43,7 +52,7 @@ def parse_args() -> argparse.Namespace:
         choices=("auto", "require", "skip"),
         default="auto",
         help=(
-            "Dashboard readiness policy: auto runs it when apps/presentation/dashboard is present, "
+            f"Dashboard readiness policy: auto runs it when {DASHBOARD_RELPATH} is present, "
             "require fails if the dashboard app is absent, and skip records the release-boundary omission."
         ),
     )
@@ -97,6 +106,14 @@ def write_readiness_evidence(
     )
 
 
+def _missing_dashboard_label(dashboard_dir: Path) -> str:
+    posix = dashboard_dir.as_posix()
+    for candidate in LEGACY_DASHBOARD_CANDIDATES:
+        if posix == candidate or posix.endswith(f"/{candidate}"):
+            return candidate
+    return DASHBOARD_RELPATH
+
+
 def dashboard_readiness_plan(
     *,
     dashboard_dir: Path = DASHBOARD_DIR,
@@ -123,8 +140,9 @@ def dashboard_readiness_plan(
             "reason": None,
             "command": command,
         }
+    missing_label = _missing_dashboard_label(dashboard_dir)
     reason = (
-        "apps/presentation/dashboard is not present in this checkout or release snapshot; "
+        f"{missing_label} is not present in this checkout or release snapshot; "
         "run from a source checkout or pass --dashboard-mode=skip to omit it intentionally"
     )
     if dashboard_mode == "require" or include_browser:

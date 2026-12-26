@@ -6,12 +6,14 @@ with the existing TypeScript transport. This layer performs native path IO.
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import os
 from pathlib import Path
 import stat
+import threading
 from typing import Any
 
-from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
+from ..control_plane.turn_driver.native_context_profile import context_delivery_for_arguments
 from ..control_plane.turn_driver.decision_capture import (
     capture_context_recovery as _capture_context_recovery,
 )
@@ -72,6 +74,44 @@ def capture_context_recovery(
     )
 
 
+class OpeningRetention:
+    """Share one opportunistic Quota sweep across a long-lived host's opening captures."""
+
+    def __init__(self) -> None:
+        self._sources: dict[Path, list[object]] = {}
+
+    def retain(self, directory: Path) -> None:
+        self._sources.setdefault(directory.parent, []).append(directory)
+
+    def capture(self, value: dict[str, Any], *, runtime_root: Path, index_and_select: bool = True) -> dict[str, Any]:
+        reference = _capture_context_recovery(value, runtime_root=runtime_root, index_and_select=index_and_select)
+        if reference.get("path"):
+            directory = Path(reference["path"]).parent
+            self.retain(directory)
+            self._sources[directory.parent].append(value)
+        return reference
+
+    def submit(self) -> None:
+        if not self._sources:
+            return
+        from .context_delivery_session_retention import maybe_prune_for_capture_location, protected_context_delivery_names
+
+        sources, self._sources = self._sources, {}
+
+        def sweep() -> None:
+            for root, values in sources.items():
+                maybe_prune_for_capture_location(
+                    root, protected_names=partial(protected_context_delivery_names, root, *values),
+                )
+
+        # Quota still owns the nonblocking per-root lock, throttle and reference checks.
+        # Host shutdown can skip best-effort maintenance, never a capture or an Inbox receipt.
+        try:
+            threading.Thread(target=sweep, name="loopx-capture-retention", daemon=True).start()
+        except RuntimeError:
+            pass
+
+
 def apply_context_machine_options(
     args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
     heartbeat: bool = False,
@@ -102,17 +142,9 @@ def apply_context_machine_options(
     using_default = False
     value: dict[str, Any] = {}
     if explicit is None:
-        from ..capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
-        from ..capabilities.machine_configuration.store import read_machine_configuration
+        from ..capabilities.machine_configuration.context_delivery import read_context_delivery_defaults
 
-        machine_registry = build_builtin_machine_configuration_registry()
-        configuration = read_machine_configuration(
-            runtime_root, registry=machine_registry, namespace_ids=("context_delivery",),
-        )
-        value = (configuration or {}).get("namespaces", {}).get("context_delivery")
-        using_default = value is None
-        if using_default:
-            value = machine_registry.resolve("context_delivery").public_descriptor()["configuration_template"]
+        value, using_default = read_context_delivery_defaults(runtime_root)
         if value["mode"] == "off":
             from ..capabilities.machine_configuration.context_delivery import INDEPENDENT_CONTEXT_SCHEMA
 

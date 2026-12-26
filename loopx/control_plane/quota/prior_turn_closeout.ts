@@ -10,6 +10,7 @@
 import { settlementIdentity, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject } from "../runtime_decode.ts";
+import {quotaOwnerOwnsProjection, type QuotaProjectionScope} from "./source_admission.ts";
 import { readDispatchJournalEvidence } from "../turn_driver/turn_journal_query.ts";
 import {
   admitsAutonomousReplan,
@@ -84,7 +85,10 @@ export function selectCloseoutCandidates(
   goalId: string,
   agentId: string,
   excludeTurnInstanceId: string | null,
-  { includeUnwrittenReplans } = { includeUnwrittenReplans: false },
+  { includeUnwrittenReplans = false, progressTodoId = null }: {
+    includeUnwrittenReplans?: boolean;
+    progressTodoId?: string | null;
+  } = {},
 ): { candidates: CloseoutCandidateCheck[]; turnsValidated: number } {
   const perTurn = new Map<string, { fact: HeartbeatReceiptFact; value: JsonObject }[]>();
   const firstRecorded = new Map<string, number>();
@@ -135,6 +139,7 @@ export function selectCloseoutCandidates(
         !fact.closeout_required) {
       // Later same-Turn guard observations may omit this dispatch fact. Only
       // a receipt bound to the same settlement can publish its locator.
+      let applicable = false;
       for (const entry of entries) {
         const details = heartbeatReceiptDetails(entry.value);
         if (!Object.hasOwn(details, "host_dispatch_turn_key")) continue;
@@ -145,7 +150,13 @@ export function selectCloseoutCandidates(
           throw new EffectRuntimeRequestError("prior Host dispatch has a conflicting Turn journal locator");
         }
         dispatchJournal = { turnKey: key, goalRef: entry.value.goal_ref };
+        // Validated progress follows its selected Todo. An independent
+        // sibling or unbound portfolio can still run. A full dispatch
+        // recorded anywhere on this binding always takes precedence.
+        applicable ||= details.progress_writeback_only !== true || admittedReplan
+          || binding.binding_kind !== "todo" || binding.binding_id === progressTodoId;
       }
+      if (!applicable) dispatchJournal = undefined;
     }
     // An identity-less observation has no prepared execution to replay. A
     // later direct dispatch can still require closeout before its new work.
@@ -172,6 +183,38 @@ export function candidateReadbackBinding(
       ? selected.binding_id
       : null,
   };
+}
+
+/** A later guard can omit a dispatch locator. Check every bound receipt
+ * both at preflight and under the archival transaction's locks. */
+export function archivalDispatchConflict(
+  root: string, events: readonly JsonObject[], identity: ReturnType<typeof settlementIdentity>, owner: QuotaProjectionScope,
+): EffectRuntimeRequestError | null {
+  if (identity.binding_kind !== "todo" && identity.binding_kind !== "autonomous_replan") {
+    return new EffectRuntimeRequestError("unsupported archival binding");
+  }
+  let locator: string | undefined;
+  for (const event of events) {
+    if (event.event_kind !== "quota_should_run" || event.agent_id !== identity.agent_id ||
+        !quotaOwnerOwnsProjection(owner, event.goal_ref)) continue;
+    const details = heartbeatReceiptDetails(event);
+    if (!Object.hasOwn(details, "host_dispatch_turn_key")) continue;
+    const bound = heartbeatReceiptBinding(identity.goal_id, identity.agent_id, heartbeatReceiptFactFromEvent(event));
+    if (bound?.binding_kind !== identity.binding_kind || bound.binding_id !== identity.binding_id) continue;
+    const key = details.host_dispatch_turn_key;
+    const journal = typeof key === "string" && (locator === undefined || locator === key)
+      ? readDispatchJournalEvidence(root, key, identity, event.goal_ref) : null;
+    if (!journal) {
+      return new EffectRuntimeRequestError("side-effect-free Turn archival cannot verify the original dispatch journal",
+        "side_effect_free_turn_archival_unavailable");
+    }
+    if (!journal.stopped) {
+      return new EffectRuntimeRequestError("side-effect-free Turn archival cannot archive a Turn with an active unstopped dispatch journal",
+        "active_dispatch_journal_present");
+    }
+    locator = journal.turn_key;
+  }
+  return null;
 }
 
 function bundleFailed(readback: JsonObject, step: string): boolean {

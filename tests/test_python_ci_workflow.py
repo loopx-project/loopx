@@ -19,7 +19,7 @@ WORKFLOW_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (WORKFLOW_ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("provider", ["loopx-ark-turn", "loopx-memt-turn"])
+@pytest.mark.parametrize("provider", ["loopx-memt-turn"])
 def test_core_collection_keeps_optional_provider_tests_explicit(tmp_path: Path, provider: str) -> None:
     (tmp_path / "pyproject.toml").write_text(
         (WORKFLOW_ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8",
@@ -936,3 +936,126 @@ def test_pytest_timeout_dumps_blocked_test_and_exits(tmp_path: Path) -> None:
     assert completed.returncode == 1, completed.stdout + completed.stderr
     assert "Timeout (" in completed.stderr
     assert "in test_blocked" in completed.stderr
+
+
+def test_windows_long_path_control_distinguishes_path_limit_from_permission_errors(
+    tmp_path: Path,
+) -> None:
+    import ast
+    import io
+    import re
+    from contextlib import redirect_stdout
+
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    step = next(
+        entry
+        for entry in jobs["windows-powershell"]["steps"]
+        if entry.get("name") == "Qualify source-scoped research long paths on native Windows"
+    )
+    match = re.search(r"\$probe = '\n(.*?)\n'", step["run"], re.S)
+    assert match is not None, "missing $probe Python block in Windows long-path step"
+    probe_src = match.group(1)
+    assert "'" not in probe_src, "PowerShell single-quoted probe must not contain single quotes"
+    ast.parse(probe_src, feature_version=(3, 11))
+
+    def run_probe(root: Path, *, file_exc: OSError | None = None, cwd_exc: OSError | None = None) -> tuple[str, Exception | None]:
+        orig_write_bytes = Path.write_bytes
+        orig_run = subprocess.run
+
+        def fake_write_bytes(self: Path, data: bytes) -> int:
+            if file_exc is not None and data == b"plain-probe":
+                raise file_exc
+            return orig_write_bytes(self, data)
+
+        def fake_run(*args, **kwargs):
+            cwd = str(kwargs.get("cwd", ""))
+            if cwd_exc is not None and ("p" * 64) in cwd:
+                raise cwd_exc
+            return orig_run(*args, **kwargs)
+
+        buf = io.StringIO()
+        caught: Exception | None = None
+        old_argv = sys.argv
+        old_write_bytes = Path.write_bytes
+        old_run = subprocess.run
+        try:
+            sys.argv = ["probe", str(root)]
+            Path.write_bytes = fake_write_bytes  # type: ignore[method-assign]
+            subprocess.run = fake_run  # type: ignore[assignment]
+            with redirect_stdout(buf):
+                exec(compile(probe_src, "<windows-long-path-probe>", "exec"), {"__name__": "__main__"})
+        except Exception as exc:
+            caught = exc
+        finally:
+            sys.argv = old_argv
+            Path.write_bytes = old_write_bytes  # type: ignore[method-assign]
+            subprocess.run = old_run  # type: ignore[assignment]
+        return buf.getvalue(), caught
+
+    def win_oserror(cls: type[OSError], code: int, message: str) -> OSError:
+        err = cls(message)
+        err.winerror = code  # type: ignore[attr-defined]
+        return err
+
+    # 1. Permitted host (POSIX or LongPathsEnabled=1): baseline passes and both report UNCOVERED.
+    out, err = run_probe(tmp_path / "permitted")
+    assert err is None
+    assert "short_baseline=OK" in out
+    assert "plain_long_path_write=PERMITTED" in out and "UNCOVERED" in out
+    assert "extended_path_write=OK" in out
+    assert "plain_long_cwd=PERMITTED" in out and "UNCOVERED" in out
+
+    # 2. Confirmed Win32 path-limit errors (206 file, 267 cwd): both report DISCRIMINATING.
+    out, err = run_probe(
+        tmp_path / "restricted",
+        file_exc=win_oserror(OSError, 206, "filename too long"),
+        cwd_exc=win_oserror(NotADirectoryError, 267, "invalid directory name"),
+    )
+    assert err is None
+    assert "short_baseline=OK" in out
+    assert "plain_long_path_write=RESTRICTED" in out and "winerror=206" in out and "DISCRIMINATING" in out
+    assert "extended_path_write=OK" in out
+    assert "plain_long_cwd=RESTRICTED" in out and "winerror=267" in out and "DISCRIMINATING" in out
+
+    # 3. Unrelated PermissionError (winerror=5) on plain file write -> INDETERMINATE and fails closed.
+    out, err = run_probe(
+        tmp_path / "perm-file",
+        file_exc=win_oserror(PermissionError, 5, "access denied"),
+    )
+    assert isinstance(err, PermissionError)
+    assert "short_baseline=OK" in out
+    assert "plain_long_path_write=INDETERMINATE" in out and "winerror=5" in out
+    assert "DISCRIMINATING" not in out
+
+    # 4. Unrelated PermissionError (winerror=5) on subprocess cwd -> INDETERMINATE and fails closed.
+    out, err = run_probe(
+        tmp_path / "perm-cwd",
+        cwd_exc=win_oserror(PermissionError, 5, "access denied"),
+    )
+    assert isinstance(err, PermissionError)
+    assert "short_baseline=OK" in out
+    assert "plain_long_cwd=INDETERMINATE" in out and "winerror=5" in out
+    assert "DISCRIMINATING" not in out
+
+
+def test_lint_test_suite_covers_all_loopx_packages_and_tab_indentation() -> None:
+    workflow = yaml.load(WORKFLOW, Loader=yaml.BaseLoader)
+    lint_step = next(
+        step
+        for step in workflow["jobs"]["kernel-static-checks"]["steps"]
+        if step.get("name") == "Lint test suite"
+    )
+    tokens = shlex.split(lint_step["run"])
+    assert tokens[:4] == ["python", "-m", "ruff", "check"]
+    assert "--extend-select" in tokens
+    select_index = tokens.index("--extend-select")
+    assert "W191" in tokens[select_index + 1].split(",")
+    positional = [
+        token
+        for idx, token in enumerate(tokens[4:], start=4)
+        if not token.startswith("-") and tokens[idx - 1] != "--extend-select"
+    ]
+    assert "tests" in positional
+    assert "loopx" in positional
+    assert "scripts" in positional
+    assert "packages" in positional

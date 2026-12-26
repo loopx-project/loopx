@@ -4,8 +4,11 @@
   "private": true,
   "type": "module",
   "main": "dist/index.js",
+  "bin": {
+    "loopx-stitch-mcp": "dist/stitch-mcp-stdio.js"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node scripts/build-daemon.mjs",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -13,7 +16,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "0.89.0",
-    "@botiverse/oar": "0.142.0",
+    "@botiverse/oar": "0.145.0",
     "@cursor/sdk": "1.5.3",
     "node-pty": "^1.1.0",
     "playwright-core": "1.58.0",

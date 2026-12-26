@@ -8,7 +8,7 @@ from typing import Any
 from pathlib import Path
 
 from ...control_plane.collaboration import conversation_trigger
-from ...chat_manager import (
+from ...chat.manager import (
     manager_channel,
     manager_connection_executor_endpoint,
     manager_executor_endpoint_default,

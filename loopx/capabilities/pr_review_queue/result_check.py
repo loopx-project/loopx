@@ -17,6 +17,7 @@ from .review_contract import (
     build_review_execution_contract,
     build_review_plan,
 )
+from .private_verify_tree import check_private_verify_tree_receipts
 from .repository_profile import check_profile_review_result
 from .review_body import (
     PUBLIC_REDACTION_REMEDIATION,
@@ -498,7 +499,16 @@ def check_review_result(
             "the packet with an explicit fresh-audit request"
         )
     # Rebuild policy from this installed capability, not caller-supplied plans.
-    plan = build_review_plan(matches[0])
+    packet_plan = matches[0].get("review_plan")
+    packet_mount = (
+        packet_plan.get("private_verify_tree_mount")
+        if isinstance(packet_plan, Mapping)
+        else matches[0].get("private_verify_tree_mount")
+    )
+    plan = build_review_plan(
+        matches[0],
+        private_verify_tree_mount=packet_mount if isinstance(packet_mount, Mapping) else None,
+    )
     applicability = plan.get("applicability")
     if not isinstance(applicability, Mapping):
         applicability = {}
@@ -577,6 +587,16 @@ def check_review_result(
                 value=row,
                 fields=requirement.get("fields"),
             )
+            if (
+                key == "durable_smoke_value"
+                and applicability.get("repeat_offender_escalation_required") is True
+            ):
+                _require_fields(
+                    blockers,
+                    evidence_id=key,
+                    value=row,
+                    fields=requirement.get("smoke_only_fields"),
+                )
             fields_by_verdict = requirement.get("fields_by_verdict", {})
             verdict = row.get("verdict")
             if isinstance(verdict, str):
@@ -594,6 +614,16 @@ def check_review_result(
             )
             if key == "validation_matrix":
                 _check_validation_failures(blockers, items)
+                if "private_verify_tree_receipts" in row:
+                    check_private_verify_tree_receipts(
+                        blockers=blockers,
+                        receipts=row.get("private_verify_tree_receipts"),
+                        target_repository=str(matches[0].get("repository") or "").strip() or None,
+                        target_exact_head=plan["target"].get("exact_head_key"),
+                        head_oid=str(matches[0].get("head_oid") or ""),
+                        mount_status=plan.get("private_verify_tree_mount"),
+                        failure_attribution_contract=VALIDATION_FAILURE_ATTRIBUTION,
+                    )
             positive_field = requirement.get("positive_field")
             if isinstance(positive_field, str):
                 _require_fields(
@@ -692,6 +722,30 @@ def check_review_result(
         body_text, body["verdict"],
     ):
         errors.append("review_body:missing_author_owned_fallback_title")
+    if (
+        matches[0].get("author_owned") is True
+        and verdict == "APPROVE"
+        and matches[0].get("fresh_audit_requested") is not True
+    ):
+        approved_families = matches[0].get("author_exact_head_approved_families")
+        if isinstance(approved_families, list) and approved_families:
+            from .model_coverage import _model_family, published_review_model
+
+            parsed_model = published_review_model(body_text)
+            declared_family = (
+                parsed_model[0]
+                if parsed_model is not None
+                else (
+                    _model_family(
+                        declaration.get("declared_model"),
+                        declaration.get("declared_provider"),
+                    )
+                    if isinstance(declaration, Mapping)
+                    else None
+                )
+            ) or "unattributed"
+            if declared_family in approved_families:
+                errors.append("duplicate_author_exact_head_self_review")
     if verdict not in {"APPROVE", "REQUEST_CHANGES"}:
         errors.append("unsupported_verdict")
     if verdict == "APPROVE" and blockers:

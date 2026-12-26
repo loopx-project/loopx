@@ -34,6 +34,22 @@ function ev(type: string, data: Record<string, any> = {}, turnId: string | null 
   return { threadId: 'th', seq, turnId, type, ts, data };
 }
 
+test('guidance stays in the running turn and splits the answer on replay', () => {
+  const stream = [ev('turn.started', { text: 'check' }), ev('message.delta', { text: 'A' }),
+    ev('turn.steered', { text: 'also compare B', images: [{ id: 'sample' }] }), ev('message.delta', { text: 'B' })];
+  assert.equal(buildTimeline(stream).running, true);
+  const replay = buildTimeline([...stream, ev('turn.done')]);
+  for (const timeline of [buildTimeline(stream), replay]) {
+    assert.deepEqual(timeline.items.flatMap(i => i.kind === 'user' && i.steered ? i.images : []), [{ id: 'sample' }]);
+  }
+  assert.equal(replay.running, false);
+  assert.deepEqual(replay.items.flatMap(item => item.kind === 'user' || item.kind === 'assistant'
+    ? [[item.kind, item.text, item.turnId, item.kind === 'user' ? !!item.steered : item.done]] : []), [
+    ['user', 'check', 't1', false], ['assistant', 'A', 't1', true],
+    ['user', 'also compare B', 't1', true], ['assistant', 'B', 't1', true],
+  ]);
+});
+
 test('cancelled tools are ended-unconfirmed after replay and a later completed turn', () => {
   for (const status of ['in_progress', 'pending']) {
     const events = [ev('turn.started'), ev('tool.start', { id: 'live-command', kind: 'execute', status }),
@@ -867,7 +883,7 @@ test('a turn that failed because the plan ran out is marked for a takeover, and 
 
 const step = (id: string, kind: string, extra: Partial<Step> = {}): Step => ({ id, title: id, kind, status: 'completed', diffs: [], ...extra });
 
-test('workSections keeps what was said apart and gathers the calls and thinking between into runs', () => {
+test('workSections keeps each non-tool boundary and groups only adjacent calls', () => {
   seq = 0;
   const tl = buildTimeline([
     ev('turn.started', { text: 'q' }),
@@ -882,15 +898,15 @@ test('workSections keeps what was said apart and gathers the calls and thinking 
   const work = tl.items.find((i) => i.kind === 'work');
   assert.ok(work?.kind === 'work');
   const sections = workSections(work.entries);
-  assert.deepEqual(sections.map((s) => s.kind), ['run', 'note', 'run']);
-  const [first, , last] = sections;
+  assert.deepEqual(sections.map(s => s.kind), ['thought', 'run', 'note', 'run']);
+  const [, first, , last] = sections;
   assert.ok(first.kind === 'run' && last.kind === 'run');
-  assert.deepEqual(first.entries.map((e) => e.kind), ['thought', 'step', 'step'], 'thinking stays in the run, in order');
   assert.deepEqual(first.steps.map((s) => s.id), ['a', 'b']);
   assert.deepEqual(last.steps.map((s) => s.id), ['c']);
   // A run is still the same run when more calls join it: its key is its first entry's.
   assert.notEqual(first.key, last.key);
-  assert.equal(workSections(work.entries.slice(0, 2))[0].key, first.key);
+  const prior = workSections(work.entries.slice(0, 2))[1];
+  assert.ok(prior.kind === 'run' && prior.key === first.key);
 });
 
 test('runSummary counts the calls by kind, in one line', () => {
@@ -1206,6 +1222,25 @@ test('agent notices preserve their text and confirmation link marker without cha
   assert.equal(notices.length, 2);
   assert.deepEqual(notices.map(item => [item.text, item.confirmation]), [['The draft is ready.', false], ['待你确认：Review report', true]]);
   assert.equal(timeline.running, false);
+});
+
+test('a Goal permission refusal notice carries the blocked tool and the Goal permission level', () => {
+  const timeline = buildTimeline([
+    ev('turn.started', { text: 'List the open pull requests' }),
+    ev('agent.notice', { text: 'Run gh pr list', readonlyRefusal: true, permission: 'read_only', proactive: true }),
+    ev('turn.done', { stopReason: 'cancelled' }),
+  ]);
+  const refusal = timeline.items.find(item => item.kind === 'notice');
+  assert.ok(refusal?.kind === 'notice');
+  assert.equal(refusal.readonlyRefusal, true);
+  assert.equal(refusal.permission, 'read_only');
+  assert.equal(refusal.text, 'Run gh pr list');
+  assert.equal(refusal.confirmation, false);
+  assert.equal(timeline.running, false);
+  const plain = buildTimeline([ev('agent.notice', { text: 'The draft is ready.' })]).items.find(i => i.kind === 'notice');
+  assert.ok(plain?.kind === 'notice');
+  assert.equal(plain.readonlyRefusal, undefined, 'an ordinary notice stays an ordinary notice');
+  assert.equal(plain.permission, undefined);
 });
 
 test('a quota-resume marker divides the timeline where the daemon continued the thread by itself', () => {

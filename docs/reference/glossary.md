@@ -84,6 +84,7 @@ Compacted should-run verdict carried by status/should-run payloads and the Turn 
 - python: [`EffectiveAction`](../../loopx/control_plane/quota/effective_action.py).
 - typescript: [`EFFECTIVE_ACTIONS`](../../loopx/control_plane/quota/effective_action.generated.ts).
 - Values / 值: `agent_monitor_only`, `agent_workspace_repair`, `automation_prompt_upgrade_required`, `autonomous_replan_required`, `blocked_health`, `blocked_wait`, `boundary_projection_repair`, `capability_bridge_repair`, `control_plane_health_repair`, `control_plane_projection_repair`, `control_plane_repair`, `coordinate_task_bundle`, `external_evidence_observe`, `governed_capability_intent`, `heartbeat_receipt_write_failed`, `heartbeat_settled_skip`, `lark_inbox_reply_due`, `monitor_due`, `monitor_quiet_skip`, `normal_run`, `operator_gate_notify`, `operator_inbox_material_review_due`, `outcome_floor_recovery`, `peer_coordination_blocked`, `quota_skip`, `runtime_user_gate_projection_repair`, `scoped_user_gate_fallback`, `state_projection_gap_repair`, `terminal_no_followup`, `throttled_skip`, `todo_decision_scope_projection_repair`, `unsettled_host_turn_recovery`.
+- Compatibility only / 兼容保留: `boundary_projection_repair`.
 
 ## goal_amendment_class
 
@@ -207,7 +208,7 @@ Typed SSH readiness failure reason required on degraded or disconnected L0 SSH h
 Explicit, non-implicitly-switchable execution ownership mode of a LoopX agent session binding.
 
 - Tier / 层级: `cross_runtime`; status / 状态: `canonical`.
-- python: [`CHAT_SESSION_MODES`](../../loopx/chat_store.py).
+- python: [`CHAT_SESSION_MODES`](../../loopx/chat/store.py).
 - typescript: [`SESSION_MODES`](../../loopx/control_plane/collaboration/session_quota_fabric_contract.ts).
 - Values / 值: `managed_runtime`, `attached_host`.
 

@@ -5,9 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from test_goal_amendment_proposal import _stall_runs
 from loopx.cli import main
+from loopx.control_plane.coordination.local_authority import (
+    LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted,
+)
 from loopx.control_plane.goals.source_session_recreation import RecreateGoalRequest, recreate_goal_instance
 from loopx.control_plane.status.autonomous_replan_projection import (
     derive_open_replan_obligation_inventory as _derive_open_replan_obligation_inventory,
@@ -38,10 +41,15 @@ def _monitor_repeat_runs(*, goal_ref: dict, count: int = 6) -> list[dict]:
     ]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "goal-amendment-authority-runtime"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def source_goal(request, tmp_path, monkeypatch, capsys):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def source_goal(request, tmp_path, capsys):
     project = tmp_path / "project"
     registry = project / ".loopx" / "registry.json"
     runtime = tmp_path / "runtime"
@@ -102,8 +110,7 @@ def _basis(view):
     return {"base_goal_revision": view["intent"]["goal_revision"], "base_intent_digest": view["intent"]["intent_digest"], "base_work_digest": view["work_digest"]}
 
 
-def test_source_owned_cli_configuration_proposal_commit_and_historical_readback(source_goal, tmp_path, capsys):
-    f = source_goal
+def _commit_successor(f, tmp_path, capsys):
     code, view = _call(f, tmp_path, capsys, "inspect")
     assert code == 0 and view["intent"] is None
     root = _root(view)
@@ -119,6 +126,12 @@ def test_source_owned_cli_configuration_proposal_commit_and_historical_readback(
     commit = {"proposal_id": "proposal-1", "proposal_digest": admission["proposal"]["digest"]}
     code, committed = _call(f, tmp_path, capsys, "commit", commit, operation_id="commit-op", execute=True)
     assert code == 0, committed
+    return root, commit, committed
+
+
+def test_source_owned_cli_configuration_proposal_commit_and_historical_readback(source_goal, tmp_path, capsys):
+    f = source_goal
+    root, commit, committed = _commit_successor(f, tmp_path, capsys)
     assert committed["canonical_effect"] == "committed" and committed["goal_revision"] == 2
     assert committed["replan_settlement"] == "pending"
     assert committed["execution_authority_granted"] is False
@@ -128,10 +141,71 @@ def test_source_owned_cli_configuration_proposal_commit_and_historical_readback(
     assert historical["status"] == "found" and historical["historical_only"]
     after = _call(f, tmp_path, capsys, "inspect")[1]
     assert after["intent"]["created_todo_ids"] == [committed["todo_id"]]
+    snapshot = read_canonical_todos_if_promoted(
+        runtime_root=f["runtime"], goal_id=f["ref"]["goal_id"], goal_ref=f["ref"],
+    )
+    assert snapshot["provider_revision"] == after["provider_revision"]
+    assert snapshot["todos"] == after["work_items"]
     assert after["intent"]["root_intent"] == root["root_intent"]
     assert all(not item["current"] for item in after["peer_adoption"])
     registry = load_project_registry(f["registry"])
     assert registry["goals"][0]["execution_authority"] is False
+
+
+def test_delegation_links_only_current_receiver_work(source_goal, tmp_path, capsys):
+    from loopx.capabilities.manager_context import deliver
+    from loopx.control_plane.collaboration.goal_instance_scope import (
+        collaboration_goal_scope,
+    )
+    from loopx.control_plane.collaboration.inbox import _entry
+    from loopx.control_plane.collaboration.links import link, read_linked_work
+
+    f = source_goal
+    root, registry, ref = f["runtime"], f["registry"], f["ref"]
+    _, _, committed = _commit_successor(f, tmp_path, capsys)
+    tid = committed["todo_id"]
+    gid = ref["goal_id"]
+
+    def request(agent):
+        rid = deliver(
+            root, registry, session={"session_id": "manager-session", "channel_id": "manager"},
+            turn={"client_turn_id": agent, "origin": "web", "message": "Check successor"},
+            request={"goal_id": gid, "agent_id": agent},
+        )["request_id"]
+        with collaboration_goal_scope(registry, goal_id=gid, agents=(agent,), caller_goal_ref=ref) as scope:
+            return _entry(root, gid, agent, rid, scope=scope)
+
+    def attach(item):
+        return link(root, registry, gid, item["agent_id"], item["request_id"], [tid], [], caller_goal_ref=ref)
+
+    def read(item, details=True):
+        return read_linked_work(root, registry, item, {}, include_core_details=details)["linked_todos"]
+
+    receiver, other = request("agent-a"), request("agent-b")
+    with pytest.raises(ValueError, match="must belong"):
+        attach(receiver)
+    assert not read(receiver)
+    view = committed["current_projection"]
+    view = _call(f, tmp_path, capsys, "adopt", _basis(view), operation_id="adopt-new", execute=True)[1]["current_projection"]
+    claim = {**_basis(view), "todo_id": tid, "expected_provider_revision": view["provider_revision"],
+             "lease_request": {"idempotency_key": "receiver", "expected_version": None, "ttl_seconds": 300}}
+    code, claimed = _call(f, tmp_path, capsys, "claim", claim, operation_id="claim", execute=True)
+    assert code == 0, claimed
+    current = claimed["current_projection"]
+    task = next(row for row in current["work_items"] if row["todo_id"] == tid)
+    with pytest.raises(ValueError, match="must belong"):
+        attach(other)
+    assert not read(other)
+    assert attach(receiver)["todo_ids"] == [tid]
+    assert read(receiver, False) == [{"todo_id": tid}]
+    todo, = read(receiver)
+    assert (todo["todo_id"], todo["status"], todo["source"]) == (tid, task["status"], "core_todo_current_read")
+    assert _call(f, tmp_path, capsys, "inspect")[1]["provider_revision"] == current["provider_revision"]
+    assert recreate_goal_instance(RecreateGoalRequest(
+        registry_path=registry, goal_id=gid, goal_instance_id=ref["goal_instance_id"], operation_id="recreate",
+    ))["ok"]
+    historical, = read(receiver)
+    assert historical["status"] == "unknown" and historical["title"] is None
 
 
 def test_alias_only_or_retired_history_cannot_authorize_a_current_proposal(source_goal, tmp_path, capsys):
@@ -162,6 +236,11 @@ def test_goal_recreation_fences_new_mutations_but_preserves_original_receipt(sou
     assert historical["historical_only"] and historical["status"] == "found"
     current = _call(f, tmp_path, capsys, "inspect", instance=recreated["goal_ref"]["goal_instance_id"])[1]
     assert current["current_lifetime"] is False
+    # The successor lifecycle and the old shared intent disagree. Neither
+    # instance may use this snapshot to authorize a reminder.
+    for ref in (f["ref"], recreated["goal_ref"]):
+        with pytest.raises(LocalCoordinationAuthorityUnavailable, match="lifetime"):
+            read_canonical_todos_if_promoted(runtime_root=f["runtime"], goal_id=ref["goal_id"], goal_ref=ref)
 
 
 def test_timed_out_commit_cannot_arrive_after_source_goal_recreation(source_goal, tmp_path, capsys, monkeypatch):

@@ -83,6 +83,18 @@ timestamp parsing and provider IO remain live compatibility adapters.
 The internal planning request uses v3 for these clock facts while retaining v2
 route/handoff/closure behavior; existing v0/v1/v2 requests keep their input contracts.
 
+### One-time wakeups
+
+For a monitor with only `next_due_at`, a material observation at or after that
+time consumes the wakeup. The monitor stays open. To keep polling, supply
+`--next-due-at` or `--cadence` with the observation. An unchanged poll requires
+a next time or a valid cadence. An early material observation without a new
+schedule preserves the future wakeup.
+
+A peer's only claimed watch can appear in `stale_peer_watches` even if the
+peer checked it before the current due time. Verify readiness with the owner.
+The diagnostic grants no permission to poll or take over the watch.
+
 ### Original observation recovery
 
 An unmigrated Goal may read its exact historical Monitor business receipt and
@@ -100,6 +112,33 @@ Older runtimes reject the new schema instead of ignoring a restrictive flag.
 Ordinary v0–v3 requests and the business receipt hash remain unchanged. Display
 delivery may still report pending when its source needs repair; recovery does
 not overwrite unreadable prose or drain historical capture work.
+
+### Editing a claimed monitor in Chat
+
+For `monitor.update` with `operation=edit`, pass the `claim_operation_id`
+returned by the responsible Agent's `todo claim` alongside the same Goal, Todo
+and Agent IDs. Preview and apply use the existing Todo authority. Chat does
+not acquire a replacement lease. Missing proof retains the Goal's normal
+handoff rules. If the execution changes, read the current monitor and
+prepare a new preview with the current claim.
+
+To change only the signal filter, send its existing `target_key` and the new
+`signal_scope`. Omit `cadence` to preserve the next scheduled observation.
+The claim reference is unavailable for pause, resume, stop and run-now actions.
+
+### Steward PR inactivity thresholds
+
+For a scoped Steward monitor, set `signal_scope.pr_filter.min_stalled_hours_by_verdict`
+to a nonempty map of verdicts to positive hours. For example,
+`{"REQUEST_CHANGES": 2, "NONE": 24}` selects open PRs with an active
+change request stalled for two hours or no effective verdict and no PR update
+for a day. A change request uses the current head's `stalled_since` anchor.
+`NONE` and `APPROVE` use `updatedAt`. Incomplete review coverage preserves the
+previous observation. Existing author and draft filters still apply.
+
+Use this map in place of both `effective_verdicts` and `min_stalled_hours`.
+Existing filters retain their behavior. Changing scope causes one fresh
+evaluation. Restore the previous filter before rolling back to an older runtime.
 
 ## 中文
 
@@ -138,6 +177,17 @@ writeback 与 capability 准入保留。缺口数量先于展示截断；其 pri
 内部 planning request 用 v3 承载时钟事实，保留 v2 的 route／handoff／closure 规则；
 已有 v0／v1／v2 请求保持原输入合同。
 
+### 单次唤醒
+
+如果巡检只设置了 `next_due_at`，到时或之后记录实质变化会清除这次唤醒时间，任务仍保持开放。
+要继续轮询，请在记录结果时指定 `--next-due-at` 或 `--cadence`。无变化时必须有下次检查时间
+或有效频率。提前记录实质变化且未指定新计划时，原定的未来唤醒时间保留。
+
+如果同伴只认领了一项观察任务，在本次应检查时间之前做过的巡检不会阻止该任务出现在
+`stale_peer_watches` 中。请向负责人核实就绪情况。该提示不授权代查或接管。
+
+### 恢复原始观察回执
+
 未迁移 Goal 可读取精确的旧 Monitor 业务回执并完成已准入的 quota 原事务；缺失
 业务证据时不能重做观察或新建 quota reservation。新的定向写入预览与执行仍须
 canonical authority；已选 provider 不可用时须恢复 provider，不能退回 Markdown。
@@ -145,3 +195,24 @@ canonical authority；已选 provider 不可用时须恢复 provider，不能退
 恢复，复用同一 typed owner 的身份与回执校验；没有合法原回执就不能规划或提交，
 也不授予执行权限或 lease。旧 runtime 拒绝该 schema；原 v0–v3 请求和业务回执
 hash 不变。损坏展示仍可报告 pending，恢复不会覆盖不可读正文或 drain 旧 capture。
+
+### 在 Chat 编辑已认领的巡检
+
+使用 `monitor.update` 的 `operation=edit` 时，可随同一 Goal、Todo 和 Agent 的 ID
+传入执行者通过 `todo claim` 取得的 `claim_operation_id`。预览和应用均由原有
+Todo 权限规则校验。Chat 不代领租约，未传凭证时仍遵循 Goal 的交接策略。
+如果执行权发生改变，请回读当前巡检，用最新的认领凭证重新预览。
+
+只改信号筛选时，传入原有的 `target_key` 和新的 `signal_scope`，省略 `cadence`
+即可保留下次巡检时间。暂停、恢复、停止和立即运行均不接受此认领凭证。
+
+### 管家 PR 停滞时长
+
+在管家巡检的 `signal_scope.pr_filter.min_stalled_hours_by_verdict` 中按评审结论
+设置正数小时，至少填一项。例如 `{"REQUEST_CHANGES": 2, "NONE": 24}` 同时检查
+当前提交被要求修改并停滞满两小时的 PR，以及还没有有效结论且一天未更新的 PR。
+要求修改使用当前提交的 `stalled_since` 起算，`NONE` 和 `APPROVE` 使用
+`updatedAt`。评审覆盖不完整时保留上次观察结果。作者和草稿筛选仍然生效。
+
+使用这份映射时需移除 `effective_verdicts` 和 `min_stalled_hours`。原有配置行为
+不变。更换筛选条件会重新评估一次。回滚到旧版运行时前，先恢复原筛选条件。

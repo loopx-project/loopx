@@ -10,7 +10,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from loopx.chat_action_store import (
+from loopx.control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ChatActionStore,
@@ -26,6 +26,14 @@ from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import (
     read_citation,
     register_pack,
 )
+
+
+def _write_synthetic_codex(directory, stem: str, script_body: str) -> str:
+    """Create a directly spawnable synthetic codex executable on POSIX and Windows."""
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    shebang = "#!python" if os.name == "nt" else f"#!{sys.executable}"
+    return str(write_python_host_fixture(directory / stem, f"{shebang}\n{script_body}"))
 
 
 @pytest.fixture
@@ -95,31 +103,31 @@ def pack(tmp_path):
             "findings": [], "next_experiments": [],
         },
     }
-    executable = tmp_path / "codex-fixture"
-    executable.write_text(
-        f"""#!{sys.executable}
-import json,sys
+    executable = _write_synthetic_codex(
+        tmp_path,
+        "codex-fixture",
+        f"""import json,sys
 from pathlib import Path
 assert "\\u539f\\u59cb\\u76ee\\u6807" in sys.stdin.buffer.read().decode("utf-8")
 Path(sys.argv[sys.argv.index('-o')+1]).write_bytes({json.dumps(output, ensure_ascii=False).encode("utf-8")!r})
 sys.stderr.buffer.write("\\u5408\\u6210\\u8bca\\u65ad".encode("utf-8"))
 sys.stdout.buffer.write((json.dumps({{'type':'turn.completed','message':'\\u5206\\u6790\\u5b8c\\u6210','usage':{{'input_tokens':10,'output_tokens':2}}}},ensure_ascii=False)+'\\n').encode("utf-8"))
 """,
-        encoding="utf-8",
     )
-    executable.chmod(0o700)
-    return scope, operation, registered, input_path, sources, str(executable)
+    return scope, operation, registered, input_path, sources, executable
 
 
 def test_scope_discovery_execute_read_citation_and_changed_source_history(pack):
     scope, operation, registered, _, sources, provider = pack
     listing = discover(**scope)
     assert listing["default_pack_id"] == registered["pack_id"]
+    assert listing["packs"][0]["owner_goal_id"] == "research-owner"
     assert (
         listing["packs"][0]["scope"]["goal_id"] == "solver"
     )  # never relabel owner as analyzed solver
     assert "sources" not in listing["packs"][0]
     before = inspect_pack(**scope)
+    assert before["owner_goal_id"] == "research-owner" and before["scope"]["goal_id"] == "solver"
     assert before["job"] is None and before["result"] is None
     assert not list(
         (scope["runtime_root"] / "benchmark" / "trajectory-assessments").glob(
@@ -1561,6 +1569,34 @@ def test_human_attention_registration_discovery_and_evidence_need_no_analysis(pa
     assert not list(scope["runtime_root"].glob("benchmark/trajectory-assessments/*/jobs/*"))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX receipt permissions and links")
+@pytest.mark.parametrize("redirect", [False, True])
+def test_attention_read_never_initializes_or_reprotects_chat_store(tmp_path, redirect):
+    from loopx.capabilities.benchmark_toolkit.trajectory_human_attention_capture import (
+        prepare_verified_loopx_human_attention,
+    )
+
+    store = ChatActionStore(tmp_path / "chat" / "actions")
+    original = store.path
+    if redirect:
+        original = store.path.with_name("other.json")
+        store.path.rename(original)
+        store.path.symlink_to(original)
+    original.chmod(0o400)
+    before = original.stat()
+    args = dict(runtime_root=tmp_path, source_root=tmp_path,
+                input_value={"scope": {"goal_id": "solver"}, "sources": []},
+                start="2026-01-01T00:00:00Z", end="2026-01-01T01:00:00Z")
+    if redirect:
+        with pytest.raises(ValueError, match="unavailable"):
+            prepare_verified_loopx_human_attention(**args)
+    else:
+        prepare_verified_loopx_human_attention(**args)
+    assert original.stat().st_mode == before.st_mode
+    assert original.stat().st_ctime_ns == before.st_ctime_ns
+    assert store.path.is_symlink() == redirect
+
+
 def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
     pack, tmp_path
 ):
@@ -1724,6 +1760,14 @@ def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
         event_id="evt_spoofed_surface", surface_kind="dashboard"
     )
     stored_actions["proposals"][spoofed_operation["proposal_id"]] = spoofed_operation
+
+    # Absence on both sides is not evidence of matching deliveries.
+    incomplete = json.loads(json.dumps(stored_actions["proposals"][operation["proposal_id"]]))
+    incomplete["proposal_id"] = "proposal-missing-message"
+    incomplete["operation"]["confirmation"]["event_id"] = "evt_missing_message"
+    for side in ("confirmation", "delivery"):
+        del incomplete["operation"][side]["message_id"]
+    stored_actions["proposals"][incomplete["proposal_id"]] = incomplete
 
     incomplete_legacy = json.loads(
         json.dumps(stored_actions["proposals"][review["proposal_id"]])
@@ -1914,3 +1958,398 @@ def test_trajectory_assessment_store_reuses_effect_runtime_request_scope(pack, m
     assert detail["ok"] is True
     assert "continuation" in detail
     assert len(fingerprints) == 1
+
+
+def test_source_scoped_deep_namespace_uses_windows_extended_path_without_shortening_hashes(
+    tmp_path, monkeypatch
+):
+    """Issue #7363: deep source-scoped research paths route through windows_extended_path."""
+    import hashlib
+    import shutil
+    from pathlib import Path
+    from loopx.capabilities.benchmark_toolkit import (
+        trajectory_assessment as ta,
+        trajectory_assessment_store as store,
+    )
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    seen_paths: list[str] = []
+
+    def tracking_extended_path(path: Path) -> Path:
+        seen_paths.append(str(path))
+        return windows_extended_path(path)
+
+    monkeypatch.setattr(ta, "windows_extended_path", tracking_extended_path)
+    monkeypatch.setattr(store, "windows_extended_path", tracking_extended_path)
+
+    # Mirror RuntimeWorkspaceServer's goal-sources/<64-char namespace> layout.
+    namespace = "a" * 64
+    analysis_anchor = tmp_path / "source-analysis"
+    deep_runtime_root = analysis_anchor / "goal-sources" / namespace
+    sources = tmp_path / "sources"
+    try:
+        sources.mkdir()
+        evidence = b"line one\nObserved measurement without utility test.\n"
+        (sources / "facts.txt").write_bytes(evidence)
+        input_path = tmp_path / "input.json"
+        input_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "trajectory_assessment_input_v1",
+                    "scope": {
+                        "goal_id": "owner-goal",
+                        "case_id": "deep-source",
+                        "run_id": "run-1",
+                        "revision": "rev-1",
+                        "window": "one episode",
+                    },
+                    "objective": "Verify source-scoped long-path handling",
+                    "selection": {
+                        "rule": "fixed synthetic episode",
+                        "population_episodes": 1,
+                        "exhaustive": True,
+                    },
+                    "sources": [
+                        {
+                            "id": "facts",
+                            "artifact": "facts.txt",
+                            "artifact_sha256": hashlib.sha256(evidence).hexdigest(),
+                            "first_line": 2,
+                            "text": "Observed measurement without utility test.",
+                        }
+                    ],
+                    "episodes": [
+                        {
+                            "id": "ep-1",
+                            "question": "Was native utility tested?",
+                            "source_ids": ["facts"],
+                            "eligible_metrics": ["benefit_test"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        registered = register_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            input_path=input_path,
+            source_root=sources,
+            title="Deep source-scoped pack",
+        )
+        assert registered["ok"] is True
+        # Full 64-char SHA-256 hashes and namespace isolation must stay intact.
+        assert len(registered["pack_id"]) == 64
+        assert len(registered["analysis_key"]) == 64
+
+        owner_dir = store._owner(deep_runtime_root, "owner-goal")
+        pack_manifest = owner_dir / "packs" / f"{registered['pack_id']}.json"
+        assert len(str(pack_manifest)) > 260
+        assert windows_extended_path(pack_manifest).is_file()
+        assert any(
+            p.endswith(f"{registered['pack_id']}.tmp") for p in seen_paths
+        ), "_write must pass pack manifest .tmp path through windows_extended_path"
+        assert any(
+            namespace in p and "trajectory-assessments" in p for p in seen_paths
+        ), "_owner must preserve the full source namespace and route through windows_extended_path"
+
+        catalog = discover(runtime_root=deep_runtime_root, owner_goal_id="owner-goal")
+        assert catalog["ok"] is True and len(catalog["packs"]) == 1
+        detail = inspect_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            pack_id=registered["pack_id"],
+        )
+        assert detail["ok"] is True and detail["pack_id"] == registered["pack_id"]
+    finally:
+        shutil.rmtree(windows_extended_path(analysis_anchor), ignore_errors=True)
+
+
+def test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end(
+    tmp_path, monkeypatch
+):
+    """Issue #7363 end-to-end: register deep source pack, cancel/reject controls, execute synthetic provider, read back raw output & hashes."""
+    import shutil
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+    from loopx.capabilities.benchmark_toolkit import (
+        trajectory_assessment as ta,
+        trajectory_assessment_store as store,
+    )
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    short_temp = Path(tempfile.mkdtemp(prefix="lx-"))
+    original_provider_paths = ta._provider_process_paths
+
+    def forced_windows_paths(directory: Path):
+        return original_provider_paths(directory, platform_name="nt")
+
+    monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
+    if os.name != "nt":
+        monkeypatch.setattr(ta, "_provider_process_paths", forced_windows_paths)
+
+    analysis_anchor = tmp_path / "source-analysis"
+    source_anchor = tmp_path / "deep-evidence"
+    overlong_temp_anchor = tmp_path / ("t" * 80)
+    try:
+        namespace = "c" * 64
+        deep_runtime_root = analysis_anchor / "goal-sources" / namespace
+        deep_source_root = (
+            source_anchor
+            / ("s" * 70)
+            / ("r" * 70)
+            / ("e" * 70)
+            / "artifacts"
+        )
+        windows_extended_path(deep_source_root).mkdir(parents=True)
+        evidence_line = "Native long-path evidence verified without truncating hashes."
+        evidence = f"header line\n{evidence_line}\n".encode("utf-8")
+        evidence_sha256 = hashlib.sha256(evidence).hexdigest()
+        windows_extended_path(deep_source_root / "facts.txt").write_bytes(evidence)
+        assert len(str(deep_source_root / "facts.txt")) > 260
+
+        input_path = deep_source_root / "input.json"
+        windows_extended_path(input_path).write_text(
+            json.dumps(
+                {
+                    "schema_version": "trajectory_assessment_input_v1",
+                    "scope": {
+                        "goal_id": "owner-goal",
+                        "case_id": "deep-e2e",
+                        "run_id": "run-e2e",
+                        "revision": "rev-e2e",
+                        "window": "one episode",
+                    },
+                    "objective": "Verify end-to-end default-Windows long-path execution",
+                    "selection": {
+                        "rule": "fixed synthetic episode",
+                        "population_episodes": 1,
+                        "exhaustive": True,
+                    },
+                    "sources": [
+                        {
+                            "id": "facts",
+                            "artifact": "facts.txt",
+                            "artifact_sha256": evidence_sha256,
+                            "first_line": 2,
+                            "text": evidence_line,
+                        }
+                    ],
+                    "episodes": [
+                        {
+                            "id": "ep-1",
+                            "question": "Was native utility tested?",
+                            "source_ids": ["facts"],
+                            "eligible_metrics": ["benefit_test"],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Register using plain long paths (production API owns extended-path IO).
+        registered = register_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            input_path=input_path,
+            source_root=deep_source_root,
+            title="Deep source-scoped end-to-end pack",
+        )
+        assert registered["ok"] is True
+        assert len(registered["pack_id"]) == 64
+        assert len(registered["analysis_key"]) == 64
+
+        owner_dir = store._owner(deep_runtime_root, "owner-goal")
+        pack_manifest_path = owner_dir / "packs" / f"{registered['pack_id']}.json"
+        assert len(str(pack_manifest_path)) > 260
+        persisted_manifest = json.loads(
+            windows_extended_path(pack_manifest_path).read_text(encoding="utf-8")
+        )
+        expected_plain_source_root = ta._windows_plain_path(
+            windows_extended_path(deep_source_root).resolve(strict=True)
+        )
+        assert persisted_manifest["source_root"] == expected_plain_source_root
+        assert not persisted_manifest["source_root"].startswith("\\\\?\\")
+        assert persisted_manifest["analysis_key"] == registered["analysis_key"]
+        assert (
+            persisted_manifest["input"]["sources"][0]["artifact_sha256"]
+            == evidence_sha256
+        )
+
+        operation = dict(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            pack_id=registered["pack_id"],
+            analysis_key=registered["analysis_key"],
+        )
+        deep_job_dir = owner_dir / "jobs" / registered["analysis_key"]
+        assert len(str(deep_job_dir)) > 260
+
+        # 2. Cancel control via store entrypoints: child launches in short staged cwd,
+        # cancel_pack stops it, receipt persists cancelled state, and staging dir is removed.
+        cancel_cwd_log = short_temp / "cancel-cwd.txt"
+        cancel_codex = _write_synthetic_codex(
+            short_temp,
+            "codex-e2e-cancel",
+            f"""import os, time
+from pathlib import Path
+cwd = os.getcwd()
+assert len(cwd) <= 240, f"cwd too long: {{len(cwd)}}"
+Path({str(cancel_cwd_log)!r}).write_text(cwd, encoding="utf-8")
+time.sleep(30)
+""",
+        )
+        cancel_results: list[dict] = []
+        cancel_errors: list[BaseException] = []
+
+        def run_cancel_job() -> None:
+            try:
+                cancel_results.append(execute_pack(**operation, codex=cancel_codex))
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                cancel_errors.append(exc)
+
+        worker = threading.Thread(target=run_cancel_job)
+        worker.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if (
+                cancel_cwd_log.is_file()
+                and windows_extended_path(deep_job_dir / "receipt.json").is_file()
+                and ta.read_job(deep_job_dir)["status"] == "running"
+            ):
+                break
+            time.sleep(0.02)
+        try:
+            cancel_ack = cancel_pack(**operation)
+            assert cancel_ack["cancel_requested"] is True
+        finally:
+            windows_extended_path(deep_job_dir / "cancel.request").touch()
+            worker.join(15)
+        assert not worker.is_alive()
+        assert cancel_errors == []
+        assert cancel_results[0]["status"] == "cancelled"
+        assert ta.read_job(deep_job_dir)["status"] == "cancelled"
+        assert not windows_extended_path(deep_job_dir / "assessment.json").exists()
+        cancel_cwd = Path(cancel_cwd_log.read_text(encoding="utf-8"))
+        assert len(str(cancel_cwd)) <= 240
+        assert not str(cancel_cwd).startswith("\\\\?\\")
+        assert not cancel_cwd.exists(), "cancelled staged provider cwd must be removed"
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
+
+        # 3. Reject control via store entrypoint: overlong TEMP fails closed before staging
+        # and persists terminal failed status without leaving any staging directory behind.
+        # Keep the already-running TypeScript Effect runtime pinned to short_temp so its
+        # locator lookup does not try to re-spawn Node with cwd=overlong_temp on native Windows.
+        from loopx.control_plane import effect_runtime as er
+
+        live_runtime_dir = er._runtime_dir()
+        overlong_temp = overlong_temp_anchor / ("u" * 80) / ("v" * 85)
+        windows_extended_path(overlong_temp).mkdir(parents=True)
+        with monkeypatch.context() as reject_patch:
+            reject_patch.setattr(er, "_runtime_dir", lambda: live_runtime_dir)
+            reject_patch.setattr(tempfile, "tempdir", str(overlong_temp))
+            with pytest.raises(OSError, match="Windows process path limit"):
+                execute_pack(**operation, retry=True, codex=cancel_codex)
+        rejected_receipt = ta.read_job(deep_job_dir)
+        assert rejected_receipt["status"] == "failed"
+        assert "Windows process path limit" in rejected_receipt["error"]
+        assert not windows_extended_path(deep_job_dir / "assessment.json").exists()
+        assert [
+            p
+            for p in windows_extended_path(overlong_temp).iterdir()
+            if p.name.startswith("lxta-")
+        ] == []
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
+
+        # 4. Succeeding retry: synthetic provider runs in short staging dir, raw output bytes
+        # and terminal receipt persist in canonical >260-char job dir, and staging dir is cleaned.
+        cwd_log = short_temp / "child-cwd.txt"
+        output_payload = json.dumps(
+            {
+                "assessments": [
+                    dict(
+                        episode_id="ep-1",
+                        metric="benefit_test",
+                        verdict="yes",
+                        reason="Verified cited native long-path evidence.",
+                        citations=[dict(source_id="facts", first_line=2, last_line=2)],
+                    )
+                ],
+                "limitations": ["Synthetic process; not model quality evidence"],
+                "synthesis": {
+                    "summary": {
+                        "text": "End-to-end long-path execution succeeded.",
+                        "episode_ids": ["ep-1"],
+                        "citations": [dict(source_id="facts", first_line=2, last_line=2)],
+                    },
+                    "findings": [],
+                    "next_experiments": [],
+                },
+            },
+            ensure_ascii=False,
+        )
+        script_body = f"""import json, os, sys
+from pathlib import Path
+cwd = os.getcwd()
+assert len(cwd) <= 240, f"cwd too long: {{len(cwd)}}"
+Path({str(cwd_log)!r}).write_text(cwd, encoding="utf-8")
+schema_arg = Path(sys.argv[sys.argv.index("--output-schema") + 1])
+assert schema_arg.is_file() and len(str(schema_arg)) <= 250
+out_arg = Path(sys.argv[sys.argv.index("-o") + 1])
+assert len(str(out_arg)) <= 250
+out_arg.write_bytes({output_payload.encode("utf-8")!r})
+sys.stdout.buffer.write((json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 9, "output_tokens": 4}}}}) + "\\n").encode("utf-8"))
+"""
+        codex_bin = _write_synthetic_codex(short_temp, "codex-e2e", script_body)
+
+        job = execute_pack(**operation, retry=True, codex=codex_bin)
+        assert job["status"] == "succeeded"
+        assert job["attempt"] == 3
+        assert job["analysis_key"] == registered["analysis_key"]
+
+        child_cwd = Path(cwd_log.read_text(encoding="utf-8"))
+        assert len(str(child_cwd)) <= 240
+        assert not str(child_cwd).startswith("\\\\?\\")
+        assert not child_cwd.exists(), "staged provider cwd must be removed after exit"
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
+
+        raw_model_output = windows_extended_path(
+            deep_job_dir / "model-output.json"
+        ).read_bytes()
+        assert raw_model_output == output_payload.encode("utf-8")
+
+        persisted_receipt = json.loads(
+            windows_extended_path(deep_job_dir / "receipt.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert persisted_receipt["status"] == "succeeded"
+        assert persisted_receipt["analysis_key"] == registered["analysis_key"]
+        assert len(persisted_receipt["input_sha256"]) == 64
+        assert len(persisted_receipt["assessment_sha256"]) == 64
+
+        detail = inspect_pack(
+            runtime_root=deep_runtime_root,
+            owner_goal_id="owner-goal",
+            pack_id=registered["pack_id"],
+        )
+        assert detail["ok"] is True
+        assert detail["pack_id"] == registered["pack_id"]
+        assert detail["analysis_key"] == registered["analysis_key"]
+        assert detail["result"]["metrics"][1]["yes"] == 1
+
+        citation = read_citation(
+            **operation, source_id="facts", first_line=2, last_line=2
+        )
+        assert citation["text"] == evidence_line
+        assert windows_extended_path(deep_source_root / "facts.txt").read_bytes() == evidence
+    finally:
+        shutil.rmtree(windows_extended_path(analysis_anchor), ignore_errors=True)
+        shutil.rmtree(windows_extended_path(source_anchor), ignore_errors=True)
+        shutil.rmtree(windows_extended_path(overlong_temp_anchor), ignore_errors=True)
+        shutil.rmtree(windows_extended_path(short_temp), ignore_errors=True)

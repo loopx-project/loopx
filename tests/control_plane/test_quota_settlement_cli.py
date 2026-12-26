@@ -46,7 +46,7 @@ from tests.control_plane.canonical_authority_fixture import (
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 _ORIGINAL_SUBPROCESS_RUN = subprocess.run
-_INPROCESS_CLI_ENABLED = False
+_INPROCESS_CLI_ENABLED = True
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL_ID = "settlement-cli-fixture"
@@ -84,6 +84,8 @@ def _module_sqlite_runtime(tmp_path_factory):
 def _can_run_cli_inprocess(argv: list[str]) -> bool:
     if not _INPROCESS_CLI_ENABLED:
         return False
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        return False
     if threading.current_thread() is not threading.main_thread():
         return False
     if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
@@ -98,8 +100,11 @@ def _can_run_cli_inprocess(argv: list[str]) -> bool:
     return pythonpath in (None, "", str(REPO_ROOT))
 
 
-def _invoke_loopx_cli(argv: list[str], *, cwd: Path) -> tuple[int, str]:
-    if _can_run_cli_inprocess(argv):
+def _invoke_loopx_cli(
+    argv: list[str], *, cwd: Path, via_subprocess: bool = False,
+) -> tuple[int, str]:
+    # A competing caller must never inherit the parent process's patched selection.
+    if not via_subprocess and _can_run_cli_inprocess(argv):
         from loopx.entrypoint import main as loopx_cli_main
 
         stdout_buf = io.StringIO()
@@ -294,6 +299,7 @@ def _run_cli(
     runtime: Path,
     *args: str,
     cwd: Path = REPO_ROOT,
+    via_subprocess: bool = False,
     raw_guard: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     # Existing guard observers consume the authority decision, independently of
@@ -310,7 +316,7 @@ def _run_cli(
         "json",
         *args,
     ]
-    returncode, stdout = _invoke_loopx_cli(argv, cwd=cwd)
+    returncode, stdout = _invoke_loopx_cli(argv, cwd=cwd, via_subprocess=via_subprocess)
     return returncode, json.loads(stdout)
 
 
@@ -334,6 +340,7 @@ def _run_generated_cli(
     *,
     registry_path: Path,
     cwd: Path = REPO_ROOT,
+    via_subprocess: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     argv = shlex.split(command)
     # The worker renderer may pin this environment's executable explicitly.
@@ -341,7 +348,7 @@ def _run_generated_cli(
     assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
     if "--registry" not in argv:
         argv[1:1] = ["--registry", str(registry_path)]
-    returncode, stdout = _invoke_loopx_cli(argv[1:], cwd=cwd)
+    returncode, stdout = _invoke_loopx_cli(argv[1:], cwd=cwd, via_subprocess=via_subprocess)
     return returncode, read_cli_policy_payload(stdout, returncode=returncode)
 
 
@@ -831,6 +838,45 @@ def test_original_native_replan_summarizes_assessed_inbox_requests(tmp_path, mon
     assert rc == 0 and [item["request_id"] for item in compact["items"]] == [fresh]
     assert [item["request_id"] for item in compact["open_request_summaries"]] == [assessed]
     assert compact["items"][0]["brief"]["purpose"] == "Check new evidence"
+    assert _spend_run_count(runtime) == 0
+    # The native Markdown opening and managed Turns share one version policy.
+    # JSON and exact requests remain complete, even after a confirmed read.
+    markdown = shlex.split(read)[1:]
+    markdown[markdown.index("--format") + 1] = "markdown"
+
+    def opening(*extra):
+        status, body = _invoke_loopx_cli([*markdown, *extra], cwd=project)
+        assert status == 0, body[:320]
+        packet = json.loads(body.split("```json\n", 1)[1].split("\n```", 1)[0])
+        if packet.get("read_complete") is False:
+            parts, command = [], packet["command"]
+            while command:
+                argv = shlex.split(command)
+                assert "context-read" in argv
+                rc, body = _invoke_loopx_cli(["--format", "json", *argv[argv.index("quota"):]], cwd=project)
+                page = json.loads(body)
+                assert rc == 0 and page["sha256"] == packet["sha256"]
+                parts.append(page["content"])
+                command = page.get("next_command")
+            return json.loads("".join(parts))
+        return packet
+
+    original = opening()
+    assert [item["request_id"] for item in original["items"]] == [fresh]
+    assert original["open_request_summaries"] == compact["open_request_summaries"]
+    offered = opening()
+    assert offered["read_confirmation"] != original["read_confirmation"]
+    assert _invoke_loopx_cli([*markdown, "--confirm-read", original["read_confirmation"]], cwd=project)[0] != 0
+    assert opening("--confirm-read", offered["read_confirmation"])["read_confirmed"]
+    assert _invoke_loopx_cli([*markdown, "--confirm-read", offered["read_confirmation"]], cwd=project)[0] != 0
+    quiet = opening()
+    assert not quiet["items"] and quiet["previously_read"]["rows"] >= 2
+    assert "read_confirmation" not in quiet
+    check = peer_request(runtime, registry_path, GOAL_ID, peer, AGENT_ID, "added-after-confirmation",
+                         {**brief, "purpose": "Check changed evidence"})["request_id"]
+    mixed = opening()
+    assert [row["request_id"] for row in mixed["items"]] == [check]
+    assert mixed["previously_read"]["rows"] == quiet["previously_read"]["rows"]
     assert _spend_run_count(runtime) == 0
     rc, exact = _run_cli(registry_path, runtime, *inbox_args, "--request-id", assessed,
                          "--turn-instance-id", turn, cwd=project)
@@ -3309,6 +3355,7 @@ def test_unbound_visible_goal_spend_returns_typed_mismatch_without_receipt(
     assert bound_interaction["agent_channel"]["delivery_allowed"] is True
     assert "turn_binding_required" not in bound_interaction["cli_channel"]
     plan = bound_interaction["cli_channel"]["settlement_plan"]
+    assert "If no check is declared" in plan["ordered_steps"][0]["precondition"]
     assert plan["identity"]["todo_id"] == TODO_ID
     assert plan["identity"]["agent_id"] == AGENT_ID
     if profile != "codex_app_ssh_goal":
@@ -4617,11 +4664,9 @@ def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("candidate_count", [1, 8])
-def test_blocked_backlog_reviews_once_per_candidate_revision(
-    tmp_path: Path, provider: str, candidate_count: int, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _blocked_backlog_fixture(
+    tmp_path: Path, provider: str, candidate_count: int,
+) -> tuple[Path, Path, Path, list[dict[str, Any]]]:
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     body = state.read_text().replace("status: active-read-only", "status: active").replace(
@@ -4642,6 +4687,15 @@ def test_blocked_backlog_reviews_once_per_candidate_revision(
     config["goals"][0]["quota"]["allowed_slots"] = 6
     registry.write_text(json.dumps(config))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    return project, runtime, registry, source_rows
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("candidate_count", [1, 8])
+def test_blocked_backlog_reviews_once_per_candidate_revision(
+    tmp_path: Path, provider: str, candidate_count: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, runtime, registry, source_rows = _blocked_backlog_fixture(tmp_path, provider, candidate_count)
     turn = "stale-blocked-review"
     rc, guard = _check_codex_quota(registry, runtime, turn)
     assert rc == 0 and guard["effective_action"] == "autonomous_replan_required", guard.get("reason")
@@ -4749,8 +4803,8 @@ def test_blocked_backlog_reviews_once_per_candidate_revision(
             goal_id=GOAL_ID, agent_lane_id=AGENT_ID, include_presentation_projections=False,
         )
         assert isinstance(status["run_history"], codec.ReplanRunHistory)
-        assert status["run_history"].blocked_review.rows
-        assert "blocked_review" not in json.loads(json.dumps(status["run_history"]))
+        assert status["run_history"].scoped_index.entries
+        assert "scoped_index" not in json.loads(json.dumps(status["run_history"]))
         reads: list[str] = []
         original_history = codec.replan_history_from_status
 
@@ -5351,6 +5405,18 @@ def test_peer_refresh_rejects_implicit_canonical_workspace_before_writeback(
         "error", "reason", "state", "health", "status", "status_health_ok",
     )}
     assert not replay["selected_todo"].get("task_repository")
+    assert replay["effective_action"] == "agent_workspace_repair"
+    repair = replay["interaction_contract"]["cli_channel"]
+    assert repair["spend_allowed_now"] is False and repair["spend_after_validation"] is False
+    assert replay["heartbeat_receipt"]["settlement_identity"] == guard["heartbeat_receipt"]["settlement_identity"]
+    assert _spend_run_count(runtime) == 0
+
+    # Ask the same guard from the independent checkout that will produce the work.
+    replay_rc, replay = _run_cli(
+        registry_path, runtime, "quota", "should-run", "--codex-app",
+        "--goal-id", GOAL_ID, *binding, cwd=linked_worktree,
+    )
+    assert replay_rc == 0 and replay["effective_action"] == "normal_run"
     hint = replay["interaction_contract"]["cli_channel"]["delivery_workspace_causality"]
     assert "independent git worktree" in hint["refresh"]
     assert "produced" in hint["refresh"]
@@ -6057,8 +6123,9 @@ def test_scoped_peer_worktree_recovers_claim_and_settlement(
     )
     assert code == 0, outside_scope
     assert outside_scope["selected_todo"]["todo_id"] == outside_scope_todo
-    assert outside_scope["effective_action"] == "boundary_projection_repair", outside_scope
-    assert outside_scope["normal_delivery_allowed"] is False
+    assert outside_scope["effective_action"] == "normal_run", outside_scope
+    assert outside_scope["normal_delivery_allowed"] is True
+    assert "boundary_projection_gap" not in outside_scope
     code, pending = run(*guard)
     assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
     assert pending.get("workspace_guard") is None

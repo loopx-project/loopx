@@ -5,19 +5,67 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { resolve, extname } from "node:path";
 import { fileURLToPath } from "node:url";
+// Resolve playwright through the canonical legacy-dashboard locator so this
+// keeps working after the dashboard moved to deprecated/dashboard (#10852).
+import { legacyDashboardPath } from "../../../../examples/legacy-dashboard-paths.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const require = createRequire(resolve(root, "../dashboard/package.json"));
+const require = createRequire(legacyDashboardPath(resolve(root, "../../.."), "package.json"));
 const { chromium } = require("playwright");
 const out = await mkdtemp(resolve(tmpdir(), "loopx-analytics-smoke-"));
 const inject = (id) => spawnSync(process.execPath, [resolve(root, "scripts/add-analytics.mjs"), out], {
   env: { ...process.env, LOOPX_GA_MEASUREMENT_ID: id }, encoding: "utf8",
 });
 let browser;
+// Compare the live document to the actual static language edition. The
+// language control changes in-page state, so a reload would hide stale tags.
+async function checkLanguageEditions(page, base) {
+  for (const path of ["", "benchmarks/swe-marathon/", "benchmarks/lhtb/", "lab/time-machine/", "lab/delegation/"]) {
+    const english = `${base}${path}`;
+    const chinese = `${base}zh/${path}`;
+    const checkHead = async (locale) => {
+      const html = await readFile(resolve(out, locale === "en" ? "" : "zh", path, "index.html"), "utf8");
+      const [live, direct] = await page.evaluate((source) => {
+        const metadata = (doc) => [
+          doc.documentElement.lang, doc.title,
+          ...Array.from(doc.head.querySelectorAll('link[rel="canonical"], link[rel="alternate"]'), el =>
+            [el.getAttribute("href"), el.hreflang, el.type, el.title]),
+          ...Array.from(doc.head.querySelectorAll('meta[name="description"], meta[property^="og:"], meta[name^="twitter:"]'), el =>
+            [el.getAttribute("property") ?? el.name, el.content]),
+          ...Array.from(doc.head.querySelectorAll('script[type="application/ld+json"]'), el => JSON.parse(el.textContent)),
+        ];
+        return [metadata(document), metadata(new DOMParser().parseFromString(source, "text/html"))];
+      }, html);
+      assert.deepEqual(live, direct, `discovery after navigating to ${page.url()} must match static ${locale}`);
+      const views = await page.evaluate(() =>
+        window.dataLayer.filter(row => row[0] === "event" && row[1] === "page_view").length);
+      assert.equal(views, 1, `one view per document after selecting ${locale} on ${page.url()}`);
+    };
+    await page.goto(`${chinese}?source=guide&lang=zh#section`);
+    await page.waitForURL(`${chinese}?source=guide#section`);
+    if (!path) {
+      await page.locator("#loopx-analytics-settings").click();
+      await page.locator('[data-consent="granted"]').click();
+    }
+    await checkHead("zh");
+    await page.getByRole("button", { name: "EN", exact: true }).click();
+    await page.waitForURL(`${english}?source=guide#section`);
+    await checkHead("en");
+    await page.getByRole("button", { name: "中文", exact: true }).click();
+    await page.waitForURL(`${english}?source=guide&lang=zh#section`);
+    await checkHead("zh");
+    await page.goto(`${chinese}?lang=en`);
+    await page.waitForURL(english);
+    await checkHead("en");
+  }
+}
+
 try {
   await cp(resolve(process.argv[2] ?? resolve(root, "dist")), out, { recursive: true });
   assert.equal(inject("").status, 0);
   const initial = await readFile(resolve(out, "index.html"), "utf8");
+  const base = initial.match(/<script\b[^>]*\bsrc="([^"]*)site-assets\/[^"]+"/)?.[1];
+  assert(["/", "/loopx/"].includes(base), "use the bundled site's actual deployment base");
   assert.equal(inject("").status, 0);
   assert.equal(await readFile(resolve(out, "index.html"), "utf8"), initial, "disabled mode leaves HTML unchanged");
   assert.notEqual(inject('invalid"><script>').status, 0, "malformed ID rejected");
@@ -61,7 +109,7 @@ try {
       } catch { await route.fulfill({ status: 404, body: "Not found" }); }
     });
     const page = await context.newPage();
-    await page.goto(`${origin}/loopx/?secret=never-send-this#private-task`);
+    await page.goto(`${origin}${base}?secret=never-send-this#private-task`);
     await page.locator("h1").waitFor();
     if (scenario !== "enabled") {
       assert.equal(tagRequests.length, 0, `${scenario}: no Google request`);
@@ -97,6 +145,10 @@ try {
     await page.evaluate(() => document.querySelector(".hero-download")?.addEventListener("click", (event) => event.preventDefault()));
     await page.locator(".hero-download").click();
     await page.locator(".language-toggle").click();
+    await page.waitForFunction(() => document.documentElement.lang === "zh-CN");
+    assert.equal(await page.locator('link[rel="canonical"]').getAttribute("href"), `${origin}/loopx/zh/`);
+    await page.locator(".language-toggle").click();
+    await page.waitForFunction(() => document.documentElement.lang === "en");
     const rows = await page.evaluate(() => window.dataLayer.map((args) => [...args]));
     assert.equal(rows.filter((r) => r[0] === "event" && r[1] === "page_view").length, 1);
     assert.equal(rows.filter((r) => r[0] === "event" && r[1] === "setup_open").length, 1);
@@ -105,10 +157,16 @@ try {
     assert.equal(rows.filter((r) => r[0] === "event" && r[1] === "github_click").length, 0, "Mac download is not a repository visit");
     assert(!JSON.stringify(rows).includes("never-send-this") && !JSON.stringify(rows).includes("private-task"));
     assert.equal(rows.find((r) => r[0] === "config")[2].allow_google_signals, false);
+    const nextView = page.waitForResponse(response => {
+      if (response.url() !== "https://www.google-analytics.com/g/collect") return false;
+      const [, event, fields] = response.request().postDataJSON();
+      return event === "page_view" && fields.page_location === `${origin}/loopx/docs/`;
+    });
     await page.evaluate(() => {
       document.querySelector('link[rel="canonical"]').href = "https://loopx-project.github.io/loopx/docs/";
     });
-    await page.waitForFunction(() => window.dataLayer.filter((r) => r[0] === "event" && r[1] === "page_view").length === 2);
+    await nextView;
+    assert.equal(await page.evaluate(() => window.dataLayer.filter(r => r[0] === "event" && r[1] === "page_view").length), 2);
     assert.equal(collectionRequests.filter(row => JSON.parse(row)[1] === "page_view").length, 2);
     await page.reload();
     await page.waitForFunction(() => document.cookie.includes("_ga="));
@@ -126,18 +184,21 @@ try {
     // the visitor's settings entry without re-enabling measurement.
     await page.evaluate(() => document.querySelector(".site-footer").replaceChildren());
     await page.locator(".site-footer #loopx-analytics-settings").waitFor();
+    await page.locator(".language-toggle").click();
+    assert.equal(collectionRequests.length, beforeWithdrawal, "switching after withdrawal sends no events");
     if (await access(resolve(out, "docs/index.html")).then(() => true, () => false)) {
       await page.goto(`${origin}/loopx/docs/`);
       await page.locator("#loopx-analytics-settings").waitFor();
       assert.equal(tagRequests.length, 2, "rejection shared with documentation pages");
     }
+    await checkLanguageEditions(page, origin + base);
     await context.close();
   }
   assert.equal(inject("").status, 0);
   assert.equal(await readFile(resolve(out, "index.html"), "utf8"), initial, "disable removes injection");
   await assert.rejects(access(resolve(out, "site-assets/analytics.js")));
   await assert.rejects(access(resolve(out, "site-assets/analytics-consent.css")));
-  console.log("Analytics smoke: pre-choice/rejection isolation, grant, remembered choice, withdrawal/cookie cleanup, footer replacement, deployment off, DNT/GPC and event boundaries passed; Google requests intercepted");
+  console.log("Analytics smoke passed with intercepted requests, locale metadata parity, page view counts, consent, withdrawal, cookie cleanup, footer replacement, disabled mode, DNT and GPC");
 } finally {
   await browser?.close();
   await rm(out, { recursive: true, force: true });

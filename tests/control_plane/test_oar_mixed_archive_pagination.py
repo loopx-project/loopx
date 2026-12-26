@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.hosts.oar_client import OarHostError, OarSessionClient
 
 
@@ -26,8 +26,10 @@ def test_degraded_archive_pages_native_records_with_its_failure_metadata(tmp_pat
             for seq in (1000, 1001):
                 event = {"seq": seq, "sessionId": native, "agentPath": [], "kind": "frame",
                          "body": {"native": {"text": "x" * (8 * 1024 * 1024 - 1024)}, "events": []}}
-                saved.execute("INSERT INTO oar_records VALUES (?, ?, ?, 'frame', ?, 0)",
-                              (key, seq, native, json.dumps(event, separators=(",", ":"))))
+                saved.execute(
+                    "INSERT INTO oar_records (session_key, seq, native_session_id, kind, record_json, recorded_at_ms) "
+                    "VALUES (?, ?, ?, 'frame', ?, 0)",
+                    (key, seq, native, json.dumps(event, separators=(",", ":"))))
         page = client.read_persisted_session(key)
         assert [row["seq"] for row in page["records"]] == [1000]
         assert page["next_after_seq"] == 1000

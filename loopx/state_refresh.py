@@ -129,10 +129,11 @@ from .registry import (
     resolve_state_file as resolve_state_file,
 )
 from .runtime import validate_goal_id_path_segment
-
-DEFAULT_REFRESH_CLASSIFICATION = "state_refreshed"
-GOAL_PROGRESS_SCOPE = "goal"
-PROGRESS_SCOPE_CHOICES = (GOAL_PROGRESS_SCOPE, AGENT_LANE_PROGRESS_SCOPE)
+from .control_plane.work_items.refresh_cli_constants import (
+    DEFAULT_REFRESH_CLASSIFICATION as DEFAULT_REFRESH_CLASSIFICATION,
+    GOAL_PROGRESS_SCOPE as GOAL_PROGRESS_SCOPE,
+    PROGRESS_SCOPE_CHOICES as PROGRESS_SCOPE_CHOICES,
+)
 
 
 def now_local() -> str:
@@ -164,10 +165,13 @@ def _project_staged_replan_successor_planning_source(
     agent_id: str,
     replan_obligation_id: str,
     staged_todo_id: str,
+    staged_spec: object,
     registry_path: Path | None,
     oracle_registry_is_source: bool,
     registry: Mapping[str, object] | None,
 ) -> RefreshPlanningSource:
+    from .control_plane.turn_driver.replan_successor_publication import matches_staged_successor
+
     canonical = planning_source.canonical_snapshot
     raw_todos = canonical.get("todos")
     if not isinstance(raw_todos, list):
@@ -176,9 +180,7 @@ def _project_staged_replan_successor_planning_source(
         index for index, item in enumerate(raw_todos)
         if isinstance(item, Mapping)
         and item.get("todo_id") == staged_todo_id
-        and item.get("status") == "deferred"
-        and item.get("claimed_by") == agent_id
-        and item.get("replan_obligation_id") == replan_obligation_id
+        and matches_staged_successor(item, staged_spec, agent_id=agent_id, replan_obligation_id=replan_obligation_id)
     ]
     if len(matches) != 1:
         return planning_source
@@ -214,6 +216,7 @@ def _project_staged_replan_successor_planning_source(
         planning_source.events,
         dict(fields),
         planning_source.canonical_snapshot,
+        staged_successor_id=staged_todo_id,
     )
 
 
@@ -386,6 +389,7 @@ def refresh_state_run(
     agent_id: str | None = None,
     agent_lane: str | None = None,
     progress_scope: str | None = None,
+    turn_journal_key: str | None = None,
     autonomous_replan_recorded: bool = False,
     repair_delta_kinds: Sequence[str] | None = None,
     agent_vision_packet: Mapping[str, object] | None = None,
@@ -406,7 +410,9 @@ def refresh_state_run(
     task_lease_proof: Mapping[str, object] | None = None,
     allow_same_generation_lease_renewal: bool = False,
     validation_recovery_turn_instance_id: str | None = None,
+    expected_writeback_source: str | None = None,
     staged_replan_successor_todo_id: str | None = None,
+    staged_replan_successor_spec: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Validate, qualify, and persist (or preview) one ``refresh-state`` run."""
     safe_goal_id = validate_goal_id_path_segment(goal_id)
@@ -547,17 +553,28 @@ def refresh_state_run(
         def _load_planning_source(*ps_args: object, **ps_kwargs: object) -> RefreshPlanningSource:
             ps_source = load_refresh_planning_source(*ps_args, **ps_kwargs)
             if staged_replan_successor_todo_id is not None and not dry_run:
+                from .control_plane.turn_driver.replan_successor_publication import staged_successor_todo_id
+
                 assert normalized_replan_obligation_id is not None
-                return _project_staged_replan_successor_planning_source(
+                identity = admission.settlement_identity
+                if (identity is None or identity.goal_id != safe_goal_id or identity.agent_id != normalized_agent_id
+                        or identity.replan_obligation_id != normalized_replan_obligation_id
+                        or staged_successor_todo_id(identity) != staged_replan_successor_todo_id):
+                    raise ValueError("staged successor does not belong to this replan settlement")
+                projected = _project_staged_replan_successor_planning_source(
                     ps_source,
                     goal_id=safe_goal_id,
                     agent_id=normalized_agent_id,
                     replan_obligation_id=normalized_replan_obligation_id,
                     staged_todo_id=staged_replan_successor_todo_id,
+                    staged_spec=staged_replan_successor_spec,
                     registry_path=ps_kwargs.get("registry_path"),
                     oracle_registry_is_source=bool(ps_kwargs.get("oracle_registry_is_source")),
                     registry=ps_kwargs.get("registry") or registry,
                 )
+                if projected.staged_successor_id != staged_replan_successor_todo_id:
+                    raise ValueError("staged successor changed before settlement")
+                return projected
             return ps_source
 
         normalized_next_action = normalize_next_action_text(next_action) if next_action else None
@@ -674,6 +691,13 @@ def refresh_state_run(
             markdown_path=markdown_path, index_path=index_path, dry_run=dry_run,
             autonomous_replan_recorded_requested=bool(autonomous_replan_recorded),
         )
+        # The journal owns the validated Host reply. Store only its locator on
+        # the original work record, never on the spend or as a mutation input.
+        if isinstance(turn_journal_key, str) and (todo_id or bool(record.get("work_lane_obligation_id"))):
+            from .control_plane.turn_driver.journal_store import TURN_KEY_RE
+
+            if TURN_KEY_RE.fullmatch(turn_journal_key):
+                record["turn_journal_key"] = index_record["turn_journal_key"] = turn_journal_key
         if goal_ref is not None:
             for projection in (record, index_record, payload):
                 projection["goal_ref"] = dict(goal_ref)
@@ -761,6 +785,7 @@ def refresh_state_run(
                             locked_goal=current_goal if normalized_next_action else None,
                             allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
                             validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
+                            expected_writeback_source=expected_writeback_source,
                         )
                     )
                 if admission.settlement_readback is not None:

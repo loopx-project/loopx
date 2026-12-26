@@ -1,11 +1,12 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import type { MessageId, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type {
   Session,
   SessionSeq,
@@ -16,14 +17,32 @@ import type {
   TodoUnitCompletionReceipt,
   TodoUnitObsRunner,
 } from '../src/driver.ts'
-import { deriveMessagesPrefixDigest } from '../src/todo-unit-fold.ts'
+import {
+  deriveMessagesPrefixDigest,
+  preflightTodoUnitFoldForObs,
+} from '../src/todo-unit-fold.ts'
 import type { TodoUnitFoldOutcome } from '../src/todo-unit-fold.ts'
+
+let isolatedDshHome: string | undefined
+
+beforeAll(async () => {
+  isolatedDshHome = await mkdtemp(join(tmpdir(), 'dsh-fold-spec-home-'))
+  vi.stubEnv('DSH_HOME', isolatedDshHome)
+})
+
+afterAll(async () => {
+  vi.unstubAllEnvs()
+  if (isolatedDshHome !== undefined) {
+    await rm(isolatedDshHome, { recursive: true, force: true })
+  }
+})
 
 async function createRealSessionHarness(cwd: string) {
   const ctx = new Context()
-  const storeFiber = await ctx.plugin(SessionStore)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   const sessionId = 'session-todo-fold-real' as Agent['id']
-  const session = storeFiber.ctx.sessions.create(sessionId, { meta: { cwd } })
+  const session = await createLiveSession(ctx, { id: sessionId, meta: { cwd } })
   let status: AgentStatus = 'idle'
   const queued: UserMessage[] = []
   const nextStep: UserMessage[] = []
@@ -64,7 +83,6 @@ async function createRealSessionHarness(cwd: string) {
     queued,
     setStatus(next: AgentStatus) { status = next },
     async dispose() {
-      await storeFiber.dispose()
       await ctx.fiber.dispose()
     },
   }
@@ -1699,8 +1717,52 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       expect(runnerSpy).not.toHaveBeenCalled()
       expect(nativeResumeBlocked.operator).toBe('KeepRaw')
       expect(nativeResumeBlocked.fallbackReason).toBe('native_resume_retains_history')
+      expect(nativeResumeBlocked.historyErasureMode).toBe('retain_native_keep_raw')
+      expect(nativeResumeBlocked.hostCapabilities).toEqual([
+        'epoch_reset',
+        'quiet_turn',
+        'managed_thread_resume',
+        'local_file_pointer_read',
+        'session_identity_binding',
+      ])
       expect(nativeResumeBlocked.netSavingsTokens).toBeNull()
       expect(nativeResumeBlocked.amortizedNetSavingsTokens).toBeNull()
+
+      // Single-authority HostCapabilities lookup recognizes codex-app-server's in_tree_span_fold
+      // and codex-cli-hooks's fold_and_prefetch without a plugin-local hardcoded capability table.
+      const appServerPreflight = preflightTodoUnitFoldForObs(harnessOver.session, { enabled: true }, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-app-server-preflight',
+        contextEpoch: 'epoch-513',
+        nowStepIndex: 6,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-app-server', failureFacts: [] },
+        hostId: 'codex-app-server',
+        iterationContext: 'resume',
+        sessionAction: 'resume',
+      })
+      expect(appServerPreflight.ok).toBe(false)
+      if (!appServerPreflight.ok) {
+        expect(appServerPreflight.outcome.historyErasureMode).toBe('in_session_surface_replace')
+        expect(appServerPreflight.outcome.hostCapabilities).toContain('in_tree_span_fold')
+        expect(appServerPreflight.outcome.fallbackReason).not.toBe('native_resume_retains_history')
+      }
+
+      const hooksPreflight = preflightTodoUnitFoldForObs(harnessOver.session, { enabled: true }, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-hooks-preflight',
+        contextEpoch: 'epoch-513',
+        nowStepIndex: 6,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-hooks', failureFacts: [] },
+        hostId: 'codex-cli-hooks',
+        iterationContext: 'resume',
+        sessionAction: 'resume',
+      })
+      expect(hooksPreflight.ok).toBe(false)
+      if (!hooksPreflight.ok) {
+        expect(hooksPreflight.outcome.historyErasureMode).toBe('hook_span_fold')
+        expect(hooksPreflight.outcome.hostCapabilities).toContain('fold_and_prefetch')
+        expect(hooksPreflight.outcome.fallbackReason).not.toBe('native_resume_retains_history')
+      }
     } finally {
       await harnessOver.dispose()
       await rm(cwdOver, { recursive: true, force: true })

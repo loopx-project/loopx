@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEv
 import { createPortal } from 'react-dom';
 import { savePicture, savePictureAsPng } from '../images';
 import { MAX_ZOOM, REST, fitted, panBy, zoomAt, type View } from '../zoom';
-import { IconChevron, IconClose, IconDownload, IconMinus, IconPlus } from './icons';
+import { IconChevron, IconClose, IconDownload, IconMinus, IconPlus, IconQuote } from './icons';
+import type { NoteImage } from '../timeline';
 import { t } from '../i18n';
 
 export interface LightboxImage {
@@ -11,6 +12,8 @@ export interface LightboxImage {
   name?: string;
   /** Compact display caption shown in the gallery header. */
   label?: string;
+  /** How a quote of this picture names it; a picture without one cannot be quoted. */
+  quoteImage?: NoteImage;
 }
 
 interface Props {
@@ -25,6 +28,12 @@ interface Props {
   initialIndex?: number;
   /** Render via portal into document.body (default true); disable only in portal-less unit tests. */
   portal?: boolean;
+  /** The picture on screen as a quote names it. A gallery carries this on each of its pictures. */
+  quoteImage?: NoteImage;
+  /** Quotes the picture on screen into the active composer. */
+  onQuote?: (image: NoteImage) => void;
+  /** Whether a picture is already quoted in the draft. */
+  isQuoted?: (image: NoteImage) => boolean;
   onClose: () => void;
 }
 
@@ -49,7 +58,7 @@ function shortLabel(name?: string, label?: string): string {
  * moves the picture. In gallery mode, Left/Right keys, side arrows, filmstrip thumbnails, and
  * horizontal touch swipes switch between images while keeping zoom and download intact.
  */
-export function Lightbox({ url = '', svg, name, images, initialIndex = 0, portal = true, onClose }: Props) {
+export function Lightbox({ url = '', svg, name, images, initialIndex = 0, quoteImage, onQuote, isQuoted, portal = true, onClose }: Props) {
   const gallery = !svg && images && images.length > 0 ? images : null;
   const clampIndex = useCallback(
     (idx: number) => (gallery ? Math.max(0, Math.min(idx, gallery.length - 1)) : 0),
@@ -68,6 +77,7 @@ export function Lightbox({ url = '', svg, name, images, initialIndex = 0, portal
   const safeIndex = clampIndex(index);
   const hasPrev = isGallery && safeIndex > 0;
   const hasNext = isGallery && gallery !== null && safeIndex < gallery.length - 1;
+  const shownQuote = svg ? undefined : activeImage?.quoteImage ?? quoteImage;
 
   const [view, setView] = useState<View>(REST);
   const [swipeOffset, setSwipeOffset] = useState(0);
@@ -78,6 +88,7 @@ export function Lightbox({ url = '', svg, name, images, initialIndex = 0, portal
   const drawingRef = useRef<HTMLDivElement>(null);
   const natural = useRef({ width: 0, height: 0 });
   const isSvg = activeUrl.startsWith('data:image/svg+xml');
+  const isVector = Boolean(svg) || isSvg;
 
   // The size the picture rests at, worked out from its shape and the room above the bar. Left to
   // the stylesheet, a drawing that names no size would come out small, or taller than the screen.
@@ -87,30 +98,47 @@ export function Lightbox({ url = '', svg, name, images, initialIndex = 0, portal
   const fit = () => {
     const img = imgRef.current;
     const stage = stageRef.current;
-    const vector = drawingRef.current?.querySelector('svg')?.viewBox.baseVal;
-    const size = vector ? { width: vector.width, height: vector.height } : { width: img?.naturalWidth ?? 0, height: img?.naturalHeight ?? 0 };
-    if (!stage || !size.width) return;
+    const svgEl = drawingRef.current?.querySelector('svg');
+    const vb = svgEl?.viewBox?.baseVal;
+    let size = { width: img?.naturalWidth ?? 0, height: img?.naturalHeight ?? 0 };
+    if (svgEl) {
+      if (vb && vb.width > 0 && vb.height > 0) size = { width: vb.width, height: vb.height };
+      else {
+        const rect = svgEl.getBoundingClientRect?.();
+        size = { width: rect?.width ?? 0, height: rect?.height ?? 0 };
+      }
+    }
+    if (!stage || stage.clientWidth <= 0 || stage.clientHeight <= 0 || size.width <= 0 || size.height <= 0) return;
     natural.current = size;
-    setRest(fitted(size, { width: stage.clientWidth, height: stage.clientHeight }, isSvg));
+    const next = fitted(size, { width: stage.clientWidth, height: stage.clientHeight }, isVector);
+    if (next.width > 0 && next.height > 0) setRest(next);
   };
   const fitRef = useRef(fit);
   fitRef.current = fit;
 
-  // Reset zoom and refit whenever switching gallery slides.
-  useEffect(() => {
+  // Reset zoom and refit together before paint; a post-paint effect clearing `rest` would
+  // overwrite the inline SVG measurement and leave `.lightbox-vector` permanently hidden.
+  useLayoutEffect(() => {
     setView(REST);
     setSwipeOffset(0);
     setRest(null);
-  }, [safeIndex, activeUrl]);
-
-  useLayoutEffect(() => { fitRef.current(); }, [svg, activeUrl]);
+    fitRef.current();
+  }, [svg, safeIndex, activeUrl]);
   useEffect(() => {
     const onResize = () => {
       fitRef.current();
       setView(REST);
     };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    const stage = stageRef.current;
+    const observer = stage && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => fitRef.current())
+      : null;
+    observer?.observe(stage!);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
   }, []);
 
   const goPrev = useCallback(() => {
@@ -419,6 +447,24 @@ export function Lightbox({ url = '', svg, name, images, initialIndex = 0, portal
           <button type="button" aria-label={t('common.download')} title={t('common.download')} onClick={save(savePicture)}>
             <IconDownload size={17} />
           </button>
+        )}
+        {onQuote && shownQuote && (
+          <>
+            <span className="lightbox-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className={`lightbox-quote${isQuoted?.(shownQuote) ? ' quoted' : ''}`}
+              aria-label={t(isQuoted?.(shownQuote) ? 'lightbox.quoted' : 'view.quoteImage')}
+              title={t(isQuoted?.(shownQuote) ? 'lightbox.quoted' : 'view.quoteImage')}
+              onClick={() => {
+                onQuote(shownQuote);
+                onClose();
+              }}
+            >
+              <IconQuote size={15} />
+              <span>{t(isQuoted?.(shownQuote) ? 'lightbox.quoted' : 'lightbox.quote')}</span>
+            </button>
+          </>
         )}
         </>}
       </div>

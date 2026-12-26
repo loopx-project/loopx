@@ -5,7 +5,7 @@ legal discharge outcomes; the canonical acceptance owner still guards execution.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import json
 from typing import cast
@@ -14,6 +14,9 @@ from ...agents.agent_scope import agent_scope_item_claimed_by_agent_or_unclaimed
 from ...agents.profile import agent_profile_requires_vision
 from ...effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, effect_runtime_result
 from ...todos.contract import normalize_todo_replan_obligation_id
+from ...todos.todo_semantics import advancement_snapshot_digest
+from ...work_items.autonomous_replan_obligation import build_autonomous_replan_obligation_payload
+from ...work_items.autonomous_replan_policy import AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION
 from ..acceptance_readback import configured_checks
 from ..goal_vision_read_model import (
     GOAL_ACCEPTANCE_HOLD_TRIGGERS as GOAL_ACCEPTANCE_HOLD_TRIGGERS,
@@ -31,6 +34,153 @@ def _as_mapping(value: object) -> PayloadView:
 
 def _as_list(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
+
+
+def incoming_delegation_gap(
+    status: PayloadView, *, agent_id: str | None, items: Sequence[PayloadView] | None, runnable: int,
+) -> Payload | None:
+    """Project the scoped hook's witness only when ordinary work cannot advance."""
+    request = _as_mapping(status.get("delegation_planning_request"))
+    if not agent_id or request.get("agent_id") != agent_id:
+        return None
+    request_id, revision = request.get("request_id"), request.get("request_revision")
+    if not isinstance(request_id, str) or not request_id or type(revision) is not int or revision <= 0:
+        return None
+    if runnable:
+        held = request.get("held_advancement_digest")
+        if not held or held != advancement_snapshot_digest(items, agent_id):
+            return None
+    return {
+        "kind": "unlinked_incoming_delegation", "agent_id": agent_id,
+        "frontier_revision": f"{request_id}:{revision}",
+        "replan_trigger_summary": "An incoming delegation needs a decision or a link to work.",
+        "resolution_hint": "Read the original delegation, roadmap and Agent responsibilities. "
+            "Assess authority, disposition the request or link existing or new work, "
+            "then verify ordinary selection. Preserve existing dependency waits.",
+    }
+
+
+def executor_handoff_replan_obligation(status: PayloadView, *, agent_id: str | None) -> Payload | None:
+    """Build the post-handoff three-pillar replan obligation when an executor cutover is unacknowledged."""
+    request = _as_mapping(status.get("executor_handoff_replan_request"))
+    revision = request.get("frontier_revision")
+    if (
+        not agent_id
+        or request.get("agent_id") != agent_id
+        or not isinstance(revision, str)
+        or len(revision) != 64
+        or any(ch not in "0123456789abcdef" for ch in revision)
+    ):
+        return None
+    return build_autonomous_replan_obligation_payload(
+        schema_version="autonomous_replan_obligation_v0",
+        stall_threshold=1,
+        trigger_count=1,
+        triggers=[
+            {
+                "kind": "executor_handoff_replan_required",
+                "section": "executor_handoff",
+                "agent_id": agent_id,
+                "frontier_revision": revision,
+                "text": (
+                    "agent cut over to a new executor and requires post-handoff "
+                    "context review, LoopX state verification, and task replanning"
+                ),
+            }
+        ],
+        guidance_actions=[
+            "read_prior_session_context",
+            "verify_inherited_loopx_state",
+            "reconcile_todos_and_vision",
+        ],
+        todo_actions=[],
+        stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+        agent_id=agent_id,
+        recommended_action=(
+            "complete the three-pillar post-handoff replan before ordinary edits: "
+            "(1) read prior Turn receipts/session context, Manager Inbox receipts, and worktree git status/log; "
+            "(2) verify inherited LoopX goal/agent identity, canonical Todos, authority sources, and cadence; "
+            "(3) reconcile stalled or unfinished Todos and record an evidence-linked Vision/replan writeback "
+            "or runnable successor"
+        ),
+    )
+
+
+def held_frontier_bypass_replan_obligation(
+    status: PayloadView, *, agent_id: str | None, items: Sequence[PayloadView] | None,
+) -> Payload | None:
+    """Build one bounded Frontier Bypass Replan obligation when all open agent tasks are retained in wait/user_action_required with no global user_gate."""
+    request = _as_mapping(status.get("held_frontier_bypass_request"))
+    revision = request.get("frontier_revision")
+    if (
+        not agent_id
+        or request.get("agent_id") != agent_id
+        or not isinstance(revision, str)
+        or len(revision) != 64
+        or any(ch not in "0123456789abcdef" for ch in revision)
+        or revision != advancement_snapshot_digest(items, agent_id)
+    ):
+        return None
+    return build_autonomous_replan_obligation_payload(
+        schema_version="autonomous_replan_obligation_v0",
+        stall_threshold=1,
+        trigger_count=1,
+        triggers=[
+            {
+                "kind": "held_frontier_bypass",
+                "section": "held_frontier_bypass",
+                "agent_id": agent_id,
+                "frontier_revision": revision,
+                "text": (
+                    "all open agent advancement tasks are retained in local wait/user_action_required "
+                    "with no global user_gate; split waiting work from orthogonal progress or record evidenced exhaustion"
+                ),
+            }
+        ],
+        guidance_actions=[
+            "split_held_todo_into_waiting_and_orthogonal_tasks",
+            "precompute_decision_evidence_when_safe",
+            "record_evidenced_exhaustion_only_if_100pct_owner_blocked",
+        ],
+        todo_actions=[],
+        stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+        agent_id=agent_id,
+        recommended_action=(
+            "All currently open agent tasks are locally retained in wait/user_action_required while Core confirms "
+            "no global user_gate. Audit Goal outcome_requirements and either: "
+            "(1) split any coarse waiting Todo into a resume_when/waiting item plus independent orthogonal open advancement_task(s); "
+            "(2) pre-compute minimal comparison evidence/prototypes for pending design choices; or "
+            "(3) record an evidence-linked Vision path outcome only if 100% of remaining Goal outcomes strictly require owner input."
+        ),
+    )
+
+
+def resolve_active_unblocked_replan_fallback(
+    status: PayloadView,
+    *,
+    goal_status: str | None,
+    agent_id: str | None,
+    items: Sequence[PayloadView] | None,
+    user_open_count: int,
+    blocking_user_open_count: int,
+    blocking_handoff_gate_count: int,
+    bypass_satisfied: Callable[[Payload], bool],
+) -> Payload | None:
+    """Resolve post-handoff or held-frontier-bypass replan when the Goal is active and unblocked."""
+    if goal_status != "active" or not agent_id or blocking_user_open_count or blocking_handoff_gate_count:
+        return None
+    handoff = executor_handoff_replan_obligation(status, agent_id=agent_id)
+    if handoff is not None:
+        return handoff
+    # Only emit held_frontier_bypass when non-blocking user_action items are open
+    # alongside zero global user_gates (preventing split-brain deadlock while
+    # preserving quiet waits for direct user_action_required questions with 0 User Todos).
+    if user_open_count <= 0:
+        return None
+    bypass = held_frontier_bypass_replan_obligation(status, agent_id=agent_id, items=items)
+    if bypass is not None and not bypass_satisfied(bypass):
+        return bypass
+    return None
 
 
 def acceptance_gaps_from_agent_profile_requirement(

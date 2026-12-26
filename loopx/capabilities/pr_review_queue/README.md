@@ -78,14 +78,14 @@ The scheduling policy reads back the effective union. `owner_authored` is derive
 queue membership; the legacy `authenticated_developer_owned` lane id is retained.
 `author_owned` still means the author is the actual signed-in reviewer, including
 GitHub's formal self-review restriction.
-Forward visits non-owners first; reverse inverts that same whole actionable queue.
+Forward visits non-owners first; reverse inverts each repository’s reviews and readiness checks separately.
 
 默认仅当前登录的审阅账号计入 owner。可在能力中心的设备默认值或单个 Goal 中填写
 额外所有者账号，也可重复使用上面的 CLI 参数；配置一次即可，无须每轮传参。
 Goal 未配置时沿用设备列表，空列表恢复仅登录账号，清除全部 Goal 配置恢复设备继承。
 账号匹配忽略大小写并去重；排序回读显示实际账号集合。owner 分组不改变 GitHub
 身份、自审限制或审阅/合并权限，也不从仓库命名空间推断成员。降级前从 Goal 与
-设备配置移除 `owner_logins`。正向先审非 owner，反向将同一完整可执行队列倒序。
+设备配置移除 `owner_logins`。正向先审非 owner，反向在每个仓库内分别倒排实审和就绪检查。
 
 The capability also owns the review-depth contract. The shared
 `agent_response_contract.review_execution_contract` defines required evidence,
@@ -143,11 +143,27 @@ owner、默认范围及失败恢复，再决定当前 PR 交付边界。必须�
 和本阶段结果，允许可独立验证的前置阶段，不要求补完全部父级 roadmap。
 两个公开字段归一化后须有可见文字；空链接或格式符号不能代替说明，正常格式文字仍可通过。
 
+Policy revision 28 adds `mechanisms[].effect_check` for applicable architecture
+assessments. Record one material `comparison` per mechanism, concise `evidence`
+from the existing walkthrough or validation matrix, and a `verdict` of `aligned`,
+`violated` or `not_yet_proven`. Only `aligned` permits approval. For examples see
+[projection sinks](../../../docs/product/core-control-plane/state-machine.md#checking-the-boundary-between-a-view-and-an-action).
+Recheck older results against the live contract. A local-only assessment may
+still use `not_applicable` with its inspected reason and no mechanisms.
+
+策略第 28 版要求逐项对照承诺与实际效果。按改动选择关键场景，例如固定权限和
+源状态比较打开页面前后的派工结果，核对暂停或暂缓的真实回执，或检查重启后
+自动刷新仍遵守授权和预算。复用已有验证证据。已发现偏差、关键事实未证实或
+遗漏对照时不能批准。旧结果按当前规则复核。纯局部改动仍可说明检查范围和
+不适用理由，此时不列机制。
+
 The checker validates typed declarations, verdict consistency and publication;
 it cannot discover architectural insight or prove the review's truth. Paired
 architecture probes in `test_pr_review_behavior.py` exercise a coupled bundle,
 separate base/optional strategy, a legitimate opt-in, duplicate authority and
-distinct observer/required phases. They require explicit live qualification;
+distinct observer/required phases. Paired view, decision and refresh examples
+also distinguish valid host guards from changes to shared authority or user
+intent. These probes require explicit live qualification;
 offline consistency tests and skipped probes do not establish model improvement
 or justify a target rejection rate.
 
@@ -277,7 +293,7 @@ workflow or the merge-focused `loopx-pr-merge` skill.
 
 | Command | CLI reference | Intent |
 | --- | --- | --- |
-| `/loopx-pr-review` | `loopx pr-review [--repo owner/repo] [--target-exact-head NUMBER@HEAD_OID] [--state open\|merged\|all] [--review-order forward\|reverse] [--since ISO] [--fresh-audit-exact-head NUMBER@HEAD_OID]` | Review a small explicit batch with repeatable `--target-exact-head`, or list a lifecycle queue when no target is supplied. Both paths provide concrete main-regression analysis and the five-block review contract. Forward visits other authors first; reverse inverts the entire actionable queue. Saved Agent settings apply automatically. `--fresh-audit-exact-head` separately forces new evidence for an unchanged concluded head. |
+| `/loopx-pr-review` | `loopx pr-review [--repo owner/repo] [--target-exact-head NUMBER@HEAD_OID] [--state open\|merged\|all] [--review-order forward\|reverse] [--since ISO] [--fresh-audit-exact-head NUMBER@HEAD_OID]` | Review a small explicit batch with repeatable `--target-exact-head`, or list a lifecycle queue when no target is supplied. Both paths provide concrete main-regression analysis and the five-block review contract. Forward visits other authors first; reverse inverts each repository’s reviews and readiness checks separately. Saved Agent settings apply automatically. `--fresh-audit-exact-head` separately forces new evidence for an unchanged concluded head. |
 | pre-merge readback | `loopx pr-review [--goal-id GOAL] --repo owner/repo --check-merge-readiness NUMBER@HEAD_OID` | Immediately before merge, fail closed unless the remote PR is still open at the reviewed head, its standalone conclusion approves that head, all checks are successful or skipped, review-thread pagination is complete with no unresolved thread, and merge state is compatible. Standalone checks require no Goal and write no Goal state. Add `--goal-id GOAL` for existing Goal-managed work to retain its CI policy and record a compact public-safe observation; this read grants no merge authority. |
 
 The slash command must run the CLI first. Agentloop must not reconstruct the
@@ -308,8 +324,27 @@ loopx --format json pr-review --repo owner/repo \
 ```
 
 The option is repeatable. A remote head mismatch fails closed. Use
-`--fresh-audit-exact-head` in addition only when an unchanged target already has
-a valid conclusion and the user explicitly requests new evidence.
+`--fresh-audit-exact-head` to explicitly request new evidence for a concluded
+or independently reviewed head.
+Open, non-draft PRs with merge conflicts follow the ordinary review and re-review queue. Merge readiness reports the conflict until it is resolved.
+
+有合并冲突的开放非草稿 PR 照常进入评审与复审。合并就绪检查会持续报告冲突，直至冲突解决。
+
+An actionable review plan can suggest a starting reasoning effort. Small, complete
+prose-only diffs under `docs/` can suggest `medium`. A high regression-risk estimate
+can suggest `xhigh`. An absent suggestion leaves the host's choice in effect.
+Inspect the exact diff for changes to policy, behavior and callers before applying
+the advice. All required review evidence and independent acceptance still apply.
+
+For a live, actionable single-commit PR rebased directly onto its target tip,
+the queue can include a `rebase_boundary_check` in its exact-head review plan.
+It links an earlier independent approval and records the Git tree IDs of both
+the bases and the resulting revisions. Both pairs must match in the local
+repository. Changes to upstream dependencies, the effective diff, or the final
+tree fall back to ordinary review, as do incomplete review history and missing
+local objects. The reviewer checks the current target, intent, threads,
+commit-sensitive behavior and environment before reusing specific evidence.
+The new head still needs its own independent verdict and validation.
 
 The live source scan keeps the list query lightweight and enriches each PR's
 nested commits, reviews, and checks with a bounded pool of concurrent
@@ -470,8 +505,10 @@ next action; they never carry review bodies.
 1. Forward visits other-author feedback and aged backlog first, then remaining
    other-author work, then the authenticated reviewer's own actionable heads.
    Ties use review-ready time, creation time, then PR number ascending.
-2. Reverse inverts that **complete actionable forward queue**, including author
-   tiers, timestamps and PR-number ties, **before** applying the batch limit.
+2. Schedule reviews across repositories before merge-readiness checks, then
+   apply the batch limit. Both groups follow configured repository priority.
+   Reverse inverts author tiers, timestamps and PR-number ties within each
+   repository in each group. Readiness remains actionable in the backlog.
 3. Concluded, draft, merged and closed inventory retains its forward order and
    stays non-executable. Exact-head acknowledgments retain their meaning.
 
@@ -781,7 +818,9 @@ conclusion, including missing state derivation, producer/trigger or completeness
 proof in `state_model_assessment`. The same existing gate applies; there is no
 second semantic classifier. Similar-looking code with distinct invariants or
 compatibility needs may legitimately remain separate. Ordinary docs retain their existing
-review path; smoke-only changes retain `durable_smoke_value` coverage review.
+review path; both smoke/example-only PRs and mixed production/policy PRs touching tests
+execute `durable_smoke_value` coverage, reuse, and batch holding-cost review (with
+`repeat_offender_escalation` scoped only to `smoke_or_example_only` batch farming).
 This is a reviewer-executed contract projected by the packet, not an automatic
 repository search or a semantic validator of published prose. Tests establish
 packet applicability and verdict policy, not guaranteed model compliance.
@@ -921,13 +960,13 @@ validation and merge-readiness gates remain. An explicit authorized
 coverage. No reviewer-name whitelist, new configuration or automatic write is
 introduced.
 
-When a Goal-managed reviewer has a runtime-reported model family, a complete
-open-head history needs a qualified approval from that family to skip a full
-review. An approval with missing or unrecognized model attribution leaves the
-head in the full-review queue. A review requesting changes retains its blocking
-opinion and cannot establish approval coverage. For a shared author account, a
-runtime-reported family declaration on the exact-head approval fallback can
-deduplicate model work. Drafts and completed PRs keep their lifecycle behavior.
+With a runtime-reported reviewer family and complete history, a qualified
+same-family approval covers approval work. A selected, qualified same-family
+request for changes also avoids a duplicate review of that head. It remains
+blocking and grants no approval. A new objection from a different family,
+unknown attribution or a changed head still requires review. Shared author
+accounts require a runtime-reported declaration on the qualified fallback.
+An explicit fresh audit can still request new evidence.
 
 默认队列也跳过已有独立评审覆盖的重复全文审查：完整分页的 GitHub 记录证明，
 当前提交已由非作者、非机器人且身份为 OWNER、MEMBER、COLLABORATOR 或
@@ -943,10 +982,10 @@ inventory，但不生成可执行计划或证据命令。第三方无需使用�
 和 merge-readiness 门保留。明确要求重新取证时，沿原精确头 fresh-audit 入口执行。
 不新增人名白名单、配置或自动外部写入。
 
-Goal 评审端有宿主报告的模型家族时，完整历史必须证明当前开放提交已有同家族的
-合格批准，才会跳过全文评审。缺少或无法识别模型声明的批准不会跳过评审，求改仍
-保留其阻塞意见。共用作者账号的批准评审可凭宿主报告的模型声明去重，GitHub
-独立评审和合并权限仍由原规则判定。
+宿主报告当前模型家族且历史完整时，同家族的合格批准满足批准覆盖。当前生效的
+同家族合格求改也可跳过重复实审，求改仍阻止合并，不算批准。异模型新增异议、
+来源不明或换头仍须评审。共用作者账号须有宿主报告的模型声明。显式复审仍可
+重新取证。先按仓库优先级选实审，再排就绪检查，两组分别按配置方向排序。
 
 After a published exact-head `APPROVE` is read back, the capability-owned
 `review_execution_contract.approval_closeout` requires effective-review
@@ -1012,15 +1051,31 @@ qualification.
 Live queue details request `headRefOid` and `baseRefOid` together with the
 computed merge fields, matching the versioned readiness read. An unversioned
 GitHub detail request can return `UNKNOWN` despite a known exact-head merge
-state, repeatedly reopening an unchanged observation. Head/base drift between
-the list and detail reads makes the source incomplete; rerun discovery before
-selecting work. A genuinely unknown state still requires fresh qualification,
-and the immediately-before-merge gate remains mandatory.
+state, repeatedly reopening an unchanged observation. When an open non-draft PR
+still returns `UNKNOWN` for `mergeStateStatus` or `mergeable`, the detail reader
+performs at most one bounded version-checked confirmation re-read; head/base
+drift between the list and detail reads makes the source incomplete, so rerun
+discovery before selecting work. If `merge_state` or `mergeability` remains
+transiently `UNKNOWN` while every other material input (head, base, review
+decision/conclusion, checks, review threads, CI policy, visual evidence, review
+profile, and any known merge field) matches a verified prior readiness
+observation, queue scheduling marks `transient_unknown_deferred` with
+`merge_readiness_confirmed=false` so the unchanged PR does not repeatedly claim
+forward review slots. Any real change (conflict, dirty state, base advance,
+check/thread change, or unobserved head) immediately re-enters qualification,
+and the explicit `--check-merge-readiness` gate continues to fail closed on
+`UNKNOWN`—never using a prior observation to declare mergeability.
 
 完整队列的详情请求同时读取 head/base OID 和合并状态；缺少版本的 GitHub
-详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。列表与详情之间的
-版本漂移会使来源不完整，须重新发现后再选择工作。真实未知状态仍需核验，
-合并前的精确版本检查和独立授权要求保持。
+详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。若开放中的非草稿 PR
+仍返回 `UNKNOWN` 的 `mergeStateStatus` 或 `mergeable`，详情读取器会执行至多一次
+带版本校验的有界确认重读；列表与详情之间的版本漂移会使来源不完整，须重新发现后
+再选择工作。若 `merge_state` 或 `mergeability` 仍为暂态 `UNKNOWN`，而其余全部
+实质输入与已核验的先前就绪观测一致，则队列调度标记 `transient_unknown_deferred`
+并显式置 `merge_readiness_confirmed=false`，暂缓重复占坑；任何真实变化（冲突、
+`DIRTY`、基线推进、检查/线程变化或无历史观测）都会立即重新触发核验，且合并前
+的显式 `--check-merge-readiness` 门禁对 `UNKNOWN` 保持 fail-closed，绝不以旧观测
+宣告可合并。
 
 GitHub 检查汇总只有数字矩阵作业显示名时，旧取消占位和失败分片继续参与合并门禁。
 在精确提交上取得完整的 GitHub 检查套件证据后，同一工作流和事件的成功替代套件可以
@@ -1421,7 +1476,7 @@ A first implementation is acceptable when:
 - live packets expose and recheck `headRefOid` so a review verdict is bound to
   the remote revision actually inspected;
 - autonomous packets honor `request.review_order` and saved Agent overrides;
-  reverse inverts the complete actionable queue before limiting, while inactive
+  reverse applies to each group within a repository before limiting, while inactive
   inventory and handled/projected exact-head acknowledgments stay non-executable;
 - `scheduling_policy` is preserved as packet authority; Todo/monitor prose and
   one-off author filters cannot replace it;
@@ -1437,6 +1492,58 @@ A first implementation is acceptable when:
 - live GitHub reads and fixture-based smokes share the same schema;
 - no raw logs, private payloads, credentials, local paths, or private source
   bodies are recorded.
+
+## Opt-in slow-lane anti-entropy checklist / 可选慢车道反熵增审查清单
+
+Anti-entropy semantic review guidance is explicit opt-in and off by default.
+Without `--anti-entropy-review`, `classifyPrReviewRiskLane` output and the
+packet are unchanged for both `fast_lane` and `slow_lane`: no checklist field,
+request marker, or risk note is attached.
+
+Enable persistently on one machine via `machine-config` (`pull_request_review.anti_entropy_review: true`),
+per Goal via `configure-goal --pr-review-anti-entropy-review`, or per invocation via
+`--anti-entropy-review` / `--no-anti-entropy-review` (CLI flag > Goal override > machine default > off).
+An omitted Goal toggle continues to inherit the live machine `anti_entropy_review` setting even when the
+Goal overrides `wait_for_ci`, `review_order`, or `agent_orders`. You can also pass `anti_entropy_review=True`
+to `build_pr_review_packet` / `anti_entropy_review: true` to `capabilities.pr_review.risk_lane.classify`:
+
+```bash
+# OFF (baseline): unchanged packet
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json
+# ON (one-shot): slow_lane rows get the 4-item checklist
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --anti-entropy-review
+# ON (persistent machine default via preview + apply; unconfigured machines remain off)
+loopx --format json machine-config preview --namespace pull_request_review --config-json pull-request-review.json
+loopx --format json machine-config apply --namespace pull_request_review --config-json pull-request-review.json --expected-plan-revision <plan_revision> --execute
+# OFF (one-shot override when machine/Goal default is true)
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --no-anti-entropy-review
+```
+
+When enabled, only `slow_lane` rows receive
+`pull_requests[].risk_lane.anti_entropy_review_checklist` with four advisory
+items, a `[Slow-Lane Anti-Entropy Review]` intro risk note requiring a
+per-item PASS/FINDING verification section against repository owners outside
+the diff, and matching `risk_notes` entries prefixed
+`[Slow-Lane Anti-Entropy:<id>]`:
+
+- `cross_stack_duplicate_implementation` — search other language stacks and
+  shared packages for an existing owner; report a parallel implementation
+  without an owner-backed convergence reason
+- `single_authority_source` — search for mirrored or derived state, policy,
+  schema, constants, or protocol definitions and cite both locations
+- `delete_first` — inspect the full diff for the superseded implementation or
+  leftover compatibility shim; list deleted symbols or report a finding
+- `temporary_directory_ttl` — search for temp/cache directories, temp-file
+  helpers, lock directories, and persisted local state; verify owner, cleanup
+  path, and bounded TTL
+
+`fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
+The checklist never changes lane thresholds or routing and adds no blocking
+gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
+the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
+requires the exact four distinct canonical ids, exact `id`/`label`/`instruction`
+fields, and non-empty strings before `loopx/pr_review.py` maps items into
+`risk_notes`.
 
 ## Configure CI waiting / 配置是否等待 CI
 

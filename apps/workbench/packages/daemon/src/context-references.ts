@@ -7,6 +7,23 @@ import { ContextHistory, integer, shellArgument, type HistorySnapshot } from './
 import type { ChainSegment } from './handover.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
+import type { LoopxBinding } from './adapters/loopx/binding.js';
+import type { GoalContextRetrievalHints } from './adapters/loopx/context.js';
+import { queryScopedStewardChildren } from './steward-dispatch.js';
+import {
+  DisabledSessionRetrievalProvider,
+  isWorkerSessionRetrievalEnabled,
+  opaqueSessionRef,
+  parseSessionRetrievalInput,
+  resolveScopedSessionTargets,
+  resolveWorkerSessionRetrievalPromptMode,
+  WorkbenchSessionRetrievalProvider,
+  WorkerSessionRetrieval,
+  WORKER_SESSION_SCOPE_SCHEMA,
+  type SessionRetrievalPromptMode,
+  type WorkerSessionBindingTarget,
+  type WorkerSessionRetrievalResponse,
+} from './worker-session-retrieval.js';
 
 export interface ContextReference {
   id: string;
@@ -35,10 +52,24 @@ export function referenceDisplay(text: string, references: ContextReference[]): 
   return references.length ? `<loopx-context kind="references">\n${JSON.stringify(references)}\n</loopx-context>\n\n${body}`.trim() : body;
 }
 
+const FAILED_EVENT_SQL = `(
+  e.type = 'turn.error'
+  OR (
+    e.type = 'tool.end'
+    AND (
+      json_extract(e.data, '$.status') IN ('error', 'failed')
+      OR (json_type(e.data, '$.exitCode') IN ('integer', 'real') AND json_extract(e.data, '$.exitCode') != 0)
+      OR (json_type(e.data, '$.exit_code') IN ('integer', 'real') AND json_extract(e.data, '$.exit_code') != 0)
+    )
+  )
+)`;
+
 /** Browser attachment metadata and read grants are deliberately separate from prompt text. */
 export class ContextReferences {
   readonly history: ContextHistory;
   readonly machineId: string;
+  private readonly disabledSessionRetrieval = new WorkerSessionRetrieval(new DisabledSessionRetrievalProvider());
+  private sessionRetrieval: WorkerSessionRetrieval | null = null;
   constructor(private store: Store, private manager: ThreadManager) {
     const saved = store.hubSetting<unknown>('contextMachineId', null);
     this.machineId = typeof saved === 'string' && saved ? saved : randomUUID();
@@ -215,10 +246,267 @@ export class ContextReferences {
     }) } : {}) };
   }
 
+  isSessionRetrievalEnabled(): boolean {
+    return isWorkerSessionRetrievalEnabled(this.store);
+  }
+
+  sessionRetrievalPromptMode(): SessionRetrievalPromptMode {
+    return resolveWorkerSessionRetrievalPromptMode(this.store);
+  }
+
+  /**
+   * Deterministic zero-model situation detector for `T_gated` prompt admission.
+   * Routine turns with no handoff/peer/failed-worker/repeated-failure signal emit zero prompt lines.
+   */
+  gatedRetrievalHints(owner: string, binding: LoopxBinding): GoalContextRetrievalHints {
+    if (!this.isSessionRetrievalEnabled()) return {};
+    const peerEligible = Boolean(
+      binding.goalInstanceId && !binding.goalMissing && (binding.basis === 'workbench' || binding.basis === 'core'),
+    );
+    let peers = false;
+    let hasOtherThreadRef = false;
+    for (const refId of this.ids(owner)) {
+      let reference: ContextReference;
+      try {
+        reference = this.get(refId);
+        if (reference.kind !== 'thread' || !reference.sourceId || reference.sourceId === owner) continue;
+        this.check(reference);
+      } catch {
+        continue;
+      }
+      const sourceThread = this.store.getThread(reference.sourceId);
+      if (!sourceThread) continue;
+      if (sourceThread.archivedAt) {
+        hasOtherThreadRef = true;
+        continue;
+      }
+      const peer = peerEligible ? this.manager.loopx?.binding(reference.sourceId) : null;
+      if (
+        peerEligible &&
+        peer &&
+        !peer.goalMissing &&
+        peer.goalId === binding.goalId &&
+        peer.goalInstanceId === binding.goalInstanceId &&
+        (peer.basis === 'workbench' || peer.basis === 'core')
+      ) {
+        peers = true;
+      } else {
+        hasOtherThreadRef = true;
+      }
+    }
+
+    const scopedTaskIds = [
+      ...queryScopedStewardChildren(this.store.db, {
+        goalId: binding.goalId,
+        parentThreadId: owner,
+        goalInstanceId: binding.goalInstanceId ?? null,
+      }).taskIds,
+    ];
+
+    let workers = false;
+    if (scopedTaskIds.length > 0) {
+      const placeholders = scopedTaskIds.map(() => '?').join(', ');
+      workers = Boolean(
+        this.store.db
+          .prepare(
+            `SELECT 1 FROM steward_tasks st
+             WHERE st.id IN (${placeholders})
+               AND st.thread_id IS NOT NULL AND st.thread_id != ?
+               AND (
+                 st.status IN ('failed', 'cancelled', 'user_intervened')
+                 OR (st.error_message IS NOT NULL AND TRIM(st.error_message) != '')
+                 OR EXISTS (
+                   SELECT 1 FROM events e
+                   WHERE e.thread_id = st.thread_id
+                     AND (
+                       (st.last_turn_id IS NOT NULL AND e.turn_id = st.last_turn_id)
+                       OR (st.last_turn_id IS NULL AND e.ts >= COALESCE(st.started_at, st.created_at))
+                     )
+                     AND ${FAILED_EVENT_SQL}
+                 )
+               )
+             LIMIT 1`,
+          )
+          .get(...scopedTaskIds, owner),
+      );
+    }
+
+    let handover =
+      hasOtherThreadRef ||
+      this.manager.handoverChain({ id: owner }).some((seg) => seg.id !== owner) ||
+      [...this.manager.forkFamilyIds(owner)].some((id) => id !== owner);
+    if (!handover && !peers) {
+      const repeatedFailures = this.store.db
+        .prepare(
+          `WITH recent_turns AS (
+             SELECT turn_id
+             FROM events
+             WHERE thread_id = ? AND turn_id IS NOT NULL
+             GROUP BY turn_id
+             ORDER BY MAX(seq) DESC
+             LIMIT 4
+           )
+           SELECT COUNT(DISTINCT e.turn_id) AS failed_turns
+           FROM events e
+           JOIN recent_turns rt ON rt.turn_id = e.turn_id
+           WHERE e.thread_id = ?
+             AND ${FAILED_EVENT_SQL}`,
+        )
+        .get(owner, owner) as { failed_turns?: number } | undefined;
+      handover = (repeatedFailures?.failed_turns ?? 0) >= 2;
+    }
+
+    return {
+      ...(workers ? { workers: true } : {}),
+      ...(peers ? { peers: true } : {}),
+      ...(handover ? { handover: true } : {}),
+    };
+  }
+
+  private getSessionRetrieval(): WorkerSessionRetrieval {
+    if (!this.isSessionRetrievalEnabled()) {
+      return this.disabledSessionRetrieval;
+    }
+    if (!this.sessionRetrieval) {
+      this.sessionRetrieval = new WorkerSessionRetrieval(new WorkbenchSessionRetrievalProvider(this.store));
+    }
+    return this.sessionRetrieval;
+  }
+
+  /**
+   * High-frequency Agent Handoff / identity-transition session retrieval over existing
+   * read-only handover chain, granted thread references, and fork-family bounds.
+   * Strictly honors each segment's `upperSeq` ceiling (`maxSeq`) so recipients never see
+   * events appended to an ancestor after the handoff boundary.
+   */
+  retrieveSession(owner: string, input: Record<string, unknown>, peerGoal?: string): WorkerSessionRetrievalResponse {
+    const parsed = parseSessionRetrievalInput(input);
+    const caller = peerGoal ? this.manager.loopx?.binding(owner) : null;
+    const peerAllowed = caller && caller.goalId === peerGoal && caller.goalInstanceId &&
+      !caller.goalMissing && (caller.basis === 'workbench' || caller.basis === 'core');
+    if (peerGoal && !peerAllowed) parsed.scopeRejectedReason = 'cross_scope_mismatch';
+    const chain = peerGoal ? [] : this.manager.handoverChain({ id: owner });
+
+    const targetMap = new Map<string, WorkerSessionBindingTarget>();
+    const mergeSegmentTarget = (
+      seg: ChainSegment,
+      role: string,
+      maxSeq: number | undefined,
+    ) => {
+      const existing = targetMap.get(seg.id);
+      if (existing) {
+        if (existing.maxSeq !== undefined) {
+          existing.maxSeq = maxSeq === undefined ? undefined : Math.max(existing.maxSeq, maxSeq);
+        }
+        return;
+      }
+      const th = this.store.getThread(seg.id);
+      targetMap.set(seg.id, {
+        targetAgentId: seg.id,
+        targetName: th?.title || seg.title || seg.id,
+        threadId: seg.id,
+        sessionRef: opaqueSessionRef(seg.id),
+        role,
+        hostObservedState: th?.status ?? (seg.archived ? 'archived' : 'idle'),
+        requestIds: [],
+        todoIds: parsed.todoId ? this.store.threadTodoIds(seg.id) : [],
+        ...(maxSeq !== undefined ? { maxSeq } : {}),
+      });
+    };
+
+    for (const seg of chain) {
+      mergeSegmentTarget(seg, seg.id === owner ? 'self' : 'handover_ancestor', seg.upperSeq);
+    }
+
+    for (const refId of this.ids(owner)) {
+      let reference: ContextReference;
+      try {
+        reference = this.get(refId);
+        if (reference.kind !== 'thread') continue;
+        this.check(reference);
+      } catch {
+        continue;
+      }
+      for (const seg of this.segments(reference)) {
+        if (peerGoal) {
+          // A Goal binding is a filter on an actual reference grant. Never
+          // inherit the peer's predecessors, fork family or private siblings.
+          if (!peerAllowed || seg.id === owner || seg.id !== reference.sourceId || seg.archived || seg.lowerSeq) continue;
+          const peer = this.manager.loopx?.binding(seg.id);
+          if (!peer || peer.goalMissing || peer.goalId !== peerGoal || peer.goalInstanceId !== caller.goalInstanceId ||
+              (peer.basis !== 'workbench' && peer.basis !== 'core')) continue;
+          mergeSegmentTarget(seg, 'peer', seg.upperSeq);
+        } else {
+          mergeSegmentTarget(seg, 'referenced_thread', seg.upperSeq);
+        }
+      }
+    }
+
+    for (const famId of peerGoal ? [] : this.manager.forkFamilyIds(owner)) {
+      const famThread = this.store.getThread(famId);
+      if (!famThread) continue;
+      mergeSegmentTarget(
+        {
+          id: famThread.id,
+          title: famThread.title,
+          updatedAt: famThread.updatedAt,
+          archived: Boolean(famThread.archivedAt),
+          lowerSeq: 0,
+        },
+        famId === owner ? 'self' : 'fork_peer',
+        undefined,
+      );
+    }
+
+    const nonSelfTargets = [...targetMap.values()].filter((t) => t.threadId !== owner);
+    const explicitSelfRequested =
+      parsed.target === owner ||
+      parsed.sessionRef === opaqueSessionRef(owner);
+    const candidateTargets =
+      explicitSelfRequested || nonSelfTargets.length === 0
+        ? [...targetMap.values()]
+        : nonSelfTargets;
+
+    const resolved = resolveScopedSessionTargets(
+      candidateTargets,
+      parsed,
+      (tid) => Boolean(this.store.getThread(tid)),
+      this.isSessionRetrievalEnabled() ? { store: this.store } : undefined,
+    );
+
+    return this.getSessionRetrieval().execute(
+      {
+        operation: parsed.operation,
+        scope: {
+          schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+          unit_scope_id: peerGoal ? `goal:${peerGoal}:${owner}` : `handover:${owner}`,
+          ...(peerGoal ? { goal_id: peerGoal } : {}),
+          caller_agent_id: owner,
+          ...(parsed.target ? { target_agent_id: parsed.target } : {}),
+          ...(parsed.requestId ? { request_id: parsed.requestId } : {}),
+          ...(parsed.todoId ? { todo_id: parsed.todoId } : {}),
+          ...(parsed.sessionRef ? { session_ref: parsed.sessionRef } : {}),
+        },
+        execute: parsed.execute,
+        query: parsed.query,
+        eventRef: parsed.eventRef,
+        facets: parsed.facets,
+        limit: parsed.limit,
+        offset: parsed.offset,
+        maxChars: parsed.maxChars,
+      },
+      resolved,
+    );
+  }
+
   /** Dynamic permission checks share exactly the route shown by the handover outline. */
   async command(owner: string, input: Record<string, unknown>) {
     if (owner === 'operator') throw new HttpError(403, 'history requires thread-scoped credentials');
     this.manager.getThread(owner);
+    if (input.op === 'session') {
+      if (input.scope !== undefined && input.scope !== 'handover') throw new HttpError(403, 'invalid_session_scope');
+      return this.retrieveSession(owner, input);
+    }
     const chain = this.manager.handoverChain({ id: owner });
     if (input.op === 'handover') return { threadId: owner, scope: 'self-and-ancestors',
       segments: await Promise.all(chain.map(async segment => ({ ...segment, ...await this.manager.handoverLocation(segment.id),

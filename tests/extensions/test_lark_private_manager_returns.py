@@ -7,9 +7,9 @@ import pytest
 from test_native_steward_private import steward, finish  # noqa: F401
 
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _root, _write, deliver
-from loopx.chat_store import _atomic_write_json, _read_json
+from loopx.chat.store import _atomic_write_json, _read_json
 from loopx.extensions.lark.manager_returns import LarkManagerReturnTransport
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context import acknowledge
 from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
 from loopx.control_plane.collaboration.turn_context_observation import read_delegation_turn_context
@@ -393,7 +393,7 @@ def web_return(private_return):
     """Use the shipped HTTP input, File store, return pump and Lark outbox."""
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark.conversation_identity import identity_ref
     from test_lark_private_conversations import _drain_app_projection
 

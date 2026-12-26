@@ -21,10 +21,57 @@ import {
   UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
   preflightPriorHostTurnCloseout,
   reduceUnsettledHostTurnRecovery,
+  readUnsettledHostTurnRecovery,
+  UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/quota/unsettled_host_turn_recovery.ts";
+import {openLocalAuthorityStore, selectLocalSqliteAuthority} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
+import {engageLegacyCoordinationWriterFence} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
+import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
+import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
 
 const GOAL = "goal-a";
 const AGENT = "agent-a";
+
+for (const provider of ["file", "sqlite"] as const) {
+  for (const status of ["open", "done", "blocked", "deferred"] as const) {
+    test(`native recovery sees hidden ${status} lifecycle from ${provider}`, async () => {
+      const runtime = await runtimeWith([receipt("owed", closeoutRequired("owed", "todo_hidden"))]);
+      try {
+        if (provider === "sqlite") await selectLocalSqliteAuthority(runtime.root, GOAL, true);
+        const store = await openLocalAuthorityStore(runtime.root, GOAL);
+        const rows = Array.from({length: 36}, (_, i) => ({schema_version: "todo_item_v0",
+          todo_id: i === 35 ? "todo_hidden" : `todo_ready_${i}`, role: "agent", index: i + 1,
+          text: "Verify the result", task_class: "advancement_task", archive_state: "active",
+          status: i === 35 ? status : "open", done: i === 35 && (status === "done" || status === "deferred")}));
+        const projection = authorityProjectionFixture(GOAL, rows, [], "native");
+        const commit = await store.commitAuthority({expected_provider_revision: null, operation_id: "fixture",
+          events: [], next_projection: projection, receipts: []});
+        assert.equal(commit.status, "applied");
+        if (commit.status !== "applied") return;
+        const state = join(runtime.root, "GOAL.md");
+        await writeFile(state, "# Goal\n\n## Agent Todo\n");
+        const fence = await engageLegacyCoordinationWriterFence({
+          schema_version: "loopx_legacy_coordination_writer_fence_engage_request_v0",
+          runtime_root: runtime.root, goal_id: GOAL, state_path: state,
+          fence: {schema_version: "loopx_legacy_coordination_writer_fence_v0", state: "engaged",
+            goal_id: GOAL, fence_id: "fixture", source_version: "fixture",
+            source_projection_sha256: canonicalAuthoritySha256(projection),
+            expected_shadow_provider_revision: commit.provider_revision}});
+        assert.equal(fence.status, "applied");
+        const before = await store.loadAuthority();
+        const selected = await preflight(runtime.root);
+        const request = {...selected, schema_version: UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA,
+          goal_id: GOAL, agent_id: AGENT, todo_source: {runtime_root: runtime.root, state_file: state}};
+        const result = await readUnsettledHostTurnRecovery(request);
+        assert.equal(result.status, status === "open" ? "recovery_required" : "none");
+        // A caller cannot smuggle a display-derived lifecycle verdict into this read.
+        await assert.rejects(readUnsettledHostTurnRecovery({...request,
+          binding_facts: {status: "read", todo: {status: "done"}}}), /schema mismatch/);
+        assert.deepEqual(await store.loadAuthority(), before);
+      } finally {await runtime.close();}
+    });
+  }
+}
 
 interface Runtime {
   root: string;
@@ -1225,4 +1272,61 @@ test("candidate bindings are revalidated before any verdict", async () => {
     }, ["durable_writeback_receipt", "quota_spend_receipt"], READ_TODO(null)),
     /autonomous replan binding is malformed/,
   );
+});
+
+test("same-address dispatch blocks archival only within the admitted Goal instance", async () => {
+  const current = "ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const retired = "ginst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  for (const instance of [retired, current]) {
+    const binding = closeoutRequired("shared-turn", "todo_current");
+    const runtime = await runtimeWith([
+      receipt("shared-turn", {...binding, host_dispatch_turn_key: "sha256:" + "b".repeat(64)}, {
+        event_id: "first-guard", goal_ref: {goal_id: GOAL, goal_instance_id: instance},
+      }),
+      receipt("shared-turn", binding, {goal_ref: {goal_id: GOAL, goal_instance_id: current}}),
+    ]);
+    try {
+      const result = await withSourceAdmission(runtime.root, current, async source =>
+        preflightPriorHostTurnCloseout({
+          schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+          runtime_root: runtime.root, goal_id: GOAL, agent_id: AGENT,
+          exclude_turn_instance_id: "later", ...source,
+        }));
+      assert.equal(candidateFrom(result).prior_turn_instance_id, "shared-turn");
+      assert.equal((result.archival_eligibility as JsonObject).side_effect_free, instance === retired);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
+test("progress follows only its Todo, without hiding dispatch or permitting archival on journal loss", async () => {
+  const prior = "original-progress";
+  const todo = "todo_original";
+  const binding = {...closeoutRequired(prior, todo), closeout_required: false};
+  const dispatch = {...binding, host_dispatch_turn_key: "sha256:" + "a".repeat(64)};
+  const scoped = receipt(prior, {...dispatch, progress_writeback_only: true});
+  const full = receipt(prior, dispatch, {event_id: "full-dispatch"});
+  for (const events of [[scoped], [full, scoped], [scoped, full]]) {
+    const runtime = await runtimeWith(events);
+    try {
+      const read = (id?: string) => preflightPriorHostTurnCloseout({
+        schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+        runtime_root: runtime.root, goal_id: GOAL, agent_id: AGENT,
+        exclude_turn_instance_id: "next", progress_todo_id: id,
+      });
+      for (const id of [undefined, "todo_sibling", todo]) {
+        const result = await read(id);
+        if (events.length === 1 && id !== todo) {
+          assert.equal(result.reason, "no_prior_turn_requires_closeout");
+        } else {
+          assert.equal(candidateFrom(result).prior_turn_instance_id, prior);
+          assert.equal(candidateFrom(result).resume_turn_instance_id, undefined);
+          assert.equal((result.archival_eligibility as JsonObject).side_effect_free, false);
+        }
+      }
+    } finally {
+      await runtime.close();
+    }
+  }
 });

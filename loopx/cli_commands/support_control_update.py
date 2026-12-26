@@ -17,6 +17,7 @@ support-control router dispatches on that set.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import sys
@@ -24,21 +25,42 @@ import zipimport
 from collections.abc import Callable
 from pathlib import Path
 from functools import partial
+from typing import Any
 
-from ..history import load_registry
-from ..paths import resolve_runtime_root
-from ..python_install_owner import SPLIT_UPDATE_GUIDANCE
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "SPLIT_UPDATE_GUIDANCE": ("..python_install_owner", "SPLIT_UPDATE_GUIDANCE"),
+    "UpdateAction": ("..self_update", "UpdateAction"),
+    "build_rollback_plan": ("..self_update", "build_rollback_plan"),
+    "build_update_plan": ("..self_update", "build_update_plan"),
+    "execute_rollback_plan": ("..self_update", "execute_rollback_plan"),
+    "execute_update_plan": ("..self_update", "execute_update_plan"),
+    "render_update_plan_markdown": ("..self_update", "render_update_plan_markdown"),
+    "resolve_update_action": ("..self_update", "resolve_update_action"),
+    "explicit_global_registry": (".support_control_registry", "explicit_global_registry"),
+}
 
-from ..self_update import (
-    UpdateAction,
-    build_rollback_plan,
-    build_update_plan,
-    execute_rollback_plan,
-    execute_update_plan,
-    render_update_plan_markdown,
-    resolve_update_action,
-)
-from .support_control_registry import explicit_global_registry
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
+
+_UPDATE_ACTION_CHOICES = ("check", "plan", "apply", "status", "activate")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -53,11 +75,11 @@ UPDATE_CONTROL_COMMANDS = {"update", "upgrade"}
 def _selected_runtime_route(
     registry_path: Path, runtime_root: str | None, *, registry_was_supplied: bool,
 ) -> tuple[Path, Path]:
-    selected_registry = registry_path if registry_was_supplied else explicit_global_registry(
+    selected_registry = registry_path if registry_was_supplied else _resolve("explicit_global_registry")(
         runtime_root, registry_path=registry_path,
     )
-    selected_runtime = resolve_runtime_root(
-        load_registry(selected_registry) if selected_registry.exists() else {},
+    selected_runtime = _resolve("resolve_runtime_root")(
+        _resolve("load_registry")(selected_registry) if selected_registry.exists() else {},
         runtime_root, registry_path=selected_registry,
     )
     return selected_registry, selected_runtime
@@ -87,7 +109,7 @@ def register_update_command(
     update_parser.add_argument(
         "update_action",
         nargs="?",
-        choices=(*tuple(action.value for action in UpdateAction), "status", "activate"),
+        choices=_UPDATE_ACTION_CHOICES,
         help="Explicit intent: check (read only), plan (read only), or apply (mutating).",
     )
     update_mode = update_parser.add_mutually_exclusive_group()
@@ -160,14 +182,15 @@ def handle_update_command(
     if args.command not in UPDATE_CONTROL_COMMANDS:
         return None
 
-    update_action = UpdateAction.PLAN
+    update_action_enum = _resolve("UpdateAction")
+    update_action = update_action_enum.PLAN
     upgrade = args.command == "upgrade"
     from .support_control_update_progress import UpdateProgress
 
     progress = UpdateProgress(json_output=output_format(args) == "json", pending=os.environ.get("LOOPX_UPDATE_WORKER") != "1")
     try:
         if standalone_core and (args.rollback or args.update_action == "activate"):
-            raise ValueError(SPLIT_UPDATE_GUIDANCE)
+            raise ValueError(_resolve("SPLIT_UPDATE_GUIDANCE"))
         if args.update_action == "activate":
             if upgrade or any((args.check, args.dry_run, args.execute, args.rollback,
                     args.repo, args.ref, args.archive_url, args.installed_doctor_json,
@@ -193,19 +216,19 @@ def handle_update_command(
             payload = read_operation(getattr(args, "operation_id", None))
             print_payload(payload, output_format(args), lambda value: f"Update {value.get('operation_id') or '—'}: {value['status']}")
             return 0 if payload.get("ok") else 1
-        update_action = resolve_update_action(
+        update_action = _resolve("resolve_update_action")(
             args.update_action,
             check=args.check,
             dry_run=args.dry_run,
             execute=args.execute,
         )
         if upgrade and not any((args.update_action, args.check, args.dry_run, args.execute, args.rollback)):
-            update_action = UpdateAction.APPLY
+            update_action = update_action_enum.APPLY
         if args.timeout_seconds <= 0:
             raise ValueError("--timeout-seconds must be positive")
         if getattr(args, "operation_id", None):
             raise ValueError("--operation-id requires `update status`")
-        if getattr(args, "background", False) and update_action is not UpdateAction.APPLY:
+        if getattr(args, "background", False) and update_action is not update_action_enum.APPLY:
             raise ValueError("--background requires update apply or upgrade")
         if upgrade and args.rollback:
             raise ValueError("CLI rollback uses `loopx update --rollback`; App rollback uses Recovery & updates")
@@ -213,7 +236,7 @@ def handle_update_command(
             raise ValueError(
                 "update rollback cannot be combined with check, plan, or apply"
             )
-        if args.installed_doctor_json and update_action is not UpdateAction.CHECK:
+        if args.installed_doctor_json and update_action is not update_action_enum.CHECK:
             raise ValueError("--installed-doctor-json requires `loopx update check`")
         # Keep the original console's owning-entry refusal visible. Moving it
         # to python first would hide the still-running Windows .exe from that
@@ -221,7 +244,7 @@ def handle_update_command(
         windows_console = sys.platform == "win32" and isinstance(
             getattr(sys.modules["__main__"], "__loader__", None), zipimport.zipimporter)
         if (
-            update_action is UpdateAction.APPLY and not standalone_core and not args.rollback
+            update_action is update_action_enum.APPLY and not standalone_core and not args.rollback
             and os.environ.get("LOOPX_UPDATE_WORKER") != "1" and not windows_console
         ):
             from .update_operation import start_or_observe, observe
@@ -237,20 +260,20 @@ def handle_update_command(
                 from .support_control_upgrade import render_upgrade_markdown
                 renderer = render_upgrade_markdown
             else:
-                renderer = render_update_plan_markdown
+                renderer = _resolve("render_update_plan_markdown")
             print_payload(payload, output_format(args), renderer)
             return 0 if payload.get("ok") else 1
-        if update_action is UpdateAction.APPLY:
+        if update_action is update_action_enum.APPLY:
             progress.report("Checking installation owner and update source")
         if args.rollback:
             selected_registry, selected_runtime = _selected_runtime_route(
                 registry_path, args.runtime_root, registry_was_supplied=registry_was_supplied,
             )
-            payload = build_rollback_plan(
+            payload = _resolve("build_rollback_plan")(
                 release_id=args.rollback, registry_path=selected_registry,
                 runtime_root=str(selected_runtime),
             )
-            payload = execute_rollback_plan(
+            payload = _resolve("execute_rollback_plan")(
                 payload, timeout_seconds=args.timeout_seconds,
                 registry_path=selected_registry, runtime_root=str(selected_runtime),
             )
@@ -275,7 +298,7 @@ def handle_update_command(
                     allow_downgrade=getattr(args, "allow_downgrade", False),
                 )
             else:
-                payload = build_update_plan(
+                payload = _resolve("build_update_plan")(
                     repo=args.repo,
                     ref=args.ref,
                     archive_url=args.archive_url,
@@ -286,12 +309,12 @@ def handle_update_command(
                     build_from_source=getattr(args, "source", False),
                     allow_downgrade=getattr(args, "allow_downgrade", False),
                 )
-            if standalone_core and update_action is UpdateAction.APPLY and payload.get("plan", {}).get("apply_supported"):
-                raise ValueError(SPLIT_UPDATE_GUIDANCE)
+            if standalone_core and update_action is update_action_enum.APPLY and payload.get("plan", {}).get("apply_supported"):
+                raise ValueError(_resolve("SPLIT_UPDATE_GUIDANCE"))
             payload["installed_doctor_source"] = (
                 "explicit_json" if doctor_payload is not None else "current_runtime"
             )
-            if update_action is UpdateAction.APPLY:
+            if update_action is update_action_enum.APPLY:
                 selected = payload.get("source", {})
                 lifecycle = payload.get("install_lifecycle", {})
                 target = {
@@ -303,7 +326,7 @@ def handle_update_command(
                     "resolution": "installation_owner",
                 }
                 progress.report({"stage": "target", "target": target})
-            if update_action is UpdateAction.APPLY and payload.get("plan", {}).get(
+            if update_action is update_action_enum.APPLY and payload.get("plan", {}).get(
                 "apply_supported"
             ):
                 from ..control_plane.heartbeat.installed_prompt_update import (
@@ -316,7 +339,7 @@ def handle_update_command(
                     payload, registry=selected_registry,
                     runtime_root=args.runtime_root,
                     timeout_seconds=args.timeout_seconds, runtime_update=partial(
-                        execute_update_plan, registry_path=selected_registry, runtime_root=str(selected_runtime),
+                        _resolve("execute_update_plan"), registry_path=selected_registry, runtime_root=str(selected_runtime),
                         progress=progress.report,
                     ),
                 )
@@ -325,23 +348,26 @@ def handle_update_command(
 
                     payload = finish_upgrade(payload, timeout_seconds=args.timeout_seconds, progress=progress.report)
     except Exception as exc:
+        from .update_operation import ActiveUpdateConflict
+
         payload = {
             "ok": False,
             "schema_version": "loopx_update_plan_v0",
             "mode": "update",
             "requested_action": update_action.value,
-            "check_only": update_action is UpdateAction.CHECK,
-            "dry_run": update_action is not UpdateAction.APPLY,
-            "execute_requested": update_action is UpdateAction.APPLY,
+            "check_only": update_action is update_action_enum.CHECK,
+            "dry_run": update_action is not update_action_enum.APPLY,
+            "execute_requested": update_action is update_action_enum.APPLY,
             "changes_applied": False,
             "error": str(exc),
-            "recommended_action": "fix update planning or installation before retrying",
+            "recommended_action": (str(exc) if isinstance(exc, ActiveUpdateConflict)
+                                   else "fix update planning or installation before retrying"),
         }
     finally:
         progress.stop()
-    if update_action is UpdateAction.APPLY:
+    if update_action is update_action_enum.APPLY:
         payload["update_progress"] = dict(progress.snapshot(), status="succeeded" if payload.get("ok") else "failed")
-    renderer = render_update_plan_markdown
+    renderer = _resolve("render_update_plan_markdown")
     if upgrade:
         from .support_control_upgrade import render_upgrade_markdown
 

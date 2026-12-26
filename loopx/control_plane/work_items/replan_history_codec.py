@@ -46,13 +46,13 @@ def effective_turn_cadence_context(
     """Encode a Goal whose live cadence was resolved by the caller."""
     profile = goal.get("execution_profile") or {}
     threshold = profile.get("replan_after_effective_turns")
+    if goal_ref is None and goal.get("goal_instance_id"):
+        goal_ref = {"goal_id": goal["id"], "goal_instance_id": goal["goal_instance_id"]}
     if threshold is None:
         return None
     threshold = normalize_effective_turn_replan_threshold(threshold)
     if runtime_root is None or not goal.get("id"):
         raise ValueError("effective Turn cadence requires the Goal settlement runtime")
-    if goal_ref is None and goal.get("goal_instance_id"):
-        goal_ref = {"goal_id": goal["id"], "goal_instance_id": goal["goal_instance_id"]}
     return {
         "registry_path": registry_path,
         "goal_ref": goal_ref,
@@ -85,6 +85,7 @@ def _assemble_run_fact(
     progress_observation_from_run: Callable[[Mapping[str, Any]], Any],
     normalize_agent_fn: Callable[[object], str | None],
     timestamp_fn: Callable[[Any], float | None],
+    include_binding: bool = True,
 ) -> dict[str, Any]:
     raw_classification = run.get("classification")
     classification = (
@@ -147,6 +148,15 @@ def _assemble_run_fact(
     }
     if "goal_ref" in run:
         fact["goal_ref"] = run["goal_ref"]
+    # Legacy cadence has no settlement snapshot. Carry the recorded binding
+    # alongside the run, without projecting arbitrary history or receipt text.
+    identity = run.get("settlement_identity") if include_binding else None
+    if (identity is not None and classification not in REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
+            and isinstance(identity, Mapping) and run.get("todo_id")):
+        fact["todo_id"] = run["todo_id"]
+        fact["settlement_identity"] = {
+            key: identity.get(key) for key in ("agent_id", "turn_instance_id", "todo_id")
+        }
     raw_blocked_retry = run.get("blocked_retry")
     if type(raw_blocked_retry) is dict or isinstance(raw_blocked_retry, dict):
         fact["todo_id"] = run.get("todo_id")
@@ -175,6 +185,7 @@ def _run_fact(run: Mapping[str, Any], ack_recorded: Callable[..., bool]) -> dict
 def _build_run_facts(
     runs: Iterable[Mapping[str, Any]],
     ack_recorded: Callable[..., bool],
+    *, include_binding: bool = True,
 ) -> list[dict[str, Any]]:
     from .autonomous_replan_obligation import run_history_agent_id, run_history_monitor_target
     from .progress_observation import _progress_turn_instance_id, progress_observation_from_run
@@ -212,6 +223,7 @@ def _build_run_facts(
             progress_observation_from_run=progress_observation_from_run,
             normalize_agent_fn=cached_agent,
             timestamp_fn=cached_timestamp,
+            include_binding=include_binding,
         )
         for row in runs
         if type(row) is dict or isinstance(row, Mapping)
@@ -292,7 +304,9 @@ def project_replan_history(
     if ack_recorded is None:
         from .autonomous_replan_ack import autonomous_replan_ack_recorded
         ack_recorded = autonomous_replan_ack_recorded
-    facts = _build_run_facts(runs, ack_recorded)
+    facts = _build_run_facts(
+        runs, ack_recorded, include_binding=effective_turn_cadence is None and operation in {"all", "periodic"},
+    )
     needs_resume = operation == "all" and any(
         row["monitor"] is not None
         and row["monitor"]["mode"] == "blocked_successor_wait_without_material_transition"
@@ -319,8 +333,8 @@ def project_replan_history(
         # settlement owner instead of a second expiry policy or bridge call.
         params["retry_observed_at"] = now_utc().isoformat()
     if effective_turn_cadence is not None:
-        params["settlement_source"] = effective_turn_cadence["settlement_source"]
         params["periodic_threshold"] = effective_turn_cadence["threshold"]
+        params["settlement_source"] = effective_turn_cadence["settlement_source"]
     try:
         if effective_turn_cadence is None:
             result = project_replan_request(params)

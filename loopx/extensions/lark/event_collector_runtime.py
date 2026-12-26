@@ -21,9 +21,16 @@ from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _event_attention_kind,
     ingest_lark_event_inbox,
+    lark_event_mentions_bot,
     local_capture_create_time_tz,
 )
-from .identity_shapes import observed_direct_parent
+from .identity_shapes import LARK_CHAT_ID_PATTERN, observed_direct_parent
+from .joined_chat_speak_policy import (
+    JOINED_CHAT_MODE_OBSERVE_ALL,
+    evaluate_joined_chat_event,
+    joined_chat_policy_store_path,
+    materialize_joined_chat_route,
+)
 from .goal_channel_operation import (
     handle_goal_channel_operation_callback,
     recover_goal_channel_operation_results,
@@ -79,7 +86,7 @@ _CALLBACK_FAILURE_STAGES = {
     "_callback_action": "parse_action",
     "_callback_timestamp": "validate_timestamp",
     "callback_timestamp": "validate_timestamp",
-    "_callback_card_content_matches": "verify_card_content",
+    "verify_callback_card": "verify_card_content",
     "callback_card_content_matches": "verify_card_content",
     "_operator_membership_verified": "verify_operator_membership",
     "operator_membership_verified": "verify_operator_membership",
@@ -556,6 +563,12 @@ def _consume_argv(
     config: Mapping[str, Any], command_prefix: Sequence[str]
 ) -> list[str]:
     chat_ids = [str(route["chat_id"]) for route in config["routes"]]
+    joined = config.get("joined_chats_policy") or {}
+    observe_all = (
+        joined.get("enabled") is True
+        and joined.get("mode") == JOINED_CHAT_MODE_OBSERVE_ALL
+    )
+    exclude_ids = tuple(joined.get("exclude_chat_ids") or ())
     return [
         *command_prefix,
         "--profile",
@@ -568,7 +581,11 @@ def _consume_argv(
         "--timeout",
         str(config["consume_timeout"]),
         "--jq",
-        _jq_projection(chat_ids),
+        _jq_projection(
+            chat_ids,
+            observe_all_joined=observe_all,
+            exclude_chat_ids=exclude_ids,
+        ),
         "--quiet",
     ]
 
@@ -866,6 +883,18 @@ def run_lark_event_collector(
             "operation callback collection requires the pinned runtime root"
         )
     routes_by_chat = {str(route["chat_id"]): route for route in config["routes"]}
+    joined_policy = config.get("joined_chats_policy") or {}
+    joined_enabled = (
+        joined_policy.get("enabled") is True
+        and joined_policy.get("mode") == JOINED_CHAT_MODE_OBSERVE_ALL
+    )
+    joined_excluded = set(str(x) for x in (joined_policy.get("exclude_chat_ids") or ()))
+    joined_store_path = (
+        joined_chat_policy_store_path(config["project"], joined_policy["inbox_root"])
+        if joined_enabled
+        else None
+    )
+    dynamic_routes_by_chat: dict[str, dict[str, Any]] = {}
     resolved_runtime_root = (
         Path(str(runtime_root)).expanduser().resolve()
         if runtime_root is not None
@@ -1086,6 +1115,8 @@ def run_lark_event_collector(
     verified_count = 0
     reply_to_bot_count = 0
     self_message_skipped_count = 0
+    joined_fast_track_count = 0
+    joined_speak_request_count = 0
     routed_chat_ids: set[str] = set()
     try:
         # Callback-only collection shares the existing callback/recovery owner;
@@ -1103,7 +1134,20 @@ def run_lark_event_collector(
             chat_id = str(payload.get("chat_id") or "").strip()
             route = routes_by_chat.get(chat_id)
             if route is None:
-                continue
+                if (
+                    not joined_enabled
+                    or chat_id in joined_excluded
+                    or not LARK_CHAT_ID_PATTERN.fullmatch(chat_id)
+                ):
+                    continue
+                route = dynamic_routes_by_chat.get(chat_id)
+                if route is None:
+                    route = materialize_joined_chat_route(
+                        config["project"],
+                        joined_policy=joined_policy,
+                        chat_id=chat_id,
+                    )
+                    dynamic_routes_by_chat[chat_id] = route
             inbox = route["inbox"]
             sender_type, _sender_id = _sender_identity(payload)
             if sender_type == "app" and not profile_identity_checked:
@@ -1187,6 +1231,31 @@ def run_lark_event_collector(
             routed_chat_ids.add(chat_id)
             verified_count += int(enriched.get("reply_context_verified") is True)
             reply_to_bot_count += int(enriched.get("reply_to_bot") is True)
+            if route.get("dynamic_joined") is True and joined_store_path is not None:
+                reply_cfg = inbox.get("reply") or {}
+                addressed = bool(
+                    enriched.get("reply_to_bot") is True
+                    or lark_event_mentions_bot(
+                        enriched,
+                        bot_display_name=str(reply_cfg.get("bot_display_name") or ""),
+                        bot_app_id=str(reply_cfg.get("bot_app_id") or "") or None,
+                        bot_open_id=str(reply_cfg.get("bot_open_id") or "") or None,
+                    )
+                )
+                verdict = evaluate_joined_chat_event(
+                    joined_store_path,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    sender_id=str(_sender_id or ""),
+                    addressed_to_bot=addressed,
+                    message_preview=str(enriched.get("content") or ""),
+                    owner_open_ids=joined_policy.get("owner_open_ids") or (),
+                    read_only_alert_chat_ids=joined_policy.get("read_only_alert_chat_ids") or (),
+                )
+                if verdict.get("action") == "fast_track_granted":
+                    joined_fast_track_count += 1
+                elif verdict.get("action") == "speak_grant_requested":
+                    joined_speak_request_count += 1
         if process is not None:
             returncode = process.wait()
         else:
@@ -1255,6 +1324,10 @@ def run_lark_event_collector(
         "local_paths_returned": False,
         "private_content_returned": False,
     }
+    if joined_enabled:
+        result["joined_chats_dynamic_route_count"] = len(dynamic_routes_by_chat)
+        result["joined_chats_fast_track_count"] = joined_fast_track_count
+        result["joined_chats_speak_request_count"] = joined_speak_request_count
     if not config["collect_messages"]:
         result["collect_messages"] = False
     if callbacks_enabled:

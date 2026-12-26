@@ -33,7 +33,7 @@ def original(steward):
 
 def retain_codex_fallback(store, runtime, sid):
     """Seed trusted allocation metadata only in disposable native/HTTP fixtures."""
-    from loopx.chat_manager import manager_executor_allocation
+    from loopx.chat.manager import manager_executor_allocation
 
     session = store.load_session(sid)
     assert session["agent_id"] == session["executor_endpoint_id"] == "codex"
@@ -199,7 +199,7 @@ def test_http_preparation_requires_current_preview_and_reads_original_binding(st
     import http.client
     import threading
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, runtime, _, transport, binding, capture, _ = steward
     sid, _ = original(steward)
@@ -262,7 +262,8 @@ def test_http_preparation_requires_current_preview_and_reads_original_binding(st
             "steward-delegation-followthrough",
             "steward-stalled-pr-followthrough",
         ]
-        assert all(p["default_enabled"] is True and p["enabled"] is False for p in managed_steward["presets"])
+        assert [p["default_enabled"] for p in managed_steward["presets"]] == [True, False, True]
+        assert all(p["enabled"] is False for p in managed_steward["presets"])
         assert store.messages(sid) == before_history and capture.read_bytes() == before_calls
         assert request(route, {**body, "plan_id": preview["plan"]["plan_id"]})[1]["idempotent"]
         monitor_route = route + "/monitor"

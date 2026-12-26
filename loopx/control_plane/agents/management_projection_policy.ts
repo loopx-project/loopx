@@ -240,9 +240,13 @@ function isRunnableAdvancementTodo(todo: JsonObject): boolean {
 }
 
 function currentTodoExecutionRank(todo: JsonObject): number {
-  if (todo.task_class === "blocker") return 0;
-  if (todoStatus(todo) === "blocked") return 2;
-  return isMonitorTodo(todo) ? 3 : 1;
+  const status = todoStatus(todo);
+  if (status === "open") {
+    if (todo.task_class === "blocker") return 0;
+    return isMonitorTodo(todo) ? 3 : 1;
+  }
+  if (status === "blocked") return 2;
+  return 4;
 }
 
 function compareTodoSort(a: JsonObject, b: JsonObject): number {
@@ -258,6 +262,10 @@ function compareTodoSort(a: JsonObject, b: JsonObject): number {
 function compareCurrentTodoSort(a: JsonObject, b: JsonObject): number {
   const runnableDiff = (isRunnableAdvancementTodo(a) ? 0 : 1) - (isRunnableAdvancementTodo(b) ? 0 : 1);
   if (runnableDiff !== 0) return runnableDiff;
+  const activeStatusDiff =
+    (todoStatus(a) === "open" || todoStatus(a) === "blocked" ? 0 : 1)
+    - (todoStatus(b) === "open" || todoStatus(b) === "blocked" ? 0 : 1);
+  if (activeStatusDiff !== 0) return activeStatusDiff;
   const nextActionDiff = (isAgentLaneNextAction(a) ? 0 : 1) - (isAgentLaneNextAction(b) ? 0 : 1);
   if (nextActionDiff !== 0) return nextActionDiff;
   const execDiff = currentTodoExecutionRank(a) - currentTodoExecutionRank(b);
@@ -584,6 +592,8 @@ function buildTodoRow(todo: JsonObject): JsonObject {
     task_domain: compact(todo.task_domain, 100),
     claimed_by: normalizeTodoClaimedBy(todo.claimed_by),
   };
+  const refs = todoRecordRefs(todo, normalizeTodoId(todo.todo_id));
+  if (refs.length) row.record_refs = refs.slice(0, MAX_REFS);
   for (const key of TODO_ROW_PASSTHROUGH_KEYS) {
     const val = todo[key];
     if (val !== undefined && !isEmptyJsonValue(val)) {
@@ -639,8 +649,11 @@ function staleClaimHint(
   todo: JsonObject | null,
   agentId: string,
   nowUtcMs: number,
+  currentGoalActive: boolean,
 ): JsonObject | null {
   if (!todo || isDone(todo) || todo.task_class === "continuous_monitor") return null;
+  // Working on a different Goal is not evidence of progress on this claim.
+  if (currentGoalActive) return null;
   const claimedBy = todoAgentId(todo) ?? agentId;
   if (!claimedBy) return null;
   const activitySource = isPythonTruthy(todo.updated_at) ? todo.updated_at : todo.latest_event_at;
@@ -676,6 +689,17 @@ function staleClaimHint(
   };
 }
 
+function todoRecordRefs(todo: JsonObject, todoId: string | null): string[] {
+  const evidenceRefs: string[] = [];
+  if (isPythonTruthy(todo.evidence) && todoId) {
+    evidenceRefs.push(`todo:${todoId}:evidence`);
+  }
+  if (isPythonTruthy(todo.note) && todoId) {
+    evidenceRefs.push(`todo:${todoId}:note`);
+  }
+  return evidenceRefs;
+}
+
 function refsFromTodo(todo: JsonObject): [string[], string[]] {
   const evidenceRefs: string[] = [];
   const handoffRefs: string[] = [];
@@ -685,12 +709,7 @@ function refsFromTodo(todo: JsonObject): [string[], string[]] {
     appendUnique(evidenceRefs, compact(rawRef, 180));
   }
   const todoId = normalizeTodoId(todo.todo_id);
-  if (isPythonTruthy(todo.evidence) && todoId) {
-    evidenceRefs.push(`todo:${todoId}:evidence`);
-  }
-  if (isPythonTruthy(todo.note) && todoId) {
-    evidenceRefs.push(`todo:${todoId}:note`);
-  }
+  evidenceRefs.push(...todoRecordRefs(todo, todoId));
   const latestEventKind = compact(todo.latest_event_kind, 80);
   if (latestEventKind && todoId) {
     evidenceRefs.push(`rollout_event:${latestEventKind}:${todoId}`);
@@ -712,21 +731,23 @@ function deriveAgentState(
   execution: JsonObject | null,
 ): string {
   const openTodos = todos.filter((todo) => !isDone(todo));
-  if (current && !isDone(current)) {
-    if (todoStatus(current) === "blocked" || current.task_class === "blocker") {
+  const currentStatus = current && !isDone(current) ? todoStatus(current) : null;
+  if (current && currentStatus !== null) {
+    if (currentStatus === "blocked" || (currentStatus === "open" && current.task_class === "blocker")) {
       return WORKER_LIFECYCLE_STATE_BLOCKED;
     }
-    if (isMonitorTodo(current)) {
+    if (currentStatus === "open" && isMonitorTodo(current)) {
       return "monitoring";
-    }
-    if (todoStatus(current) !== "open") {
-      return "waiting";
     }
   }
 
   const facts = execution ?? {};
   const lane = pythonStrOrEmpty(facts.lane);
-  if (lane === EXECUTION_LANE_LIVE || facts.delegation_worker_active === true) {
+  if (
+    lane === EXECUTION_LANE_LIVE
+    || facts.delegation_worker_active === true
+    || facts.managed_session_active === true
+  ) {
     return WORKER_LIFECYCLE_STATE_EXECUTING;
   }
   const lease = asDict(facts.lease);
@@ -738,6 +759,9 @@ function deriveAgentState(
     return WORKER_LIFECYCLE_STATE_UNKNOWN;
   }
 
+  if (current && currentStatus !== null && currentStatus !== "open") {
+    return "waiting";
+  }
   if (current && !isDone(current) && hasSessionBinding) {
     return WORKER_LIFECYCLE_STATE_BOUND;
   }
@@ -750,7 +774,7 @@ function deriveAgentState(
   return WORKER_LIFECYCLE_STATE_REGISTERED;
 }
 
-function buildExecutionRow(facts: unknown): JsonObject | null {
+function buildExecutionRow(facts: unknown, current: JsonObject | null): JsonObject | null {
   if (!isPlainObject(facts)) return null;
   const row: JsonObject = {};
   const lane = compact(facts.lane, 40);
@@ -769,6 +793,24 @@ function buildExecutionRow(facts: unknown): JsonObject | null {
   if (facts.delegation_worker_active === true) {
     row.delegation_worker_active = true;
   }
+  const activeGoals = asList(facts.managed_session_active_goal_ids)
+    .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  if (activeGoals.length > 0 || facts.managed_session_active === true) {
+    row.managed_session_active = true;
+    // The directory reuses this row. Carry only the current Todo's visible
+    // Goal through that round trip. Aggregate activity alone cannot clear a claim.
+    if (typeof current?.goal_id === "string" && activeGoals.includes(current.goal_id)) {
+      row.managed_session_active_goal_ids = [current.goal_id];
+    }
+  }
+  const managedSessionId = compact(facts.managed_session_id, 80);
+  if (managedSessionId) {
+    row.managed_session_id = managedSessionId;
+  }
+  const managedActivity = compact(facts.managed_session_activity_at, 80);
+  if (managedActivity) {
+    row.managed_session_activity_at = managedActivity;
+  }
   const lease = asDict(facts.lease);
   const leaseStatus = compact(lease.status, 40);
   if (leaseStatus) {
@@ -781,7 +823,7 @@ function buildExecutionRow(facts: unknown): JsonObject | null {
   return Object.keys(row).length > 0 ? row : null;
 }
 
-function lastActivityAt(todos: readonly JsonObject[]): string | null {
+function lastActivityAt(todos: readonly JsonObject[], execution: JsonObject | null = null): string | null {
   let best: string | null = null;
   for (const todo of todos) {
     const source = isPythonTruthy(todo.updated_at) ? todo.updated_at : todo.latest_event_at;
@@ -790,12 +832,26 @@ function lastActivityAt(todos: readonly JsonObject[]): string | null {
       best = item;
     }
   }
+  if (execution) {
+    const candidates = [
+      compact(execution.managed_session_activity_at, 80),
+      compact(asDict(execution.lane_holder).acquired_at, 80),
+    ];
+    for (const item of candidates) {
+      if (item && (best === null || item > best)) {
+        best = item;
+      }
+    }
+  }
   return best;
 }
 
 function safeNextAction(todo: JsonObject | null): string {
   if (!todo) return "Inspect status projection before taking work.";
   const todoId = normalizeTodoId(todo.todo_id);
+  if (todoStatus(todo) === "deferred") {
+    return todoId ? `Wait for deferred todo ${todoId} resume condition.` : "Wait for deferred todo resume condition.";
+  }
   return todoId ? `Continue projected todo ${todoId}.` : "Inspect projected todo.";
 }
 
@@ -847,7 +903,7 @@ function buildAgentRow(
     for (const ref of todoHandoffs) appendUnique(handoffRefs, ref);
   }
 
-  const execution = buildExecutionRow(factsByAgent[agentId]);
+  const execution = buildExecutionRow(factsByAgent[agentId], current);
   const bindingCandidates = sessionBindingCandidates.get(agentId);
   const agentRow: Record<string, JsonValue | undefined> = {
     agent_id: agentId,
@@ -855,7 +911,7 @@ function buildAgentRow(
     state: deriveAgentState(allTodos, current, Boolean(bindingCandidates && bindingCandidates.length > 0), execution),
     current_todo: current ? buildTodoRow(current) : null,
     next_action: safeNextAction(current),
-    last_activity_at: lastActivityAt(todos),
+    last_activity_at: lastActivityAt(todos, execution),
     execution,
     evidence_refs: evidenceRefs.slice(0, MAX_REFS),
     handoff_refs: handoffRefs.slice(0, MAX_REFS),
@@ -884,7 +940,9 @@ function buildAgentRow(
     agentRow.blocked_on = buildTodoRow(blocked);
   }
 
-  const staleHint = staleClaimHint(current, agentId, nowUtcMs);
+  const staleHint = staleClaimHint(
+    current, agentId, nowUtcMs, asList(execution?.managed_session_active_goal_ids).length > 0,
+  );
   if (staleHint) agentRow.stale_claim_hint = staleHint;
 
   return nonemptyDict(agentRow);

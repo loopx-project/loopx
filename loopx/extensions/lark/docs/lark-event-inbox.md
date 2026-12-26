@@ -364,13 +364,13 @@ received reaction. The default `Get` satisfies that requirement; when the read
 acknowledgement is explicitly disabled, processing reaction must also be
 disabled. When both are configured, the host should run
 `lark-inbox processing` immediately before interpreting an actionable item.
-`reply.received_reaction_policy` selects `transient` (the generic Inbox default)
-or `retain`. With `transient`, LoopX first adds the processing reaction and then
-removes the received reaction; a verified source-thread reply removes remaining
-lifecycle reactions. With `retain`, the received reaction remains visible during
-processing and after the answer; completion removes only processing reactions.
-Generated manager routes default to `retain`, so their `Get` receipt does not
-disappear when the answer arrives. Bound Goal routes keep `transient` behavior.
+`reply.received_reaction_policy` selects `retain` (the generic Inbox and
+generated route default) or `transient`. With `retain`, the received reaction
+remains visible during processing and after the answer; completion removes only
+processing reactions so the `Get` receipt does not disappear when the answer
+arrives. With explicit `transient`, LoopX first adds the processing reaction and
+then removes the received reaction; a verified source-thread reply removes
+remaining lifecycle reactions.
 Retention uses the existing private reaction ledger across restart and replay;
 it neither recreates reactions on historical messages nor means work completed.
 If the provider cannot delete a transient reaction, the operation fails with a
@@ -649,6 +649,17 @@ top-level chat response, while an event already inside a topic receives a reply
 inside that source topic. Existing configs without the field retain the legacy
 `source_thread` policy. `reply.editorial_style=bullet_points_preferred` projects
 an operator hint for structured replies; the command preserves line breaks.
+Optional `reply.default_content_format` (`text` or `markdown`, defaulting to
+`text` when unset to preserve legacy provider idempotency keys) sets the default
+outbound format for `lark-inbox send` and `lark-inbox reply` when
+`--content-format` is omitted; an explicit `--content-format` always overrides
+it.
+
+A recalled message can still contain the expected text. It cannot confirm a
+send, a retry, or an edit. After a progress edit, LoopX reads the same message
+again and checks the chat, placement, app sender type, and body together.
+Explicit topic replies also require a fresh direct parent from the provider.
+If the parent cannot be verified, retry the read before sending anything else.
 
 In an ordinary group, a top-level human message can mention both the manager
 Bot and a worker Bot in the same chat. When the provider identifies both Bots

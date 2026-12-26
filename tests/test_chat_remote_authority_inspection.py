@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from examples.control_plane.quota_plan_fixtures import SCOPED_AGENT_ID, write_cli_fixture
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from tests.control_plane.remote_authority_inspection_fixture import (
     CREDENTIAL, bind_remote_authority, remote_authority_service,
 )

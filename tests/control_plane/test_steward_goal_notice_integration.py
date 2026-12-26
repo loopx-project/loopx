@@ -6,8 +6,83 @@ import sys
 import pytest
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 from loopx.capabilities.manager_context.goal_notice import synthesize_goal_notice
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("count", [0, 1, 4])
+def test_notice_continuation_revision_batches_without_weakening_freshness(tmp_path, monkeypatch, provider, count):
+    from copy import deepcopy
+
+    from loopx.capabilities.manager_context.goal_notice import current_notice_revision
+    from loopx.control_plane import effect_runtime
+    from loopx.todos import list_goal_todos
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
+    for index in range(count):
+        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
+            "--registry", str(registry), "todo", "add", "--goal-id", "goal-a",
+            "--role", "agent", "--text", f"Verify public artifact {index}",
+            "--claimed-by", "agent-a", "--operation-id", f"continuation-{index}"],
+            capture_output=True, text=True, timeout=45)
+        assert result.returncode == 0, result.stdout + result.stderr
+    before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
+    rows = list_goal_todos(registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a")["todos"]
+    facts = {"continuation": {"blocked_items": rows[:-1],
+                             "selected_executable": rows[-1] if rows else None}}
+    original = deepcopy(facts)
+    calls = []
+    dispatch = effect_runtime.effect_runtime_result
+
+    def track(method, request, **kwargs):
+        if method == "todo.context.page" and "summary_display" in request:
+            calls.append(len(request["summary_display"]["items"]))
+        return dispatch(method, request, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", track)
+
+    def revision(value, authorized=True):
+        return current_notice_revision(registry_path=registry, runtime_root=runtime,
+            goal_id="goal-a", facts=value, scope_valid=lambda: authorized)
+
+    digest = revision(facts)
+    initial_calls = list(calls)
+    assert facts == original
+    assert revision(facts) == digest  # Retry reads the same facts without writes.
+    with pytest.raises(ValueError, match="audience is no longer authorized"):
+        revision(facts, authorized=False)
+    if count:
+        changed = deepcopy(facts)
+        selected = changed["continuation"]["selected_executable"]
+        selected.update(index=999, updated_at="2000-01-01T00:00:00Z")
+        assert revision(changed) == digest
+        for field, value in (("text", "Changed work"), ("claimed_by", "agent-b"), ("status", "blocked")):
+            stale = deepcopy(facts)
+            stale["continuation"]["selected_executable"][field] = value
+            with pytest.raises(ValueError, match="continuation changed"):
+                revision(stale)
+        missing = deepcopy(facts)
+        missing["continuation"]["selected_executable"]["todo_id"] = "todo_missing"
+        with pytest.raises(ValueError, match="continuation is no longer current"):
+            revision(missing)
+        if count > 1:
+            # Preserve the earlier semantic mismatch over a later missing row.
+            missing["continuation"]["blocked_items"][0]["text"] = "Changed earlier work"
+            with pytest.raises(ValueError, match="continuation changed"):
+                revision(missing)
+            # Reuse the transport's bounded batches; do not drop the final pair.
+            monkeypatch.setattr(effect_runtime, "MAX_REQUEST_BYTES", 5000)
+            calls.clear()
+            assert revision(facts) == digest
+            assert len(calls) > 1 and sum(calls) == 2 * count
+            with pytest.raises(ValueError, match="continuation changed"):
+                revision(stale)
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == before
+    print(json.dumps({"provider": provider, "count": count, "summary_calls": initial_calls,
+                      "revision": digest}, sort_keys=True))
+    assert initial_calls == ([2 * count] if count else [])
 
 
 @pytest.mark.parametrize("changes", ["none", "source", "scope"])

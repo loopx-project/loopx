@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from ...agent_registry import load_goal_from_registry, normalize_registered_agents
-from ...ark_managed_agent_host import build_ark_managed_agent_host_contract
 from ...execution_profile import (
     FINE_GRAINED_TURN_RULE,
     TURN_GRANULARITY_FINE,
@@ -33,6 +32,8 @@ from .agent import (
     agent_profile_prompt_projection,
     agent_profile_scopes,
     build_peer_identity_required_error,
+    heartbeat_caller_guidance,
+    heartbeat_guidance_argument,
     normalize_agent_scopes,
     render_peer_agent_scope_instruction,
 )
@@ -43,7 +44,6 @@ from .budget import (
 from .host import (
     resolve_heartbeat_capture_root,
     resolve_exact_heartbeat_turn_identity,
-    uses_ark_managed_agent_goal_host,
     uses_native_goal_host_loop,
 )
 from .rules import (
@@ -55,7 +55,6 @@ from .rules import (
 from .task_body import (
     FINE_GRAINED_TURN_RULE_POINTER,
     bind_exact_turn_settlement_task_body,
-    render_ark_managed_agent_goal_task_body,
     render_brief_heartbeat_task_body,
     render_compact_heartbeat_task_body,
     render_heartbeat_task_body,
@@ -75,29 +74,19 @@ from ...project_prompt import (
     render_quota_guard_command,
     render_quota_spend_command,
     render_refresh_state_command,
+    shell_arg_for_host,
 )
 
 
 def _select_task_body_renderer(
-    *,
-    traex_visible_goal: bool,
-    ark_managed_agent_goal: bool,
-    native_goal_host: bool,
-    thin: bool,
-    brief: bool,
-    compact: bool,
-    resumed_codex_session: bool,
-    turn_instance_id: str | None,
+    *, traex_visible_goal: bool, native_goal_host: bool,
+    thin: bool, brief: bool, compact: bool,
 ) -> Any:
     if traex_visible_goal:
         return render_traex_visible_goal_task_body
-    if ark_managed_agent_goal:
-        return render_ark_managed_agent_goal_task_body
     if native_goal_host:
         return render_visible_goal_task_body
     if thin:
-        if resumed_codex_session and turn_instance_id:
-            return partial(render_thin_heartbeat_task_body, resumed_codex_session=True)
         return render_thin_heartbeat_task_body
     if brief:
         return render_brief_heartbeat_task_body
@@ -111,9 +100,8 @@ def _reward_memory_rule_kwargs(
     full: bool,
     reward_memory_enabled: bool,
     native_goal_host: bool,
-    ark_managed_agent_goal: bool,
 ) -> dict[str, str]:
-    if native_goal_host or ark_managed_agent_goal:
+    if native_goal_host:
         return {}
     if not reward_memory_enabled:
         return {"reward_memory_rule": ""}
@@ -126,31 +114,58 @@ def _reward_memory_rule_kwargs(
     }
 
 
-def _heartbeat_regeneration_commands(
-    *,
-    cli_bin: str,
-    runtime_root: str | Path | None,
-    registry_path: str | Path | None,
-    goal_id: str,
-    active_state_arg: str,
-    agent_args: str,
-    capability_args: str,
-    scheduler_args: str,
-    turn_identity_arg: str,
-) -> tuple[str, str, str, str]:
-    suffix = (
-        f" --goal-id {goal_id}{active_state_arg}{agent_args}"
-        f"{capability_args}{scheduler_args}{turn_identity_arg}"
+def _heartbeat_policy_args(material_rule: str | None, permission_rule: str | None) -> str:
+    # Bind explicit rules to a single argv element, including dash-prefixed values.
+    return "".join(
+        " " + shell_arg_for_host(f"{flag}={value}")
+        for flag, value in (("--material-rule", material_rule), ("--permission-rule", permission_rule))
+        if value
     )
-    command_prefix = render_cli_command_prefix(
-        cli_bin=cli_bin,
-        runtime_root=runtime_root,
-        registry_path=registry_path,
+
+
+def _heartbeat_regeneration_commands(prefix: str, goal_id: str, suffix: str) -> dict[str, str]:
+    return {
+        f"{name}_prompt_command": f"{prefix} heartbeat-prompt --{mode} --goal-id {goal_id}{suffix}"
+        for name, mode in (("expanded", "full"), ("compact", "compact"), ("brief", "brief"), ("thin", "thin"))
+    }
+
+
+def _task_body_options(
+    commands: dict[str, str | None], *, goal_id: str, agent_id: str | None, scopes: list[str],
+    cli_bin: str, thin: bool, compact: bool, renderer: Any, runtime_profile: str | None,
+    scheduler_context: Any, permission: str | None, material: str | None,
+    resumed_codex_session: bool, turn_instance_id: str | None,
+) -> tuple[str, dict[str, bool]]:
+    """Bind the App guard and its visible instructions to the same current inputs."""
+    app = runtime_profile == SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value or (
+        isinstance(scheduler_context, dict) and scheduler_context.get("host_surface") == HostSurface.CODEX_APP.value
     )
-    return tuple(
-        f"{command_prefix} heartbeat-prompt --{mode}{suffix}"
-        for mode in ("full", "compact", "brief", "thin")
+    guidance = heartbeat_caller_guidance(scopes, permission, material) if app else {}
+    if guidance:
+        suffix = " " + shell_arg_for_host(heartbeat_guidance_argument(guidance))
+        for key in ("quota_guard_command", "task_body_quota_guard_command"):
+            commands[key] = str(commands[key]) + suffix
+    ordinary = renderer in (
+        render_thin_heartbeat_task_body, render_brief_heartbeat_task_body,
+        render_compact_heartbeat_task_body, render_heartbeat_task_body,
     )
+    in_guard = bool(guidance) and ordinary
+    scope = render_peer_agent_scope_instruction(
+        goal_id=goal_id, agent_id=agent_id, agent_scopes=scopes, cli_bin=cli_bin,
+        thin=thin, compact=compact, scope_in_guard=in_guard,
+    )
+    options: dict[str, bool] = {}
+    if in_guard and (permission or material):
+        options["rules_in_guard"] = True
+    if renderer is render_thin_heartbeat_task_body and resumed_codex_session and turn_instance_id:
+        options["resumed_codex_session"] = True
+    if ordinary and (
+        runtime_profile == SchedulerRuntimeProfile.ANTIGRAVITY_APP.value or (
+            isinstance(scheduler_context, dict) and scheduler_context.get("host_surface") == HostSurface.ANTIGRAVITY_APP.value
+        )
+    ):
+        options["antigravity_app"] = True
+    return scope, options
 
 
 def _heartbeat_prompt_commands(
@@ -178,103 +193,37 @@ def _heartbeat_prompt_commands(
     context_delivery: str | None,
     delta_delivery: str | None = None,
 ) -> dict[str, str | None]:
-    quota_guard_command = render_quota_guard_command(
-        goal_id,
-        cli_bin=cli_bin,
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        agent_id=normalized_agent_id,
-        available_capabilities=normalized_available_capabilities,
-        runtime_profile=runtime_profile,
-        scheduler_execution_context=scheduler_execution_context,
-        heartbeat_turn_receipt=not native_goal_host,
+    route = dict(cli_bin=cli_bin, runtime_root=runtime_root, registry_path=registry_path)
+    prefix = render_cli_command_prefix(**route)
+    agent_route = {**route, "agent_id": normalized_agent_id}
+    scheduler = dict(runtime_profile=runtime_profile, scheduler_execution_context=scheduler_execution_context)
+    guard = partial(render_quota_guard_command, goal_id, **agent_route, **scheduler)
+    spend = partial(
+        render_quota_spend_command, goal_id, **agent_route,
+        source=VISIBLE_GOAL_SLOT_SPEND_SOURCE if native_goal_host else DEFAULT_SLOT_SPEND_SOURCE,
     )
-    quota_spend_command = render_quota_spend_command(
-        goal_id,
-        source=(
-            VISIBLE_GOAL_SLOT_SPEND_SOURCE
-            if native_goal_host
-            else DEFAULT_SLOT_SPEND_SOURCE
-        ),
-        cli_bin=cli_bin,
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        agent_id=normalized_agent_id,
-        available_capabilities=normalized_available_capabilities,
+    quota_guard = guard(
+        available_capabilities=normalized_available_capabilities, heartbeat_turn_receipt=not native_goal_host,
     )
-    task_body_quota_guard_command = quota_guard_command
-    task_body_quota_spend_command = quota_spend_command
-    if traex_visible_goal:
-        task_body_quota_guard_command = render_quota_guard_command(
-            goal_id,
-            cli_bin=cli_bin,
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-            agent_id=normalized_agent_id,
-            available_capabilities=task_body_available_capabilities,
-            runtime_profile=runtime_profile,
-            scheduler_execution_context=scheduler_execution_context,
-        )
-        task_body_quota_spend_command = render_quota_spend_command(
-            goal_id,
-            source=VISIBLE_GOAL_SLOT_SPEND_SOURCE,
-            cli_bin=cli_bin,
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-            agent_id=normalized_agent_id,
-        )
-    scheduler_args = render_scheduler_execution_args(
-        runtime_profile=runtime_profile,
-        scheduler_execution_context=scheduler_execution_context,
-    )
-    (
-        expanded_prompt_command,
-        compact_prompt_command,
-        brief_prompt_command,
-        thin_prompt_command,
-    ) = _heartbeat_regeneration_commands(
-        cli_bin=cli_bin,
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        goal_id=goal_id,
-        active_state_arg=active_state_arg,
-        agent_args=agent_args,
-        capability_args=capability_args,
-        scheduler_args=scheduler_args,
-        turn_identity_arg=turn_identity_arg,
-    )
-    pr_review_pre_quota_command = (
-        f"{render_cli_command_prefix(cli_bin=cli_bin, runtime_root=runtime_root, registry_path=registry_path)} "
-        f"heartbeat-prequota -g {shlex.quote(goal_id)} "
-        f"-a {shlex.quote(normalized_agent_id)}"
-        if normalized_agent_id
-        and "external_evidence_poll" in effective_available_capabilities
-        else None
-    )
+    quota_spend = spend(available_capabilities=normalized_available_capabilities)
+    scheduler_args = render_scheduler_execution_args(**scheduler)
     commands = {
-        "quota_guard_command": quota_guard_command,
-        "quota_spend_command": quota_spend_command,
-        "task_body_quota_guard_command": task_body_quota_guard_command,
-        "task_body_quota_spend_command": task_body_quota_spend_command,
-        "refresh_state_command": render_refresh_state_command(
-            goal_id,
-            cli_bin=cli_bin,
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-            agent_id=normalized_agent_id,
+        **_heartbeat_regeneration_commands(
+            prefix, goal_id, f"{active_state_arg}{agent_args}{capability_args}{scheduler_args}{turn_identity_arg}",
         ),
-        "progress_refresh_state_command": render_accountable_progress_refresh_command(
-            goal_id,
-            cli_bin=cli_bin,
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-            agent_id=normalized_agent_id,
+        "quota_guard_command": quota_guard,
+        "quota_spend_command": quota_spend,
+        # Visible TraeX uses its projected startup capabilities only inside the task body.
+        "task_body_quota_guard_command": (
+            guard(available_capabilities=task_body_available_capabilities) if traex_visible_goal else quota_guard
         ),
-        "pr_review_pre_quota_command": pr_review_pre_quota_command,
-        "expanded_prompt_command": expanded_prompt_command,
-        "compact_prompt_command": compact_prompt_command,
-        "brief_prompt_command": brief_prompt_command,
-        "thin_prompt_command": thin_prompt_command,
+        "task_body_quota_spend_command": spend() if traex_visible_goal else quota_spend,
+        "refresh_state_command": render_refresh_state_command(goal_id, **agent_route),
+        "progress_refresh_state_command": render_accountable_progress_refresh_command(goal_id, **agent_route),
+        "pr_review_pre_quota_command": (
+            f"{prefix} heartbeat-prequota -g {shlex.quote(goal_id)} -a {shlex.quote(normalized_agent_id)}"
+            if normalized_agent_id and "external_evidence_poll" in effective_available_capabilities else None
+        ),
     }
     capture_arg = ""
     if decision_output_root is not None:
@@ -301,7 +250,7 @@ def _heartbeat_context_capture_activation(*, context_delivery: str | None, delta
         runtime_profile: str | None, scheduler_execution_context: Any, decision_output_root: Path | None,
         decision_handoff_socket: str | None, codex_context_dir: str | None,
         codex_context_root: str | None) -> tuple[dict[str, Any], str, str | None, str | None]:
-    from ..turn_driver.codex_context import context_delivery_activation
+    from ..turn_driver.native_context_profile import context_delivery_activation
     import os
 
     activation = context_delivery_activation(context_delivery or "off", runtime_profile=runtime_profile,
@@ -335,7 +284,6 @@ def _finalize_heartbeat_task_body(
     turn_instance_id: str | None,
     fine_grained: bool,
     native_goal_host: bool,
-    ark_managed_agent_goal: bool,
     traex_visible_goal: bool,
     custom_inputs: tuple[str, ...],
 ) -> str:
@@ -346,9 +294,7 @@ def _finalize_heartbeat_task_body(
         task_body = f"{task_body}\n\n{fine_rule}"
     if native_goal_host and len(task_body) > NATIVE_GOAL_HOST_MAX_CHARS:
         host_limit = (
-            "Ark Managed Agent goal prompt"
-            if ark_managed_agent_goal
-            else "visible TraeX /goal task body"
+            "visible TraeX /goal task body"
             if traex_visible_goal
             else "visible Codex /goal task body"
         )
@@ -418,10 +364,6 @@ def build_heartbeat_prompt(
         runtime_profile=runtime_profile,
         scheduler_execution_context=scheduler_execution_context,
     ) or traex_visible_goal
-    ark_managed_agent_goal = uses_ark_managed_agent_goal_host(
-        runtime_profile=runtime_profile,
-        scheduler_execution_context=scheduler_execution_context,
-    )
     effective_resolved_active_state = resolved_active_state or active_state
     active_state_text = str(active_state.expanduser()) if active_state else "the registry-declared active state"
     if active_state:
@@ -493,6 +435,7 @@ def build_heartbeat_prompt(
                 brief=brief,
                 thin=thin,
                 registered_agents=normalized_registered_agents,
+                policy_args=_heartbeat_policy_args(material_queue_rule, permission_rule),
             )
         )
     if normalized_agent_id:
@@ -535,14 +478,6 @@ def build_heartbeat_prompt(
     capability_args = render_available_capability_args(
         normalized_available_capabilities
     )
-    agent_scope_instruction = render_peer_agent_scope_instruction(
-        goal_id=goal_id,
-        agent_id=normalized_agent_id,
-        agent_scopes=normalized_agent_scopes,
-        cli_bin=cli_bin,
-        compact=compact or brief,
-        thin=thin,
-    )
     commands = _heartbeat_prompt_commands(
         goal_id=goal_id,
         cli_bin=cli_bin,
@@ -557,7 +492,7 @@ def build_heartbeat_prompt(
         native_goal_host=native_goal_host,
         traex_visible_goal=traex_visible_goal,
         active_state_arg=active_state_arg,
-        agent_args=agent_args,
+        agent_args=agent_args + _heartbeat_policy_args(material_queue_rule, permission_rule),
         capability_args=capability_args,
         turn_identity_arg=turn_identity_arg,
         decision_output_root=decision_output_root,
@@ -570,27 +505,19 @@ def build_heartbeat_prompt(
     cli_preflight = render_cli_preflight(cli_bin=cli_bin)
     task_body_renderer = _select_task_body_renderer(
         traex_visible_goal=traex_visible_goal,
-        ark_managed_agent_goal=ark_managed_agent_goal,
-        native_goal_host=native_goal_host,
-        thin=thin,
-        brief=brief,
-        compact=compact,
-        resumed_codex_session=resumed_codex_session,
-        turn_instance_id=normalized_turn_instance_id,
+        native_goal_host=native_goal_host, thin=thin, brief=brief, compact=compact,
+    )
+    agent_scope_instruction, body_options = _task_body_options(
+        commands, goal_id=goal_id, agent_id=normalized_agent_id, scopes=normalized_agent_scopes,
+        cli_bin=cli_bin, thin=thin, compact=compact or brief, renderer=task_body_renderer,
+        runtime_profile=runtime_profile, scheduler_context=scheduler_execution_context,
+        permission=permission_rule, material=material_queue_rule,
+        resumed_codex_session=resumed_codex_session, turn_instance_id=normalized_turn_instance_id,
     )
     reward_memory_rule_kwargs = _reward_memory_rule_kwargs(
         full=full,
         reward_memory_enabled=reward_memory_enabled,
         native_goal_host=native_goal_host,
-        ark_managed_agent_goal=ark_managed_agent_goal,
-    )
-    is_antigravity_app = (
-        runtime_profile == SchedulerRuntimeProfile.ANTIGRAVITY_APP.value
-        or (
-            isinstance(scheduler_execution_context, dict)
-            and scheduler_execution_context.get("host_surface")
-            == HostSurface.ANTIGRAVITY_APP.value
-        )
     )
     task_body = task_body_renderer(
         goal_id=goal_id,
@@ -612,11 +539,7 @@ def build_heartbeat_prompt(
         brief_prompt_command=str(commands["brief_prompt_command"]),
         thin_prompt_command=str(commands["thin_prompt_command"]),
         **({"captured_context": True} if native_goal_host and effective_context_delivery == "on" else {}),
-        **(
-            {"antigravity_app": True}
-            if is_antigravity_app and not (traex_visible_goal or ark_managed_agent_goal or native_goal_host)
-            else {}
-        ),
+        **body_options,
         **reward_memory_rule_kwargs,
     )
     task_body = _finalize_heartbeat_task_body(
@@ -624,7 +547,6 @@ def build_heartbeat_prompt(
         turn_instance_id=normalized_turn_instance_id,
         fine_grained=fine_grained,
         native_goal_host=native_goal_host,
-        ark_managed_agent_goal=ark_managed_agent_goal,
         traex_visible_goal=traex_visible_goal,
         custom_inputs=_overflow_custom_inputs(normalized_agent_scopes, material_queue_rule, permission_rule),
     )
@@ -651,34 +573,14 @@ def build_heartbeat_prompt(
         **({"context_delivery": activation} if effective_context_delivery == "on" else {}),
         "reward_memory_enabled": reward_memory_enabled,
         "scheduler_execution_context": scheduler_execution_context,
-        **(
-            {"visible_goal_host": visible_goal_host}
-            if visible_goal_host
-            else {}
-        ),
-        **(
-            {
-                "initial_runtime_capability_projection": (
-                    initial_runtime_capability_projection
-                )
-            }
-            if initial_runtime_capability_projection
-            else {}
-        ),
-        **(
-            {"host_contract": build_ark_managed_agent_host_contract()}
-            if ark_managed_agent_goal
-            else {}
-        ),
-        "expanded_prompt_command": commands["expanded_prompt_command"],
-        "compact_prompt_command": commands["compact_prompt_command"],
-        "brief_prompt_command": commands["brief_prompt_command"],
-        "thin_prompt_command": commands["thin_prompt_command"],
-        "pr_review_pre_quota_command": commands["pr_review_pre_quota_command"],
-        "quota_guard_command": commands["quota_guard_command"],
-        "quota_spend_command": commands["quota_spend_command"],
-        "refresh_state_command": commands["refresh_state_command"],
-        "progress_refresh_state_command": commands["progress_refresh_state_command"],
+        **({"visible_goal_host": visible_goal_host} if visible_goal_host else {}),
+        **({"initial_runtime_capability_projection": initial_runtime_capability_projection}
+           if initial_runtime_capability_projection else {}),
+        **{key: commands[key] for key in (
+            "expanded_prompt_command", "compact_prompt_command", "brief_prompt_command", "thin_prompt_command",
+            "pr_review_pre_quota_command", "quota_guard_command", "quota_spend_command",
+            "refresh_state_command", "progress_refresh_state_command",
+        )},
         "cli_preflight": cli_preflight,
         "material_queue_rule": resolved_material_rule,
         "permission_rule": resolved_permission_rule,
@@ -798,10 +700,6 @@ def build_heartbeat_prompt_error_payload(
         runtime_root=runtime_root,
         registry_path=registry_path,
     )
-    expanded_prompt_command = f"{command_prefix} heartbeat-prompt --full --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
-    compact_prompt_command = f"{command_prefix} heartbeat-prompt --compact --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
-    brief_prompt_command = f"{command_prefix} heartbeat-prompt --brief --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
-    thin_prompt_command = f"{command_prefix} heartbeat-prompt --thin --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
     normalized_registered_agents = normalize_registered_agents(registered_agents)
     payload = {
         "ok": False,
@@ -820,10 +718,9 @@ def build_heartbeat_prompt_error_payload(
         "agent_scope_source": "argument" if projected_agent_scopes else None,
         "agent_profile": None,
         "registered_agents": normalized_registered_agents,
-        "expanded_prompt_command": expanded_prompt_command,
-        "compact_prompt_command": compact_prompt_command,
-        "brief_prompt_command": brief_prompt_command,
-        "thin_prompt_command": thin_prompt_command,
+        **_heartbeat_regeneration_commands(
+            command_prefix, goal_id, f"{active_state_arg}{agent_args}{capability_args}" + _heartbeat_policy_args(material_queue_rule, permission_rule),
+        ),
         "quota_guard_command": None,
         "quota_spend_command": None,
         "cli_preflight": None,

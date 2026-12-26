@@ -129,6 +129,109 @@ def test_legacy_launch_stale_registry_requires_fresh_plan_without_rewriting_iden
     assert registry.read_bytes() == changed
 
 
+@pytest.mark.parametrize("mirror", [False, True])
+def test_launch_rechecks_current_work_without_coupling_unrelated_goals(tmp_path: Path, mirror: bool) -> None:
+    source = (tmp_path / "source.json").resolve()
+    source.write_text(json.dumps({"schema_version": "0.2", "goals": [{"id": "release"}]}))
+    registry = source
+    if mirror:
+        registry = (tmp_path / "global.json").resolve()
+        registry.write_text(json.dumps({"schema_version": "0.2", "goals": [
+            {"id": "release", "source_registry": str(source)},
+        ]}))
+    checked = []
+    current = {"should_run": True, "status_health_ok": True, "effective_action": "normal_run"}
+
+    def recheck(path):
+        checked.append(path)
+        return {"planned_effective_action": "normal_run", "current": current}
+
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry, goal_id="release", planned_goal_ref=None, agent_id="worker",
+    ).with_launch_decision(recheck)
+    for path in dict.fromkeys((source, registry)):
+        with project_registry_transaction(path, operation="fixture_new_goal") as transaction:
+            payload = transaction.payload_copy()
+            payload["goals"][0]["display_name"] = "Renamed"
+            payload["goals"].append({"id": "other"})
+            transaction.commit(payload)
+    changed = source.read_bytes()
+    with admission.launch_lifetime(operation="fixture_launch"):
+        assert checked == ([source, registry] if mirror else [source])
+    assert source.read_bytes() == changed
+    current["should_run"] = False
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_launch_not_allowed"):
+        with admission.launch_lifetime(operation="fixture_hold"):
+            pytest.fail("fresh Quota refusal cannot be overridden")
+    current["should_run"] = True
+    for key in ("common_runtime_root", "repo", "quota"):
+        payload = json.loads(changed)
+        if key == "common_runtime_root":
+            payload[key] = str(tmp_path / "other")
+        else:
+            payload["goals"][0][key] = {"compute": 0} if key == "quota" else "moved"
+        source.write_text(json.dumps(payload))
+        with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+            with admission.launch_lifetime(operation="fixture_changed"):
+                pytest.fail("the original work can no longer start")
+
+
+def test_local_host_wait_rechecks_quota_and_keeps_other_registries_independent(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from loopx.control_plane.goals import first_party_host_admission as admission
+
+    def plan(path):
+        return FirstPartyHostGoalAdmission.for_plan(
+            registry_path=path, goal_id="release", planned_goal_ref=None, agent_id="worker",
+        )
+
+    source, mirror, other = (tmp_path / name for name in ("source.json", "mirror.json", "other.json"))
+    for path in (source, mirror, other):
+        goal = {"id": "release"}
+        if path == mirror:
+            goal["source_registry"] = str(source)
+        path.write_text(json.dumps({"schema_version": "0.2", "goals": [goal]}))
+
+    current = {"should_run": True, "status_health_ok": True, "effective_action": "normal_run"}
+    reads = []
+    started = threading.Event()
+
+    def check(path):
+        reads.append(path)
+        return {"planned_effective_action": "normal_run", "current": current}
+
+    pending = plan(mirror).with_launch_decision(check)
+
+    def dispatch():
+        started.set()
+        with pending.launch_lifetime(operation="fixture_pending"):
+            pytest.fail("quota changed while this launch was waiting")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with plan(source).launch_lifetime(operation="fixture_peer"):
+            with monkeypatch.context() as patch:
+                patch.setattr(admission, "CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS", 0)
+                for path in (source, mirror):
+                    with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_authority_unavailable"):
+                        pool.submit(plan, path).result(timeout=2)
+                with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_authority_unavailable"):
+                    pool.submit(pending.require_running, operation="fixture_running").result(timeout=2)
+                with plan(other).launch_lifetime(operation="fixture_independent"):
+                    pass
+            attempt = pool.submit(dispatch)
+            assert started.wait(2)
+            assert not reads
+            current["should_run"] = False
+        with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_launch_not_allowed"):
+            attempt.result(timeout=3)
+
+    assert reads == [source.resolve()]
+    current["should_run"] = True
+    with pending.launch_lifetime(operation="fixture_next"):
+        assert reads[1:] == [source.resolve(), mirror.resolve()]
+
+
 def test_legacy_launch_serializes_with_the_activation_registry_writer(tmp_path: Path) -> None:
     registry = tmp_path / "registry.json"
     with project_registry_transaction(registry, operation="fixture_create", create=lambda: {

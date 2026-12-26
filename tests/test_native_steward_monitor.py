@@ -7,11 +7,18 @@ import pytest
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
 from loopx.chat.loopx_mode import DelegationWakeService
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-monitor-runtime"):
+        yield
 
 
 def local_watch(steward, tmp_path, monkeypatch, provider="sqlite"):
@@ -80,8 +87,8 @@ def test_registration_and_a_managed_session_do_not_implicitly_enable_a_watch(ste
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(steward, tmp_path, monkeypatch, provider):
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
 
     service, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch, provider)
     store, runtime, _, transport, *_ = steward
@@ -149,8 +156,8 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
 
 
 def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_restart(steward, tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
     _, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch)
     store, runtime, *_ = steward
     runtime.project_contexts.conversation_bindings = None
@@ -276,7 +283,6 @@ def test_local_watch_rechecks_native_authority_after_collection_before_poll(stew
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(steward, tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -345,7 +351,6 @@ def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(stewa
 
 
 def prepared(steward, tmp_path, monkeypatch, provider="sqlite"):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, _, _, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -395,7 +400,7 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
         else:
             import http.client
             import json
-            from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+            from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
             server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
             server.runtime_controller, server.chat_store, server.verbose = runtime, store, False
@@ -799,6 +804,69 @@ def test_original_monitor_recovers_only_the_known_pre_poll_rejection_once(stewar
     assert spent_slots(monitor, actor) == used and capture.read_bytes() == calls
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("chained", [False, True])
+def test_rejected_poll_reuses_the_due_watch_after_release(steward, tmp_path, monkeypatch, chained, provider):
+    import json
+    from loopx.capabilities.native_chat.steward_commands import NativeStewardCommandError
+
+    store, runtime, sender, transport, _, capture, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    todo = monitor.current(actor)
+    transport.reconcile()  # Deliver the fixture’s original conversation before measuring quiet polls.
+    calls, used, writes = capture.read_bytes(), spent_slots(monitor, actor), list(sender.writes)
+
+    def wake():
+        getattr(runtime, "_steward_monitor_next_check", {}).clear()
+        return pump_steward_monitors(runtime)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("steward monitor external signal source temporarily unavailable")
+
+    def reject(self, argv):
+        # Inject only the old Quota response. Acquire and release the actual lease.
+        raise NativeStewardCommandError({
+            "error_code": "monitor_poll_admission_rejected",
+            "error": "monitor-poll requires monitor_quiet_skip, due monitor todo, "
+                     "external monitor observation, or exact blocked successor wait",
+        })
+
+    if chained:
+        with monkeypatch.context() as patch:
+            patch.setattr(StewardMonitor, "observe", unavailable)
+            outage = finish(runtime, wake()[0])
+            assert outage["status"] == "failed"
+    with monkeypatch.context() as patch:
+        patch.setattr(StewardMonitor, "_native_poll", reject)
+        failed = finish(runtime, wake()[0])
+    assert failed["status"] == "failed" and "monitor_poll_admission_rejected" in failed["error"]
+    sid, tid = failed["session_id"], failed["turn_id"]
+    assert monitor.current(actor)["next_due_at"] == todo["next_due_at"]
+    if chained:
+        assert failed["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == outage["turn_id"]
+        assert not wake()
+        store.update_turn(sid, tid, completed_at=(datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    retained = store.load_turn(sid, tid)
+    recovered, = wake()
+    request = recovered["loopx_request"]
+    assert request["monitor_restart_recovery"] == {"original_turn_id": tid}
+    assert request["turn_instance_id"] == failed["loopx_request"]["turn_instance_id"]
+    assert request["monitor_deadline"] == todo["next_due_at"]
+    assert request["monitor_lease_version"] > failed["loopx_request"]["monitor_lease_version"]
+    done = finish(runtime, recovered)
+    assert done["status"] == "completed", done.get("error")
+    assert done["response"]["native_loopx"]["status"] == "observed"
+    assert monitor.current(actor)["next_due_at"] != todo["next_due_at"]
+    assert not wake()
+    assert store.load_turn(sid, tid) == retained
+    index = runtime.coordination_runtime_root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = (json.loads(line) for line in index.read_text().splitlines())
+    assert sum(row.get("classification") == "quota_monitor_poll"
+               and row.get("turn_instance_id") == request["turn_instance_id"] for row in rows) == 1
+    transport.reconcile()
+    assert sender.writes == writes and capture.read_bytes() == calls and spent_slots(monitor, actor) == used
+
+
 @pytest.mark.parametrize(("error_code", "error_message", "fail_before_context"), [
     ("runtime_error", "disk I/O error", False),
     ("lock_acquire_timeout", "file lock acquisition timed out (recorded holder pid 4189)", False),
@@ -1036,6 +1104,7 @@ def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archi
     assert healed_goal.get("goal_instance_id") == before_goal.get("goal_instance_id")
     assert healed_goal["creation_operation_id"] == before_goal["creation_operation_id"]
     assert healed_goal["coordination"]["registered_agents"] == ["steward"]
+    assert "requires_parent_approval" not in healed_goal["coordination"]
     assert healed_goal["coordination"]["storage_target"]["provider"] == "sqlite"
     assert healed_goal["control_plane"]["periodic_report"]["schedule"]["schedule_id"] == "steward-daily-0900"
     health = managed.health(binding["binding_id"])
@@ -1210,3 +1279,89 @@ def test_pause_resume_cannot_let_old_collection_acquire_a_new_lease_generation(s
     assert "version" in str(result.get("error", "")).lower(), result
     assert monitor.current(actor).get("result_hash") == before.get("result_hash")
     assert capture.read_bytes() == calls
+
+
+def test_delegation_wake_service_notify_wakes_immediately_without_spinning(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.steward_monitor as steward_monitor
+    import loopx.chat.loopx_mode as loopx_mode
+
+    ticks = []
+    tick_events = [threading.Event(), threading.Event(), threading.Event()]
+    mid_tick_gate = threading.Event()
+    in_second_tick = threading.Event()
+
+    def fake_pump_wakes(*args, **kwargs):
+        return []
+
+    def fake_pump_monitors(controller, *, cancelled=None):
+        idx = len(ticks)
+        ticks.append(time.monotonic())
+        if idx == 1:
+            in_second_tick.set()
+            mid_tick_gate.wait(timeout=5.0)
+        if idx < len(tick_events):
+            tick_events[idx].set()
+        return []
+
+    monkeypatch.setattr(loopx_mode, "pump_delegation_wakes", fake_pump_wakes)
+    monkeypatch.setattr(steward_monitor, "pump_steward_monitors", fake_pump_monitors)
+
+    ctrl = SimpleNamespace(store=None)
+    service = DelegationWakeService(ctrl, interval=30.0).start()
+    try:
+        assert getattr(ctrl, "_steward_monitor_pump_notify", None) == service.notify
+        assert tick_events[0].wait(timeout=2.0), "initial tick did not run"
+        # Waking from an idle 30s wait must happen immediately, not after 30s.
+        t_wake = time.monotonic()
+        service.notify()
+        assert in_second_tick.wait(timeout=2.0), "notify did not wake sleeping pump"
+        assert time.monotonic() - t_wake < 1.0
+        # A notify arriving mid-tick must be coalesced and run exactly one follow-up tick.
+        service.notify()
+        mid_tick_gate.set()
+        assert tick_events[2].wait(timeout=2.0), "mid-tick notify was lost"
+        time.sleep(0.15)
+        assert len(ticks) == 3, f"pump busy-spun after notify: ticks={len(ticks)}"
+    finally:
+        mid_tick_gate.set()
+        t_close = time.monotonic()
+        service.close()
+        assert time.monotonic() - t_close < 2.0
+    assert getattr(ctrl, "_steward_monitor_pump_notify", None) is None
+
+
+def test_wake_managed_continuation_notifies_only_when_eligible():
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.steward_monitor_pump as pump
+
+    notified = []
+    ctrl = SimpleNamespace(
+        store=SimpleNamespace(has_delivered_live_steer=lambda *_a, **_kw: False),
+        _steward_monitor_next_check={"session.s1": 9999.0, "stagger.s1": 9999.0, "failure.continuation.session.s1": 9999.0},
+        _steward_monitor_pump_notify=lambda: notified.append(True),
+    )
+
+    # Non-eligible turn (wait without live steer / replayed) must neither notify nor clear hints.
+    pump.wake_managed_continuation(
+        ctrl, "s1",
+        {"response": {"native_loopx": {"status": "stopped", "result_kind": "wait"}}},
+    )
+    assert notified == []
+    assert "session.s1" in ctrl._steward_monitor_next_check
+    assert "failure.continuation.session.s1" in ctrl._steward_monitor_next_check
+
+    # Eligible fresh committed validated_progress pops session/stagger hints, keeps failure deadline, and notifies.
+    pump.wake_managed_continuation(
+        ctrl, "s1",
+        {
+            "status": "completed",
+            "_automatic_continuation": True,
+            "response": {"native_loopx": {"status": "committed", "replayed": False, "result_kind": "validated_progress"}},
+        },
+    )
+    assert notified == [True]
+    assert "session.s1" not in ctrl._steward_monitor_next_check
+    assert "stagger.s1" not in ctrl._steward_monitor_next_check
+    assert "failure.continuation.session.s1" in ctrl._steward_monitor_next_check

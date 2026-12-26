@@ -13,8 +13,9 @@ import type {JsonObject} from "../effect_program.ts";
 import type {CoordinationTodoUpdateInput} from "./todo_update_intent.ts";
 import {TODO_WORK_REQUIREMENT_FIELDS} from "../todos/work_requirements.ts";
 import {TODO_OWNERSHIP_INTENT_FIELDS} from "../todos/authoring_scope.ts";
-import {evaluateCoordinationTodoMutationDecision,
+import {evaluateCoordinationTodoMutationDecision, isUnscopedZeroAgentUnleasedTodo,
   COORDINATION_TODO_MUTATION_DECISION_REQUEST_SCHEMA} from "./todo_lifecycle_decision.ts";
+import {foreignLeaseHint} from "./lease_conflict_diagnostics.ts";
 import {decodeTaskLeaseProof, evaluateCanonicalTaskLeaseProof, todoUpdateLeaseRecovery, leasedTodoEditRejection, isBoundUserActionMetadataUpdate, isSoftClaimReleasedCopyUpdate, isOwnerAdministrativeCopyUpdate} from "./task_lease_proof.ts";
 import {deferredReopenRejection, isDeferredReopen, isOwnerDeferral} from "./todo_deferred_lifecycle.ts";
 import {blockedLifecycleRejection, isBlockedLifecycleTransition} from "./todo_blocked_lifecycle.ts";
@@ -125,11 +126,12 @@ export function todoUpdateAdmissionRejection(
       ? "update_owner_mismatch" : decisionCode;
     // Keep the public owner-mismatch diagnostic stable while other shared
     // admission failures use a provider-neutral explanation.
+    const foreignLeaseSuffix = foreignLeaseHint(lease, input.actor_agent_id, input.now);
     const reason = code === "update_owner_mismatch"
-      ? "Todo update cannot edit another claim owner's work"
+      ? `Todo update cannot edit another claim owner's work${foreignLeaseSuffix}`
       : code === "handoff_mode_requires_lease"
-        ? "Todo update requires an active execution lease for this hard_lease Goal"
-        : "Todo update is outside the actor's registered owner/binding scope";
+        ? `Todo update requires an active execution lease for this hard_lease Goal${foreignLeaseSuffix}`
+        : `Todo update is outside the actor's registered owner/binding scope${foreignLeaseSuffix}`;
     return {...reject(code, reason), handoff_mode: mode,
       recovery: {action: "reconcile_lease_owner", reason,
         todo_status: todo.status, claimed_by: todo.claimed_by ?? null,
@@ -145,6 +147,20 @@ export function todoUpdateAdmissionRejection(
     authorityDecision.authority_mode === "delegated_orchestration_override" &&
     mode === "hard_lease" && lease === undefined &&
     input.lease_idempotency_key == null && input.lease_expected_version == null;
+  // A freshly bootstrapped Goal with zero registered agents has no peer
+  // identity capable of acquiring or holding a task lease. Allow genuinely
+  // unowned, unleased actorless updates under provider CAS without bypassing
+  // registered agent sets, retained leases, ownership edits, or explicit proof.
+  const unscopedUnleasedHardLease =
+    authorityDecision.authority_mode === "single_agent_compatibility" &&
+    mode === "hard_lease" &&
+    isUnscopedZeroAgentUnleasedTodo({
+      registered_agents: input.registered_agents,
+      actor_agent_id: input.actor_agent_id,
+      todo,
+      has_lease: lease !== undefined,
+      has_explicit_fence: hasProof,
+    });
   // Preserve the single-agent compatibility path only for genuinely
   // unowned work.
 
@@ -322,7 +338,7 @@ export function todoUpdateAdmissionRejection(
         error instanceof Error ? error.message : "invalid retained lease facts");
     }
   }
-  if (!delegatedUnleasedOverride && (lease !== undefined || mode === "hard_lease" ||
+  if (!delegatedUnleasedOverride && !unscopedUnleasedHardLease && (lease !== undefined || mode === "hard_lease" ||
       input.lease_idempotency_key != null || input.lease_expected_version != null)) {
     try {
       const fence = evaluateCanonicalTaskLeaseProof({todo, lease, handoff_mode: mode,
@@ -337,7 +353,7 @@ export function todoUpdateAdmissionRejection(
         }
         return {...reject(String(fence.code), fence.code === "todo_not_executable"
           ? "User actions cannot consume execution proof; release retained execution before a bound administrative copy edit"
-          : "Todo update requires the current active lease execution proof"),
+          : `Todo update requires the current active lease execution proof${foreignLeaseHint(lease, input.actor_agent_id, input.now)}`),
           handoff_mode: mode, recovery: todoUpdateLeaseRecovery(head, input, mode)};
       }
       if (lease !== undefined && todo.claimed_by !== input.actor_agent_id && !boundUserActionMetadata) {

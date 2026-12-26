@@ -242,10 +242,20 @@ def test_pytest_preserves_the_callers_tokenizer_cache(tmp_path, nested_pytest_en
         import tempfile
 
         from tiktoken import load
+        from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
         def test_cache_and_runtime_roots(monkeypatch, tmp_path_factory):
             runtime_root = Path(tempfile.gettempdir())
             assert runtime_root.parent == tmp_path_factory.getbasetemp()
+            with monkeypatch.context() as scoped:
+                probe_vocabulary(scoped)
+            with managed_module_sqlite_runtime(tmp_path_factory, prefix="nested-") as nested:
+                assert Path(tempfile.gettempdir()) == nested != runtime_root
+                with monkeypatch.context() as scoped:
+                    probe_vocabulary(scoped)
+            assert Path(tempfile.gettempdir()) == runtime_root
+
+        def probe_vocabulary(monkeypatch):
             blob = {blob!r}
             vocabulary = {vocabulary!r}
 
@@ -567,6 +577,28 @@ def test_tests_referencing_default_runtime_roots_self_isolate():
 
 def test_default_route_conflict_tests_preserve_live_home_without_conftest(tmp_path):
     """Default-route conflict tests must stay hermetic even when run with --noconftest."""
+    _check_default_routes_without_conftest(tmp_path, (
+        "tests/test_host_loop_activation.py"
+        "::test_standalone_project_previews_use_their_declared_runtime_when_defaults_conflict",
+        "tests/test_bootstrap_command_pack_platform.py"
+        "::test_activation_uses_explicit_runtime_for_linked_project_discovery[bootstrap-command-pack---host-surface-antigravity-app]",
+        "tests/control_plane/test_context_capture_registry_independence.py"
+        "::test_explicit_capture_and_selected_details_ignore_conflicting_defaults[loopx.cli]",
+        "tests/control_plane/test_progressive_context_entrypoints.py"
+        "::test_antigravity_goal_reads_and_reuses_a_capture_without_hooks",
+    ))
+
+
+def test_scheduler_preserves_live_home_without_conftest(tmp_path):
+    _check_default_routes_without_conftest(tmp_path, (
+        "tests/control_plane/test_scheduler_context_observation.py"
+        "::test_quota_uses_explicit_runtime_for_unbound_project",
+        "tests/control_plane/test_scheduler_context_observation.py"
+        "::test_legacy_default_global_registry_keeps_source_route_with_undeclared_runtime",
+    ))
+
+
+def _check_default_routes_without_conftest(tmp_path: Path, nodes: tuple[str, ...]) -> None:
     repository = Path(__file__).resolve().parents[1]
     canary_home = tmp_path / "canary-home"
     canary_tmp = tmp_path / "canary-tmp"
@@ -578,6 +610,7 @@ def test_default_route_conflict_tests_preserve_live_home_without_conftest(tmp_pa
         encoding="utf-8",
     )
     before_bytes = live_registry.read_bytes()
+    before_mtime = live_registry.stat().st_mtime_ns
 
     env = {
         key: value for key, value in os.environ.items()
@@ -600,10 +633,7 @@ def test_default_route_conflict_tests_preserve_live_home_without_conftest(tmp_pa
         [
             sys.executable, "-m", "pytest", "-q", "--noconftest",
             "--basetemp", str(tmp_path / "pytest-basetemp"),
-            str(repository / "tests/test_host_loop_activation.py::test_standalone_project_previews_use_their_declared_runtime_when_defaults_conflict"),
-            str(repository / "tests/test_bootstrap_command_pack_platform.py::test_activation_uses_explicit_runtime_for_linked_project_discovery[bootstrap-command-pack---host-surface-antigravity-app]"),
-            str(repository / "tests/control_plane/test_context_capture_registry_independence.py::test_explicit_capture_and_selected_details_ignore_conflicting_defaults[loopx.cli]"),
-            str(repository / "tests/control_plane/test_progressive_context_entrypoints.py::test_antigravity_goal_reads_and_reuses_a_capture_without_hooks"),
+            *(str(repository / node) for node in nodes),
         ],
         cwd=tmp_path,
         env=env,
@@ -614,4 +644,89 @@ def test_default_route_conflict_tests_preserve_live_home_without_conftest(tmp_pa
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert live_registry.read_bytes() == before_bytes
+    assert live_registry.stat().st_mtime_ns == before_mtime
     assert not (canary_home / ".codex" / "loopx").exists()
+
+
+def test_conftest_restores_lazy_effect_runtime_bindings_without_clobbering_source_wrappers(
+    tmp_path, nested_pytest_environment,
+):
+    probe = tmp_path / "test_lazy_effect_runtime_isolation.py"
+    probe.write_text(textwrap.dedent('''
+        import importlib
+        import sys
+
+        import pytest
+
+        from loopx.control_plane import effect_runtime
+
+
+        def test_monkeypatch_lazy_import_and_alias_even_on_failure(monkeypatch):
+            sys.modules.pop("loopx.control_plane.todos.decision_scope", None)
+            sys.modules.pop("loopx.control_plane.work_items.progress_observation", None)
+
+            def leaked_stub(*_args, **_kwargs):
+                raise AssertionError("stale test stub leaked across tests")
+
+            monkeypatch.setattr(effect_runtime, "effect_runtime_result", leaked_stub)
+            decision_scope = importlib.import_module("loopx.control_plane.todos.decision_scope")
+            progress_observation = importlib.import_module(
+                "loopx.control_plane.work_items.progress_observation"
+            )
+            assert decision_scope.effect_runtime_result is leaked_stub
+            assert progress_observation._ts_progress_runtime is leaked_stub
+            pytest.fail("intentional failure to verify teardown restoration")
+
+
+        def test_context_monkeypatch_restores_before_teardown_still_repairs_lazy_binding(monkeypatch):
+            sys.modules.pop("loopx.control_plane.todos.decision_scope", None)
+
+            def context_stub(*_args, **_kwargs):
+                raise AssertionError("context stub leaked across tests")
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(effect_runtime, "effect_runtime_result", context_stub)
+                decision_scope = importlib.import_module("loopx.control_plane.todos.decision_scope")
+                assert decision_scope.effect_runtime_result is context_stub
+
+
+        def test_subsequent_test_sees_canonical_bindings_and_intact_source_wrappers():
+            from loopx.control_plane.coordination import (
+                authority_source_capture,
+                local_authority_shadow_projection,
+                runtime_shadow,
+            )
+            from loopx.control_plane.todos import decision_scope
+            from loopx.control_plane.work_items import progress_observation
+
+            assert decision_scope.effect_runtime_result is effect_runtime.effect_runtime_result
+            assert progress_observation._ts_progress_runtime is effect_runtime.effect_runtime_result
+            assert progress_observation.effect_runtime_result is effect_runtime.effect_runtime_result
+            # Distinct loopx wrapper imports must never be overwritten.
+            assert (
+                authority_source_capture.effect_runtime_result
+                is local_authority_shadow_projection.source_effect_runtime_result
+            )
+            assert (
+                runtime_shadow.effect_runtime_result
+                is local_authority_shadow_projection.source_effect_runtime_result
+            )
+    '''), encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-p", "conftest",
+            "--basetemp", str(tmp_path / "cases"),
+            str(probe),
+        ],
+        cwd=tmp_path,
+        env=nested_pytest_environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    # Only the intentional first test fails; the next two must pass cleanly.
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 failed, 2 passed" in result.stdout, result.stdout + result.stderr
+    assert "test_monkeypatch_lazy_import_and_alias_even_on_failure" in result.stdout
+    assert "test_subsequent_test_sees_canonical_bindings_and_intact_source_wrappers" not in result.stdout.split("short test summary info")[-1]

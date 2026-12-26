@@ -6,23 +6,50 @@ and dependent-work policy remain in TypeScript; this module grants no effects.
 from __future__ import annotations
 
 from hashlib import sha256
+import importlib
 from pathlib import Path
 from typing import Any
 
-from ...history import load_registry
-from ..effect_runtime import (
-    DEFAULT_REQUEST_TIMEOUT_SECONDS,
-    effect_runtime_request_scope,
-    effect_runtime_result,
-)
-from ..coordination.local_authority import LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS
-from ..goals.acceptance import inspect_goal_acceptance
-from ..goals.state_resolution import resolve_goal_state
-from ..quota.effective_action import EffectiveAction
-from ..todos.list_readback import list_goal_todos
-from ..todos.machine_region import find_todo_regions, visible_markdown_lines
-from ..todos.machine_section_projection import is_sqlite_archive_summary_pointer
-from ..scheduler.monitor_batch_receipts import is_monitor_receipt_line
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "load_registry": ("...history", "load_registry"),
+    "DEFAULT_REQUEST_TIMEOUT_SECONDS": ("..effect_runtime", "DEFAULT_REQUEST_TIMEOUT_SECONDS"),
+    "effect_runtime_request_scope": ("..effect_runtime", "effect_runtime_request_scope"),
+    "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
+    "LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS": (
+        "..coordination.local_authority",
+        "LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS",
+    ),
+    "inspect_goal_acceptance": ("..goals.acceptance", "inspect_goal_acceptance"),
+    "resolve_goal_state": ("..goals.state_resolution", "resolve_goal_state"),
+    "EffectiveAction": ("..quota.effective_action", "EffectiveAction"),
+    "list_goal_todos": ("..todos.list_readback", "list_goal_todos"),
+    "find_todo_regions": ("..todos.machine_region", "find_todo_regions"),
+    "visible_markdown_lines": ("..todos.machine_region", "visible_markdown_lines"),
+    "is_sqlite_archive_summary_pointer": (
+        "..todos.machine_section_projection",
+        "is_sqlite_archive_summary_pointer",
+    ),
+    "is_monitor_receipt_line": ("..scheduler.monitor_batch_receipts", "is_monitor_receipt_line"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _source_content(
@@ -31,8 +58,8 @@ def _source_content(
 ) -> dict[str, Any]:
     source = read.get("source")
     if source == "goal_state":
-        _goal, _project, state_file = resolve_goal_state(
-            registry=load_registry(registry_path), goal_id=goal_id,
+        _goal, _project, state_file = _resolve("resolve_goal_state")(
+            registry=_resolve("load_registry")(registry_path), goal_id=goal_id,
             project_override=None, state_file_override=None)
         source_bytes = state_file.read_bytes()
         text = source_bytes.decode("utf-8")
@@ -42,17 +69,19 @@ def _source_content(
         # match the archive or Monitor codec. Unmarked or mixed sources still
         # require the original full read.
         lines = text.splitlines(keepends=True)
-        visible = visible_markdown_lines(lines)
-        regions = find_todo_regions(lines, visible=visible)
+        visible = _resolve("visible_markdown_lines")(lines)
+        regions = _resolve("find_todo_regions")(lines, visible=visible)
         if regions and all(region.marked for region in regions):
             todo_ranges = [(region.start + 1, region.end, region.role) for region in regions]
             skipped = {index for region in regions for index in range(region.start, region.end)}
             archive_ranges: list[list[int]] = []
             receipt_ranges: list[list[int]] = []
+            is_archive_pointer = _resolve("is_sqlite_archive_summary_pointer")
+            is_monitor_receipt = _resolve("is_monitor_receipt_line")
             for index in sorted(visible - skipped):
-                if is_sqlite_archive_summary_pointer(lines[index], goal_id=goal_id):
+                if is_archive_pointer(lines[index], goal_id=goal_id):
                     ranges = archive_ranges
-                elif is_monitor_receipt_line(lines[index], goal_id=goal_id):
+                elif is_monitor_receipt(lines[index], goal_id=goal_id):
                     ranges = receipt_ranges
                 else:
                     continue
@@ -85,7 +114,7 @@ def _source_content(
         # retaining the complete Goal contract and cumulative outcomes. The
         # selected-Todo read owns its body; do not transport it a second time
         # through the bounded acceptance RPC before discarding it here.
-        return inspect_goal_acceptance(registry_path=registry_path, goal_id=goal_id,
+        return _resolve("inspect_goal_acceptance")(registry_path=registry_path, goal_id=goal_id,
             runtime_root=str(runtime_root), todo_id=todo_id, context_agent_id=agent_id, include_work_details=False)
     raise ValueError("unregistered work context source")
 
@@ -96,7 +125,7 @@ def _user_context(
     # Reuse the canonical scope owner (global/blocks_agent/bound_agent and
     # legacy scoping). The typed owner restores full text after scope filtering
     # from this same canonical snapshot, not a separate read for each body.
-    inventory = list_goal_todos(registry_path=registry_path, goal_id=goal_id,
+    inventory = _resolve("list_goal_todos")(registry_path=registry_path, goal_id=goal_id,
         role="user", status="open", agent_id=agent_id,
         runtime_root_arg=str(runtime_root), full_text=True)
     return {"source": inventory["source"], "authority_read": inventory.get("authority_read"),
@@ -136,7 +165,7 @@ def _reuse_review_yardstick_corrections(
 def _attach_stride_meta_goal_context(
     payload: dict[str, Any], *, runtime_root: Path,
 ) -> None:
-    review = payload.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    review = payload.get("effective_action") == _resolve("EffectiveAction").AUTONOMOUS_REPLAN_REQUIRED
     if not payload.get("should_run") or not (review or payload.get("normal_delivery_allowed")):
         return
     selected = payload.get("selected_todo")
@@ -211,11 +240,25 @@ def _attach_stride_meta_goal_context(
                 break
 
 
-@effect_runtime_request_scope()
 def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
                         runtime_root: Path, hook_dispatch: dict[str, Any] | None,
-                        context_navigation: bool = False,
+                        context_navigation: bool | None = None,
                         inline_goal_source: bool = False) -> None:
+    with _resolve("effect_runtime_request_scope")():
+        _attach_work_context_impl(
+            payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            hook_dispatch=hook_dispatch,
+            context_navigation=context_navigation,
+            inline_goal_source=inline_goal_source,
+        )
+
+
+def _attach_work_context_impl(payload: dict[str, Any], *, registry_path: Path,
+                              runtime_root: Path, hook_dispatch: dict[str, Any] | None,
+                              context_navigation: bool | None = None,
+                              inline_goal_source: bool = False) -> None:
     packet_selected = payload.get("selected_todo")
     selected_text_snapshot = None
     if isinstance(packet_selected, dict):
@@ -233,7 +276,7 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
     # that the public reader and final capture continue to own.
     cli = interaction.get("cli_channel")
     orchestration = payload.get("task_orchestration_contract")
-    plan = effect_runtime_result("work_item.context.plan", {"packet": {
+    plan = _resolve("effect_runtime_result")("work_item.context.plan", {"packet": {
         "selected_todo": packet_selected,
         "effective_action": payload.get("effective_action"),
         "task_orchestration_contract": {
@@ -248,8 +291,11 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
         selected["_context_text_sha256"] = selected_text_snapshot
     results = [dict(item) for item in (hook_dispatch or {}).get("contexts", [])]
     todo_id = plan.get("todo_id")
-    acceptance_navigation = context_navigation and (
-        todo_id is not None or payload.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    # Complete Turn callers inherit the shared navigation default. Quota
+    # explicitly chooses its transport, even when it includes the full Goal.
+    navigate = inline_goal_source if context_navigation is None else context_navigation
+    acceptance_navigation = navigate and (
+        todo_id is not None or payload.get("effective_action") == _resolve("EffectiveAction").AUTONOMOUS_REPLAN_REQUIRED
     )
     for read in reads:
         if read.get("source") not in {"goal_state", "goal_acceptance"}:
@@ -277,11 +323,11 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
         **({"require_full_goal_source": True} if inline_goal_source else {}),
     }
     project_timeout = (
-        LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS
+        _resolve("LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS")
         if any(read.get("source") == "selected_todo" for read in reads)
-        else DEFAULT_REQUEST_TIMEOUT_SECONDS
+        else _resolve("DEFAULT_REQUEST_TIMEOUT_SECONDS")
     )
-    projected = effect_runtime_result(
+    projected = _resolve("effect_runtime_result")(
         "work_item.context.project", project_request, large_local_snapshot=True, timeout=project_timeout,
     )
     if (
@@ -314,7 +360,7 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
             ]
             reprojected_request = {k: v for k, v in project_request.items() if k != "source_context"}
             reprojected_request["source_results"] = reprojected_results
-            projected = effect_runtime_result(
+            projected = _resolve("effect_runtime_result")(
                 "work_item.context.project",
                 reprojected_request,
                 large_local_snapshot=True,

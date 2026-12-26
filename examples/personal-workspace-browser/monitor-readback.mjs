@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonCommand } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
 
@@ -12,15 +12,16 @@ import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs
 // HTTP owner. No live Goal, collector, order, or confirmation is touched.
 async function startMonitorAuthority() {
   const root = await mkdtemp(resolve(tmpdir(), "loopx-monitor-readback-"));
-  const child = spawn(resolveTestPython(), ["-u", "-c", `
+  const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()", { repoRoot });
+  const plan = testPythonCommand(`
 import json, runpy, signal, subprocess, sys
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 root = Path(sys.argv[1])
 fixture = runpy.run_path('tests/control_plane/canonical_authority_fixture.py')
 registry, runtime, state = fixture['promoted_create_fixture'](root)
-base = [sys.executable, '-c', 'from loopx.entrypoint import main; main()', '--format', 'json', '--registry', str(registry), '--runtime-root', str(runtime)]
+base = json.loads(sys.argv[2]) + ['--format', 'json', '--registry', str(registry), '--runtime-root', str(runtime)]
 def cli(*args):
     result = subprocess.run(base + list(args), capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -42,7 +43,8 @@ try:
     server.serve_forever()
 finally:
     restart_effect_runtime()
-`, root], { cwd: repoRoot, env: { ...process.env, TMPDIR: root, TEMP: root, TMP: root, LOOPX_USAGE_PING: "0" }, stdio: ["ignore", "pipe", "pipe"] });
+`, { repoRoot });
+  const child = spawn(plan.command, [...plan.args, root, JSON.stringify([cliPlan.command, ...cliPlan.args])], { cwd: repoRoot, env: { ...process.env, TMPDIR: root, TEMP: root, TMP: root, LOOPX_USAGE_PING: "0" }, stdio: ["ignore", "pipe", "pipe"] });
   let diagnostic = "";
   child.stderr.on("data", (chunk) => { diagnostic = (diagnostic + chunk).slice(-3000); });
   const lines = createInterface({ input: child.stdout });

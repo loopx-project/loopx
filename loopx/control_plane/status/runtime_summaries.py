@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from ..runtime.decision_freshness import (
     DECISION_FRESHNESS_CLASSIFICATION_PREFIXES,
@@ -19,7 +20,7 @@ from ..runtime.event_ledger import (
     build_event_ledger_summary,
     event_ledger_event_class as _event_ledger_event_class_read_model,
 )
-from ..runtime.promotion_readiness import build_promotion_readiness_summary
+from ..runtime.promotion_readiness import ReadinessObservation, build_promotion_readiness_summary
 from ..runtime.run_history import build_run_history
 from ..quota.usage_summary import build_usage_summary
 from ..todos.todo_index import EventsForGoal, build_todo_index
@@ -40,9 +41,9 @@ class StatusRuntimeSummaryContext:
     decision_classifications: set[str]
     evidence_classifications: set[str]
     state_classifications: set[str]
-    promotion_readiness_classifications: Iterable[str]
+    promotion_readiness_classifications: set[str]
     add_promotion_readiness_freshness: StatusCallback
-    latest_promotion_readiness_event: StatusCallback
+    latest_promotion_readiness_event: Callable[..., dict[str, Any]]
     promotion_readiness_freshness_hours: int
     promotion_readiness_proxy_note: str
     public_safe_compact_text: StatusCallback
@@ -90,12 +91,22 @@ def build_status_runtime_summaries(
     events_for_goal: EventsForGoal | None = None,
     recent_run_limit: int | None = None,
     include_goal_subagent_configuration: bool = False,
+    global_readiness: dict[str, Any] | None = None,
+    legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
+    agent_lane_id: str | None = None,
 ) -> dict[str, Any]:
     def event_class_for_run(run: dict[str, Any]) -> str:
         return event_ledger_event_class(run, context=context)
 
     def decision_kinds(run: dict[str, Any]) -> list[str]:
         return decision_event_kinds(run, context=context)
+
+    def latest_readiness(root: Path) -> dict[str, Any]:
+        if global_readiness is not None and not goal_id_filter:
+            return global_readiness
+        return context.latest_promotion_readiness_event(
+            root, goal_id=goal_id_filter, legacy_observations=legacy_observations,
+        )
 
     return {
         "run_history": build_run_history(
@@ -110,6 +121,7 @@ def build_status_runtime_summaries(
             include_goal_subagent_configuration=(
                 include_goal_subagent_configuration
             ),
+            agent_lane_id=agent_lane_id,
         ),
         "event_ledger_summary": build_event_ledger_summary(
             history,
@@ -121,10 +133,7 @@ def build_status_runtime_summaries(
             parse_timestamp=context.parse_timestamp,
             readiness_classifications=context.promotion_readiness_classifications,
             add_promotion_readiness_freshness=context.add_promotion_readiness_freshness,
-            latest_promotion_readiness_event=lambda root: context.latest_promotion_readiness_event(
-                root,
-                goal_id=goal_id_filter,
-            ),
+            latest_promotion_readiness_event=latest_readiness,
             freshness_hours=context.promotion_readiness_freshness_hours,
             runtime_root=runtime_root,
             proxy_note=context.promotion_readiness_proxy_note,

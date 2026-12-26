@@ -3,17 +3,22 @@
 import json
 import subprocess
 
+from canonical_authority_fixture import managed_module_sqlite_runtime
 import pytest
 
 from loopx.control_plane.agents.workspace_guard import (
     build_agent_workspace_guard, observe_goal_local_workspace,
 )
-from loopx.control_plane.quota.projection_repair import (
-    build_boundary_projection_repair_hint,
-)
+from loopx.control_plane.coordination.configuration import _prove_write_scope_coverage
 from loopx.control_plane.quota.settlement_workspace_causality import (
     project_goal_write_scopes,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "goal-local-write-admission"):
+        yield
 
 
 def declaration():
@@ -24,13 +29,12 @@ def declaration():
     }
 
 
-def scope_admitted(root, todo, grants):
+def scope_covered(root, todo, grants):
     projected = project_goal_write_scopes(root, grants)["allowed_write_scopes"]
-    return build_boundary_projection_repair_hint(
-        {"write_scope": [*grants, *projected]},
-        {"first_executable_items": [todo]}, candidate_should_run=True,
-        selected_todo=todo,
-    ) is None
+    return all(_prove_write_scope_coverage([
+        {"required": required, "allowed": [*grants, *projected]}
+        for required in todo["required_write_scopes"]
+    ]))
 
 
 def test_scope_projection_keeps_baseline_relative_and_glob_matching(tmp_path):
@@ -42,10 +46,10 @@ def test_scope_projection_keeps_baseline_relative_and_glob_matching(tmp_path):
         ["material*/**", "reports/*.md"],
         [f"{root}/material*/**", f"{root}/reports/*.md"],
     ]:
-        assert scope_admitted(root, todo, grants) is True
+        assert scope_covered(root, todo, grants) is True
     for grants in [[], [f"{root}-other/**"], [f"{root}/../elsewhere/**"], ["other/**"]]:
-        assert scope_admitted(root, todo, grants) is False
-    assert scope_admitted(root, {**todo, "required_write_scopes": ["reports/other.txt"]}, ["reports/*.md"]) is False
+        assert scope_covered(root, todo, grants) is False
+    assert scope_covered(root, {**todo, "required_write_scopes": ["reports/other.txt"]}, ["reports/*.md"]) is False
 
 
 @pytest.mark.parametrize("metadata", [{}, {"task_domain": "code"}, {"continuation_policy": "independent_handoff"}])
@@ -89,7 +93,6 @@ def test_real_cli_local_write_guard_replay_and_causal_settlement(
 ):
     from canonical_authority_fixture import (
         initialize_canonical_authority,
-        isolate_sqlite_runtime,
     )
     from test_quota_settlement_cli import (
         _write_fixture,
@@ -106,8 +109,6 @@ def test_real_cli_local_write_guard_replay_and_causal_settlement(
         parse_active_state_todos,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     goal = config["goals"][0]

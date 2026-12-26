@@ -106,9 +106,7 @@ test('typed childTaskReport renders a quiet system strip instead of a user bubbl
   const zhRenderer = await renderThread(timeline.items, {
     loopOverlays: {
       tasks: [],
-      patrolEvents: [],
       agents: [],
-      modelsByAgent: {},
       onOpenChildThread: (id) => opened.push(id),
     },
   });

@@ -808,6 +808,16 @@ steward and attached entrypoints retain their original identities and workers.
 Registration removal, Goal stop, a changed lifetime or a mismatched workspace
 refuses continued execution rather than transferring the conversation.
 
+To open recent messages with the registered member, send
+`GET /api/chat/sessions?goal_id=…&managed_agent_id=…&session_id=…` with
+`X-LoopX-Managed-History` set to the JSON-encoded Goal instance and
+`X-LoopX-Managed-History-Limit: 20`. The optional limit uses the existing
+1–200 message range. Follow `history.message_page.prev_cursor` on the same
+Session's history endpoint with `message_order=tail`, `message_limit` and
+`message_cursor`. Without a limit, existing callers still receive the full
+snapshot. A limit alone never opts into history. Check the current member
+binding on each open and handle older servers that omit the page or history.
+
 This is an API/host lifecycle slice, **not** the finished Agent workspace
 entry or arbitrary periodic-task journey. The Agent view still needs to expose this
 binding alongside attached sources, including all original history and honest
@@ -1184,6 +1194,94 @@ Agent ID. The idle worker consults Core about the next eligible action and runs
 managed native `loopx turn` work in the existing conversation. A blocked Todo
 stays open while other eligible work can continue. The existing admission policy
 bounds retries and preserves accepted attempts across restarts.
+
+When a replan ends in a confirmed wait without a write or spend, Core checks
+the same obligation with Quota again after one minute. Repeated waits double
+that delay up to one hour. Longer Agent intervals still apply. For ordinary
+work, recent consecutive automatic replies keep a stopped choice on hold
+even if it becomes the only candidate. Other tasks and revised choices can
+proceed. The original operation keeps its replay protection.
+
+Before retiring a previous host, check for `can_prepare_continuation` on the
+same endpoint with `GET ?agent_id=worker`. Send
+`{"agent_id":"worker","prepare_continuation":true}` to the idle receiver.
+Preparation can create a Git worktree. It leaves continuation, quotas, tasks,
+and the original conversation unchanged. The idle worker repeats this check
+when a later task first requires independent repository writes.
+
+Core checks the registered Goal directory even when the service starts outside
+the repository. An authorized workspace repair creates a separate branch from
+the local default remote-tracking revision (local HEAD for a local-only repo).
+The Session reuses its checkout for admission, execution and validation. A
+foreign target or a missing or replaced checkout stops delivery. Restore the
+original checkout and recheck the same Session. No branch is reset or deleted.
+
+With continuation enabled, `GET ?agent_id=worker` includes the most recent
+`continuation` observation. `checked_at_ms` timestamps the check. A scheduled
+wait can include `next_eligible_at_ms`. The observation is local to the serving
+process and may return to `checking` on restart. A `retained_wait` denotes an
+unchanged attempt that returned wait without writing task state. It does not
+mark the task done or authorize replay. Reapplying the same setting
+with the original reply routes requests a fresh check without replaying work.
+If the same Agent later runs that exact Todo explicitly, the next check can
+resume from its validated progress. LoopX checks the adjacent native receipt
+in the Session’s recent history and revalidates the task revision, current
+dispatch decision, cadence and remaining turn budget. LoopX records whether
+it started the Turn automatically, so an explicit operation ID may start
+with `advancement.`. Missing evidence, ambiguous older IDs or intervening
+activity keep the old wait in place.
+
+When Quota selects a registered worker’s due watch-only Todo, Codex can
+make one read-only observation. A quiet wait with no durable effects closes
+that window. If the host loses the response or reports a transient failure,
+the window can also close once the automatic Chat turn finishes and the
+original journal matches the request. Both records must rule out delivery,
+writeback, debit and scheduler acknowledgement. Missing proof, denied
+access or exhausted quota keeps the watch on hold.
+
+The next observation gets a new operation ID. LoopX measures the cadence
+from completion and checks the worker’s minimum interval, current Quota
+decision, owner, target and deadline again. A restart never replays the
+failed read, catches up missed ticks or records a successful poll for it.
+Local Session watches and Steward monitors retain their model-free paths.
+
+Automatic starts for the same Goal are staggered during initial admission.
+After a lock timeout before dispatch, the original window allows one retry
+after a minute if the same request still qualifies. A replan that reached
+the executor also needs a consistent, recoverable journal and independent
+evidence from the original Codex thread that no model turn started.
+A model login refused during queue preparation can be retried once after
+a fresh check only if the queue recorded no worker start, output or execution
+journal. Ambiguous or exhausted attempts stay visible as admission failures.
+
+交接前可在原生接口使用 `prepare_continuation` 预检接手会话。需要隔离写入且获得工作区
+修复许可时，LoopX 自动创建并复用该会话的独立工作树，随后重新检查。预检不启动任务，
+也不消耗配额。工作树丢失或被替换时，恢复原目录后重新检查。开启续跑后，原接口的
+`continuation` 返回最近一次检查结果，定时等待可包含下次允许运行的时间。
+未写入任务状态的等待会保留。若同一成员随后在原会话明确执行了同一任务，且进展通过
+验证，LoopX 会核对近期历史中相邻的原生回执，重新检查任务版本、当前调度许可、最小
+间隔和剩余轮次。LoopX 会记录这轮是否由自动续跑发起，手动操作的编号可以用
+`advancement.` 开头。证据不足、旧编号来源不明或中间有其他活动时仍保持等待。
+
+重规划明确返回等待、没有写回或消耗配额时，Core 一分钟后向 Quota 复查同一项重规划。
+连续等待时，复查间隔逐次翻倍，最长一小时。成员设置的更长间隔仍然生效。
+对于普通任务，最近连续的自动回执会保留同一版本的等待，即使候选只剩这一项。
+其他任务和新版本仍可推进，原操作保留防重放保护。
+
+Quota 选中普通成员到期的只读巡检任务时，Codex 可以观察一次。明确返回等待且
+没有持久化副作用时，本次观察结束。若宿主丢失响应或遇到暂时故障，自动发起的
+会话轮次须已结束，原始日志须与请求一致，并能核实没有投递、写回、扣费或调度
+确认。证据不足、授权被拒或配额耗尽时，巡检继续等待。
+
+下次观察使用新的操作编号。LoopX 从上次结束时起计算周期，再次核对成员最小
+间隔、当前 Quota 决策、负责人、巡检对象和到期时间。重启后不会重放失败的观察、
+逐次补跑错过的周期或把失败记成巡检成功。会话本地巡检和管家巡检仍走无模型路径。
+
+同一 Goal 下的自动启动会错开。执行前抢锁超时，至少一分钟后重查原请求，仍符合
+条件才在原窗口补跑一次。已进入执行器的重规划，还须由原始日志确认可以恢复，并由
+Codex 原会话轨迹独立确认没有启动模型任务。排队准备阶段模型登录失败，只有在确认
+没有启动执行、产生输出或写入执行日志后，才能重新检查并补试一次。证据不足或补跑
+失败时保留阻塞状态。
 
 To allow an employee to respond to direct `@` mentions in one configured group,
 include its exact route key as `reply_route` when enabling continuation. The

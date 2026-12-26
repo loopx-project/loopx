@@ -17,6 +17,7 @@ import {
   configureLarkStewardPresets,
   isStewardMonitorCadence,
   parsePrivateConnections,
+  readBridgeDiagnostics,
   type LarkBridgeSnapshot,
 } from '../src/loopx/lark-bridge';
 import { LoopxLarkBridgeSettings } from '../src/components/LoopxLarkBridgeSettings';
@@ -1080,7 +1081,14 @@ test('StewardOverview bridge strip links to notifications and shows only the nex
       });
       return textOf(renderer!.root.findByProps({ 'data-testid': 'steward-bridge-strip' }));
     };
-    const legacyPaused = await render(await fetchLarkBridgeSnapshot('tok'));
+    const paused = await fetchLarkBridgeSnapshot('tok');
+    for (const invalid of [42, '  ', false]) {
+      assert.throws(() => parsePrivateConnections({ revision: 1, connections: [], app_steward_binding_id: invalid }));
+    }
+    const stale = await render({ ...paused, appStewardBindingId: 'missing' });
+    assert.equal(stale.includes(t('loopx.bridge.stripOwnerNotifyOn')), false);
+    assert.equal(byTestId(renderer!.root, 'steward-bridge-owner-notify').length, 0);
+    const legacyPaused = await render(paused);
     const notifyChip = renderer!.root.find((n) => n.props['data-testid'] === 'steward-bridge-owner-notify');
     assert.ok(textOf(notifyChip).includes(t('loopx.bridge.stripOwnerNotifyOn')));
     notifyChip.props.onClick();
@@ -1124,6 +1132,284 @@ test('StewardOverview bridge strip links to notifications and shows only the nex
     assert.equal(empty.includes(wakeup), false, empty);
   } finally {
     renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('private model switch preserves the grant and requires both saved selections on the same workspace', async () => {
+  const saved = globalThis.fetch;
+  const connection = { binding_id: 'original', app_ref: 'assistant', project_ref: 'notes', context_kind: 'project',
+    audience: 'owner', context_available: true, grant: 'workspace_write', agent_targets: [] as unknown[],
+    executor_endpoint_id: 'runtime', executor_model: 'new', executor_reasoning_effort: 'high' };
+  let revision = 3;
+  const input = { appRef: 'assistant', projectRef: 'notes', projectGrant: 'workspace_write' as const,
+    executorEndpointId: 'runtime', change: { bindingId: 'original', revision, model: 'new', effort: 'high', hostId: null } };
+  const writes: unknown[] = [];
+  try {
+    globalThis.fetch = async (path, init) => {
+      if (init?.method === 'POST') {
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ ok: true });
+      }
+      assert.match(String(path), /private-conversations\?view=settings$/);
+      return Response.json({ revision, connections: [connection] });
+    };
+    revision++;
+    await assert.rejects(connectLarkBridge('tok', input));
+    revision--;
+    connection.agent_targets.push({ target_ref: 'keep' });
+    await assert.rejects(connectLarkBridge('tok', input));
+    connection.agent_targets = [];
+    connection.audience = 'group';
+    await assert.rejects(connectLarkBridge('tok', input));
+    assert.equal(writes.length, 0);
+    connection.audience = 'owner';
+    connection.executor_reasoning_effort = 'low';
+    await assert.rejects(connectLarkBridge('tok', input), { code: 'bridge_readback_unconfirmed' });
+    assert.deepEqual(writes, [{ binding_id: 'original', revision, app_ref: 'assistant', project_ref: 'notes', project_grant: 'workspace_write',
+      context_kind: 'project', executor_endpoint_id: 'runtime', executor_model: 'new', executor_reasoning_effort: 'high' }]);
+    connection.executor_reasoning_effort = 'high';
+    const next = await connectLarkBridge('tok', input);
+    assert.equal(next.connections[0].executorModel, 'new');
+    assert.equal(next.connections[0].executorEffort, 'high');
+
+    const requests: string[] = [];
+    globalThis.fetch = async (_path, init) => {
+      requests.push(init?.method ?? 'GET');
+      return init?.method === 'POST'
+        ? Response.json({ error_code: 'conversation_binding_conflict' }, { status: 409 })
+        : Response.json({ revision, connections: [connection] });
+    };
+    await assert.rejects(connectLarkBridge('tok', input), {
+      status: 409, code: 'conversation_binding_conflict', message: t('loopx.bridge.modelStale'), maybeApplied: false,
+    });
+    assert.deepEqual(requests, ['GET', 'POST']);
+  } finally { globalThis.fetch = saved; }
+});
+
+test('Steward preferences reject a stale preview and preserve the fallback model and policy', async () => {
+  const { readStewardModel, saveStewardModel } = await import('../src/loopx/executor-model');
+  const saved = globalThis.fetch;
+  const initial = { schema_version: 'steward_executor_machine_defaults_v1', executor_endpoint: 'first',
+    selection_policy: 'flexible', eligible_endpoints: ['first', 'second'],
+    endpoint_models: { first: { model: 'old', reasoning_effort: 'medium' } } };
+  let config = initial, revision = 'newer', writes = 0;
+  try {
+    globalThis.fetch = async (path, init) => {
+      assert.match(String(path), /hosts\/remote\/proxy\/loopx\/api\/chat\/machine-configuration/);
+      if (String(path).endsWith('/preview')) return Response.json({ current_revision: revision, plan_revision: 'plan' });
+      if (String(path).endsWith('/apply')) {
+        const body = JSON.parse(String(init?.body));
+        assert.equal(body.expected_plan_revision, 'plan');
+        assert.equal(body.namespace, 'steward_executor');
+        writes++;
+        config = body.namespace_configuration;
+        return Response.json({ transaction_id: 'receipt' });
+      }
+      return Response.json({ revision: 'first', machine_configuration: { namespaces: { steward_executor: config } } });
+    };
+    const source = await readStewardModel('tok', 'remote');
+    const choice = { endpoint: 'second', model: 'new', effort: 'high' };
+    await assert.rejects(saveStewardModel('tok', source, choice));
+    assert.equal(writes, 0);
+    revision = 'first';
+    const after = await saveStewardModel('tok', source, choice);
+    assert.equal(writes, 1);
+    assert.deepEqual(after.config, { ...initial, executor_endpoint: 'second', executor_model: 'new', executor_reasoning_effort: 'high',
+      endpoint_models: { ...initial.endpoint_models, second: { model: 'new', reasoning_effort: 'high' } } });
+  } finally { globalThis.fetch = saved; }
+});
+
+for (const result of ['matching', 'wrong revision', 'wrong binding']) {
+test(`project model and Goal groups survive slow, stale diagnostics followed by ${result} readback`, async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let finish!: (value: Response) => void;
+  const diagnostics = new Promise<Response>(resolve => { finish = resolve; });
+  let verify!: (value: Response) => void;
+  const current = new Promise<Response>(resolve => { verify = resolve; });
+  let checked = 0;
+  const connection = { binding_id: 'notes', app_ref: 'assistant', project_ref: 'notes', project_title: 'Notes',
+    context_kind: 'project', audience: 'owner', context_available: true, grant: 'workspace_read', agent_targets: [],
+    executor_endpoint_id: 'runtime', executor_model: 'saved-model', executor_reasoning_effort: 'high' };
+  try {
+    globalThis.fetch = async (path, init) => {
+      assert.equal(init?.method ?? 'GET', 'GET');
+      if (String(path).endsWith('?view=settings')) return Response.json({ revision: 8, connections: [connection] });
+      if (String(path).endsWith('/private-conversations')) return diagnostics;
+      if (String(path).endsWith('?view=diagnostics&revision=8')) { checked++; return current; }
+      return Response.json({ connections: [{ connection_id: 'group', goal_id: 'delivery',
+        goal_title: 'Delivery', chat_name: 'Team updates', listener_status: 'listening' }] });
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: undefined, failed: false, onManageNotify: () => {} }));
+      await tick();
+    });
+    assert.match(textOf(renderer!.root), /saved-model · high/);
+    assert.ok(textOf(renderer!.root).includes(t('loopx.bridge.checking')));
+    await act(async () => {
+      finish(Response.json({ revision: 7, connections: [{ ...connection, executor_model: 'obsolete' }] }));
+      await tick();
+    });
+    assert.match(textOf(renderer!.root), /saved-model · high/);
+    assert.doesNotMatch(textOf(renderer!.root), /obsolete/);
+    assert.match(textOf(renderer!.root), /Team updates/);
+    assert.ok(textOf(renderer!.root).includes(t('loopx.bridge.checking')));
+    assert.equal(checked, 1);
+    await act(async () => {
+      verify(Response.json({ revision: result === 'wrong revision' ? 7 : 8,
+        connections: [{ binding_id: result === 'wrong binding' ? 'other' : 'notes', listener_status: 'listening' }] }));
+      await tick();
+    });
+    assert.match(textOf(renderer!.root), /Team updates/);
+    assert.match(textOf(renderer!.root), /saved-model · high/);
+    assert.equal(textOf(renderer!.root).includes(t('loopx.bridge.checking')), result !== 'matching');
+    if (result !== 'matching') assert.ok(renderer!.root.findAllByProps({ role: 'alert' }).length);
+  } finally { renderer?.unmount(); globalThis.fetch = saved; }
+});
+}
+
+test('Steward settings load independently of any Lark integration', async () => {
+  const { StewardSettings } = await import('../src/components/ExecutorModelEditor');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const calls: string[] = [];
+  try {
+    globalThis.fetch = async url => {
+      const route = String(url).split('/').at(-1)!;
+      calls.push(route);
+      if (route === 'capabilities') return Response.json({ adapters: [{ available: true, agent_id: 'local', display_name: 'Local' }] });
+      if (route === 'machine-configuration') return Response.json({ revision: 'current', machine_configuration: {
+        namespaces: { steward_executor: { executor_endpoint: 'local', executor_model: 'model', executor_reasoning_effort: 'high' } },
+      } });
+      if (route === 'agent-model-options') return Response.json({ agent_id: 'local', supported: true, model: {
+        options: [{ value: 'model', label: 'Available model', reasoning_efforts: ['high'] }],
+      } });
+      throw new Error('unexpected request');
+    };
+    await act(async () => {
+      renderer = create(React.createElement(StewardSettings, { hostId: null, onNavigate() {} }));
+      await tick();
+    });
+    assert.deepEqual(calls.sort(), ['agent-model-options', 'capabilities', 'machine-configuration']);
+    assert.match(textOf(renderer!.root), /Available model/);
+    assert.match(textOf(renderer!.root), /high/);
+    assert.equal(textOf(renderer!.root).includes(t('actions.save')), false);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('refresh inside the project editor reloads a replaced binding without writing the old selection', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let revision = 1;
+  let writes = 0;
+  try {
+    globalThis.fetch = async (path, init) => {
+      if (String(path).endsWith('/capabilities')) return Response.json({ adapters: [] });
+      if (init?.method === 'POST') writes++;
+      if (String(path).includes('/private-conversations')) return Response.json({ revision, connections: [{
+        binding_id: 'binding-' + revision, app_ref: 'assistant', project_ref: 'notes', project_title: 'Notes',
+        context_kind: 'project', audience: 'owner', context_available: true, grant: 'workspace_read', agent_targets: [],
+        executor_endpoint_id: 'local', executor_model: 'model-' + revision, executor_reasoning_effort: 'high',
+      }] });
+      return Response.json({ connections: [] });
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: undefined, failed: false, onManageNotify: () => {} }));
+      await tick();
+    });
+    const root = renderer!.root;
+    await act(async () => { findButton(root, t('pickers.modelAndEffort')).props.onClick(); await tick(); });
+    const editor = root.findByProps({ className: 'bridge-model-editor' });
+    assert.match(textOf(root), /model-1/);
+    revision++;
+    await act(async () => { findButton(editor, t('loopx.bridge.refresh')).props.onClick(); await tick(); });
+    assert.match(textOf(root), /model-2/);
+    assert.doesNotMatch(textOf(root), /model-1/);
+    assert.equal(writes, 0);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('parsePrivateConnections and readBridgeDiagnostics project secret-free stewardVoice diagnostics on Steward bindings only', async () => {
+  const saved = globalThis.fetch;
+  try {
+    const settingsOnly = parsePrivateConnections({
+      revision: 7,
+      app_steward_binding_id: 'bind-steward',
+      connections: [
+        {
+          binding_id: 'bind-steward',
+          app_ref: 'personal-steward',
+          context_kind: 'steward',
+          project_ref: 'proj-steward',
+          project_title: 'Steward Workspace',
+          context_available: true,
+          executor_endpoint_id: 'codex',
+          grant: 'portfolio_read',
+          audience: 'owner',
+        },
+        {
+          binding_id: 'bind-project',
+          app_ref: 'personal-assistant',
+          context_kind: 'project',
+          project_ref: 'proj-notes',
+          project_title: 'Notes',
+          context_available: true,
+          executor_endpoint_id: 'codex',
+          grant: 'workspace_read',
+          audience: 'owner',
+        },
+      ],
+    });
+    assert.equal(settingsOnly.connections[0]!.stewardVoice, null);
+    assert.equal(settingsOnly.connections[1]!.stewardVoice, null);
+
+    globalThis.fetch = async (path) => {
+      assert.match(String(path), /private-conversations\?view=diagnostics&revision=7$/);
+      return Response.json({
+        ok: true,
+        revision: 7,
+        connections: [
+          {
+            binding_id: 'bind-steward',
+            listener_status: 'listening',
+            pending_count: 0,
+            recovery_count: 0,
+            steward_voice: {
+              enabled: true,
+              provider: 'doubao',
+              profile_matched: true,
+              credential_configured: true,
+              ready: true,
+            },
+          },
+          {
+            binding_id: 'bind-project',
+            listener_status: 'listening',
+            pending_count: 0,
+            recovery_count: 0,
+          },
+        ],
+        stop_recoveries: [],
+      });
+    };
+
+    const merged = await readBridgeDiagnostics('tok', settingsOnly);
+    assert.deepEqual(merged.connections[0]!.stewardVoice, {
+      enabled: true,
+      provider: 'doubao',
+      profileMatched: true,
+      credentialConfigured: true,
+      ready: true,
+    });
+    assert.equal(merged.connections[1]!.stewardVoice, null);
+  } finally {
     globalThis.fetch = saved;
   }
 });

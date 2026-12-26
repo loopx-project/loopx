@@ -39,6 +39,9 @@ export interface RelayResponse {
 interface Task {
   spec: RelayTaskSpec;
   claimed: boolean;
+  /** A caller may abandon a read if the control socket carrying it goes away. */
+  releaseReadOnDisconnect?: boolean;
+  readSocket?: WebSocket;
   timer: NodeJS.Timeout;
   /** The request body still to be fetched by the machine. */
   body?: Readable | Buffer;
@@ -198,11 +201,16 @@ export class RelayLink {
   }
 
   /** Asks the machine's daemon one HTTP request; resolves as soon as its status and headers are known. */
-  request(spec: { method: string; path: string; headers: Record<string, string | string[]> }, body: Readable | Buffer | null, signal?: AbortSignal): Promise<RelayResponse> {
+  request(
+    spec: { method: string; path: string; headers: Record<string, string | string[]> },
+    body: Readable | Buffer | null,
+    { signal, releaseReadOnDisconnect }: { signal?: AbortSignal; releaseReadOnDisconnect?: boolean } = {},
+  ): Promise<RelayResponse> {
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       this.enqueue({
         spec: { id, kind: 'http', ...spec, body: body !== null },
+        releaseReadOnDisconnect: releaseReadOnDisconnect && spec.method === 'GET' && body === null,
         body: body ?? undefined,
         result: (req, res) => {
           const status = Number(req.headers['x-relay-status']) || 502;
@@ -293,6 +301,13 @@ export class RelayLink {
   }
 
   private detach(ws: WebSocket | null): void {
+    // Direct dispatch claims work before receipt. Losing that socket can strand a
+    // coordination read until timeout, even after a successor has connected.
+    for (const [id, task] of this.tasks) {
+      if ((ws && task.readSocket === ws) || (ws === this.ws && !task.claimed)) {
+        this.drop(id, new HttpError(502, 'this machine is not connected', { code: 'host_offline' }));
+      }
+    }
     if (ws !== this.ws) return;
     this.ws = null;
     this.pushEnabled = false;
@@ -303,7 +318,6 @@ export class RelayLink {
       this.code = 'relay_lost';
       this.error = 'the machine closed its connection';
     }
-    for (const [id, task] of this.tasks) if (!task.claimed) this.drop(id, new HttpError(502, 'this machine is not connected', { code: 'host_offline' }));
   }
 
   private enqueue(task: Omit<Task, 'claimed' | 'timer'>): void {
@@ -357,7 +371,10 @@ export class RelayLink {
     }
 
     if (batch.length) {
-      const specs = batch.map((task) => this.claimTask(task));
+      const specs = batch.map((task) => {
+        if (task.releaseReadOnDisconnect) task.readSocket = ws;
+        return this.claimTask(task);
+      });
       const pushedIds = specs.map((spec) => spec.id);
       ws.send(JSON.stringify({ type: 'tasks', tasks: specs }), (err) => {
         if (!err) return;

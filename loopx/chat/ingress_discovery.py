@@ -139,7 +139,7 @@ class TurnDiscoveryCacheMixin:
         session_id: str,
         client_turn_id: str,
     ) -> dict[str, object] | None:
-        from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _read_json
+        from .store import CHAT_TURN_SCHEMA_VERSION, _read_json
 
         hint_path = self._lookup_client_turn_hint(session_id, client_turn_id)
         if hint_path is None:
@@ -167,7 +167,7 @@ def turn_discovery_rows(
     read: Callable[[Path], dict[str, object]],
 ) -> Iterator[tuple[Path, dict[str, object], dict[str, object] | None]]:
     """Iterate cached terminal observations or freshly parsed Chat Turn rows."""
-    from ..chat_store import TERMINAL_TURN_STATES, _read_json
+    from .store import TERMINAL_TURN_STATES, _read_json
     from ..control_plane.collaboration.source_chat_observation import CHAT_TURN_SCHEMA_VERSION
 
     def terminal(path: Path, payload: Mapping[str, object]) -> dict[str, object] | None:
@@ -249,7 +249,7 @@ def turn_discovery_rows(
 
 
 def read_strict_turn_state(path: Path, *, session_id: str) -> dict[str, object]:
-    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES
+    from .store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES
 
     try:
         payload: object = json.loads(path.read_text(encoding="utf-8"))
@@ -310,8 +310,10 @@ def turn_for_client(
     host: IngressStoreHostProtocol,
     session_id: str,
     client_turn_id: str,
+    *,
+    observe_client: Callable[[str], None] | None = None,
 ) -> dict[str, object] | None:
-    """Return the persisted Turn owned by ``client_turn_id`` in ``session_id`` if any."""
+    """Return the verified match. Only a miss visits every other client ID."""
     hinted = host._read_verified_client_hint(session_id, client_turn_id)
     if hinted is not None:
         return hinted
@@ -319,7 +321,10 @@ def turn_for_client(
     if not turns_dir.is_dir():
         return None
     for path, observation, fresh in host._turn_discovery_rows(session_id, turns_dir, read_chat_json):
-        if observation.get("client_turn_id") != client_turn_id:
+        client = observation.get("client_turn_id")
+        if client != client_turn_id:
+            if observe_client is not None and isinstance(client, str):
+                observe_client(client)
             continue
         matched = host._matched_discovered_turn(session_id, client_turn_id, path, fresh)
         host._remember_client_turn_hint(session_id, client_turn_id, path)

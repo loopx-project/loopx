@@ -98,6 +98,115 @@ async function shot(page, name) {
 }
 const noOverflow = async page => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
 
+for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
+  const view = mobile ? 'phone' : 'desktop';
+  test(`Goal sidebar keeps the first conversation usable during a directory outage (${view}, ${theme})`, async t => {
+    const page = await pageFor(t, mobile, theme);
+    page.setDefaultTimeout(8000);
+    let offline = true;
+    await page.route('**/api/loopx/status.json*', route => {
+      if (!offline || new URL(route.request().url()).searchParams.has('goal_id')) return route.continue();
+      return route.fulfill({ status: 503, json: { error: 'loopx_core_unavailable' } });
+    });
+    await page.route('**/api/loopx/capabilities', route => route.fulfill({ status: 503, json: {} }));
+    await page.goto(daemon.base + '/#/thread/' + plain.id);
+    await page.reload();
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await page.getByTestId('sidebar-seg-loop').click();
+    const retry = page.locator('.sidebar .external-error[role="alert"] button');
+    await retry.waitFor();
+    const group = page.locator('[data-loop-goal="paused"]');
+    const add = group.locator('.loop-goal-add');
+    await add.scrollIntoViewIfNeeded();
+    assert.equal(await add.getAttribute('aria-disabled'), 'true');
+    if (mobile) {
+      const box = await add.boundingBox();
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+      await group.locator('.loop-goal-add:focus').waitFor();
+    } else {
+      await group.locator('.loop-goal-title').focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await group.locator('.loop-goal-rename:focus').count());
+      await page.keyboard.press('Escape');
+    }
+    const reason = group.locator('.loop-goal-reason');
+    await reason.waitFor();
+    assert.equal((await reason.innerText()).trim(), await add.getAttribute('aria-description'));
+    assert.equal(await group.locator('.thread-row.active').count(), 0);
+    await shot(page, `sidebar-outage-${view}-${theme}`);
+
+    // A locator click could wait out an overlay or scroll the target before clicking.
+    const first = group.locator('.loop-goal-members .thread-item').first();
+    const { x, y, hit } = await first.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      return { x, y, hit: button.contains(document.elementFromPoint(x, y)) };
+    });
+    assert.ok(hit, 'the first conversation owns its center even with the disabled action focused');
+    if (mobile) await page.touchscreen.tap(x, y);
+    else await page.mouse.click(x, y);
+    await page.locator('.topbar-title').filter({ hasText: paused.title }).waitFor();
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await group.locator(`.thread-row.active[data-thread-id="${paused.id}"]`).waitFor();
+    offline = false;
+    if (mobile) await retry.tap();
+    else await retry.click();
+    await retry.waitFor({ state: 'hidden' });
+    const active = page.locator('[data-loop-goal="proposal"]');
+    const capabilityRetry = active.locator('.loop-goal-reason button');
+    await active.locator('.loop-goal-add').focus();
+    await capabilityRetry.waitFor();
+    await page.keyboard.press('Tab');
+    assert.ok(await capabilityRetry.evaluate(button => button === document.activeElement));
+    const retried = page.waitForRequest('**/api/loopx/capabilities');
+    if (mobile) await capabilityRetry.tap();
+    else await page.keyboard.press('Enter');
+    await retried;
+    await noOverflow(page);
+  });
+}
+
+test('an unmatched host turn stays inline and a replaced Goal module cannot blank the workspace', async t => {
+  const now = new Date().toISOString();
+  goals[0].host_thread_activity = {
+    schema_version: 'loopx_host_thread_activity_v0', observed_at: now, completeness: 'complete',
+    threads: [{ agent_id: 'reviewer', host_surface: 'remote', state: 'turn_open', last_event_at: now }],
+  };
+  t.after(() => { delete goals[0].host_thread_activity; });
+  for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
+    const page = await pageFor(t, mobile, theme);
+    page.setDefaultTimeout(6000);
+    let requests = 0;
+    await page.route('**/assets/GoalSurfaceRenderer-*.js', route => {
+      requests++;
+      return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' });
+    });
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await page.getByTestId('sidebar-seg-loop').click();
+    const group = page.locator('[data-loop-goal="proposal"]');
+    const row = group.getByTestId('sidebar-dispatched-row');
+    await row.waitFor();
+    assert.equal(await row.locator('.wb-dispatch-source').innerText(), '外部活动');
+    await shot(page, `activity-${mobile ? 'phone' : 'desktop'}-${theme}`);
+    const start = page.url();
+    if (mobile) await row.tap();
+    else await row.press('Enter');
+    await group.locator('details[open] small').filter({ hasText: 'remote' }).waitFor();
+    assert.equal(page.url(), start);
+    assert.equal(requests, 0);
+    await noOverflow(page);
+    await shot(page, `turn-${mobile ? 'phone' : 'desktop'}-${theme}`);
+    await group.locator('.loop-goal-title').click();
+    const failure = page.locator('.goal-details [role="alert"]').filter({ hasText: '工作面' });
+    await failure.waitFor();
+    assert.equal(requests, 1);
+    await shot(page, `surface-recovery-${mobile ? 'phone' : 'desktop'}-${theme}`);
+    await failure.getByRole('button', { name: '详情' }).click();
+    await page.getByTestId('managed-goal-tab-tasks').waitFor();
+    await page.close();
+  }
+});
+
 test('packaged board shows Goal tags and persists the goal-only filter in desktop and mobile themes', async t => {
   for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
     const page = await pageFor(t, mobile, theme);
@@ -243,6 +352,58 @@ test('eight Core Goals with no Workbench bindings keep their reader and hide the
     await page.locator('[data-goal-detail="proposal"]').waitFor();
     await page.waitForURL(daemon.base + '/#/steward?goal=proposal');
     assert.match(await page.locator('.overview-goal[data-goal-id="proposal"]').textContent(), /Review the launch proposal/);
+    await page.close();
+  }
+});
+
+test('stopped Goals fold quietly below active Goals in the loop sidebar without horizontal jump across viewports and themes', async t => {
+  for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
+    const view = mobile ? 'phone' : 'desktop';
+    const page = await pageFor(t, mobile, theme);
+    const consoleErrors = [];
+    const pageErrors = [];
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text();
+      // The synthetic Core fixture returns 502 for optional unmocked Core endpoints.
+      if (text.includes('502 (Bad Gateway)')) return;
+      consoleErrors.push(text);
+    });
+    page.on('pageerror', err => pageErrors.push(err.message));
+    await page.goto(daemon.base + '/#/thread/' + plain.id);
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await page.getByTestId('sidebar-seg-loop').click();
+    const activeHeading = page.locator('[data-loop-goal="proposal"] .loop-goal-title');
+    await activeHeading.waitFor();
+    const toggle = page.getByTestId('sidebar-stopped-goals-toggle');
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('[data-loop-goal="paused"]').count(), 0, 'stopped Goal stays folded by default');
+    const boxBefore = await activeHeading.boundingBox();
+    assert.ok(boxBefore && boxBefore.width > 0, 'active Goal heading is visible');
+    await noOverflow(page);
+    await shot(page, `stopped-goals-collapsed-${view}-${theme}`);
+
+    if (mobile) await toggle.tap();
+    else await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    const stoppedGroup = page.locator('[data-loop-goal="paused"]');
+    await stoppedGroup.waitFor();
+    assert.equal(await stoppedGroup.locator('.loop-goal-reason').count(), 0, 'no redundant inactive reason row');
+    assert.equal(await stoppedGroup.locator('.loop-goal-add').getAttribute('aria-disabled'), 'true');
+    const boxExpanded = await activeHeading.boundingBox();
+    assert.equal(boxExpanded?.x, boxBefore.x, 'expanding stopped Goals never causes horizontal jump');
+    await noOverflow(page);
+    await shot(page, `stopped-goals-expanded-${view}-${theme}`);
+
+    if (mobile) await toggle.tap();
+    else await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('[data-loop-goal="paused"]').count(), 0);
+    const boxCollapsed = await activeHeading.boundingBox();
+    assert.equal(boxCollapsed?.x, boxBefore.x, 'collapsing stopped Goals preserves horizontal layout');
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
     await page.close();
   }
 });

@@ -3,7 +3,9 @@ import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireJsonObject, requireStringLiteral } from "../runtime_decode.ts";
+import { isCanonicalTodoId } from "../todos/identity.ts";
 import { CONVERSATION_ENTRY_SCHEMA, receiverDecision, sameRequest, workspaceRef } from "./semantic_request.ts";
+import {bindCheckedOutput, storedCheckedOutput} from "./checked_output.ts";
 import {requestRevisionReceiptContext} from "./request_control.ts";
 
 // Local storage keys, not task status or authority. Updates keep the existing
@@ -131,7 +133,9 @@ export function collaborationResultObservations(request: JsonObject, observation
         && value.provider_delivery_id !== returnMessageId(String(request.request_id), record.key)) {
       throw new EffectRuntimeRequestError("result provider delivery identity conflict");
     }
-    return { key: record.key, value, textSha256: record.text_sha256,
+    const checkedOutput = value.checked_output === undefined ? undefined
+      : storedCheckedOutput(request, record.key, value, record.text_sha256);
+    return { key: record.key, value, textSha256: record.text_sha256, checkedOutput,
       attachments: resultAttachments(value.attachments), remainingWork };
   });
   if (new Set(results.map((r) => r.key)).size !== results.length) {
@@ -171,6 +175,105 @@ export function collaborationResultObservations(request: JsonObject, observation
   return results;
 }
 
+/** A decision may be followed by any number of immutable conclusions on this revision. */
+export function latestReceiverResult(results: ReturnType<typeof collaborationResultObservations>, revision: unknown) {
+  const current = results.filter(r => (r.value.request_revision ?? 1) === revision);
+  return current.filter(r => r.value.phase === "conclusion").sort((a, b) => a.key.localeCompare(b.key)).at(-1)
+    ?? current.find(r => r.value.phase === "decision");
+}
+
+/**
+ * Bind receiver choices to the complete items handed to this invocation. No
+ * model field can supply the recipient, destination or revision. Proposed
+ * Todo IDs are references only. The same Core writer as the attached CLI
+ * checks the live request, Goal lifetime and ownership of the entire set.
+ */
+export function planReceiverActions(params: JsonObject): JsonObject {
+  const invalid = (): never => { throw new EffectRuntimeRequestError("invalid receiver action"); };
+  if (!Array.isArray(params.delivered) || !Array.isArray(params.actions) || params.actions.length > 4) {
+    return invalid();
+  }
+  const items = new Map<string, JsonObject>();
+  for (const value of params.delivered) {
+    const row = requireJsonObject(value, "delivered request");
+    const id = row.request_id;
+    if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id) || items.has(id)) return invalid();
+    items.set(id, row);
+  }
+  // Peer results belong to the requester. Their immutable version and read
+  // token come from this work invocation, independent of incoming briefs.
+  const peers = new Map<string, string>();
+  if (params.peer_returns !== undefined && !Array.isArray(params.peer_returns)) return invalid();
+  for (const value of (params.peer_returns ?? []) as unknown[]) {
+    const row = requireJsonObject(value, "supplied peer conclusion");
+    const {request_id: id, result_key: key, read_token: token} = row;
+    if (typeof id !== "string" || !BARE_SHA256_PATTERN.test(id)
+        || typeof key !== "string" || (key !== "conclusion" && !UPDATE_KEY.test(key))
+        || typeof token !== "string" || !BARE_SHA256_PATTERN.test(token)
+        || peers.has(id + ":" + key)) return invalid();
+    peers.set(id + ":" + key, token);
+  }
+  const keys = ["request_id", "decision", "reason", "link_current_todo", "related_todo_ids", "phase", "reply_text", "remaining_work"];
+  function bounded(value: unknown, max: number) {
+    if (typeof value !== "string" || !value.trim() || [...value].length > max || /[\uD800-\uDFFF]/u.test(value)) return invalid();
+    return value.trim();
+  }
+  const actions = params.actions.map(value => {
+    const input = requireJsonObject(value, "receiver action");
+    if (Object.hasOwn(input, "disposition")) {
+      const {request_id, result_key, read_token, disposition} = input;
+      if (!params.todo_id || Object.keys(input).length !== 4 || typeof request_id !== "string"
+          || typeof result_key !== "string" || typeof read_token !== "string"
+          || peers.get(request_id + ":" + result_key) !== read_token
+          || (disposition !== "accepted" && disposition !== "deferred" && disposition !== "rejected")) return invalid();
+      peers.delete(request_id + ":" + result_key);
+      return {request_id, result_key, read_token, disposition};
+    }
+    if (Object.keys(input).some(key => !keys.includes(key))) return invalid();
+    const id = input.request_id;
+    if (typeof id !== "string") return invalid();
+    const row = items.get(id);
+    if (!row) return invalid();
+    items.delete(id);
+    const action: JsonObject = {request_id: id};
+    let decision = receiverDecision(row.recorded_decision);
+    if (row.inbox_state === "pending" && row.recorded_decision === null) {
+      decision = receiverDecision(input.decision);
+      if (!decision) return invalid();
+      action.decision = decision;
+      action.reason = bounded(input.reason, 2000);
+    } else if (row.inbox_state !== "awaiting_conclusion" || !decision || input.decision !== undefined
+        || input.reason !== undefined) return invalid();
+    if (input.link_current_todo !== undefined && typeof input.link_current_todo !== "boolean") return invalid();
+    if (input.link_current_todo || input.related_todo_ids !== undefined) {
+      if (decision !== "adopt" || row.request_revision != null || params.committed !== true) return invalid();
+      if (input.link_current_todo && input.related_todo_ids !== undefined) return invalid();
+      const ids = input.link_current_todo ? [params.todo_id] : input.related_todo_ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 16 || new Set(ids).size !== ids.length
+          || !ids.every(id => typeof id === "string" && isCanonicalTodoId(id))) return invalid();
+      action.related_todo_ids = ids;
+    }
+    if (input.phase !== undefined || input.reply_text !== undefined) {
+      if (input.phase !== "conclusion" && (input.phase !== "decision" || row.source_kind === "peer")) return invalid();
+      action.phase = input.phase;
+      action.reply_text = bounded(input.reply_text, 2000);
+    }
+    if (input.remaining_work !== undefined) {
+      const work = resultRemainingWork(input.remaining_work);
+      if (!work || action.phase !== "conclusion" || decision !== "adopt") return invalid();
+      action.remaining_work = work;
+    }
+    if (row.remaining_work && action.phase === "conclusion") {
+      const key = row.latest_result_key;
+      if (typeof key !== "string" || !(key === "conclusion" || UPDATE_KEY.test(key))) return invalid();
+      action.expected_previous_result_key = key;
+    }
+    if (!action.phase && !action.decision && !action.related_todo_ids) return invalid();
+    return action;
+  });
+  return {actions};
+}
+
 export function planCollaborationResult(params: JsonObject): JsonObject {
   const request = requireJsonObject(params.request, "result request");
   const phase = requireStringLiteral(params.phase, ["decision", "conclusion"], "result phase");
@@ -200,7 +303,24 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
   const revision = context?.revision ?? 1;
   const primaryUpdate = `request-revision-${revision}`;
   const initialForRevision = conclusion && (conclusion.value.request_revision ?? 1) === revision;
-  const updateId = params.update_id ?? (controlled && phase === "conclusion" && conclusion && !initialForRevision ? primaryUpdate : null);
+  let updateId = params.update_id ?? (controlled && phase === "conclusion" && conclusion && !initialForRevision ? primaryUpdate : null);
+  if (params.expected_previous_result_key != null) {
+    // A late reply to an older revision advances the delivery chain (previous),
+    // but only a competing result on this revision invalidates the observed partial.
+    const last = latestReceiverResult(results, revision);
+    if (params.update_id != null || phase !== "conclusion" || !last?.remainingWork
+        || (context !== null && revision !== context.current_revision)
+        || last.key !== params.expected_previous_result_key) {
+      throw new EffectRuntimeRequestError("the original partial result changed before return");
+    }
+    const unchanged = last.textSha256 === createHash("sha256").update(params.text.trim()).digest("hex")
+      && JSON.stringify(last.remainingWork) === JSON.stringify(remainingWork)
+      && JSON.stringify(last.attachments) === JSON.stringify(attachments);
+    updateId = unchanged ? last.value.update_id ?? null : "managed-after-" + last.key;
+    if (!unchanged && updates.some(r => r.value.update_id === updateId)) {
+      throw new EffectRuntimeRequestError("result update identity conflict");
+    }
+  }
   const isUpdate = updateId !== undefined && updateId !== null;
   if (isUpdate && (typeof updateId !== "string" || !UPDATE_ID.test(updateId))) {
     throw new EffectRuntimeRequestError("a bounded update id is required");
@@ -228,7 +348,13 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
   if (!old || old.value.provider_delivery_id !== undefined) value.provider_delivery_id = returnMessageId(String(request.request_id), key);
   if (phase === "decision" && key !== phase) value.result_key = key;
   if (isUpdate) Object.assign(value, { result_key: key, update_id: updateId, previous_result_key: old?.value.previous_result_key ?? previous });
-  if (old && (old.textSha256 !== createHash("sha256").update(String(value.text)).digest("hex") || old.value.phase !== phase
+  const textDigest = old || params.checked_output != null
+    ? createHash("sha256").update(String(value.text)).digest("hex") : "";
+  if (params.checked_output != null || old?.checkedOutput) {
+    value.checked_output = bindCheckedOutput(request, key, value, textDigest,
+      params.checked_output, params.output_basis, old);
+  }
+  if (old && (old.textSha256 !== textDigest || old.value.phase !== phase
       || (old.value.request_revision ?? 1) !== revision
       || JSON.stringify(old.attachments) !== JSON.stringify(attachments)
       || JSON.stringify(old.remainingWork) !== JSON.stringify(remainingWork))) {

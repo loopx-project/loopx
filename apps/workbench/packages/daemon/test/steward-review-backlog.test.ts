@@ -48,7 +48,7 @@ async function waitFor(check: () => boolean) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 }
-async function harness(legacy = false, wakeEnabled = false) {
+async function harness(legacy = false) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-review-backlog-'));
   const cwd = join(dir, 'repo'); mkdirSync(cwd);
   const dataDir = join(dir, 'data'); const store = new Store(dataDir);
@@ -61,7 +61,7 @@ async function harness(legacy = false, wakeEnabled = false) {
       'Keep evidence', '[]', NULL, '2026-11-01T00:00:00Z')`);
   const adapter = new FakeAdapter(); const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([cwd]), new AttachmentStore(dataDir));
-  const options = { store, manager, adapters, dataDir, wakeEnabled, wakeDebounceMs: 80, wakeNow: () => now, wakeStartedAtMs: now,
+  const options = { store, manager, adapters, dataDir,
     supervision: { enabled: true, startTimer: false, autoReviewOnIdle: false, now: () => now } };
   const ledger = new StewardLedgerService(options);
   const server = createHttpServer({ manager, trusted: true, version: 'test', stewardLedger: ledger });
@@ -192,12 +192,13 @@ test('dismiss preserves prior review evidence, reviews and memory and cannot be 
     assert.equal((await h.surface()).stewardReviewing.some(x => x.threadId === item.threadId), false);
   } finally { await h.cleanup(); }
 });
-test('owner dismissal during independent automatic review prevents stale acceptance from committing', async () => {
+test('owner dismissal during evidence collection prevents a stale observation from committing', async () => {
   const h = await harness();
   let entered = false; let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const auto = new StewardLedgerService({ ...h.options, supervision: { ...h.options.supervision, autoReviewOnIdle: true,
-    independentReviewer: async () => { entered = true; await gate; return { verdict: 'accepted', summary: 'Stale acceptance', findings: [] }; } } });
+  const auto = new StewardLedgerService({ ...h.options, supervision: { ...h.options.supervision, autoReviewOnIdle: true } });
+  const reader = auto.supervision as unknown as { collectReadonlyGitEvidence(): Promise<string | null> };
+  reader.collectReadonlyGitEvidence = async () => { entered = true; await gate; return null; };
   let ticking: ReturnType<typeof auto.supervision.tick> | undefined;
   try {
     const item = await h.task(); h.ledger.supervision.grantTaskSupervision(item.id, { actions: ['review'] });
@@ -210,6 +211,48 @@ test('owner dismissal during independent automatic review prevents stale accepta
     assert.equal((await h.surface()).stewardReviewing.length, 0);
   } finally { release(); await ticking; auto.dispose(); await h.cleanup(); }
 });
+test('a plain reply stays unverified and read-only tasks cannot be sent for rework', async () => {
+  const h = await harness();
+  try {
+    const item = await h.task({}, 'All done.');
+    const result = await h.ledger.supervision.reviewTask(item.id);
+    assert.equal(result.verdict, 'pending_verification');
+    assert.equal(h.ledger.dispatch.getTask(item.id)?.status, 'idle');
+    const read = await h.task({ readonly: true });
+    await assert.rejects(h.ledger.supervision.reviewTask(read.id, { verdict: 'rework' }), /readonly_task/);
+    assert.equal(h.adapter.prompts.length, 2);
+    assert.equal(h.ledger.supervision.listTaskReviews(read.id).length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test('owner and steward cannot dispatch the same rework round twice', async () => {
+  const h = await harness();
+  const original = h.ledger.dispatch.agentSend.bind(h.ledger.dispatch);
+  let sends = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let first: Promise<unknown> | undefined;
+  try {
+    const item = await h.task();
+    h.ledger.supervision.grantTaskSupervision(item.id);
+    h.adapter.scripts.push(async () => ({ stopReason: 'end_turn' }));
+    h.ledger.dispatch.agentSend = async (...args) => {
+      sends++;
+      if (sends === 1) await gate;
+      return original(...args);
+    };
+    first = h.ledger.supervision.resolveEscalatedReview(item.id, 'rework');
+    await waitFor(() => sends > 0);
+    await assert.rejects(h.ledger.supervision.reviewTask(item.id, { verdict: 'rework' }), /task_review_inactive/);
+    release();
+    await first;
+    assert.equal(sends, 1);
+    assert.equal(h.store.listTurns(item.threadId!).length, 2);
+    assert.equal(h.row(item.id)?.rework_count, 1);
+    assert.equal(h.ledger.supervision.listTaskReviews(item.id).length, 1);
+  } finally { release(); await first?.catch(() => undefined); await h.cleanup(); }
+});
+
 for (const outcome of ['resolved', 'rejected'] as const) test(`owner dismiss fences an awaiting legacy rework send when ${outcome}`, async () => {
   const h = await harness(); const original = h.ledger.dispatch.agentSend;
   let entered = false; let release!: (value: Awaited<ReturnType<typeof original>>) => void; let reject!: (error: Error) => void;
@@ -251,7 +294,7 @@ for (const intervention of ['dismiss', 'task_fence', 'thread_fence', 'thread_pro
     const loopx = new LoopxService({ dataDir: h.dataDir, adapters: h.options.adapters, dirs: new Workdirs([h.cwd]) });
     loopx.attach(h.manager); h.manager.loopx = loopx;
     adapter.sessionLocation = async () => { entered = true; await gate; return { configDir: join(h.dataDir, 'fake-config'), sessionPath: null }; };
-    review = h.ledger.supervision.reviewTask(item.id, { verdict: 'rework', summary: 'Needs correction', automatic: intervention === 'revoke_grant' });
+    review = h.ledger.supervision.reviewTask(item.id, { verdict: 'rework', summary: 'Needs correction' });
     const settled = review.then(() => null, error => error); await waitFor(() => entered);
     if (intervention === 'dismiss') assert.deepEqual((await h.post({ taskIds: [item.id], action: 'dismiss' })).body, result('dismiss', [item.id]));
     if (intervention === 'task_fence') h.store.db.prepare('UPDATE steward_tasks SET supervision_fenced = 1 WHERE id = ?').run(item.id);
@@ -264,40 +307,6 @@ for (const intervention of ['dismiss', 'task_fence', 'thread_fence', 'thread_pro
     assert.deepEqual(h.row(item.id), before); assert.deepEqual(h.ledger.supervision.listTaskReviews(item.id), receipts);
     assert.equal(h.ledger.dispatch.getTask(item.id)?.status, 'idle'); assert.ok(error instanceof HttpError && [403, 409].includes(error.status));
   } finally { release(); await review?.catch(() => undefined); adapter.sessionLocation = location; h.manager.loopx = null; await h.cleanup(); }
-});
-for (const queued of [false, true]) for (const intervention of ['none', 'dismiss', 'done', 'archived'] as const)
-  test(`main wake rechecks ${intervention} at ${queued ? 'real dequeue' : 'debounce delivery'}`, async () => {
-  const h = await harness(false, true); let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  try {
-    const item = await h.task(); const parent = await h.manager.createThread({ agent: 'codex', cwd: h.cwd, title: 'Main conversation' });
-    if (queued) {
-      h.adapter.scripts.push(async () => { await gate; return { stopReason: 'end_turn' }; });
-      await h.manager.startTurn(parent.id, { text: 'Existing owner work' }); await waitFor(() => h.adapter.prompts.length === 2);
-    }
-    const starts = Number(queued); const prompts = h.adapter.prompts.length;
-    h.store.db.prepare('UPDATE steward_tasks SET return_route_json = ? WHERE id = ?')
-      .run(JSON.stringify({ channel: 'main_conversation', parentThreadId: parent.id, originId: parent.id }), item.id);
-    const signal = { reason: 'idle' as const, turnId: item.lastTurnId };
-    assert.equal(h.ledger.dispatch.notifyMainWake(item.id, signal), true);
-    if (queued) await waitFor(() => h.manager.threadView(parent.id).queued.length === 1);
-    if (intervention === 'dismiss') assert.deepEqual((await h.post({ taskIds: [item.id], action: 'dismiss' })).body, result('dismiss', [item.id]));
-    if (intervention === 'done') h.store.setThreadProgress(parent.id, { doneAt: new Date(h.now).toISOString() });
-    if (intervention === 'archived') h.store.updateThread(parent.id, { archivedAt: new Date(h.now).toISOString() });
-    const closed = h.store.getThread(parent.id)!; release();
-    if (intervention === 'none') await waitFor(() => h.store.listEventsOfType(parent.id, 'turn.started').length === starts + 1 && h.store.getThread(parent.id)?.status === 'idle');
-    else if (queued) await waitFor(() => h.store.getThread(parent.id)?.status === 'idle' && Boolean(h.manager.threadView(parent.id).queued[0]?.error));
-    else await new Promise(resolve => setTimeout(resolve, 180));
-    assert.equal(h.store.listEventsOfType(parent.id, 'turn.started').length, starts + Number(intervention === 'none'));
-    assert.equal(h.adapter.prompts.length, prompts + Number(intervention === 'none'));
-    assert.equal(h.store.getThread(parent.id)?.doneAt, closed.doneAt); assert.equal(h.store.getThread(parent.id)?.archivedAt, closed.archivedAt);
-    if (intervention === 'dismiss') assert.equal(h.row(item.id)?.review_status, 'dismissed_by_owner');
-    if (!queued && intervention !== 'none') {
-      assert.equal(h.ledger.dispatch.getTask(item.id)?.mainWakeFingerprint ?? null, null);
-      assert.equal(h.ledger.dispatch.getTask(item.id)?.mainWokenAt ?? null, null);
-      assert.equal(h.ledger.dispatch.notifyMainWake(item.id, signal), false);
-    }
-  } finally { release(); await h.cleanup(); }
 });
 const badInputs: ReadonlyArray<readonly [string, { taskIds?: unknown; action?: unknown; reason?: unknown }]> = [
   ['empty ids', { taskIds: [], action: 'accept' }], ['missing ids', { action: 'accept' }],
@@ -392,6 +401,43 @@ for (const action of ['accept', 'dismiss'] as const) test(`batch ${action} isola
     assert.ok(h.ledger.supervision.memory.list({ projectRoot: h.cwd }).every(x => x.taskId !== broken.id));
   } finally { await h.cleanup(); }
 });
+test('a fresh service reuses the pending receipt and never overwrites a later escalation', async () => {
+  const h = await harness();
+  try {
+    const item = await h.task();
+    const report = await h.ledger.supervision.reviewTask(item.id);
+    const reopened = new StewardLedgerService(h.options);
+    try {
+      const service = reopened.supervision;
+      const reader = service as unknown as { collectReadonlyGitEvidence(): Promise<string | null> };
+      reader.collectReadonlyGitEvidence = async () => { throw new Error('duplicate evidence read'); };
+      assert.equal((await service.reviewTask(item.id)).id, report.id);
+      const decision = await h.ledger.supervision.reviewTask(item.id, { verdict: 'rework', forceEscalate: true });
+      assert.equal((await service.reviewTask(item.id)).id, decision.id);
+      assert.equal(h.row(item.id)?.review_status, 'escalated');
+      assert.deepEqual(service.listTaskReviews(item.id).map(r => r.id), [decision.id, report.id]);
+      assert.equal(h.adapter.prompts.length, 1);
+    } finally { reopened.dispose(); }
+  } finally { await h.cleanup(); }
+});
+
+test('single review write failures leave no pending, escalation or acceptance effects', async () => {
+  const h = await harness();
+  try {
+    const item = await h.task();
+    h.store.db.exec(`CREATE TEMP TRIGGER fail_single BEFORE INSERT ON steward_task_reviews
+      BEGIN SELECT RAISE(ABORT, 'synthetic record failure'); END`);
+    for (const body of [{}, { verdict: 'accepted' }, { verdict: 'rework', forceEscalate: true }]) {
+      const response = await h.post(body, `/api/steward/tasks/${item.id}/review`);
+      assert.equal(response.status, 500);
+      assert.equal(h.row(item.id), undefined);
+      assert.equal(h.ledger.dispatch.getTask(item.id)?.status, 'idle');
+      assert.deepEqual(h.ledger.supervision.listTaskReviews(item.id), []);
+      assert.deepEqual(h.ledger.supervision.memory.list({ projectRoot: h.cwd }), []);
+    }
+  } finally { await h.cleanup(); }
+});
+
 test('batch accept rolls back all acceptance effects when review INSERT fails and continues with the good item', async () => {
   const h = await harness();
   try {
@@ -445,7 +491,7 @@ test('clean summaries select worker closeout, thread report then criteria count 
     h.store.setThreadProgress(b.threadId!, { report: { stage: 'review', note: 'Export report ready', at: new Date(h.now).toISOString() } });
     await h.ledger.supervision.tick(h.now);
     const surface = await h.surface();
-    for (const [id, source, summary] of [[a.id, 'worker_closeout', 'Fixed export quoting'], [b.id, 'thread_report', 'Export report ready'], [c.id, 'criteria_count', '待管家核验 2 项验收标准']]) {
+    for (const [id, source, summary] of [[a.id, 'worker_closeout', 'Fixed export quoting'], [b.id, 'thread_report', 'Export report ready'], [c.id, 'criteria_count', '待核验 2 项验收标准']]) {
       const item = surface.stewardReviewing.find(x => x.taskId === id)!;
       assert.ok(item); assert.equal(item.summarySource, source); assert.equal(item.summary, summary);
       assert.doesNotMatch(item.summary!, /Worker 自述|<closeout|steward_accepted/);
@@ -512,7 +558,7 @@ for (const source of ['worker_closeout', 'criteria_count'] as const) test(`limit
     const surface = await h.surface(); const projected = surface.stewardReviewing.find(x => x.taskId === item.id);
     assert.ok(projected, 'linked idle writable review must not depend on optional thread report');
     assert.equal(projected.reviewAgeBucket, 'stale_backlog'); assert.equal(projected.summarySource, source);
-    assert.equal(projected.summary, source === 'worker_closeout' ? 'Fixed export quoting' : '待管家核验 1 项验收标准');
+    assert.equal(projected.summary, source === 'worker_closeout' ? 'Fixed export quoting' : '待核验 1 项验收标准');
     assert.equal(surface.counts.stewardReviewing, 1); assert.equal(surface.counts.stewardReviewingRecent, 0); assert.equal(surface.counts.stewardReviewingBacklog, 1);
     assert.equal(h.ledger.dispatch.getTask(item.id)?.status, 'idle');
   } finally { await h.cleanup(); }
@@ -553,5 +599,136 @@ test('existing SQLite supervision schema migrates idempotently and preserves old
     const columns = (h.store.db.prepare('PRAGMA table_info(steward_task_supervision)').all() as Array<{ name: string }>).map(x => x.name);
     assert.equal(columns.filter(x => x === 'dismissed_at').length, 1); assert.equal(columns.filter(x => x === 'dismiss_reason').length, 1);
     assert.equal(legacy?.last_summary, 'Keep evidence'); assert.equal(legacy?.rework_count, 2); assert.equal(legacy?.last_reviewed_turn_id, 'old-turn');
+  } finally { await h.cleanup(); }
+});
+
+test('review, worker evidence and scheduled retries all belong to the current task turn', async () => {
+  const h = await harness();
+  try {
+    const task = await h.task();
+    const { supervision } = h.ledger;
+    await supervision.tick(h.now);
+    await supervision.reviewTask(task.id);
+    const facts = supervision.currentTaskEvidence(task);
+    assert.equal(facts?.closeout?.verification, 'agent_reported');
+    assert.equal(facts?.review?.reviewStatus, 'pending_verification');
+    assert.equal(supervision.currentTaskEvidence({ ...task, lastTurnId: 'older' }), null);
+    h.adapter.scripts.push(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'New attempt without a closeout.' } });
+      return { stopReason: 'end_turn' };
+    });
+    await h.manager.startTurn(task.threadId!, { text: 'Check the source again' });
+    await waitFor(() => h.store.getThread(task.threadId!)?.status === 'idle');
+    assert.equal(supervision.currentTaskEvidence(task), null);
+    const latest = h.store.latestStartedTurn(task.threadId!)!.turnId;
+    assert.notEqual(latest, task.lastTurnId);
+    assert.deepEqual(supervision.currentTaskEvidence({ ...task, lastTurnId: latest }),
+      { review: null, closeout: null, nextRetryAt: null });
+    const surface = (await h.surface()).stewardReviewing.find(row => row.taskId === task.id);
+    assert.equal(surface?.reviewStatus, undefined);
+    assert.notEqual(surface?.summarySource, 'worker_closeout');
+  } finally { await h.cleanup(); }
+});
+
+test('a stale report cannot approve, rework or dismiss the next Turn of the same task', async () => {
+  const h = await harness();
+  try {
+    const task = await h.task();
+    const service = h.ledger.supervision;
+    const route = `/api/steward/tasks/${task.id}/review`;
+    await service.reviewTask(task.id, { verdict: 'rework', forceEscalate: true });
+    const original = (await h.surface()).inlineCards.find(c => c.kind === 'review_escalated' && c.taskId === task.id);
+    assert.ok(original?.kind === 'review_escalated');
+    assert.equal((await h.post({ action: 'rework', expectedLastTurnId: original.turnId }, route)).status, 200);
+    await waitFor(() => h.store.listTurns(task.threadId!).length === 2 && h.store.getThread(task.threadId!)?.status === 'idle');
+    const current = h.store.latestStartedTurn(task.threadId!)!.turnId;
+    assert.notEqual(current, task.lastTurnId);
+    assert.equal(service.getEscalatedReviews().some(c => c.taskId === task.id), false);
+    assert.equal(original.turnId, task.lastTurnId);
+    const pending = (await h.surface()).stewardReviewing.find(c => c.taskId === task.id);
+    assert.equal(pending?.turnId, current);
+    const before = h.row(task.id);
+    for (const body of [{ action: 'accept' }, { action: 'rework' }, { verdict: 'accepted' }, {}]) {
+      assert.equal((await h.post({ ...body, expectedLastTurnId: original.turnId }, route)).status, 409);
+    }
+    assert.deepEqual(h.row(task.id), before);
+    assert.equal(service.listTaskReviews(task.id).length, 2);
+    assert.equal(h.adapter.prompts.length, 2);
+    assert.equal(service.memory.list({ projectRoot: h.cwd }).length, 0);
+    const other = await h.task();
+    const expectedLastTurnIds = { [task.id]: original.turnId, [other.id]: other.lastTurnId };
+    const batch = await h.post({ action: 'accept', taskIds: [task.id, other.id], expectedLastTurnIds });
+    assert.deepEqual(batch.body.updated, [other.id]);
+    assert.deepEqual(batch.body.skipped, [{ taskId: task.id, reason: 'task_review_inactive' }]);
+    const dismiss = await h.post({ action: 'dismiss', taskIds: [task.id], expectedLastTurnIds: {} });
+    assert.deepEqual(dismiss.body.updated, []);
+    assert.deepEqual(h.row(task.id), before);
+    assert.equal((await h.post({ action: 'accept', expectedLastTurnId: current }, route)).status, 200);
+    assert.ok(service.listTaskReviews(task.id).some(r => r.verdict === 'accepted' && r.turnId === current));
+  } finally { await h.cleanup(); }
+});
+
+test('a separate user Turn retires an escalation without assuming ownership of the task', async () => {
+  const h = await harness();
+  try {
+    const task = await h.task();
+    await h.ledger.supervision.reviewTask(task.id, { verdict: 'rework', forceEscalate: true });
+    await h.manager.startTurn(task.threadId!, { text: 'Follow up separately' });
+    await waitFor(() => h.store.getThread(task.threadId!)?.status === 'idle');
+    assert.equal(h.ledger.supervision.getEscalatedReviews().length, 0);
+    const current = await h.task();
+    const surface = await h.surface();
+    assert.deepEqual(surface.stewardReviewing.map(row => row.taskId), [current.id]);
+    assert.equal(surface.counts.stewardReviewing, 1);
+    assert.equal((await h.post({ action: 'accept', expectedLastTurnId: current.lastTurnId },
+      `/api/steward/tasks/${current.id}/review`)).status, 200);
+    h.store.setThreadProgress(task.threadId!, { report: { stage: 'review', note: 'Separate question', at: new Date(h.now).toISOString() } });
+    fillTaskWindow(h.store, current.id);
+    assert.ok(h.ledger.dispatch.listTasks({ limit: 200 }).every(row => row.id !== task.id));
+    assert.equal((await h.surface()).counts.stewardReviewing, 0);
+    assert.ok(h.store.getThread(task.threadId!));
+    const route = `/api/steward/tasks/${task.id}/review`;
+    for (const expectedLastTurnId of [task.lastTurnId, h.store.latestStartedTurn(task.threadId!)!.turnId, null]) {
+      assert.equal((await h.post({ action: 'accept', expectedLastTurnId }, route)).status, 409);
+    }
+  } finally { await h.cleanup(); }
+});
+
+for (const stale of [true, false]) test(`capped owner rework with ${stale ? 'intervening' : 'unchanged'} Turn`, async () => {
+  const h = await harness();
+  try {
+    const task = await h.task();
+    const service = h.ledger.supervision;
+    const thread = task.threadId!;
+    const rework = () => h.post({ action: 'rework', expectedLastTurnId: h.store.latestStartedTurn(thread)!.turnId },
+      `/api/steward/tasks/${task.id}/review`);
+    for (const turns of [2, 3]) {
+      assert.equal((await rework()).status, 200);
+      await waitFor(() => h.store.listTurns(thread).length === turns && h.store.getThread(thread)?.status === 'idle');
+    }
+    assert.equal((await service.reviewTask(task.id, { verdict: 'rework' })).verdict, 'escalated');
+    const before = h.row(task.id);
+    assert.equal(before?.rework_count, 2);
+    assert.ok(before?.escalated_at);
+    const reviews = service.listTaskReviews(task.id);
+    if (stale) {
+      service['collectReadonlyGitEvidence'] = async () => {
+        await h.manager.startTurn(thread, { text: 'Separate user request' });
+        await waitFor(() => h.store.getThread(thread)?.status === 'idle');
+        return null;
+      };
+      assert.equal((await rework()).status, 409);
+      assert.deepEqual(h.row(task.id), before);
+      assert.deepEqual(service.listTaskReviews(task.id), reviews);
+    } else {
+      assert.equal((await rework()).status, 200);
+      await waitFor(() => h.store.getThread(thread)?.status === 'idle');
+      assert.equal(h.row(task.id)?.rework_count, 2);
+      assert.equal(h.row(task.id)?.review_status, 'rework_requested');
+      assert.equal(h.row(task.id)?.escalated_at, null);
+      assert.equal(service.listTaskReviews(task.id).length, reviews.length + 1);
+      assert.equal((await service.reviewTask(task.id, { verdict: 'rework' })).verdict, 'escalated');
+    }
+    assert.equal(h.store.listTurns(thread).length, 4);
   } finally { await h.cleanup(); }
 });

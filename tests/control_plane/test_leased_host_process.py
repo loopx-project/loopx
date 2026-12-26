@@ -6,8 +6,10 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
-from datetime import UTC, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 import pytest
 from canonical_authority_fixture import (
@@ -23,6 +25,7 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from loopx.control_plane.turn_driver.host_process_transport import (
     HOST_PROCESS_RECORD_ENV, execution_host_drain, host_process_supervisor_record, run_host_process,
 )
+from loopx.control_plane.work_items.task_lease import acquire_task_lease
 from tests.control_plane.host_process_fixture import COUNTER_PROCESS_SOURCE
 
 
@@ -33,22 +36,18 @@ def _module_sqlite_runtime(tmp_path_factory):
         yield
 
 
-def _build_canonical_execution(tmp_path, *, provider: str, ttl_seconds: int = 4):
+# Give setup and process ownership checks a full minute. Deadline tests
+# choose their own short TTL so they still cross the original expiry.
+def _build_canonical_execution(tmp_path, *, provider: str = "sqlite", ttl_seconds: int = 60):
+    tmp_path.mkdir(exist_ok=True)
     state, registry, runtime = tmp_path / "state.md", tmp_path / "registry.json", tmp_path / "runtime"
     state.write_text("# Synthetic leased Host\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
         "id": "host-goal", "repo": str(tmp_path), "state_file": "state.md",
         "coordination": {"registered_agents": ["worker"]},
     }]}))
-    now = datetime.now(UTC).replace(microsecond=0)
-    def iso(value):
-        return value.isoformat().replace("+00:00", "Z")
-    lease = {"schema_version": "task_lease_v0", "goal_id": "host-goal", "todo_id": "todo_host",
-        "owner": "worker", "idempotency_key": "original-execution", "version": 1, "lease_epoch": 1,
-        "status": "active", "write_scopes": [], "acquire_ttl_seconds": ttl_seconds,
-        "acquired_at": iso(now), "updated_at": iso(now), "expires_at": iso(now + timedelta(seconds=ttl_seconds))}
     projection = build_todo_runtime_shadow_projection(goal_id="host-goal", handoff_mode="hard_lease",
-        leases=[lease], todos=[{"schema_version": "todo_item_v0", "todo_id": "todo_host", "role": "agent",
+        todos=[{"schema_version": "todo_item_v0", "todo_id": "todo_host", "role": "agent",
             "status": "open", "done": False, "archive_state": "active", "text": "Execute synthetic work",
             "claimed_by": "worker", "task_class": "advancement_task", "index": 1, "source_section": "Agent Todo"}])
     for todo in projection["todos"]:
@@ -59,6 +58,14 @@ def _build_canonical_execution(tmp_path, *, provider: str, ttl_seconds: int = 4)
         "contract_fields": list(TODO_DOMAIN_RECORD_FIELDS), "todo_count": 1,
         "records_sha256": hashlib.sha256(canonical_bytes(projection["todos"])).hexdigest()}
     initialize_canonical_authority(runtime, "host-goal", projection, state_path=state, provider=provider)
+    # Start the real lease after provider initialization. Cold setup must
+    # not spend the deadline intended for the Host and its proof commands.
+    acquired = acquire_task_lease(registry_path=registry, runtime_root=runtime, goal_id="host-goal",
+        todo_id="todo_host", owner="worker", idempotency_key="original-execution",
+        expected_version=0, ttl_seconds=ttl_seconds)
+    lease = acquired["lease"]
+    assert acquired["acquired"] and lease["version"] == lease["lease_epoch"] == 1
+    assert lease["acquire_ttl_seconds"] == ttl_seconds
     cli = [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json"]
     selected = ["--goal-id", "host-goal", "--todo-id", "todo_host"]
     context = {"lease": lease, "ttl_seconds": ttl_seconds,
@@ -70,68 +77,78 @@ def _build_canonical_execution(tmp_path, *, provider: str, ttl_seconds: int = 4)
     return context, command, selected
 
 
-@pytest.fixture
-def canonical_execution(tmp_path):
-    yield _build_canonical_execution(tmp_path, provider="sqlite", ttl_seconds=4)
-
-
-@pytest.fixture(params=["file", "sqlite"])
-def canonical_execution_by_provider(tmp_path, request):
-    yield _build_canonical_execution(tmp_path, provider=request.param, ttl_seconds=4)
-
-
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
-@pytest.mark.parametrize("revoke", [False, True])
-def test_long_ttl_checks_authority_without_rewriting_lease(canonical_execution, tmp_path, revoke):
-    context, command, selected = canonical_execution
+def test_long_ttl_checks_authority_without_rewriting_lease(tmp_path):
+    # Overlap the periodic proof checks. Identical lease IDs in
+    # separate stores must remain independent when only one is revoked.
+    healthy, revoked = tmp_path / "healthy", tmp_path / "revoked"
+    barrier = threading.Barrier(2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(_check_long_lease, healthy, _build_canonical_execution(healthy), revoke=False, barrier=barrier)
+        _check_long_lease(revoked, _build_canonical_execution(revoked), revoke=True, barrier=barrier)
+        active.result()
+
+
+def _check_long_lease(tmp_path, execution, *, revoke: bool, barrier: threading.Barrier | None = None):
+    context, command, selected = execution
     command("task-lease", "renew", *selected, "--owner", "worker", "--idempotency-key",
             "original-execution", "--expected-version", "1", "--ttl-seconds", "2700")
     context["lease"] = command("task-lease", "inspect", *selected)["lease"]
     context["ttl_seconds"] = 2700
+    context["max_proof_interval_ms"] = 400
     version = context["lease"]["version"]
-    trace = tmp_path / "commands.jsonl"
-    relay = """import json,subprocess,sys
-from pathlib import Path
-with Path(sys.argv[1]).open('a') as stream:
-    stream.write(json.dumps({'phase':sys.argv[2]})+'\\n')
-result=subprocess.run(sys.argv[3:],capture_output=True,text=True)
-print(result.stdout,end='')
-sys.exit(result.returncode)
+    trace = tmp_path / "commands"
+    relay = """import os,sys
+with open(sys.argv[1], 'a') as stream: print(sys.argv[2], file=stream)
+os.execv(sys.argv[3], sys.argv[3:])
 """
     for field, phase in (("renew_argv", "renew"), ("read_argv", "read")):
         context[field] = [sys.executable, "-c", relay, str(trace), phase, *context[field]]
     released = []
+    synced = False
 
     def ready(_text):
+        nonlocal synced
+        if barrier is not None and not synced:
+            synced = True
+            barrier.wait(timeout=15)
         if revoke and not released:
             released.append(command("task-lease", "release", *selected, "--owner", "worker",
                 "--idempotency-key", "original-execution", "--expected-version", str(version)))
 
+    # Only revocation may stop the revoked Host. A fixed sleep could let it
+    # exit during a slow release and exercise final proof instead of renewal.
+    host = "print('ready', flush=True)\n" + (
+        "import signal; signal.pause()" if revoke else
+        "import time; time.sleep(1.5); print('finished')"
+    )
     started = time.monotonic()
-    observed = run_host_process([sys.executable, "-c",
-        "import time;print('ready',flush=True);time.sleep(33);print('finished')"],
-        project=tmp_path, input_text="", timeout_seconds=50, delegated_lease=context, on_stdout=ready)
-    phases = [json.loads(line)["phase"] for line in trace.read_text().splitlines()]
+    observed = run_host_process([sys.executable, "-c", host],
+        project=tmp_path, input_text="", timeout_seconds=15, delegated_lease=context, on_stdout=ready)
+    phases = trace.read_text().splitlines()
     current = command("task-lease", "inspect", *selected)["lease"]
     assert "renew" not in phases, "periodic proof must not rewrite a healthy long-lived lease"
     assert phases.count("read") >= (2 if revoke else 3), phases
     assert current["lease_epoch"] == context["lease"]["lease_epoch"]
     assert current["idempotency_key"] == context["lease"]["idempotency_key"]
     if revoke:
-        assert released[0]["ok"] is True
+        assert released[0]["ok"] is True and current["status"] == "released"
         assert observed["outcome"] == "cancelled" and observed["output_complete"] is False
         assert observed["lease_failure"] == {"reason": "lease_inactive", "boundary": "renewal"}
-        assert time.monotonic() - started < 45, "revocation must retain the existing proof cadence"
+        assert time.monotonic() - started < 12, "revocation must retain the configured proof cadence"
     else:
         assert observed["outcome"] == "exited" and observed["output_complete"] is True
         assert "lease_failure" not in observed
-        assert current["version"] == version
+        assert current["status"] == "active" and current["version"] == version
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
 @pytest.mark.parametrize("fault", ["rejected", "hung", "lost_reply", "late_reply"])
-def test_real_renewal_faults_keep_original_deadline_and_identity(canonical_execution, tmp_path, fault, record_property):
-    context, command, selected = canonical_execution
+def test_real_renewal_faults_keep_original_deadline_and_identity(tmp_path, fault, record_property):
+    # Successful recovery needs two real CLI renewals and a canonical read
+    # before expiry. Keep the short deadline for all failure paths.
+    ttl = 8 if fault == "lost_reply" else 4
+    context, command, selected = _build_canonical_execution(tmp_path, ttl_seconds=ttl)
     if fault == "rejected":
         context["renew_argv"] = [sys.executable, "-c", "import json;print(json.dumps({'ok':False}))"]
     elif fault == "hung":
@@ -162,7 +179,7 @@ sys.exit(result.returncode)
         for field, phase in (("renew_argv", "renew"), ("read_argv", "read")):
             context[field] = [sys.executable, "-c", relay, str(marker), str(trace), phase,
                               str(held_deadline), *context[field]]
-    observed = run_host_process([sys.executable, "-c", "import time;time.sleep(5);print('finished')"],
+    observed = run_host_process([sys.executable, "-c", f"import time;time.sleep({ttl + 1});print('finished')"],
         project=tmp_path, input_text="", timeout_seconds=None, delegated_lease=context)
     evidence = {"original": context["lease"], "observed": observed,
                 "trace": trace.read_text() if fault in {"lost_reply", "late_reply"} and trace.exists() else ""}
@@ -175,6 +192,11 @@ sys.exit(result.returncode)
     assert current["lease"]["idempotency_key"] == context["lease"]["idempotency_key"]
     if fault == "lost_reply":
         assert observed["outcome"] == "exited" and observed["output_complete"] is True, evidence
+        renewals = [event for event in map(json.loads, evidence["trace"].splitlines()) if event["phase"] == "renew"]
+        first, applied, dropped, retry, replayed = renewals[:5]
+        assert dropped["event"] == "reply_dropped" and first["intent"] == retry["intent"]
+        assert applied["reply"]["status"] == "applied" and replayed["reply"]["status"] == "replayed"
+        assert applied["reply"]["lease"] == replayed["reply"]["lease"]
         assert current["lease"]["version"] > context["lease"]["version"]
         assert "lease_failure" not in observed
     else:
@@ -191,8 +213,8 @@ sys.exit(result.returncode)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
-def test_control_pipe_loss_waits_for_leased_forced_cleanup(canonical_execution, tmp_path):
-    context, _, _ = canonical_execution
+def test_control_pipe_loss_waits_for_leased_forced_cleanup(tmp_path):
+    context, _, _ = _build_canonical_execution(tmp_path)
     marker, pid = tmp_path / "writes", tmp_path / "pid"
     source = COUNTER_PROCESS_SOURCE.replace("while True:", "print('ready', flush=True)\nwhile True:")
 
@@ -209,9 +231,9 @@ def test_control_pipe_loss_waits_for_leased_forced_cleanup(canonical_execution, 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
-def test_leased_supervisor_records_its_own_group_beside_the_owners_record(canonical_execution, tmp_path, monkeypatch):
+def test_leased_supervisor_records_its_own_group_beside_the_owners_record(tmp_path, monkeypatch):
     """The owner names one record; a leased supervisor leaves it to the nested Host."""
-    context, _, _ = canonical_execution
+    context, _, _ = _build_canonical_execution(tmp_path)
     record = tmp_path / "op.host.json"
     monkeypatch.setenv(HOST_PROCESS_RECORD_ENV, str(record))
     chunks = []
@@ -230,23 +252,37 @@ def test_leased_supervisor_records_its_own_group_beside_the_owners_record(canoni
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
-def test_released_initial_proof_explains_refusal_before_host_launch(canonical_execution_by_provider, tmp_path):
-    context, command, selected = canonical_execution_by_provider
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_released_initial_proof_explains_refusal_before_host_launch(tmp_path, provider):
+    context, command, selected = _build_canonical_execution(tmp_path, provider=provider)
+    marker = tmp_path / "must-not-launch"
+    host = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
+
+    def refused(reason):
+        observed = run_host_process(host, project=tmp_path, input_text="", timeout_seconds=10,
+                                    delegated_lease=context)
+        assert observed["outcome"] == "cancelled" and observed["output_complete"] is False
+        assert not marker.exists()
+        assert observed["lease_failure"] == {"reason": reason, "boundary": "initial_proof"}
+
     command("task-lease", "release", *selected, "--owner", "worker",
             "--idempotency-key", "original-execution", "--expected-version", "1")
-    marker = tmp_path / "must-not-launch"
-    observed = run_host_process([sys.executable, "-c",
-        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)],
-        project=tmp_path, input_text="", timeout_seconds=10, delegated_lease=context)
-    assert observed["outcome"] == "cancelled" and observed["output_complete"] is False
-    assert not marker.exists()
-    assert observed["lease_failure"] == {"reason": "lease_inactive", "boundary": "initial_proof"}
+    refused("lease_inactive")
+
+    # VT-TURN-DRIVER-06: the same owner can hold a new active execution.
+    # A newer version alone cannot authorize the old Host to launch.
+    successor = command("task-lease", "acquire", *selected, "--owner", "worker",
+                        "--idempotency-key", "next-execution", "--expected-version", "1")
+    assert successor["acquired"] and successor["lease"]["lease_epoch"] == 2
+    refused("execution_identity_changed")
+    current = command("task-lease", "inspect", *selected)
+    assert current["active"] and current["lease"] == successor["lease"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
-def test_returned_host_uses_renewed_deadline_during_final_proof(canonical_execution, tmp_path, record_property):
+def test_returned_host_uses_renewed_deadline_during_final_proof(tmp_path, record_property):
     """An in-flight renewal can finish after Host exit, before final readback."""
-    context, _, _ = canonical_execution
+    context, _, _ = _build_canonical_execution(tmp_path, ttl_seconds=8)
     relay = """import json,os,subprocess,sys,time
 from pathlib import Path
 root,phase,old_expiry=Path(sys.argv[1]),sys.argv[2],float(sys.argv[3])

@@ -1,3 +1,4 @@
+import {authoritativeLeaseConflictDiagnostics} from "./lease_conflict_diagnostics.ts";
 import {ClaimWorkspaceMismatch, prepareClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
 import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
 import {matchesObservedLeaseWorkspace} from "../work_items/task_lease_workspace.ts";
@@ -35,6 +36,7 @@ import {
   normalizeIdempotencyKey,
   normalizeTtl,
 } from "../work_items/task_lease_acquire.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
 export const COORDINATION_TODO_CLAIM_RESULT_SCHEMA =
   "loopx_coordination_todo_claim_result_v0";
@@ -80,6 +82,27 @@ export interface CoordinationTodoClaimInput {
   readonly required_handoff_mode?: ExecutionHandoffMode;
   readonly dry_run: boolean;
   readonly now: Date;
+}
+
+export function todoClaimRequestIdentity(input: CoordinationTodoClaimInput) {
+  const leaseRequest = input.lease_request ?? null;
+  // Intent identity excludes observation time and current authorization facts.
+  // A receipt proves historical acceptance, never a renewed/current lease.
+  return {
+    goal_id: input.goal_id,
+    todo_id: input.todo_id,
+    claimed_by: input.claimed_by,
+    actor_agent_id: input.actor_agent_id,
+    expected_role: input.expected_role,
+    ...(input.expected_provider_revision === undefined ? {} :
+      {expected_provider_revision: input.expected_provider_revision}),
+    ...(input.transfer_grant === undefined ? {} : {transfer_grant: input.transfer_grant}),
+    dry_run: input.dry_run,
+    ...(leaseRequest === null ? {} : {lease_request: leaseRequest}),
+    ...(input.manage_execution ? {manage_execution: true} : {}),
+    ...(input.ttl_seconds === undefined ? {} : {ttl_seconds: input.ttl_seconds}),
+    ...(input.replan_obligation_id === undefined ? {} : {replan_obligation_id: input.replan_obligation_id}),
+  };
 }
 
 export interface CoordinationTodoClaimLeaseRequest {
@@ -366,8 +389,8 @@ function activeLeaseForOwner(
     return false;
   }
   if (leaseOwner !== owner) return false;
-  const expiresAt = new Date(lease.expires_at);
-  return !Number.isNaN(expiresAt.valueOf()) && expiresAt.valueOf() > now.valueOf();
+  const expiresAt = parseIsoTimestamp(lease.expires_at);
+  return expiresAt !== null && expiresAt.valueOf() > now.valueOf();
 }
 
 /**
@@ -451,23 +474,7 @@ async function executeClaimAttempt(
   }
   const leaseRequest = input.lease_request ?? null;
 
-  // Intent identity excludes observation time and current authorization facts.
-  // A receipt proves historical acceptance, never a renewed/current lease.
-  const requestIdentity = {
-    goal_id: input.goal_id,
-    todo_id: input.todo_id,
-    claimed_by: input.claimed_by,
-    actor_agent_id: input.actor_agent_id,
-    expected_role: input.expected_role,
-    ...(input.expected_provider_revision === undefined ? {} :
-      {expected_provider_revision: input.expected_provider_revision}),
-    ...(input.transfer_grant === undefined ? {} : {transfer_grant: input.transfer_grant}),
-    dry_run: input.dry_run,
-    ...(leaseRequest === null ? {} : {lease_request: leaseRequest}),
-    ...(input.manage_execution ? {manage_execution: true} : {}),
-    ...(input.ttl_seconds === undefined ? {} : {ttl_seconds: input.ttl_seconds}),
-    ...(input.replan_obligation_id === undefined ? {} : {replan_obligation_id: input.replan_obligation_id}),
-  };
+  const requestIdentity = todoClaimRequestIdentity(input);
   const requestSha = canonicalAuthoritySha256(requestIdentity);
   const receipt = new CoordinationCommandReceipt({result_schema: COORDINATION_TODO_CLAIM_RESULT_SCHEMA,
     identity: {schema_version: COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA,
@@ -574,7 +581,29 @@ async function executeClaimAttempt(
 
   if (input.expected_provider_revision !== undefined &&
       input.expected_provider_revision !== head.provider_revision) {
-    return failure("provider_revision_mismatch", "Current revision changed; inspect again before continuing");
+    let todo: JsonObject | undefined;
+    let lease: JsonObject | undefined;
+    try {
+      const idx = indexCoordinationProjection(head.head, input.goal_id);
+      todo = idx.todos.get(input.todo_id);
+      lease = idx.leases.get(input.todo_id);
+    } catch {
+      // Malformed projections still report revision mismatch cleanly.
+    }
+    return failure(
+      "provider_revision_mismatch",
+      `Current revision changed (expected ${input.expected_provider_revision}, current ${head.provider_revision}); inspect again before continuing`,
+      authoritativeLeaseConflictDiagnostics({
+        command: "todo_claim",
+        goal_id: input.goal_id,
+        todo_id: input.todo_id,
+        reason_code: "provider_revision_mismatch",
+        todo,
+        lease,
+        provider_revision: head.provider_revision,
+        now: input.now,
+      }),
+    );
   }
 
   let projection: ReturnType<typeof indexCoordinationProjection>;
@@ -590,13 +619,25 @@ async function executeClaimAttempt(
   // Only pre-commit decisions can retire this attempt. A failed replay or
   // provider read may concern a claim that was already committed.
   const rejectClaim = (code: string, reason: string, detail: JsonObject = {}, decisionCode = code) => {
+    const targetTodo = projection.todos.get(input.todo_id);
+    const targetLease = projection.leases.get(input.todo_id);
+    const diagnostics = authoritativeLeaseConflictDiagnostics({
+      command: "todo_claim",
+      goal_id: input.goal_id,
+      todo_id: input.todo_id,
+      reason_code: code,
+      todo: targetTodo,
+      lease: targetLease,
+      provider_revision: head.provider_revision,
+      now: input.now,
+    });
     const claim = input.manage_execution && !input.dry_run ? {
       claim_decision: decisionFailure(decisionCode, reason, {goal_id: input.goal_id,
         todo_id: input.todo_id, actor_agent_id: input.actor_agent_id, claim_operation_id: input.operation_id,
         ...(typeof detail.claim_owner === "string" ? {claim_owner: detail.claim_owner} : {}),
         ...(detail.own_conflicting_lease ? {own_conflicting_lease: detail.own_conflicting_lease} : {})}),
     } : {};
-    return failure(code, reason, {...detail, ...claim}, "decision_rejection");
+    return failure(code, reason, {...diagnostics, ...detail, ...claim}, "decision_rejection");
   };
   const todo = projection.todos.get(input.todo_id);
   if (todo === undefined) {
@@ -726,7 +767,16 @@ async function executeClaimAttempt(
           decision.code,
           `canonical task lease acquire rejected the Todo claim: ${decision.code}`,
           {
-            todo_id: input.todo_id,
+            ...authoritativeLeaseConflictDiagnostics({
+              command: "todo_claim",
+              goal_id: input.goal_id,
+              todo_id: input.todo_id,
+              reason_code: decision.code,
+              todo,
+              lease: currentLease,
+              provider_revision: head.provider_revision,
+              now: input.now,
+            }),
             actor_agent_id: authority.owner,
             lease_decision: decision,
           },
@@ -746,7 +796,16 @@ async function executeClaimAttempt(
         `hard_lease Todo claim requires an active canonical lease held by the claiming agent; ` +
           `retry with \`loopx todo claim --task-lease-idempotency-key <key>\`${expectedVersionGuidance}`,
         {
-          todo_id: input.todo_id,
+          ...authoritativeLeaseConflictDiagnostics({
+            command: "todo_claim",
+            goal_id: input.goal_id,
+            todo_id: input.todo_id,
+            reason_code: "handoff_mode_requires_lease",
+            todo,
+            lease: currentLease,
+            provider_revision: head.provider_revision,
+            now: input.now,
+          }),
           actor_agent_id: authority.owner,
           handoff_mode: handoffMode,
           recovery: {

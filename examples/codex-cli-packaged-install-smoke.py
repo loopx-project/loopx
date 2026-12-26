@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from examples.legacy_dashboard_paths import legacy_dashboard_relpath  # noqa: E402
 from loopx.hosts.oar_distribution import BUNDLE_MANIFEST, OAR_DIRECTORY, prepared_oar_bundle  # noqa: E402
 from loopx.presentation.chat_bundle import source_inputs, validate_bundle  # noqa: E402
 
@@ -59,6 +60,7 @@ def main() -> None:
         ):
             for name in (
                 "loopx",
+                "packages/loopx-lark/src",
                 "scripts",
                 "skills",
                 "docs",
@@ -72,8 +74,9 @@ def main() -> None:
             ):
                 add_tree(tar, REPO_ROOT, name)
             # The source archive builds Chat from the same inputs as a checkout.
+            legacy_dashboard_prefix = f"{legacy_dashboard_relpath(REPO_ROOT)}/"
             for name in source_inputs(REPO_ROOT):
-                if name.startswith("apps/presentation/dashboard/"):
+                if name.startswith(legacy_dashboard_prefix):
                     add_tree(tar, REPO_ROOT, name)
             if oar_bundle is not None and oar_bundle != REPO_ROOT / OAR_DIRECTORY:
                 for name in (BUNDLE_MANIFEST, "node_modules"):
@@ -88,6 +91,7 @@ def main() -> None:
                 "LOOPX_RELEASES_DIR": str(home / ".local" / "share" / "loopx" / "releases"),
                 "LOOPX_SHELL_PROFILE": str(home / ".profile"),
                 "LOOPX_ARCHIVE_URL": f"file://{archive}",
+                "LOOPX_INSTALL_DESKTOP_APP": "0",
                 "LOOPX_INSTALL_CANARY": "0",
                 "LOOPX_PREBUILT_RUNTIME": "0",
                 "LOOPX_PYTHON": sys.executable,
@@ -122,6 +126,13 @@ def main() -> None:
         doctor_payload = json.loads(doctor_json.stdout)
         release_root = Path(doctor_payload["package"]["release_root"])
         validate_bundle(release_root / "loopx" / "web" / "chat", source_root=REPO_ROOT)
+        # Exercise the shipped provider through the installed CLI outside the checkout.
+        lark = subprocess.run(
+            [str(installed), "--runtime-root", str(tmp / "isolated-runtime"), "--format", "json",
+             "extension", "install", "--bundled", "loopx-lark", "--execute"],
+            env=env, cwd=tmp, check=True, capture_output=True, text=True,
+        )
+        assert json.loads(lark.stdout)["doctor"]["verified"] is True
         manifest_path = release_root / "release.json"
         assert manifest_path.is_file(), manifest_path
         manifest = doctor_payload["release_manifest"]["manifest"]

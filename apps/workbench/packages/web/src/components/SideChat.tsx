@@ -1,7 +1,8 @@
 import { mergeHistory, watchHistory } from '../history';
 import { createOptimisticThread, createOptimisticThreadId, createOptimisticTurn, isOptimisticThreadId, maxEventSeq, mergeOptimisticEvents, reconcileOrCleanupEmptyThread, useOptimisticTurns } from '../optimistic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Api, type AgentInfo, type AgentMention, type ModelOption, type Thread } from '../api';
+import { Api, ApiError, type AgentInfo, type AgentMention, type ModelOption, type Thread } from '../api';
+import type { DraftSendIdentity } from '../drafts';
 import type { PreparedImage } from '../images';
 import { restoreVideos, type PreparedVideo } from '../videos';
 import { folderName } from '../paths';
@@ -9,6 +10,7 @@ import { attachFallbackReference, splitReferences, withReferences } from '../con
 import { buildTimeline, splitNotes, withNotes, type StoredEvent } from '../timeline';
 import { Composer } from './Composer';
 import { ThreadView } from './ThreadView';
+import { useImageQuotes } from './NoteImageThumb';
 import { IconClose } from './icons';
 import { t } from '../i18n';
 import { effortsForModel, imagesBlocked, ModelPicker } from './Pickers';
@@ -96,6 +98,7 @@ export function SideChat({
   const optimistic = useOptimisticTurns();
   const [restore, setRestore] = useState<{ text: string; nonce: number } | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const reorderRefreshSeqRef = useRef(0);
   const stick = useRef(true);
   // Where a fork's inherited history ends: the panel shows only what is asked here. Written before
   // the first question is sent, so no event of ours can land below it and be hidden as inherited.
@@ -206,7 +209,7 @@ export function SideChat({
     if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   };
 
-  const send = async (text: string, images: PreparedImage[], _mentions?: AgentMention[], videos: PreparedVideo[] = [], _onCreated?: (draftKey: string) => void, references: string[] = []) => {
+  const send = async (text: string, images: PreparedImage[], _mentions?: AgentMention[], videos: PreparedVideo[] = [], _onCreated?: (draftKey: string | null) => void, references: string[] = [], _identity?: DraftSendIdentity, mode?: 'send' | 'queue' | 'steer') => {
     const outgoing = images.map(({ data, mimeType }) => ({ data, mimeType }));
     if (threadId && !isOptimisticThreadId(threadId)) {
       const optTurn = !running ? createOptimisticTurn({ threadId, text, workMode: thread?.workMode, images, videos, afterSeq: maxEventSeq(events) }) : null;
@@ -220,7 +223,15 @@ export function SideChat({
             late.turnId = result.turnId;
             optimistic.add(late);
           }
-        } else if (optTurn) optimistic.remove(optTurn.localId);
+        } else {
+          if (optTurn) optimistic.remove(optTurn.localId);
+          if ('queued' in result && mode === 'steer') {
+            await api.sendQueuedNow(threadId, result.id).catch(err => {
+              if (err instanceof ApiError && err.status === 404) return;
+              throw err;
+            });
+          }
+        }
         return;
       } catch (error) {
         if (optTurn) optimistic.remove(optTurn.localId);
@@ -373,6 +384,9 @@ export function SideChat({
     onEffort={effort => updateChoice({ effort })}
   />;
 
+  const initialNote = useMemo(() => ({ id: 'side-chat-passage', quote: quoteText, comment: '', nonce: 1 }), [quoteText]);
+  const sideImageQuotes = useImageQuotes(initialNote);
+
   return (
     <div className="dialog-scrim side-chat-scrim" onClick={onClose}>
       <aside className="side-chat" role="dialog" aria-modal="true" aria-label={t('sideChat.title')} onClick={(e) => e.stopPropagation()}>
@@ -398,6 +412,8 @@ export function SideChat({
               roots={roots}
               loadImage={loadImage}
               loadFile={loadFile}
+              onQuoteImage={sideImageQuotes.quoteImage}
+              quotedImageNumbers={sideImageQuotes.quotedImageNumbers}
               threads={threads}
               onOpenThread={onOpenThread}
             />
@@ -432,9 +448,20 @@ export function SideChat({
             return { ...taken, videos: await restoreVideos(api, threadId, taken.videos) };
           }}
           onSendQueuedNow={(id) => threadId && api.sendQueuedNow(threadId, id).catch(onError)}
+          onReorderQueued={threadId ? (ids) => {
+            const seq = ++reorderRefreshSeqRef.current;
+            return api.reorderQueued(threadId, ids)
+              .then(() => api.thread(threadId).then((t) => {
+                if (reorderRefreshSeqRef.current === seq) setThread((cur) => cur?.id === threadId ? t : cur);
+              }).catch(() => undefined))
+              .catch((e) => { onError(e); throw e; });
+          } : undefined}
           restore={restore}
           referenceSource={{ api, cwd: thread?.cwd ?? cwd, threadId: threadId ?? undefined }}
-          note={{ id: 'side-chat-passage', quote: quoteText, comment: '', nonce: 1 }}
+          note={sideImageQuotes.note}
+          onNoteConsumed={sideImageQuotes.onNoteConsumed}
+          onNotesChange={sideImageQuotes.onNotesChange}
+          noteImages={thread ? { loadFile, loadImage } : undefined}
         />
       </aside>
     </div>

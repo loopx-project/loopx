@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ...agent_registry import load_goal_from_registry
-from ...chat_action_store import ChatActionStore, normalize_idempotency_key
+from ..collaboration.action_store import ChatActionStore, normalize_idempotency_key
 from ...file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from .acceptance import (
     GoalAcceptanceRoute,
@@ -25,7 +25,7 @@ from .acceptance import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_actions import ChatActionService
+    from ...chat.actions import ChatActionService
 
 
 def _reviewed_objective_digest(fingerprint: object) -> str | None:
@@ -40,7 +40,7 @@ def _reviewed_objective_digest(fingerprint: object) -> str | None:
 
 
 def _objective_service(registry_path: Path, runtime_root: str | None) -> ChatActionService:
-    from ...chat_actions import ChatActionService
+    from ...chat.actions import ChatActionService
     from ...paths import effective_runtime_root
 
     root = effective_runtime_root(registry_path, runtime_root)
@@ -111,7 +111,7 @@ class GoalObjectiveActionMixin:
         self, *, parameters: dict[str, Any], context: Mapping[str, Any],
         summary: Any, idempotency_key: str, reuse_pending: bool = False,
     ) -> dict[str, Any]:
-        from ...chat_actions import _text
+        from ...chat.actions import _text
 
         goal_id = parameters["goal_id"]
         if context.get("kind") != "goal" or context.get("goal_id") != goal_id:

@@ -3,7 +3,7 @@ import { ActionError } from './actions';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 
 export interface Capture {
-  pack_id: string; analysis_key: string; title: string; scope: { goal_id: string };
+  pack_id: string; owner_goal_id?: string; analysis_key: string; title: string; scope: { goal_id: string };
   solver_usage?: { artifact: string; artifact_sha256: string; applicability: string; projection: TrajectorySolverUsage };
 }
 export interface Captures { catalog: { packs: Capture[]; unreadable_pack_ids?: string[] }; pack: Capture | null }
@@ -36,8 +36,9 @@ async function read(token: string | undefined, goal: string, params: Record<stri
 }
 export async function readCaptures(token: string | undefined, goal: string, pack: string | null, signal: AbortSignal, hostId: string | null = getLoopxHostId()): Promise<Captures> {
   const body = await read(token, goal, pack ? { pack_id: pack } : {}, signal, hostId);
-  if (!Array.isArray(body.catalog?.packs) || body.catalog.packs.some((p: Capture) => p.scope?.goal_id !== goal) ||
-      (body.pack && (body.pack.scope?.goal_id !== goal || (pack && body.pack.pack_id !== pack)))) throw new Error('Capture scope mismatch');
+  const ownerOf = (p: Capture) => p.owner_goal_id ?? p.scope?.goal_id;
+  if (!Array.isArray(body.catalog?.packs) || body.catalog.packs.some((p: Capture) => ownerOf(p) !== goal) ||
+      (body.pack && (ownerOf(body.pack) !== goal || (pack && body.pack.pack_id !== pack)))) throw new Error('Capture scope mismatch');
   return body;
 }
 export async function readTurn(token: string | undefined, goal: string, pack: Capture, turn: string, signal: AbortSignal, hostId: string | null = getLoopxHostId()): Promise<string> {
@@ -55,4 +56,22 @@ export async function readTurn(token: string | undefined, goal: string, pack: Ca
       total_token_usage: counters(p.info?.total_token_usage), last_token_usage: counters(p.info?.last_token_usage) };
   });
   return JSON.stringify({ turn_id: turn, artifact_sha256: value.artifact_sha256, events }, null, 2);
+}
+
+type CaptureSource = Pick<Capture, 'pack_id'> & { solver_usage?: Pick<NonNullable<Capture['solver_usage']>, 'artifact_sha256'> };
+
+/** Read the existing typed owner's comparison, never recompute attribution in the UI. */
+export async function readCaptureComparison(token: string | undefined, goal: string, left: CaptureSource, right: CaptureSource,
+  signal: AbortSignal, hostId: string | null): Promise<import('../../../../../../loopx/control_plane/capabilities/trajectory_usage_comparison').TrajectoryUsageComparison> {
+  const body = await read(token, goal, { pack_id: left.pack_id, compare_pack_id: right.pack_id }, signal, hostId);
+  const value = body.comparison;
+  if (value?.method !== 'trajectory_usage_comparison_v1') throw new Error('Invalid capture comparison');
+  if (value.status === 'unavailable' && typeof value.reason === 'string') return value;
+  if (value.status !== 'observed' || value.qualification !== 'descriptive_only' || !value.delta) throw new Error('Invalid capture comparison');
+  for (const [side, expected] of [[value.left, left], [value.right, right]] as const) {
+    if (!side || side.pack_id !== expected.pack_id || side.source?.scope?.goal_id !== goal
+      || !expected.solver_usage || side.source.sha256 !== expected.solver_usage.artifact_sha256
+      || !side.total || !side.input || !side.commands) throw new Error('Comparison source changed. Reload the captures.');
+  }
+  return value;
 }

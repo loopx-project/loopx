@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT / "loopx" / "claude_goal_mode" / "hooks"))
+sys.path.insert(0, str(REPO_ROOT / "loopx" / "hosts" / "claude_goal_mode" / "hooks"))
 import goal_state  # noqa: E402
 from loopx import goal_mode_mcp  # noqa: E402
 from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane  # noqa: E402
@@ -51,7 +51,7 @@ def test_goal_context_prefers_armed_goal():
                 {"id": "goal-A", "repo": str(root),
                  "coordination": {"agent_model": "peer_v1", "registered_agents": ["agentA"]}},
                 {"id": "goal-B", "repo": str(root),
-                 "coordination": {"agent_model": "peer_v1", "registered_agents": ["agentB"]}},
+                 "coordination": {"agent_model": "peer_v1", "registered_agents": ["agentB", "cc"]}},
             ],
         }
         (root / ".loopx" / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
@@ -68,6 +68,13 @@ def test_goal_context_prefers_armed_goal():
         ctx = goal_state.goal_context(root)
         assert ctx["goal_id"] == "goal-B", f"armed goal must win, got {ctx['goal_id']}"
         assert ctx["agent_id"] == "cc", f"armed agent must win, got {ctx['agent_id']}"
+
+        # an unregistered agent in the marker must not be adopted -> fall back to goal-B's registered agent
+        unregistered = json.dumps({"goal_id": "goal-B", "agent_id": "unregistered"})
+        (root / ".claude" / "loop.md").write_text(f"<!-- loopx:armed {unregistered} -->\n", encoding="utf-8")
+        ctx = goal_state.goal_context(root)
+        assert ctx["goal_id"] == "goal-B", f"registered armed goal should still resolve, got {ctx['goal_id']}"
+        assert ctx["agent_id"] == "agentB", f"unregistered marker agent must not be adopted, got {ctx['agent_id']}"
 
         # a stale marker (goal not in registry) must not break -> fall back
         bad = json.dumps({"goal_id": "goal-GONE", "agent_id": "cc"})

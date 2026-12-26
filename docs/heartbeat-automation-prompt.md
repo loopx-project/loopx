@@ -49,18 +49,13 @@ All generic heartbeat and native Goal bodies match the user's current language,
 fall back to English when no user language is available, and do not mix
 languages unless the user asks or a scoped capability requires bilingual
 output. This policy applies to full, compact, brief, thin, visible Codex and
-TraeX Goal, and Ark Managed Agent bodies. Capability-specific bilingual
+TraeX Goal bodies. Capability-specific bilingual
 contracts remain authoritative for their own output surfaces.
 
 Do not paste the full lifecycle protocol into the visible goal text, and do not
 use a short goal text such as "advance TODO" as the recurring automation body.
 The short text names the goal; the generated task body enforces quota, gates,
 steering audit, writeback, refresh, and spend accounting.
-
-Ark Managed Agent is not an automation profile. Its integration uses one
-transport-neutral goal prompt and lets the goal runtime own inner iteration;
-see the host integration protocol instead of adapting this recurring
-automation contract.
 
 Antigravity App (`--runtime-profile antigravity_app` or `--antigravity_app`)
 keeps a fixed resident session patrolling in place rather than relying on
@@ -148,8 +143,8 @@ and repository rules; registration alone does not impose an independent worktree
 Repository-specific worktree requirements still apply.
 
 The automation lifecycle is the reference for shared execution, not a wrapper
-around native Goal behavior. Thin automation and Codex CLI/SSH, TraeX and Ark
-Managed Agent Goal bodies share quota dispatch: selection/re-entry, admitted work
+around native Goal behavior. Thin automation and Codex CLI/SSH and TraeX
+Goal bodies share quota dispatch: selection/re-entry, admitted work
 and validation, then the current writeback/settlement instructions. They do not
 share scheduler ownership, host completion, or blocked/resume rules.
 
@@ -172,13 +167,13 @@ that work happened. Preserve the plan's identity and flags, and follow readback
 or recovery after an ambiguous write instead of retrying a guessed command.
 Failed or incomplete contract reads permit neither work nor spend.
 
-An unbound Codex CLI or Ark Goal with selected Todo/replan work now receives a
+An unbound Codex CLI Goal with selected Todo/replan work now receives a
 quota re-entry template with `--turn-instance-id`. Fill it with one public-safe
 unique work-iteration id and reuse that id on retries. The next packet supplies
 the same ordered settlement machinery used by automation, with `visible-goal`
 attribution. SSH Goal continues to use its existing `--begin-turn` path. This
 fixes the previous unbound native refresh/spend projection: those commands could
-not satisfy the existing settlement identity guard. It does not turn CLI/Ark
+not satisfy the existing settlement identity guard. It does not turn CLI
 Goals into App heartbeat receipts or move scheduler ownership into LoopX.
 
 The bootstrap retains work-sizing guidance and the distinction between progress
@@ -269,6 +264,12 @@ Preserve each automation's own goal/agent/task binding, cadence and notification
 setting, and read back the result. The offline adapter requires the App closed;
 while running, its cached scheduler can overwrite direct database/file changes.
 Installing a binary or changing a TOML file alone does not prove migration.
+
+Runtime updates leave paused heartbeats untouched when the App database and
+manifest agree. The update reports them as `paused` and skips their prompts
+and reminders. Active prompts and conflicting records still need reconciliation.
+To inspect a paused prompt before resuming, use `loopx automation-prompts plan`.
+The next update checks resumed heartbeats against their current settings.
 
 When multiple agents share the same project control plane, first register the
 public-safe agent ids on the goal, then give each automation an explicit
@@ -436,10 +437,12 @@ the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
 The recurring Codex App JSON loader can reuse standing instructions in the same
 native session and workspace. A successful shell hook supplies a private
-transcript cursor. At the next wake the loader checks at most 128 KiB from the
-cursor and stops at the next Turn. Later output beyond that window does not
-discard an already matched packet. Successful structured shell results can
-supply the complete packet and matching body digest. An exit code alone, a
+transcript cursor. The loader checks up to 128 KiB before the cursor for
+evidence that the hook arrived after its Turn ended, even in the original
+workspace. At the next wake it rechecks that prefix and looks up to 128 KiB
+ahead, stopping when the Turn completes, aborts, or a new Turn starts.
+A packet matched before that point still counts. Successful structured shell
+results can supply the complete packet and matching body digest. An exit code alone, a
 failed or truncated result, or a packet outside the window leaves the next wake
 in full. After a workspace move, the new workspace must present its own full
 packet and native root Turn records confirming its current workspace before the
@@ -733,7 +736,13 @@ Full, compact, brief and thin generated bodies retain this same stop clause.
 If the tool is unavailable or the result does not confirm the current heartbeat
 stopped, leave that outcome unresolved; do not claim success, retry, change the
 RRULE as fallback, or perform new work/spend. Output still follows the user
-notification contract. An App-owned wake may already have invoked the model
+notification contract. When the user clicks Stop in Codex App, Codex records
+`turn_aborted` (`reason=interrupted`) on the thread rollout; on the immediately
+following scheduled heartbeat wake, `quota should-run --codex-app` observes that
+interrupt, suppresses unsettled-turn recovery and new work, and emits
+`pause_cause=host_turn_interrupted` with `scheduler_hint.action=stop_until_explicit_resume`
+so the agent pauses the heartbeat once until an explicit user message or
+heartbeat resume. An App-owned wake may already have invoked the model
 before it reaches this guard. Regenerating a body does not update an existing
 installed automation: apply the new body through the existing host update flow,
 retain its identity, and read back its prompt/status. Otherwise call it only when
@@ -742,7 +751,9 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE. Its
+progression/reset state. Pass `cli_args` as an argument array; a host that only
+accepts a command string must shell-quote every element, because the RRULE
+contains `;`. The ACK settles that RRULE. Its
 `post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
 Follow the original Turn contract for work and settlement still due. An immediate
 final guard may verify the same target without advancing the poll clock.

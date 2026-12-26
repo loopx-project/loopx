@@ -4,7 +4,10 @@ import argparse
 import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .turn_action_selection import NativeTaskSelector
 
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.first_party_host_admission import (
@@ -57,8 +60,10 @@ def handle_turn_command(
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
+    native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
@@ -74,8 +79,10 @@ def handle_turn_command(
             native_host_runner=native_host_runner,
             native_session_binding_resolver=native_session_binding_resolver,
             native_host_usage_readback=native_host_usage_readback,
+            native_task_selector=native_task_selector,
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
+            native_spend_confirmation_only=native_spend_confirmation_only,
             native_task_validator=native_task_validator,
             native_operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
         )
@@ -91,8 +98,10 @@ def _handle_turn_command_scoped(
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
+    native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
 ) -> int | None:
@@ -125,6 +134,8 @@ def _handle_turn_command_scoped(
     preparation_state_written: bool | None = False
 
     def project_preparation_effects(value: dict[str, Any]) -> None:
+        if choice := getattr(args, "_agent_choice", None):
+            choice.project(value)
         effects = value.setdefault("effects", {})
         if preparation_state_written is not False and effects.get("state_written") is not True:
             effects["state_written"] = preparation_state_written
@@ -133,24 +144,32 @@ def _handle_turn_command_scoped(
         recovery_command = getattr(args, "host_recovery_command_json", None)
         if recovery_command is not None:
             from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
-            if args.host != "generic-cli" or not getattr(args, "validation_command_json", None):
-                raise ValueError("--host-recovery-command-json requires generic-cli and --validation-command-json")
-            host_recovery = GenericHostRecoveryDescriptor.parse(recovery_command)
+            if args.host not in {"generic-cli", "codex-cli"} or not getattr(args, "validation_command_json", None):
+                raise ValueError("--host-recovery-command-json requires generic-cli or codex-cli with --validation-command-json")
+            host_recovery = GenericHostRecoveryDescriptor.parse(
+                recovery_command, validator=args.validation_command_json if args.host == "codex-cli" else None,
+            )
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if args.host == "oar":
             from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host not in {"codex-app-server", "oar", "ark-managed-agent"}
+            args.host not in {"codex-app-server", "oar"}
             or native_host_runner is None
             or native_session_binding_resolver is None
         ):
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
+        cli_oar_runtime = args.oar_runtime if args.host == "oar" and native_host_runner is None else None
+        if native_spend_confirmation_only and (native_host_runner is None or not args.execute
+                                               or not getattr(args, "resume_turn_key", None)):
+            raise ValueError("quota confirmation requires the original native Turn")
         if native_completion_lease_resolver is not None and native_host_runner is None:
             raise ValueError("a native completion lease requires its original host connection")
         if native_host_usage_readback is not None and native_host_runner is None:
             raise ValueError("a native usage readback requires its original host connection")
+        if native_task_selector is not None and (native_host_runner is None or native_task_validator is None):
+            raise ValueError("native task selection requires the original host and task validator")
         if native_task_validator is not None and native_host_runner is None:
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
@@ -162,7 +181,7 @@ def _handle_turn_command_scoped(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
-        from .turn_cadence import managed_cadence_start, uses_effect_bound_start_identity
+        from .turn_cadence import managed_cadence_start, managed_start_requests, uses_effect_bound_start_identity
 
         preparation_admission: dict[str, Any] | None = None
         execution_preparer = native_execution_preparer
@@ -175,6 +194,7 @@ def _handle_turn_command_scoped(
                 args.host,
                 getattr(args, "host_adapter_request_schema", None),
                 getattr(args, "validation_command_json", None),
+                native_in_process=native_host_runner is not None,
             )
         ):
             from ..control_plane.turn_driver.codex_execution_preparation import (
@@ -201,7 +221,7 @@ def _handle_turn_command_scoped(
                 cadence = managed_cadence_start(
                     runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
                     automation_id=args.automation_id, manual_reason=args.manual_interval_bypass_reason,
-                    request_id=identity.effect_id,
+                    **managed_start_requests(args, identity),
                 )
                 preparation_admission = cadence.admit({"attempt": 1})
                 return preparation_admission.get("admitted") is True
@@ -471,6 +491,16 @@ def _handle_turn_command_scoped(
                     agent_id=args.agent_id,
                     available=args.available_capabilities,
                 )
+                if native_host_runner is None and args.agent_id and getattr(args, "session_scope", None) == "agent":
+                    from ..control_plane.turn_driver.session_recovery import ensure_turn_executor_continuity
+
+                    ensure_turn_executor_continuity(
+                        runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        host=args.host,
+                        runtime_id=getattr(args, "oar_runtime", None),
+                    )
 
             from ..capabilities.turn_start import observe_agent_turn_context
 
@@ -510,43 +540,60 @@ def _handle_turn_command_scoped(
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
                     operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
+                    automatic_todo_ids=native_task_selector.automatic_ids if native_task_selector else (),
                 )
 
-            decision_owner = read_decision_owner()
-            operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
-            scheduler_context = decision_owner.scheduler_execution_context
-            decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
-            resume_requested, session_binding = resolve_turn_resume_session_binding(args)
-            if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
-                prepared_todo = execution_preparer(decision)
-                if preparation_admission is not None and preparation_admission.get("admitted") is not True:
-                    from ..control_plane.turn_driver.execution_readback import execution_payload
-                    waiting_plan = build_loopx_turn_plan(
-                        decision, host=args.host, execution_mode=args.execution_mode,
-                        scheduler_owner=args.scheduler_owner, session_binding=session_binding,
-                        turn_instance_id=args.turn_instance_id, iteration_context_policy=args.iteration_context,
-                        session_scope=args.session_scope, goal_ref=goal_ref,
-                    )
-                    waiting = execution_payload(
-                        waiting_plan, {"status": "interval_wait", "host": waiting_plan["host"],
-                            "completed_phases": [], "reason": preparation_admission.get("reason"),
-                            "admission": preparation_admission},
-                        execute=True, replayed=False, effects=waiting_plan["effects"],
-                    )
-                    print_payload(waiting, output_format(args), _render_loopx_turn_execution_markdown)
-                    return 1
-                if prepared_todo is not None:
-                    # Host preparation changes canonical lease state. Plan and
-                    # settle against a fresh read of the same Turn and Todo.
-                    decision_owner = read_decision_owner()
-                    operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
-                    scheduler_context = decision_owner.scheduler_execution_context
-                    decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
-                    preparation = decision.get("execution_preparation") or {}
-                    if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
-                            or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
-                            or decision.get("normal_delivery_allowed") is not True):
-                        raise ValueError(preparation_error)
+            from .turn_action_selection import resolve_fresh_turn
+            from .turn_decision import resolve_turn_read
+            from ..control_plane.runtime.run_index_source import turn_history_scope
+
+            with turn_history_scope():
+                decision_owner, fresh = resolve_fresh_turn(
+                    args, read_owner=read_decision_owner, registry_path=registry_path,
+                    runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
+                )
+                if (args.turn_command == "run-once" and args.execute
+                        and fresh.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value):
+                    # A fresh repair is an instruction to the controller. No
+                    # transaction exists yet, so never advertise a journal replay.
+                    from .turn_decision import TurnQuotaDecisionError
+
+                    raise TurnQuotaDecisionError({"error_code": fresh["effective_action"],
+                        "reason": "Select a matching independent workspace and recheck admission before execution."})
+                operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
+                scheduler_context = decision_owner.scheduler_execution_context
+                decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
+                resume_requested, session_binding = resolve_turn_resume_session_binding(args)
+                if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
+                    prepared_todo = execution_preparer(decision)
+                    if preparation_admission is not None and preparation_admission.get("admitted") is not True:
+                        from ..control_plane.turn_driver.execution_readback import execution_payload
+                        waiting_plan = build_loopx_turn_plan(
+                            decision, host=args.host, execution_mode=args.execution_mode,
+                            scheduler_owner=args.scheduler_owner, session_binding=session_binding,
+                            turn_instance_id=args.turn_instance_id, iteration_context_policy=args.iteration_context,
+                            session_scope=args.session_scope, goal_ref=goal_ref,
+                        )
+                        waiting = execution_payload(
+                            waiting_plan, {"status": "interval_wait", "host": waiting_plan["host"],
+                                "completed_phases": [], "reason": preparation_admission.get("reason"),
+                                "admission": preparation_admission},
+                            execute=True, replayed=False, effects=waiting_plan["effects"],
+                        )
+                        print_payload(waiting, output_format(args), _render_loopx_turn_execution_markdown)
+                        return 1
+                    if prepared_todo is not None:
+                        # Host preparation changes canonical lease state. Plan and
+                        # settle against a fresh read of the same Turn and Todo.
+                        decision_owner, fresh = resolve_turn_read(read_decision_owner)
+                        operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
+                        scheduler_context = decision_owner.scheduler_execution_context
+                        decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
+                        preparation = decision.get("execution_preparation") or {}
+                        if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
+                                or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
+                                or decision.get("normal_delivery_allowed") is not True):
+                            raise ValueError(preparation_error)
             if (
                 args.turn_command == "run-once"
                 and args.execute
@@ -587,7 +634,7 @@ def _handle_turn_command_scoped(
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             native_in_process_oar = bool(
-                args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+                args.host == "oar" and native_host_runner is not None
             )
             session_scope = resolve_turn_session_scope(
                 host=args.host,
@@ -601,41 +648,28 @@ def _handle_turn_command_scoped(
                 decision=decision,
                 native_in_process_host=native_in_process_oar,
             )
-            from ..capabilities.context_strategy import (
-                prepare_planned_iteration_context_for_strategy,
-                resolve_context_strategy_config,
-            )
-            from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+            from .turn_host_request import resolve_turn_plan_configs
 
-            strategy_config = resolve_context_strategy_config(
-                cli_mode=getattr(args, "context_strategy_mode", None),
-                cli_json=getattr(args, "context_strategy_json", None),
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                decision=decision,
-            )
-            turn_execution_config = resolve_turn_execution_config_for_goal(
-                cli_fold_mode=getattr(args, "fold_mode", None),
-                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
-                cli_research_mode=getattr(args, "research_mode", None),
-                cli_research_mode_json=getattr(args, "research_mode_json", None),
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-            )
+            strategy_config, turn_execution_config = resolve_turn_plan_configs(args, registry_path, decision)
             selected_todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
-            effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
-                runtime_root=runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                todo_id=selected_todo_id,
-                host=args.host,
-                requested_iteration_context=args.iteration_context,
-                session_scope=session_scope,
-                strategy_config=strategy_config,
-                resume_requested=resume_requested,
-                resume_turn_key=getattr(args, "resume_turn_key", None),
-                persist_backup=False,
-            )
+            effective_iteration_context = args.iteration_context
+            _staged_handoff: dict[str, Any] | None = None
+            if strategy_config.get("mode") == "auto":
+                from ..capabilities.context_strategy import prepare_planned_iteration_context_for_strategy
+
+                effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    todo_id=selected_todo_id,
+                    host=args.host,
+                    requested_iteration_context=args.iteration_context,
+                    session_scope=session_scope,
+                    strategy_config=strategy_config,
+                    resume_requested=resume_requested,
+                    resume_turn_key=getattr(args, "resume_turn_key", None),
+                    persist_backup=False,
+                )
             _research_fork_pending: dict[str, Any] | None = None
             if turn_execution_config.get("research_mode_enabled") is True:
                 from ..capabilities.explore.turn_research_hooks import (
@@ -672,22 +706,6 @@ def _handle_turn_command_scoped(
                     resolved_binding = oar_turn_session_binding(
                         runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
                         goal_admission=strict_goal_admission, session_scope=session_scope,
-                        read_only=args.turn_command == "plan",
-                    )
-                if (args.host == "ark-managed-agent" and native_session_binding_resolver is None
-                        and not resume_requested and not getattr(args, "resume_turn_key", None)
-                        and iter_ctx != "fresh" and getattr(args, "ark_ma_agent_id", None)
-                        and (decision.get("selected_todo") or session_scope == "agent")
-                        and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
-                    from ..control_plane.turn_driver.ark_ma_turn_host import ark_ma_turn_session_binding
-
-                    resolved_binding = ark_ma_turn_session_binding(
-                        runtime_root,
-                        env=getattr(args, "ark_ma_env", None),
-                        ark_agent_id=str(args.ark_ma_agent_id),
-                        work_contract=decision,
-                        goal_admission=strict_goal_admission,
-                        session_scope=session_scope,
                         read_only=args.turn_command == "plan",
                     )
                 if (
@@ -741,6 +759,8 @@ def _handle_turn_command_scoped(
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
 
             def _bind_plan_runtime_metadata(target_payload: dict[str, Any]) -> None:
+                if cli_oar_runtime is not None:
+                    target_payload["oar_runtime"] = cli_oar_runtime
                 if cli_start_sha256 is not None:
                     target_payload["cli_start_sha256"] = cli_start_sha256
                 if delegated_context is not None and (
@@ -860,6 +880,35 @@ def _handle_turn_command_scoped(
                 print_payload(payload, output_format(args), _render_loopx_turn_plan_markdown)
                 return 0
 
+            spend_admission: dict[str, Any] | None = None
+            spend_turn_instance_id = ""
+            launch_bound: dict[str, Any] | None = None
+            if (
+                getattr(args, "host_hard_token_budget", None) is not None
+                or getattr(args, "spend_ceiling_guard", False)
+            ):
+                from .spend_ceiling_turn import prepare_turn_spend_ceiling_admission
+
+                (
+                    spend_admission,
+                    spend_turn_instance_id,
+                    launch_bound,
+                    spend_refusal,
+                ) = prepare_turn_spend_ceiling_admission(
+                    args, payload=payload, runtime_root=runtime_root,
+                )
+                if spend_refusal is not None:
+                    payload.update(spend_refusal)
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+
             from .turn_run_once import execute_turn_run_once
 
             payload = execute_turn_run_once(
@@ -878,6 +927,7 @@ def _handle_turn_command_scoped(
                 native_session_binding_resolver=native_session_binding_resolver,
                 native_host_usage_readback=native_host_usage_readback,
                 native_completion_lease_resolver=native_completion_lease_resolver,
+                native_spend_confirmation_only=native_spend_confirmation_only,
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
                 cli_start_replay=cli_start_replay,
@@ -887,6 +937,17 @@ def _handle_turn_command_scoped(
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint
+            if spend_admission is not None and spend_admission.get("admitted") is True:
+                from .spend_ceiling_turn import finish_turn_spend_ceiling_settlement
+
+                finish_turn_spend_ceiling_settlement(
+                    args,
+                    payload=payload,
+                    runtime_root=runtime_root,
+                    spend_admission=spend_admission,
+                    spend_turn_instance_id=spend_turn_instance_id,
+                    launch_bound=launch_bound,
+                )
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

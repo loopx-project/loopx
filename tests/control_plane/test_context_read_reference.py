@@ -82,6 +82,68 @@ def test_packed_native_reader_keeps_probe_advice_after_complete_evidence(tmp_pat
     assert (clipped["content"] + tail["content"]).encode() == raw
 
 
+@pytest.mark.skipif(os.name != "posix", reason="exercise the installed POSIX launcher")
+@pytest.mark.parametrize("selected", [False, True])
+def test_pinned_reader_continues_with_one_self_identifying_launcher(tmp_path, monkeypatch, selected):
+    from loopx.cli import build_parser
+    from loopx.cli_runtime import cli_invocation_route
+    from loopx.command_invocation import current_loopx_cli_argv, loopx_cli_argv
+
+    root = Path(__file__).resolve().parents[2]
+    launcher = str(root / "scripts" / "loopx")
+    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(root))
+    capture = tmp_path / "decision.json"
+    payload = {"evidence": "Apply the original conditions. 核验。" * 240}
+    digest = write_decision_capture(capture, payload)
+    if selected:
+        reference, raw = write_initial_context_read_reference(capture, digest, payload,
+            [{"pointer": "/evidence", "path": ["evidence"]}])
+    else:
+        reference, raw = write_context_read_reference(capture, digest), capture.read_bytes()
+    limit = 3500
+    argv = ["--format", "json", "quota", "context-read", "--reference-file", str(reference),
+            "--offset", "0", "--page-bytes", str(limit), "--max-page-output-bytes", str(limit)]
+    parser = build_parser()
+    initial = parser.parse_args(argv)
+
+    # Same-file aliases and custom wrappers can select behavior using argv[0].
+    alias = tmp_path / "caller's launcher"
+    alias.symlink_to(launcher)
+    for entry in (str(alias), str(tmp_path / "other CLI"), "another-cli"):
+        route = loopx_cli_argv(entry)
+        page = read_context_capture(initial, reader_argv=route)
+        assert shlex.split(page["next_command"])[:3] == route
+    with monkeypatch.context() as other:
+        other.setenv("LOOPX_RELEASE_ROOT", str(tmp_path))
+        route = loopx_cli_argv(launcher)
+        page = read_context_capture(initial, reader_argv=route)
+        assert shlex.split(page["next_command"])[:3] == route
+
+    recovered = bytearray()
+    while True:
+        with cli_invocation_route(argv):
+            page = read_context_capture(parser.parse_args(argv), reader_argv=current_loopx_cli_argv())
+        assert page["ok"] and page["offset"] == len(recovered)
+        assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= limit
+        if selected:
+            assert page["reference_file"] == str(reference)
+            guidance = page["read_instruction"]
+            assert all(clause in guidance for clause in (
+                "next_command", "both", "digests", "immutable reference", "select", "Offsets", "EOF",
+                "full-context retention", "authority", "freshness"))
+        else:
+            assert page["sha256"] == digest
+        recovered.extend(page["content"].encode())
+        if page["eof"]:
+            assert page["next_offset"] is None and "next_command" not in page
+            break
+        assert len(page["content"]) and page["next_offset"] == len(recovered)
+        command = shlex.split(page["next_command"])
+        assert command[0] == launcher and command.count(launcher) == 1
+        argv = command[1:]
+    assert recovered == raw and len(raw) > 2 * limit
+
+
 def pinned_initial_view(payload, directory):
     base = native_context_capture_view(payload, directory)
     from loopx.control_plane.quota import turn_envelope
@@ -100,6 +162,33 @@ def fixture(tmp_path):
         "criterion": {"value": 9007199254740993, "stop": "No publication is authorized."}}
     view = pinned_initial_view(payload, tmp_path)
     return payload, view, model_context_reference(view)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercise the installed POSIX launcher")
+def test_first_read_navigation_keeps_one_self_identifying_launcher(tmp_path, monkeypatch):
+    from loopx.command_invocation import loopx_cli_argv
+
+    root = Path(__file__).resolve().parents[2]
+    launcher = str(root / "scripts" / "loopx")
+    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(root))
+    payload, machine, _ = fixture(tmp_path)
+    route = loopx_cli_argv(launcher)
+    alias = tmp_path / "alternate launcher"
+    alias.symlink_to(launcher)
+    wrapper = model_context_reference(machine, reader_argv=loopx_cli_argv(str(alias)))
+    view = model_context_reference(machine, reader_argv=route)
+    for raw in (wrapper["first_read_command"], wrapper["command"], wrapper["recovery"]["command"]):
+        assert shlex.split(raw)[:3] == loopx_cli_argv(str(alias))
+    for raw in (view["first_read_command"], view["command"], view["recovery"]["command"]):
+        command = shlex.split(raw)
+        assert command[0] == launcher and command.count(launcher) == 1
+    _, descriptor = read_context_read_reference(view["reference_file"])
+    assert descriptor["navigation"] == machine
+    page = read(view["first_read_command"])
+    assert page["eof"]
+    initial = json.loads(page["content"])
+    assert initial["schema_version"] == "context_capture_selection_v1"
+    assert {row["pointer"]: row["value"] for row in initial["selections"]}["/selected_todo"] == payload["selected_todo"]
 
 
 def test_scoped_discovery_keeps_unrelated_values_out_of_the_runtime_request(tmp_path, monkeypatch):

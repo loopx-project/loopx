@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -91,6 +92,22 @@ def format_frontier_allowlist_env(models: Sequence[str]) -> str:
     return json.dumps(deduped) if deduped else ""
 
 
+_NATIVE_MODEL_ROUTE = "native-model-route.json"
+
+
+def write_native_model_route(directory: Path, env: Mapping[str, str]) -> Path:
+    """Pin only the host-qualified route in the minimal native source bundle."""
+    receipt = enforce_benchmark_model_routing_guard(
+        env["MODEL_NAME"], effort=env["REASONING_EFFORT"], env=env,
+    )
+    target = directory / _NATIVE_MODEL_ROUTE
+    target.write_text(json.dumps({
+        "receipt": receipt,
+        "allowlist": resolve_benchmark_frontier_allowlist(env=env),
+    }), encoding="utf-8")
+    return target
+
+
 def enforce_benchmark_model_routing_guard(
     model: str,
     *,
@@ -108,15 +125,37 @@ def enforce_benchmark_model_routing_guard(
     ``autonomous_acceptance_evolution``), enforces full frontier model and effort
     qualification.
     """
-    from loopx.capabilities.benchmark_toolkit.frontier_qualification import (
-        require_qualified_frontier_model_route,
-    )
-
     effective_workload = resolve_benchmark_workload_class(workload_class, env=env)
     effective_allowlist = resolve_benchmark_frontier_allowlist(
         explicit_frontier_allowlist,
         env=env,
     )
+    try:
+        from loopx.capabilities.benchmark_toolkit.frontier_qualification import (
+            require_qualified_frontier_model_route,
+        )
+    except ModuleNotFoundError as exc:
+        # Only a deliberately partial native archive can consume this file.
+        # Never mask a broken import inside the policy or trust task env as proof.
+        if exc.name != "loopx.capabilities.benchmark_toolkit.frontier_qualification":
+            raise
+        route = Path(__file__).with_name(_NATIVE_MODEL_ROUTE)
+        if not route.is_file():
+            raise ValueError("missing staged native model route") from exc
+        record = json.loads(route.read_text(encoding="utf-8"))
+        receipt = record.get("receipt") if isinstance(record, dict) else None
+        if not (
+            isinstance(receipt, dict)
+            and receipt.get("schema_version") == "loopx_frontier_model_qualification_v0"
+            and receipt.get("qualified") is True
+            and receipt.get("model_id") == model.strip()
+            and receipt.get("model_source") == model_source
+            and receipt.get("effort") == (effort.strip().lower() if effort else None)
+            and receipt.get("workload_class") == effective_workload
+            and record.get("allowlist") == list(effective_allowlist)
+        ):
+            raise ValueError("unqualified or mismatched staged native model route") from exc
+        return receipt
     return require_qualified_frontier_model_route(
         model,
         workload_class=effective_workload,
@@ -269,6 +308,11 @@ def _nonneg_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
+
+
+def native_goal_stop_handled(outcome: object) -> bool:
+    """A handled worker stop permits grading, without certifying task acceptance."""
+    return isinstance(outcome, str) and outcome in {"complete", "blocked", "paused", "budget_exhausted"}
 
 
 def wake_directories(wakes_dir: Path) -> set[Path]:
@@ -779,7 +823,11 @@ def summarize_trial_telemetry(
         missing_receipts=missing_count,
     )
     roots = [logs_path] if session_roots is None else session_roots
-    usage_summary = summarize_rollout_token_usage(roots)
+    if any(receipt.get("session_log_unverified") is True for receipt in receipts):
+        # A rejected wake could not establish ownership of an existing export.
+        usage_summary = _unverified_rollout_usage(0)
+    else:
+        usage_summary = summarize_rollout_token_usage(roots)
     return {
         "wake_count": len(receipts) + missing_count,
         "missing_wake_receipts": missing_count,
@@ -996,6 +1044,15 @@ def codex_settings(
         model_catalog is None or not model_catalog_destination.is_absolute()
     ):
         raise ValueError("catalog destination requires a validated catalog and an absolute guest path")
+    # Bind treatments that otherwise render identical Codex options. A TOML
+    # comment travels with the sealed config without changing the host surface.
+    # Per-wake time remaining and provider credentials are deliberately absent.
+    treatment = json.dumps([
+        execution.mode, execution.context, execution.task_entry,
+        execution.official_stop_hook_mode, execution.context_strategy_mode,
+        execution.semantic_unit_fold_json, execution.validation_command,
+        execution.codex_controller_worker_preview,
+    ], separators=(",", ":")).encode()
     return "\n".join(
         [
             f"model = {json.dumps(model)}",
@@ -1052,7 +1109,7 @@ def codex_settings(
             if base_url
             else []
         )
-        + [""]
+        + [f"# trial treatment sha256={hashlib.sha256(treatment).hexdigest()}", ""]
     )
 
 
@@ -1067,6 +1124,7 @@ def prepare_codex_home(
     api_key: str,
     wire_api: str,
     skills: Path | None,
+    verify_only: bool = False,
     web_search: str = "disabled",
     model_catalog: Path | None = None,
     model_catalog_destination: Path | None = None,
@@ -1096,9 +1154,9 @@ def prepare_codex_home(
     """
     if not model or not effort:
         raise ValueError("model and effort are required")
-    if base_url and not api_key:
+    if not verify_only and base_url and not api_key:
         raise ValueError("custom provider requires OPENAI_API_KEY")
-    if not base_url and not (home / "auth.json").is_file():
+    if not verify_only and not base_url and not (home / "auth.json").is_file():
         raise ValueError("provide a gateway and API key, or stage CODEX_AUTH_JSON_PATH")
     settings = codex_settings(
         execution=execution, workspace=workspace, model=model, effort=effort,
@@ -1109,13 +1167,25 @@ def prepare_codex_home(
         explicit_frontier_allowlist=explicit_frontier_allowlist,
         env=env,
     )
-    home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"
-    if config.exists() and config.read_text(encoding="utf-8") != settings:
+    if not verify_only and not config.exists():
+        home.mkdir(parents=True, exist_ok=True)
+        if any((home / name).exists() for name in ("sessions", "archived_sessions", "memories")):
+            raise ValueError("Codex history without trial settings; use a new trial")
+        # Publish complete bytes once. Concurrent first wakes must compare
+        # against the winner before installing skills or starting the host.
+        with tempfile.TemporaryDirectory(dir=home) as directory:
+            staged = Path(directory) / config.name
+            staged.write_text(settings, encoding="utf-8")
+            staged.chmod(0o444)
+            try:
+                os.link(staged, config)
+            except FileExistsError:
+                pass
+    if config.is_symlink() or not config.is_file() or config.read_bytes() != settings.encode("utf-8"):
         raise ValueError("Codex settings changed within a trial; use a new trial")
-    if not config.exists():
-        config.write_text(settings, encoding="utf-8")
-        config.chmod(0o444)
+    if verify_only:
+        return
     skills_link = home / "skills"
     if execution.uses_loopx:
         if skills is None or not skills.is_dir():

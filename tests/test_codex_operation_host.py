@@ -190,7 +190,11 @@ def test_isolated_core_rechecks_goal_before_todo_completion(tmp_path, monkeypatc
     monkeypatch.setattr(executor, "terminal_closeout_requirement", record_closeout)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        status = cli_main(_managed_writeback_args(project, runtime, registry, executable))
+        args = _managed_writeback_args(project, runtime, registry, executable)
+        if another_todo:
+            # Exercise writeback admission after choosing one of two equally eligible Todos.
+            args.extend(["--todo-id", "todo_fixture0001"])
+        status = cli_main(args)
     payload = json.loads(output.getvalue())
     assert closeouts == [(not another_todo, None)], payload
     assert checks == ["isolated_codex_durable_writeback"], payload
@@ -554,7 +558,7 @@ def test_resume_retains_checkpoint_source_and_fresh_native_identity_does_not(
 def test_start_receipt_failure_aborts_before_operation_tool_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     store, claimed, request, options = _claimed_native_fixture(tmp_path)
     before = store.path.read_bytes()
     calls = []
@@ -639,7 +643,7 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
         request,
         service,
     )
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
     from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.control_plane.turn_driver.managed_operation_host import OPERATION_TOOL, operation_tool_handler
     from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
@@ -757,6 +761,51 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
         assert retained["request_digest"] == persisted["request_digest"]
         assert retained["dispatch"] is None
         assert refused["ok"] is False
+
+
+@pytest.mark.parametrize("operations", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_workflow_repair_visible_on_start_and_resume(tmp_path, monkeypatch, capsys, operations, interrupted):
+    from test_loopx_turn_codex_cli import _fake_codex
+
+    home = tmp_path / "profile"
+    incomplete = home / "skills" / "loopx-project" / "SKILL.md"
+    backup = home / "skills" / ".loopx-project.previous.interrupted" / "SKILL.md"
+    if interrupted:
+        backup.parent.mkdir(parents=True)
+        backup.write_text("user recovery copy")
+    else:
+        incomplete.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    if operations:
+        executable = tmp_path / "fake-codex-operation"
+        executable.write_text(FAKE_SERVER)
+        executable.chmod(0o700)
+        launch = run_codex_operation_host
+        options = {"registry_path": _registered_host_goal(tmp_path)}
+    else:
+        executable, log = _fake_codex(tmp_path)
+        monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+        launch = run_codex_cli_host
+        options = {}
+    runtime = tmp_path / "runtime"
+    sessions = []
+    for action, key in (("start_new", "a"), ("resume", "b")):
+        request = _request(session_action=action, turn_key="sha256:" + key * 64)
+        result = launch(request, runtime_root=runtime, project=tmp_path, codex_bin=str(executable),
+                        model="test-model", reasoning_effort="xhigh", timeout_seconds=10, **options)
+        assert result["turn_key"] == request["turn_key"]
+        sessions.append(load_codex_cli_session(runtime, lineage=_lineage(request))["session_id"])
+        captured = capsys.readouterr()
+        assert "repair_required" in captured.err and "loopx-project" in captured.err
+        assert str(home) not in captured.err and "repair_required" not in captured.out
+        assert (home / "skills" / "loopx" / "SKILL.md").is_file()
+        if interrupted:
+            assert backup.read_text() == "user recovery copy"
+            assert not incomplete.exists()
+        else:
+            assert incomplete.is_dir()
+    assert sessions[0] == sessions[1]
 
 
 @pytest.mark.parametrize("deadline", [None, 5])
@@ -943,7 +992,7 @@ def test_operation_host_refuses_unpinned_or_widened_profile_before_launch(
 def test_operation_host_rejects_absent_goal_authority_before_native_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered,
 ) -> None:
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
 
     registry = tmp_path / "registry.json"
     if registered is False:
@@ -958,13 +1007,41 @@ def test_operation_host_rejects_absent_goal_authority_before_native_start(
             pytest.fail("missing Goal authority cannot create a native process")
         return start(command, *args, **kwargs)
 
-    monkeypatch.setattr("loopx.chat_agent.subprocess.Popen", forbidden_start)
+    monkeypatch.setattr("loopx.chat.agent.subprocess.Popen", forbidden_start)
     with pytest.raises(FirstPartyHostRuntimeRejected):
         run_codex_operation_host(
             _request(), registry_path=registry, runtime_root=tmp_path / "runtime",
             project=tmp_path, codex_bin=str(executable), model="test-model",
             reasoning_effort="xhigh",
         )
+
+
+def test_operation_host_owner_stop_leaves_codex_profile_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An owner-stopped Goal must not write workflow skills into CODEX_HOME before launch admission."""
+    codex_home = tmp_path / "isolated-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    registry = _registered_host_goal(tmp_path)
+    doc = json.loads(registry.read_text(encoding="utf-8"))
+    doc["goals"][0]["activation"] = {"status": "stopped", "reason": "owner_stopped"}
+    registry.write_text(json.dumps(doc), encoding="utf-8")
+
+    executable = tmp_path / "fake-codex-operation"
+    executable.write_text(FAKE_SERVER)
+    executable.chmod(0o700)
+    with pytest.raises(FirstPartyHostRuntimeRejected):
+        run_codex_operation_host(
+            _request(),
+            registry_path=registry,
+            runtime_root=tmp_path / "runtime",
+            project=tmp_path,
+            codex_bin=str(executable),
+            model="test-model",
+            reasoning_effort="xhigh",
+        )
+    assert list(codex_home.iterdir()) == []
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group qualification")

@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+from itertools import chain
+import logging
 import os
 from pathlib import Path
 import re
@@ -50,6 +52,7 @@ AUXILIARY_TOP_LEVEL_PREFIXES: tuple[str, ...] = ("manager-context-",)
 SESSION_CONTINUITY_MARKERS: tuple[str, ...] = ("session.json", "claim-source.json", "lock")
 DEFAULT_KEEP_RECENT_PER_SESSION_PREFIX = 16
 DEFAULT_CHECKPOINT_SWEEP_INTERVAL_SECONDS = 30.0
+_LOG = logging.getLogger(__name__)
 
 
 def effective_sweep_interval(
@@ -144,8 +147,12 @@ def maybe_prune_for_capture_location(
         maybe_prune_context_delivery_root(
             prune_root, runtime_root=inferred_runtime, protected_names=protected_names
         )
-    except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning never blocks IO.
-        pass
+    except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning never blocks IO.
+        _LOG.debug(
+            "Best-effort capture-location context-delivery pruning failed: %s",
+            type(exc).__name__,
+            exc_info=True,
+        )
 
 
 def _empty_candidate_dir(
@@ -724,9 +731,7 @@ def prune_session_and_auxiliary_captures(
 
     global_active_refs = set(caller_protected_names) | set(continuity_state.active_refs)
     global_active_digests = {d.lower() for d in continuity_state.active_digests}
-    surviving_roots: list[Path] = [
-        p for p in surviving_top_dirs if _measure_candidate_dir(p, uid=uid) is not None
-    ]
+    surviving_roots: list[Path] = []
     cand_by_key: dict[str, _CandidateDirectory] = {}
 
     for sdir, by_prefix in session_rows:
@@ -879,8 +884,11 @@ def prune_session_and_auxiliary_captures(
     if not cand_by_key:
         return total_scanned, 0, 0
 
+    # Keep top-level captures first, but stop opening directories when the
+    # reference scan runs out of budget. An incomplete scan still deletes nothing.
+    top = (p for p in surviving_top_dirs if _measure_candidate_dir(p, uid=uid) is not None)
     closure_ok, protected_keys, _ = _run_unified_cross_dir_closure(
-        cand_by_key, surviving_roots=surviving_roots, active_digests=global_active_digests,
+        cand_by_key, surviving_roots=chain(top, surviving_roots), active_digests=global_active_digests,
         uid=uid, ref_scan_remaining=ref_scan_rem, read_json=read_json,
     )
     if not closure_ok:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
+import sys
 from typing import BinaryIO
 
 
@@ -19,9 +21,31 @@ def windows_extended_path(path: Path) -> Path:
     return Path("\\\\?\\" + address)
 
 
+def open_regular_capture(path: Path) -> int:
+    """Bind a regular file to its directory entry before reading.
+
+    Nonblocking open avoids waiting on FIFOs under the journal lock. Checking
+    descriptor identity also rejects substituted entries on hosts without
+    O_NOFOLLOW. Callers retain their own size and privacy checks.
+    """
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        opened, entry = os.fstat(descriptor), os.lstat(path)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("capture must be a regular file")
+        if stat.S_ISLNK(entry.st_mode):
+            raise ValueError("capture must not be a symlink")
+        if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
+            raise ValueError("capture changed while it was opened")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def open_binary_read_sharing_delete(path: Path) -> BinaryIO:
     """Open a read-only handle that permits concurrent replacement or rotation."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return path.open("rb")
 
     import ctypes

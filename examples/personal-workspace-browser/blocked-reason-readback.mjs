@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonCommand } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
 
@@ -17,15 +17,16 @@ const execute = promisify(execFile);
 // HTTP owner. No live Goal, Todo or lease is touched.
 async function startBlockedAuthority() {
   const root = await mkdtemp(resolve(tmpdir(), "loopx-blocked-reason-"));
-  const child = spawn(resolveTestPython(), ["-u", "-c", `
+  const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()", { repoRoot });
+  const plan = testPythonCommand(`
 import json, os, runpy, signal, subprocess, sys
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 root, reason = Path(sys.argv[1]), sys.argv[2]
 fixture = runpy.run_path('tests/control_plane/canonical_authority_fixture.py')
 registry, runtime, state = fixture['promoted_create_fixture'](root)
-base = [sys.executable, '-c', 'from loopx.entrypoint import main; main()', '--format', 'json', '--registry', str(registry), '--runtime-root', str(runtime)]
+base = json.loads(sys.argv[3]) + ['--format', 'json', '--registry', str(registry), '--runtime-root', str(runtime)]
 def cli(*args):
     result = subprocess.run(base + list(args), capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -57,7 +58,8 @@ try:
     server.serve_forever()
 finally:
     restart_effect_runtime()
-`, root, REASON], { cwd: repoRoot, env: { ...process.env, TMPDIR: root, TEMP: root, TMP: root, LOOPX_USAGE_PING: "0" }, stdio: ["ignore", "pipe", "pipe"] });
+`, { repoRoot });
+  const child = spawn(plan.command, [...plan.args, root, REASON, JSON.stringify([cliPlan.command, ...cliPlan.args])], { cwd: repoRoot, env: { ...process.env, TMPDIR: root, TEMP: root, TMP: root, LOOPX_USAGE_PING: "0" }, stdio: ["ignore", "pipe", "pipe"] });
   let diagnostic = "";
   child.stderr.on("data", (chunk) => { diagnostic = (diagnostic + chunk).slice(-3000); });
   const lines = createInterface({ input: child.stdout });
@@ -79,7 +81,7 @@ finally:
     });
     assert.ok(Number.isSafeInteger(readback.port) && readback.port > 0);
     const cli = async (...args) => {
-      const result = await execute(resolveTestPython(), ["-c", "from loopx.entrypoint import main; main()", "--format", "json",
+      const result = await execute(cliPlan.command, [...cliPlan.args, "--format", "json",
         "--registry", readback.registry, "--runtime-root", readback.runtime, ...args], { cwd: repoRoot, timeout: 30_000 });
       const packet = JSON.parse(result.stdout);
       assert.equal(packet.ok, true, result.stdout);

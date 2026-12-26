@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 import json as json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..file_lock import exclusive_file_lock
+from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from .ingress_admission import (
     chat_runtime_activation_state as _chat_runtime_activation_state,
     ensure_external_admission_scope as _ensure_external_admission_scope,
     resolve_external_admission_source as _resolve_external_admission_source,
 )
-from .ingress_common import ConversationBindingsProtocol, as_int
+from .ingress_common import (
+    ConversationBindingsProtocol,
+    as_int,
+    track_held_chat_lock,
+)
 from .ingress_discovery import (
     TurnDiscoveryCacheMixin,
     matched_discovered_turn as _matched_discovered_turn,
@@ -28,10 +32,12 @@ from .ingress_queue import (
     queue_steering_lock as _queue_steering_lock,
     queued_turns as _queued_turns,
     recover_queued_turn_input as _recover_queued_turn_input,
+    reorder_queued_turns as _reorder_queued_turns,
     write_queue_steering as _write_queue_steering,
 )
 from .ingress_receipts import (
     create_ingress_receipt as _create_ingress_receipt,
+    has_delivered_live_steer as _has_delivered_live_steer,
     loopx_ingress as _loopx_ingress,
     steering_delivery_lock as _steering_delivery_lock,
     strict_ingress_receipt as _strict_ingress_receipt,
@@ -81,13 +87,33 @@ def ensure_external_admission_scope(
     )
 
 
+@contextmanager
+def _tracked_cross_runtime_lock(
+    path: Path,
+    *,
+    agent_id: str | None = None,
+    operation: str | None = None,
+    timeout_seconds: float | None = None,
+) -> Iterator[Path]:
+    with (
+        exclusive_cross_runtime_file_lock(
+            path,
+            agent_id=agent_id,
+            operation=operation,
+            timeout_seconds=timeout_seconds,
+        ) as lock_path,
+        track_held_chat_lock(path),
+    ):
+        yield lock_path
+
+
 def chat_runtime_activation_lock(
     runtime_root: Path,
     *,
     timeout_seconds: float | None = None,
 ) -> AbstractContextManager[Path]:
     """Fence new durable input against a managed-service runtime switch."""
-    return exclusive_file_lock(
+    return _tracked_cross_runtime_lock(
         runtime_root.expanduser().resolve() / "chat" / "runtime-activation",
         agent_id="loopx-chat",
         operation="chat_runtime_activation",
@@ -184,8 +210,10 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     ) -> dict[str, object]:
         return _matched_discovered_turn(session_id, client_id, path, fresh)
 
-    def turn_for_client(self, session_id: str, client_turn_id: str) -> dict[str, object] | None:
-        return _turn_for_client(self, session_id, client_turn_id)
+    def turn_for_client(
+        self, session_id: str, client_turn_id: str, *, observe_client: Callable[[str], None] | None = None,
+    ) -> dict[str, object] | None:
+        return _turn_for_client(self, session_id, client_turn_id, observe_client=observe_client)
 
     def runtime_activation_lock(self) -> AbstractContextManager[Path]:
         return chat_runtime_activation_lock(self.root.parent)
@@ -208,7 +236,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
 
     def queue_steering_lock(self, session_id: str, turn_id: str) -> AbstractContextManager[object]:
         """Use the same Session->Turn fences as automatic queue consumption."""
-        return _queue_steering_lock(self, session_id, turn_id, lock_fn=exclusive_file_lock)
+        return _queue_steering_lock(self, session_id, turn_id, lock_fn=_tracked_cross_runtime_lock)
 
     def mutate_queued_input(
         self,
@@ -218,6 +246,14 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     ) -> dict[str, object]:
         """Execute the TS owner's recoverable input plan under the consumer fences."""
         return _mutate_queued_input(self, session_id, turn_id, request, lock_fn=exclusive_file_lock)
+
+    def reorder_queued_turns(
+        self,
+        session_id: str,
+        request: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Persist an explicit queue order under the Session fence."""
+        return _reorder_queued_turns(self, session_id, request, lock_fn=exclusive_file_lock)
 
     def steering_receipt(self, session_id: str, ingress_id: str) -> dict[str, object] | None:
         """A corrupt receipt cannot be treated as absence and resent."""
@@ -229,7 +265,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
 
     def steering_delivery_lock(self, session_id: str, ingress_id: str) -> AbstractContextManager[Path]:
         """Serialize one native send and its later readback across controllers."""
-        return _steering_delivery_lock(self, session_id, ingress_id, lock_fn=exclusive_file_lock)
+        return _steering_delivery_lock(self, session_id, ingress_id, lock_fn=_tracked_cross_runtime_lock)
 
     def write_queue_steering(
         self,
@@ -267,11 +303,14 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         client_turn_id: str,
         message: str,
         attachments: Sequence[Mapping[str, object]] | None = None,
+        uploads: Sequence[Mapping[str, object]] | None = None,
         goal_instance_id: str | None = None,
         ttl_seconds: int | None = SESSION_QUEUE_TTL_SECONDS,
         origin: str = "external",
         external_agent_target: Mapping[str, object] | None = None,
         collaboration_request: Mapping[str, object] | None = None,
+        managed_instruction: Mapping[str, object] | None = None,
+        validate_session: Callable[[Mapping[str, object]], None] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Persist one follow-up without replacing the active Turn."""
         return _create_queued_turn(
@@ -280,11 +319,14 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             client_turn_id=client_turn_id,
             message=message,
             attachments=attachments,
+            uploads=uploads,
             goal_instance_id=goal_instance_id,
             ttl_seconds=ttl_seconds,
             origin=origin,
             external_agent_target=external_agent_target,
             collaboration_request=collaboration_request,
+            managed_instruction=managed_instruction,
+            validate_session=validate_session,
             max_pending=as_int(SESSION_QUEUE_MAX_PENDING, 20),
             lock_fn=exclusive_file_lock,
         )
@@ -319,6 +361,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         mode: str,
         message: str,
         expected_turn_id: str | None = None,
+        image_fingerprints: list[dict[str, str]] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Reserve one idempotent external ingress before provider delivery."""
         return _create_ingress_receipt(
@@ -328,6 +371,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             mode=mode,
             message=message,
             expected_turn_id=expected_turn_id,
+            image_fingerprints=image_fingerprints,
             lock_fn=exclusive_file_lock,
         )
 
@@ -348,3 +392,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     def loopx_ingress(self, session_id: str) -> list[dict[str, object]]:
         """Read the existing ingress ledger; no second queue or delivery truth."""
         return _loopx_ingress(self, session_id)
+
+    def has_delivered_live_steer(self, session_id: str, turn_id: str) -> bool:
+        """Return True when this Turn received a delivered live-steering ingress."""
+        return _has_delivered_live_steer(self, session_id, turn_id)

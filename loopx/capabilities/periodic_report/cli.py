@@ -14,6 +14,11 @@ from ...extensions.runtime import (
 )
 from ...history import load_registry
 from ...rollout_event_log import iter_rollout_events
+from .blocker_digest import (
+    BLOCKER_DIGEST_SCHEMA,
+    build_goal_blocker_digest,
+    render_blocker_digest_markdown,
+)
 from .core import TRIGGER_DECISION_SCHEMA, build_periodic_report_run
 from .machine_defaults import (
     SUBSCRIPTION_ERROR_SCHEMA,
@@ -278,6 +283,40 @@ def register_periodic_report_commands(
         choices=sorted(PERIODIC_REPORT_PROFILE_PRESET_ALIASES),
         help="Built-in profile preset or short alias, such as 'weekly'.",
     )
+    blocker_digest = commands.add_parser(
+        "blocker-digest",
+        help=(
+            "Build a read-only, zero-LLM deterministic blocker digest from "
+            "canonical Goal Todo authority without provider effects."
+        ),
+    )
+    add_subcommand_format(blocker_digest)
+    blocker_digest.add_argument(
+        "--goal-id",
+        required=True,
+        help="Registered Goal id to summarize.",
+    )
+    blocker_digest.add_argument(
+        "--now",
+        help="Optional ISO-8601 UTC/offset evaluation timestamp for deterministic previews.",
+    )
+    blocker_digest.add_argument(
+        "--max-items",
+        type=int,
+        default=10,
+        help="Maximum items displayed per blocker section (1..50, default 10).",
+    )
+    blocker_digest.add_argument(
+        "--include-empty",
+        action="store_true",
+        help="Mark should_deliver=true even when zero active blockers exist.",
+    )
+    blocker_digest.add_argument(
+        "--locale",
+        choices=("en", "zh"),
+        default="en",
+        help="Rendered Markdown locale (default: en).",
+    )
     archive = commands.add_parser(
         "archive-openviking",
         help=(
@@ -422,6 +461,8 @@ def render_periodic_report_markdown(payload: dict[str, object]) -> str:
                 "",
             ]
         )
+    if payload.get("schema_version") == BLOCKER_DIGEST_SCHEMA:
+        return render_blocker_digest_markdown(payload)
     if payload.get("schema_version") == TRIGGER_DECISION_SCHEMA:
         return "\n".join(
             [
@@ -559,6 +600,20 @@ def handle_periodic_report_command(
                 else build_periodic_report_activation(
                     _load_json_object(args.profile_json, args.max_input_bytes)
                 )
+            )
+        elif args.periodic_report_command == "blocker-digest":
+            registry = load_registry(registry_path)
+            runtime_root = resolve_runtime_root(
+                registry, runtime_root_arg, registry_path=registry_path
+            )
+            payload = build_goal_blocker_digest(
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                runtime_root=runtime_root,
+                now=args.now,
+                max_items_per_section=args.max_items,
+                suppress_empty=not bool(args.include_empty),
+                locale=args.locale,
             )
         elif args.periodic_report_command == "evaluate-trigger":
             request = _load_json_object(args.request_json, args.max_input_bytes)

@@ -20,9 +20,12 @@ import subprocess
 import tempfile
 import threading
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import loopx
+
+if TYPE_CHECKING:
+    import pytest
 
 
 _WORKER_LOCK = threading.Lock()
@@ -324,7 +327,7 @@ def initialize_canonical_source_fixture(
     )
 
 
-def isolate_sqlite_runtime(tmp_path, monkeypatch):
+def isolate_sqlite_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NODE_OPTIONS", os.environ.get("NODE_OPTIONS", "") + " --experimental-sqlite")
     # Do not reuse an Effect runtime started by the minimum-Node CI step.
     # CLI subprocesses resolve their root from the environment; the current
@@ -341,10 +344,12 @@ def managed_module_sqlite_runtime(tmp_path_factory, prefix: str):
     import pytest
     from tests.managed_effect_runtime_fixture import (
         capture_disposable_effect_runtimes,
+        inherit_implicit_tokenizer_cache,
         stop_disposable_effect_runtimes,
     )
 
     runtime_tmp = tmp_path_factory.mktemp(prefix)
+    inherit_implicit_tokenizer_cache(runtime_tmp)
     mp = pytest.MonkeyPatch()
     isolate_sqlite_runtime(runtime_tmp, mp)
     try:

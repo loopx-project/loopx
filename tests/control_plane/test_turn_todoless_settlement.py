@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope, turn_envelope_action_signature_document
@@ -21,13 +21,18 @@ from tests.control_plane.host_process_fixture import (
     assert_host_capture_readback, assert_host_task_context, write_python_host_fixture,
 )
 from test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, _classification_count, _configure_autonomous_replan_fixture,
+    AGENT_ID, GOAL_ID, _blocked_backlog_fixture, _classification_count, _configure_autonomous_replan_fixture,
     _initialize_git_checkout, _run_cli, _write_fixture,
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "turn-todoless-settlement"):
+        yield
+
+
 def _fixture(tmp_path, monkeypatch, provider, *, replan=True, capture_dir=None):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     if replan:
         _configure_autonomous_replan_fixture(project, runtime, registry)
@@ -88,7 +93,10 @@ for raw in sys.stdin:
         _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
     elif method in ("thread/start", "thread/resume"):
         thread_id = params.get("threadId") or thread_id
-        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+        sandbox = {{"type": "readOnly"}}
+        if params.get("sandbox") == "workspace-write":
+            sandbox = {{"type": "workspaceWrite", "writableRoots": [os.getcwd()], "networkAccess": False}}
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": sandbox}}}})
     elif method == "turn/start":
         prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
         _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
@@ -164,6 +172,48 @@ def _run_turn(project, runtime, registry, host, *, turn=None, resume=None, valid
         *(["--turn-instance-id", turn] if turn else []),
         *(["--resume-turn-key", resume] if resume else []),
         *(["--retry-failed-turn"] if retry else []), cwd=project)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_direct_turn_keeps_the_blocked_review_batch(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.quota.settlement import read_heartbeat_settlement
+
+    project, runtime, registry, _ = _blocked_backlog_fixture(tmp_path, provider, 8)
+    _initialize_git_checkout(project)
+
+    def preview():
+        code, guard = _run_cli(registry, runtime, "quota", "should-run", "--dry-run",
+                               "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, cwd=project)
+        assert code == 0 and guard["effective_action"] == "autonomous_replan_required"
+        return guard
+
+    guard = preview()
+    review = guard["autonomous_replan_obligation"]
+    trigger, = review["triggers"]
+    assert trigger["kind"] == "unconditioned_blocked_backlog" and len(trigger["todo_ids"]) == 5
+    turn = "direct-backlog-review"
+    host = _host(tmp_path, stride_decision=guard["replan_action_packet"]["stride_control"]["minimal_example"])
+    code, result = _run_turn(project, runtime, registry, host, turn=turn)
+    receipt = read_heartbeat_settlement(
+        runtime, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=turn,
+        todo_id=None, replan_obligation_id=review["obligation_id"], registry_path=registry,
+    )
+    details = receipt.heartbeat_receipt["details"]
+    assert details["source"] == "loopx_turn_run_once"
+    assert details["interaction_mode"] == "autonomous_replan"
+    assert details["ok"] is True and details["should_run"] is True
+    assert details["must_attempt_work"] is True
+    assert details["delivery_allowed"] is False and details["quiet_noop_allowed"] is False
+    assert receipt.replan_execution_pending is False
+    source = receipt.semantic_replan_guard["selected_review_source"]
+    assert source["kind"] == trigger["kind"]
+    assert source["trigger_checkpoints"] == trigger["frontier_revision"]
+    assert source["stop_condition_sha256"] == sha256(review["stop_condition"].encode()).hexdigest()
+    assert code == 0 and result["status"] == "committed", result.get("reason")
+    assert receipt.writeback_event and receipt.spend_event
+    pending, = preview()["autonomous_replan_obligation"]["triggers"]
+    assert pending["todo_ids"] == [f"todo_fixture_backlog_{index}" for index in range(5, 8)]
+    assert _classification_count(runtime, "quota_slot_spent") == 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

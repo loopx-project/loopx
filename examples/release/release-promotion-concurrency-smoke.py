@@ -27,14 +27,20 @@ from loopx.release_manifest import build_release_manifest  # noqa: E402
 def install_env(root: Path) -> dict[str, str]:
     home = root / "home"
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if not k.startswith("LOOPX_")},
         "HOME": str(home),
+        "LOOPX_USAGE_PING": "0",
+        "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
+        "LOOPX_REGISTRY": str(home / ".loopx" / "registry.global.json"),
+        "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
         "CODEX_HOME": str(home / ".codex"),
         "LOOPX_BIN_DIR": str(home / ".local" / "bin"),
         "LOOPX_RELEASES_DIR": str(home / ".local" / "share" / "loopx" / "releases"),
         "LOOPX_SHELL_PROFILE": str(home / ".zshrc"),
+        "LOOPX_INSTALL_DESKTOP_APP": "0",
         "LOOPX_INSTALL_CANARY": "0",
         "LOOPX_INSTALL_SKILL": "0",
+        "LOOPX_INSTALL_WORKBENCH": "0",
         "LOOPX_INSTALL_SLASH_COMMANDS": "0",
         "LOOPX_PROMOTE_DEFAULT": "1",
         "LOOPX_PYTHON": sys.executable,
@@ -97,6 +103,14 @@ def assert_install_waits_for_promotion_guard(root: Path) -> None:
     # Record preparation without skipping the real guard, manifest, or install.
     python_wrapper.write_text(
         "#!/bin/sh\n"
+        # The provider resolver now hands off to the selected interpreter.
+        # Keep observing that interpreter until the real bundle command runs.
+        "case \"${3:-}\" in\n"
+        "  */native_provider_distribution.py)\n"
+        "    \"$LOOPX_TEST_REAL_PYTHON\" \"$@\" >\"$0.selected\" || exit $?\n"
+        "    printf '%s\\n' \"$0\"; exit 0 ;;\n"
+        "esac\n"
+        "if [ -s \"$0.selected\" ]; then LOOPX_TEST_REAL_PYTHON=$(cat \"$0.selected\"); fi\n"
         "if [ \"${1:-}\" = \"-\" ]; then\n"
         "  source=$(cat)\n"
         "  case \"$source\" in\n"
@@ -104,6 +118,11 @@ def assert_install_waits_for_promotion_guard(root: Path) -> None:
         "  esac\n"
         "  printf '%s' \"$source\" | \"$LOOPX_TEST_REAL_PYTHON\" \"$@\"\n"
         "  exit $?\n"
+        "fi\n"
+        "if [ \"${1:-}\" = \"-c\" ]; then\n"
+        "  case \"${2:-}\" in\n"
+        "    *\"print(sys.executable)\"*) printf '%s\\n' \"$0\"; exit 0 ;;\n"
+        "  esac\n"
         "fi\n"
         "case \"${1:-}\" in\n"
         "  */scripts/chat_bundle.py) printf '%s\\n' prepared >\"$LOOPX_TEST_CHAT_PREP_MARKER\" ;;\n"
@@ -313,6 +332,9 @@ def assert_incomplete_candidate_does_not_replace_default(root: Path) -> None:
     broken_root = root / "broken-source"
     shutil.copytree(REPO_ROOT / "loopx", broken_root / "loopx")
     shutil.copytree(REPO_ROOT / "scripts", broken_root / "scripts")
+    # Keep the Lark runtime intact so the missing quota module reaches doctor.
+    lark_src = Path("packages/loopx-lark/src")
+    shutil.copytree(REPO_ROOT / lark_src, broken_root / lark_src)
     for filename in ("LICENSE", "README.md", "pyproject.toml", "package.json", "package-lock.json"):
         shutil.copy2(REPO_ROOT / filename, broken_root / filename)
     (broken_root / "loopx" / "quota.py").unlink()

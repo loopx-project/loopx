@@ -5,10 +5,10 @@ import heapq
 import json
 import os
 import re
-import stat
-from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from time import time_ns
 from typing import Any, Literal, NotRequired, TypedDict
@@ -32,6 +32,9 @@ from .goal_channel_transport import (
     OPEN_ID_PATTERN,
     lark_provider_mention_identities,
 )
+from .inbox_urgency import event_drain_urgency as event_drain_urgency  # noqa: F401
+from .inbox_urgency import is_context_only_event as _context_only
+from .inbox_urgency import select_bounded_pending_events
 from .group_history_cursor import (  # noqa: F401
     _CREATE_TIME_TZ_PATTERN,
     _compact_reconcile_view,
@@ -52,7 +55,8 @@ from .identity_shapes import (  # noqa: F401
     LARK_CHAT_ID_PATTERN as CHAT_ID_PATTERN,
     LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN,
 )
-from .private_json import write_private_json_atomic
+from .inbox_index import CaptureFiles
+from .private_json import inspect_state_path, ledger_version, read_receipt_ledger, write_private_json_atomic
 
 EVENT_SCHEMA_VERSION = "lark_event_inbox_event_v0"
 CONFIG_SCHEMA_VERSION = "lark_event_inbox_config_v0"
@@ -63,21 +67,13 @@ SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,100}")
 REACTION_EMOJI_PATTERN = re.compile(r"[A-Za-z0-9_]{1,64}")
 REPLY_PLACEMENT_POLICIES = {"source_thread", "source_context"}
 REPLY_EDITORIAL_STYLES = {"concise", "bullet_points_preferred"}
+REPLY_CONTENT_FORMATS = {"text", "markdown"}
 ROUTE_KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
 SENDER_TYPE_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 ADDRESSING_SOURCES = {"provider_mention", "verified_reply", "legacy_text"}
 LARK_OPERATOR_INBOX_SOURCE_CONTRACT = OperatorInboxSourceContract(
-    config_schema_version=CONFIG_SCHEMA_VERSION,
-    event_schema_version=EVENT_SCHEMA_VERSION,
-    processed_schema_version=PROCESSED_SCHEMA_VERSION,
-    message_id_pattern=MESSAGE_ID_PATTERN,
-    event_id_pattern=EVENT_ID_PATTERN,
-    sender_profile_pattern=SAFE_PROFILE_PATTERN,
-    required_sender_identity="bot",
     reply_flag_field="reply_to_bot",
     operator_display_name_field="bot_display_name",
-    destination_field="chat_id",
-    destination_pattern=CHAT_ID_PATTERN,
     attachment_count_field="attachment_count",
     addressed_flag_field="addressed_to_bot",
 )
@@ -130,9 +126,7 @@ def load_lark_event_inbox_config(
     topic_root_message_id = str(
         payload.get("topic_root_message_id") or ""
     ).strip()
-    if topic_root_message_id and not MESSAGE_ID_PATTERN.fullmatch(
-        topic_root_message_id
-    ):
+    if topic_root_message_id and not MESSAGE_ID_PATTERN.fullmatch(topic_root_message_id):
         raise ValueError("lark inbox topic_root_message_id is invalid")
     reply_payload = payload.get("reply")
     if reply_payload is not None and not isinstance(reply_payload, Mapping):
@@ -141,39 +135,30 @@ def load_lark_event_inbox_config(
     reply_enabled = reply_payload.get("enabled") is True
     sender_profile = str(reply_payload.get("sender_profile") or "").strip()
     sender_identity = str(reply_payload.get("sender_identity") or "").strip()
-    bot_display_name = " ".join(
-        str(reply_payload.get("bot_display_name") or "").split()
-    )[:100]
+    bot_display_name = " ".join(str(reply_payload.get("bot_display_name") or "").split())[:100]
     bot_app_id = str(reply_payload.get("bot_app_id") or "").strip()
     bot_open_id = str(reply_payload.get("bot_open_id") or "").strip()
     chat_id = str(reply_payload.get("chat_id") or "").strip()
-    placement_policy = str(
-        reply_payload.get("placement_policy") or "source_thread"
-    ).strip()
+    placement_policy = str(reply_payload.get("placement_policy") or "source_thread").strip()
     editorial_style = str(reply_payload.get("editorial_style") or "concise").strip()
+    default_content_format = str(reply_payload.get("default_content_format") or "text").strip()
     if placement_policy not in REPLY_PLACEMENT_POLICIES:
-        raise ValueError(
-            "lark inbox placement_policy must be source_thread or source_context"
-        )
+        raise ValueError("lark inbox placement_policy must be source_thread or source_context")
     if editorial_style not in REPLY_EDITORIAL_STYLES:
-        raise ValueError(
-            "lark inbox editorial_style must be concise or bullet_points_preferred"
-        )
+        raise ValueError("lark inbox editorial_style must be concise or bullet_points_preferred")
+    if default_content_format not in REPLY_CONTENT_FORMATS:
+        raise ValueError("lark inbox default_content_format must be text or markdown")
     # A reply-capable Inbox acknowledges Agent consumption by default.  Keep
     # the missing field distinct from an explicit empty value so operators can
     # disable the provider write without inventing a second config switch.
     if "received_reaction_emoji" in reply_payload:
-        received_reaction_emoji = str(
-            reply_payload.get("received_reaction_emoji") or ""
-        ).strip()
+        received_reaction_emoji = str(reply_payload.get("received_reaction_emoji") or "").strip()
     else:
         received_reaction_emoji = "Get" if reply_enabled else ""
-    received_reaction_policy = reply_payload.get("received_reaction_policy", "transient")
+    received_reaction_policy = reply_payload.get("received_reaction_policy", "retain")
     if received_reaction_policy not in ("transient", "retain"):
         raise ValueError("lark inbox received_reaction_policy must be transient or retain")
-    processing_reaction_emoji = str(
-        reply_payload.get("processing_reaction_emoji") or ""
-    ).strip()
+    processing_reaction_emoji = str(reply_payload.get("processing_reaction_emoji") or "").strip()
     for field, emoji_type in (
         ("received_reaction_emoji", received_reaction_emoji),
         ("processing_reaction_emoji", processing_reaction_emoji),
@@ -232,6 +217,7 @@ def load_lark_event_inbox_config(
     return {
         "enabled": enabled,
         "configured": True,
+        "config_file_path": path,
         "inbox_path": _safe_inbox_path(root, inbox_dir) if enabled else None,
         "capture_scope": capture_scope,
         "thread_complete": capture_scope == "configured_chat_all",
@@ -246,6 +232,7 @@ def load_lark_event_inbox_config(
             "chat_id": chat_id,
             "placement_policy": placement_policy,
             "editorial_style": editorial_style,
+            "default_content_format": default_content_format,
             "received_reaction_emoji": received_reaction_emoji,
             "received_reaction_policy": received_reaction_policy,
             "processing_reaction_emoji": processing_reaction_emoji,
@@ -257,27 +244,22 @@ def load_lark_event_inbox_config(
     }
 
 
-def _load_processed(path: Path, *, strict: bool = False) -> set[str]:
+def _load_processed(path: Path) -> set[str]:
+    """Only a missing ledger means no ACKs. Never overwrite uncertain state."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return set()
-    if (
-        not isinstance(payload, Mapping)
-        or payload.get("schema_version") != PROCESSED_SCHEMA_VERSION
-    ):
+        if ledger_version(path) is None:
+            return set()
+    except ValueError as exc:
+        raise ValueError("lark inbox processed-state file is invalid") from exc
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != PROCESSED_SCHEMA_VERSION:
         raise ValueError("lark inbox processed-state schema is invalid")
-    values = payload.get("message_ids") if isinstance(payload, Mapping) else []
-    if strict and not (
-        isinstance(values, list)
-        and all(isinstance(value, str) and MESSAGE_ID_PATTERN.fullmatch(value) for value in values)
+    values = payload.get("message_ids")
+    if not isinstance(values, list) or not all(
+        isinstance(value, str) and MESSAGE_ID_PATTERN.fullmatch(value) for value in values
     ):
         raise ValueError("lark inbox processed-state message IDs are invalid")
-    return {
-        str(value)
-        for value in (values if isinstance(values, list) else [])
-        if MESSAGE_ID_PATTERN.fullmatch(str(value))
-    }
+    return set(values)
 
 
 BOT_LOOP_GUARD_REASONS = frozenset({"bot_loop_hop_limit", "bot_loop_cooldown", "historical_context_only"})
@@ -291,6 +273,7 @@ def _event_from_payload(
     bot_app_id: str | None = None,
     bot_open_id: str | None = None,
     allow_text_addressing: bool = False,
+    include_thread_context: bool = True,
 ) -> dict[str, Any] | None:
     if (
         not isinstance(payload, Mapping)
@@ -354,7 +337,7 @@ def _event_from_payload(
         raw_field = payload.get(field_name)
         if isinstance(raw_field, str) and raw_field.strip():
             event[field_name] = raw_field.strip()[:40].lower()
-    thread_context = payload.get("thread_context")
+    thread_context = payload.get("thread_context") if include_thread_context else None
     if isinstance(thread_context, Mapping):
         # Provider adapter bounds the observation; shared TS validates lineage
         # and selects the visible excerpt. Keep it immutable on ingress replay.
@@ -395,7 +378,7 @@ def _event_from_payload(
     )
     # Transport only bounded provider text and its source identifiers. The TS
     # conversation owner checks the parent/conversation join before model use.
-    reply_context = payload.get("reply_context")
+    reply_context = payload.get("reply_context") if include_thread_context else None
     if isinstance(reply_context, Mapping):
         reply_content = reply_context.get("content")
         reply_content = reply_content if isinstance(reply_content, str) else ""
@@ -528,33 +511,99 @@ def _event_from_payload(
     return event
 
 
-def _event_from_file(path: Path) -> dict[str, Any] | None:
+def _event_from_file(path: Path, *, include_thread_context: bool = True) -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
-    event = _event_from_payload(payload)
+    event = _event_from_payload(payload, include_thread_context=include_thread_context)
     if event and type(stamp := payload.get("live_mention_received_at_ms")) is int and stamp > 0:
         event["live_mention_received_at_ms"] = stamp
     return event
 
 
-def _pending_events(config: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
-    inbox = config["inbox_path"]
-    processed = _load_processed(inbox / "processed.json")
-    events: dict[str, dict[str, Any]] = {}
-    invalid_count = 0
-    for path in sorted(inbox.glob("*.json")) if inbox.is_dir() else []:
-        if path.name == "processed.json":
+def _captured_events_for_ids(inbox: Path, message_ids: set[str]) -> Iterator[dict[str, Any]]:
+    """Prefer each matching canonical capture. Scan legacy filenames once for misses."""
+    remaining = {mid for mid in message_ids if MESSAGE_ID_PATTERN.fullmatch(mid)}
+    if not remaining or not inbox.is_dir():
+        return
+    checked = set()
+    for mid in tuple(remaining):
+        path = inbox / f"{mid}.json"
+        if not path.is_file():
+            continue
+        checked.add(path.name)
+        event = _event_from_file(path)
+        if event is not None and event["message_id"] == mid:
+            remaining.remove(mid)
+            yield event
+    if not remaining:
+        return
+    for path in inbox.glob("*.json"):
+        if path.name == "processed.json" or path.name in checked:
             continue
         event = _event_from_file(path)
-        if event is None:
-            invalid_count += 1
+        if event is not None and event["message_id"] in remaining:
+            remaining.remove(event["message_id"])
+            yield event
+            if not remaining:
+                return
+
+
+def _captured_files(
+    files: CaptureFiles, *, processed: Collection[str] = (),
+    pending_reads: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, tuple[str, Path]], int]:
+    def load(path: Path) -> dict[str, Any] | None:
+        mid = path.stem
+        if pending_reads is None or mid in processed or not MESSAGE_ID_PATTERN.fullmatch(mid):
+            return _event_from_file(path, include_thread_context=False)
+        event = _event_from_file(path)
+        if event is not None and event["message_id"] == mid:
+            pending_reads[mid] = event
+        return event
+
+    events: dict[str, tuple[str, Path]] = {}
+    invalid = 0
+    for row in files.scan(load):
+        if row is None:
+            invalid += 1
             continue
-        events.setdefault(event["message_id"], event)
-    pending = [event for key, event in events.items() if key not in processed]
-    pending.sort(key=lambda item: (item["create_time"], item["message_id"]))
-    return pending, len(events), invalid_count
+        path, mid, created = row
+        # Keep legacy-only order but agree with direct reply about the source.
+        if mid not in events or path.name == f"{mid}.json":
+            events[mid] = (created, path)
+    return events, invalid
+
+
+def _pending_urgency_events(
+    config: Mapping[str, Any], *, approved_message_ids: Collection[str],
+) -> Iterator[Mapping[str, Any]]:
+    inbox = config["inbox_path"]
+    processed = _load_processed(inbox / "processed.json")
+    files = CaptureFiles(inbox, config["config_file_path"])
+    captures, _ = _captured_files(files)
+    for mid, (created, path) in captures.items():
+        if mid in processed:
+            continue
+        # Only typed, unaddressed captures in whole-chat mode are independent
+        # of prose. A legacy path, direct question or reply needs the real file.
+        indexed = files.entries.get(mid)
+        if (
+            config["capture_scope"] == "configured_chat_all"
+            # One-shot approvals can make an otherwise ambient event actionable.
+            and mid not in approved_message_ids
+            and indexed is not None and indexed.ambient_attachments is not None
+        ):
+            yield {"create_time": created, "attachment_count": indexed.ambient_attachments}
+            continue
+        event = _event_from_file(path, include_thread_context=False)
+        if event is None or event["message_id"] != mid:
+            continue
+        if _context_only(event):
+            yield {"create_time": event["create_time"], "attachment_count": event["attachment_count"]}
+        else:
+            yield event
 
 
 def project_lark_event_inbox_urgency(
@@ -563,15 +612,36 @@ def project_lark_event_inbox_urgency(
     config_path: str | Path,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Bind the generic urgency projector to the extension-owned Lark contract."""
+    config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    return project_loaded_inbox_urgency(config, now=now)
 
-    load_lark_event_inbox_config(project=project, config_path=config_path)
+
+def project_loaded_inbox_urgency(
+    config: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+    reply_eligible: Callable[[Mapping[str, Any], Mapping[str, Any]], bool] | None = None,
+    approved_message_ids: Collection[str] = (),
+) -> dict[str, Any]:
+    """Check joined-chat eligibility against the same strict ACK snapshot as the count."""
+
+    eligible = False
+
+    def pending() -> Iterator[Mapping[str, Any]]:
+        nonlocal eligible
+        for event in _pending_urgency_events(config, approved_message_ids=approved_message_ids):
+            if reply_eligible is not None and not eligible and "message_id" in event:
+                eligible = reply_eligible(config, event)
+            yield event
+
     urgency = project_operator_inbox_urgency(
-        project=project,
-        config_path=config_path,
+        config=config,
+        pending=pending(),
         source_contract=LARK_OPERATOR_INBOX_SOURCE_CONTRACT,
         now=now,
     )
+    if reply_eligible is not None:
+        urgency["reply_due"] = eligible
     urgency["schema_version"] = "lark_event_inbox_urgency_v0"
     urgency["reply_to_bot_count"] = urgency.pop("reply_to_operator_count")
     return urgency
@@ -583,11 +653,7 @@ def _event_attention_kind(
     bot_display_name: str,
     capture_scope: str,
 ) -> str | None:
-    if (
-        event.get("historical_context_only") is True
-        or event.get("worker_co_addressed") is True
-        or event.get("bot_loop_guarded") is True
-    ):
+    if _context_only(event):
         return None
     normalized = dict(event)
     normalized["addressed_to_operator"] = bool(
@@ -852,16 +918,9 @@ def ingest_lark_event_inbox(
     mutable_content_ids = frozenset(provider_mutable_content_ids or ())
     batch_observations: dict[str, dict[str, Any]] = {}
 
+    files = CaptureFiles(inbox, config["config_file_path"])
+    existing_files, _ = _captured_files(files) if events else ({}, 0)
     if not recover_history_parent:
-        # Ordinary ingest only needs existing message IDs in memory so large
-        # inboxes never retain historical bodies across thousands of files.
-        existing_message_ids = {
-            event["message_id"]
-            for path in sorted(inbox.glob("*.json"))
-            if inbox.is_dir()
-            if path.name != "processed.json"
-            if (event := _event_from_file(path)) is not None
-        }
         for payload in events:
             event = _event_from_payload(
                 payload,
@@ -895,7 +954,12 @@ def ingest_lark_event_inbox(
             ):
                 event["live_mention_received_at_ms"] = live_received_at_ms
             message_id = event["message_id"]
-            if message_id in existing_message_ids or message_id in accepted:
+            if message_id in accepted:
+                duplicate_count += 1
+                continue
+            existing = existing_files.get(message_id)
+            captured = _event_from_file(existing[1], include_thread_context=False) if existing else None
+            if captured and captured["message_id"] == message_id:
                 duplicate_count += 1
                 continue
             accepted[message_id] = event
@@ -914,15 +978,11 @@ def ingest_lark_event_inbox(
             event["message_id"] for event in parsed_events if event is not None
         }
         existing_events: dict[str, dict[str, Any]] = {}
-        if inbox.is_dir() and incoming_ids:
-            for path in inbox.glob("*.json"):
-                if path.name == "processed.json":
-                    continue
-                existing = _event_from_file(path)
-                if existing is not None and existing["message_id"] in incoming_ids:
-                    existing_events.setdefault(
-                        existing["message_id"], _compact_reconcile_view(existing)
-                    )
+        for message_id in incoming_ids:
+            matched = existing_files.get(message_id)
+            existing = _event_from_file(matched[1]) if matched else None
+            if existing is not None and existing["message_id"] == message_id:
+                existing_events[message_id] = _compact_reconcile_view(existing)
         raw_disk_events = dict(existing_events)
         for mid, existing in list(existing_events.items()):
             seeded = _reconcile_disk_view_with_prior(
@@ -1054,6 +1114,7 @@ def ingest_lark_event_inbox(
                         duplicate_count += 1
                         continue
                     write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+                    files.record_write(path, event)
         else:
             # Reconcile with the actual capture under the same lock used by
             # realtime delivery and settlement. Release it between messages.
@@ -1064,6 +1125,7 @@ def ingest_lark_event_inbox(
                     on_disk = _event_from_file(path)
                     if event is not None and on_disk is None:
                         write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+                        files.record_write(path, event)
                         continue
                     if event is not None:
                         del accepted[message_id]
@@ -1101,6 +1163,8 @@ def ingest_lark_event_inbox(
                             allow_content_drift=allow_drift,
                             prior_verified_time=prior_verified.get(message_id),
                         )
+        if accepted or recovered:
+            files.save()
 
     if recover_history_parent:
         for mid, item in seen_in_batch.items():
@@ -1338,10 +1402,45 @@ def mark_lark_event_inbox_bot_loop_admitted(
         return True
 
 
+def _inbox_drain_instruction(config: Mapping[str, Any]) -> str:
+    material_review_cfg = config.get("material_review")
+    if isinstance(material_review_cfg, Mapping) and material_review_cfg.get("enabled") is True:
+        return (
+            "For an actionable item, first run `loopx lark-inbox processing` for "
+            "its message_id, then translate it into a todo, vision correction, PR "
+            "update, or no-follow-up rationale. Decide autonomously for each "
+            "message—including ordinary unaddressed group messages when reply is "
+            "enabled—whether replying in the source thread adds concrete value "
+            "(send and verify the reply before acknowledging the message_id, "
+            "following reply_guidance for placement and editorial style) or "
+            "whether staying silent is better (for casual, already-answered, "
+            "unrelated, or historical_context_only items, run "
+            "`loopx lark-inbox material-review` with a committed effect receipt "
+            "or an explicit no-follow-up rationale to settle idempotently "
+            "without sending a reply)."
+        )
+    return (
+        "For an actionable item, first run `loopx lark-inbox processing` for "
+        "its message_id, then translate it into a todo, vision correction, PR "
+        "update, or no-follow-up rationale. Send and verify any required reply "
+        "before acknowledging the message_id. Follow reply_guidance for "
+        "placement and editorial style. If no reply is required, run "
+        "`loopx lark-inbox material-review` with a committed effect receipt "
+        "or an explicit no-follow-up rationale; the command settles the "
+        "message idempotently without sending a reply."
+    )
+
+
 def inspect_lark_event_inbox(
     *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    return inspect_loaded_inbox(config, limit=limit, material_only=material_only)
+
+
+def inspect_loaded_inbox(
+    config: Mapping[str, Any], *, limit: int, material_only: bool = False,
+) -> dict[str, Any]:
     if not config["enabled"]:
         return {
             "ok": True,
@@ -1357,24 +1456,30 @@ def inspect_lark_event_inbox(
         }
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
-    pending, captured_count, invalid_count = _pending_events(config)
-    pending_count = len(pending)
-    if material_only:
-        pending = [
-            event for event in pending
-            if config["material_review"]["enabled"] and _event_attention_kind(
-                event,
-                bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-                capture_scope=config["capture_scope"],
-            ) is None
-        ]
-    requested_limit = int(limit)
-    # Internal retention/retry callers use zero to read the complete pending
-    # projection. Public callers retain the historical 1..100 bound.
-    bounded = (
-        pending
-        if requested_limit <= 0
-        else pending[: max(1, min(requested_limit, 100))]
+    requested = int(limit)
+    files = CaptureFiles(inbox, config["config_file_path"])
+    # Only a full drain already needs all pending bodies. Keep these reads
+    # local to this call. Paged and filtered reads still hydrate on demand.
+    reads: dict[str, dict[str, Any]] = {}
+    captures, invalid_count = _captured_files(
+        files, processed=processed, pending_reads=reads if requested == 0 and not material_only else None,
+    )
+    pending = sorted((created, mid, path) for mid, (created, path) in captures.items() if mid not in processed)
+    # Internal retention/retry callers request the entire pending set with zero.
+    bound = min(requested, 100) if requested > 0 else len(pending)
+    bounded = select_bounded_pending_events(
+        pending,
+        files=files,
+        reads=reads,
+        bound=bound,
+        material_only=material_only,
+        material_review_enabled=bool(config["material_review"]["enabled"]),
+        event_loader=_event_from_file,
+        is_attention_event=lambda event: _event_attention_kind(
+            event,
+            bot_display_name=config["reply"]["bot_display_name"],
+            capture_scope=config["capture_scope"],
+        ) is not None,
     )
     return {
         "ok": True,
@@ -1386,80 +1491,33 @@ def inspect_lark_event_inbox(
         "reply_guidance": {
             "placement_policy": config["reply"]["placement_policy"],
             "editorial_style": config["reply"]["editorial_style"],
+            "default_content_format": config["reply"]["default_content_format"],
         },
         "coverage_warning": (
             None
             if config["thread_complete"]
             else "addressed_only capture does not include unaddressed thread replies"
         ),
-        "pending_count": pending_count,
-        "captured_count": captured_count,
+        "pending_count": len(pending),
+        "captured_count": len(captures),
         "returned_count": len(bounded),
         "processed_count": len(processed),
         "invalid_count": invalid_count,
         "items": bounded,
         "local_private_content_returned": bool(bounded),
         "external_reads_performed": False,
-        "instruction": (
-            "For an actionable item, first run `loopx lark-inbox processing` for "
-            "its message_id, then translate it into a todo, vision correction, PR "
-            "update, or no-follow-up rationale. Send and verify any required reply "
-            "before acknowledging the message_id. Follow reply_guidance for "
-            "placement and editorial style. If no reply is required, run "
-            "`loopx lark-inbox material-review` with a committed effect receipt "
-            "or an explicit no-follow-up rationale; the command settles the "
-            "message idempotently without sending a reply."
-        ),
+        "instruction": _inbox_drain_instruction(config),
     }
 
 
-def _material_review_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
-    path = inbox / "material-review" / "receipts.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return path, {
-            "schema_version": MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION,
-            "receipts": {},
-        }
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION
-        or not isinstance(payload.get("receipts"), dict)
-    ):
-        raise ValueError("lark material-review receipt ledger is invalid")
-    return path, payload
-
-
-def _inspect_state_path(
-    path: Path,
-    *,
-    directory: bool = False,
-) -> Literal["readable", "missing", "unavailable"]:
-    """Inspect a local inbox state file or directory without following symlinks."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return "missing"
-    except OSError:
-        return "unavailable"
-    if directory:
-        return "readable" if stat.S_ISDIR(st.st_mode) else "unavailable"
-    if not stat.S_ISREG(st.st_mode):
-        return "unavailable"
-    try:
-        with path.open("rb"):
-            pass
-    except OSError:
-        return "unavailable"
-    return "readable"
+_MATERIAL_LEDGER = ("material-review/receipts.json", MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION)
 
 
 def inspect_material_review_capture_path(
     path: Path,
 ) -> Literal["readable", "missing", "unavailable"]:
     """Inspect a captured Lark event path without following symlinks."""
-    return _inspect_state_path(path, directory=False)
+    return inspect_state_path(path, directory=False)
 
 
 def read_captured_material_review_event(
@@ -1479,8 +1537,63 @@ def read_captured_material_review_event(
         return "unavailable", None
 
 
+class InboxReceiptRead:
+    """Private reads for one bounded page or one standalone observation."""
+
+    def __init__(self) -> None:
+        self._versions: dict[Path, tuple[int, ...] | None] = {}
+        self._processed: dict[Path, set[str] | None] = {}
+        self._receipts: dict[Path, dict[str, Any] | None] = {}
+
+        # Keep only the current capture for the decision/reply pair.
+        versions = self._versions
+
+        @lru_cache(maxsize=1)
+        def capture(path: Path, message: str):
+            try:
+                versions[path] = ledger_version(path)
+            except (OSError, ValueError):
+                return "unavailable", None
+            return read_captured_material_review_event(path, message)
+
+        self.capture = capture
+
+    def evidence(
+        self, inbox: Path, message: str, ledger: tuple[str, str],
+    ) -> tuple[bool, dict[str, Any]]:
+        # Writers commit before ACK. Read ACK first and keep failed reads
+        # unavailable for the whole page, including subsequent message IDs.
+        ack = inbox / "processed.json"
+        if ack not in self._processed:
+            self._processed[ack] = None
+            self._versions[ack] = ledger_version(ack)
+            self._processed[ack] = _load_processed(ack)
+        processed = self._processed[ack]
+        if processed is None:
+            raise ValueError("inbox acknowledgements unavailable")
+        path = inbox / ledger[0]
+        if path not in self._receipts:
+            self._receipts[path] = None
+            _, payload = read_receipt_ledger(inbox, ledger, versions=self._versions)
+            self._receipts[path] = payload["receipts"]
+        receipts = self._receipts[path]
+        if receipts is None:
+            raise ValueError("inbox receipts unavailable")
+        return message in processed, receipts
+
+    def check_unchanged(self) -> None:
+        # A concurrent replacement must not make newly settled work look fresh.
+        try:
+            if all(ledger_version(path) == version for path, version in self._versions.items()):
+                return
+        except (OSError, ValueError):
+            pass
+        raise ValueError("material receipt state changed; reload the original inbox page")
+
+
 def read_material_review(
     config: Mapping[str, Any], message: str, *, reviewed_event: Mapping[str, Any] | None = None,
+    _page: InboxReceiptRead | None = None,
 ) -> dict[str, Any]:
     """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
@@ -1493,8 +1606,8 @@ def read_material_review(
     if not config["enabled"]:
         return {**result, "ok": False, "status": "inbox_unavailable"}
     inbox = config["inbox_path"]
-    capture_file = inbox / f"{message}.json"
-    capture_state, event = read_captured_material_review_event(capture_file, message)
+    reads = _page or InboxReceiptRead()
+    capture_state, event = reads.capture(inbox / f"{message}.json", message)
     if capture_state == "missing":
         return {**result, "status": "not_captured"}
     if capture_state == "unavailable" or event is None:
@@ -1502,35 +1615,9 @@ def read_material_review(
     if reviewed_event is not None and event != reviewed_event:
         return {**result, "ok": False, "status": "source_changed"}
     try:
-        # The writer saves the decision before the ACK. Read the ACK first to avoid
-        # treating a concurrent successful settlement as an ACK without a receipt.
-        processed_path = inbox / "processed.json"
-        processed_state = _inspect_state_path(processed_path)
-        if processed_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        processed = (
-            False
-            if processed_state == "missing"
-            else message in _load_processed(processed_path, strict=True)
-        )
-        ledger_path = inbox / "material-review" / "receipts.json"
-        ledger_dir_state = _inspect_state_path(ledger_path.parent, directory=True)
-        if ledger_dir_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        ledger_state = (
-            "missing"
-            if ledger_dir_state == "missing"
-            else _inspect_state_path(ledger_path)
-        )
-        if ledger_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        ledger: dict[str, Any] = (
-            {"schema_version": MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION, "receipts": {}}
-            if ledger_state == "missing"
-            else _material_review_ledger(inbox)[1]
-        )
-        if message in ledger["receipts"]:
-            receipt = ledger["receipts"][message]
+        processed, receipts = reads.evidence(inbox, message, _MATERIAL_LEDGER)
+        if message in receipts:
+            receipt = receipts[message]
             if not isinstance(receipt, dict):
                 raise ValueError("invalid disposition")
             event_ref = external_event_ref(event["event_id"])
@@ -1565,11 +1652,11 @@ def _write_material_review_ledger(path: Path, payload: Mapping[str, Any]) -> Non
 def _acknowledge_lark_event_inbox_state(
     *,
     inbox: Path,
+    existing: set[str],
     message_ids: Sequence[str],
     execute: bool,
 ) -> dict[str, Any]:
     processed_path = inbox / "processed.json"
-    existing = _load_processed(processed_path)
     added = [value for value in message_ids if value not in existing]
     if execute and added:
         inbox.mkdir(parents=True, exist_ok=True)
@@ -1686,7 +1773,7 @@ def settle_lark_event_inbox_material_review(
         # effect is being checked. Commit only against the event we reviewed.
         if execute and _event_from_file(inbox / f"{message}.json") != event:
             raise ValueError("material review source changed; read a fresh quota decision")
-        ledger_path, ledger = _material_review_ledger(inbox)
+        ledger_path, ledger = read_receipt_ledger(inbox, _MATERIAL_LEDGER)
         receipts = dict(ledger["receipts"])
         existing_receipt = receipts.get(message)
         if existing_receipt is not None and existing_receipt != compact_receipt:
@@ -1724,6 +1811,7 @@ def settle_lark_event_inbox_material_review(
             ledger_written = True
         acknowledged = _acknowledge_lark_event_inbox_state(
             inbox=inbox,
+            existing=processed,
             message_ids=[message],
             execute=execute,
         )
@@ -1851,29 +1939,43 @@ def acknowledge_lark_event_inbox(
     execute: bool = False,
 ) -> dict[str, Any]:
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    return acknowledge_configured_inbox(config, message_ids=message_ids, execute=execute)
+
+
+def acknowledge_configured_inbox(
+    config: Mapping[str, Any], *, message_ids: Sequence[str], execute: bool,
+) -> dict[str, Any]:
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
-    normalized = list(
-        dict.fromkeys(
-            str(value).strip()
-            for value in message_ids
-            if MESSAGE_ID_PATTERN.fullmatch(str(value).strip())
-        )
-    )
-    if not normalized or len(normalized) != len(message_ids):
+    ids = validated_ack_ids(message_ids)
+    return acknowledge_inbox_batch({config["inbox_path"]: ids}, execute=execute)[0]
+
+
+def validated_ack_ids(message_ids: Sequence[str]) -> list[str]:
+    ids = [str(value).strip() for value in message_ids]
+    if not ids or len(set(ids)) != len(ids) or not all(MESSAGE_ID_PATTERN.fullmatch(mid) for mid in ids):
         raise ValueError("ack requires valid Lark message ids")
-    inbox = config["inbox_path"]
-    lock = (
-        exclusive_file_lock(
-            inbox / ".state" / "settlement",
-            operation="acknowledge_lark_event_inbox",
-        )
-        if execute
-        else nullcontext()
-    )
-    with lock:
-        return _acknowledge_lark_event_inbox_state(
-            inbox=inbox,
-            message_ids=normalized,
-            execute=execute,
-        )
+    return ids
+
+
+def acknowledge_inbox_batch(
+    groups: Mapping[Path, Sequence[str]], *, execute: bool,
+) -> list[dict[str, Any]]:
+    """Validate every ledger under ordered settlement locks before the first write.
+
+    Each replacement is atomic per inbox. A failed write can be retried with the
+    original batch, including any inboxes whose replacement already succeeded.
+    """
+    with ExitStack() as locks:
+        if execute:
+            for inbox in sorted(groups):
+                locks.enter_context(exclusive_file_lock(
+                    inbox / ".state" / "settlement", operation="acknowledge_lark_event_inbox",
+                ))
+        existing = {inbox: _load_processed(inbox / "processed.json") for inbox in groups}
+        return [
+            _acknowledge_lark_event_inbox_state(
+                inbox=inbox, existing=existing[inbox], message_ids=ids, execute=execute,
+            )
+            for inbox, ids in groups.items()
+        ]

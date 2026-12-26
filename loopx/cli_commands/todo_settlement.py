@@ -3,55 +3,65 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 import shlex
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..capabilities.todo_replan_cadence.machine_defaults import (
-    resolve_todo_replan_cadence_goal,
-)
-from ..control_plane.agents.capability_gate import (
-    runtime_capabilities_for_cli_projection,
-)
-from ..control_plane.agents.workspace_guard import capture_delivery_workspace
-from ..control_plane.capability_hooks import PostWritebackHookRegistration
-from ..control_plane.coordination.local_authority import (
-    read_canonical_todos_if_promoted,
-)
-from ..control_plane.effect_program import SettlementBindingKind
-from ..control_plane.goals.goal_frontier.ack_policy import replan_successor_transition_ack
-from ..control_plane.quota.settlement import (
-    QuotaSettlementReadback,
-    SettlementIdentity,
-    SettlementStepKind,
-    attach_settlement_progress,
-    build_receipt_bound_cli_settlement_plan,
-    read_heartbeat_settlement,
-    settlement_result_payload,
-    settlement_step_command,
-)
-from ..control_plane.runtime.time import chronology_key
-from ..control_plane.todos.contract import replan_successor_semantic_binding
-from ..control_plane.todos.goal_todo_projection import summary_items
-from ..control_plane.todos.resume_condition import TodoResumeRolloutEvents, evaluate_todo_resume_conditions
-from ..control_plane.todos.todo_semantics import todo_item_is_actionable_open
-from ..control_plane.turn_driver.journal_store import turn_journal_observed_capabilities
-from ..control_plane.work_items.replan_history_codec import (
-    effective_turn_cadence_context,
-)
-from ..control_plane.work_items.replan_semantics_codec import receipt_bound_successor_review
-from ..control_plane.work_items.semantic_replan_writeback import (
-    qualify_replan_writeback,
-)
-from ..history import load_index_snapshot, load_registry
-from ..paths import resolve_runtime_root
-from ..registry import registry_goals
-from .post_writeback import (
-    PostWritebackProjectionBuilder,
-    dispatch_committed_cli_post_writeback_hooks,
-    post_writeback_source_failure,
-)
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import PostWritebackHookRegistration
+    from ..control_plane.quota.settlement import QuotaSettlementReadback
+    from ..control_plane.quota.settlement import SettlementIdentity
+    from .post_writeback import PostWritebackProjectionBuilder
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "resolve_todo_replan_cadence_goal": ("..capabilities.todo_replan_cadence.machine_defaults", "resolve_todo_replan_cadence_goal"),
+    "runtime_capabilities_for_cli_projection": ("..control_plane.agents.capability_gate", "runtime_capabilities_for_cli_projection"),
+    "capture_delivery_workspace": ("..control_plane.agents.workspace_guard", "capture_delivery_workspace"),
+    "read_canonical_todos_if_promoted": ("..control_plane.coordination.local_authority", "read_canonical_todos_if_promoted"),
+    "SettlementBindingKind": ("..control_plane.effect_program", "SettlementBindingKind"),
+    "replan_successor_transition_ack": ("..control_plane.goals.goal_frontier.ack_policy", "replan_successor_transition_ack"),
+    "SettlementStepKind": ("..control_plane.quota.settlement", "SettlementStepKind"),
+    "attach_settlement_progress": ("..control_plane.quota.settlement", "attach_settlement_progress"),
+    "attach_settlement_receipt": ("..control_plane.quota.settlement", "attach_settlement_receipt"),
+    "build_receipt_bound_cli_settlement_plan": ("..control_plane.quota.settlement", "build_receipt_bound_cli_settlement_plan"),
+    "read_heartbeat_settlement": ("..control_plane.quota.settlement", "read_heartbeat_settlement"),
+    "settlement_step_command": ("..control_plane.quota.settlement", "settlement_step_command"),
+    "chronology_key": ("..control_plane.runtime.time", "chronology_key"),
+    "replan_successor_semantic_binding": ("..control_plane.todos.contract", "replan_successor_semantic_binding"),
+    "summary_items": ("..control_plane.todos.goal_todo_projection", "summary_items"),
+    "TodoResumeRolloutEvents": ("..control_plane.todos.resume_condition", "TodoResumeRolloutEvents"),
+    "evaluate_todo_resume_conditions": ("..control_plane.todos.resume_condition", "evaluate_todo_resume_conditions"),
+    "todo_item_is_actionable_open": ("..control_plane.todos.todo_semantics", "todo_item_is_actionable_open"),
+    "turn_journal_observed_capabilities": ("..control_plane.turn_driver.journal_store", "turn_journal_observed_capabilities"),
+    "effective_turn_cadence_context": ("..control_plane.work_items.replan_history_codec", "effective_turn_cadence_context"),
+    "receipt_bound_successor_review": ("..control_plane.work_items.replan_semantics_codec", "receipt_bound_successor_review"),
+    "qualify_replan_writeback": ("..control_plane.work_items.semantic_replan_writeback", "qualify_replan_writeback"),
+    "load_index_snapshot": ("..history", "load_index_snapshot"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "registry_goals": ("..registry", "registry_goals"),
+    "dispatch_committed_cli_post_writeback_hooks": (".post_writeback", "dispatch_committed_cli_post_writeback_hooks"),
+    "post_writeback_source_failure": (".post_writeback", "post_writeback_source_failure"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise KeyError(name)
+    module_name, attr_name = target
+    module = importlib.import_module(module_name, __package__)
+    return getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _read_todo_turn_settlement(
@@ -62,7 +72,7 @@ def _read_todo_turn_settlement(
     goal_ref: dict[str, str] | None,
 ) -> QuotaSettlementReadback:
     """Transport the original lifecycle tuple to the TS identity owner."""
-    readback = read_heartbeat_settlement(
+    readback = _lazy("read_heartbeat_settlement")(
         runtime_root,
         goal_id=args.goal_id,
         agent_id=args.agent_id,
@@ -83,7 +93,7 @@ def _read_todo_turn_settlement(
 
 def _turn_completion_delivery_workspace() -> dict[str, Any] | None:
     """Snapshot the caller's worktree for a Turn-scoped completion that precedes its writeback."""
-    return capture_delivery_workspace(
+    return _lazy("capture_delivery_workspace")(
         Path.cwd(),
         peer_independent_worktree_required=True,
         repository_source="todo.complete.turn_settlement",
@@ -191,7 +201,7 @@ def _unsettled_turn_holding_todo(
         turn_instance_id = recovery.get("prior_turn_instance_id")
         if not isinstance(turn_instance_id, str) or not turn_instance_id:
             return None
-        readback = read_heartbeat_settlement(
+        readback = _lazy("read_heartbeat_settlement")(
             runtime_root,
             goal_id=args.goal_id,
             agent_id=agent_id,
@@ -301,7 +311,7 @@ def _todo_settlement_plan(
         f"loopx --registry {shlex.quote(str(registry_path))}"
         f" --runtime-root {shlex.quote(str(runtime_root))}"
     )
-    plan = build_receipt_bound_cli_settlement_plan(
+    plan = _lazy("build_receipt_bound_cli_settlement_plan")(
         readback, runtime_root=runtime_root, command_prefix=prefix,
         lifecycle_actor_args=actor_args, writeback_path_args=path_args, goal_ref=goal_ref,
     ).as_dict()
@@ -319,15 +329,15 @@ def require_runnable_recovered_successor(
     """Qualify the planned Todo before binding or committing its transition."""
     todo = preview.get("todo")
     if isinstance(todo, dict) and todo.get("status") == "open" and todo.get("resume_when"):
-        snapshot = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
+        snapshot = _lazy("read_canonical_todos_if_promoted")(runtime_root=runtime_root, goal_id=goal_id)
         if snapshot.get("provider_revision") != preview.get("provider_revision"):
             raise ValueError("canonical Todo revision changed before successor validation")
-        condition = evaluate_todo_resume_conditions(
+        condition = _lazy("evaluate_todo_resume_conditions")(
             [todo], source_items=snapshot["todos"],
-            rollout_events=TodoResumeRolloutEvents([], runtime_root=runtime_root, goal_id=goal_id),
+            rollout_events=_lazy("TodoResumeRolloutEvents")([], runtime_root=runtime_root, goal_id=goal_id),
         ).get(todo["todo_id"])
         todo = {**todo, "resume_ready": (condition or {}).get("satisfied") is True}
-    if not isinstance(todo, dict) or not todo_item_is_actionable_open(todo):
+    if not isinstance(todo, dict) or not _lazy("todo_item_is_actionable_open")(todo):
         raise ValueError("a receipt-bound replan successor must be runnable before creation")
 
 
@@ -342,7 +352,7 @@ def _original_successor_obligation(
     turn_id = getattr(args, "turn_instance_id", None)
     if not turn_id:
         return None
-    receipt = read_heartbeat_settlement(
+    receipt = _lazy("read_heartbeat_settlement")(
         runtime_root,
         goal_id=args.goal_id,
         agent_id=args.claimed_by,
@@ -359,13 +369,13 @@ def _original_successor_obligation(
     review = guard.get("selected_review_source")
     if (
         identity is None
-        or identity.binding_kind is not SettlementBindingKind.AUTONOMOUS_REPLAN
+        or identity.binding_kind is not _lazy("SettlementBindingKind").AUTONOMOUS_REPLAN
         or identity.replan_obligation_id != requested
         or guard.get("scope") != "turn_guard"
         or guard.get("selected_obligation_id") != requested
     ):
         return None
-    return receipt_bound_successor_review(
+    return _lazy("receipt_bound_successor_review")(
         obligation_id=requested,
         agent_id=identity.agent_id,
         review=review if isinstance(review, dict) else None,
@@ -392,7 +402,7 @@ def _validated_replan_successor_obligation(
             "advancement_task and --claimed-by"
         )
     if (
-        replan_successor_semantic_binding(
+        _lazy("replan_successor_semantic_binding")(
             action_kind=args.action_kind,
             target_key=args.monitor_target_key,
             explore_result_node_refs=args.explore_result_node_refs,
@@ -403,16 +413,16 @@ def _validated_replan_successor_obligation(
             "--replan-obligation-id requires --action-kind and either "
             "--target-key or --explore-result-node-ref"
         )
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_arg)
-    canonical = read_canonical_todos_if_promoted(
+    registry = _lazy("load_registry")(registry_path)
+    runtime_root = _lazy("resolve_runtime_root")(registry, runtime_root_arg)
+    canonical = _lazy("read_canonical_todos_if_promoted")(
         runtime_root=runtime_root, goal_id=args.goal_id, include_summary=True,
     )
     todo_fields = canonical["_todo_fields"]
     state_text = ""
     # Qualification uses recorded decision history. Artifact availability is
     # a separate read-time observation and cannot validate a replan obligation.
-    existing_runs = load_index_snapshot(
+    existing_runs = _lazy("load_index_snapshot")(
         runtime_root / "goals" / args.goal_id / "runs" / "index.jsonl",
         include_artifact_status=False,
     ).records
@@ -421,7 +431,7 @@ def _validated_replan_successor_obligation(
         for _, run in sorted(
             enumerate(existing_runs),
             key=lambda item: (
-                *chronology_key(item[1].get("generated_at")),
+                *_lazy("chronology_key")(item[1].get("generated_at")),
                 item[0],
             ),
             reverse=True,
@@ -430,7 +440,7 @@ def _validated_replan_successor_obligation(
     registry_goal = next(
         (
             item
-            for item in registry_goals(registry)
+            for item in _lazy("registry_goals")(registry)
             if str(item.get("id") or "").strip() == args.goal_id
         ),
         None,
@@ -446,7 +456,7 @@ def _validated_replan_successor_obligation(
         registry_goal=registry_goal,
         state_text=state_text,
     )
-    obligation, _ = qualify_replan_writeback(
+    obligation, _ = _lazy("qualify_replan_writeback")(
         capability_evidence=capability_evidence,
         todo_fields=todo_fields,
         newest_first_runs=newest_first_runs,
@@ -454,8 +464,8 @@ def _validated_replan_successor_obligation(
         agent_id=args.claimed_by,
         goal_id=args.goal_id,
         registry_goal=registry_goal,
-        effective_turn_cadence=effective_turn_cadence_context(
-            resolve_todo_replan_cadence_goal(
+        effective_turn_cadence=_lazy("effective_turn_cadence_context")(
+            _lazy("resolve_todo_replan_cadence_goal")(
                 registry_goal or {"id": args.goal_id},
                 runtime_root,
             ),
@@ -472,11 +482,11 @@ def _validated_replan_successor_obligation(
             goal_ref=goal_ref,
             requested=requested,
         )
-        if recovered is not None and not replan_successor_transition_ack(
+        if recovered is not None and not _lazy("replan_successor_transition_ack")(
             todo_fields.get("agent_todos"),
             agent_id=args.claimed_by,
             replan_obligation=recovered,
-            agent_todo_items=summary_items(todo_fields, "agent"),
+            agent_todo_items=_lazy("summary_items")(todo_fields, "agent"),
         ):
             # Compare against the snapshot used to establish that a successor
             # is still owed, including when a second creator races this one.
@@ -531,11 +541,11 @@ def reconcile_todo_complete_settlement(
     goal_ref: dict[str, str] | None,
     settlement_identity: SettlementIdentity,
 ) -> None:
-    runtime_root = resolve_runtime_root(
-        load_registry(registry_path),
+    runtime_root = _lazy("resolve_runtime_root")(
+        _lazy("load_registry")(registry_path),
         runtime_root_arg,
     )
-    settlement_readback = read_heartbeat_settlement(
+    settlement_readback = _lazy("read_heartbeat_settlement")(
         runtime_root,
         goal_id=args.goal_id,
         agent_id=args.agent_id,
@@ -551,13 +561,9 @@ def reconcile_todo_complete_settlement(
         if args.no_follow_up and settlement_identity is not None
         else settlement_readback.identity
     )
-    payload["settlement_result"] = settlement_result_payload(settlement_result)
-    if settlement_result.failure is not None:
-        payload["ok"] = False
-        payload["receipt_repair_required"] = True
-        payload["error"] = settlement_result.failure.reason
-    elif not args.no_follow_up:
-        attach_settlement_progress(
+    _lazy("attach_settlement_receipt")(payload, settlement_result)
+    if settlement_result.failure is None and not args.no_follow_up:
+        _lazy("attach_settlement_progress")(
             payload,
             settlement_readback,
             registry_path=registry_path,
@@ -576,7 +582,7 @@ def reconcile_todo_complete_settlement(
             )
             payload["settlement_plan"] = plan
             payload["next_cli_actions"] = [
-                settlement_step_command(plan, SettlementStepKind.DURABLE_WRITEBACK)
+                _lazy("settlement_step_command")(plan, _lazy("SettlementStepKind").DURABLE_WRITEBACK)
             ]
 
 
@@ -608,18 +614,18 @@ def dispatch_todo_complete_post_writeback(
         ):
             # The source lifetime lock keeps the journal evidence and
             # its consumers bound to the same exact Goal instance.
-            observed = turn_journal_observed_capabilities(
-                resolve_runtime_root(
-                    load_registry(registry_path),
+            observed = _lazy("turn_journal_observed_capabilities")(
+                _lazy("resolve_runtime_root")(
+                    _lazy("load_registry")(registry_path),
                     runtime_root_arg,
                 ),
                 settlement_identity=identity,
                 goal_ref=goal_ref,
             )
-            projected = runtime_capabilities_for_cli_projection(observed)
+            projected = _lazy("runtime_capabilities_for_cli_projection")(observed)
             if projected:
                 payload["available_capabilities"] = projected
-            payload["post_writeback_hooks"] = dispatch_committed_cli_post_writeback_hooks(
+            payload["post_writeback_hooks"] = _lazy("dispatch_committed_cli_post_writeback_hooks")(
                 payload=payload,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -636,6 +642,6 @@ def dispatch_todo_complete_post_writeback(
         # Optional post-writeback composition cannot invalidate or
         # repeat the Todo completion that already committed above.
         payload.pop("available_capabilities", None)
-        payload["post_writeback_hooks"] = post_writeback_source_failure(
+        payload["post_writeback_hooks"] = _lazy("post_writeback_source_failure")(
             post_writeback_hooks
         )

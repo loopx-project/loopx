@@ -5,6 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
 import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import { t } from '../src/i18n';
 import type { LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -2185,5 +2186,353 @@ test('UnifiedVerifyTreeExplorer keys suite rows by relative path and removes del
     assert.ok(afterJson.includes('bbbb22222222'));
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('a failed plan read can be retried without treating the proposal as absent or executing checks', async context => {
+  let attempts = 0;
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.notEqual(init?.method, 'POST');
+    if (path.includes('goal-acceptance')) return Response.json({
+      ok: true, goal_id: 'g', provider_revision: 'r', goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    return ++attempts === 1 ? Response.json({}, { status: 502 }) : Response.json({ proposals: [proposal()] });
+  });
+  const goal: LoopxGoal = { goalId: 'g', title: 'Guide', status: 'active', activationState: 'active',
+    objective: 'Review the guide', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null };
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(GoalAcceptance, { token: undefined, goal })); });
+  context.after(async () => { await act(async () => renderer.unmount()); });
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'acceptance-tree-card' }));
+  const alert = renderer.root.findByProps({ role: 'alert' });
+  assert.ok(alert.children.includes(t('loopx.accept.plan.unavailable')));
+  await act(async () => alert.findByType('button').props.onClick());
+  assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.ok(renderer.root.find(n => n.type === 'button' && n.children.includes(t('loopx.accept.plan.adopt'))));
+  assert.equal(attempts, 2);
+});
+
+test('External CLI/host-driven unbound Goal renders Overview AcceptanceTree fallback, localized side_effect_free_turn_archived status, and authenticated local-owner actions', async () => {
+  const saved = globalThis.fetch;
+  const posts: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+  let currentContract: Record<string, unknown> = {};
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('status.json')) {
+      const gid = url.includes('g-legacy') ? 'g-legacy' : 'g-external';
+      return Response.json({
+        goal_filter: gid,
+        attention_queue: {
+          items: [{
+            goal_id: gid,
+            status: 'side_effect_free_turn_archived',
+            user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+            agent_todos: { items: [], total_count: 2, open_count: 1, done_count: 1 },
+          }],
+        },
+      });
+    }
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      posts.push(body);
+      if (body.action === 'bootstrap-tree') {
+        currentContract = { acceptance_tree: { ...rawQuantitativeTree, metrics: [], pending_owner_gate: null, capability_profile: { ...rawQuantitativeTree.capability_profile, first_screen_mode: 'compact_gates' } } };
+      } else if (body.action === 'resolve-tree-gate') {
+        currentContract = { acceptance_tree: { ...rawQuantitativeTree, revision: 5, pending_owner_gate: null } };
+      }
+      return Response.json({
+        ok: true,
+        goal_id: String(body.goal_id),
+        provider_revision: 'rev-ext-2',
+        goal_acceptance_contract: currentContract,
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: url.includes('g-legacy') ? 'g-legacy' : 'g-external',
+        provider_revision: 'rev-ext-1',
+        goal_acceptance_contract: currentContract,
+      });
+    }
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+
+  try {
+    const legacyGoal: LoopxGoal = {
+      goalId: 'g-legacy',
+      title: 'Legacy Goal Without Tree',
+      status: 'side_effect_free_turn_archived',
+      activationState: 'active',
+      objective: 'Keep legacy Goal overview zero-intrusion',
+      parentId: null,
+      agents: ['codex'],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+
+    // 1. Legacy external Goal with empty contract ({}) stays zero-intrusion on Overview while localizing statusWord
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-legacy',
+        goal: legacyGoal,
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const legacyJson = JSON.stringify(renderer!.toJSON());
+    assert.ok(legacyJson.includes(t('loopx.goal.status.side_effect_free_turn_archived')));
+    assert.equal(legacyJson.includes('side effect free turn archived'), false);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 0);
+
+    // 2. Authenticated local owner on unbound GoalAcceptance can 1-click initialize AcceptanceTree
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-legacy',
+        goal: legacyGoal,
+        threads: [],
+        directReader: true,
+        section: 'acceptance',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const bootBtn = renderer!.root.findByProps({ 'data-testid': 'bootstrap-acceptance-tree-btn' });
+    await act(async () => {
+      bootBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.action, 'bootstrap-tree');
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+
+    // 3. External CLI-driven Goal with AcceptanceTree renders climbing_curve & writable Owner Gate directly on Overview
+    await act(async () => renderer!.unmount());
+    currentContract = {
+      acceptance_tree: {
+        ...rawQuantitativeTree,
+        gates: rawQuantitativeTree.gates.map((g, idx) =>
+          idx === 0 ? { ...g, check_argv: ['pytest', '-q'] } : g,
+        ),
+      },
+    };
+    const extGoal: LoopxGoal = {
+      ...legacyGoal,
+      goalId: 'g-external',
+      title: 'External CLI Retrieval Goal',
+      objective: 'Maximize multi-hop recall under P99 <= 15ms and RSS <= 256MB',
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-external',
+        goal: extGoal,
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const extCard = renderer!.root.findByProps({ 'data-testid': 'acceptance-tree-card' });
+    assert.equal(extCard.props['data-first-screen-mode'], 'climbing_curve');
+    assert.equal(renderer!.root.findAllByType('svg').some(n => n.props.className === 'acceptance-tree-curve'), true);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'run-acceptance-tree-btn' }).length, 1);
+    const gateCard = renderer!.root.findByProps({ 'data-testid': 'acceptance-owner-gate' });
+    const gateButtons = gateCard.findAllByType('button');
+    assert.equal(gateButtons.length, 3);
+    await act(async () => {
+      gateButtons[0]!.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(posts.at(-1)!.action, 'resolve-tree-gate');
+    assert.deepEqual(posts.at(-1)!.document, { decision: 'reject' });
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('External Goal Overview ignores a delayed empty initial GET after manual refresh shows a tree, clears on a newer empty refresh, and discards prior-Goal responses', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const pendingGets: Array<{ goalId: string; resolve: (res: Response) => void }> = [];
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('status.json')) {
+      const gid = new URL(url, 'http://loopx.test').searchParams.get('goal_id') ?? 'g-ext-race';
+      return Response.json({
+        goal_filter: gid,
+        attention_queue: {
+          items: [{
+            goal_id: gid,
+            status: 'active',
+            user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+            agent_todos: { items: [], total_count: 1, open_count: 1, done_count: 0 },
+          }],
+        },
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      const gid = new URL(url, 'http://loopx.test').searchParams.get('goal_id') ?? 'g-ext-race';
+      return new Promise<Response>(resolve => {
+        pendingGets.push({ goalId: gid, resolve });
+      });
+    }
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+
+  try {
+    const makeGoal = (goalId: string): LoopxGoal => ({
+      goalId,
+      title: `External Goal ${goalId}`,
+      status: 'active',
+      activationState: 'active',
+      objective: 'Keep Overview read ordering monotonic across initial and manual refreshes',
+      parentId: null,
+      agents: ['codex'],
+      lifecyclePhase: null,
+      updatedAt: null,
+    });
+    const fixtureAuth = 'owner';
+
+    // 1. Mount external Goal -> initial acceptance GET #1 starts and stays pending
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: fixtureAuth,
+        goalId: 'g-ext-race',
+        goal: makeGoal('g-ext-race'),
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(pendingGets.length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 0);
+
+    // 2. Click manual Refresh -> acceptance GET #2 starts and resolves FIRST with rawQuantitativeTree
+    const findRefreshBtn = () =>
+      renderer!.root.find(n => n.type === 'button' && n.children.join('') === t('loopx.goal.refresh'));
+    await act(async () => {
+      findRefreshBtn().props.onClick();
+      await tick();
+    });
+    assert.equal(pendingGets.length, 2);
+    await act(async () => {
+      pendingGets[1]!.resolve(Response.json({
+        ok: true,
+        goal_id: 'g-ext-race',
+        provider_revision: 'rev-ext-tree',
+        goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+
+    // 3. Delayed empty initial GET #1 resolves LATE -> must NOT erase the newer manual-refresh tree
+    await act(async () => {
+      pendingGets[0]!.resolve(Response.json({
+        ok: true,
+        goal_id: 'g-ext-race',
+        provider_revision: 'rev-ext-initial-empty',
+        goal_acceptance_contract: {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length,
+      1,
+      'delayed empty initial GET must not clear newer manual-refresh AcceptanceTree',
+    );
+
+    // 4. Subsequent genuinely current empty manual refresh (#3) clears the stale tree
+    await act(async () => {
+      findRefreshBtn().props.onClick();
+      await tick();
+    });
+    assert.equal(pendingGets.length, 3);
+    await act(async () => {
+      pendingGets[2]!.resolve(Response.json({
+        ok: true,
+        goal_id: 'g-ext-race',
+        provider_revision: 'rev-ext-cleared',
+        goal_acceptance_contract: {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length,
+      0,
+      'genuinely current empty refresh must clear stale AcceptanceTree',
+    );
+
+    // 5. Switch to another external Goal while a refresh from g-ext-race is still in flight -> prior Goal response discarded
+    await act(async () => {
+      findRefreshBtn().props.onClick();
+      await tick();
+    });
+    const staleOldGoalRead = pendingGets[3]!;
+    assert.equal(staleOldGoalRead.goalId, 'g-ext-race');
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        token: fixtureAuth,
+        goalId: 'g-ext-next',
+        goal: makeGoal('g-ext-next'),
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const nextGoalInitialRead = pendingGets[4]!;
+    assert.equal(nextGoalInitialRead.goalId, 'g-ext-next');
+
+    await act(async () => {
+      nextGoalInitialRead.resolve(Response.json({
+        ok: true,
+        goal_id: 'g-ext-next',
+        provider_revision: 'rev-next-empty',
+        goal_acceptance_contract: {},
+      }));
+      staleOldGoalRead.resolve(Response.json({
+        ok: true,
+        goal_id: 'g-ext-race',
+        provider_revision: 'rev-old-late-tree',
+        goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length,
+      0,
+      'late non-empty response from previous Goal must be discarded after Goal switch',
+    );
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
   }
 });

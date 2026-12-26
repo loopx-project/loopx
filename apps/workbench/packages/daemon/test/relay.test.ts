@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHttpServer } from '../src/http.js';
 import { HostRegistry, type HostInfo } from '../src/hosts.js';
-import { MAX_WS_PUSH_BYTES } from '../src/relay.js';
+import { MAX_WS_PUSH_BYTES, type RelayTaskSpec } from '../src/relay.js';
 import { RelayClient } from '../src/relay-client.js';
 import type { ThreadManager } from '../src/threads.js';
 import WebSocket from 'ws';
@@ -242,6 +242,67 @@ test('direct WS task push eliminates steady-state poll RTTs, reuses keep-alive c
     hubServer.off('request', observer);
     fastClient.stop();
     await fetch(`${hubBase}/api/hosts/${added.id}`, { method: 'DELETE', headers: auth });
+  }
+});
+
+test('replacing a relay retires only daemon reads pushed on the old socket', async () => {
+  const box = hosts.add({ label: 'Disconnect' });
+  const headers = { Authorization: `Bearer ${box.token}` };
+  const url = `${hubBase.replace(/^http/, 'ws')}/api/relay/connect`;
+  const ws = new WebSocket(url, { headers });
+  let successor: WebSocket | undefined;
+  const ids = new Map<string, string>();
+  ws.on('message', raw => {
+    const { tasks } = JSON.parse(String(raw)) as { tasks?: RelayTaskSpec[] };
+    for (const task of tasks ?? []) if (task.kind === 'http') ids.set(task.path, task.id);
+  });
+  const reply = async (path: string) => {
+    assert.ok(ids.has(path));
+    const result = await fetch(`${hubBase}/api/relay/tasks/${ids.get(path)}/result`, {
+      method: 'POST', headers: { ...headers, 'x-relay-status': '200' }, body: '{"ok":true}',
+    });
+    await result.arrayBuffer();
+    return result.status;
+  };
+  try {
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', push: true })));
+    const current = () => hosts.list().find(h => h.id === box.id);
+    await waitFor(() => current()?.status === 'online');
+    // Hold all replies across loss of the control socket, just after direct dispatch.
+    const read = hosts.call(box.id, 'GET', '/api/threads/member').catch(error => error);
+    const write = hosts.call(box.id, 'POST', '/api/threads/member/cancel');
+    const withBody = hosts.call(box.id, 'GET', '/api/query', { q: 1 });
+    const browser = fetch(`${hubBase}/api/hosts/${box.id}/proxy/agents`, { headers: auth });
+    await waitFor(() => ids.size === 4);
+    // Reconnect before the hub observes the close. This node uses HTTP polling.
+    const next = new WebSocket(url, { headers });
+    successor = next;
+    next.on('open', () => next.send(JSON.stringify({ type: 'hello', version: 'next' })));
+    await waitFor(() => current()?.version === 'next' && ws.readyState === WebSocket.CLOSED);
+    const polled = hosts.call(box.id, 'GET', '/api/threads/next');
+    const poll = await fetch(`${hubBase}/api/relay/poll`, { method: 'POST', headers });
+    const { tasks } = await poll.json() as { tasks: RelayTaskSpec[] };
+    assert.equal(tasks.length, 1);
+    assert.ok(tasks[0].kind === 'http' && tasks[0].path === '/api/threads/next');
+    ids.set(tasks[0].path, tasks[0].id);
+    next.terminate();
+    await waitFor(() => current()?.status === 'offline');
+
+    const late = await reply('/api/threads/member');
+    assert.equal(await reply('/api/threads/member/cancel'), 204);
+    assert.equal(await reply('/api/query'), 204);
+    assert.equal(await reply('/api/agents'), 204);
+    assert.equal(await reply('/api/threads/next'), 204);
+    assert.deepEqual(await polled, { ok: true });
+    assert.deepEqual(await write, { ok: true });
+    assert.deepEqual(await withBody, { ok: true });
+    assert.deepEqual(await (await browser).json(), { ok: true });
+    assert.equal(late, 404, 'the stale read result can no longer settle the request');
+    assert.equal((await read).details?.code, 'host_offline');
+  } finally {
+    successor?.terminate();
+    ws.terminate();
+    hosts.remove(box.id);
   }
 });
 

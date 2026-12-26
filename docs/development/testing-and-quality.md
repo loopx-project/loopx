@@ -133,6 +133,21 @@ existing conformance family can express the causal sequence.
 路径比较 pinned base/head，用历史失败或语义 mutation 证明敏感性；只保留持久反例；已有 conformance 测试族能表达因果序列时，
 不另建通用 harness。
 
+### Test Retention & Batch Performance Discipline / 测试保留依据与批量性能优化纪律
+
+Evaluate every new test on three dimensions: **sufficiency**, **independent
+regression value**, and **ongoing holding cost**. Distinguish three categories
+before committing test files:
+
+| Category / 类别 | Where it belongs / 归属位置 | Retention bar / 保留与停止依据 |
+| --- | --- | --- |
+| Temporary PR verification / PR 生命周期临时验证 | PR description & review evidence (not committed) / PR 说明与评审证据（不入库） | One-off before/after timings, cold-import module counts, equivalence probes, or migration checks. A PR with sufficient verification evidence does **not** need a new permanent unit test. / 一次性前后耗时、模块计数、等价性探针或迁移检查；有充分验证证据的 PR 无需为了“补测”新增永久单测。 |
+| Permanent regression & boundary tests / 永久回归与边界测试 | Existing suite or shared boundary harness in `tests/` / `examples/` | Must catch an independently detectable failure that existing suites miss. Always preserve independent positive/negative coverage for permissions, privacy, money/quota spend, persistence, concurrency, idempotency, irreversible operations, data corruption, and necessary cold-start process isolation; avoid copy-pasted subprocess harnesses, shallow `callable()` checks, or arbitrary internal module-count pins. / 必须能独立检出现有测试漏掉的真实故障；完整保留权限、隐私、资金/额度、持久化、并发、幂等、不可逆操作、数据损坏及必要冷启动进程隔离的正反例，避免复制子进程样板、浅层 `callable()` 检查和脆弱内部模块计数阈值。 |
+| Dedicated performance & batch optimization series / 专项性能测试与批量性能优化 | Shared benchmark/boundary owner with real-entrypoint baseline / 真实入口基线与共享测试设施 | After the first batch of a multi-PR series (such as lazy-import sweeps), define the real user/CLI entrypoint baseline, measurable latency/resource gain, shared harness owner, and marginal-value stop condition. Internal module counts alone do not prove entrypoint benefit. / 多 PR 系列优化在首批完成后须明确真实用户/CLI 入口基线、实测耗时或资源收益、共享测试设施 owner 及边际收益停止条件；仅降低内部模块计数不足以证明入口收益。 |
+
+评估新增测试时应同时衡量**充分性、独立回归价值和长期持有成本**，避免以“每个 PR
+新建一份模板化测试文件”的方式累积维护与执行负担。
+
 ## Pull-Request Baseline / PR 基线
 
 ### Synthetic Runs Must Not Report Adoption / 合成运行不计入使用遥测
@@ -241,8 +256,13 @@ number keeps the same concurrency lane when the merged close event changes
 `github.ref` to the base branch. Closed events skip classification and the final
 gate; open PRs retain the same required jobs and cancellation failures.
 
-A trusted `pull_request_target` cleanup in **CI Maintenance** handles closed and
-synchronize events. Closed events cancel remaining runs of Python Tests, using
+Same-repository `pull_request` cleanup in **CI Maintenance** handles closed and
+synchronize events without `pull_request_target`, while read-only diff-base
+inspection runs for both same-repository and external fork PRs (external fork PR
+qualification lanes still retire via `Python Tests` per-PR concurrency plus a
+read-only PR state/head freshness guard at the start of `changes` that skips
+closed or superseded delayed runs before checkout and qualification because
+fork `pull_request` tokens are read-only). Closed events cancel remaining runs of Python Tests, using
 job-local `actions: write` without checking out PR code.
 It verifies the current closed PR, source repository/branch and close time;
 it preserves reopened PRs, another open PR on that branch, newer runs at a
@@ -257,8 +277,8 @@ it releases obsolete capacity rather than reserving release capacity or
 providing a GitHub shared-pool priority guarantee.
 
 PR 关闭或合并后，以 PR 编号维持原并发 lane，关闭事件跳过分类与最终门；开放
-PR 的必需检查及取消失败规则不变。来自目标分支的可信 `pull_request_target`
-CI Maintenance 清理任务处理 closed 与 synchronize 事件（更新规则见下方共享分片说明），
+PR 的必需检查及取消失败规则不变。基于 `pull_request` 的
+CI Maintenance 为本仓与外部 Fork PR 执行只读基线检查，并在本仓 PR 的 closed 与 synchronize 事件上执行旧运行清理（外部 Fork PR 因只读令牌限制交由 `Python Tests` 并发组与 `changes` 首步只读 PR 状态/head 新鲜度校验共同跳过已关闭或过时的迟到运行；更新规则见下方共享分片说明），
 仅自身持有 `actions: write`，不检出 PR 代码。它核验当前关闭
 状态、源仓库/分支与关闭时间，保留重开的 PR、同源分支上的其他开放 PR、不同 head 的更新
 运行及其他仓库；确切关闭 head 的延迟运行即使在关闭后创建也可清理，缺少 PR 关联时
@@ -814,21 +834,20 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 目录较旧不能证明无人使用；清理应作为显式维护操作进行。
 
 `npm run typecheck:control-plane` discovers all TypeScript sources under
-`loopx/control_plane/` and `loopx/zcode_goal_mode/`, including standalone bridges
+`loopx/control_plane/` and `loopx/hosts/zcode_goal_mode/`, including standalone bridges
 launched from Python and control-plane test drivers. New source files in these
 owners need no per-file compiler registration. All TypeScript tests under
 `tests/control_plane_ts/` and examples under `examples/coordination/` are included
-by default. The explicit legacy test exclusions in `tsconfig.control-plane.json`
-remain outside this typecheck until their existing errors are fixed; the coverage
-test bounds that list and checks its ordering, uniqueness and paths.
+by default with zero legacy exclusions; `tests/control_plane_ts/tsconfig_coverage.test.ts`
+enforces that `tsconfig.control-plane.json` keeps the exclude list empty.
 `npm run test:control-plane` separately discovers and executes
 `tests/control_plane_ts/*.test.ts`.
 
 `npm run typecheck:control-plane` 按既有目录发现全部控制面与 ZCode TypeScript
 源码，包含 Python 启动的独立桥接入口和控制面测试驱动；新增源码无需逐个登记。
 `tests/control_plane_ts/` 下的全部 TypeScript 测试及 `examples/coordination/`
-下的示例默认纳入类型检查。`tsconfig.control-plane.json` 中显式排除的历史测试，
-仍需修复已有类型错误后再纳入；覆盖测试约束该列表的数量上限、排序、唯一性和路径。
+下的示例默认全部纳入类型检查且不再保留历史排除项；`tests/control_plane_ts/tsconfig_coverage.test.ts`
+约束 `tsconfig.control-plane.json` 的排除列表保持为空。
 `npm run test:control-plane` 另行发现并运行 `tests/control_plane_ts/*.test.ts`。
 
 Run from the repository or dedicated worktree root with `uv`. The project's
@@ -874,8 +893,11 @@ the fixture; retain the real negative command, recovery and settlement checks.
 
 ```bash
 uv sync --extra test
-uv run --extra test python -m ruff check tests loopx/canary loopx/control_plane loopx/domain_packs loopx/presentation
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-request-lint.toml loopx packages scripts apps
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-transport-lint.toml loopx packages/*/src
+uv run --extra test python -m ruff check tests loopx scripts packages
 uv run --extra test python -m mypy
+uv run --extra test python -m mypy --no-incremental --follow-imports=silent loopx/cli_commands/todo_event.py loopx/control_plane/todos/markdown.py
 uv run --extra test python examples/control_plane/cli-output-budget-regression-smoke.py
 uv run --extra test python -m pytest -q
 uv run --extra test loopx canary premerge --from-git-diff
@@ -1326,6 +1348,20 @@ changes remain subject to the existing owner review.
 以及重构后悄悄回到热路径的字段。预算保护有用且有界的决策。
 解释新增或删除的语义字段，预算调整按下述流程判断；默认 agent-facing 投影变化
 仍遵循既有的 owner review。
+
+When a default CLI surface exceeds its budget, the differential smoke reports
+counts for all overruns and up to three examples in `cli-output-ceiling-deltas`. Match the same row,
+output part (stdout or recovered body) and metric on both revisions. A null
+delta means the base lacks that measurement. A zero delta still fails the
+absolute limit. If POSIX scratch space is restricted, the fixture uses the
+native temporary directory and counts its full path. Compare both revisions
+under the same physical root before attributing growth to the candidate.
+
+默认 CLI 输出超限时，差分检查在 `cli-output-ceiling-deltas` 中汇总全部超限指标并列出最多三个实例。
+两个版本按同一场景、输出部分（标准输出或恢复正文）和指标配对。差值为空表示
+缺少对应基线，差值为零仍须遵守绝对上限。POSIX 临时目录受限时，夹具改用
+系统选定的临时目录，完整路径计入预算。判断候选是否引入增长前，应在相同的
+物理目录下对照两个版本。
 
 The full diagnostic packet remains an explicit drill-down surface. Moving a
 field off the default path is acceptable only when the default still tells the
@@ -2620,6 +2656,16 @@ results from an earlier commit cannot qualify a later tag.
 | `install_upgrade_host` | Install, upgrade, and host routes all passed / 安装、升级与 host 路径均通过 |
 | `public_boundary` | Zero public/private violations / 零公开私有边界违规 |
 | `doubao_actual_default` | The catalog-derived actual-default portfolio passed every scenario repeat and contrast with zero failures or skips / 从固定 catalog 推导的实际默认 portfolio，其全部场景重复与对照均通过，且零失败、零跳过 |
+| `verify_tree` | All three private offline packs at one pinned revision and the candidate Core SHA, complete coverage with zero failures or skips / 同一私仓修订和候选 Core 提交下，三个离线包全部执行，零失败、零跳过 |
+
+Follow the [release guide](../product/release-readiness.md#compatibility-gate)
+to produce `receipt-verify-tree.json`. The reducer checks the bounded attestation
+digests and counts without reading the private repository. An older manifest
+with only eight checks cannot qualify a new release.
+
+按[发布指南](../product/release-readiness.md#compatibility-gate)生成
+`receipt-verify-tree.json`。汇总时只校验紧凑证明的摘要和计数，无需读取私仓。
+只有八项检查的旧清单不能用于新发布。
 
 Alongside repeated source identity and status, each receipt keeps only its
 result schema, result digest, completion time, and bounded counters. Result

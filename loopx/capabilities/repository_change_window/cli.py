@@ -2,31 +2,21 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
 
-from ...history import load_registry
-from ...paths import resolve_runtime_root, select_default_runtime_root
-from .git_hook import (
-    EnforcementLevel,
-    git_hook_provider_status,
-    hook_runtime_contract,
-    install_git_hook_provider,
-    run_git_hook_provider,
-    uninstall_git_hook_provider,
-    verify_git_hook_provider,
+from .repository import (
+    RepositoryChangeWindowError,
+    expand_user_path,
+    read_bounded_regular_file_bytes,
 )
-from .ledger import (
-    list_pending_changes,
-    reconcile_pending_changes,
-    record_pending_change,
-    resolve_pending_change,
-    verify_pending_change,
-)
-from .policy import build_policy
-from .repository import RepositoryChangeWindowError
+
+
+MAX_REGISTRY_FILE_BYTES = 16 * 1024 * 1024
+MAX_HOOK_STDIN_BYTES = 16 * 1024 * 1024
 
 
 AddFormat = Callable[[argparse.ArgumentParser], None]
@@ -39,8 +29,7 @@ PrintPayload = Callable[
 def _repo_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--repo-path",
-        type=Path,
-        default=Path("."),
+        default=None,
         help="Git worktree whose repository policy or pending change is inspected.",
     )
 
@@ -57,6 +46,8 @@ def register_repository_change_window_commands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
+    from .git_hook import EnforcementLevel
+
     parser = subparsers.add_parser(
         "change-window",
         help="Gate repository changes and retain global references to blocked unmerged work.",
@@ -201,21 +192,104 @@ def register_repository_change_window_commands(
     add_subcommand_format(hook_runtime)
 
 
-def _runtime_root(registry_path: Path, runtime_root_arg: str | None) -> Path:
-    if registry_path.is_file():
-        registry = load_registry(registry_path)
-        return Path(
-            resolve_runtime_root(
-                registry,
-                runtime_root_arg,
-                registry_path=registry_path,
-            )
-        )
-    return (
-        Path(runtime_root_arg).expanduser()
-        if runtime_root_arg
-        else select_default_runtime_root()
+def _require_non_blank_flag(flag: str, value: str) -> str:
+    if "\0" in value:
+        raise RepositoryChangeWindowError(f"{flag} must not contain NUL bytes")
+    if not value.strip():
+        raise RepositoryChangeWindowError(f"{flag} must not be empty")
+    return value
+
+
+def _validate_optional_flag(flag: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    return _require_non_blank_flag(flag, value)
+
+
+def _resolve_repo_path(value: str | Path | None) -> Path:
+    if value is None:
+        return Path(".")
+    return expand_user_path(value, field="--repo-path")
+
+
+def _validate_directory_target(path: Path, *, field: str) -> None:
+    try:
+        lstat_result = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except NotADirectoryError as exc:
+        raise RepositoryChangeWindowError(
+            f"{field} has a non-directory parent path"
+        ) from exc
+    except OSError as exc:
+        raise RepositoryChangeWindowError(f"{field} cannot be accessed") from exc
+
+    if stat.S_ISLNK(lstat_result.st_mode):
+        try:
+            target_stat = os.stat(path)
+        except FileNotFoundError as exc:
+            raise RepositoryChangeWindowError(
+                f"{field} is a dangling symlink"
+            ) from exc
+        except OSError as exc:
+            raise RepositoryChangeWindowError(f"{field} cannot be accessed") from exc
+    else:
+        target_stat = lstat_result
+
+    if not stat.S_ISDIR(target_stat.st_mode):
+        raise RepositoryChangeWindowError(f"{field} must be a directory")
+
+
+def _runtime_root(
+    registry_path: Path,
+    runtime_root_arg: str | None,
+    *,
+    raw_registry_arg: str | Path | None = None,
+) -> Path:
+    from ...history import load_registry
+    from ...paths import resolve_runtime_root, select_default_runtime_root
+
+    expanded_override = (
+        expand_user_path(runtime_root_arg, field="--runtime-root")
+        if runtime_root_arg is not None
+        else None
     )
+    override_text = str(expanded_override) if expanded_override is not None else None
+
+    registry_candidate = raw_registry_arg if raw_registry_arg is not None else registry_path
+    resolved_registry_path = expand_user_path(registry_candidate, field="--registry")
+    raw_registry = read_bounded_regular_file_bytes(
+        resolved_registry_path,
+        field="--registry",
+        max_bytes=MAX_REGISTRY_FILE_BYTES,
+    )
+    if raw_registry is not None:
+        try:
+            registry = load_registry(resolved_registry_path)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise RepositoryChangeWindowError(
+                "registry file is invalid or unreadable"
+            ) from exc
+        try:
+            resolved = Path(
+                resolve_runtime_root(
+                    registry,
+                    override_text,
+                    registry_path=resolved_registry_path,
+                )
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise RepositoryChangeWindowError(
+                "could not resolve runtime root from registry"
+            ) from exc
+    else:
+        resolved = (
+            expanded_override
+            if expanded_override is not None
+            else select_default_runtime_root()
+        )
+    _validate_directory_target(resolved, field="--runtime-root")
+    return resolved
 
 
 def render_repository_change_window_markdown(payload: dict[str, object]) -> str:
@@ -268,41 +342,94 @@ def handle_repository_change_window_command(
 ) -> int | None:
     if args.command != "change-window":
         return None
-    runtime_root = _runtime_root(registry_path, runtime_root_arg)
+    from .git_hook import (
+        git_hook_provider_status,
+        hook_runtime_contract,
+        install_git_hook_provider,
+        run_git_hook_provider,
+        uninstall_git_hook_provider,
+        verify_git_hook_provider,
+    )
+    from .ledger import (
+        list_pending_changes,
+        reconcile_pending_changes,
+        record_pending_change,
+        resolve_pending_change,
+        verify_pending_change,
+    )
+    from .policy import build_policy
+
     try:
+        raw_registry_arg = getattr(args, "registry", None)
+        runtime_root = _runtime_root(
+            registry_path,
+            runtime_root_arg,
+            raw_registry_arg=raw_registry_arg,
+        )
         command = str(args.change_window_command)
         if command == "install":
-            weekdays = args.blocked_weekday or ["mon", "tue", "wed", "thu", "fri"]
+            repo_path = _resolve_repo_path(args.repo_path)
+            timezone_name = _require_non_blank_flag("--timezone", args.timezone)
+            blocked_start = _require_non_blank_flag(
+                "--blocked-start", args.blocked_start
+            )
+            blocked_end = _require_non_blank_flag("--blocked-end", args.blocked_end)
+            if args.blocked_weekday:
+                weekdays = [
+                    _require_non_blank_flag("--blocked-weekday", day)
+                    for day in args.blocked_weekday
+                ]
+            else:
+                weekdays = ["mon", "tue", "wed", "thu", "fri"]
             payload = install_git_hook_provider(
-                repo_path=args.repo_path,
+                repo_path=repo_path,
                 policy=build_policy(
-                    timezone_name=args.timezone,
+                    timezone_name=timezone_name,
                     weekdays=weekdays,
-                    blocked_start=args.blocked_start,
-                    blocked_end=args.blocked_end,
+                    blocked_start=blocked_start,
+                    blocked_end=blocked_end,
                 ),
                 enforcement_level=args.enforcement_level,
                 replace=bool(args.replace),
                 execute=bool(args.execute),
             )
         elif command == "status":
-            payload = git_hook_provider_status(repo_path=args.repo_path)
+            repo_path = _resolve_repo_path(args.repo_path)
+            payload = git_hook_provider_status(repo_path=repo_path)
         elif command == "verify":
-            payload = (
-                verify_pending_change(
+            if args.change_id is not None:
+                change_id = _require_non_blank_flag("--change-id", args.change_id)
+                if args.repo_path is not None:
+                    _resolve_repo_path(args.repo_path)
+                payload = verify_pending_change(
                     runtime_root=runtime_root,
-                    change_id=args.change_id,
+                    change_id=change_id,
                 )
-                if args.change_id
-                else verify_git_hook_provider(repo_path=args.repo_path)
-            )
+            else:
+                repo_path = _resolve_repo_path(args.repo_path)
+                payload = verify_git_hook_provider(repo_path=repo_path)
         elif command == "uninstall":
+            repo_path = _resolve_repo_path(args.repo_path)
             payload = uninstall_git_hook_provider(
-                repo_path=args.repo_path,
+                repo_path=repo_path,
                 execute=bool(args.execute),
             )
         elif command == "record":
-            provider = git_hook_provider_status(repo_path=args.repo_path)
+            repo_path = _resolve_repo_path(args.repo_path)
+            record_change_id = _validate_optional_flag("--change-id", args.change_id)
+            goal_id = _validate_optional_flag("--goal-id", args.goal_id)
+            todo_id = _validate_optional_flag("--todo-id", args.todo_id)
+            pr_ref = _validate_optional_flag("--pr-ref", args.pr_ref)
+            supersedes = _validate_optional_flag("--supersedes", args.supersedes)
+            write_scopes = [
+                _require_non_blank_flag("--write-scope", item)
+                for item in args.write_scope
+            ]
+            validation_refs = [
+                _require_non_blank_flag("--validation-ref", item)
+                for item in args.validation_ref
+            ]
+            provider = git_hook_provider_status(repo_path=repo_path)
             decision = provider.get("decision")
             if not isinstance(decision, dict):
                 observed = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -315,20 +442,21 @@ def handle_repository_change_window_command(
                 }
             payload = record_pending_change(
                 runtime_root=runtime_root,
-                repo_path=args.repo_path,
+                repo_path=repo_path,
                 decision=decision,
                 source="manual_cli",
-                goal_id=args.goal_id,
-                todo_id=args.todo_id,
-                change_id=args.change_id,
-                pr_ref=args.pr_ref,
-                write_scopes=args.write_scope,
-                validation_refs=args.validation_ref,
-                supersedes=args.supersedes,
+                goal_id=goal_id,
+                todo_id=todo_id,
+                change_id=record_change_id,
+                pr_ref=pr_ref,
+                write_scopes=write_scopes,
+                validation_refs=validation_refs,
+                supersedes=supersedes,
                 execute=bool(args.execute),
             )
         elif command == "reconcile":
-            provider = git_hook_provider_status(repo_path=args.repo_path)
+            repo_path = _resolve_repo_path(args.repo_path)
+            provider = git_hook_provider_status(repo_path=repo_path)
             decision = provider.get("decision")
             if not provider.get("installed") or not isinstance(decision, dict):
                 raise RepositoryChangeWindowError(
@@ -336,44 +464,79 @@ def handle_repository_change_window_command(
                 )
             payload = reconcile_pending_changes(
                 runtime_root=runtime_root,
-                repo_path=args.repo_path,
+                repo_path=repo_path,
                 decision=decision,
                 include_linked_worktrees=bool(args.all_linked_worktrees),
                 execute=bool(args.execute),
             )
         elif command == "list":
+            repository_id = _validate_optional_flag(
+                "--repository-id", args.repository_id
+            )
             payload = list_pending_changes(
                 runtime_root=runtime_root,
                 state=args.state,
-                repository_id=args.repository_id,
+                repository_id=repository_id,
             )
         elif command == "resolve":
+            change_id = _require_non_blank_flag("--change-id", args.change_id)
+            evidence = _require_non_blank_flag("--evidence", args.evidence)
+            superseded_by = _validate_optional_flag(
+                "--superseded-by", args.superseded_by
+            )
             payload = resolve_pending_change(
                 runtime_root=runtime_root,
-                change_id=args.change_id,
+                change_id=change_id,
                 resolution=args.resolution,
-                evidence=args.evidence,
-                superseded_by=args.superseded_by,
+                evidence=evidence,
+                superseded_by=superseded_by,
                 execute=bool(args.execute),
             )
         elif command == "hook-runtime":
             payload = hook_runtime_contract()
         elif command == "hook":
+            repo_path = _resolve_repo_path(args.repo_path)
             hook_args = list(args.hook_args)
             if hook_args[:1] == ["--"]:
                 hook_args = hook_args[1:]
+            hook_stdin = sys.stdin.buffer.read(MAX_HOOK_STDIN_BYTES + 1)
+            if len(hook_stdin) > MAX_HOOK_STDIN_BYTES:
+                raise RepositoryChangeWindowError(
+                    f"hook stdin exceeds maximum size of {MAX_HOOK_STDIN_BYTES} bytes"
+                )
             payload = run_git_hook_provider(
-                repo_path=args.repo_path,
+                repo_path=repo_path,
                 runtime_root=runtime_root,
                 event=args.event,
                 hook_args=hook_args,
-                hook_stdin=sys.stdin.buffer.read(),
+                hook_stdin=hook_stdin,
             )
         else:
             raise RepositoryChangeWindowError(
                 f"unsupported change-window command `{command}`"
             )
-    except (OSError, TypeError, ValueError) as exc:
+    except RepositoryChangeWindowError as exc:
+        payload = {
+            "ok": False,
+            "schema_version": "repository_change_window_error_v0",
+            "status": "error",
+            "error": str(exc),
+        }
+    except OSError as exc:
+        payload = {
+            "ok": False,
+            "schema_version": "repository_change_window_error_v0",
+            "status": "error",
+            "error": f"filesystem error: {exc.strerror or type(exc).__name__}",
+        }
+    except RuntimeError:
+        payload = {
+            "ok": False,
+            "schema_version": "repository_change_window_error_v0",
+            "status": "error",
+            "error": "runtime path resolution failed",
+        }
+    except (TypeError, ValueError) as exc:
         payload = {
             "ok": False,
             "schema_version": "repository_change_window_error_v0",

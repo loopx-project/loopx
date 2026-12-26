@@ -4,7 +4,7 @@ import json
 import math
 import shlex
 import shutil
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -223,13 +223,69 @@ def _clean_domains(values: list[str] | None) -> list[str] | None:
     return domains
 
 
-def _clean_registered_agents(values: list[str] | None) -> list[str] | None:
+def agent_preference_plan(
+    request: str,
+    *,
+    coordination: Mapping[str, Any],
+    registered_agents: list[str],
+    goal_id: str,
+    binding_revision: str,
+    projection_revision: str,
+) -> dict[str, Any]:
+    """Bind a TS proposal to the source profile and the registry configuration plan."""
+    from .configuration_transaction import (
+        CONFIGURATION_REVISION_MISSING, build_configuration_update_plan, configuration_payload_revision,
+    )
+    from .control_plane.effect_runtime import effect_runtime_result
+
+    patch = json.loads(request)
+    if not isinstance(patch, dict) or not isinstance(patch.get("agent_id"), str):
+        raise ValueError("--agent-preferences-json requires an object with agent_id")
+    agent = patch["agent_id"]
+    profiles = coordination.get("agent_profiles", {})
+    if not isinstance(profiles, dict) or (agent in profiles and not isinstance(profiles[agent], dict)):
+        raise ValueError("repair the current agent profile before changing preferences")
+    current = profiles.get(agent)
+    if current is not None and normalize_agent_profile(
+        current, registered_agents=registered_agents, expected_agent_id=agent,
+    ) != current:
+        raise ValueError("normalize the current profile before changing preferences")
+    proposal = effect_runtime_result("agents.profile.patch_preferences", {
+        "patch": patch, "agent_id": agent, "registered": agent in registered_agents, "current": current,
+    })
+    desired = normalize_agent_profile(
+        proposal["profile"], registered_agents=registered_agents, expected_agent_id=agent,
+    )
+    changes = {
+        key: {"before": (current or {}).get(key, []), "after": desired.get(key, [])}
+        for key in proposal["fields"] if (current or {}).get(key) != desired.get(key)
+    }
+    return build_configuration_update_plan(
+        schema_version="agent_preference_plan_v0",
+        current_present=current is not None, desired_present=True,
+        current_revision=configuration_payload_revision(current) if current is not None else CONFIGURATION_REVISION_MISSING,
+        desired_revision=configuration_payload_revision(desired),
+        target_identity={"goal_id": goal_id, "agent_id": agent, "binding_revision": binding_revision,
+                         "projection_revision": projection_revision},
+        changed_units={"changed_fields": list(changes), "changes": changes},
+        projected_configuration=desired, projection_field="agent_profile",
+    )
+
+
+def _clean_registered_agents(
+    values: list[str] | None, *, clear_flag: str | None = None
+) -> list[str] | None:
     if values is None:
         return None
     agents, rejected = agent_registration_tokens(values)
     if rejected:
         raise ValueError(
             "registered agents must be public-safe tokens such as codex-main-control"
+        )
+    if clear_flag is not None and values and not agents:
+        raise ValueError(
+            f"{clear_flag} contained only empty or delimiter-only values; "
+            "pass at least one agent id to clear"
         )
     return agents
 
@@ -523,6 +579,7 @@ def configure_goal(
     clear_reward_memory_config: bool = False,
     execute: bool = False,
     _registry_transaction: ProjectRegistryTransaction | None = None,
+    _preferences_for_source: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if execute and _registry_transaction is None:
         forwarded = dict(locals())
@@ -703,15 +760,20 @@ def configure_goal(
                 "--peer-task-coordinator must be a public-safe registered agent id"
             )
     reward_memory_agents = _clean_registered_agents(reward_memory_agents)
-    clear_agent_profiles = _clean_registered_agents(clear_agent_profiles)
-    clear_agent_work_modes = _clean_registered_agents(clear_agent_work_modes)
+    clear_agent_profiles = _clean_registered_agents(
+        clear_agent_profiles, clear_flag="--clear-agent-profile"
+    )
+    clear_agent_work_modes = _clean_registered_agents(
+        clear_agent_work_modes, clear_flag="--clear-agent-work-mode"
+    )
     clear_todo_lifecycle_authority = _clean_registered_agents(
-        clear_todo_lifecycle_authority
+        clear_todo_lifecycle_authority,
+        clear_flag="--clear-todo-lifecycle-authority",
     )
     supervised_agents = _clean_registered_agents(supervised_agents)
     requested_scope_values = write_scope
     write_scope = normalize_goal_write_scope(write_scope, fold=False)
-    if replace_write_scope and requested_scope_values and not write_scope:
+    if requested_scope_values and not write_scope:
         raise ValueError(
             "--write-scope contained only empty or delimiter-only values; pass at "
             "least one scope, or use --clear-write-scope to clear the write scope"
@@ -802,6 +864,11 @@ def configure_goal(
         observed_at=_now_iso(),
         execute=execute,
     )
+    preference_plan = _preferences_for_source(goal) if _preferences_for_source else None
+    if preference_plan is not None:
+        if agent_profiles or clear_agent_profiles or registered_agents is not None or clear_registered_agents:
+            raise ValueError("change agent preferences separately from roster or whole-profile edits")
+        agent_profiles = [preference_plan["agent_profile"]]
     normalized_agent_profiles: dict[str, dict[str, Any]] = {}
     for raw_profile in agent_profiles or []:
         if not isinstance(raw_profile, Mapping):
@@ -1196,7 +1263,7 @@ def configure_goal(
                 )
             else:
                 coordination.pop("todo_lifecycle_authority", None)
-        if not clear_registered_agents:
+        if not clear_registered_agents and preference_plan is None:
             coordination["agent_model"] = effective_agent_model
         if not clear_registered_agents:
             if clear_peer_task_coordinator:
@@ -1332,6 +1399,12 @@ def configure_goal(
     pr_review_config.apply_change(goal, pull_request_review_configuration, clear=clear_pull_request_review_configuration,
                                  agent_order_updates=pull_request_review_agent_orders,
                                  reconcile_registered_agents=registered_agents is not None or clear_registered_agents)
+    if preference_plan is not None:
+        # A reviewed preference must never carry another configuration change.
+        expected = deepcopy(before_goal)
+        expected.setdefault("coordination", {}).setdefault("agent_profiles", {}).update(normalized_agent_profiles)
+        if goal != expected:
+            raise ValueError("change agent preferences separately from other Goal settings")
     after = _settings_summary(goal)
     changed_fields = _changed_fields(before, after)
     if goal != before_goal and not changed_fields:
@@ -1363,6 +1436,23 @@ def configure_goal(
             raise RuntimeError("configure_goal mutation requires a registry transaction")
         _registry_transaction.commit(payload)
 
+    result = {
+        "ok": reward_memory_plan["preflight"] is None
+        or reward_memory_plan["preflight"].get("ok") is True,
+        "dry_run": dry_run,
+        "execute": execute,
+        "registry": str(registry_path),
+        "goal_id": goal_id,
+        "changed": bool(changed_fields),
+        "changed_fields": changed_fields,
+        "backup_path": str(backup_path) if backup_path else None,
+        "written": bool(execute and changed_fields),
+    }
+    if preference_plan is not None:
+        # Only the field diff belongs on the caller's review surface.
+        result["agent_preference_plan"] = {k: v for k, v in preference_plan.items() if k != "agent_profile"}
+        return result
+
     feature_summary = {
         "multi_subagent": _multi_subagent_feature_status(
             after.get("orchestration") or {}
@@ -1390,18 +1480,9 @@ def configure_goal(
     }
 
     return {
-        "ok": reward_memory_plan["preflight"] is None
-        or reward_memory_plan["preflight"].get("ok") is True,
-        "dry_run": dry_run,
-        "execute": execute,
-        "registry": str(registry_path),
-        "goal_id": goal_id,
-        "changed": bool(changed_fields),
-        "changed_fields": changed_fields,
-        "backup_path": str(backup_path) if backup_path else None,
+        **result,
         "before": before,
         "after": after,
-        "written": bool(execute and changed_fields),
         "reward_memory_enablement_preflight": deepcopy(reward_memory_plan["preflight"]),
         "automation_prompt_migration": {
             "migration_id": automation_prompt_migration_ack,
@@ -1469,6 +1550,12 @@ def render_configure_goal_markdown(payload: dict[str, Any]) -> str:
         lines.append(f"- error: {payload.get('error')}")
         return "\n".join(lines)
     fields = payload.get("changed_fields") or []
+    if plan := payload.get("agent_preference_plan"):
+        lines.append(f"- preference_plan: `{plan['agent_id']}` {plan['action']} `{plan['plan_revision']}`")
+        for key, change in plan["changes"].items():
+            lines.append(f"  - {key}: `{change['before']}` → `{change['after']}`")
+        if payload.get("dry_run") and plan["writes_required"]:
+            lines.append("- With registry authority, repeat with `--expected-preference-revision` and `--execute`.")
     lines.append(f"- changed_fields: `{', '.join(fields) if fields else 'none'}`")
     lines.extend(
         reward_memory_preflight_markdown_lines(

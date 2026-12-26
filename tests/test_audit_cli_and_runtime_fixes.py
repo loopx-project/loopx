@@ -194,7 +194,7 @@ def test_agy_native_input_accepts_ls_url_and_rejects_malformed_replies(
 
 def test_agy_native_input_returns_no_anchor_when_rpc_fails(monkeypatch) -> None:
     from loopx.hosts.agy import host_runtime as mod
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:4321")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -209,7 +209,7 @@ def test_agy_native_input_returns_no_anchor_when_rpc_fails(monkeypatch) -> None:
 def test_claude_goal_policy_fail_closed_empty_path_and_resolves_relative_cwd(
     tmp_path: Path, monkeypatch
 ) -> None:
-    hooks_dir = str(REPO_ROOT / "loopx" / "claude_goal_mode" / "hooks")
+    hooks_dir = str(REPO_ROOT / "loopx" / "hosts" / "claude_goal_mode" / "hooks")
     if hooks_dir not in sys.path:
         sys.path.insert(0, hooks_dir)
     import goal_policy
@@ -300,7 +300,11 @@ def test_explore_results_api_skips_double_validation_matches_goal_and_returns_40
     )
     import loopx.control_plane.work_items.yardstick_decision as ydec
 
-    monkeypatch.setattr(ydec, "project_work_yardstick_presentations", lambda rows, goal_id: [])
+    monkeypatch.setattr(
+        ydec,
+        "project_work_yardstick_presentations",
+        lambda rows, goal_id, findings=None: [],
+    )
 
     mod._finding_rows([{"x": 1}], None, goal_id="g1", validated=True)
     assert calls == []

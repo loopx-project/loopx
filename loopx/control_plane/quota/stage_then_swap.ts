@@ -14,10 +14,13 @@ import {
   MAX_TODO_FOLD_OPEN_OBLIGATIONS,
   SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION,
   SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
+  codexRevertBounds,
   evaluateHostHistoryErasureSafety,
   evaluateObsNextCommand,
   exceedsSemanticUnitFactBudget,
   formatSemanticUnitReceiptText,
+  isLongHorizonWorkload,
+  longHorizonSavingsFloor,
   mergeSemanticUnitFactLists,
   sha256Hex,
   validateReadOnlyObsCommand,
@@ -57,6 +60,7 @@ export interface PrefetchSafetyDecision {
 }
 
 export interface NormalizedStageThenSwapPolicy {
+  require_token_gate?: true;
   schema_version: typeof STAGE_THEN_SWAP_POLICY_SCHEMA_VERSION;
   enabled: boolean;
   initiator: string;
@@ -150,19 +154,22 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
     0,
     10_000_000,
   );
-  const min_net_savings_tokens =
-    optionalInt(
-      config.min_net_savings_tokens,
-      "epoch_prefetch.min_net_savings_tokens",
-      0,
-      10_000_000,
-    ) ?? DEFAULT_MIN_NET_SAVINGS_TOKENS;
+  const minimum = optionalInt(
+    config.min_net_savings_tokens,
+    "epoch_prefetch.min_net_savings_tokens",
+    0,
+    10_000_000,
+  );
   const cold_prefill_amortization_tokens = optionalInt(
     config.cold_prefill_amortization_tokens,
     "epoch_prefetch.cold_prefill_amortization_tokens",
     0,
     10_000_000,
   );
+  const longRun = enabled && isLongHorizonWorkload(config.workload_class);
+  const min_net_savings_tokens = longRun
+    ? longHorizonSavingsFloor(minimum, cold_prefill_amortization_tokens, config.debug_allow_early_fold)
+    : minimum ?? DEFAULT_MIN_NET_SAVINGS_TOKENS;
   const tokenizer_encoding =
     optionalNonEmptyString(config.tokenizer_encoding, "epoch_prefetch.tokenizer_encoding")
     ?? DEFAULT_TOKENIZER_ENCODING;
@@ -199,6 +206,7 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
     timeout_ms,
     max_output_bytes,
     min_net_savings_bytes,
+    ...(longRun ? {require_token_gate: true as const} : {}),
     min_net_savings_tokens,
     cold_prefill_amortization_tokens,
     tokenizer_encoding,
@@ -241,6 +249,7 @@ export function planStageThenSwapPrefetch(rawRequest: JsonObject): JsonObject {
     ...(missingFoldMetering ? {fallback_reason: "token_estimation_unavailable"} : {}),
     timeout_ms: config.timeout_ms,
     max_output_bytes: config.max_output_bytes,
+    ...(config.require_token_gate ? {require_token_gate: true} : {}),
     min_net_savings_bytes: config.min_net_savings_bytes,
     min_net_savings_tokens: config.min_net_savings_tokens,
     cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
@@ -560,7 +569,7 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     delivered_tokens: hydrated_tokens,
     rebased_prompt_tokens: hydrated_tokens,
     tokenizer: rawRequest.tokenizer,
-    require_token_gate,
+    require_token_gate: config.require_token_gate || require_token_gate,
   });
 
   let fallback_reason: string | null = null;
@@ -1289,12 +1298,15 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     has_open_obligations: receiptOpenObligations.length > 0,
   });
 
+  const nativeBounds = hostId === "codex-app-server" ? codexRevertBounds(rawAnchor?.native_revert) : null;
   let fallbackReason: string | null = null;
   if (!quiescentBoundary) fallbackReason = "non_quiescent_boundary";
   else if (erasureSafety !== null && !erasureSafety.erasesNativeHistory) {
     fallbackReason = erasureSafety.fallbackReason ?? "native_resume_retains_history";
   }
   else if (anchorValidError !== null || anchor === null) fallbackReason = anchorValidError ?? "missing_anchor";
+  else if (hostId === "codex-app-server" && erasureSafety?.executionMode === "in_session_surface_replace"
+    && !nativeBounds) fallbackReason = "missing_revert_anchor";
   else if (prefixDigestInvalid || prefixDigest === null) fallbackReason = "invalid_prefix_digest";
   else if (anchor.todo_id !== todo_id) fallbackReason = "todo_id_mismatch";
   else if (anchor.turn_instance_id !== turn_instance_id) fallbackReason = "turn_instance_mismatch";
@@ -1338,6 +1350,7 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
         end_step: nowStepIndex,
         start_surface_seq: anchorSurfaceSeq,
         end_surface_seq: nowSurfaceSeq,
+        ...nativeBounds,
       }
     : null;
 
@@ -1429,7 +1442,13 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     amortized_net_savings_tokens: tokenGate.amortized_net_savings_tokens,
     min_net_savings_tokens: tokenGate.min_net_savings_tokens,
     tokenizer: tokenGate.tokenizer,
-    ...(erasureSafety !== null ? {history_erasure_mode: erasureSafety.executionMode} : {}),
+    ...(erasureSafety !== null
+      ? {
+          history_erasure_mode: hostId === "codex-app-server" && fallbackReason !== null
+            ? "retain_native_keep_raw" : erasureSafety.executionMode,
+          host_capabilities: [...erasureSafety.hostCapabilities],
+        }
+      : {}),
   };
 
   if (fallbackReason !== null) {

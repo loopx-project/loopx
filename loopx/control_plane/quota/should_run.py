@@ -34,7 +34,6 @@ from ..quota.decision_summary import (
 from ..quota.goal_boundary import (
     registry_goal_by_id as _registry_goal_by_id,
 )
-from ..quota.projection_repair import build_boundary_projection_repair_hint
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..runtime.time import now_utc_iso
 from ..quota.selected_todo_projection import selected_todo_projection
@@ -79,6 +78,7 @@ from .should_run_prepare import (
 
 QUOTA_PAUSED_MODE = "quota_paused"
 GOAL_STOPPED_MODE = "goal_stopped"
+HOST_TURN_INTERRUPTED_MODE = "host_turn_interrupted"
 
 
 def _tracked_read_callback(
@@ -395,7 +395,7 @@ def _apply_selected_todo_guards(
     that selection while the policy route is recomputed with any resulting repair.
     """
 
-    # Replan owns this Turn without selecting a delivery Todo. Both guard
+    # Only standalone replanning skips selected-Todo guards. Both guard
     # helpers can fall back to a recommendation when given no selection.
     if (
         route.replan_decision_allowed
@@ -420,6 +420,21 @@ def _apply_selected_todo_guards(
         # a repair for a different, unselected Todo.
         return route
     summary = prepared.agent_todo_summary or {}
+    no_executable_work = not selected_todo and not any(
+        summary.get(field) for field in (
+            "first_executable_items", "executable_backlog_items", "monitor_due_items",
+        )
+    )
+    if (
+        summary.get("all_advancement_held") is True and no_executable_work
+        and (route.normal_delivery_allowed or route.recovery_allowed)
+        and not prepared.inbox_priority_due and prepared.receipt_bound_todo_id is None
+    ):
+        # Do not replace the last occupied offer with untargeted Goal work.
+        prepared.normal_delivery_allowed = False
+        prepared.recovery_allowed = False
+        prepared.reason = "All eligible tasks have active execution leases. Recheck after release or expiry."
+        return _resolve_quota_should_run_route(prepared)
     acceptance = summary.get("goal_acceptance_contract")
     if isinstance(acceptance, dict) and configured_checks(acceptance) is not None:
         # The typed owner retains completed/archived work. A failed preflight
@@ -427,11 +442,6 @@ def _apply_selected_todo_guards(
         # preserve its initial planning. A currently accepted result can still
         # suppress redundant empty delivery without declaring the Goal complete.
         has_existing_work_basis = bool(acceptance.get("tasks")) or acceptance.get("status") == "accepted"
-        no_executable_work = not selected_todo and not any(
-            summary.get(field) for field in (
-                "first_executable_items", "executable_backlog_items", "monitor_due_items",
-            )
-        )
         if (
             route.normal_delivery_allowed
             and not route.recovery_allowed
@@ -471,13 +481,27 @@ def _apply_selected_todo_guards(
             route = _resolve_quota_should_run_route(prepared)
     workspace_guard = None
     # A compact legacy projection may legitimately omit every boundary field.
-    # Observe the selected workspace without inventing a write grant.
     goal_boundary = prepared.goal_boundary or {}
     captured_workspace: dict[str, Any] = {}
-    local_workspace = observe_goal_local_workspace(
-        prepared.item, selected_todo, goal_boundary.get("write_scope", []),
-        captured_out=captured_workspace,
-    )
+    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
+    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
+    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
+    if prepared.inbox_priority_due:
+        observe_goal_local_workspace(
+            prepared.item, selected_todo, goal_boundary.get("write_scope", []), captured_out=captured_workspace,
+        )
+    else:
+        workspace_guard = build_agent_workspace_guard(
+            prepared.item,
+            prepared.agent_identity,
+            agent_todo_summary=prepared.agent_todo_summary,
+            selected_todo=selected_todo,
+            current_path=workspace_path,
+            captured_out=captured_workspace,
+            allowed_write_scopes=goal_boundary.get("write_scope", []),
+            project_asset=prepared.project_asset,
+            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
+        )
     if captured_workspace:
         prepared.captured_local_workspace = captured_workspace
     if direct_sources is not None:
@@ -486,33 +510,7 @@ def _apply_selected_todo_guards(
             last_read_at=now_utc_iso(),
             item_count=1 if selected_todo else 0,
         )
-    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
-    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
-    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
-    if not prepared.inbox_priority_due:
-        workspace_guard = build_agent_workspace_guard(
-            prepared.item,
-            prepared.agent_identity,
-            agent_todo_summary=prepared.agent_todo_summary,
-            selected_todo=selected_todo,
-            current_path=workspace_path,
-            local_workspace=local_workspace,
-            project_asset=prepared.project_asset,
-            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
-        )
-    boundary_projection_repair = build_boundary_projection_repair_hint(
-        {**goal_boundary, "write_scope": [
-            *goal_boundary.get("write_scope", []),
-            *local_workspace.get("allowed_write_scopes", []),
-        ]},
-        prepared.agent_todo_summary,
-        candidate_should_run=bool(route.should_run),
-        capability_gate=prepared.capability_gate,
-        selected_todo=selected_todo,
-        raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
-        goal_repo=prepared.item.get("repo") if isinstance(prepared.item, dict) else None,
-    )
-    if not workspace_guard and not boundary_projection_repair:
+    if not workspace_guard:
         return route
 
     prepared.workspace_guard = workspace_guard
@@ -527,15 +525,6 @@ def _apply_selected_todo_guards(
     )
     if isinstance(route.agent_lane_next_action, dict):
         prepared.guarded_agent_lane_next_action = route.agent_lane_next_action
-    if boundary_projection_repair:
-        prepared.boundary_projection_repair = boundary_projection_repair
-        prepared.stall_self_repair = boundary_projection_repair
-        prepared.self_repair_allowed = True
-        prepared.normal_delivery_allowed = False
-        prepared.recovery_allowed = False
-        prepared.reason = str(
-            boundary_projection_repair.get("reason") or prepared.reason
-        )
     return _resolve_quota_should_run_route(prepared)
 
 
@@ -553,14 +542,15 @@ def build_quota_paused_should_run_payload(
     resolved_scheduler_context: SchedulerExecutionContextResolution,
     runtime_root: str | Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
+    host_turn_interrupt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project one canonical hard-pause contract with no lane contradiction.
 
-    Whether the owner stopped the Goal lifecycle or set its compute quota to zero,
-    every automatic authority field resolves to `should_run=false`, all
-    delivery/repair permissions false, `DONT_NOTIFY`, no quota spend, and a
-    scheduler cadence that is never `run_now`. The typed pause cause preserves the
-    distinct resume authority for the host scheduler.
+    Whether the owner stopped the Goal lifecycle, set its compute quota to zero,
+    or pressed Stop in Codex App, every automatic authority field resolves to
+    `should_run=false`, all delivery/repair permissions false, `DONT_NOTIFY`, no
+    quota spend, and a scheduler cadence that is never `run_now`. The typed
+    pause cause preserves the distinct resume authority for the host scheduler.
     """
 
     quota = cast(dict[str, Any], item.get("quota")) if isinstance(item.get("quota"), dict) else {}
@@ -569,13 +559,24 @@ def build_quota_paused_should_run_payload(
         {"quota": quota}
     ) or AutomaticTurnPauseCause.COMPUTE_QUOTA_ZERO
     goal_stopped = pause_cause is AutomaticTurnPauseCause.GOAL_STOPPED
-    recommended_mode = GOAL_STOPPED_MODE if goal_stopped else QUOTA_PAUSED_MODE
-    reason = str(
-        quota.get("reason")
-        or (
-            "goal is stopped by owner; automatic agent turns are paused"
-            if goal_stopped
-            else "compute quota is 0; automatic agent turns are paused"
+    host_interrupted = pause_cause is AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED
+    recommended_mode = (
+        GOAL_STOPPED_MODE
+        if goal_stopped
+        else HOST_TURN_INTERRUPTED_MODE
+        if host_interrupted
+        else QUOTA_PAUSED_MODE
+    )
+    reason = (
+        "previous Codex App turn was interrupted by Stop; pause the recurring heartbeat until explicit user resume"
+        if host_interrupted
+        else str(
+            quota.get("reason")
+            or (
+                "goal is stopped by owner; automatic agent turns are paused"
+                if goal_stopped
+                else "compute quota is 0; automatic agent turns are paused"
+            )
         )
     )
     agent_identity = build_quota_agent_identity(item, agent_id=requested_agent_id)
@@ -587,6 +588,8 @@ def build_quota_paused_should_run_payload(
         "spend_policy": (
             "do not append quota spend while the Goal lifecycle is stopped"
             if goal_stopped
+            else "do not append quota spend after a Codex App Stop interrupt"
+            if host_interrupted
             else "do not append quota spend while compute quota is paused"
         ),
     }
@@ -632,6 +635,8 @@ def build_quota_paused_should_run_payload(
     )
     if goal_ref is not None:
         payload["goal_ref"] = dict(goal_ref)
+    if host_interrupted and isinstance(host_turn_interrupt, Mapping):
+        payload["host_turn_interrupt"] = dict(host_turn_interrupt)
     effective_agent_id = (
         str(agent_identity.get("agent_id") or "").strip()
         if isinstance(agent_identity, Mapping)
@@ -720,6 +725,7 @@ def build_quota_should_run(
     available_capabilities: Any = None,
     include_scheduler_detail: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     codex_app_current_rrule: Any = None,
     codex_app_automation_id: Any = None,
     scheduler_execution_context: (
@@ -728,18 +734,22 @@ def build_quota_should_run(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
+    requires_separate_replan: bool = False,
     retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None = None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None = None,
     receipt_bound_terminal_phase: ReceiptBoundTerminalPhase | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_replan_guard_scoped: bool = False,
+    receipt_event: Mapping[str, Any] | None = None,
     receipt_bound_replan_execution_pending: bool = False,
     receipt_bound_successor_replan: bool = False,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
+    quota_preview: bool = False,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
@@ -747,6 +757,7 @@ def build_quota_should_run(
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None = None,
     app_scheduler_state_observer: Callable[[Mapping[str, Any]], None] | None = None,
     reuse_fresh_canonical_snapshot: bool = False,
+    host_turn_interrupt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     safe_goal_id = str(goal_id or "").strip()
     direct_sources: dict[str, dict[str, Any]] = {}
@@ -765,10 +776,9 @@ def build_quota_should_run(
     )
     if receipt_bound_replay_phase is None:
         receipt_bound_replay_phase = receipt_bound_terminal_phase
-    registry_goal = _registry_goal_by_id(status_payload).get(safe_goal_id) or {}
+    registry_goals = _registry_goal_by_id(status_payload)
     plan, goal_health_ok = _build_quota_plan_for_goal(
-        status_payload,
-        goal_id=safe_goal_id,
+        status_payload, goal_id=safe_goal_id, registry_goals=registry_goals,
     )
     item = next(
         (
@@ -792,12 +802,33 @@ def build_quota_should_run(
         None,
     )
     if item:
-        if _quota_item_is_paused(item):
+        host_interrupted = (
+            not _quota_item_is_paused(item)
+            and isinstance(host_turn_interrupt, Mapping)
+            and host_turn_interrupt.get("status") == "interrupted"
+        )
+        if _quota_item_is_paused(item) or host_interrupted:
+            paused_item = (
+                {
+                    **item,
+                    "quota": {
+                        **(
+                            cast(dict[str, Any], item.get("quota"))
+                            if isinstance(item.get("quota"), dict)
+                            else {}
+                        ),
+                        "state": "paused",
+                        "pause_cause": AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value,
+                    },
+                }
+                if host_interrupted
+                else item
+            )
             payload = build_quota_paused_should_run_payload(
                 status_payload,
                 safe_goal_id=safe_goal_id,
                 requested_agent_id=agent_id,
-                item=item,
+                item=paused_item,
                 plan=plan,
                 goal_health_ok=goal_health_ok,
                 include_scheduler_detail=include_scheduler_detail,
@@ -806,6 +837,7 @@ def build_quota_should_run(
                 resolved_scheduler_context=resolved_scheduler_context,
                 runtime_root=runtime_root,
                 goal_ref=goal_ref,
+                host_turn_interrupt=host_turn_interrupt if host_interrupted else None,
             )
             return _attach_quota_should_run_envelope(
                 payload,
@@ -823,7 +855,7 @@ def build_quota_should_run(
             codex_app_automation_id=codex_app_automation_id,
             resolved_scheduler_context=resolved_scheduler_context,
             operator_inbox_urgency_projector=tracked_operator_inbox_reader,
-            registry_goal=registry_goal,
+            registry_goal=registry_goals.get(safe_goal_id) or {},
             plan=plan,
             goal_health_ok=goal_health_ok,
             item=item,
@@ -856,6 +888,23 @@ def build_quota_should_run(
                 "replan_obligation": prepared.replan_obligation,
                 "acceptance_gaps": prepared.goal_frontier_projection.get("acceptance_gaps"),
             }
+        if prepared.replan_obligation:
+            candidate = prepared.receipt_bound_agent_next_action or prepared.requested_action_candidate or {}
+            details = (receipt_event or {}).get("details") or {}
+            prepared.periodic_replan_work = {
+                "requested": prepared.requested_action_todo_id,
+                "requires_separate_replan": requires_separate_replan,
+                "bound": receipt_bound_todo_id,
+                "phase": receipt_bound_replay_phase,
+                "receipt_action": (receipt_event or {}).get("status"),
+                "receipt_delivery": details.get("delivery_allowed"),
+                "lease_required": details.get("prepared_lease_required"),
+                "claim_epoch": details.get("claim_lease_epoch"),
+                "receipt_replan_obligation_id": details.get("semantic_replan_obligation_id"),
+                "candidate": {key: candidate.get(key) for key in ("todo_id", "task_class", "status")},
+                "lane": (prepared.work_lane_contract or {}).get("lane"),
+                "monitor_only": prepared.agent_monitor_only,
+            }
         route = _resolve_quota_should_run_route(prepared)
         route = _apply_selected_todo_guards(
             prepared,
@@ -870,8 +919,11 @@ def build_quota_should_run(
         payload = _build_quota_should_run_payload(
             prepared,
             route,
+            execution_turn_instance_id=execution_turn_instance_id,
+            quota_preview=quota_preview,
             turn_instance_id=turn_instance_id,
             include_agent_todo_detail=include_agent_todo_detail,
+            automatic_todo_ids=automatic_todo_ids,
             runtime_root=runtime_root,
             workspace_path=workspace_path,
             goal_ref=goal_ref,

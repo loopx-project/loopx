@@ -8,6 +8,7 @@ import {
 import { blockedSuccessorDeadlines, projectTodoResumePlanning } from "../todos/resume_planning.ts";
 import { blockedFrontierIdentity } from "../quota/monitor_poll_codec.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
+import { isCanonicalTodoId } from "../todos/identity.ts";
 import { monitorIsActive } from "../todos/summary_lanes.ts";
 import { authorityUnicodeCompare } from "../coordination/authority_store_codec.ts";
 import { qualifySettlementHistory } from "../quota/settlement_phase.ts";
@@ -42,6 +43,7 @@ const EMPTY_MONITOR: Monitor = Object.freeze({
 });
 interface Run {
   retryFacts: JsonObject;
+  recordedTodo: string | null;
   agent: string | null;
   publicAgent: string | null;
   monitorAgent: string | null;
@@ -90,7 +92,7 @@ type Trigger = { run_count: number; threshold: number; agent_id: string | null }
   | { kind: "typed_progress_repeat"; schema_version: "typed_progress_observation_v0";
       progress_baseline: JsonObject; progress_fingerprint: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
-  | { kind: "periodic_review_due"; section: "run_history"; text: string;
+  | { kind: "periodic_review_due"; section: "run_history"; text: string; single_todo_id?: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
   | { kind: "blocked_successor_no_progress_repeat"; section: "run_history";
       frontier_identity: string; monitor_target_id: string; latest_generated_at: string }
@@ -163,7 +165,10 @@ function decode(value: unknown): Request {
       const rawMonitor = row.monitor;
       const monitorObj = rawMonitor === null || rawMonitor === undefined
         ? null : requireJsonObject(rawMonitor, "monitor");
+      const id = jsonObject(row.settlement_identity);
       return {
+        recordedTodo: row.turn_id && id && id.turn_instance_id === row.turn_id && id.agent_id === row.agent_id
+          && id.todo_id === row.todo_id && typeof id.todo_id === "string" ? id.todo_id : null,
         retryFacts: {todo_id: row.todo_id, blocked_retry: row.blocked_retry,
           delivery_outcome: row.delivery_outcome, progress_observation: row.progress,
           turn_instance_id: row.turn_id},
@@ -264,7 +269,9 @@ function progressTrigger(runs: readonly Run[], request: Request): Trigger | null
     latest_generated_at: first.generatedAt, oldest_counted_generated_at: observed.at(-1)!.generatedAt,
   };
 }
-function periodicTrigger(runs: readonly Run[], request: Request, qualified?: ReadonlySet<string>): Trigger | null {
+function periodicTrigger(
+  runs: readonly Run[], request: Request, qualified?: ReadonlyMap<string, string | null>,
+): Trigger | null {
   const durable: Run[] = [];
   // Monitor liveness and unsuccessful replan records are durable observations,
   // not work for another periodic review. Counting a no-op would let a review
@@ -288,9 +295,20 @@ function periodicTrigger(runs: readonly Run[], request: Request, qualified?: Rea
   if (lane && latestWork?.agent === lane && qualifySettlementHistory(
     [latestWork.retryFacts], request.retryObservedAt,
   ).active_retry_indexes.length) return null;
+  // Only original settlement bindings can establish concentration. A repeated
+  // selection in a preview, a peer's work or a legacy run label cannot.
+  const boundTodo = (row: Run) => qualified
+    ? qualified.get(JSON.stringify([row.agent, row.turn])) : row.recordedTodo;
+  const todo = boundTodo(durable[0]);
+  const concentrated = durable.length > 1 && lane && todo && isCanonicalTodoId(todo)
+    && durable.every(row => row.agent === lane && boundTodo(row) === todo);
+  const review = concentrated
+    ? `. All on ${todo}. Compare its remaining gap with due work. Continue with evidence or close the met Todo.`
+    : "";
   return {
     kind: "periodic_review_due", section: "run_history",
-    text: `latest ${durable.length} ${qualified ? "settled work Turns" : "durable public run records"} since last autonomous replan reached periodic review threshold ${request.periodic}`,
+    text: `latest ${durable.length} ${qualified ? "settled work Turns" : "durable public run records"} since last autonomous replan reached periodic review threshold ${request.periodic}${review}`,
+    ...(concentrated ? {single_todo_id: todo} : {}),
     run_count: durable.length, threshold: request.periodic,
     latest_generated_at: durable[0]!.generatedAt, oldest_counted_generated_at: durable.at(-1)!.generatedAt,
     agent_id: sole(durable.map(run => run.publicAgent)),
@@ -441,7 +459,7 @@ export function periodicCandidateTurns(
 
 export function finishReplanHistory(
   prepared: PreparedReplanHistory,
-  qualified?: ReadonlySet<string>,
+  qualified?: ReadonlyMap<string, string | null>,
 ): JsonObject {
   const trigger = prepared.prePeriodicDone
     ? prepared.prePeriodicTrigger
@@ -449,7 +467,7 @@ export function finishReplanHistory(
   return { schema_version: "replan_history_result_v0", trigger };
 }
 
-export function projectReplanHistory(value: unknown, qualified?: ReadonlySet<string>): JsonObject {
+export function projectReplanHistory(value: unknown, qualified?: ReadonlyMap<string, string | null>): JsonObject {
   // Work-shape decisions do not silently reconfigure the review interval.
   return finishReplanHistory(prepareReplanHistory(value), qualified);
 }

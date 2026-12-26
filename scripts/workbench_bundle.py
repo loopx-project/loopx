@@ -4,8 +4,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
-from itertools import islice
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -13,96 +12,19 @@ import platform
 import shutil
 import stat
 import subprocess
+import sys
 
-RECEIPT = ".loopx-workbench-build.json"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from loopx.cli_commands.workbench_build import RECEIPT, digest, output_digest, outputs, shared_source_digest
+
 # The browser runs bundled assets. Only the daemon and its shipped extensions load npm
 # packages at run time; npm resolves their complete production dependency graph.
 RUNTIME_WORKSPACES = ["packages/daemon", "packages/ext-*", "packages/extension-api"]
+# The daemon loads individual OAR runtimes. Its Pi adapter runs a user-installed
+# CLI, and it has no Bottega adapter. Keep platform binaries for other adapters.
+UNUSED_OAR_OPTIONALS = ("@botiverse/bottega", "@earendil-works/pi-ai", "@earendil-works/pi-coding-agent")
 REQUIRED = ("node_modules", "packages/daemon/dist/index.js", "packages/daemon/dist/daemon-main.js",
             "packages/daemon/dist/workbench-lifecycle.js", "packages/web/dist/index.html")
-
-
-def outputs(app: Path) -> list[Path]:
-    # npm may also install a workspace-local dependency when versions differ.
-    packages = app / "packages"
-    if packages.is_symlink():
-        raise ValueError("Workbench packages directory must be local")
-    roots = [app]
-    for package in sorted(packages.iterdir()):
-        if package.is_symlink():
-            raise ValueError("Workbench workspace directory must be local")
-        if package.is_dir():
-            roots.append(package)
-    candidates = (directory / name for directory in roots for name in ("node_modules", "dist"))
-    return [path for path in candidates if path.is_symlink() or path.exists()]
-
-
-def file_digest(path: Path) -> bytes:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").digest()
-
-
-def digest(root: Path, paths: list[Path], *, source: bool = False, parallel_files: bool = False) -> str:
-    def visit(path: Path) -> Iterator[tuple[bytes, Path | None]]:
-        relative = path.relative_to(root)
-        mode = path.lstat().st_mode
-        metadata = os.fsencode(relative) + b"\0" + str(mode).encode() + b"\0"
-        if stat.S_ISLNK(mode):
-            target = path.readlink()
-            if target.is_absolute() or not path.resolve().is_relative_to(root):
-                raise ValueError(f"Workbench link leaves staged application: {relative}")
-            yield metadata + os.fsencode(target) + b"\0", None
-        elif stat.S_ISDIR(mode):
-            yield metadata, None
-            for child in sorted(path.iterdir()):
-                if source and child.name in {"node_modules", "dist", RECEIPT}:
-                    continue
-                yield from visit(child)
-        elif stat.S_ISREG(mode):
-            yield metadata, path
-        else:
-            raise ValueError(f"Unexpected Workbench file type: {relative}")
-
-    result = hashlib.sha256()
-    entries = (entry for path in paths for entry in visit(path))
-    if parallel_files:
-        # Overlap file opens on macOS while keeping the digest in traversal order.
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            while batch := list(islice(entries, 64)):
-                contents = pool.map(file_digest, (path for _, path in batch if path is not None))
-                for metadata, path in batch:
-                    result.update(metadata)
-                    if path is not None:
-                        result.update(next(contents))
-    else:
-        for metadata, path in entries:
-            result.update(metadata)
-            if path is not None:
-                result.update(file_digest(path))
-    return result.hexdigest()
-
-
-def output_digest(app: Path) -> str:
-    return digest(app, outputs(app), parallel_files=platform.system() == "Darwin")
-
-
-def shared_source_digest(app: Path, manifest_app: Path) -> str:
-    repo = app.parent.parent
-    manifest = manifest_app / "node_modules/.loopx-web-inputs.json"
-    if manifest.resolve() != manifest or not manifest.is_file():
-        raise ValueError("Missing or invalid Workbench build input manifest")
-    names = json.loads(manifest.read_text())
-    if not isinstance(names, list):
-        raise ValueError("Invalid Workbench build inputs")
-    paths = []
-    for name in names:
-        if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
-            raise ValueError("Invalid shared Workbench source path")
-        path = repo / name
-        if path.resolve() != path or not path.is_file():
-            raise ValueError("Shared Workbench input must be a regular repository file")
-        paths.append(path)
-    return digest(repo, paths)
 
 
 def copy_regular(src: str, dst: str) -> str:
@@ -182,6 +104,28 @@ def reuse(app: Path, previous: Path, inputs: dict) -> bool:
     return True
 
 
+@contextmanager
+def release_dependencies(app: Path) -> Iterator[None]:
+    # npm gives shrinkwrap precedence. Drop only these optional edges and let
+    # npm retain anything reachable through another workspace or dependency.
+    lock = json.loads((app / "package-lock.json").read_bytes())
+    oar = lock.get("packages", {}).get("node_modules/@botiverse/oar", {})
+    optional = oar.get("optionalDependencies", {})
+    if not any(name in optional for name in UNUSED_OAR_OPTIONALS):
+        yield
+        return
+    for name in UNUSED_OAR_OPTIONALS:
+        optional.pop(name, None)
+    temporary = app / "npm-shrinkwrap.json"
+    stream = temporary.open("x", encoding="utf-8")
+    try:
+        with stream:
+            json.dump(lock, stream)
+        yield
+    finally:
+        temporary.unlink()
+
+
 def prune_build_dependencies(app: Path) -> None:
     # Use npm's workspace resolver on the already installed tree, including native modules.
     # This is private staging. Keep the source manifest for future builds and diagnostics.
@@ -209,8 +153,9 @@ def prepare(app: Path, previous: Path | None) -> None:
         raise ValueError("Expected a clean Workbench staging directory")
     (app / RECEIPT).unlink(missing_ok=True)  # Do not follow a receipt copied from the checkout.
     inputs = {
-        "source": digest(app, [app], source=True),
+        "source": digest(app, [app], source=True, parallel_files=platform.system() == "Darwin"),
         "runtime_workspaces": RUNTIME_WORKSPACES,
+        "unused_oar_optionals": list(UNUSED_OAR_OPTIONALS),
         "node": subprocess.check_output(
             ["node", "-p", "JSON.stringify([process.version,process.platform,process.arch])"], text=True,
         ).strip(),
@@ -221,10 +166,11 @@ def prepare(app: Path, previous: Path | None) -> None:
     if previous and reuse(app, previous, inputs):
         print("Workbench runtime reused and verified")
         return
-    subprocess.run(["npm", "ci", "--include=dev", "--prefer-offline", "--no-audit", "--no-fund"], cwd=app, check=True)
-    subprocess.run(["npm", "run", "build"], cwd=app, check=True,
-                   env={**os.environ, "LOOPX_WORKBENCH_RELEASE_BUILD": "1"})
-    prune_build_dependencies(app)
+    with release_dependencies(app):
+        subprocess.run(["npm", "ci", "--include=dev", "--prefer-offline", "--no-audit", "--no-fund"], cwd=app, check=True)
+        subprocess.run(["npm", "run", "build"], cwd=app, check=True,
+                       env={**os.environ, "LOOPX_WORKBENCH_RELEASE_BUILD": "1"})
+        prune_build_dependencies(app)
     if not all((app / name).exists() for name in REQUIRED):
         raise ValueError("Incomplete Workbench runtime after build")
     receipt = {

@@ -26,7 +26,7 @@ from loopx.capabilities.steward_executor import (
     steward_executor_endpoints,
 )
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION,
     MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
     manager_channel_binding,
@@ -329,9 +329,9 @@ def test_manager_context_migration_keeps_all_stored_visible_history(
 ):
     profile = "trusted_owner"
     from loopx.chat import manager_context as chat_manager_context
-    from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
     from loopx.capabilities.machine_configuration.store import configure_machine_configuration
 
@@ -456,7 +456,7 @@ def test_readiness_budget_includes_process_listing_but_execution_discovery_stays
 
 
 def test_cancel_failure_cannot_replace_the_original_provider_error(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     adapter = adapter_for(tmp_path)
     language_server.update(send_failure=True, cancel_failure=True)
@@ -662,9 +662,9 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
         ANTIGRAVITY_MODEL_OPTIONS,
         ANTIGRAVITY_MODEL_PLACEHOLDERS,
     )
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.store import ChatSessionStore
 
     assert [item["id"] for item in ANTIGRAVITY_MODEL_OPTIONS][:3] == [
         "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
@@ -733,7 +733,7 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
 
 
 def test_pending_native_approval_is_actionable_and_not_auto_accepted(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     language_server["mode"] = "waiting"
     with pytest.raises(CodexChatAgentError) as error:
         adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("requires native approval")
@@ -744,7 +744,7 @@ def test_pending_native_approval_is_actionable_and_not_auto_accepted(tmp_path, l
 
 
 def test_failed_send_keeps_priming_for_the_next_turn(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     adapter = adapter_for(tmp_path)
     language_server["send_failure"] = True
     with pytest.raises(CodexChatAgentError):
@@ -757,7 +757,7 @@ def test_failed_send_keeps_priming_for_the_next_turn(tmp_path, language_server):
 
 def test_deadline_expiry_after_partial_text_fails_closed(tmp_path, language_server, monkeypatch):
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     language_server["mode"] = "running"
     adapter = adapter_for(tmp_path, hard_timeout_sec=300.0)
     ticks = iter([0.0, 0.0, 301.0])
@@ -769,7 +769,7 @@ def test_deadline_expiry_after_partial_text_fails_closed(tmp_path, language_serv
 
 
 def test_busy_native_conversation_is_not_sent_to_or_cancelled(tmp_path, language_server):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     language_server.update(mode="running", active=True)
     adapter = adapter_for(tmp_path, resume_thread_id="synthetic-cascade")
     with pytest.raises(CodexChatAgentError) as error:
@@ -820,8 +820,8 @@ def _native_clock(monkeypatch, language_server, frames):
 
 
 def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes(tmp_path, language_server, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     frames = _native_frames()
     _native_clock(monkeypatch, language_server, [frames[1], frames[3], frames[4]])
     store = ChatSessionStore(tmp_path / "runtime" / "chat")
@@ -846,8 +846,8 @@ def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes
 def test_transient_idle_does_not_finish_or_cancel_the_original_turn(
     tmp_path, language_server, monkeypatch,
 ):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
     command = {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING",
@@ -898,7 +898,7 @@ def test_transient_idle_does_not_finish_or_cancel_the_original_turn(
 
 
 def test_transient_idle_cannot_reset_the_no_progress_deadline(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
     for pending in ("command", "unconfirmed-answer"):
@@ -923,8 +923,8 @@ def test_transient_idle_cannot_reset_the_no_progress_deadline(tmp_path, language
 
 
 def test_settled_native_cancellation_releases_core_without_replaying(tmp_path, language_server, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     steps = [{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
              {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_CANCELED"}]
@@ -968,7 +968,7 @@ def test_cancelled_tail_with_running_native_work_remains_transient(tmp_path, lan
 
 
 def test_another_native_input_is_neither_adopted_nor_cancelled(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     frame = _native_frames()[-1]
     frame["at"] = 1.0
     frame["steps"].insert(1, {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
@@ -1081,7 +1081,7 @@ def test_native_retry_errors_do_not_cancel_native_backoff(tmp_path, language_ser
 
 
 def test_native_terminal_error_preserves_structured_cause(tmp_path, language_server, monkeypatch):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     frame = _native_frames()[-1]
     detail = {"shortError": "stream reading error: unexpected EOF", "userErrorMessage": "Network interrupted", "errorCode": 2}
     frame["steps"][-1] = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
@@ -1344,7 +1344,7 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
     """LS honors stepOffset while ignoring startIndex and capping each page."""
     import hashlib
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     prior_steps: list[dict[str, Any]] = []
     for idx in range(6):
@@ -1651,7 +1651,7 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
 def test_pre_error_orphaned_pending_steps_do_not_reject_recovered_final_answer(
     tmp_path, language_server, monkeypatch
 ) -> None:
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     for variant, should_succeed in (
         ("pre_error_pending", True),
@@ -1884,7 +1884,7 @@ def test_unbounded_idle_still_bounds_stuck_idle_cascade_and_dead_ls_transport(
     tmp_path, language_server, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     # Subcase A: CASCADE_RUN_STATUS_IDLE without planner answer stalls and stops after idle_grace (300s).
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
@@ -1979,9 +1979,167 @@ def test_daemon_discovery_connects_standalone_hub_without_ps_token_and_rejects_u
     assert provider.discover_antigravity_language_server(env={"HOME": str(home_dir)}) is None
 
 
+def test_discover_falls_back_from_stale_ls_address_but_keeps_explicit_ls_url_fail_closed(
+    tmp_path, monkeypatch, language_server
+) -> None:
+    """Stale inherited ANTIGRAVITY_LS_ADDRESS falls back to live discovery; ANTIGRAVITY_LS_URL fails closed."""
+    import socket
+    from urllib.parse import urlsplit
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.capabilities.native_chat import antigravity_discovery as discovery
+    from loopx.chat.agent import CodexChatAgentError
+
+    live_port = urlsplit(language_server["url"]).port
+    assert live_port is not None
+
+    # Reserve an ephemeral closed loopback port to simulate a dead prior LS instance.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        dead_port = probe_sock.getsockname()[1]
+
+    home_dir = tmp_path / "home"
+    daemon_dir = home_dir / ".gemini" / "antigravity" / "daemon"
+    daemon_dir.mkdir(parents=True)
+    (daemon_dir / f"hub_{live_port}.json").write_text(
+        json.dumps({"pid": 81415, "httpPort": live_port, "csrfToken": "synthetic-csrf-token"}),
+        encoding="utf-8",
+    )
+
+    ps_calls: list[list[str]] = []
+    ps_stdout = (
+        "81415 /Applications/Antigravity.app/Contents/Resources/bin/language_server "
+        "--standalone --override_ide_name antigravity --app_data_dir antigravity\n"
+    )
+
+    def fake_check_output(command, **kwargs):
+        ps_calls.append(list(command))
+        if command[0] == "ps":
+            return ps_stdout
+        raise AssertionError(f"unexpected subprocess {command}")
+
+    monkeypatch.setattr(provider.subprocess, "check_output", fake_check_output)
+
+    # 1. Live ANTIGRAVITY_LS_ADDRESS + CSRF token still resolves immediately without spawning ps.
+    live_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{live_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "synthetic-csrf-token",
+    }
+    discovered_live = provider.discover_antigravity_language_server(env=live_env)
+    assert discovered_live == {
+        "url": f"http://127.0.0.1:{live_port}",
+        "csrf_token": "synthetic-csrf-token",
+        "pid": None,
+        "source": "environment",
+    }
+    assert ps_calls == []
+
+    # 2. Dead inherited ANTIGRAVITY_LS_ADDRESS falls back to daemon_discovery for the restarted LS.
+    stale_dead_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{dead_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "stale-csrf-token",
+    }
+    discovered_from_dead = provider.discover_antigravity_language_server(env=stale_dead_env)
+    assert discovered_from_dead == {
+        "url": language_server["url"],
+        "csrf_token": "synthetic-csrf-token",
+        "pid": 81415,
+        "source": "daemon_discovery",
+    }
+    assert len(ps_calls) == 1
+
+    # 3. Rotated CSRF token on a live loopback port (HTTP 403) also falls back cleanly.
+    ps_calls.clear()
+    rotated_token_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{live_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "rotated-old-token",
+    }
+
+    def rpc_rejecting_old_token(url, csrf_token, method, payload, *, timeout=15.0):
+        if csrf_token == "rotated-old-token":
+            raise CodexChatAgentError(
+                f"Antigravity LanguageServerService/{method} failed with HTTP 403",
+                gate=None,
+                error_code="antigravity_rpc_error",
+            )
+        return provider._rpc_post(url, csrf_token, method, payload, timeout=timeout)
+
+    discovered_from_rotated = discovery.discover_antigravity_language_server(
+        env=rotated_token_env,
+        rpc_post_fn=rpc_rejecting_old_token,
+        run_command_fn=lambda cmd, **_kw: fake_check_output(cmd),
+    )
+    assert discovered_from_rotated == {
+        "url": language_server["url"],
+        "csrf_token": "synthetic-csrf-token",
+        "pid": 81415,
+        "source": "daemon_discovery",
+    }
+    assert len(ps_calls) == 1
+
+    # 4. Readiness probe and endpoint refresh both recover from stale ANTIGRAVITY_LS_ADDRESS.
+    ps_calls.clear()
+    available, cmd_display, _detail = provider.probe_antigravity_endpoint(env=stale_dead_env)
+    assert available is True
+    assert cmd_display == "antigravity-ls"
+
+    current = [f"http://127.0.0.1:{dead_port}", "stale-csrf-token"]
+    refreshed = discovery.refresh_endpoint_binding(
+        current_fn=lambda: (current[0], current[1]),
+        apply_fn=lambda u, t: (current.__setitem__(0, u), current.__setitem__(1, t), True)[2],
+        failed_url=current[0],
+        failed_token=current[1],
+        env=stale_dead_env,
+        discover_fn=provider.discover_antigravity_language_server,
+    )
+    assert refreshed is True
+    assert current == [language_server["url"], "synthetic-csrf-token"]
+
+    # 5. Explicit ANTIGRAVITY_LS_URL pin must still fail closed and never invoke ps/daemon fallback.
+    ps_calls.clear()
+    pinned_dead_env = {
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_URL": f"http://127.0.0.1:{dead_port}",
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{live_port}",
+        "ANTIGRAVITY_CSRF_TOKEN": "synthetic-csrf-token",
+    }
+    assert provider.discover_antigravity_language_server(env=pinned_dead_env) is None
+    assert ps_calls == []
+
+    # 6. Non-loopback ANTIGRAVITY_LS_ADDRESS and token-only env both fail closed.
+    assert provider.discover_antigravity_language_server(env={
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_LS_ADDRESS": "https://example.com:443",
+        "ANTIGRAVITY_CSRF_TOKEN": "stale-csrf-token",
+    }) is None
+    assert provider.discover_antigravity_language_server(env={
+        "HOME": str(home_dir),
+        "ANTIGRAVITY_CSRF_TOKEN": "stale-csrf-token",
+    }) is None
+    assert ps_calls == []
+
+    # 7. Exhausted deadline during stale ANTIGRAVITY_LS_ADDRESS probe stops before ps.
+    clock = [10.0]
+
+    def slow_fail_rpc(*_args, **_kwargs):
+        clock[0] += 3.0
+        raise CodexChatAgentError("timeout", gate=None, error_code="antigravity_transport_error")
+
+    assert discovery.discover_antigravity_language_server(
+        env=stale_dead_env,
+        deadline=12.0,
+        rpc_post_fn=slow_fail_rpc,
+        run_command_fn=lambda cmd, **_kw: fake_check_output(cmd),
+        monotonic_fn=lambda: clock[0],
+    ) is None
+    assert ps_calls == []
+
+
 def test_probe_cascade_idle_uses_summary_and_falls_back_on_rpc_error(monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     seen_methods: list[tuple[str, float]] = []
     mode = {"behavior": "summary_idle"}
@@ -2015,7 +2173,7 @@ def test_probe_cascade_idle_uses_summary_and_falls_back_on_rpc_error(monkeypatch
 
 def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out(tmp_path, monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", "http://127.0.0.1:55999")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
@@ -2349,7 +2507,7 @@ def test_non_transient_and_quota_step_errors_never_auto_continue(
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
     from loopx.capabilities.native_chat.antigravity_observations import _is_transient_network_step_error
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
     non_transient_payloads = [
@@ -2473,7 +2631,7 @@ def test_exhausting_transient_step_retries_and_concurrent_cascade_modification_r
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
     state: dict[str, Any] = {"steps": [], "sends": [], "concurrent_bump_on_recheck": False, "traj_reads": 0}
@@ -2570,7 +2728,7 @@ def test_foreign_or_unpreceded_second_user_input_still_raises_upstream_transport
     tmp_path, language_server, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     for second_input in ("foreign", "unpreceded_continue_prompt"):
         language_server.update(active=False, calls=[])
@@ -2930,7 +3088,7 @@ def test_exhausted_transient_retries_ending_with_system_message_fail_fast_and_re
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_cascade as cascade_mod
     from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
     state: dict[str, Any] = {"steps": [], "sends": [], "polls": 0}
@@ -3037,7 +3195,7 @@ def test_continuation_boundary_system_step_validation_stays_fail_closed(
         _split_turn_segments,
         _turn_steps_allow_completion,
     )
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     # 1. Foreign executionId on boundary SYSTEM_MESSAGE fails completion check.
     foreign_exec_steps = [
@@ -3513,7 +3671,7 @@ def test_poll_rediscovery_past_hard_deadline_skips_ordinary_reads_and_cancels(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     model_cfg = {
         "clientModelConfigs": [
@@ -3701,7 +3859,7 @@ def test_poll_empty_rediscovery_respects_hard_deadline_vs_in_budget_rpc_error(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     real_monotonic = provider.time.monotonic
     clock_offset = {"sec": 0.0}
@@ -3772,7 +3930,7 @@ def test_poll_refreshed_endpoint_failure_respects_hard_deadline_vs_in_budget(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     real_monotonic = provider.time.monotonic
     clock_offset = {"sec": 0.0}
@@ -3873,7 +4031,7 @@ def test_start_resume_rediscovers_once_when_endpoint_rotates_before_first_read(
     tmp_path, monkeypatch
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     for s2_has_session in (True, False):
         def s1_handler(
@@ -4464,7 +4622,7 @@ def test_transient_continuation_progress_resets_consecutive_limit_and_enforces_t
         ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,
         ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
     )
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     assert ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES == 6
     monkeypatch.setattr(cascade_mod, "ANTIGRAVITY_TRANSIENT_STEP_RETRY_DELAY_SEC", 0.0)
@@ -4558,7 +4716,7 @@ def test_transient_continuation_progress_resets_consecutive_limit_and_enforces_t
 def test_probe_cascade_running_distinguishes_running_idle_missing_and_fallback(monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_discovery as disc
     from loopx.capabilities.native_chat.antigravity_adapter import probe_cascade_running
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     assert probe_cascade_running("") is False
     assert disc.probe_cascade_running("cid-1", discover_fn=lambda **_kw: None) is False
@@ -4637,7 +4795,7 @@ def test_same_execution_steering_input_completes_on_trusted_owner_and_fails_clos
 ) -> None:
     import hashlib
     from loopx.capabilities.native_chat import antigravity_adapter as native
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     exec_id = "exec-steered-1"
     target_uri = (tmp_path / "verify_tree.ts").as_uri()
@@ -4871,3 +5029,298 @@ def test_same_execution_steering_input_completes_on_trusted_owner_and_fails_clos
     assert interrupted is not None
     assert interrupted["visible_results"] == [{"file_uri": target_uri, "content": "export interface VerifyTree {}"}]
     assert interrupted["end_step_index"] == 4
+
+
+def test_antigravity_default_model_falls_back_to_offered_account_model(tmp_path, language_server):
+    from loopx.capabilities.native_chat.model_settings import native_adapter_configuration
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, manager_model_config
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+
+    # Account offers only Carbon (no Argon): default & Steward vendor_default fall back dynamically.
+    language_server["model_configs"] = [
+        {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+    ]
+    chat_adapter = adapter_for(tmp_path, executor_model=None)
+    assert chat_adapter.current_model_id == "gemini-4-carbon-high"
+    assert chat_adapter.reasoning_effort == "high"
+    chat_adapter.close_session()
+
+    steward_adapter = adapter_for(
+        tmp_path,
+        executor_model={
+            "model": ANTIGRAVITY_DEFAULT_MODEL,
+            "reasoning_effort": "high",
+            "model_source": MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
+        },
+    )
+    assert steward_adapter.current_model_id == "gemini-4-carbon-high"
+    steward_adapter.close_session()
+
+    # Account offers only Neon XHigh (placeholder-only row): falls back to Neon XHigh cleanly.
+    language_server["model_configs"] = [
+        {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}},
+    ]
+    neon_adapter = adapter_for(
+        tmp_path,
+        executor_model={
+            "model": ANTIGRAVITY_DEFAULT_MODEL,
+            "reasoning_effort": "high",
+            "model_source": MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
+        },
+    )
+    assert neon_adapter.current_model_id == "gemini-4-neon-xhigh"
+    assert neon_adapter.reasoning_effort == "xhigh"
+    neon_adapter.close_session()
+
+    # Explicit model pin still fails closed when not offered by the local account.
+    with pytest.raises(CodexChatAgentError) as exc:
+        adapter_for(tmp_path, executor_model={"model": ANTIGRAVITY_DEFAULT_MODEL, "reasoning_effort": "high"})
+    assert exc.value.error_code == "unsupported_configuration"
+
+    # native_adapter_configuration tags Steward vendor_default, but clears it on explicit agent_config override.
+    store = ChatSessionStore(tmp_path / "runtime")
+    controller = ChatRuntimeController(store=store, codex_bin="unused")
+    try:
+        _, _, default_cfg = native_adapter_configuration(
+            controller,
+            agent_id="antigravity",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="Steward",
+            manager_runtime=None,
+            executor_model=None,
+            agent_config={"preferred_model": "gemini-4-carbon-high"},
+            execution_mode=False,
+        )
+        assert default_cfg["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+        assert default_cfg["preferred_model"] == "gemini-4-carbon-high"
+
+        _, _, explicit_cfg = native_adapter_configuration(
+            controller,
+            agent_id="antigravity",
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            objective="Steward",
+            manager_runtime=None,
+            executor_model=None,
+            agent_config={"model": ANTIGRAVITY_DEFAULT_MODEL, "preferred_model": "gemini-4-carbon-high"},
+            execution_mode=False,
+        )
+        assert "model_source" not in explicit_cfg
+        assert "preferred_model" not in explicit_cfg
+    finally:
+        controller.close()
+
+    # manager_model_config preserves xhigh tier for Neon/Hydrogen models.
+    neon_cfg = manager_model_config(
+        {"LOOPX_MANAGER_MODEL": "gemini-4-neon-xhigh"},
+        endpoint="antigravity",
+    )
+    assert neon_cfg == {"model": "gemini-4-neon-xhigh", "reasoning_effort": "xhigh"}
+
+
+@pytest.fixture
+def fallback_controller(tmp_path, monkeypatch):
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text("{}", encoding="utf-8")
+    controller = ChatRuntimeController(
+        store=store,
+        codex_bin="unused",
+        registry_path=registry_path,
+        manager_scope_resolver=lambda _session: [],
+    )
+    monkeypatch.setattr(
+        controller,
+        "capabilities",
+        lambda: [
+            {
+                "agent_id": "antigravity",
+                "available": True,
+                "adapter_kind": "antigravity_ls",
+                "trust_scope": "read_only",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        "loopx.chat.manager_context.manager_authorization_scope_id_for_registry",
+        lambda *_args, **_kwargs: "scope-ok",
+    )
+
+    try:
+        yield controller
+    finally:
+        controller.close()
+
+
+def test_open_manager_session_and_resume_preflight_fallback_on_carbon_only_account(
+    tmp_path, language_server, monkeypatch, fallback_controller
+) -> None:
+    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+    from loopx.capabilities.steward_executor import allocation as alloc
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, open_manager_session
+
+    argon_row = {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}}
+    carbon_row = {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}}
+    neon_xhigh_row = {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}}
+
+    # Account offers only Carbon High (no Argon).
+    language_server["model_configs"] = [carbon_row]
+
+    controller = fallback_controller
+    store = controller.store
+    # 1. Ordinary Steward open path with Antigravity (no explicit model pin) falls back to Carbon High.
+    session, _ = open_manager_session(
+        controller=controller,
+        goal_id=MANAGER_AGENT_GOAL_ID,
+        work_dir=tmp_path,
+        executor_endpoint_id="antigravity",
+        provider="fixture",
+        audience="owner",
+    )
+    assert session["agent_model_id"] == "gemini-4-carbon-high"
+    assert session["agent_reasoning_effort"] == "high"
+    assert session["requested_agent_model_id"] is None
+    allocation = session["manager_executor_allocation"]
+    assert allocation["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+    assert alloc.manager_executor_model(allocation)["model_source"] == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+
+    monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace())
+    external = ChatExternalConversations(controller)
+
+    # 2. Persisted unpinned session prefers its observed Carbon High while Carbon is still offered,
+    #    even if Argon/Neon are also offered by the account.
+    language_server["model_configs"] = [argon_row, carbon_row, neon_xhigh_row]
+    controller.adapters.clear()
+    persisted = store.load_session(session["session_id"])
+    assert persisted is not None and persisted["agent_model_id"] == "gemini-4-carbon-high"
+    assert external._preparation_scope_available(persisted, runtime_preparation=True) is True
+    same_model_adapter = controller._ensure_adapter(
+        persisted, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    )
+    assert same_model_adapter.current_model_id == "gemini-4-carbon-high"
+
+    # 3. Persisted unpinned session (Carbon -> Neon only) passes both resume preflight and actual
+    #    _ensure_adapter restoration, falling back to Neon without turning the observed model into a pin.
+    language_server["model_configs"] = [neon_xhigh_row]
+    controller.adapters.clear()
+    persisted = store.load_session(session["session_id"])
+    assert persisted is not None and persisted["agent_model_id"] == "gemini-4-carbon-high"
+    assert external._preparation_scope_available(persisted, runtime_preparation=True) is True
+    fallback_adapter = controller._ensure_adapter(
+        persisted, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    )
+    assert fallback_adapter.current_model_id == "gemini-4-neon-xhigh"
+    assert fallback_adapter.reasoning_effort == "xhigh"
+    updated = store.load_session(session["session_id"])
+    assert updated is not None
+    assert updated["agent_model_id"] == "gemini-4-neon-xhigh"
+    assert updated["agent_reasoning_effort"] == "xhigh"
+    assert updated["requested_agent_model_id"] is None
+
+    # Once moved to Neon XHigh, re-opening when Carbon also returns preserves Neon XHigh affinity
+    # without colliding with Argon's default "high" reasoning_effort on the allocation.
+    language_server["model_configs"] = [carbon_row, neon_xhigh_row]
+    controller.adapters.clear()
+    retained_neon_adapter = controller._ensure_adapter(
+        updated, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    )
+    assert retained_neon_adapter.current_model_id == "gemini-4-neon-xhigh"
+
+    # 4. Persisted session with an explicit Carbon pin fails closed in both preflight and _ensure_adapter
+    #    once the account stops offering Carbon and offers only Neon.
+    language_server["model_configs"] = [carbon_row]
+    pinned_session, _ = open_manager_session(
+        controller=controller,
+        goal_id=MANAGER_AGENT_GOAL_ID,
+        work_dir=tmp_path,
+        executor_endpoint_id="antigravity",
+        mode="new",
+        agent_model_id="gemini-4-carbon-high",
+        provider="fixture",
+        audience="owner",
+    )
+    assert pinned_session["agent_model_id"] == "gemini-4-carbon-high"
+    assert pinned_session["requested_agent_model_id"] == "gemini-4-carbon-high"
+
+    language_server["model_configs"] = [neon_xhigh_row]
+    controller.adapters.clear()
+    persisted_pinned = store.load_session(pinned_session["session_id"])
+    assert persisted_pinned is not None
+    assert external._preparation_scope_available(persisted_pinned, runtime_preparation=True) is False
+    with pytest.raises(CodexChatAgentError) as resume_exc:
+        controller._ensure_adapter(
+            persisted_pinned, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+        )
+    assert resume_exc.value.error_code == "resume_failed"
+    assert isinstance(resume_exc.value.__cause__, CodexChatAgentError)
+    assert resume_exc.value.__cause__.error_code == "unsupported_configuration"
+
+    # 5. Ordinary Steward open path with explicit Argon pin still fails closed on a Carbon-only account.
+    language_server["model_configs"] = [carbon_row]
+    with pytest.raises(CodexChatAgentError) as exc:
+        open_manager_session(
+            controller=controller,
+            goal_id=MANAGER_AGENT_GOAL_ID,
+            work_dir=tmp_path,
+            executor_endpoint_id="antigravity",
+            mode="new",
+            agent_model_id=ANTIGRAVITY_DEFAULT_MODEL,
+            provider="fixture",
+            audience="owner",
+        )
+    assert exc.value.error_code == "unsupported_configuration"
+
+
+@pytest.mark.parametrize("effort,matching,other", [
+    ("high", "gemini-4-carbon-high", "gemini-4-neon-xhigh"),
+    ("xhigh", "gemini-4-neon-xhigh", "gemini-4-argon-high"),
+])
+def test_steward_effort_without_model_limits_open_and_resume(
+    tmp_path, language_server, monkeypatch, fallback_controller, effort, matching, other
+):
+    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, open_manager_session
+
+    controller = fallback_controller
+    defaults = {"status": "ready", "executor_endpoint": "antigravity", "executor_reasoning_effort": effort}
+    monkeypatch.setattr(controller, "steward_executor_defaults", lambda: defaults)
+    monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace())
+    external = ChatExternalConversations(controller)
+
+    def open_new():
+        return open_manager_session(
+            controller=controller, goal_id=MANAGER_AGENT_GOAL_ID, work_dir=tmp_path,
+            executor_endpoint_id="antigravity", provider="fixture", audience="owner", mode="new",
+        )[0]
+
+    language_server["model_configs"] = [{"modelId": other}]
+    with pytest.raises(CodexChatAgentError) as rejected:
+        open_new()
+    assert rejected.value.error_code == "unsupported_configuration"
+
+    language_server["model_configs"].append({"modelId": matching})
+    session = open_new()
+    assert session["manager_executor_allocation"]["configured_reasoning_effort"] == effort
+    assert session["agent_model_id"] == matching
+    assert session["agent_reasoning_effort"] == effort
+    controller.adapters.clear()
+    saved = controller.store.load_session(session["session_id"])
+    assert external._preparation_scope_available(saved, runtime_preparation=True)
+    assert controller._ensure_adapter(
+        saved, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE
+    ).current_model_id == matching
+
+    language_server["model_configs"] = [{"modelId": other}]
+    controller.adapters.clear()
+    saved = controller.store.load_session(session["session_id"])
+    assert not external._preparation_scope_available(saved, runtime_preparation=True)
+    with pytest.raises(CodexChatAgentError) as resumed:
+        controller._ensure_adapter(saved, work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE)
+    assert resumed.value.error_code == "resume_failed"
+    assert resumed.value.__cause__.error_code == "unsupported_configuration"

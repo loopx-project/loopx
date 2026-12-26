@@ -1,19 +1,14 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
-import { formatDateTime, t } from '../i18n';
+import { planTaskSummary } from './LoopInlineTaskCards';
+import { useEffect, useRef, useState } from 'react';
+import { t } from '../i18n';
 import { normalizeUserQuestions } from '../user-questions';
 import {
   ApiError,
   type AgentLogin,
   type Api,
   type StewardEscalationReason,
-  type StewardGovernanceTier,
   type StewardInlineCard,
-  type StewardLedgerItem,
-  type StewardLedgerSnapshot,
   type StewardOwnerStep,
-  type StewardSupervisionAction,
-  type StewardSurfaceSnapshot,
-  type StewardTaskReviewResult,
 } from '../api';
 import {
   ActionError,
@@ -29,29 +24,15 @@ import {
   type CoreActionProposal,
 } from '../loopx/actions';
 import type { ManagerMessage } from '../loopx/manager';
-import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
 import {
   cleanCardDisplayText,
-  cleanReviewingSummary,
   formatQuestionPreview,
   formatScopeFolderTail,
   redactRawPathsInText,
 } from '../loopx/supervision';
-import {
-  formatFreeTextQuestionTitle,
-  formatSupervisionActionsLocalized,
-  type StewardBoardLaneId,
-  type StewardQuietPill,
-} from '../loopx/steward-board';
+import { formatFreeTextQuestionTitle } from '../loopx/steward-board';
 import { AgentLoginPanel } from './AgentLoginPanel';
-import { IconChevronRight, IconClose } from './icons';
-
-export interface StewardWaitingGoalItem {
-  goalId: string;
-  title: string;
-  summary: string | null;
-  threadId: string | null;
-}
+import { IconClose } from './icons';
 
 const BACKGROUND_ROUND_RE =
   /^\s*(?:📋\s*\u7763\u529e|\[(?:background|supervision|steward\.background|continuous_monitor)\]|<persona-supervision-round\s*\/>)/i;
@@ -274,13 +255,10 @@ const CROSS_THREAD_DOCK_ONLY_KINDS = new Set<StewardInlineCard['kind']>([
   'review_escalated',
 ]);
 
-/** Default number of awaiting-review items rendered before folding the rest behind an expand button. */
-export const DEFAULT_VISIBLE_REVIEWING_ITEMS = 8;
-
 /**
  * Partition Steward surface cards so cross-thread worker cards (`free_text_question`,
  * `thread_approval`, `thread_input`, `supervision_alert`, `review_escalated`) and
- * cross-Goal / historical Core proposals stay inside the interactive `Needs you` dock drawer
+ * cross-Goal / historical Core proposals stay inside the `Needs you` board lane
  * instead of rendering twice at the bottom of the active Steward conversation.
  * Only immediate decisions directly owned by the active Steward session (`plan_approval`,
  * session-bound `core_action_proposal`, `concern_report`, `followup_due`) remain inline in-stream.
@@ -607,7 +585,7 @@ export function formatEscalationPermissionMode(mode: string | null | undefined):
     case 'danger_full_access':
     case 'bypass_permissions':
     case 'yolo':
-      return t('permission.full_access');
+      return t('loopx.goal.perm.full_access');
     default:
       return cleanCardDisplayText(normalized.replace(/_/g, ' ')) || normalized;
   }
@@ -1192,10 +1170,7 @@ export function StewardInlineCards({
               <div className="steward-card-title">{card.title}</div>
               <ul className="steward-card-list">
                 {card.tasks.map((task) => (
-                  <li key={task.taskId}>
-                    <strong>{task.title}</strong>
-                    {task.doneWhen.length > 0 ? ` — ${task.doneWhen.join(' · ')}` : ''}
-                  </li>
+                  <li key={task.taskId} style={{ whiteSpace: 'pre-wrap' }}>{planTaskSummary(task)}</li>
                 ))}
               </ul>
               {err && <p className="steward-card-err" role="alert">{err}</p>}
@@ -1523,6 +1498,29 @@ export function StewardInlineCards({
         }
 
         if (card.kind === 'supervision_alert') {
+          const refreshOnStaleAlert = (error: unknown): never => {
+            // A lost response or newer turn can leave a card visible after its alert was cleared or replaced.
+            if (error instanceof ApiError && (error.status === 404 || error.status === 409)) onChanged();
+            throw error;
+          };
+          const dismissAlert = async (resumeAuthFence = false) => {
+            try {
+              await api.stewardDismissAlert(card.threadId, {
+                expectedAlertId: card.id,
+                ...(resumeAuthFence ? { resumeAuthFence: true } : {}),
+              });
+            } catch (error) {
+              refreshOnStaleAlert(error);
+            }
+          };
+          const stopAlert = async () => {
+            try {
+              await api.stewardInterruptAgent(card.threadId, card.id);
+            } catch (error) {
+              refreshOnStaleAlert(error);
+            }
+            await dismissAlert();
+          };
           const isAuthExpired = card.alertKind === 'auth_expired';
           const canWizardRelogin = Boolean(
             isAuthExpired && card.agentId && card.reloginMode === 'wizard' && typeof api.startAgentLogin === 'function',
@@ -1568,12 +1566,12 @@ export function StewardInlineCards({
                   onReload={() => {}}
                   onSuccess={() =>
                     void runAction(card.id, async () => {
+                      await dismissAlert(true);
                       setReloginByCard((prev) => {
                         const next = { ...prev };
                         delete next[card.id];
                         return next;
                       });
-                      await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
                     })
                   }
                   onCollapse={() =>
@@ -1599,12 +1597,7 @@ export function StewardInlineCards({
                     type="button"
                     className="steward-card-btn is-primary"
                     disabled={disabled}
-                    onClick={() =>
-                      void runAction(card.id, async () => {
-                        await api.stewardInterruptAgent(card.threadId);
-                        await api.stewardDismissAlert(card.threadId);
-                      })
-                    }
+                    onClick={() => void runAction(card.id, stopAlert)}
                   >
                     {t('loopx.stewardCard.stop')}
                   </button>
@@ -1673,12 +1666,12 @@ export function StewardInlineCards({
                     disabled={disabled}
                     onClick={() =>
                       void runAction(card.id, async () => {
+                        await dismissAlert(true);
                         setTerminalLoginByCard((prev) => {
                           const next = { ...prev };
                           delete next[card.id];
                           return next;
                         });
-                        await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
                       })
                     }
                   >
@@ -1689,7 +1682,7 @@ export function StewardInlineCards({
                   type="button"
                   className="steward-card-btn"
                   disabled={disabled}
-                  onClick={() => void runAction(card.id, () => api.stewardDismissAlert(card.threadId))}
+                  onClick={() => void runAction(card.id, () => dismissAlert())}
                 >
                   {t('loopx.stewardCard.dismiss')}
                 </button>
@@ -1728,7 +1721,7 @@ export function StewardInlineCards({
                 type="button"
                 className="steward-card-btn is-primary"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'accept' }))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'accept' }))}
               >
                 {t('loopx.stewardCard.acceptReview')}
               </button>
@@ -1736,7 +1729,7 @@ export function StewardInlineCards({
                 type="button"
                 className="steward-card-btn"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'rework' }))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'rework' }))}
               >
                 {t('loopx.stewardCard.reworkAgain')}
               </button>
@@ -1749,861 +1742,6 @@ export function StewardInlineCards({
           </section>
         );
       })}
-    </div>
-  );
-}
-
-type DockTab = 'needs_you' | 'in_progress' | 'reviewing' | 'concerns' | 'monitors' | 'ledger' | null;
-type DockTierFilter = 'all' | StewardGovernanceTier;
-
-function formatMonitorDueLabel(iso: string | null | undefined): string {
-  if (!iso || !Number.isFinite(Date.parse(iso))) return t('loopx.monitors.unscheduled');
-  if (Date.parse(iso) <= Date.now()) return `${t('loopx.monitors.dueNow')} · ${formatDateTime(iso)}`;
-  return formatDateTime(iso);
-}
-
-function ledgerItemTier(item: StewardLedgerItem): StewardGovernanceTier {
-  if (item.governanceTier) return item.governanceTier;
-  if (item.kind === 'core_goal' || item.goalId || item.promotedGoalId || item.linkedGoalId) return 'goal';
-  if (item.task || item.taskId) return 'supervised';
-  return 'observed';
-}
-
-function tierBadgeLabel(tier: StewardGovernanceTier): string {
-  switch (tier) {
-    case 'goal':
-      return t('loopx.ledger.tier.goal');
-    case 'supervised':
-      return t('loopx.ledger.tier.supervised');
-    case 'observed':
-      return t('loopx.ledger.tier.observed');
-  }
-}
-
-function formatSupervisionActions(actions: readonly StewardSupervisionAction[]): string {
-  return formatSupervisionActionsLocalized(actions);
-}
-
-/**
- * Quiet status entry strip shown above the Steward composer.
- * Displays at most 2 quiet pills (Needs you / In progress or Recent pending review)
- * and renders nothing (0px) when all counts are zero. Clicking jumps into StewardBoard.
- */
-export function StewardQuietStatusBar({
-  pills,
-  boardOpen = false,
-  onOpenBoard,
-}: {
-  pills: readonly StewardQuietPill[];
-  boardOpen?: boolean;
-  onOpenBoard?: (lane: StewardBoardLaneId) => void;
-}) {
-  const visible = pills.filter((pill) => pill.count > 0).slice(0, 2);
-  if (visible.length === 0) return null;
-  return (
-    <div
-      className="steward-quiet-bar"
-      data-testid="steward-quiet-bar"
-      role="region"
-      aria-label={t('mainConv.dock.label')}
-    >
-      {visible.map((pill) => (
-        <button
-          key={pill.lane}
-          type="button"
-          className={`steward-quiet-pill is-${pill.tone}${boardOpen ? ' is-board-open' : ''}`}
-          data-steward-quiet-pill={pill.lane}
-          data-steward-quiet-count={pill.count}
-          aria-expanded={boardOpen}
-          onClick={() => onOpenBoard?.(pill.lane)}
-        >
-          {pill.lane === 'in_progress' ? (
-            <svg className="main-dock-cap-arc" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2.2 6.6A4 4 0 0 0 6.8 9.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-            </svg>
-          ) : (
-            <span
-              className={`steward-quiet-dot is-${pill.tone}`}
-              aria-hidden="true"
-            />
-          )}
-          <span className="steward-quiet-pill-label">{t(pill.labelKey)}</span>
-          <span className="steward-quiet-pill-count">{pill.count}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
-
-export function StewardStatusDock({
-  waitingGoals,
-  surface,
-  dockCards,
-  ledger,
-  api,
-  token,
-  stewardGoalId,
-  stewardMonitorCount,
-  onChanged,
-  onOpenGoal,
-  onOpenThread,
-  onPeekSession,
-  onOpenGoalsOverview,
-}: {
-  waitingGoals: StewardWaitingGoalItem[];
-  surface: StewardSurfaceSnapshot | null;
-  dockCards?: StewardInlineCard[];
-  ledger?: StewardLedgerSnapshot | null;
-  api?: Api;
-  token?: string;
-  stewardGoalId?: string | null;
-  stewardMonitorCount?: number;
-  onChanged: () => void;
-  onOpenGoal?: (goalId: string) => void;
-  onOpenThread?: (threadId: string) => void;
-  onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
-  onOpenGoalsOverview?: () => void;
-}) {
-  const [openTab, setOpenTab] = useState<DockTab>(null);
-  const trayId = useId();
-  const stripRef = useRef<HTMLDivElement>(null);
-  const stripUserScrolledRef = useRef(false);
-  const [scrollEdges, setScrollEdges] = useState({ left: false, right: false });
-  const tabRefs = useRef<Partial<Record<Exclude<DockTab, null>, HTMLButtonElement | null>>>({});
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const closeTray = () => {
-    setOpenTab(null);
-    if (openTab) tabRefs.current[openTab]?.focus({ preventScroll: true });
-  };
-  useEffect(() => {
-    if (!openTab || typeof document === 'undefined') return;
-    closeRef.current?.focus({ preventScroll: true });
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
-      // A nested menu or side reader owns its dismissal before the dock does.
-      if (document.querySelector('.pop-panel, .agent-panel, .dock-panel, [role="dialog"], [role="menu"]')) return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeTray();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [openTab]);
-  const [dockTier, setDockTier] = useState<DockTierFilter>('all');
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [trayError, setTrayError] = useState<Record<string, string>>({});
-  const [expandedSupervision, setExpandedSupervision] = useState<Record<string, boolean>>({});
-  const [reviewingExpanded, setReviewingExpanded] = useState(false);
-  const [reviewFeedback, setReviewFeedback] = useState<
-    Record<string, { verdict: string; summary: string; updatedAt: string }>
-  >({});
-  const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
-  const [monitorsError, setMonitorsError] = useState<string | null>(null);
-  const [monitorsRev, setMonitorsRev] = useState(0);
-  const [triggeredMonitors, setTriggeredMonitors] = useState<Record<string, boolean>>({});
-  useEffect(() => {
-    if (openTab !== 'reviewing') setReviewingExpanded(false);
-  }, [openTab]);
-  useEffect(() => {
-    setMonitorState((prev) => (prev && prev.goalId === stewardGoalId ? prev : null));
-    setMonitorsError(null);
-    setTriggeredMonitors({});
-    setTrayError({});
-    setExpandedSupervision({});
-    setReviewingExpanded(false);
-    setReviewFeedback({});
-  }, [token, stewardGoalId]);
-  useEffect(() => {
-    if (!stewardGoalId) {
-      return;
-    }
-    let active = true;
-    const controller = new AbortController();
-    const targetGoalId = stewardGoalId;
-    void fetchGoalTasks(token, targetGoalId, controller.signal).then(
-      (data) => {
-        if (!active) return;
-        setMonitorState({ goalId: targetGoalId, items: monitorTasks(data) });
-        setMonitorsError(null);
-      },
-      (err) => {
-        if (!active || controller.signal.aborted) return;
-        setMonitorState((prev) => (prev && prev.goalId === targetGoalId ? prev : { goalId: targetGoalId, items: [] }));
-        setMonitorsError(err instanceof Error ? err.message : String(err));
-      },
-    );
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [token, stewardGoalId, monitorsRev]);
-  const loadedMonitors = monitorState && monitorState.goalId === stewardGoalId ? monitorState.items : null;
-  const loadedMonitorGoalId = monitorState && monitorState.goalId === stewardGoalId ? monitorState.goalId : null;
-  const monitorCount = loadedMonitors !== null ? loadedMonitors.length : (stewardMonitorCount ?? 0);
-  const showMonitorsPill = Boolean(stewardGoalId && (monitorCount > 0 || monitorsError || openTab === 'monitors'));
-  const needsYouCards = dockCards ?? surface?.inlineCards ?? [];
-  const needsYouCount = waitingGoals.length + (surface?.counts.needsYou ?? 0);
-  const inProgressItems = surface?.inProgress ?? [];
-  const reviewingItems = surface?.stewardReviewing ?? [];
-  const visibleReviewingItems = reviewingExpanded
-    ? reviewingItems
-    : reviewingItems.slice(0, DEFAULT_VISIBLE_REVIEWING_ITEMS);
-  const hiddenReviewingCount = Math.max(0, reviewingItems.length - visibleReviewingItems.length);
-  const concernCount = (surface?.counts.openConcerns ?? 0) + (surface?.followups.length ?? 0);
-  const ledgerItems = ledger && ledger.ledgerCapture !== false ? ledger.items : [];
-  const filteredLedgerItems =
-    dockTier === 'all' ? ledgerItems : ledgerItems.filter((item) => ledgerItemTier(item) === dockTier);
-  const globalSupervisionOn = surface?.supervisionEnabled === true;
-  useEffect(() => {
-    const strip = stripRef.current;
-    if (!strip || typeof document === 'undefined') return;
-    if (!stripUserScrolledRef.current && openTab === null && strip.scrollLeft !== 0) {
-      strip.scrollLeft = 0;
-    }
-    const markUserScroll = () => {
-      stripUserScrolledRef.current = true;
-    };
-    const measure = () => setScrollEdges({
-      left: strip.scrollLeft > 1,
-      right: strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1,
-    });
-    measure();
-    strip.addEventListener('pointerdown', markUserScroll, { passive: true });
-    strip.addEventListener('wheel', markUserScroll, { passive: true });
-    strip.addEventListener('scroll', measure, { passive: true });
-    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
-    observer?.observe(strip);
-    return () => {
-      strip.removeEventListener('pointerdown', markUserScroll);
-      strip.removeEventListener('wheel', markUserScroll);
-      strip.removeEventListener('scroll', measure);
-      observer?.disconnect();
-    };
-  }, [openTab, needsYouCount, inProgressItems.length, reviewingItems.length, concernCount, monitorCount, showMonitorsPill, ledgerItems.length]);
-
-  const runTrayAction = async (itemId: string, fn: () => Promise<unknown>, actionKey = itemId) => {
-    setBusyKey(actionKey);
-    setTrayError((prev) => {
-      const next = { ...prev };
-      delete next[itemId];
-      return next;
-    });
-    try {
-      await fn();
-      onChanged();
-    } catch (err) {
-      setTrayError((prev) => ({
-        ...prev,
-        [itemId]: err instanceof Error ? err.message : String(err),
-      }));
-    } finally {
-      setBusyKey((cur) => (cur === actionKey ? null : cur));
-    }
-  };
-
-  const isRowBusy = (itemId: string) =>
-    busyKey === itemId || (busyKey !== null && busyKey.startsWith(`${itemId}:`));
-
-  const runReviewAction = (
-    itemId: string,
-    updatedAt: string,
-    actionKey: string,
-    fn: () => Promise<StewardTaskReviewResult | unknown>,
-  ) =>
-    runTrayAction(
-      itemId,
-      async () => {
-        const res = await fn();
-        if (res && typeof res === 'object') {
-          const rec = res as StewardTaskReviewResult;
-          const verdict = typeof rec.verdict === 'string' ? rec.verdict : null;
-          const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
-          if (verdict === 'accepted' || verdict === 'escalated') {
-            setReviewFeedback((prev) => {
-              if (!(itemId in prev)) return prev;
-              const next = { ...prev };
-              delete next[itemId];
-              return next;
-            });
-          } else if (verdict || summary) {
-            setReviewFeedback((prev) => ({
-              ...prev,
-              [itemId]: { verdict: verdict ?? 'pending_verification', summary, updatedAt },
-            }));
-          }
-        }
-      },
-      actionKey,
-    );
-
-  const canShowTaskSupervision = (item: StewardSurfaceSnapshot['inProgress'][number]) =>
-    Boolean(item.taskId && api && (api.stewardGrantTaskSupervision || api.stewardRevokeTaskSupervision || item.supervisionGrant));
-
-  const renderTaskSupervisionToggle = (item: StewardSurfaceSnapshot['inProgress'][number]) => {
-    if (!canShowTaskSupervision(item)) return null;
-    const grant = item.supervisionGrant ?? null;
-    const activeGrant = grant && grant.revokedAt === null ? grant : null;
-    const isExpanded = Boolean(expandedSupervision[item.id]);
-    const abnormalHint = !globalSupervisionOn
-      ? t('loopx.stewardSupervision.status.globalOff')
-      : grant?.revokedAt
-        ? t('loopx.stewardSupervision.status.revoked')
-        : !activeGrant
-          ? t('loopx.stewardSupervision.status.notGranted')
-          : null;
-    return (
-      <button
-        type="button"
-        className={`steward-tray-supervision-toggle${abnormalHint ? ' is-abnormal' : ''}${isExpanded ? ' is-open' : ''}`}
-        data-supervision-toggle={item.taskId}
-        aria-expanded={isExpanded}
-        onClick={() =>
-          setExpandedSupervision((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
-        }
-      >
-        <span>{t('loopx.stewardSupervision.toggle')}</span>
-        {abnormalHint && <span className="steward-tray-supervision-hint">· {abnormalHint}</span>}
-        <span className="steward-tray-supervision-chevron" aria-hidden="true">
-          <IconChevronRight size={11} />
-        </span>
-      </button>
-    );
-  };
-
-  const renderTaskSupervisionControls = (item: StewardSurfaceSnapshot['inProgress'][number]) => {
-    const err = trayError[item.id];
-    const hasSupervision = canShowTaskSupervision(item);
-    const isExpanded = hasSupervision && Boolean(expandedSupervision[item.id]);
-    if (!isExpanded) {
-      return err ? <p className="steward-card-err steward-tray-row-err" role="alert">{err}</p> : null;
-    }
-    const grant = item.supervisionGrant ?? null;
-    const activeGrant = grant && grant.revokedAt === null ? grant : null;
-    const isBusy = isRowBusy(item.id);
-    const scopeLabel = formatScopeFolderTail(activeGrant?.scopeCwd || item.cwd) || formatScopeFolderTail(item.cwd);
-    const scopeText = activeGrant
-      ? t('loopx.stewardSupervision.granted', formatSupervisionActions(activeGrant.actions), scopeLabel)
-      : grant?.revokedAt
-        ? t('loopx.stewardSupervision.revoked', scopeLabel)
-        : t('loopx.stewardSupervision.notGranted', scopeLabel);
-    return (
-      <div className="steward-tray-supervision" data-task-supervision={item.taskId}>
-        <span className="steward-tray-sub">
-          {scopeText}
-          {!globalSupervisionOn ? ` · ${t('loopx.stewardSupervision.globalOff')}` : ''}
-        </span>
-        {activeGrant && api?.stewardRevokeTaskSupervision && (
-          <button
-            type="button"
-            className="steward-tray-stop"
-            data-supervision-action="revoke"
-            disabled={isBusy}
-            onClick={() => void runTrayAction(item.id, () => api.stewardRevokeTaskSupervision(item.taskId!))}
-          >
-            {t('loopx.stewardSupervision.revoke')}
-          </button>
-        )}
-        {!activeGrant && api?.stewardGrantTaskSupervision && (
-          <button
-            type="button"
-            className="steward-tray-stop"
-            data-supervision-action="grant"
-            disabled={isBusy}
-            onClick={() =>
-              void runTrayAction(item.id, () =>
-                api.stewardGrantTaskSupervision(item.taskId!, {
-                  actions: ['retry', 'review', 'rework'],
-                  scopeCwd: item.cwd,
-                }),
-              )
-            }
-          >
-            {t('loopx.stewardSupervision.grant')}
-          </button>
-        )}
-        {err && <p className="steward-card-err" role="alert">{err}</p>}
-      </div>
-    );
-  };
-
-  if (
-    needsYouCount === 0 &&
-    inProgressItems.length === 0 &&
-    reviewingItems.length === 0 &&
-    concernCount === 0 &&
-    ledgerItems.length === 0 &&
-    !showMonitorsPill
-  ) {
-    return null;
-  }
-
-  const tabs = [
-    { id: 'needs_you', label: t('loopx.needsYou'), count: needsYouCount, visible: needsYouCount > 0 },
-    { id: 'in_progress', label: t('mainConv.dock.inProgress'), count: inProgressItems.length, visible: inProgressItems.length > 0 },
-    { id: 'reviewing', label: t('loopx.stewardDock.reviewingLabel'), count: reviewingItems.length, visible: reviewingItems.length > 0 },
-    { id: 'concerns', label: t('loopx.stewardDock.concernsLabel'), count: concernCount, visible: concernCount > 0 },
-    { id: 'monitors', label: t('loopx.stewardDock.monitorsLabel'), count: monitorCount, visible: showMonitorsPill },
-    { id: 'ledger', label: t('loopx.stewardDock.ledgerLabel'), count: ledgerItems.length, visible: ledgerItems.length > 0 },
-  ] satisfies Array<{ id: Exclude<DockTab, null>; label: string; count: number; visible: boolean }>;
-  const activeTab = tabs.find((tab) => tab.id === openTab && tab.visible);
-
-  return (
-    <div className="steward-asks" aria-label={t('mainConv.dock.label')}>
-      {activeTab && (
-        <section className="steward-tray main-dock-tray" id={trayId} data-dock-tray={activeTab.id} role="region" aria-label={activeTab.label}>
-          <header className="main-dock-tray-head">
-            <span className="main-dock-tray-title">{activeTab.label} <span className="main-dock-count">{activeTab.count}</span></span>
-            <button ref={closeRef} type="button" className="main-dock-close" aria-label={t('mainConv.dock.close')} onClick={closeTray}>
-              <IconClose size={16} />
-            </button>
-          </header>
-          <div className="steward-tray-body">
-      {openTab === 'needs_you' && needsYouCount > 0 && (
-        <>
-          <ul className="steward-tray-list">
-            {waitingGoals.slice(0, 5).map((item) => (
-              <li key={item.goalId} className="steward-tray-item">
-                <button
-                  type="button"
-                  className="steward-tray-row"
-                  onClick={() => {
-                    setOpenTab(null);
-                    if (item.threadId && onOpenThread) onOpenThread(item.threadId);
-                    else onOpenGoal?.(item.goalId);
-                  }}
-                >
-                  <span className="steward-tray-title">{item.title}</span>
-                  {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
-                </button>
-              </li>
-            ))}
-            {needsYouCards.length > 0 && (
-              <li className="steward-tray-item steward-tray-cards-item" data-tray-cards="needs_you">
-                <StewardInlineCards
-                  cards={needsYouCards}
-                  api={api}
-                  token={token}
-                  compact
-                  onChanged={onChanged}
-                  onOpenGoal={(goalId) => {
-                    setOpenTab(null);
-                    onOpenGoal?.(goalId);
-                  }}
-                  onOpenThread={(threadId) => {
-                    setOpenTab(null);
-                    if (onPeekSession) onPeekSession({ kind: 'thread', threadId });
-                    else onOpenThread?.(threadId);
-                  }}
-                />
-              </li>
-            )}
-            {waitingGoals.length > 5 && onOpenGoalsOverview && (
-              <li className="steward-tray-item">
-                <button type="button" className="steward-tray-more" onClick={() => { setOpenTab(null); onOpenGoalsOverview(); }}>
-                  <span>{t('overview.viewAll')}</span>
-                  <IconChevronRight size={12} />
-                </button>
-              </li>
-            )}
-          </ul>
-        </>
-      )}
-
-      {openTab === 'in_progress' && inProgressItems.length > 0 && (
-        <>
-          <ul className="steward-tray-list">
-            {inProgressItems.map((item) => {
-              const displayTitle = redactRawPathsInText(item.title);
-              const displaySummary = item.summary ? redactRawPathsInText(cleanCardDisplayText(item.summary)) : null;
-              const supervisionToggle = renderTaskSupervisionToggle(item);
-              const hasStop = Boolean(item.threadId && api?.stewardInterruptAgent);
-              return (
-                <li key={item.id} className="steward-tray-item steward-tray-with-action">
-                  <button
-                    type="button"
-                    className="steward-tray-row"
-                    onClick={() => {
-                      setOpenTab(null);
-                      if (item.threadId) {
-                        if (onPeekSession) onPeekSession({ kind: 'thread', threadId: item.threadId }, item.title);
-                        else onOpenThread?.(item.threadId);
-                      }
-                    }}
-                  >
-                    <span className="steward-tray-title">{displayTitle}</span>
-                    {displaySummary && <span className="steward-tray-sub">{displaySummary}</span>}
-                  </button>
-                  {(hasStop || supervisionToggle) && (
-                    <div className="steward-tray-actions">
-                      {hasStop && (
-                        <button
-                          type="button"
-                          className="steward-tray-stop"
-                          disabled={isRowBusy(item.id)}
-                          aria-busy={busyKey === `${item.id}:stop`}
-                          onClick={() =>
-                            void runTrayAction(item.id, () => api!.stewardInterruptAgent(item.threadId!), `${item.id}:stop`)
-                          }
-                        >
-                          {busyKey === `${item.id}:stop` ? t('common.loading') : t('loopx.stewardCard.stop')}
-                        </button>
-                      )}
-                      {supervisionToggle}
-                    </div>
-                  )}
-                  {renderTaskSupervisionControls(item)}
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      )}
-
-      {openTab === 'reviewing' && reviewingItems.length > 0 && (
-        <>
-          <p className="steward-tray-section-note" data-reviewing-section-note="true">
-            {t('loopx.stewardReviewing.sectionNotice')}
-          </p>
-          <ul className="steward-tray-list">
-            {visibleReviewingItems.map((item) => {
-              const rawFeedback = reviewFeedback[item.id];
-              const feedback = rawFeedback && rawFeedback.updatedAt === item.updatedAt ? rawFeedback : null;
-              const effectiveReviewStatus = feedback?.verdict ?? item.reviewStatus ?? null;
-              const effectiveReviewSummary =
-                feedback?.summary ||
-                (effectiveReviewStatus === 'pending_verification' ? item.reviewSummary : null) ||
-                null;
-              const awaitingOwnerDecision = effectiveReviewStatus === 'pending_verification';
-              const isBusy = isRowBusy(item.id);
-              const reviewKey = `${item.id}:review`;
-              const acceptKey = `${item.id}:accept`;
-              const reworkKey = `${item.id}:rework`;
-              const displayTitle = redactRawPathsInText(item.title);
-              const cleanedSummary = cleanReviewingSummary(item.summary);
-              const supervisionToggle = renderTaskSupervisionToggle(item);
-              const hasReviewActions = Boolean(item.taskId && api?.stewardReviewTask);
-              return (
-                <li key={item.id} className="steward-tray-item steward-tray-with-action">
-                  <button
-                    type="button"
-                    className="steward-tray-row"
-                    onClick={() => {
-                      setOpenTab(null);
-                      if (item.threadId) {
-                        if (onPeekSession) onPeekSession({ kind: 'thread', threadId: item.threadId }, item.title);
-                        else onOpenThread?.(item.threadId);
-                      }
-                    }}
-                  >
-                    <span className="steward-tray-title">{displayTitle}</span>
-                    {cleanedSummary && <span className="steward-tray-sub">{cleanedSummary}</span>}
-                  </button>
-                  {(hasReviewActions || supervisionToggle) && (
-                    <div className="steward-tray-actions">
-                      {hasReviewActions && (
-                        awaitingOwnerDecision ? (
-                          <>
-                            <button
-                              type="button"
-                              className="steward-tray-stop is-primary"
-                              data-review-action="accept"
-                              disabled={isBusy}
-                              aria-busy={busyKey === acceptKey}
-                              onClick={() =>
-                                void runReviewAction(item.id, item.updatedAt, acceptKey, () =>
-                                  api!.stewardReviewTask(item.taskId!, { verdict: 'accepted' }),
-                                )
-                              }
-                            >
-                              {busyKey === acceptKey ? t('common.loading') : t('loopx.stewardCard.confirmAccept')}
-                            </button>
-                            <button
-                              type="button"
-                              className="steward-tray-stop"
-                              data-review-action="rework"
-                              disabled={isBusy}
-                              aria-busy={busyKey === reworkKey}
-                              onClick={() =>
-                                void runReviewAction(item.id, item.updatedAt, reworkKey, () =>
-                                  api!.stewardReviewTask(item.taskId!, { action: 'rework' }),
-                                )
-                              }
-                            >
-                              {busyKey === reworkKey ? t('common.loading') : t('loopx.stewardCard.requestRework')}
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            className="steward-tray-stop"
-                            data-review-action="review"
-                            disabled={isBusy}
-                            aria-busy={busyKey === reviewKey}
-                            onClick={() =>
-                              void runReviewAction(item.id, item.updatedAt, reviewKey, () =>
-                                api!.stewardReviewTask(item.taskId!),
-                              )
-                            }
-                          >
-                            {busyKey === reviewKey ? t('common.loading') : t('loopx.stewardCard.reviewNow')}
-                          </button>
-                        )
-                      )}
-                      {supervisionToggle}
-                    </div>
-                  )}
-                  {effectiveReviewSummary && (
-                    <p
-                      className="steward-tray-review-note"
-                      role="status"
-                      data-review-status={effectiveReviewStatus ?? undefined}
-                    >
-                      {redactRawPathsInText(effectiveReviewSummary)}
-                    </p>
-                  )}
-                  {renderTaskSupervisionControls(item)}
-                </li>
-              );
-            })}
-          </ul>
-          {hiddenReviewingCount > 0 ? (
-            <button
-              type="button"
-              className="steward-tray-more steward-tray-expand-more"
-              data-reviewing-expand="true"
-              onClick={() => setReviewingExpanded(true)}
-            >
-              <span>{t('loopx.stewardReviewing.expandMore', hiddenReviewingCount)}</span>
-              <IconChevronRight size={12} />
-            </button>
-          ) : reviewingExpanded && reviewingItems.length > DEFAULT_VISIBLE_REVIEWING_ITEMS ? (
-            <button
-              type="button"
-              className="steward-tray-more steward-tray-expand-more"
-              data-reviewing-collapse="true"
-              onClick={() => setReviewingExpanded(false)}
-            >
-              <span>{t('loopx.stewardReviewing.collapseMore')}</span>
-            </button>
-          ) : null}
-        </>
-      )}
-
-      {openTab === 'concerns' && concernCount > 0 && (
-        <>
-          <ul className="steward-tray-list">
-            {(surface?.concerns ?? []).map((c) => (
-              <li key={c.id} className="steward-tray-item steward-tray-with-action">
-                <div className="steward-tray-row is-static">
-                  <span className="steward-tray-title">{c.title}</span>
-                  <span className="steward-tray-sub">{c.reportText || c.conditionSummary}</span>
-                </div>
-                {api?.stewardCancelConcern && c.status === 'open' && (
-                  <button
-                    type="button"
-                    className="steward-tray-stop"
-                    onClick={() => void api.stewardCancelConcern(c.id).then(onChanged)}
-                  >
-                    {t('loopx.stewardCard.cancel')}
-                  </button>
-                )}
-              </li>
-            ))}
-            {(surface?.followups ?? []).map((f) => (
-              <li key={f.id} className="steward-tray-item steward-tray-with-action">
-                <div className="steward-tray-row is-static">
-                  <span className="steward-tray-title">{f.prompt}</span>
-                  <span className="steward-tray-sub">{f.status === 'due' ? t('loopx.stewardCard.followupDue') : f.dueAt}</span>
-                </div>
-                {api?.stewardCancelFollowup && (
-                  <button
-                    type="button"
-                    className="steward-tray-stop"
-                    onClick={() => void api.stewardCancelFollowup(f.id).then(onChanged)}
-                  >
-                    {t('loopx.stewardCard.cancel')}
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-
-      {openTab === 'monitors' && stewardGoalId && (
-        <>
-          {monitorsError && <p className="steward-card-err" role="alert">{monitorsError}</p>}
-          {loadedMonitors === null || !loadedMonitorGoalId ? (
-            <p className="steward-tray-sub" role="status">{t('common.loading')}</p>
-          ) : loadedMonitors.length === 0 ? (
-            <p className="steward-tray-sub">{t('loopx.monitors.empty')}</p>
-          ) : (
-            <ul className="steward-tray-list">
-              {loadedMonitors.map((task) => {
-                const actionKey = `monitor:${loadedMonitorGoalId}:${task.id}`;
-                const isBusy = busyKey === actionKey;
-                const err = trayError[actionKey];
-                const isOpen = task.state === 'open';
-                const triggered = isOpen && triggeredMonitors[task.id] === true;
-                const rowGoalId = loadedMonitorGoalId;
-                return (
-                  <li key={`${rowGoalId}:${task.id}`} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
-                    <div className="steward-tray-row is-static">
-                      <span className="steward-tray-title" title={task.text}>{task.text}</span>
-                      <span className="steward-tray-sub">
-                        {task.cadence ? `${task.cadence} · ` : ''}
-                        {isOpen ? formatMonitorDueLabel(task.nextDueAt) : t(`loopx.tasks.state.${task.state}`)}
-                        {triggered ? ` · ${t('loopx.stewardMonitors.triggered')}` : ''}
-                      </span>
-                      {err && <p className="steward-card-err" role="alert">{err}</p>}
-                    </div>
-                    <button
-                      type="button"
-                      className="steward-tray-stop"
-                      data-monitor-run-now={task.id}
-                      disabled={isBusy || rowGoalId !== stewardGoalId || !isOpen}
-                      aria-busy={isBusy}
-                      onClick={() => {
-                        if (rowGoalId !== stewardGoalId || !isOpen) return;
-                        void runTrayAction(actionKey, async () => {
-                          const res = await executeTodoMutationOneClick(token, {
-                            goalId: rowGoalId,
-                            todoId: task.id,
-                            role: task.role,
-                            taskClass: task.taskClass,
-                            kind: 'run_now',
-                            summary: `${t('loopx.monitors.runNow')}: ${task.text}`,
-                            ...(task.owner ? { agentId: task.owner } : {}),
-                          });
-                          if (res.error || res.status === 'failed' || res.status === 'gated') {
-                            throw new Error(res.error ?? t('loopx.coreAction.gatedNotice'));
-                          }
-                          setTriggeredMonitors((prev) => ({ ...prev, [task.id]: true }));
-                          setMonitorsRev((v) => v + 1);
-                        });
-                      }}
-                    >
-                      {t('loopx.monitors.runNow')}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-          {onOpenGoal && (
-            <div className="steward-tray-item">
-              <button
-                type="button"
-                className="steward-tray-more"
-                onClick={() => {
-                  setOpenTab(null);
-                  onOpenGoal(stewardGoalId);
-                }}
-              >
-                <span>{t('loopx.stewardMonitors.openGoal')}</span>
-                <IconChevronRight size={12} />
-              </button>
-            </div>
-          )}
-        </>
-      )}
-
-      {openTab === 'ledger' && ledgerItems.length > 0 && (
-        <>
-          <div className="steward-tier-filters is-compact" data-no-list-swipe="true" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
-            {(['all', 'goal', 'supervised', 'observed'] as const).map((tier) => (
-              <button
-                key={tier}
-                type="button"
-                className={`steward-tier-filter${dockTier === tier ? ' is-active' : ''}`}
-                data-dock-tier-filter={tier}
-                role="tab"
-                aria-selected={dockTier === tier}
-                aria-pressed={dockTier === tier}
-                onClick={() => setDockTier(tier)}
-              >
-                {t(`loopx.ledger.filter.${tier}` as const)}
-              </button>
-            ))}
-          </div>
-          <ul className="steward-tray-list">
-            {filteredLedgerItems.map((item) => {
-              const tier = ledgerItemTier(item);
-              const target = item.jumpTarget;
-              return (
-                <li key={item.id} className="steward-tray-item">
-                  {target ? (
-                    <button
-                      type="button"
-                      className="steward-tray-row"
-                      onClick={() => {
-                        setOpenTab(null);
-                        if (target.kind === 'goal') {
-                          if (target.threadId && onOpenThread) onOpenThread(target.threadId);
-                          else onOpenGoal?.(target.goalId);
-                        } else if (onPeekSession) {
-                          onPeekSession(target, item.title);
-                        } else if (target.kind === 'thread') {
-                          onOpenThread?.(target.threadId);
-                        }
-                      }}
-                    >
-                      <span className="steward-tray-title">
-                        {item.title}
-                      </span>
-                      <span className="steward-tray-sub">
-                        {tierBadgeLabel(tier)}
-                        {item.summary ? ` · ${item.summary}` : ''}
-                      </span>
-                    </button>
-                  ) : (
-                    <div className="steward-tray-row is-static" data-jump-target="none">
-                      <span className="steward-tray-title">
-                        {item.title}
-                      </span>
-                      <span className="steward-tray-sub">
-                        {tierBadgeLabel(tier)}
-                        {item.summary ? ` · ${item.summary}` : ''}
-                      </span>
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      )}
-
-          </div>
-        </section>
-      )}
-      <div className={`steward-dock-strip${scrollEdges.left ? ' has-left' : ''}${scrollEdges.right ? ' has-right' : ''}`}>
-      <div className="steward-ask-orb-row main-dock-capsules" ref={stripRef}>
-        {tabs.filter((tab) => tab.visible).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            className={`steward-ask-orb main-dock-capsule${openTab === tab.id ? ' active' : ''}${tab.id === 'needs_you' ? ' has-attention' : ''}`}
-            data-dock-pill={tab.id}
-            aria-expanded={openTab === tab.id}
-            aria-controls={openTab === tab.id ? trayId : undefined}
-            ref={(el) => { tabRefs.current[tab.id] = el; }}
-            onClick={(ev) => {
-              ev?.currentTarget?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-              setOpenTab((cur) => cur === tab.id ? null : tab.id);
-            }}
-          >
-            {tab.id === 'in_progress' ? (
-              <svg className="main-dock-cap-arc" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                <path d="M2.2 6.6A4 4 0 0 0 6.8 9.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-              </svg>
-            ) : <span className={`main-dock-cap-dot ${tab.id === 'needs_you' ? 'is-att' : 'is-idle'}`} aria-hidden="true" />}
-            <span>{tab.label}</span>
-            <span className="main-dock-count">{tab.count}</span>
-          </button>
-        ))}
-      </div>
-      </div>
     </div>
   );
 }

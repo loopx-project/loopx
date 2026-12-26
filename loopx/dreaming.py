@@ -2,30 +2,57 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .agent_registry import registered_agent_ids_from_registry
-from .control_plane.runtime.public_safety import public_safe_compact_text
-from .control_plane.runtime.shared_runtime_material_projection import (
-    finalize_material_projection,
-    prepare_material_projection_route,
-)
-from .control_plane.runtime.status_classifications import (
-    DREAMING_ADVISORY_CLASSIFICATIONS,
-)
-from .feedback import validate_local_control_text, validate_public_safe_text
-from .history import (
-    STATUS_NEUTRAL_CLASSIFICATIONS,
-    collect_history,
-    load_registry,
-    write_reserved_run_artifacts,
-)
-from .paths import resolve_runtime_root
-from .registry import registry_goals
-from .runtime import validate_goal_id_path_segment
-from .state_refresh import now_local
-from .control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_from_registry": (
+        ".agent_registry",
+        "registered_agent_ids_from_registry",
+    ),
+    "public_safe_compact_text": (
+        ".control_plane.runtime.public_safety",
+        "public_safe_compact_text",
+    ),
+    "finalize_material_projection": (
+        ".control_plane.runtime.shared_runtime_material_projection",
+        "finalize_material_projection",
+    ),
+    "prepare_material_projection_route": (
+        ".control_plane.runtime.shared_runtime_material_projection",
+        "prepare_material_projection_route",
+    ),
+    "DREAMING_ADVISORY_CLASSIFICATIONS": (
+        ".control_plane.runtime.status_classifications",
+        "DREAMING_ADVISORY_CLASSIFICATIONS",
+    ),
+    "validate_local_control_text": (".feedback", "validate_local_control_text"),
+    "validate_public_safe_text": (".feedback", "validate_public_safe_text"),
+    "STATUS_NEUTRAL_CLASSIFICATIONS": (".history", "STATUS_NEUTRAL_CLASSIFICATIONS"),
+    "collect_history": (".history", "collect_history"),
+    "load_registry": (".history", "load_registry"),
+    "write_reserved_run_artifacts": (".history", "write_reserved_run_artifacts"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "registry_goals": (".registry", "registry_goals"),
+    "validate_goal_id_path_segment": (".runtime", "validate_goal_id_path_segment"),
+    "now_local": (".state_refresh", "now_local"),
+    "add_goal_todo": (".control_plane.todos.mutation_api", "add_goal_todo"),
+    "update_goal_todo": (".control_plane.todos.mutation_api", "update_goal_todo"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DREAMING_DRY_RUN_SCHEMA_VERSION = "dreaming_dry_run_proposal_v0"
 DREAMING_PROPOSAL_SCHEMA_VERSION = "dreaming_proposal_v0"
@@ -37,6 +64,7 @@ DREAMING_PROPOSAL_DECISIONS = {"approve", "defer", "reject"}
 
 def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
     compact: dict[str, Any] = {}
+    public_safe_compact_text = _resolve("public_safe_compact_text")
     for field in ("generated_at", "classification"):
         value = public_safe_compact_text(run.get(field), limit=120)
         if value:
@@ -53,9 +81,28 @@ def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _is_missing_goal_placeholder(goal: dict[str, Any]) -> bool:
+    if goal.get("registry_member") is not False or goal.get("index_exists") is not False:
+        return False
+    latest_runs = goal.get("latest_runs")
+    if isinstance(latest_runs, list) and latest_runs:
+        return False
+    if goal.get("latest_status_run") is not None:
+        return False
+    return (
+        goal.get("raw_index_records") in (None, 0)
+        and goal.get("unique_runs") in (None, 0)
+        and goal.get("unreadable_index_rows") in (None, 0)
+    )
+
+
 def _goal_record(history_payload: dict[str, Any], goal_id: str) -> dict[str, Any] | None:
     for goal in history_payload.get("goals") or []:
-        if isinstance(goal, dict) and str(goal.get("id") or "") == goal_id:
+        if (
+            isinstance(goal, dict)
+            and str(goal.get("id") or "") == goal_id
+            and not _is_missing_goal_placeholder(goal)
+        ):
             return goal
     return None
 
@@ -69,9 +116,9 @@ def _signal_runs(goal: dict[str, Any], limit: int) -> list[dict[str, Any]]:
         classification = str(run.get("classification") or "")
         if not classification:
             continue
-        if classification in STATUS_NEUTRAL_CLASSIFICATIONS:
+        if classification in _resolve("STATUS_NEUTRAL_CLASSIFICATIONS"):
             continue
-        if classification in DREAMING_ADVISORY_CLASSIFICATIONS:
+        if classification in _resolve("DREAMING_ADVISORY_CLASSIFICATIONS"):
             continue
         signal_runs.append(run)
         if len(signal_runs) >= limit:
@@ -81,6 +128,7 @@ def _signal_runs(goal: dict[str, Any], limit: int) -> list[dict[str, Any]]:
 
 def _proposal_type(runs: list[dict[str, Any]]) -> str:
     compact_signals: list[str] = []
+    public_safe_compact_text = _resolve("public_safe_compact_text")
     for run in runs:
         compact = public_safe_compact_text(
             " ".join(
@@ -166,7 +214,7 @@ def _proposal_id(
 
 
 def _registry_goal(registry: dict[str, Any], goal_id: str) -> dict[str, Any] | None:
-    for goal in registry_goals(registry):
+    for goal in _resolve("registry_goals")(registry):
         if str(goal.get("id") or "") == goal_id:
             return goal
     return None
@@ -174,6 +222,7 @@ def _registry_goal(registry: dict[str, Any], goal_id: str) -> dict[str, Any] | N
 
 def _compact_source_proposal(run: dict[str, Any]) -> dict[str, Any]:
     dreaming = run.get("dreaming") if isinstance(run.get("dreaming"), dict) else {}
+    public_safe_compact_text = _resolve("public_safe_compact_text")
     return {
         "generated_at": public_safe_compact_text(run.get("generated_at"), limit=120),
         "classification": public_safe_compact_text(run.get("classification"), limit=120),
@@ -253,15 +302,16 @@ def build_dreaming_dry_run_proposal(
     history, mutate active project truth, grant an agent command, or spend quota.
     """
 
+    safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
     safe_limit = max(1, min(int(limit), 50))
-    goal = _goal_record(history_payload, goal_id)
+    goal = _goal_record(history_payload, safe_goal_id)
     if not goal:
         return {
             "ok": False,
             "schema_version": DREAMING_DRY_RUN_SCHEMA_VERSION,
-            "goal_id": goal_id,
+            "goal_id": safe_goal_id,
             "dry_run": True,
-            "error": f"goal_id not found in history payload: {goal_id}",
+            "error": f"goal_id not found in history payload: {safe_goal_id}",
             "side_effects": {
                 "project_files_mutated": False,
                 "active_state_mutated": False,
@@ -275,12 +325,12 @@ def build_dreaming_dry_run_proposal(
     classification = _classification_for_proposal_type(proposal_type)
     evidence_window = f"last_{len(runs)}_non_neutral_runs" if runs else "no_recent_non_neutral_runs"
     proposal_id = _proposal_id(
-        goal_id=goal_id,
+        goal_id=safe_goal_id,
         proposal_type=proposal_type,
         evidence_window=evidence_window,
         runs=runs,
     )
-    question = _operator_question(goal_id, proposal_type)
+    question = _operator_question(safe_goal_id, proposal_type)
     server_planning_contract = build_server_managed_planning_contract()
     dreaming = {
         "schema_version": DREAMING_PROPOSAL_SCHEMA_VERSION,
@@ -297,7 +347,7 @@ def build_dreaming_dry_run_proposal(
         "server_planning_contract": server_planning_contract,
     }
     preview = {
-        "goal_id": goal_id,
+        "goal_id": safe_goal_id,
         "classification": classification,
         "recommended_action": (
             "Review this advisory dreaming proposal; approve, defer, or reject "
@@ -310,7 +360,7 @@ def build_dreaming_dry_run_proposal(
     return {
         "ok": True,
         "schema_version": DREAMING_DRY_RUN_SCHEMA_VERSION,
-        "goal_id": goal_id,
+        "goal_id": safe_goal_id,
         "dry_run": True,
         "proposal_id": proposal_id,
         "classification": classification,
@@ -420,26 +470,33 @@ def record_dreaming_proposal_decision(
     dry_run: bool,
     sync_global: bool = True,
 ) -> dict[str, Any]:
-    safe_goal_id = validate_goal_id_path_segment(goal_id)
+    validate_public_safe_text = _resolve("validate_public_safe_text")
+    safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
     validate_public_safe_text("proposal_id", proposal_id)
     validate_public_safe_text("reason_summary", reason_summary)
     validate_public_safe_text("todo_text", todo_text)
     if decision not in DREAMING_PROPOSAL_DECISIONS:
         raise ValueError(f"decision must be one of: {', '.join(sorted(DREAMING_PROPOSAL_DECISIONS))}")
-    if decision == "approve" and not todo_text:
+    if decision == "approve" and not str(todo_text or "").strip():
         raise ValueError("--todo-text is required when --decision approve")
     if decision != "approve" and todo_text:
         raise ValueError("--todo-text is only valid when --decision approve")
 
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(registry, runtime_root_override)
-    projection_route, compact_projection_route = prepare_material_projection_route(
+    registry = _resolve("load_registry")(registry_path)
+    runtime_root = _resolve("resolve_runtime_root")(
+        registry,
+        runtime_root_override,
+        registry_path=registry_path,
+    )
+    projection_route, compact_projection_route = _resolve(
+        "prepare_material_projection_route"
+    )(
         registry_path=registry_path,
         goal_id=safe_goal_id,
         source_runtime_root=runtime_root,
         sync_global=sync_global,
     )
-    history_payload = collect_history(
+    history_payload = _resolve("collect_history")(
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=safe_goal_id,
@@ -457,7 +514,7 @@ def record_dreaming_proposal_decision(
     active_state_mutated = False
     if decision == "approve":
         if not dry_run:
-            todo_result = add_goal_todo(
+            todo_result = _resolve("add_goal_todo")(
                 registry_path=registry_path,
                 goal_id=safe_goal_id,
                 role="agent",
@@ -468,12 +525,12 @@ def record_dreaming_proposal_decision(
                 dry_run=False,
             )
             promoted_todo_id = str(todo_result.get("todo_id") or "") or None
-            registered_agents = registered_agent_ids_from_registry(
+            registered_agents = _resolve("registered_agent_ids_from_registry")(
                 registry_path,
                 safe_goal_id,
             )
             if promoted_todo_id and (claimed_by or len(registered_agents) <= 1):
-                todo_evidence_result = update_goal_todo(
+                todo_evidence_result = _resolve("update_goal_todo")(
                     registry_path=registry_path,
                     goal_id=safe_goal_id,
                     role="agent",
@@ -491,12 +548,12 @@ def record_dreaming_proposal_decision(
             )
 
     classification = classification_for_dreaming_decision(decision)
-    generated_at = now_local()
+    generated_at = _resolve("now_local")()
     decision_payload = {
         "schema_version": DREAMING_PROPOSAL_DECISION_SCHEMA_VERSION,
         "proposal_id": proposal_id,
         "decision": decision,
-        "reason_summary": public_safe_compact_text(reason_summary, limit=260),
+        "reason_summary": _resolve("public_safe_compact_text")(reason_summary, limit=260),
         "promoted_to_delivery": decision == "approve",
         "promoted_todo_id": promoted_todo_id,
         "created_todo_id": promoted_todo_id if todo_result and todo_result.get("added") else None,
@@ -507,7 +564,7 @@ def record_dreaming_proposal_decision(
     if claimed_by and decision == "approve":
         decision_payload["claimed_by"] = claimed_by
     recommended_action = _recommended_action_for_decision(decision, promoted_todo_id)
-    validate_local_control_text("recommended_action", recommended_action)
+    _resolve("validate_local_control_text")("recommended_action", recommended_action)
     registry_goal = _registry_goal(registry, safe_goal_id)
     record = build_dreaming_decision_record(
         goal_id=safe_goal_id,
@@ -574,7 +631,7 @@ def record_dreaming_proposal_decision(
             }
         )
     else:
-        write_reserved_run_artifacts(
+        _resolve("write_reserved_run_artifacts")(
             runs_dir=runs_dir,
             generated_at=generated_at,
             record=record,
@@ -582,7 +639,7 @@ def record_dreaming_proposal_decision(
             payload=payload,
             render_markdown=render_dreaming_decision_markdown,
         )
-    projection_result = finalize_material_projection(
+    projection_result = _resolve("finalize_material_projection")(
         registry_path=registry_path,
         source_runtime_root=runtime_root,
         goal_id=safe_goal_id,

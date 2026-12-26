@@ -5,8 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...history import load_registry
 from ...paths import resolve_runtime_root
+from ..projects.registry_codec import load_registry
 from ..runtime.time import now_utc as runtime_now_utc
 from ..runtime.time import parse_timestamp, utc_isoformat
 from ..coordination.authority_core import (
@@ -260,6 +260,7 @@ def transfer_task_lease(
     ttl_seconds: int | None = None,
     expected_version: int | None = None,
     transfer_claim: bool = False,
+    expected_provider_revision: str | None = None,
 ) -> dict[str, Any]:
     """Transfer a local lease, optionally with its canonical Todo claim."""
 
@@ -286,6 +287,7 @@ def transfer_task_lease(
         new_owner=normalized_new_owner,
         new_idempotency_key=normalized_new_key,
         **({"transfer_claim": True} if transfer_claim else {}),
+        **({"expected_provider_revision": expected_provider_revision} if expected_provider_revision is not None else {}),
         ttl_seconds=normalized_ttl,
         expected_version=normalized_expected_version,
     )

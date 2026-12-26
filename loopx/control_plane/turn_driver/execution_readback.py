@@ -77,6 +77,15 @@ def preview_execution_payload(
     return execution_payload(plan, preview, execute=False, replayed=False, effects=effects)
 
 
+def empty_turn_effects() -> dict[str, bool]:
+    return {
+        "host_invoked": False,
+        "state_written": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+
+
 def execution_payload(
     plan: Mapping[str, Any],
     journal: Mapping[str, Any],
@@ -142,6 +151,8 @@ def execution_payload(
         **({"host_evidence": host_evidence} if host_evidence else {}),
         "validation": journal.get("task_validation"),
         **({"validation_stage": journal["validation_stage"]} if journal.get("validation_stage") else {}),
+        **({"spend_launch_bound_readback": journal["spend_launch_bound_readback"]}
+           if journal.get("spend_launch_bound_readback") in {"accepted", "rejected"} else {}),
         **({"session_binding_updated": journal["session_binding_updated"]}
            if "session_binding_updated" in journal else {}),
         "receipt": journal.get("receipt"),

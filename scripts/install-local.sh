@@ -19,10 +19,11 @@ Common environment variables:
   LOOPX_INSTALL_SKILL=0            Skip packaged workflow skills.
   LOOPX_SKILLS_DIR=/path           Install workflow skills into this host-native root.
   LOOPX_SKILL_DEDUPE_OTHER_ROOT=1  Retire managed LoopX skill copies from the alternate well-known root.
-  LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (ark-managed-agent).
+  LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (deepseek-harness-native, agy, antigravity-app).
   LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex, Claude, OpenCode, and Antigravity command skills.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
-  LOOPX_INSTALL_DESKTOP_APP=auto   Auto-install/update macOS LoopX.app (Workbench default; 1=force, 0=skip).
+  LOOPX_INSTALL_WORKBENCH=0       Skip the optional Workbench build for a CLI-only source install.
+  LOOPX_INSTALL_DESKTOP_APP=auto   Keep bundled macOS Apps, install/update thin Apps (1=force thin build, 0=skip).
   LOOPX_DESKTOP_APP_DIR=/path      Destination directory for LoopX.app (default: /Applications or ~/Applications).
   CODEX_HOME=/path                 Override the Codex home directory.'
 }
@@ -62,10 +63,14 @@ if [[ "${LOOPX_SKILLS_DIR+x}" == "x" ]]; then
 fi
 skills_dir="${LOOPX_SKILLS_DIR:-$codex_home/skills}"
 entry_host_surface="${LOOPX_ENTRY_HOST_SURFACE:-}"
-if [[ -n "$entry_host_surface" && "$entry_host_surface" != "ark-managed-agent" ]]; then
-  echo "loopx installer error: unsupported LOOPX_ENTRY_HOST_SURFACE: $entry_host_surface" >&2
-  exit 2
-fi
+case "$entry_host_surface" in
+  ""|deepseek-harness-native|agy|antigravity-app)
+    ;;
+  *)
+    echo "loopx installer error: unsupported LOOPX_ENTRY_HOST_SURFACE: $entry_host_surface" >&2
+    exit 2
+    ;;
+esac
 man_root="${LOOPX_MAN_ROOT:-$HOME/.local/share/man}"
 man_dir="${LOOPX_MAN_DIR:-$man_root/man1}"
 install_skill="${LOOPX_INSTALL_SKILL:-1}"
@@ -832,14 +837,19 @@ if [[ "$promote_default" == "1" ]]; then
   # Preparing shared Chat assets is part of the guarded installation.
   mkdir -p "$releases_dir"
   run_under_install_guard "$@"
+  # The distribution owner also recognizes the login user's provider under a staged HOME.
+  LOOPX_PYTHON="$("$LOOPX_PYTHON" -I -B "$repo_root/loopx/hosts/native_provider_distribution.py")"
 fi
 update_stage frontend
-if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then
-  # A release may not silently turn a missing/corrupt bundle into a local build.
-  "${LOOPX_PYTHON:-python3}" "$repo_root/scripts/chat_bundle.py" verify --source
-fi
 previous_release=""
 chat_bundle_args=(ensure)
+if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then
+  # Runtime archives carry verified assets, not a dashboard source checkout.
+  chat_bundle_args+=(--prebuilt)
+  if [[ -n "${LOOPX_RESOLVED_SOURCE_GIT_COMMIT:-}" ]]; then
+    chat_bundle_args+=(--source-revision "$LOOPX_RESOLVED_SOURCE_GIT_COMMIT")
+  fi
+fi
 if [[ -L "$bin_dir/loopx" ]]; then
   previous_release="$("${LOOPX_PYTHON:-python3}" -c '
 from pathlib import Path
@@ -890,6 +900,10 @@ fi
 reserve_release_id
 update_stage copy
 copy_path "$repo_root/loopx" "$release_tmp/loopx"
+if [[ -f "$repo_root/loopx/extensions/lark/extension.toml" ]]; then
+  mkdir -p "$release_tmp/packages/loopx-lark/src"
+  cp "$repo_root"/packages/loopx-lark/src/*.ts "$release_tmp/packages/loopx-lark/src/"
+fi
 copy_path "$repo_root/scripts" "$release_tmp/scripts"
 copy_path "$repo_root/skills" "$release_tmp/skills"
 copy_path "$repo_root/docs" "$release_tmp/docs"
@@ -910,7 +924,8 @@ find "$release_tmp" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$release_tmp" -name '*.pyc' -type f -delete
 # Source installs build the shipped Workbench in staging, before switching the CLI.
 # Published runtime artifacts have their own prebuilt delivery contract.
-if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" != "1" && ! -L "$release_tmp/apps" && ! -L "$release_tmp/apps/workbench"
+if [[ "${LOOPX_INSTALL_WORKBENCH:-1}" != "0" && "${LOOPX_PREBUILT_RUNTIME:-0}" != "1"
+      && ! -L "$release_tmp/apps" && ! -L "$release_tmp/apps/workbench"
       && -f "$release_tmp/apps/workbench/package-lock.json" ]]; then
   workbench_args=("$release_tmp/apps/workbench")
   if [[ -n "${previous_release:-}" ]]; then
@@ -1096,8 +1111,8 @@ fi
 # LOOPX_INSTALL_CLAUDE=1 (installs at USER scope: MCP + /loopx command). Add
 # the optional should_run gate later with `install.py --scope <user|project>
 # --harden`. Prefer PROJECT scope:
-# `python <release>/loopx/claude_goal_mode/scripts/install.py --scope project`.
-claude_installer="$release_dir/loopx/claude_goal_mode/scripts/install.py"
+# `python <release>/loopx/hosts/claude_goal_mode/scripts/install.py --scope project`.
+claude_installer="$release_dir/loopx/hosts/claude_goal_mode/scripts/install.py"
 install_claude="${LOOPX_INSTALL_CLAUDE:-0}"
 claude_line="- loopx Claude adapter: skipped (opt-in; LOOPX_INSTALL_CLAUDE=1, or run install.py --scope project|user)"
 if [[ "$install_claude" != "0" && -f "$claude_installer" ]]; then
@@ -1158,10 +1173,13 @@ if [[ "$should_install_desktop_app" == "1" ]]; then
     if [[ -n "$desktop_app_dir" ]]; then
       desktop_args+=(--app-dir "$desktop_app_dir")
     fi
-    if desktop_json="$("${LOOPX_PYTHON:-python3}" "$desktop_installer" "${desktop_args[@]}" 2>/dev/null)"; then
+    if desktop_json="$(LOOPX_INSTALL_DESKTOP_APP="$install_desktop_app" "${LOOPX_PYTHON:-python3}" "$desktop_installer" "${desktop_args[@]}" 2>/dev/null)"; then
       desktop_app_line="$(LOOPX_DESKTOP_INSTALL_JSON="$desktop_json" "${LOOPX_PYTHON:-python3}" -c '
 import json, os
 d = json.loads(os.environ["LOOPX_DESKTOP_INSTALL_JSON"])
+if d.get("preserved"):
+    print("- desktop app: {} (bundled App preserved)".format(d["app_path"]))
+    raise SystemExit(0)
 state = "reused" if d.get("reused") else "installed"
 print(
     "- desktop app: {} ({}, default_surface={})".format(

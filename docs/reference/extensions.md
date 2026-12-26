@@ -244,6 +244,14 @@ revision for an installed id is rejected rather than silently replaced.
 Internal registrations remain available to the registry but are omitted from
 the public catalog.
 
+A built-in provider can be ready for use inside Core even when its example
+command needs the full CLI. For those entries, `loopx capability list` and
+`loopx capability show` include `entry_command_unavailable_reason` when the
+full parser is unavailable. Check `next_real_step` for installation or repair
+guidance. For example, standalone Core can expose the material lifecycle
+provider while `loopx material-lifecycle architecture` requires the ordinary
+LoopX installation. This diagnostic does not grant permission to run a command.
+
 Catalog discovery does not scan arbitrary directories or import extension
 Python code. A caller can add a declaration-only manifest to a catalog read:
 
@@ -361,6 +369,24 @@ enablement state it committed, so an `enable` or `disable` that completes while
 the probe runs shows in the result as well as in `list`. Activation state contains
 validated manifest snapshots and revision ids in the private LoopX runtime
 root; it does not contain provider output or credentials.
+
+A disabled extension still declares its capabilities. Before switching to a
+Core that predates a declaration, remove the corresponding registration while
+the current CLI is available. Keep the reviewed manifest and follow the
+capability's instructions for removing any incompatible settings first.
+
+```sh
+loopx extension disable example-provider --execute
+loopx extension uninstall example-provider
+loopx extension uninstall example-provider --execute
+```
+
+The preview identifies the registered revision. Execution rechecks that the
+extension is disabled under the state lock. It removes that entry, including
+its revision history and doctor proofs. The command never runs the provider,
+uninstalls a package, deletes private data or revokes separate machine grants.
+Review retained grants before reinstalling. Use `extension install` with the
+reviewed manifest to register the provider again.
 
 Standalone extensions use the same managed command shape as built-in
 capabilities: LoopX accepts a bounded request, previews by default, executes
@@ -719,9 +745,19 @@ presentation surface without shipping browser code or making Core understand
 the provider's domain. The provider owns source validation, the `view_schema`
 contract, and the mapping into it. Core owns lifecycle resolution, revision
 binding, persistence, and the public-safe surface catalog. Every declared
-surface names its validator with a `module:callable` reference. The publisher
+surface names its validator with a `<python.module>:<callable>` or
+`ts:<relative/module.ts>:<export>` reference; capability hook adapters in
+`[[hook_adapters]]` accept the same Python or TypeScript callable syntax in
+`factory`. The publisher
 process loads that exact callable before accepting the provider view; missing or
-unloadable validators fail closed. Core does not freeze any one domain's view
+unloadable validators fail closed. TypeScript hook factories and presentation view validators execute over LoopX's
+pooled persistent Node TypeScript extension host worker rather than cold-starting
+a new Node subprocess per call, and their transitive `.ts`/`.mts` import-tree
+SHA-256 is bound into the extension's verified runtime identity. That extension
+worker pool is intentionally isolated from the Core control-plane `effect_runtime`
+pool so domain I/O stalls, crashes, or dependency-digest worker recycling in an
+optional extension can never starve or crash authoritative control-plane turns.
+Core does not freeze any one domain's view
 into core. Dashboard's generic status parser consumes only that compact
 contract. A built-in renderer may separately own a provider view schema, as the
 Finance renderer does for `decision_research_dashboard_v0`.
@@ -850,8 +886,9 @@ questions in order:
    independent product contract. If an existing
    capability already owns that contract, add the implementation to
    `loopx/capabilities/<existing-capability>/` instead of creating a sibling.
-2. **Must LoopX core always ship and maintain the implementation?** If yes, it
-   may be a built-in capability. A new built-in needs a stable id, a real
+2. **Which installation must supply it?** Check [distribution ownership](../development/README.md#distribution-ownership)
+   before moving an import or shared helper. A built-in capability can ship
+   its implementation in an optional wheel. A new built-in needs a stable id, a real
    entrypoint or protocol call site, focused validation, and catalog
    registration.
 3. **Does the implementation need independent installation, enablement,
@@ -1070,9 +1107,15 @@ routing, but cannot make an untrusted provider safe.
 
 Every executable runtime declares exactly one launch target. Use `entrypoint`
 for a separately installed executable such as the OpenViking provider. Use
-`python_module` for a provider shipped in the LoopX Python package. Module
+`python_module` for a provider shipped in the LoopX Python package. Use
+`ts_module` (a bounded relative `.ts` or `.mts` source path) for a TypeScript
+extension provider executed on Node.js 24.21+ over the persistent TypeScript
+extension host (`loopx/extensions/ts_extension_host.ts`). Python module
 providers run as `<current-loopx-python> -m <module>` and their doctor proof is
-bound to both that interpreter and the resolved module source. This lets a
+bound to both that interpreter and the resolved module source, while `ts_module`
+providers bind their doctor proof to the Node runtime, host script, and
+transitive TypeScript import-tree digest, running inside an extension-dedicated
+Node worker pool isolated from Core's authoritative `effect_runtime`. This lets a
 clean source checkout and a local LoopX release activate bundled providers
 without separately installing a console script; catalog discovery remains
 declarative and does not import the module.

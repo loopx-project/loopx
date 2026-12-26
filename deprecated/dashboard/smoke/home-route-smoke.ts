@@ -1,5 +1,5 @@
 // @ts-expect-error The smoke compiler intentionally runs without @types/node.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 function assert(condition: boolean, message: string) {
   if (!condition) throw new Error(message);
@@ -27,7 +27,8 @@ const chatDataSource = readFileSync("src/data/chat.ts", "utf8");
 const stylesSource = readFileSync("src/features/personal-workspace/personal-workspace.css", "utf8");
 const packageSource = readFileSync("package.json", "utf8");
 const viteSource = readFileSync("vite.config.ts", "utf8");
-const dashboardDevSource = readFileSync("../../../scripts/dashboard-dev.sh", "utf8");
+const repoRootPrefix = existsSync("../../pyproject.toml") ? "../.." : "../../..";
+const dashboardDevSource = readFileSync(`${repoRootPrefix}/scripts/dashboard-dev.sh`, "utf8");
 const designSource = readFileSync("design.md", "utf8");
 
 excludes(routerSource, 'view: z.enum(["ops", "share"])', "legacy dual-view routing removed");
@@ -90,7 +91,7 @@ includes(stylesSource, "prefers-reduced-motion", "reduced-motion behavior");
 includes(viteSource, '"/status.json"', "status proxy");
 includes(viteSource, '"/ssh-hosts"', "local SSH Host discovery proxy");
 includes(viteSource, '"/api/actions"', "typed action proxy");
-includes(packageSource, '"dev": "bash ../../../scripts/dashboard-dev.sh"', "one-command dashboard launcher");
+includes(packageSource, '"dev": "node repo-root-anchor.mjs run-bash scripts/dashboard-dev.sh"', "one-command dashboard launcher");
 includes(dashboardDevSource, "loopx.cli chat", "Chat service launcher");
 excludes(dashboardDevSource, "serve-status", "legacy dual-upstream status launcher removed");
 includes(dashboardDevSource, "wait_for_service", "launcher readiness gate");

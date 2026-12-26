@@ -1,7 +1,7 @@
 """Shared signed request and candidate conversion for governed Turn adapters.
 
 Adapters execute work; this conversion does not grant authority, validate the
-artifact, write canonical state or spend quota. The Turn executor owns those
+artifact or spend quota independently of outer settlement. Models may update authorized LoopX CLI state aligned with `loopx quota`, while the Turn executor reconciles settlement
 boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
@@ -10,16 +10,20 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from hashlib import sha256
 import json
+from pathlib import Path
+import re
 from typing import Any, cast
 
+from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.execution_prompt_rules import (
-    CHECKPOINTED_WRITE_APPROVAL_RULE as CHECKPOINTED_WRITE_APPROVAL_RULE,
+    ADMITTED_TASK_SCOPE_RULE,
     GOAL_ACCEPTANCE_READ_RULE as GOAL_ACCEPTANCE_READ_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE as HOST_RESULT_VISION_DELTA_GUIDANCE,
     OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE as OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
     PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE as PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE as TURN_EXECUTION_BOUNDARY_RULE,
     WORK_CONTEXT_UNAVAILABLE_RULE,
+    WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
     build_structured_result_schema_rules,
     captured_context_read_instruction as captured_context_read_instruction,
     detail_read_boundary_instruction,
@@ -50,6 +54,7 @@ HOST_RESULT_EVIDENCE_LIMITS = {
     "work_evidence": (8, 240, 1_200),
     "validation_evidence": (8, 240, 1_200),
 }
+REQUIRED_HOST_RESULT_EVIDENCE_FIELDS = ("work_evidence",)
 
 ACCEPTED_RESULT_KINDS = {
     "validated_progress",
@@ -112,11 +117,76 @@ def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]
         request["goal_ref"] = dict(goal_ref)
     request.update(project_turn_context(plan))
     request.update(subagent.subagent_host_request_projection(plan))
+    launch_bound = plan.get("spend_launch_bound")
+    if launch_bound is not None:
+        request["spend_launch_bound"] = _checked_spend_launch_bound(launch_bound)
     from ...extensions.codex_native_child import configured_native_child_limit
 
     if configured_native_child_limit(request) is not None:
         request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
+    handoff_orientation = plan.get("executor_handoff_orientation")
+    if isinstance(handoff_orientation, str) and handoff_orientation.strip():
+        request["executor_handoff_orientation"] = handoff_orientation.strip()
     return request
+
+
+SPEND_LAUNCH_BOUND_UNITS = {"tokens", "usd"}
+SPEND_LAUNCH_BOUND_READBACK_FIELD = "spend_launch_bound_readback"
+
+
+def spend_launch_bound_result_fields(plan: Mapping[str, Any]) -> set[str]:
+    """Allow the readback echo only for a launch that applied a bound.
+
+    An unguarded turn keeps the pre-guard result wire, so the extra field is
+    rejected there instead of being accepted as an always-known field.
+    """
+    if isinstance(plan.get("spend_launch_bound"), Mapping):
+        return {SPEND_LAUNCH_BOUND_READBACK_FIELD}
+    return set()
+
+
+def spend_launch_bound_readback_errors(
+    plan: Mapping[str, Any], result: Mapping[str, Any],
+) -> list[str]:
+    """Reject a Host result that does not echo the bound this launch applied."""
+    launch_bound = plan.get("spend_launch_bound")
+    if not isinstance(launch_bound, Mapping):
+        return []
+    expected = launch_bound.get("readback_id")
+    echo = result.get(SPEND_LAUNCH_BOUND_READBACK_FIELD)
+    if isinstance(echo, str) and isinstance(expected, str) and expected and echo == expected:
+        return []
+    return ["host result does not read back the applied spend_launch_bound"]
+
+
+def _checked_spend_launch_bound(value: Any) -> dict[str, Any]:
+    """Copy the launcher's executable bound onto the exact Host request.
+
+    Only a mapping with a known unit, a positive amount and non-empty
+    provenance/readback ids travels; a malformed plan fails closed instead of
+    sending the Host a budget it cannot honour.
+    """
+    if not isinstance(value, Mapping):
+        raise ValueError("LoopX Turn plan has an invalid spend_launch_bound")
+    unit = value.get("unit")
+    amount = value.get("amount")
+    source = value.get("source")
+    readback_id = value.get("readback_id")
+    if unit not in SPEND_LAUNCH_BOUND_UNITS:
+        raise ValueError("LoopX Turn spend_launch_bound has an unknown unit")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or amount <= 0:
+        raise ValueError("LoopX Turn spend_launch_bound amount must be positive")
+    if unit == "tokens" and float(amount) != int(amount):
+        raise ValueError("LoopX Turn spend_launch_bound tokens must be whole")
+    for name, item in (("source", source), ("readback_id", readback_id)):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"LoopX Turn spend_launch_bound {name} is missing")
+    return {
+        "unit": unit,
+        "amount": int(amount) if unit == "tokens" else float(amount),
+        "source": source,
+        "readback_id": readback_id,
+    }
 
 
 def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -142,8 +212,12 @@ class TurnHostReplayRequest:
         self.checked_wire = wire
         return checked
 
-    def recorded(self, plan: Mapping[str, Any], *, stopped: bool) -> dict[str, Any]:
-        if not stopped or self.checked_wire is None or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+    def recorded(self, plan: Mapping[str, Any], *, journal_status: object) -> dict[str, Any]:
+        if (
+            journal_status not in ("stopped", "committed")
+            or self.checked_wire is None
+            or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION
+        ):
             return build_loopx_turn_host_request(plan)
         # Assemble under the journal lock, keeping the live context projection.
         request = _assemble_loopx_turn_host_request(plan)
@@ -250,15 +324,13 @@ def extract_turn_work_identity(request: Mapping[str, Any]) -> dict[str, Any]:
 
 def extract_turn_authority(
     request: Mapping[str, Any], *, include_session_lineage: bool = False,
-    allow_local_capture_reader: bool = True,
 ) -> dict[str, Any]:
     """Use the complete source; decode the old layout for historical input only."""
 
     try:
         checked = complete_turn_host_source(request, operation="host_dispatch_context",
                                         include_session_lineage=include_session_lineage,
-                                        include_model_context=True,
-                                        allow_local_capture_reader=allow_local_capture_reader)
+                                        include_model_context=True)
     except RuntimeError as exc:
         raise ValueError("complete Turn contract rejected") from exc
     if checked is not None:
@@ -268,6 +340,7 @@ def extract_turn_authority(
         # Keep the old detached authority value without echoing its complete
         # bytes through the checked-source RPC.
         decision = deepcopy(_mapping(request["work_contract"]))
+        orientation = request.get("executor_handoff_orientation")
         return {**decision, "primary_action": primary_action,
             "execution_profile": _mapping(decision.get("execution_profile")),
             "replan_action_packet": decision.get("replan_action_packet") if checked["replan_admitted"] else None,
@@ -275,6 +348,8 @@ def extract_turn_authority(
             "_owner_blocker_guidance": checked.get("owner_blocker_guidance") is True,
             "_work_identity": dict(checked["work_identity"]),
             **({"_session_lineage": dict(checked["session_lineage"])} if include_session_lineage else {}),
+            **({"_executor_handoff_orientation": orientation.strip()}
+               if isinstance(orientation, str) and orientation.strip() else {}),
             "_model_input": projected_host_model_input(request, checked)}
 
     envelope = _mapping(request.get("turn_envelope"))
@@ -393,6 +468,9 @@ def extract_turn_authority(
     retry_remediation = request.get("retry_remediation")
     if isinstance(retry_remediation, str) and retry_remediation.strip():
         authority["retry_remediation"] = retry_remediation.strip()
+    orientation = request.get("executor_handoff_orientation")
+    if isinstance(orientation, str) and orientation.strip():
+        authority["_executor_handoff_orientation"] = orientation.strip()
     return authority
 
 
@@ -450,21 +528,26 @@ def render_prompt(
                 f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
                 f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)}).\n\n"
             )
+    authority_payload = (
+        model_input
+        if model_input is not None
+        else {k: v for k, v in authority.items() if k != "_executor_handoff_orientation"}
+    )
     authority_json = json.dumps(
-        model_input if model_input is not None else dict(authority),
+        authority_payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
-    task_ctx = model_input.get("task_context") if isinstance(model_input, Mapping) else None
-    detail_obj = model_input.get("detail_ref") if isinstance(model_input, Mapping) else None
-    is_replan_turn = bool(
-        (isinstance(detail_obj, Mapping) and detail_obj.get("replan_action_packet"))
-        or (isinstance(task_ctx, Mapping) and (
-            task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
-        ))
-        or authority.get("replan_action_packet")
-    )
+    # extract_turn_authority carries Core's decision, including explicit None
+    # when a different action won. Only detached inputs need a reader fallback.
+    is_replan_turn = bool(authority.get("replan_action_packet"))
+    if "replan_action_packet" not in authority and isinstance(model_input, Mapping):
+        task_ctx = _mapping(model_input.get("task_context"))
+        is_replan_turn = bool(
+            _mapping(model_input.get("detail_ref")).get("replan_action_packet")
+            or task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
+        )
     output_schema_rules = build_structured_result_schema_rules(
         allow_completion=allow_completion,
         has_execution_profile=bool(authority.get("execution_profile")),
@@ -476,6 +559,10 @@ def render_prompt(
         else authority.get("retry_remediation")
     )
     retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
+    execution_rules = (
+        "Respect workspace_guard, explicit approval requirements and stop conditions. "
+        f"{TURN_EXECUTION_BOUNDARY_RULE}{ADMITTED_TASK_SCOPE_RULE}"
+    )
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
 
@@ -491,6 +578,11 @@ def render_prompt(
             override_instruction=detail_read_instruction,
             inline_provenance_note=inline_provenance_note,
         )
+        effect_boundary_line = (
+            f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE}\n"
+            if OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE not in detail_boundary
+            else ""
+        )
         # Keep static execution + JSON output-schema rules at the top as a 100%
         # deterministic cacheable prefix before any volatile per-turn payload.
         static_prefix = (
@@ -498,12 +590,11 @@ def render_prompt(
             "Use task_context for the admitted work. The outer executor retains "
             "the complete original source and its control/effect instructions. Read "
             "interaction_contract.agent_channel.work_context and remaining required_reads "
-            "before primary_action; do not repeat fulfilled reads. Perform work only "
-            "when its contract allows it. Obey every supplied write scope, workspace "
-            "restriction, approval boundary and stop condition. Checkpointed approval "
-            "covers only active_write_scope; other approval gates remain.\n"
-            f"{TURN_EXECUTION_BOUNDARY_RULE}\n"
+            "before primary_action; do not repeat fulfilled reads. Read only missing details "
+            "by their specific pointers. Perform work only "
+            f"when its contract allows it. {execution_rules}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
+            f"{WORKFLOW_SKILLS_ROUTING_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
             "The selected Todo summary is not its full requirements, and Todo "
             "completion cannot close the Goal. Use execution_profile to size and "
@@ -511,12 +602,20 @@ def render_prompt(
             + (f"{work_segment}\n" if work_segment else "")
             + (f"{owner_blocker}\n" if owner_blocker else "")
             + f"{detail_boundary}\n"
-            + replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+            + effect_boundary_line
+            + (replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+               if is_replan_turn else "")
             + "\n"
             + output_schema_rules
             + "\n\n"
         )
-        instructions = static_prefix + retry_text + fold_instruction
+        handoff_orientation = str(
+            authority.get("_executor_handoff_orientation")
+            or authority.get("executor_handoff_orientation")
+            or ""
+        ).strip()
+        orientation_prefix = f"{handoff_orientation}\n\n" if handoff_orientation else ""
+        instructions = static_prefix + orientation_prefix + retry_text + fold_instruction
         full = f"{instructions}Turn request:\n{authority_json}"
         return deliver_model_input(instructions, model_input, full) if deliver_model_input else full
 
@@ -543,32 +642,28 @@ def render_prompt(
             "check its Goal/Agent/Turn and action_signature.source_decision_hash. "
             "Never re-enter quota admission for a detail read. Missing or invalid evidence "
             "holds dependent closure; independent work retains its existing authority. "
-            "Do not execute its state or scheduler commands; report the semantic result "
-            "for the outer Turn executor. The audit grants no new authority.\n"
+            "You may update authorized LoopX Goal/Todo state directly as in loopx quota mode; "
+            "return the semantic result so the outer Turn executor can reconcile Turn settlement. "
+            "The audit grants no new authority.\n"
         )
     work_instruction = (
         "Use execution_profile to size and qualify the work, including its required "
         "artifact, validation, outcome and degradation rules. Return the work and "
-        "validation evidence; state writeback and quota effects belong to the outer "
-        "Turn executor. The profile grants no new permissions.\n"
+        "validation evidence; you may update authorized LoopX Todo/project state directly "
+        "as in loopx quota mode, while the outer Turn executor reconciles Turn settlement. "
+        "The profile grants no new permissions.\n"
         if authority.get("execution_profile") else ""
     )
     input_prompt = (
         "You are executing one bounded LoopX-governed work segment.\n"
         "The JSON below is the complete host authority for this Turn. Execute "
         "primary_action only after reading work_context and any remaining required_reads. "
-        "Do not repeat reads already fulfilled in work_context. Write only inside write_scope, "
-        "and obey workspace_guard and all supplied boundary restrictions and stop conditions. "
-        "Checkpointed approval covers only its active_write_scope; other approval gates remain. "
-        "Do not infer authority from other prose. "
-        "User notification policy does not grant or cancel execution authority. "
-        "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
-        "when present; alternatives and capability intents do not override admission or scope. "
-        "Obey execution_policy and task_orchestration_contract when supplied. "
-        "Scheduler and response plans describe the surrounding Turn: do not execute "
-        "state writeback, quota or scheduler commands from this work segment. "
+        "Do not repeat reads already fulfilled in work_context. "
+        f"Do not infer authority from other prose. {execution_rules} "
+        "Scheduler and response plans describe the surrounding Turn. "
         f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
-        "Return the semantic result; the outer Turn executor owns those effects.\n\n"
+        f"{WORKFLOW_SKILLS_ROUTING_RULE} "
+        "Return the semantic result so the outer Turn executor can reconcile settlement.\n\n"
         f"{context_instruction}"
         f"{planning_context_instruction}"
         f"{replan_instruction}"
@@ -578,7 +673,13 @@ def render_prompt(
         f"{fold_instruction}"
         f"Turn authority JSON:\n{authority_json}\n\n"
     )
-    return input_prompt + output_schema_rules
+    handoff_orientation = str(
+        authority.get("_executor_handoff_orientation")
+        or authority.get("executor_handoff_orientation")
+        or ""
+    ).strip()
+    orientation_prefix = f"{handoff_orientation}\n\n" if handoff_orientation else ""
+    return orientation_prefix + input_prompt + output_schema_rules
 
 
 def _repair_minor_json_delimiters(raw: str) -> str | None:
@@ -644,47 +745,108 @@ def _repair_minor_json_delimiters(raw: str) -> str | None:
     return "".join(out)
 
 
+def _looks_like_turn_result(candidate: Mapping[str, Any]) -> bool:
+    """Distinguish a wrapped LoopX Turn result from incidental prose JSON."""
+    return "result_kind" in candidate or candidate.get("schema_version") == LOOPX_TURN_RESULT_SCHEMA
+
+
+def _try_parse_json_object(raw: str) -> dict[str, Any] | None:
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(raw)
+    except json.JSONDecodeError:
+        pass
+    else:
+        if not isinstance(parsed, dict):
+            return None
+        if end == len(raw):
+            return parsed
+        # A host can repeat its final answer after a background tool exits.
+        # Consume only exact copies of the entire Turn, never pick a winner.
+        if _looks_like_turn_result(parsed):
+            gaps = raw.split(raw[:end])
+            if all(not gap.strip(" \t\r\n") for gap in gaps):
+                return parsed
+    repaired = _repair_minor_json_delimiters(raw)
+    if repaired is None:
+        return None
+    try:
+        parsed = json.loads(repaired)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _unwrap_single_fence(value: str) -> str | None:
+    lines = value.splitlines()
+    if len(lines) < 2 or not lines[0].strip().startswith("```") or lines[-1].strip() != "```":
+        return None
+    inner_lines = lines[1:-1]
+    if any(line.strip().startswith("```") for line in inner_lines):
+        return None
+    return "\n".join(inner_lines).strip()
+
+
 def parse_model_json(text: str) -> dict[str, Any] | None:
     """Parse the host final assistant message as one JSON object.
 
-    Prefer exact JSON; fall back to the outermost object so a model that wraps
-    the result in prose or a code fence still produces a typed candidate.
+    Exact JSON and single-fence replies are parsed verbatim so explicit
+    contract errors remain diagnosable. When JSON is embedded in prose,
+    ignore incidental inline snippets and select the last Turn result object.
     """
-
     value = text.strip()
     if not value:
         return None
-    try:
-        parsed = json.loads(value)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
 
-    # Strip a Markdown code fence if present.
-    lines = value.splitlines()
-    if lines and lines[0].strip().startswith("```"):
-        lines = lines[1:]
-    if lines and lines[-1].strip().startswith("```"):
-        lines = lines[:-1]
-    value = "\n".join(lines).strip()
+    # Tier 1: whole-message JSON or a single fenced JSON block.
+    if value.startswith("{"):
+        return _try_parse_json_object(value)
+    fenced = _unwrap_single_fence(value)
+    if fenced is not None:
+        return _try_parse_json_object(fenced) if fenced.startswith("{") else None
 
+    # Tier 2: prose wrapping a Turn result JSON object (raw or fenced).
+    decoder = json.JSONDecoder()
+    matches: list[dict[str, Any]] = []
+    idx = 0
+    n = len(value)
+    while idx < n:
+        pos = value.find("{", idx)
+        if pos == -1:
+            break
+        # Skip inline backtick-quoted examples inside technical prose.
+        if pos > 0 and value[pos - 1] == "`":
+            idx = pos + 1
+            continue
+        try:
+            parsed, end_pos = decoder.raw_decode(value, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        # Reject trailing stray closers (e.g. "}}}") so malformed JSON fails closed.
+        if end_pos < n and value[end_pos] in "}]":
+            idx = end_pos + 1
+            continue
+        if isinstance(parsed, dict) and _looks_like_turn_result(parsed):
+            matches.append(parsed)
+        idx = end_pos
+    if matches:
+        return matches[-1]
+
+    # Fallback: minor delimiter repair on the last fenced block or outermost
+    # object, still requiring Turn-result shape so prose snippets stay prose.
+    for block in reversed(re.findall(r"```[^\n]*\n(.*?)```", value, flags=re.DOTALL)):
+        body = block.strip()
+        if body.startswith("{"):
+            parsed = _try_parse_json_object(body)
+            if parsed is not None and _looks_like_turn_result(parsed):
+                return parsed
     start = value.find("{")
     end = value.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    candidate = value[start : end + 1]
-    try:
-        parsed = json.loads(candidate)
-    except json.JSONDecodeError:
-        repaired = _repair_minor_json_delimiters(candidate)
-        if repaired is None:
-            return None
-        try:
-            parsed = json.loads(repaired)
-        except json.JSONDecodeError:
-            return None
-    return parsed if isinstance(parsed, dict) else None
+    if start != -1 and end > start and not (start > 0 and value[start - 1] == "`"):
+        parsed = _try_parse_json_object(value[start : end + 1])
+        if parsed is not None and _looks_like_turn_result(parsed):
+            return parsed
+    return None
 
 
 def _complete_material_fields(
@@ -703,6 +865,22 @@ def _complete_material_fields(
         result["next_action"] = result.get("recommended_action")
     if "classification" not in result:
         result["classification"] = kind
+
+
+def stopped_result_reason(journal: Mapping[str, Any], receipt: Mapping[str, Any]) -> str | None:
+    """Read a generated fallback only on the original stopped Turn, never from prose."""
+    host = journal.get("host_result")
+    if (journal.get("status") != "stopped" or journal.get("result_kind") != "wait"
+            or journal.get("receipt") != receipt or not isinstance(host, Mapping)
+            or host.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION
+            or host.get("turn_key") != receipt.get("turn_key") or host.get("result_kind") != "wait"):
+        return None
+    reason = host.get("classification")
+    if "summary" not in host and "recommended_action" not in host and reason in (
+        "no_typed_host_result", "unsupported_host_result_kind", "missing_host_execution_evidence",
+    ):
+        return str(reason)
+    return "wait"
 
 
 def build_result(
@@ -762,7 +940,7 @@ def build_result(
         }
     if kind in material_kinds and execution_profile_present(request):
         missing_evidence = [
-            field for field in HOST_RESULT_EVIDENCE_LIMITS
+            field for field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS
             if field not in candidate
         ]
         if missing_evidence:
@@ -775,7 +953,7 @@ def build_result(
                 "next_action": _bounded(
                     f"{host_name} returned a material result without required "
                     + " and ".join(missing_evidence)
-                    + "; rerun with typed public-safe work and validation evidence.",
+                    + "; rerun with typed public-safe work evidence.",
                     limit=TEXT_LIMITS["next_action"],
                 ),
                 "vision_unchanged_reason": _bounded(
@@ -833,3 +1011,197 @@ def build_result(
             limit=TEXT_LIMITS["vision_unchanged_reason"],
         )
     return result
+
+
+def split_evidence_text_chunks(text: str, max_item_chars: int) -> list[str]:
+    """Split a normalized evidence string cleanly at natural boundaries."""
+    if len(text) <= max_item_chars:
+        return [text]
+    chunks, rest, delimiters = [], text, ("; ", ". ", "；", "。", ", ", "，", " ")
+    while len(rest) > max_item_chars:
+        split_at, matched = next(((p, d) for d in delimiters if (p := rest.rfind(d, 1, max_item_chars)) > 0), (-1, ""))
+        if split_at <= 0:
+            chunks.append(rest[:max_item_chars])
+            rest = rest[max_item_chars:].lstrip()
+        elif matched in ("；", "。", "，"):
+            end = min(split_at + len(matched), max_item_chars)
+            chunks.append(rest[:end].strip())
+            rest = rest[end:].lstrip()
+        else:
+            head = rest[:split_at].rstrip()
+            if matched == ". " and len(head) + 1 <= max_item_chars:
+                head += "."
+            chunks.append(head)
+            rest = rest[split_at + len(matched):].lstrip()
+    if rest:
+        chunks.append(rest)
+    return [c for c in chunks if c]
+
+
+def append_bounded_ellipsis(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if limit <= 3:
+        return text[:limit]
+    if len(text) + 3 <= limit and not text.endswith("..."):
+        return text + "..."
+    return (text[: max(1, limit - 3)].rstrip() or text[: max(1, limit - 3)]) + "..."
+
+
+def redact_turn_detail(raw: object) -> str:
+    """Remove private fragments before the caller applies its own size budget."""
+    import re
+
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, find_public_safe_local_path
+
+    text = str(raw or "").strip()
+    # A path detector or an earlier Chat display mask may match only a
+    # prefix. Omit that item before splitting, preserving adjacent checks.
+    if find_public_safe_local_path(text) or "[local-path]" in text or re.search(r"\bfile:/(?!/)", text, re.I):
+        return "<local-path-redacted>"
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
+    return text
+
+
+def _prepare_public_safe_evidence_chunks(
+    raw: object, *, field: str, max_items: int, max_item_chars: int,
+) -> tuple[list[str], list[str]] | None:
+    from ...authority import validate_public_safe_text
+
+    if not isinstance(raw, list) or not raw or not all(isinstance(i, str) and i.strip() for i in raw):
+        return None
+    normalized_items: list[str] = []
+    for idx, item in enumerate(raw):
+        cleaned = " ".join(cast(str, item).split()).strip()
+        if field == "validation_evidence":
+            # Redact before splitting so a private fragment cannot straddle
+            # chunks or cause the rest of the checks to lose their capture.
+            cleaned = redact_turn_detail(cleaned)
+        try:
+            validate_public_safe_text(f"host_result.{field}[{idx}]", cleaned)
+        except ValueError:
+            return None
+        normalized_items.append(cleaned)
+    chunks = [c for item in normalized_items for c in split_evidence_text_chunks(item, max_item_chars)]
+    if len(chunks) > max_items:
+        merged: list[str] = []
+        for chunk in chunks:
+            if merged and len(merged[-1]) + 2 + len(chunk) <= max_item_chars:
+                merged[-1] = f"{merged[-1]}; {chunk}"
+            else:
+                merged.append(chunk)
+        chunks = merged
+    return normalized_items, chunks
+
+
+def _bound_evidence_chunks(
+    chunks: list[str], *, max_items: int, max_item_chars: int, max_total_chars: int,
+    recovery_sha256: str | None = None,
+) -> list[str]:
+    if len(chunks) <= max_items and sum(len(c) for c in chunks[:max_items]) <= max_total_chars:
+        return list(chunks)
+    candidates = chunks[:max_items]
+    if recovery_sha256 and BARE_SHA256_PATTERN.fullmatch(recovery_sha256):
+        suffix = f"... (sha256:{recovery_sha256})"
+        if len(suffix) < min(max_item_chars, max_total_chars):
+            text_budget, tail_cap, bounded_d, used = max_total_chars - len(suffix), max_item_chars - len(suffix), [], 0
+            for chunk in candidates:
+                rem = text_budget - used
+                if rem <= 0:
+                    break
+                if len(chunk) > rem or len(chunk) > max_item_chars:
+                    prefix = chunk[: max(1, min(tail_cap, rem))].rstrip() or chunk[: max(1, min(tail_cap, rem))]
+                    if len(prefix) <= rem:
+                        return [*bounded_d, prefix + suffix]
+                    break
+                bounded_d.append(chunk)
+                used += len(chunk)
+            if bounded_d:
+                last = bounded_d[-1]
+                bounded_d[-1] = (
+                    (last.rstrip() if len(last) + len(suffix) <= max_item_chars and used + len(suffix) <= max_total_chars
+                     else (last[: max(1, tail_cap)].rstrip() or last[: max(1, tail_cap)])) + suffix
+                )
+                return bounded_d
+            first = candidates[0]
+            return [(first[: max(1, min(tail_cap, text_budget))].rstrip() or first[:1]) + suffix]
+    bounded, used = [], 0
+    for chunk in candidates:
+        rem = max_total_chars - used
+        if rem <= 0:
+            break
+        if len(chunk) > rem or len(chunk) > max_item_chars:
+            bounded.append(append_bounded_ellipsis(chunk, min(max_item_chars, rem)))
+            used += len(bounded[-1])
+            break
+        bounded.append(chunk)
+        used += len(chunk)
+    if bounded and not bounded[-1].endswith("..."):
+        bounded[-1] = append_bounded_ellipsis(bounded[-1], min(max_item_chars, len(bounded[-1]) + (max_total_chars - used)))
+    return bounded
+
+
+def _pin_turn_evidence(
+    fields: dict[str, list[str]], turn_key: str, resolve: Callable[[], Path | None] | None,
+) -> str | None:
+    if not fields or resolve is None or (root := resolve()) is None:
+        return None
+    from .decision_capture import capture_context_recovery
+
+    digest = capture_context_recovery(
+        {"turn_key": turn_key, "evidence": fields}, runtime_root=root, index_and_select=False,
+    ).get("sha256")
+    return digest if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest) else None
+
+
+def normalize_turn_evidence_candidate(
+    candidate: Mapping[str, object], *, turn_key: str = "",
+    runtime_root_resolver: Callable[[], Path | None] | None = None,
+) -> dict[str, object]:
+    """Canonicalize fresh evidence before kernel validation. Never reinterpret receipts."""
+    normalized = dict(candidate)
+    kind = normalized.get("result_kind")
+    if (kind == "wait" and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key)
+            and normalized.get("turn_key", turn_key) == turn_key):
+        # A separate resumption condition can stand alone. Keep it intact and
+        # pin the complete explanation before replacing any optional prose.
+        from ...authority import validate_public_safe_text
+
+        summary, action = normalized.get("summary"), normalized.get("next_action")
+        if (isinstance(summary, str) and len(summary.strip()) > TEXT_LIMITS["summary"]
+                and isinstance(action, str) and 0 < len(action.strip()) <= TEXT_LIMITS["next_action"]):
+            try:
+                validate_public_safe_text("host_result.summary", summary)
+                validate_public_safe_text("host_result.next_action", action)
+            except ValueError:
+                return normalized
+            digest = _pin_turn_evidence({"summary": [summary]}, turn_key, runtime_root_resolver)
+            if digest:
+                normalized["summary"] = f"sha256:{digest}"
+        return normalized
+    if not isinstance(kind, str) or (kind not in MATERIAL_KINDS and kind != "validated_completion"):
+        return normalized
+    prepared_by_field: dict[str, tuple[list[str], list[str]]] = {}
+    overflow_fields: dict[str, list[str]] = {}
+    for field, (max_items, max_item_chars, max_total_chars) in HOST_RESULT_EVIDENCE_LIMITS.items():
+        raw = normalized.get(field)
+        # One paragraph carries the same evidence as a one-item list. Validate
+        # it in full before splitting so a private tail cannot be hidden.
+        prepared = _prepare_public_safe_evidence_chunks(
+            [raw] if isinstance(raw, str) else raw, field=field, max_items=max_items, max_item_chars=max_item_chars,
+        )
+        if prepared is not None:
+            prepared_by_field[field] = prepared
+            if len(prepared[1]) > max_items or sum(len(c) for c in prepared[1][:max_items]) > max_total_chars:
+                overflow_fields[field] = prepared[0]
+    recovery_sha256 = _pin_turn_evidence(overflow_fields, turn_key, runtime_root_resolver)
+    for field, (_, chunks) in prepared_by_field.items():
+        if field in overflow_fields and not recovery_sha256 and isinstance(normalized[field], str):
+            continue  # Leave unpinned scalar overflow for strict kernel validation.
+        max_items, max_item_chars, max_total_chars = HOST_RESULT_EVIDENCE_LIMITS[field]
+        normalized[field] = _bound_evidence_chunks(
+            chunks, max_items=max_items, max_item_chars=max_item_chars, max_total_chars=max_total_chars,
+            recovery_sha256=recovery_sha256 if field in overflow_fields else None,
+        )
+    return normalized

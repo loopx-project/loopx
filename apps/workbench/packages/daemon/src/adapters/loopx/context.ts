@@ -1,7 +1,21 @@
+import type { SessionRetrievalPromptMode } from '../../worker-session-retrieval.js';
 import type { GoalState } from './status.js';
 import type { LoopxBinding } from './binding.js';
 
+export interface GoalContextRetrievalHints {
+  workers?: boolean;
+  peers?: boolean;
+  handover?: boolean;
+}
+
+export interface GoalContextOptions {
+  sessionRetrievalEnabled?: boolean;
+  sessionRetrievalPromptMode?: SessionRetrievalPromptMode;
+  sessionRetrievalGatedHints?: GoalContextRetrievalHints;
+}
+
 const PERMISSION_TEXT: Record<LoopxBinding['permission'], string> = {
+  full_access: '完全访问（无沙箱）：可以在工作区外读写并执行命令。操作仍须符合用户授权。',
   read_only: '只读：可以读取项目和 Goal 状态，不能写任何文件，也不要尝试执行会改动环境的命令。',
   workspace_auto: '工作区内自动：只改 Goal 的项目目录，不要写目录之外的任何东西。',
 };
@@ -16,10 +30,15 @@ function todoLines(label: string, group: GoalState['agentTodos']): string[] {
  * what the core's own chat gives its Goal sessions: the Goal's identity, its current state and the
  * boundary the conversation runs under. A state that could not be read is said so, never filled in.
  */
-export function goalContextBlock(binding: LoopxBinding, state: GoalState | null, unavailable?: string): string {
+export function goalContextBlock(
+  binding: LoopxBinding,
+  state: GoalState | null,
+  unavailable?: string,
+  opts: GoalContextOptions = {},
+): string {
   const lines = [
     '<loopx-context kind="loop">',
-    '这是一个 LoopX Goal 主对话，你是用户的常驻总控与管家：必须保持轻快响应、随时能与用户交流，不要自己闷头长跑占线阻塞整个 loop。',
+    '这是 LoopX Goal 的执行会话。沿用当前 Goal 的待办和回传路径。',
     `Goal：${state?.title ?? binding.goalId}（${binding.goalId}）`,
     `权限：${PERMISSION_TEXT[binding.permission]}`,
     `工作目录：${binding.workspace}`,
@@ -31,9 +50,30 @@ export function goalContextBlock(binding: LoopxBinding, state: GoalState | null,
   } else {
     lines.push(`Goal 状态暂时读不到（${unavailable ?? '未知原因'}）。不要凭记忆说明进度，需要时请用户刷新。`);
   }
+  const peerEligible = Boolean(
+    binding.goalInstanceId && !binding.goalMissing && (binding.basis === 'workbench' || binding.basis === 'core'),
+  );
+  const promptMode: SessionRetrievalPromptMode = !opts.sessionRetrievalEnabled
+    ? 'off'
+    : (opts.sessionRetrievalPromptMode ?? 'off');
+  if (promptMode === 'passive') {
+    if (peerEligible) {
+      lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
+    }
+    lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate`。后续 timeline、search、read-slice 保留返回的 --binding-ref。默认预览，加 --execute 只读检索。');
+  } else if (promptMode === 'gated') {
+    const hints = opts.sessionRetrievalGatedHints;
+    if (peerEligible && hints?.peers) {
+      lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
+    }
+    if (hints?.workers) {
+      lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate --scope workers --execute`。后续 timeline、search、read-slice 保留返回的 --binding-ref。');
+    }
+    if (hints?.handover) {
+      lines.push('需要回查交接前任或前序失败轮次的历史证据时，使用 `loopx-context session locate --scope handover --execute`。后续 timeline、search、read-slice 均保留 --scope handover 和返回的会话或执行绑定。');
+    }
+  }
   lines.push(
-    '分工边界：问进度、短查证、答疑、一句话规划直接回复；凡是写代码、改多文件、跑编译/单测/长耗时命令、浏览器验证，或多线并行工作，默认优先调用 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context" main-dispatch [--agent AGENT_ID] [--model MODEL_ID] --title TITLE --message-file FILE --request-id <stable-key>`（或 `--message TEXT`；省略 `--agent` 时自动使用本机默认可用编程 Agent；重试同一派工请复用相同的 `--request-id` 以防重复创建）派给子 Agent 在后台执行。拿到派工回执后立即向用户报告「受派 Agent、任务 ID 与目标」并结束本轮，把主对话立刻释放出来。',
-    '主对话派工无需开启聊天协作，直接执行 `loopx-context main-dispatch` 即可，并可用 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context" main-tasks` 查看本 loop 已派任务状态与结果。派出的子任务默认纳入本 loop 自动督办（瞬态报错续跑、空闲自动验收与有界返工），遇到越权审批、对外发送、不可逆操作或需用户拍板的事项会自动汇入「要你处理」。',
     'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',
     '</loopx-context>',
     '',

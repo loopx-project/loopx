@@ -24,7 +24,7 @@ from contextlib import contextmanager, nullcontext, redirect_stdout, redirect_st
 from typing import Any
 
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
-from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport, native_checkpoint_reader
+from loopx.extensions.codex_stdio import StdioNativeGoalTransport, native_checkpoint_reader
 
 
 def _retained_history(request, session_id: str) -> list[dict[str, Any]]:
@@ -250,7 +250,7 @@ def native_failed_turn(env: dict[str, str], session_id: str, *, failure_kind: st
     the exact returned error digest and a precise provider rollout cursor.
     This observation starts no Turn and supplies no checkpoint.
     """
-    from loopx.control_plane.turn_driver.codex_cli import _codex_error_info_category
+    from .codex_exec import codex_error_info_category
     from loopx.control_plane.turn_driver.host_failure import require_host_failure_kind
     from .codex_rollout_file import read_failed_turn_cursor
 
@@ -293,7 +293,7 @@ def native_failed_turn(env: dict[str, str], session_id: str, *, failure_kind: st
         error_digest = native_failure_error_digest(error) if returned_error_sha256 is not None else None
         error_projection = (native_failure_error_digest(error, cli_projection=True)
                             if returned_error_sha256 is not None else None)
-        category, structured = _codex_error_info_category(error.get('codexErrorInfo') if isinstance(error, dict) else None)
+        category, structured = codex_error_info_category(error.get('codexErrorInfo') if isinstance(error, dict) else None)
         start, end = tail.get("startedAt"), tail.get("completedAt")
         end_bound = process_stopped_at if cursor is not None else math.ceil(process_stopped_at)
         if (tail.get("status") != "failed"
@@ -384,7 +384,9 @@ def _verify_interrupted_guard(turns: list[dict], guard: dict) -> None:
     are unsupported, even if they eventually call quota. CLI parsing owns option
     semantics; this adapter binds the native command item to the Host's held packet and rejects any later native item.
     """
-    from loopx.cli import build_parser
+    from loopx.cli_runtime import add_subcommand_format, build_cli_parser
+    from loopx.cli_commands.quota_registration import register_quota_command
+    from loopx.cli_commands.support_control_heartbeat_registration import register_heartbeat_control_commands
 
     tail = turns[-1]
     items = tail.get("items") or []
@@ -395,7 +397,9 @@ def _verify_interrupted_guard(turns: list[dict], guard: dict) -> None:
             item.get("aggregatedOutput") is not None or not item.get("id") or
             item.get("cwd") != guard["workspace"]):
         raise ValueError("native checkpoint has output or work beyond its pending guard")
-    parser = build_parser()
+    parser, subparsers = build_cli_parser()
+    register_quota_command(subparsers)
+    register_heartbeat_control_commands(subparsers, add_subcommand_format)
 
     def arguments(command: str) -> dict[str, Any]:
         argv, parsed = _guard_cli_arguments(command, guard, parser)

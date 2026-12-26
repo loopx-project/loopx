@@ -38,8 +38,12 @@ _ACTIONS = (
 
 
 def _parse_claims_json(raw: str | None) -> list[dict[str, Any]]:
-    if not raw:
+    if raw is None:
         return []
+    if not raw.strip():
+        raise ValueError(
+            "--claims-json must be a JSON array of claim objects (or omit the flag)"
+        )
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as error:
@@ -47,6 +51,51 @@ def _parse_claims_json(raw: str | None) -> list[dict[str, Any]]:
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise ValueError("--claims-json must be a JSON array of claim objects")
     return data
+
+
+def _resolve_project_dir(raw_project: object) -> Path:
+    text = str(raw_project)
+    if not text.strip():
+        raise ValueError("--project must be a non-empty directory path")
+    try:
+        candidate = Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"--project could not expand home directory: {exc}"
+        ) from exc
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    current = Path(candidate.anchor)
+    missing_stack: list[str] = []
+    for part in candidate.parts[1:]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if missing_stack:
+                missing_stack.pop()
+            else:
+                current = current.parent
+            continue
+        if missing_stack:
+            missing_stack.append(part)
+            continue
+        next_path = current / part
+        if next_path.is_symlink():
+            if not next_path.exists():
+                raise ValueError("--project must not be a broken symbolic link")
+            target = next_path.resolve()
+            if not target.is_dir():
+                raise ValueError("--project must be a directory path, not a regular file")
+            current = target
+        elif next_path.exists():
+            if not next_path.is_dir():
+                raise ValueError("--project must be a directory path, not a regular file")
+            current = next_path
+        else:
+            missing_stack.append(part)
+    for part in missing_stack:
+        current = current / part
+    return current.resolve()
 
 
 def _parse_contradiction_resolutions(values: list[str] | None) -> list[dict[str, Any]]:
@@ -207,13 +256,12 @@ def handle_deepresearch_command(
     action = getattr(args, "deepresearch_action", None)
     if action is None:
         raise ValueError("deepresearch requires an action: " + ", ".join(_ACTIONS))
-    project = Path(getattr(args, "project", ".")).expanduser().resolve()
-
     def emit(payload: dict[str, Any]) -> int:
         print_payload(payload, output_format(args), lambda data: _render_markdown(data))
         return 0 if payload.get("ok") is True else 1
 
     try:
+        project = _resolve_project_dir(getattr(args, "project", "."))
         if action == "start":
             state = start_research(
                 project,
@@ -335,7 +383,7 @@ def handle_deepresearch_command(
                 }
             )
         raise ValueError(f"unknown deepresearch action: {action}")
-    except (ValueError, LockAcquireTimeoutError) as error:
+    except (ValueError, OSError, LockAcquireTimeoutError) as error:
         payload: dict[str, Any] = {"ok": False, "error": str(error), "action": action}
         # Lock contention is an operational condition, not a crash: the JSON
         # contract must stay machine-consumable instead of leaking a traceback.
@@ -362,9 +410,10 @@ def _render_markdown(payload: dict[str, Any]) -> str:
         lines.append(f"- stopped: `{stop.get('stopped')}` ({'; '.join(stop.get('reasons', [])) or 'not yet'})")
         expedition = packet.get("next_expedition")
         if expedition:
-            lines.append(
-                f"- next expedition: {expedition['question_id']} — {expedition['text']}"
-            )
+            if expedition.get("kind") == "contradiction_resolution":
+                lines.append(f"- next expedition: {expedition['text']}. {expedition['guidance']}")
+            else:
+                lines.append(f"- next expedition: {expedition['question_id']} — {expedition['text']}")
         guidance = packet.get("terminal_guidance")
         if guidance:
             lines.append(

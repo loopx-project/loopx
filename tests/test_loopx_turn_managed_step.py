@@ -563,12 +563,6 @@ def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, prov
 
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
-    final_text = '"text": json.dumps(result)'
-    source = executable.read_text()
-    assert source.count(final_text) == 1
-    executable.write_text(source.replace(
-        final_text, '"text": os.environ.get("FAKE_CODEX_RAW_FINAL", json.dumps(result))',
-    ))
     monkeypatch.setenv("FAKE_CODEX_LOG", str(invocations))
     expected_reason = {
         "non_object": "codex_cli_final_result_not_object",

@@ -5,7 +5,7 @@ via subprocess invocations of `LOOPX_VERIFY_BIN` (defaulting to
 `[sys.executable, "-m", "loopx.entrypoint"]`), inspecting public JSON stdout
 envelopes, exit codes, and durable filesystem effects.
 
-Covers the seven core quota-settlement invariants:
+Covers the eight core quota-settlement invariants:
 - VT-QUOTA-SETTLE-01: Full Turn admission (`quota should-run`) ->
   `refresh-state --settle-turn --settlement-receipt` -> single-debit settlement
   and idempotent replay (zero duplicate debit on retry).
@@ -24,8 +24,13 @@ Covers the seven core quota-settlement invariants:
 - VT-QUOTA-SETTLE-06: Execution-loss closeout (`refresh-state --execution-loss-closeout`)
   after peer lease takeover commits no-spend settlement (`settled`, `no_spend=True`)
   and unblocks clean next-Turn admission without duplicate debit.
-- VT-QUOTA-SETTLE-07: Wrong-workspace closeout refusal retains owed recovery
-  under hostile `PATH` shadowing and settles once across File & SQLite.
+- VT-QUOTA-SETTLE-07: Root admission ignores retired approvals. Wrong-workspace closeout
+  preserves recovery and settles once under hostile `PATH` shadowing on File & SQLite.
+- VT-QUOTA-SETTLE-08: Child admission and replay preserve delegated scope without
+  applying or rewriting custom legacy approvals.
+- VT-QUOTA-SETTLE-09: Concurrent writeback settlement and Goal mutation preserve
+  single-debit settlement and clean replay without corruption, while a stopped
+  Goal rejects pending settlement fail-closed across File and SQLite.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -61,6 +66,8 @@ def _isolated_env(
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
     env["USERPROFILE"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env["LOOPX_USAGE_PING"] = "0"
     for key in (
         "LOOPX_REGISTRY",
@@ -146,6 +153,7 @@ def _bootstrap_goal(
     quota_compute: str = "1",
     init_git: bool = False,
     write_scopes: tuple[str, ...] = (),
+    parent: str | None = None,
 ) -> tuple[Path, Path, Path, Path, tuple[str, ...]]:
     home_dir = root / "home"
     home_dir.mkdir(parents=True, exist_ok=True)
@@ -242,6 +250,8 @@ def _bootstrap_goal(
         "VerifyTree quota settlement portable contract",
         "--no-global-sync",
     ]
+    if parent is not None:
+        boot_args.extend(["--role", "subagent", "--parent-goal-id", parent])
     for scope in write_scopes:
         boot_args.extend(["--write-scope", scope])
     rc_boot, boot, proc_boot = _run_json(
@@ -1173,6 +1183,10 @@ def test_vt_quota_settle_05_cadence_void_slot_blocked_pause_and_file_sqlite_pari
             home_dir=home_dir,
         )
         assert rc_g == 0 and guard["normal_delivery_allowed"] is True, (guard, p_g.stderr)
+        boundary = guard["goal_boundary"]
+        assert "requires_parent_approval" not in boundary
+        assert boundary["write_scope"] == []
+        assert "read-only by default" in boundary["guards"]
 
         settle_args = (
             *base_args,
@@ -1427,6 +1441,8 @@ def test_vt_quota_settle_06_execution_loss_closeout_and_clean_next_admission(
     tmp_path: Path,
 ) -> None:
     """VT-QUOTA-SETTLE-06: peer lease replacement triggers zero-spend execution-loss closeout and clears next admission."""
+    # Exercise a non-repository project even when the test runs inside a checkout.
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
     goal_id = "vt-quota-loss-06"
     owner_a = "vt-owner-a"
     peer_b = "vt-peer-b"
@@ -1678,7 +1694,7 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
         agent_a = "vt-peer-a"
         agent_b = "vt-peer-b"
         turn_id = f"vt-qs-07-turn-{provider}"
-        project_dir, home_dir, _registry, runtime_root, base_args = _bootstrap_goal(
+        project_dir, home_dir, registry, runtime_root, base_args = _bootstrap_goal(
             sub,
             goal_id=goal_id,
             agents=(agent_a, agent_b),
@@ -1686,6 +1702,10 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
             init_git=True,
             write_scopes=("docs/**",),
         )
+        # Replay a pre-upgrade root without inheriting obsolete approval prompts.
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        data["goals"][0]["coordination"]["requires_parent_approval"] = ["write", "publish", "production-action"]
+        registry.write_text(json.dumps(data), encoding="utf-8")
         linked_wt = sub / f"delivery-wt-{provider}"
         subprocess.run(
             ["git", "worktree", "add", "--quiet", "--detach", str(linked_wt)],
@@ -1727,6 +1747,10 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
             home_dir=home_dir,
         )
         assert rc_g == 0 and guard["normal_delivery_allowed"] is True, (guard, p_g.stderr)
+        boundary = guard["goal_boundary"]
+        assert "requires_parent_approval" not in boundary
+        assert boundary["write_scope"] == ["docs/**"]
+        assert "checkpointed_boundary_authority" not in boundary
         identity = guard["heartbeat_receipt"]["settlement_identity"]
 
         refresh_head = (
@@ -1834,6 +1858,341 @@ def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
             "settled_state": settled["settlement_progress"]["state"],
             "replay_idempotent": replay["idempotent_replay"],
             "spend_count": len(_spend_run_rows(runtime_root, goal_id)),
+        }
+
+    assert observed["file"] == observed["sqlite"], observed
+
+
+def test_vt_quota_settle_08_child_scope_survives_retired_approval(tmp_path: Path) -> None:
+    for provider in ("file", "sqlite"):
+        goal = f"approval-{provider}"
+        project, home, registry, runtime, args = _bootstrap_goal(
+            tmp_path / goal, goal_id=goal, provider=provider, parent="controller",
+            write_scopes=("docs/**",),
+        )
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        child = data["goals"][0]
+        assert child["parent_goal_id"] == "controller"
+        assert "requires_parent_approval" not in child["coordination"]
+        child["coordination"]["requires_parent_approval"] = ["publish", "custom"]
+        registry.write_text(json.dumps(data), encoding="utf-8")
+        todo, _, _ = _add_and_claim_todo(
+            args, goal_id=goal, agent_id="vt-agent", text="Check release documentation.",
+            lease_key=f"claim-{goal}", cwd=project, home_dir=home,
+        )
+        stored = registry.read_bytes()
+        admission = (
+            *args, "quota", "should-run", "--codex-app", "--context-delivery", "off",
+            "--goal-id", goal, "--agent-id", "vt-agent", "--todo-id", todo,
+            "--turn-instance-id", f"turn-{goal}", "--available-capability", "filesystem_read",
+        )
+        rc, guard, proc = _run_json(*admission, cwd=project, home_dir=home)
+        assert rc == 0 and guard["normal_delivery_allowed"] is True, (guard, proc.stderr)
+        boundary = guard["goal_boundary"]
+        assert "requires_parent_approval" not in boundary
+        assert boundary["write_scope"] == ["docs/**"]
+        assert "checkpointed_boundary_authority" not in boundary
+        identity = guard["heartbeat_receipt"]["settlement_identity"]
+        rc, replay, proc = _run_json(*admission, cwd=project, home_dir=home)
+        assert rc == 0 and replay["heartbeat_receipt"]["status"] == "replayed", (replay, proc.stderr)
+        assert replay["heartbeat_receipt"]["settlement_identity"] == identity
+        assert replay["goal_boundary"] == boundary
+        assert registry.read_bytes() == stored
+        assert not _spend_run_rows(runtime, goal)
+
+
+def test_vt_quota_settle_09_concurrent_writeback_contention_and_stopped_goal_parity(
+    tmp_path: Path,
+) -> None:
+    """VT-QUOTA-SETTLE-09: Concurrent writeback contention settles once and stopped Goal fails closed."""
+    observed: dict[str, dict[str, Any]] = {}
+
+    for provider in ("file", "sqlite"):
+        sub = tmp_path / f"contention-{provider}"
+        goal_id = f"vt-contention-{provider}"
+        project_dir, home_dir, registry_path, runtime_root, base_args = _bootstrap_goal(
+            sub,
+            goal_id=goal_id,
+            provider=provider,
+            quota_compute="3",
+        )
+        todo_1, lease_1, _ = _add_and_claim_todo(
+            base_args,
+            goal_id=goal_id,
+            agent_id="vt-agent",
+            text="Verify concurrent writeback settlement safety.",
+            lease_key=f"vt-09-lease-1-{provider}",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        turn_1 = f"vt-09-turn-1-{provider}"
+        rc_admit, admit, p_admit = _run_json(
+            *base_args,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--context-delivery",
+            "off",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            "vt-agent",
+            "--todo-id",
+            todo_1,
+            "--turn-instance-id",
+            turn_1,
+            "--available-capability",
+            "filesystem_read",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_admit == 0 and admit["normal_delivery_allowed"] is True, (admit, p_admit.stderr)
+        identity_1 = admit["heartbeat_receipt"]["settlement_identity"]
+
+        settle_cli_args = (
+            *base_args,
+            "refresh-state",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            "vt-agent",
+            "--todo-id",
+            todo_1,
+            "--turn-instance-id",
+            turn_1,
+            "--classification",
+            "validated_progress",
+            "--delivery-batch-scale",
+            "implementation",
+            "--delivery-outcome",
+            "outcome_progress",
+            "--delivery-boundary",
+            "in_flight_continuation",
+            "--task-lease-idempotency-key",
+            str(lease_1["idempotency_key"]),
+            "--task-lease-expected-version",
+            str(lease_1["version"]),
+            "--no-global-sync",
+            "--suppress-external-sinks",
+            "--settle-turn",
+            "--settlement-receipt",
+        )
+        settle_args = [*_cli_executable(), "--format", "json", *settle_cli_args]
+        add_args = [
+            *_cli_executable(),
+            "--format",
+            "json",
+            *base_args,
+            "todo",
+            "add",
+            "--goal-id",
+            goal_id,
+            "--role",
+            "agent",
+            "--text",
+            "Concurrent backlog item during settlement.",
+            "--priority",
+            "P2",
+            "--action-kind",
+            "validate",
+            "--required-capability",
+            "filesystem_read",
+            "--execute",
+        ]
+
+        env = _isolated_env(home_dir)
+        proc_a = subprocess.Popen(
+            settle_args,
+            cwd=project_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        proc_b = subprocess.Popen(
+            settle_args,
+            cwd=project_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        proc_c = subprocess.Popen(
+            add_args,
+            cwd=project_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+
+        out_a, err_a = proc_a.communicate(timeout=60)
+        out_b, err_b = proc_b.communicate(timeout=60)
+        out_c, err_c = proc_c.communicate(timeout=60)
+
+        payload_a = json.loads(out_a.strip()) if out_a.strip() else {}
+        payload_b = json.loads(out_b.strip()) if out_b.strip() else {}
+        payload_c = json.loads(out_c.strip()) if out_c.strip() else {}
+
+        # At least one concurrent settlement must succeed cleanly, and zero double-debit may occur.
+        settled_results = [
+            payload
+            for rc, payload in ((proc_a.returncode, payload_a), (proc_b.returncode, payload_b))
+            if rc == 0
+        ]
+        assert settled_results, (
+            (proc_a.returncode, payload_a, err_a),
+            (proc_b.returncode, payload_b, err_b),
+        )
+        for payload in settled_results:
+            assert payload["settlement_progress"]["state"] == "settled", payload
+            assert payload["settlement_identity"] == identity_1, payload
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+
+        # Idempotent replay after contention must always return rc=0 with the exact same identity.
+        rc_replay, replay, p_replay = _run_json(
+            *settle_cli_args,
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_replay == 0 and replay["idempotent_replay"] is True, (replay, p_replay.stderr)
+        assert replay["settlement_identity"] == identity_1
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+
+        # Concurrent todo add either succeeded immediately or can be retried cleanly without corruption.
+        if proc_c.returncode != 0:
+            rc_retry_add, payload_c, p_retry_add = _run_json(
+                *base_args,
+                "todo",
+                "add",
+                "--goal-id",
+                goal_id,
+                "--role",
+                "agent",
+                "--text",
+                "Concurrent backlog item during settlement.",
+                "--priority",
+                "P2",
+                "--action-kind",
+                "validate",
+                "--required-capability",
+                "filesystem_read",
+                "--execute",
+                cwd=project_dir,
+                home_dir=home_dir,
+            )
+            assert rc_retry_add == 0 and payload_c["ok"] is True, (payload_c, p_retry_add.stderr)
+        else:
+            assert payload_c.get("ok") is True, (payload_c, err_c)
+
+        rc_list, listed, p_list = _run_json(
+            *base_args,
+            "todo",
+            "list",
+            "--goal-id",
+            goal_id,
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_list == 0, (listed, p_list.stderr)
+        listed_ids = {item["todo_id"] for item in listed.get("todos", [])}
+        assert {todo_1, str(payload_c["todo_id"])}.issubset(listed_ids), listed
+
+        # Stopping the Goal before Turn 2 settles must fail closed with zero additional spend debit.
+        todo_2, lease_2, _ = _add_and_claim_todo(
+            base_args,
+            goal_id=goal_id,
+            agent_id="vt-agent",
+            text="Pending turn halted by owner stop.",
+            lease_key=f"vt-09-lease-2-{provider}",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        turn_2 = f"vt-09-turn-2-{provider}"
+        rc_admit2, admit2, p_admit2 = _run_json(
+            *base_args,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--context-delivery",
+            "off",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            "vt-agent",
+            "--todo-id",
+            todo_2,
+            "--turn-instance-id",
+            turn_2,
+            "--available-capability",
+            "filesystem_read",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_admit2 == 0 and admit2["normal_delivery_allowed"] is True, (
+            admit2,
+            p_admit2.stderr,
+        )
+
+        rc_stop, stop_out, p_stop = _run_json(
+            *base_args,
+            "goal-lifecycle",
+            "--goal-id",
+            goal_id,
+            "--operation",
+            "stop",
+            "--actor-kind",
+            "owner",
+            "--reason",
+            "VerifyTree stopped-goal writeback fail-closed check.",
+            "--execute",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_stop == 0 and stop_out["ok"] is True, (stop_out, p_stop.stderr)
+
+        rc_stopped, stopped_out, _ = _run_json(
+            *base_args,
+            "refresh-state",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            "vt-agent",
+            "--todo-id",
+            todo_2,
+            "--turn-instance-id",
+            turn_2,
+            "--classification",
+            "validated_progress",
+            "--delivery-batch-scale",
+            "implementation",
+            "--delivery-outcome",
+            "outcome_progress",
+            "--delivery-boundary",
+            "in_flight_continuation",
+            "--task-lease-idempotency-key",
+            str(lease_2["idempotency_key"]),
+            "--task-lease-expected-version",
+            str(lease_2["version"]),
+            "--no-global-sync",
+            "--suppress-external-sinks",
+            "--settle-turn",
+            "--settlement-receipt",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_stopped != 0, stopped_out
+        assert stopped_out.get("appended") is not True, stopped_out
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+
+        observed[provider] = {
+            "replay_idempotent": replay["idempotent_replay"],
+            "spend_after_contention": len(_spend_run_rows(runtime_root, goal_id)),
+            "stopped_rejected": rc_stopped != 0,
+            "stopped_not_appended": stopped_out.get("appended") is not True,
         }
 
     assert observed["file"] == observed["sqlite"], observed

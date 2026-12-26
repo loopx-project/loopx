@@ -333,13 +333,14 @@ def test_edgebench_cli_passes_semantic_unit_fold_to_sforge_worker(tmp_path: Path
 
     monkeypatch.setattr(edgebench_run, "SForgeWorker", StubWorker)
     monkeypatch.setattr(edgebench_run, "RecordingDockerBackend", StubBackend)
-    monkeypatch.setattr(
-        edgebench_run,
-        "run_agent",
-        lambda **kwargs: SimpleNamespace(
-            runtime_seconds=1.0, timed_out=False, best_score=1.0, total_rounds=1
-        ),
-    )
+
+    def fake_run_agent(**kwargs):
+        started = tmp_path / "runs" / kwargs["run_id"] / kwargs["task_spec"].task_id / "started_at"
+        started.parent.mkdir(parents=True, exist_ok=True)
+        started.write_text("0\n", encoding="utf-8")
+        return SimpleNamespace(runtime_seconds=1.0, timed_out=False, best_score=1.0, total_rounds=1)
+
+    monkeypatch.setattr(edgebench_run, "run_agent", fake_run_agent)
     monkeypatch.setattr(edgebench_run, "_write_native_final_result", lambda *a, **kw: None)
 
     rc = edgebench_run.main([
@@ -441,7 +442,7 @@ def test_harbor_install_chowns_runtime_and_control_dirs_for_non_root(
 
 @pytest.mark.parametrize(
     "fold_mode",
-    ["omitted", "disabled", "enabled"],
+    ["omitted", "disabled", "enabled", "long_horizon"],
 )
 def test_real_core_cli_turn_resume_semantic_unit_fold_omitted_disabled_enabled(
     tmp_path: Path, monkeypatch, fold_mode: str
@@ -639,7 +640,7 @@ interrupted.wait(5)
     }
     if fold_mode == "disabled":
         env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = json.dumps({"enabled": False})
-    elif fold_mode == "enabled":
+    elif fold_mode in {"enabled", "long_horizon"}:
         bloat_suffix = "verbose exploratory grep output for todo_turnreale2e01 " * 260
         env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = json.dumps({
             "enabled": True,
@@ -649,7 +650,7 @@ interrupted.wait(5)
                 {"todo_id": fixture["TODO_ID"], "step": 1, "output": bloat_suffix}
             ],
             "baseline_text": bloat_suffix,
-            "min_net_savings_tokens": 64,
+            **({"workload_class": "long_horizon"} if fold_mode == "long_horizon" else {"min_net_savings_tokens": 64}),
         })
 
     monkeypatch.chdir(project)
@@ -667,6 +668,14 @@ interrupted.wait(5)
         assert not fold_store_dir.exists()
     else:
         fold_outcome = turn_exec["semantic_unit_fold"]
+        if fold_mode == "long_horizon":
+            assert fold_outcome["operator"] == "KeepRaw"
+            assert fold_outcome["fallback_reason"] == "negative_net_savings"
+            assert fold_outcome["preserves_raw_state"] and fold_outcome["preserves_prefix_kv"]
+            assert fold_outcome["receipt_mu"] is None and fold_outcome["reclaim_range"] is None
+            assert fold_outcome["min_net_savings_tokens"] == 4096
+            assert 0 < fold_outcome["amortized_net_savings_tokens"] < 4096
+            return
         assert fold_outcome["operator"] == "FoldToReceipt"
         assert fold_outcome["status"] == "committed"
         assert fold_store_dir.is_dir()
@@ -713,37 +722,38 @@ def test_pending_turn_retry_refuses_omitted_to_enabled_fold_before_core(tmp_path
 def test_pending_turn_retry_refuses_threshold_change_and_allows_matching_config(tmp_path: Path):
     calls_log = tmp_path / "calls.jsonl"
     cli = _write_retry_fixture_cli(tmp_path, calls_log)
-    fold_64 = json.dumps({"enabled": True, "min_reclaim_chars": 64})
-    fold_128 = json.dumps({"enabled": True, "min_reclaim_chars": 128})
-    sha_64 = hashlib.sha256(fold_64.encode("utf-8")).hexdigest()
+    options = {"enabled": True, "workload_class": "long_horizon", "min_net_savings_tokens": 4096}
+    original = json.dumps(options)
+    original_sha = hashlib.sha256(original.encode("utf-8")).hexdigest()
     env = _base_turn_env(tmp_path) | {
         "LOOPX_CLI": str(cli),
-        LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: fold_64,
+        LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: original,
     }
 
     first = run_once(env)
     assert first["ok"] is False
     pending_path = tmp_path / "runtime" / "benchmark-pending-turn.json"
     pending_before = json.loads(pending_path.read_text(encoding="utf-8"))
-    assert pending_before["semantic_unit_fold_sha256"] == sha_64
-    assert pending_before["semantic_unit_fold_json"] == fold_64
+    assert pending_before["semantic_unit_fold_sha256"] == original_sha
+    assert pending_before["semantic_unit_fold_json"] == original
     assert pending_before["resume_turn_key"] == "sha256:" + "a" * 64
     assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
 
-    with pytest.raises(ValueError, match="original semantic_unit_fold configuration"):
-        run_once(env | {LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: fold_128})
+    for change in ({"min_net_savings_tokens": 8192}, {"workload_class": "routine_smoke"}, {"debug_allow_early_fold": True}):
+        with pytest.raises(ValueError, match="original semantic_unit_fold configuration"):
+            run_once(env | {LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: json.dumps(options | change)})
     assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
     assert json.loads(pending_path.read_text(encoding="utf-8")) == pending_before
 
     retry = run_once(env)
     assert retry["ok"] is True
     assert retry["turn_instance_id"] == pending_before["turn_instance_id"]
-    assert retry["semantic_unit_fold_sha256"] == sha_64
+    assert retry["semantic_unit_fold_sha256"] == original_sha
     assert not pending_path.exists()
     calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
     assert len(calls) == 2
     assert calls[1][calls[1].index("--resume-turn-key") + 1] == pending_before["resume_turn_key"]
-    assert calls[1][calls[1].index("--semantic-unit-fold-json") + 1] == fold_64
+    assert calls[1][calls[1].index("--semantic-unit-fold-json") + 1] == original
 
 
 def test_historical_pending_turn_missing_fold_sha256_defaults_to_omitted(tmp_path: Path):

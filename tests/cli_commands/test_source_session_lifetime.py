@@ -11,7 +11,7 @@ import time
 import pytest
 
 from loopx.cli import main
-from loopx.claude_goal_mode.scripts import connect as claude_connect
+from loopx.hosts.claude_goal_mode.scripts import connect as claude_connect
 from loopx.control_plane.goals import (
     source_session_recreation,
     source_session_registration,
@@ -467,6 +467,59 @@ def test_registration_reuses_reserved_instance_after_interruption(
     conflict = json.loads(capsys.readouterr().out)
     assert "requires an absent registry" in conflict["error"]
     assert registry_path.read_bytes() == before_replay
+
+
+@pytest.mark.parametrize("phase", ["reserved", "published", "receipt_only"])
+def test_legacy_registration_replays_only_the_original_request(tmp_path, capsys, monkeypatch, phase):
+    from loopx import bootstrap
+
+    project = tmp_path / "atlas"
+    registry = project / ".loopx" / "registry.json"
+    args = _registration_arguments(registry, project) + [
+        "--registered-agent", "agent-a", "--canonical-storage", "sqlite",
+    ]
+    build = bootstrap.build_goal_entry
+    gates = ["write", "publish", "production-action"]
+
+    def old_writer(**kwargs):
+        goal = build(**kwargs)
+        goal["coordination"]["requires_parent_approval"] = gates
+        return goal
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bootstrap, "build_goal_entry", old_writer)
+        if phase == "reserved":
+            patch.setattr(registry_codec.ProjectRegistryTransaction, "commit", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                main(args)
+        else:
+            assert main(args) == 0
+            capsys.readouterr()
+    (journal,) = registry.parent.glob(".loopx/lifecycle/goal-instance/journals/*/*.json")
+    original = json.loads(journal.read_text())
+    if phase == "receipt_only":
+        journal.unlink()
+    before = registry.read_bytes() if registry.exists() else None
+    assert main([*args, "--non-goal", "Different request"]) == 1
+    capsys.readouterr()
+    assert (registry.read_bytes() if registry.exists() else None) == before
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["replayed"] is (phase != "reserved")
+    assert result["request_digest"] == original["request_digest"]
+    assert result["goal_ref"] == original["goal_ref"]
+    assert result["execution_authority"] is False
+    assert result["storage_initialization"]["provider_revision"]
+    stored = _registry_payload(registry)["goals"][0]
+    assert "requires_parent_approval" not in result["goal"]["coordination"]
+    if phase != "reserved":
+        assert stored["coordination"].pop("requires_parent_approval") == gates
+    assert stored == result["goal"]
+    if before is not None:
+        assert registry.read_bytes() == before
 
 
 def test_registration_replays_original_receipt_after_goal_recreation(

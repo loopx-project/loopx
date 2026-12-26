@@ -7,6 +7,9 @@ import secrets
 
 
 TURN_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+# Keep the operation shape statically auditable. A 128-character Turn ID
+# reserves 16 for "managed-session." and 7 for ".replan" or "choice:".
+MANAGED_OPERATION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,105}")
 
 
 def normalize_turn_instance_id(value: str | None) -> str | None:

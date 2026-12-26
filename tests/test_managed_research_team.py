@@ -20,9 +20,10 @@ from loopx.control_plane.goals.acceptance import (  # noqa: E402
     configure_goal_acceptance, inspect_goal_acceptance, verify_goal_acceptance,
 )
 from loopx.chat.completed_todos import (  # noqa: E402
-    CompletedTodoPages, _goal_result_candidates, _verify_goal_result_page,
+    _goal_result_candidates, _verify_goal_result_page,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
+from loopx.control_plane.status.history_pages import CompletedTodoPages  # noqa: E402
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler  # noqa: E402
 
 
 @pytest.fixture(params=["file", "sqlite"])
@@ -235,13 +236,12 @@ def test_cloud_member_mcp_requires_bound_identity_and_completed_upstream(tmp_pat
 def test_mixed_team_cli_binds_profiles_and_canonical_acceptance(tmp_path, command):
     root = tmp_path / "mixed"
     result = subprocess.run([sys.executable, str(demo.HERE / "research_team.py"), command, str(root),
-                             "--team-size", "2", "1", "1", "--model", "example-model",
-                             "--environment-id", "example-environment"], capture_output=True, text=True)
+                             "--team-size", "2", "1"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     config = json.loads((root / "delegation-config.json").read_text())
-    assert len(config["bindings"]) == 4
+    assert len(config["bindings"]) == 3
     actors = {row["agent_id"] for row in config["bindings"]}
-    assert actors == {"codex-1", "codex-2", "dsh-1", "ark-1"}
+    assert actors == {"codex-1", "codex-2", "dsh-1"}
     for binding in config["bindings"]:
         assert binding["requesters"] == ["lead"]
         assert Path(binding["workspace"]).is_relative_to(root)
@@ -256,7 +256,7 @@ def test_mixed_team_cli_binds_profiles_and_canonical_acceptance(tmp_path, comman
     # upstream canonical task remains open. Production TS owns the rejection.
     with pytest.raises(RuntimeError, match="goal_acceptance_validation_rejected"):
         demo.complete(root, "dsh-1", "corrected")
-    for actor, revision in [("codex-1", "initial"), ("dsh-1", "corrected"), ("ark-1", "corrected")]:
+    for actor, revision in [("codex-1", "initial"), ("dsh-1", "corrected")]:
         demo.complete(root, actor, revision)
     with pytest.raises(RuntimeError, match="goal_acceptance_validation_rejected"):
         demo.complete(root, "lead", "report")
@@ -266,13 +266,12 @@ def test_mixed_team_cli_binds_profiles_and_canonical_acceptance(tmp_path, comman
 
 
 @pytest.mark.parametrize("options", [
-    ["--team-size", "1", "0", "1"],
-    ["--team-size", "1", "1", "1", "--topology", "local-led"],
+    ["--team-size", "1", "0"],
+    ["--team-size", "1", "1", "--topology", "local-led"],
 ])
 def test_cli_rejects_invalid_or_conflicting_composition_before_writes(tmp_path, options):
     root = tmp_path / "not-created"
-    result = subprocess.run([sys.executable, str(demo.HERE / "research_team.py"), "prepare", str(root),
-                             "--model", "example-model", "--environment-id", "example-environment", *options],
+    result = subprocess.run([sys.executable, str(demo.HERE / "research_team.py"), "prepare", str(root), *options],
                             capture_output=True, text=True)
     assert result.returncode == 2
     assert not root.exists()

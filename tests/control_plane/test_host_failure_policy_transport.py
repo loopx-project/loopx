@@ -113,6 +113,210 @@ def test_native_observation_keeps_scope_truth_encoding_and_private_receipt_field
     assert (receipt, attempt) == before
 
 
+def test_host_runner_classifies_chat_agent_errors_and_persists_journal_readback(tmp_path):
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from loopx.chat.oar_chat_adapter import OarChatAdapter
+    from loopx.chat.agent import CodexChatTimeoutError
+    from loopx.control_plane.turn_driver.executor import _host_result_stage, _run_host_runner
+    from loopx.control_plane.turn_driver.journal_store import (
+        load_turn_journal,
+        write_turn_journal_checkpoint,
+    )
+    from loopx.hosts.errors import CodexChatAgentError
+    from loopx.hosts.oar_client import OarHostError
+
+    def run_and_read_journal(name: str, runner):
+        turn_key = f"sha256:{name.ljust(64, '0')[:64]}"
+        effect_id = f"goal-host-failure:worker-1:todo_host_failure:{turn_key}"
+        identity = {
+            "schema_version": "quota_settlement_identity_v0",
+            "effect_id": effect_id,
+            "goal_id": "goal-host-failure",
+            "agent_id": "worker-1",
+            "todo_id": "todo_host_failure",
+            "turn_instance_id": turn_key,
+        }
+        plan = {
+            "schema_version": "loopx_turn_plan_v0",
+            "executable": True,
+            "execution_mode": "isolated-headless",
+            "turn_envelope": {
+                "goal_id": "goal-host-failure",
+                "agent_id": "worker-1",
+                "action": {"selected_todo": {"todo_id": "todo_host_failure"}},
+            },
+            "transaction": {
+                "turn_key": turn_key,
+                "lineage": {
+                    "goal_id": "goal-host-failure",
+                    "agent_id": "worker-1",
+                    "todo_id": "todo_host_failure",
+                },
+                "settlement_plan": {
+                    "schema_version": "quota_settlement_plan_v1",
+                    "identity": identity,
+                },
+            },
+            "host": {"kind": "oar", "executable": "built-in"},
+        }
+        journal = {
+            "schema_version": "loopx_turn_journal_v0",
+            "turn_key": turn_key,
+            "goal_id": "goal-host-failure",
+            "host": {"kind": "oar", "executable": "built-in"},
+            "status": "in_progress",
+            "completed_phases": [],
+            "plan": plan,
+            "host_attempt_count": 0,
+        }
+        journal_path = tmp_path / f"{name}.journal.json"
+        effects = {
+            "host_invoked": False,
+            "state_written": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        }
+        _host_result_stage(
+            plan,
+            {"turn_key": turn_key},
+            host_runner=runner,
+            argv=None,
+            completion_lifecycle_configured=False,
+            project=Path(tmp_path),
+            timeout_seconds=30.0,
+            journal=journal,
+            persist_journal=lambda row: write_turn_journal_checkpoint(journal_path, row),
+            effects=effects,
+        )
+        reloaded = load_turn_journal(journal_path)
+        assert reloaded is not None
+        record = normalize_host_failure_record(reloaded["host_failure"])
+        return reloaded, record, host_failure_retry_available(record)
+
+    # Scripted OarChatAdapter: unconfirmed aborts must NEVER inherit retryable cause;
+    # confirmed timeout and OAR loopx_failure=rate_limited must remain retryable.
+    class _ScriptedOarClient:
+        def __init__(self, *, prompt_exc=None, prompt_result=None, telemetry_exc=None, telemetry_result=None):
+            self._prompt_exc = prompt_exc
+            self._prompt_result = prompt_result
+            self._telemetry_exc = telemetry_exc
+            self._telemetry_result = telemetry_result
+
+        def ensure_session(self, **_kwargs):
+            return {"sessionKey": "oar-sess-1", "nativeSessionId": "native-1"}
+
+        def open_session(self, **_kwargs):
+            return {"sessionKey": "oar-sess-1", "nativeSessionId": "native-1", "model": "scripted-model"}
+
+        def prompt_stream(self, *_args, **_kwargs):
+            if self._prompt_exc is not None:
+                raise self._prompt_exc
+            return self._prompt_result
+
+        def session_telemetry(self, *_args, **_kwargs):
+            if self._telemetry_exc is not None:
+                raise self._telemetry_exc
+            return self._telemetry_result or {"running": False, "activeTurn": False}
+
+        def abort_turn(self, *_args, **_kwargs):
+            return {"ok": True}
+
+    def run_oar(name: str, client: _ScriptedOarClient):
+        adapter = OarChatAdapter(
+            runtime_id="scripted",
+            display_name="Scripted OAR",
+            work_dir=tmp_path,
+            session_id="native-1",
+            permission_mode="unrestricted_explicit",
+            oar_client=client,
+            hard_timeout_sec=30.0,
+        )
+        adapter._oar_session_key = "oar-sess-1"
+        adapter._launch_guard = nullcontext
+        policy = {
+            "type": "unrestricted_explicit",
+            "permissionMode": "unrestricted_explicit",
+            "sandboxEnforced": False,
+            "readOnlyEnforced": False,
+        }
+        return run_and_read_journal(
+            name,
+            lambda _req: adapter.start_native_task_turn("run task", None, policy),
+        )
+
+    reloaded, record, retryable = run_oar(
+        "e",
+        _ScriptedOarClient(
+            prompt_exc=OarHostError("oar_abort_unconfirmed", "fixture", failure_kind="transport_lost"),
+        ),
+    )
+    assert reloaded["reason"] == "CodexChatAgentError:oar_abort_unconfirmed"
+    assert record["kind"] == "unknown" and retryable is False
+
+    reloaded, record, retryable = run_oar(
+        "f",
+        _ScriptedOarClient(
+            prompt_exc=OarHostError("oar_prompt_timeout", "fixture", failure_kind="executor_timeout"),
+            telemetry_exc=TimeoutError("telemetry timed out"),
+        ),
+    )
+    assert reloaded["reason"] == "CodexChatAgentError:oar_abort_unconfirmed"
+    assert record["kind"] == "unknown" and retryable is False
+
+    reloaded, record, retryable = run_oar(
+        "g",
+        _ScriptedOarClient(
+            prompt_exc=OarHostError("oar_prompt_timeout", "fixture", failure_kind="executor_timeout"),
+            telemetry_result={"exited": True},
+        ),
+    )
+    assert reloaded["reason"] == "CodexChatTimeoutError:hard_timeout"
+    assert record["kind"] == "executor_timeout" and retryable is True
+
+    reloaded, record, retryable = run_oar(
+        "h",
+        _ScriptedOarClient(
+            prompt_result={
+                "kind": "completed",
+                "outcome": {"kind": "failed", "reason": "private-upstream-429"},
+                "loopx_failure": {"failure_kind": "rate_limited"},
+            },
+        ),
+    )
+    assert reloaded["reason"] == "CodexChatAgentError:rate_limited"
+    assert record["kind"] == "rate_limited" and retryable is True
+    assert "private-upstream-429" not in json.dumps(reloaded)
+
+    # Unlisted error_code must never leak into reason.
+    unlisted = CodexChatAgentError("private-msg", error_code="example_unlisted_17", gate=None)
+    obs_unlisted = _run_host_runner({}, runner=lambda _req: (_ for _ in ()).throw(unlisted))
+    assert obs_unlisted == {
+        "ok": False,
+        "reason": "CodexChatAgentError",
+        "returncode": None,
+        "failure_kind": "unknown",
+    }
+    assert "example_unlisted_17" not in obs_unlisted["reason"]
+
+    timeout_err = CodexChatTimeoutError("private-timeout-detail", gate=None)
+    obs_timeout = _run_host_runner({}, runner=lambda _req: (_ for _ in ()).throw(timeout_err))
+    assert obs_timeout["failure_kind"] == "executor_timeout"
+    assert "private-timeout-detail" not in obs_timeout["reason"]
+
+    obs_generic = _run_host_runner(
+        {},
+        runner=lambda _req: (_ for _ in ()).throw(RuntimeError("private-runtime-secret")),
+    )
+    assert obs_generic == {
+        "ok": False,
+        "reason": "RuntimeError",
+        "returncode": None,
+        "failure_kind": "unknown",
+    }
+
+
 def test_confirmed_native_success_does_not_require_later_failure_facts():
     from tests.test_external_scheduler_worker import worker
 

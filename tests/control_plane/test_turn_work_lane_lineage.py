@@ -169,6 +169,29 @@ def test_signed_work_lane_turn_plans_with_agent_scope_across_hosts(
     assert parsed.todo_id is None
 
 
+def test_inherited_property_is_not_a_work_lane_action() -> None:
+    source = _work_lane_decision(effective_action="lark_inbox_reply_due", with_settlement_plan=False)
+    source["effective_action"] = "constructor"
+    del source["work_lane_contract"]["lane"], source["work_lane_contract"]["obligation"]
+    assert work_lane_obligation_id_for_decision(source) is None
+
+
+def test_work_lane_launch_scope_requires_the_same_turn_and_obligation() -> None:
+    source = _work_lane_decision(effective_action="lark_inbox_reply_due")
+    decision = compose_turn_decision(source)
+    obligation = work_lane_obligation_id_for_decision(source)
+    assert obligation
+    args = dict(host="oar", requested_session_scope=None, decision=decision,
+                expected_turn_instance_id="turn-wl-fixture-01", expected_work_lane_obligation_id=obligation)
+    assert resolve_turn_session_scope(**args) == "agent"
+    for mismatch in (
+        {"expected_turn_instance_id": "another-turn"},
+        {"expected_work_lane_obligation_id": obligation + "-other"},
+        {"requested_session_scope": "todo"},
+    ):
+        assert resolve_turn_session_scope(**(args | mismatch)) == "todo"
+
+
 def test_tampered_or_unbound_work_lane_decisions_fail_closed() -> None:
     tampered = _work_lane_decision(
         effective_action="lark_inbox_reply_due",
@@ -558,6 +581,18 @@ def test_cli_turn_plan_and_run_once_settle_lark_inbox_work_lane_end_to_end(
     assert execution["effects"]["state_written"] is True
     assert execution["effects"]["quota_spent"] is True
     assert execution["receipt"]["lineage"]["work_lane_obligation_id"].startswith("work_lane-")
+    index_rows = [
+        json.loads(line)
+        for line in (runtime_root / "goals" / goal_id / "runs" / "index.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    lane_work_rows = [
+        row for row in index_rows
+        if row.get("work_lane_obligation_id") == execution["receipt"]["lineage"]["work_lane_obligation_id"]
+        and row.get("classification") != "quota_slot_spent"
+    ]
+    assert len(lane_work_rows) == 1
+    assert lane_work_rows[0]["turn_journal_key"] == execution["receipt"]["turn_key"]
 
     # 4. Also verify `operator_inbox_material_review_due` via CLI `turn plan --host codex-cli`.
     inbox_dir = project_dir / ".loopx" / "inbox" / "lark" / "work-lane"

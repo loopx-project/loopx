@@ -9,7 +9,7 @@ import json
 import shlex
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -18,21 +18,69 @@ from ..command_invocation import loopx_cli_argv
 from ..control_plane.effect_program import (
     SETTLEMENT_RECEIPT_SCHEMA_VERSION, SettlementStepKind, decode_settlement_receipt_payload,
 )
+from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict
+from ..control_plane.quota.execution_preparation import WritebackLockBusy
 from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
 )
+from ..file_lock import LockAcquireTimeoutError
+from ..paths import effective_runtime_root
+
+
+def refresh_from_current_source(
+    refresh: Callable[..., dict[str, Any]], /, *,
+    original: SettlementIdentity | None = None, root: Path | None = None, **request: Any,
+) -> dict[str, Any]:
+    """Share one fresh admission across stale reads and pre-write contention."""
+    try:
+        return refresh(**request)
+    except (StaleCanonicalQuotaSourceError, LockAcquireTimeoutError) as error:
+        if isinstance(error, WritebackLockBusy):
+            if original is not None and original != error.identity:
+                raise
+            original = error.identity
+        elif isinstance(error, LockAcquireTimeoutError) and not error.waited_for("refresh-state"):
+            # Unrelated lock timeouts still yield to their owners.
+            raise
+        if isinstance(error, LockAcquireTimeoutError) and (
+            original is None or not original.todo_id or request.get("dry_run")
+        ):
+            raise
+        goal, agent = request["goal_id"], request.get("agent_id")
+        todo, review = request.get("todo_id"), request.get("replan_obligation_id")
+        turn = request.get("turn_instance_id")
+        if not agent or not turn or not (todo or review):
+            raise
+        if not request.get("dry_run"):
+            registry = request["registry_path"]
+            if root is None:
+                root = effective_runtime_root(registry, request["runtime_root_override"])
+            if isinstance(error, WritebackLockBusy):
+                # The failed attempt has released all accounting locks. Wait
+                # once, then check the receipt and re-enter full lease admission.
+                error.wait_for_release()
+            prior = read_heartbeat_settlement(
+                root, goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=turn,
+                replan_obligation_id=review, registry_path=registry, goal_ref=request.get("goal_ref"),
+            )
+            if not prior:
+                raise
+            bound = prior.identity.value
+            if (not bound or (original is not None and bound != original)
+                    or (bound.goal_id, bound.agent_id, bound.todo_id, bound.replan_obligation_id,
+                        bound.turn_instance_id) != (goal, agent, todo, review, turn)
+                    or not prior.pending_writeback_for(bound)):
+                raise
+        return refresh(**request)
 
 
 def settle_requested_refresh(payload, args, registry_path, goal_ref):
     """Keep refresh's optional settlement composition with its existing owner."""
     if not getattr(args, "settle_turn", False):
         return
-    from ..control_plane.projects.registry_codec import load_registry
-    from ..paths import resolve_runtime_root
-
-    runtime_root = resolve_runtime_root(load_registry(registry_path), args.runtime_root)
+    runtime_root = effective_runtime_root(registry_path, args.runtime_root)
     settle_refreshed_turn(payload, registry_path=registry_path, runtime_root=runtime_root,
         goal_id=args.goal_id, agent_id=args.agent_id, todo_id=args.todo_id,
         replan_obligation_id=args.replan_obligation_id,
@@ -41,6 +89,28 @@ def settle_requested_refresh(payload, args, registry_path, goal_ref):
             Path(args.delivery_workspace_path)
             if args.delivery_workspace_path else None
         ))
+    progress = payload.get("settlement_progress")
+    wait = payload.get("blocked_retry")
+    if (payload.get("ok") is True and not payload.get("dry_run") and args.todo_id and goal_ref is None
+            and isinstance(progress, Mapping)
+            and progress.get("state") == "settled"
+            and progress.get("closeout_kind") == "typed_blocked_writeback_no_spend"
+            and (wait is None or isinstance(wait, Mapping) and wait.get("schema_version") == "quota_blocked_causal_wait_v0")):
+        from ..control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result
+
+        try:
+            payload["causal_wait_lease_retirement"] = effect_runtime_result(
+                "quota.causal_wait_lease.retire",
+                {"runtime_root": str(runtime_root.resolve()), "goal_id": args.goal_id, "agent_id": args.agent_id,
+                 "todo_id": args.todo_id, "turn_instance_id": args.turn_instance_id},
+                timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+            )
+        except (OSError, RuntimeError, ValueError):
+            # The Turn is already settled. Retry the same refresh identity to
+            # recover a lost retirement result; never repeat admission or spend.
+            payload["causal_wait_lease_retirement"] = {
+                "released": None, "reason_code": "lease_retirement_readback_required",
+            }
     if getattr(args, "settlement_receipt", False):
         from ..control_plane.quota.error_codes import QuotaDecisionTransportError
         try:

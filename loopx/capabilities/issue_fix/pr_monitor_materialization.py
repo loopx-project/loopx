@@ -6,21 +6,49 @@ not permission to borrow another execution's lease or bypass Todo admission.
 from __future__ import annotations
 
 import hashlib
+from importlib import import_module
 import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from ...control_plane.todos.monitor_metadata import MonitorPollObservation
-from ...control_plane.coordination.local_authority import LOCAL_AUTHORITY_SOURCES
-from ...control_plane.todos.provider_projection import settle_canonical_todo_projection
-from ...control_plane.work_items.task_lease import (
-    acquire_task_lease, inspect_task_lease, release_task_lease,
-    runtime_root_from_registry, TaskLeaseError,
-)
-from ...control_plane.todos.mutation_api import add_goal_todo, complete_goal_todo, update_goal_todo
-from ...control_plane.todos.list_readback import list_goal_todos
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "EffectRuntimeRejected": ("loopx.control_plane.effect_runtime", "EffectRuntimeRejected"),
+    "effect_runtime_result": ("loopx.control_plane.effect_runtime", "effect_runtime_result"),
+    "MonitorPollObservation": ("loopx.control_plane.todos.update_intent", "MonitorPollObservation"),
+    "LOCAL_AUTHORITY_SOURCES": ("loopx.control_plane.coordination.local_authority", "LOCAL_AUTHORITY_SOURCES"),
+    "settle_canonical_todo_projection": (
+        "loopx.control_plane.todos.provider_projection",
+        "settle_canonical_todo_projection",
+    ),
+    "acquire_task_lease": ("loopx.control_plane.work_items.task_lease", "acquire_task_lease"),
+    "inspect_task_lease": ("loopx.control_plane.work_items.task_lease", "inspect_task_lease"),
+    "release_task_lease": ("loopx.control_plane.work_items.task_lease", "release_task_lease"),
+    "runtime_root_from_registry": ("loopx.control_plane.work_items.task_lease", "runtime_root_from_registry"),
+    "TaskLeaseError": ("loopx.control_plane.work_items.task_lease", "TaskLeaseError"),
+    "add_goal_todo": ("loopx.control_plane.todos.mutation_api", "add_goal_todo"),
+    "complete_goal_todo": ("loopx.control_plane.todos.mutation_api", "complete_goal_todo"),
+    "update_goal_todo": ("loopx.control_plane.todos.mutation_api", "update_goal_todo"),
+    "list_goal_todos": ("loopx.control_plane.todos.list_readback", "list_goal_todos"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 ISSUE_FIX_GROUPED_MONITOR_WRITEBACK_SCHEMA_VERSION = "issue_fix_grouped_monitor_writeback_v0"
 DEFAULT_ISSUE_FIX_MONITOR_CADENCE = "30m"
@@ -50,14 +78,15 @@ def _load_lifecycle_rows(path: Path) -> list[dict[str, Any]]:
 
 def _plan(*, registry_path: Path, goal_id: str, project: Path,
           rows: list[dict[str, Any]], cadence: str, generated_at: str, runtime_root: Path) -> tuple[dict[str, Any], str | None]:
-    source = list_goal_todos(registry_path=registry_path, goal_id=goal_id, role="agent", project=project,
+    source = _resolve("list_goal_todos")(registry_path=registry_path, goal_id=goal_id, role="agent", project=project,
                              runtime_root_arg=str(runtime_root))
+    rejected_err = _resolve("EffectRuntimeRejected")
     try:
-        plan = effect_runtime_result("capabilities.issue_fix.monitor_reconciliation.plan", {
+        plan = _resolve("effect_runtime_result")("capabilities.issue_fix.monitor_reconciliation.plan", {
             "schema_version": "loopx_issue_fix_monitor_plan_request_v0", "ledger_rows": rows,
             "todos": source["todos"], "cadence": cadence, "generated_at": generated_at,
         })
-    except EffectRuntimeRejected as error:
+    except rejected_err as error:
         raise ValueError(str(error)) from error
     if not isinstance(plan, dict) or plan.get("schema_version") != "loopx_issue_fix_monitor_plan_result_v0":
         raise TypeError("TypeScript Monitor reconciliation plan shape mismatch")
@@ -109,17 +138,17 @@ def _release_attempt(*, registry_path: Path, runtime_root: Path, goal_id: str,
                      todo_id: str, owner: str, prefix: str,
                      proof: dict[str, Any] | None = None) -> None:
     """Recover cleanup after a commit without renewing or borrowing execution."""
-    current = inspect_task_lease(registry_path=registry_path, runtime_root=runtime_root,
+    current = _resolve("inspect_task_lease")(registry_path=registry_path, runtime_root=runtime_root,
                                 goal_id=goal_id, todo_id=todo_id)
     if current.get("ok") is not True:
-        raise TaskLeaseError("Monitor cleanup readback failed; retry after inspection",
+        raise _resolve("TaskLeaseError")("Monitor cleanup readback failed; retry after inspection",
             code=str(current.get("error_code") or "monitor_cleanup_unavailable"))
     lease = current.get("lease") or {}
     key = str(lease.get("idempotency_key") or "")
     if (lease.get("status") == "active" and lease.get("owner") == owner and key.startswith(prefix)
         and (proof is None or (key == proof["task_lease_idempotency_key"]
              and lease.get("version") == proof["task_lease_expected_version"]))):
-        release_task_lease(registry_path=registry_path, runtime_root=runtime_root,
+        _resolve("release_task_lease")(registry_path=registry_path, runtime_root=runtime_root,
             goal_id=goal_id, todo_id=todo_id, owner=owner, idempotency_key=key,
             expected_version=lease["version"])
 
@@ -129,7 +158,7 @@ def materialize_issue_fix_grouped_monitors(
     claimed_by: str, cadence: str, generated_at: str, runtime_root: Path | None = None,
 ) -> dict[str, Any]:
     """Reconcile a complete ledger; preserve creator and execution ownership."""
-    runtime_root = runtime_root_from_registry(registry_path, str(runtime_root) if runtime_root is not None else None)
+    runtime_root = _resolve("runtime_root_from_registry")(registry_path, str(runtime_root) if runtime_root is not None else None)
     rows = _load_lifecycle_rows(ledger_path)
     plan, source_authority = _plan(registry_path=registry_path, goal_id=goal_id,
         project=project, rows=rows, cadence=cadence, generated_at=generated_at, runtime_root=runtime_root)
@@ -144,7 +173,7 @@ def materialize_issue_fix_grouped_monitors(
             writes.append({"operation": operation, "target_key": target, "write_performed": False})
             continue
         if operation == "add":
-            result = add_goal_todo(registry_path=registry_path, goal_id=goal_id, role="agent",
+            result = _resolve("add_goal_todo")(registry_path=registry_path, goal_id=goal_id, role="agent",
                 text=step["text"], priority="P2", task_class="continuous_monitor",
                 action_kind=step["action_kind"], claimed_by=claimed_by, agent_id=claimed_by,
                 monitor_metadata=step["metadata"], project=project, runtime_root_arg=str(runtime_root))
@@ -157,10 +186,10 @@ def materialize_issue_fix_grouped_monitors(
         # Reactivation cannot acquire against completed work. Its existing typed
         # transaction retires old execution; a subsequent observation acquires anew.
         if operation != "reactivate":
-            inspected = inspect_task_lease(registry_path=registry_path, runtime_root=runtime_root,
+            inspected = _resolve("inspect_task_lease")(registry_path=registry_path, runtime_root=runtime_root,
                 goal_id=goal_id, todo_id=todo_id)
             if inspected.get("ok") is not True:
-                raise TaskLeaseError(str(inspected.get("error") or "Monitor lease inspection failed"),
+                raise _resolve("TaskLeaseError")(str(inspected.get("error") or "Monitor lease inspection failed"),
                     code=str(inspected.get("error_code") or "monitor_lease_inspection_failed"))
             if inspected.get("handoff_mode") == "hard_lease" or (
                 inspected.get("lease") is not None and inspected.get("handoff_mode") != "soft_claim"
@@ -172,7 +201,7 @@ def materialize_issue_fix_grouped_monitors(
                 key = (retained_key if inspected.get("active") is True
                        and prior.get("owner") == claimed_by and retained_key.startswith(prefix)
                        else prefix + uuid4().hex)
-                acquired = acquire_task_lease(registry_path=registry_path, runtime_root=runtime_root,
+                acquired = _resolve("acquire_task_lease")(registry_path=registry_path, runtime_root=runtime_root,
                     goal_id=goal_id, todo_id=todo_id, owner=claimed_by,
                     idempotency_key=key, ttl_seconds=60, write_scopes=step["write_scopes"])
                 lease = acquired["lease"]
@@ -197,14 +226,14 @@ def materialize_issue_fix_grouped_monitors(
                 step = matching[0]
                 operation = step["operation"]
             if operation in {"observe", "reactivate"}:
-                result = update_goal_todo(registry_path=registry_path, goal_id=goal_id,
+                result = _resolve("update_goal_todo")(registry_path=registry_path, goal_id=goal_id,
                     todo_id=todo_id, role="agent", agent_id=claimed_by, project=project, runtime_root_arg=str(runtime_root),
                     status="open" if operation == "reactivate" else None,
                     no_followup=False if operation == "reactivate" else None,
-                    reason=step["reason"], monitor_metadata=MonitorPollObservation(**step["observation"]), **proof)
+                    reason=step["reason"], monitor_metadata=_resolve("MonitorPollObservation")(**step["observation"]), **proof)
                 recorded_operation = "update"
             elif operation == "complete":
-                result = complete_goal_todo(registry_path=registry_path, goal_id=goal_id,
+                result = _resolve("complete_goal_todo")(registry_path=registry_path, goal_id=goal_id,
                     todo_id=todo_id, role="agent", agent_id=claimed_by, project=project, runtime_root_arg=str(runtime_root),
                     evidence=step["evidence"], no_followup=True, **proof)
                 recorded_operation = "complete"
@@ -222,7 +251,7 @@ def materialize_issue_fix_grouped_monitors(
         "write_performed": any(item["write_performed"] for item in writes), "path_recorded": False,
         "active_bucket_count": plan["active_bucket_count"], "active_member_count": plan["active_member_count"],
         "next_due_at": plan["next_due_at"], "writes": writes}
-    if source_authority in LOCAL_AUTHORITY_SOURCES:
-        result = settle_canonical_todo_projection(payload={**result, "source_authority": source_authority},
+    if source_authority in _resolve("LOCAL_AUTHORITY_SOURCES"):
+        result = _resolve("settle_canonical_todo_projection")(payload={**result, "source_authority": source_authority},
             registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, project=project)
     return result

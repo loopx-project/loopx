@@ -24,6 +24,7 @@ from tests.control_plane.canonical_authority_fixture import (
     managed_module_sqlite_runtime,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
+from tests.test_loopx_turn_codex_cli import _session_files
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -770,11 +771,12 @@ def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, provider
         codex_bin=executable, model=None, timeout_seconds=20,
         expected_marker=expected_marker, turn_instance_id="native-session-authority")
     code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
-    bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
+    bindings = _session_files(runtime)
     if returned_id == "session-fixture-0001":
         assert fixture._marker_matches(workspace, expected_marker)
         assert code == 0 and result["status"] == "committed", result
         assert len(bindings) == 1
+        assert bindings[0].parent == runtime / "goals" / fixture.GOAL_ID / "turn-sessions"
         assert json.loads(bindings[0].read_bytes())["session_id"] == returned_id
         assert fixture._quota_spend_count(runtime) == 1
     else:
@@ -1607,9 +1609,10 @@ def test_complete_result_evidence_applicability_uses_admitted_profile(_shared_co
                 assert normalize_codex_result(consumer_request, null_result) == null_result
             result = build_result(consumer_request, candidate)
             assert (result["classification"] == "missing_host_execution_evidence") is expected
-            for field in ("work_evidence", "validation_evidence"):
-                partial = build_result(consumer_request, {**candidate, field: ["fixture:checked"]})
-                assert (partial["classification"] == "missing_host_execution_evidence") is expected
+            with_work = build_result(consumer_request, {**candidate, "work_evidence": ["fixture:checked"]})
+            assert with_work["result_kind"] == "validated_progress"
+            only_validation = build_result(consumer_request, {**candidate, "validation_evidence": ["fixture:checked"]})
+            assert (only_validation["classification"] == "missing_host_execution_evidence") is expected
             completion = build_result(consumer_request, {"result_kind": "validated_completion"}, allow_completion=True)
             assert (completion["classification"] == "missing_host_execution_evidence") is expected
             assert build_result(consumer_request, {"result_kind": "wait"})["result_kind"] == "wait"
@@ -2119,26 +2122,41 @@ def test_complete_host_prompt_uses_source_without_decoding_effect_layout(_shared
     assert json.dumps(request, ensure_ascii=False, sort_keys=True) == original
 
 
-def test_complete_codex_approval_guidance_uses_resolved_boundary(_shared_complete_host_request):
+@pytest.mark.parametrize("host", ["codex", "structured", "compact"])
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_host_permissions_are_independent_of_coordination_paths(_shared_complete_host_request, host, checkpointed):
     from copy import deepcopy
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
     from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 
     request, original = _shared_complete_host_request
-    active = {"schema_version": "checkpointed_boundary_authority_v0", "active_count": 1,
-              "active_write_scope": ["artifacts/**"]}
-    for approval, expected in (
-        (None, False), ({}, False), ({**active, "schema_version": "future"}, False),
-        ({**active, "active_count": 0}, False), ({**active, "active_write_scope": []}, False),
-        ({**active, "active_write_scope": [None, ""]}, False), (active, True),
-    ):
-        source = deepcopy({key: value for key, value in original.items()
-                           if key not in {"schema_version", "contract_binding"}})
-        source.setdefault("goal_boundary", {})["checkpointed_boundary_authority"] = approval
-        contract = compose_turn_decision(source)
-        envelope = build_turn_envelope(contract)
-        prompt = _prompt({**request, "work_contract": contract, "turn_envelope": envelope})
-        assert ("It satisfies the write approval requirement" in prompt) is expected
+    source = deepcopy({key: value for key, value in original.items()
+                       if key not in {"schema_version", "contract_binding"}})
+    boundary = source.setdefault("goal_boundary", {})
+    boundary["write_scope"] = ["docs/**"]
+    if checkpointed:
+        boundary["checkpointed_boundary_authority"] = {
+            "schema_version": "checkpointed_boundary_authority_v0", "active_count": 1,
+            "active_write_scope": ["artifacts/**"],
+        }
+    contract = compose_turn_decision(source)
+    request = {**request, "work_contract": contract, "turn_envelope": build_turn_envelope(contract)}
+    if host == "codex":
+        prompt = _prompt(request)
+    elif host == "structured":
+        prompt = render_prompt(extract_turn_authority(request))
+    else:
+        prompt = render_prompt({**boundary, "workspace_guard": {"read_only": True}})
+        assert '"read_only":true' in prompt
+
+    assert prompt.count("Use write scopes for coordination and conflict checks.") == 1
+    assert "The Loop and host set execution permissions." in prompt
+    assert "Honor explicit restrictions, denials and revocations." in prompt
+    assert "Obey every supplied write scope" not in prompt
+    assert "Write only inside write_scope" not in prompt
+    assert "Checkpointed approval covers only" not in prompt
+    assert "It satisfies the write approval requirement" not in prompt
 
 
 def test_complete_planning_and_failed_recovery_share_lineage(_shared_complete_host_request, monkeypatch):
@@ -2210,7 +2228,10 @@ def test_complete_planning_and_failed_recovery_share_lineage(_shared_complete_ho
         assert envelope["agent_id"] == original["agent_identity"]["agent_id"]
 
 
-def test_stopped_replay_checks_the_source_found_under_the_journal_lock(_shared_complete_host_request, tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["stopped", "committed"])
+def test_terminal_replay_checks_the_source_found_under_the_journal_lock(
+    _shared_complete_host_request, tmp_path, monkeypatch, status,
+):
     from copy import deepcopy
 
     from loopx.control_plane.turn_driver import executor
@@ -2218,16 +2239,16 @@ def test_stopped_replay_checks_the_source_found_under_the_journal_lock(_shared_c
 
     _, source = _shared_complete_host_request
     plan = build_loopx_turn_plan(
-        source, host="generic-cli", execution_mode="isolated-headless", turn_instance_id="stopped-replay",
+        source, host="generic-cli", execution_mode="isolated-headless", turn_instance_id=f"{status}-replay",
     )
     assert plan["schema_version"] == "loopx_turn_plan_v1"
     original = deepcopy(plan)
 
     def unexpected_effect(*_args, **_kwargs):
-        pytest.fail("A stopped replay must not invoke a host or settlement effect")
+        pytest.fail("A terminal replay must not invoke a host or settlement effect")
 
     def reject_locked_source(recorded):
-        monkeypatch.setattr(executor, "_load_journal", lambda _path: {"plan": recorded, "status": "stopped"})
+        monkeypatch.setattr(executor, "_load_journal", lambda _path: {"plan": recorded, "status": status})
         with pytest.raises((ValueError, RuntimeError), match="(complete|source|binding)"):
             executor.run_loopx_turn_once(
                 deepcopy(original), explicit_replay=True, project=tmp_path,

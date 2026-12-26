@@ -46,7 +46,6 @@ fn real_private_runtime_serves_and_rejects_stale_identity() {
     let data = tempfile::tempdir().unwrap();
     let state = fs::canonicalize(data.path()).unwrap();
     let registry = state.join("registry.global.json");
-    fs::write(&registry, b"{\"goals\":[]}").unwrap();
     let executable = fs::canonicalize(root.join("bin/loopx")).unwrap();
     let identity = runtime_identity_for_executable(executable.to_str().unwrap()).unwrap();
 
@@ -72,7 +71,8 @@ fn real_private_runtime_serves_and_rejects_stale_identity() {
         identity: Some(identity.clone()),
     };
     let mut origins = Vec::new();
-    for _ in 0..2 {
+    for launch in 0..2 {
+        fs::write(&registry, b"{\"goals\":[]}").unwrap();
         let endpoints =
             ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
                 .unwrap();
@@ -88,12 +88,23 @@ fn real_private_runtime_serves_and_rejects_stale_identity() {
             "/status.json",
         ))
         .unwrap();
+        assert_eq!(status["registry"], "[local-path]");
         assert_eq!(status["goal_count"], 0);
-        assert_eq!(
-            status["registry"].as_str(),
-            registry.to_str(),
-            "the real backend must use only this disposable registry"
-        );
+        // A redacted registry path cannot distinguish two isolated backends.
+        // Require a fresh marker from this registry after each empty startup.
+        let goal_id = format!("desktop-probe-{}-{launch}", std::process::id());
+        let fixture = serde_json::json!({"goals": [{
+            "id": goal_id, "repo": state, "state_file": "active.md"
+        }]});
+        fs::write(state.join("active.md"), "# Desktop probe\n").unwrap();
+        fs::write(&registry, fixture.to_string()).unwrap();
+        let directory: serde_json::Value = serde_json::from_str(&response_body(
+            endpoints.port(ServiceKind::Chat),
+            "/status.json?view=workspace-directory",
+        ))
+        .unwrap();
+        assert_eq!(directory["goals"].as_array().unwrap().len(), 1);
+        assert_eq!(directory["goals"][0]["id"], goal_id);
         let sessions: serde_json::Value = serde_json::from_str(&response_body(
             endpoints.port(ServiceKind::Chat),
             "/api/chat/sessions",

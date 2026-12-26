@@ -502,9 +502,18 @@ Resolve the decision in the worker's canonical source before presentation and
 confirm no new approval prompt, duplicate task or publication is produced.
 Then introduce a genuinely changed request: preserve its current object, evidence
 and consequence, present it once and verify adoption of the owner's reply.
-Qualify the installed App first; an authorized Lark audience and a connected
-remote Goal each need their own real delivery/recovery evidence. This variant is
-an evaluation target, not a claim that proactive notifications currently work.
+Qualify the installed App first. An authorized Lark audience and a connected
+remote Goal each need their own real delivery and recovery evidence.
+
+**Cross-Goal variant with GQ14.** Use the [exhibition scenario](proactive-steward.md)
+([中文版](proactive-steward.zh-CN.md)). Hold the missing permission constant and
+vary only the next digest time across the print cutoff. With enough time to
+decide after the digest, expect a visible pending choice and no interruption.
+When waiting loses the slot, expect one private question if permitted. Then
+supply permission just before dispatch and expect no obsolete question.
+In all three runs verify independent proofreading, each consumer's actual
+revision and the separately promised proof delivery. Repeat with memory off.
+Fail if silence hides a due result or if one consumer's success closes both.
 
 ## GQ06 material-to-work pilot / 从材料到实际改进
 
@@ -628,6 +637,18 @@ resolve it. Do not reward manufactured objections, majority voting or forced
 consensus. Fail one branch before a join, deliver a late obsolete artifact and
 withhold one input; the whole team must not declare success, unrelated work
 continues, and the actual dependency owner gets a recoverable request.
+
+The public-safe [small-team continuity pack](../../../../examples/evaluations/chat-small-team-continuity.public.json)
+freezes ten offline counterfactual intake/continuity cases spanning two-cycle
+`GQ05/GQ11–13` (`artifact-lease-v1` rejection → `artifact-lease-v2` adoption,
+parallel branch join hold and targeted owner recovery, non-self-certifying
+independent review, and resolved error with retained scenario uncertainty) plus
+`GQ07–09` (owner correction with retained non-publication constraints,
+conversation-vs-worker stop scope, same-lifetime checkpoint resume, and
+lost-ACK reconnect return with zero duplicate dispatch). Routine CI exercises
+this pack strictly offline through provider doubles and packaged Workbench
+continuity tests, keeping `--live` opt-in untouched and adding zero paid model
+probes outside authorized release gates.
 
 GQ14 changes a scoped dependency, not the team's authority. GQ15 varies only
 qualified machine profiles and the previously fixed budget; one unavailable

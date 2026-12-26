@@ -11,7 +11,7 @@ import pytest
 
 from loopx.chat import acp as chat_acp
 from loopx.chat import dsh as chat_dsh
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.control_plane.turn_driver import host_failure
 from loopx.doctor import render_doctor_markdown
 from loopx.hosts.dsh import turn_host_adapter
@@ -357,7 +357,7 @@ def test_resume_without_identity_rejects_before_open(tmp_path):
 
 def _write_fake_oar_dsh_binary(
     target: Path, *, ignore_extra_patches: bool = False, drift_during_long_turn: bool = False,
-    turn_behavior: str = "reply",
+    turn_behavior: str = "reply", acknowledge_cancel: bool = True,
 ) -> Path:
     from loopx.control_plane.runtime.node_probe import probe_node
 
@@ -372,6 +372,7 @@ import {{ randomUUID }} from "node:crypto";
 const IGNORE_EXTRA = {str(ignore_extra_patches).lower()};
 const LONG_TURN_DRIFT = {str(drift_during_long_turn).lower()};
 const TURN_BEHAVIOR = {json.dumps(turn_behavior)};
+const ACKNOWLEDGE_CANCEL = {str(acknowledge_cancel).lower()};
 const argv = process.argv.slice(2);
 if (argv.includes("--help")) {{
   process.stdout.write("Usage: dsh [options]\\nDeepSeek Harness CLI\\n");
@@ -475,9 +476,17 @@ function saveSession(session) {{
 }}
 
 function makeAgent(session, route) {{
-  let currentRoute = {{ ...route }};
+  const append = (type, data) => {{
+    const ev = {{ seq: session.events.length, type, data }};
+    session.events.push(ev);
+    session.seq = session.events.length;
+    emit("session/event", session, ev);
+  }};
+  let currentRoute = {{ ...(IGNORE_EXTRA ? {{ ...route, maxTokens: undefined }} : route) }};
+  if (IGNORE_EXTRA) delete currentRoute.maxTokens;
   const agent = {{
     status: "idle",
+    options: {{ ...currentRoute }},
     session,
     scope: {{ ctx }},
     inbox: {{ nextTurn: [], nextStep: [], remove: () => false }},
@@ -485,16 +494,16 @@ function makeAgent(session, route) {{
       current: () => ({{ ...currentRoute }}),
       select: (r) => {{ currentRoute = {{ ...currentRoute, ...r }}; }},
     }},
-    cancel() {{}},
+    cancel() {{
+      // Accepting the RPC does not end the active native turn.
+      if (!ACKNOWLEDGE_CANCEL || agent.status !== "running") return;
+      append("turn/end", {{ turn: 1, reason: {{ kind: "aborted" }} }});
+      agent.status = "idle";
+      emit("agent/status", {{ agent, status: "idle" }});
+    }},
     followup(message) {{
       agent.status = "running";
       emit("agent/status", {{ agent, status: "running" }});
-      const append = (type, data) => {{
-        const ev = {{ seq: session.events.length, type, data }};
-        session.events.push(ev);
-        session.seq = session.events.length;
-        emit("session/event", session, ev);
-      }};
       append("agent/inbox/spliced", {{ target: "next-turn", start: 0, removedCount: 0, inserted: [message] }});
       void (async () => {{
         append("turn/start", {{ turn: 1 }});
@@ -505,6 +514,7 @@ function makeAgent(session, route) {{
           provider: currentRoute.provider,
           model: currentRoute.model,
           ...(currentRoute.reasoningEffort ? {{ reasoningEffort: currentRoute.reasoningEffort }} : {{}}),
+          ...(currentRoute.maxTokens !== undefined ? {{ maxTokens: currentRoute.maxTokens }} : {{}}),
         }}));
         const effectiveMaxTokens = LONG_TURN_DRIFT ? proposed.maxTokens + 1 : proposed.maxTokens ?? 256000;
         const header = {{
@@ -631,14 +641,17 @@ process.stdin.on("end", () => {{
     return target
 
 
+@pytest.mark.parametrize("acknowledge_cancel", [True, False], ids=["confirmed", "unconfirmed"])
 @pytest.mark.parametrize("turn_behavior", ["silent", "partial"])
 def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answer(
-    tmp_path: Path, turn_behavior: str,
+    tmp_path: Path, turn_behavior: str, acknowledge_cancel: bool,
 ) -> None:
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
-    binary = _write_fake_oar_dsh_binary(tmp_path / "dsh", turn_behavior=turn_behavior)
+    binary = _write_fake_oar_dsh_binary(
+        tmp_path / "dsh", turn_behavior=turn_behavior, acknowledge_cancel=acknowledge_cancel,
+    )
     client = _scripted_client(tmp_path)
     adapter = chat_dsh.DshChatAdapter(
         objective="Deadline regression", work_dir=tmp_path, provider="deepseek-official",
@@ -663,13 +676,25 @@ def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answ
         turn, _ = controller.submit_turn(session_id=sid, client_turn_id="deadline", message="run",
                                          work_dir=tmp_path, objective="Deadline regression")
         saved = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=30)
-        assert saved["status"] == "timed_out"
-        assert saved["error_code"] == chat_dsh.MANAGED_HOST_CHAT_TIMEOUT
+        if acknowledge_cancel:
+            assert saved["status"] == "timed_out"
+            assert saved["error_code"] == chat_dsh.MANAGED_HOST_CHAT_TIMEOUT
+        else:
+            assert saved["status"] == "failed"
+            assert saved["error_code"] == chat_dsh.MANAGED_HOST_CHAT_FAILED
+            assert not adapter.healthcheck()
         assert saved.get("response") is None
         kinds = [row["kind"] for row in store.events_after(sid, turn["turn_id"], None)]
         assert "answer.final" not in kinds
-        records = client.read_records(str(opened["session_key"]))["records"]
-        assert ("Unfinished response." in json.dumps(records)) == (turn_behavior == "partial")
+        if acknowledge_cancel:
+            records = client.read_records(str(opened["session_key"]))["records"]
+            assert ("Unfinished response." in json.dumps(records)) == (turn_behavior == "partial")
+            ended = [
+                event["outcome"]["kind"]
+                for record in records if record["kind"] == "frame"
+                for event in record["body"].get("events", []) if event["kind"] == "turn_ended"
+            ]
+            assert ended == ["aborted"]
         assert not adapter.history
     finally:
         controller.close()

@@ -43,7 +43,7 @@ export function corePath(path: string): string | null {
 /** Hop-by-hop headers (RFC 9110 §7.6.1) describe one connection and never cross the proxy, either way. */
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'proxy-authenticate', 'proxy-authorization'];
 // The request body is re-sent with its own length, so the incoming framing (chunked or not) is dropped too.
-const DROP_REQUEST = new Set([...HOP_BY_HOP, 'host', 'authorization', 'cookie', 'content-length', 'origin', 'referer']);
+const DROP_REQUEST = new Set([...HOP_BY_HOP, 'x-loopx-directory-read', 'x-loopx-local-owner', 'host', 'authorization', 'cookie', 'content-length', 'origin', 'referer']);
 const DROP_RESPONSE = new Set(HOP_BY_HOP);
 
 /** The headers that may be forwarded: none in `drop`, and none the sender named in its Connection header. */
@@ -58,13 +58,45 @@ export function coreUrl(env: NodeJS.ProcessEnv = process.env): URL {
   return new URL(env.LOOPX_WORKBENCH_LOOPX_CORE_URL || env.LOOCHAT_LOOPX_CORE_URL || CORE_URL_DEFAULT);
 }
 
+export function localCore(core: URL) {
+  return core.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(core.hostname);
+}
+
 function proxiedWorkspaceRef(root: string): string {
   return `workspace-${createHash('sha256').update(root).digest('hex').slice(0, 12)}`;
 }
 
+/** The existing attached reader can also request a local, unrestricted second step. */
+export function attachedHandoff(path: string) {
+  return /^\/api\/loopx\/agent-handoff\/([^/]+)(\/managed-handoff)?$/.exec(path);
+}
+
+function isGoalResults(path: string | null): boolean {
+  return path !== null && /^\/api\/chat\/goal-results(?:[;/]|$)/.test(path);
+}
+
+/** Core strips trailing slashes and final path parameters when dispatching session actions. */
+export function requiresLocalOwner(path: string | null): boolean {
+  return isGoalResults(path) || path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns))\/*(?:;[^/]*)?$/.test(path);
+}
+
+/** Match the same session upload routes and final parameters as Core. */
+export function isStewardUploads(path: string | null): boolean {
+  if (path === null) return false;
+  // Core accepts trailing slashes on these routes; normalize them before the exact segment match.
+  return /^\/api\/chat\/sessions\/[^/]+\/uploads(?:\/[^/]*)?(?:;[^/]*)?$/.test(path.replace(/\/+$/, ''));
+}
+
 export interface ProxyToCoreOptions {
+  /** Only a permanent login on this Workbench can grant unrestricted execution. */
+  localOwner?: boolean;
+  /** A permanent login or an operator link may use Steward attachments, but not managed handoff. */
+  stewardOperator?: boolean;
   /** Authoritative Workbench workdirs enforced on proxied goal.create previews. */
   allowedWorkdirs?: readonly string[];
+  onDirectory?: (payload: unknown) => void;
+  onGoalTitle?: (goalId: string, title: string) => void;
+  observeGoalTitles?: (res: ServerResponse) => (titles: Map<string, string>) => void;
 }
 
 interface ProxyRejection {
@@ -143,6 +175,60 @@ function validateProxiedActionPreview(payload: Buffer, allowedWorkdirs?: readonl
   return null;
 }
 
+/** Observe successful JSON responses only. Never buffer event streams or delay forwarding. */
+function observeResponse(answer: IncomingMessage, { onGoalTitle, onDirectory }: ProxyToCoreOptions,
+  notify?: (titles: Map<string, string>) => void) {
+  const limit = 8 * 1024 * 1024;
+  const encoding = answer.headers['content-encoding'];
+  // A paired ledger has its own deadline. Release it as soon as we know
+  // the raw bytes cannot be observed, without interrupting the browser stream.
+  if (answer.statusCode !== 200 || Number(answer.headers['content-length']) > limit
+    || (encoding && encoding.toLowerCase() !== 'identity')) {
+    onDirectory?.(undefined);
+    return;
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  function collect(chunk: Buffer) {
+    size += chunk.length;
+    if (size <= limit) chunks.push(chunk);
+    else {
+      answer.off('data', collect);
+      chunks.length = 0;
+      onDirectory?.(undefined);
+    }
+  }
+  answer.on('data', collect);
+  answer.on('end', () => {
+    if (size > limit) return;
+    try {
+      // Match fetch().text() on the independent ledger path. Strip only
+      // one leading UTF-8 BOM, leaving the browser's byte stream untouched.
+      const text = Buffer.concat(chunks, size).toString('utf8');
+      const body = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+      onDirectory?.(body);
+      if (!notify) {
+        const proposal = body.proposal;
+        const receipt = proposal?.receipt;
+        if (proposal?.action_kind === 'goal.update' && proposal.status === 'applied'
+          && receipt?.projection_verified === true && ['goal_renamed', 'goal_title_unchanged'].includes(receipt.outcome)) {
+          const ids = receipt.resource_ids;
+          if (typeof ids?.goal_id === 'string' && typeof ids.title === 'string') onGoalTitle?.(ids.goal_id, ids.title);
+        }
+        return;
+      }
+      const titles = new Map<string, string>();
+      const goals = body.run_history?.goals ?? body.goals;
+      for (const goal of Array.isArray(goals) ? goals : []) {
+        const id = goal?.id ?? goal?.goal_id;
+        const title = goal?.display_name ?? goal?.title;
+        if (goal?.registry_member !== false && typeof id === 'string' && typeof title === 'string' && title.trim()) titles.set(id, title);
+      }
+      if (titles.size) notify(titles);
+    } catch { /* Cache refresh cannot change the Core response. */ }
+  });
+}
+
 /** Streams the request to the core and the answer back, so event streams (SSE) keep flowing. */
 export function proxyToCore(
   req: IncomingMessage,
@@ -153,13 +239,48 @@ export function proxyToCore(
   options?: ProxyToCoreOptions,
 ): Promise<void> {
   return new Promise<void>((resolve) => {
+    const canUseStewardUploads = (options?.stewardOperator ?? options?.localOwner) === true;
+    const taskReturns = path === '/api/chat/todo/returns';
+    const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
+    const report = isGoalResults(path);
+    if (requiresLocalOwner(path) && (options?.localOwner !== true || invalidReturnRoute || (report && !localCore(core)))) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report ? 'owner_required' : 'handoff_owner' }));
+      resolve();
+      return;
+    }
+    const uploadRoute = isStewardUploads(path);
+    if (uploadRoute && !canUseStewardUploads) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: 'steward_upload_owner' }));
+      resolve();
+      return;
+    }
+    const attachmentRequest = uploadRoute ||
+      (req.method === 'POST' && /^\/api\/chat\/sessions\/[^/]+\/turns\/*(?:;[^/]*)?$/.test(path));
+    const uploadBodyLimit = 25 * 1024 * 1024;
+    let uploadBodyBytes = 0;
+    let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
-    // The core is Python's http.server, which does not read a chunked request body. The body is buffered
-    // (these are small JSON requests) and sent with its length; only the answer is streamed.
+    if ((canUseStewardUploads && attachmentRequest) ||
+        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns))) headers['x-loopx-local-owner'] = '1';
+    // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('data', (c: Buffer) => {
+      if (uploadBodyRejected) return;
+      uploadBodyBytes += c.length;
+      if (uploadRoute && uploadBodyBytes > uploadBodyLimit) {
+        uploadBodyRejected = true;
+        chunks.length = 0;
+        res.writeHead(413, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'Upload exceeds the 25MB limit', error_code: 'steward_upload_too_large' }));
+        resolve();
+        return;
+      }
+      chunks.push(c);
+    });
     req.on('error', () => { res.destroy(); resolve(); });
-    req.on('end', () => send(Buffer.concat(chunks)));
+    req.on('end', () => { if (!uploadBodyRejected) send(Buffer.concat(chunks)); });
     const send = (payload: Buffer) => {
     if (path === '/api/actions/preview' && (req.method ?? 'GET').toUpperCase() === 'POST') {
       const rejected = validateProxiedActionPreview(payload, options?.allowedWorkdirs);
@@ -170,11 +291,15 @@ export function proxyToCore(
         return;
       }
     }
+    const titles = path === '/status.json' || path === '/api/chat/status' ? options?.observeGoalTitles?.(res) : undefined;
+    const apply = options?.onGoalTitle && /^\/api\/actions\/[^/]+\/apply$/.test(path);
     const upstream = httpRequest(
       { hostname: core.hostname, port: core.port || 80, method: req.method, path: path + search,
-        headers: { ...headers, host: core.host, ...(payload.length || (req.method !== 'GET' && req.method !== 'HEAD') ? { 'content-length': String(payload.length) } : {}) } },
+        headers: { ...headers, host: core.host,
+          ...(payload.length || (req.method !== 'GET' && req.method !== 'HEAD') ? { 'content-length': String(payload.length) } : {}) } },
       (answer) => {
         res.writeHead(answer.statusCode ?? 502, forwardable(answer.headers, DROP_RESPONSE));
+        if (options && (titles || apply || options.onDirectory)) observeResponse(answer, options, titles);
         answer.pipe(res);
         answer.on('end', resolve);
         answer.on('error', () => { res.destroy(); resolve(); });

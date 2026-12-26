@@ -90,6 +90,17 @@ test("receiver advice keeps assessment, linked work and return distinct", () => 
     assert.equal(project({ recorded_decision: decision, kind: "awaiting_conclusion" })[0].step, "return_answer");
   }
   assert.equal(project({ evidence_unavailable: true })[0].step, "recover_evidence");
+  const handoff = {kind: "awaiting_conclusion", recorded_decision: "adopt",
+    linked_todos: [{todo_id: "todo_delivery", status: "open", handoff_confirmed: true}]};
+  for (const source of [{}, {source_kind: "peer"}]) {
+    for (const status of ["changed", "unavailable", "outside_workspace", "unknown"]) {
+      const blocked = project({...handoff, ...source, input_statuses: [status]})[0];
+      assert.equal(blocked.step, "recover_evidence");
+      assert.equal(blocked.answer_owed, true);
+    }
+    assert.equal(project({...handoff, ...source, input_statuses: ["available", "too_large"]})[0].step, "review_request_work");
+  }
+  assert.equal(project({...handoff, input_statuses: null})[0].step, "recover_evidence");
   const evidence = "sha256:" + "a".repeat(64);
   assert.deepEqual(project({ evidence_refs: [evidence] })[0].evidence_refs, [evidence]);
   assert.throws(() => project({ evidence_refs: ["/private/report"] }), /opaque SHA256/);
@@ -99,7 +110,8 @@ test("receiver advice keeps assessment, linked work and return distinct", () => 
   assert.throws(() => projectReceiverFollowthrough({ observations: Array(21).fill({}) }), /at most 20/);
 });
 
-test("partial scope follows the exact current request revision and append-only result", () => {
+for (const late of [false, true]) test(
+  "partial scope follows the current request revision" + (late ? " after a late historical update" : ""), () => {
   const at = "2026-01-01T00:00:00Z";
   const goal_ref = {goal_id: "delivery", goal_instance_id: "ginst_" + "b".repeat(32)};
   const brief = {schema_version: "collaboration_brief_v0", purpose: "Repair the export",
@@ -122,10 +134,11 @@ test("partial scope follows the exact current request revision and append-only r
     decision: "adopt", reason: "Own this exact correction"}, "receiver");
   const remaining_work = {summary: "Validate the installed export", resume_when: "The package is available"};
   const results: JsonObject[] = [];
-  const publish = (update_id?: string, remainder: unknown = remaining_work) => {
-    const plan = planCollaborationResult({request: entry, request_revision: 2, legacy_assessment: legacy,
-      phase: "conclusion", text: update_id ? "The installed export passed" : "The code is ready",
-      remaining_work: remainder, update_id, results});
+  const publish = (update_id?: string, remainder: unknown = remaining_work, request_revision = 2,
+      expected_previous_result_key?: unknown) => {
+    const plan = planCollaborationResult({request: entry, request_revision, legacy_assessment: legacy,
+      phase: "conclusion", text: update_id || !remainder ? "The installed export passed" : "The code is ready",
+      remaining_work: remainder, update_id, expected_previous_result_key, results});
     const value = plan.value as JsonObject;
     results.push({key: plan.result_key, value, text_chars: [...String(value.text)].length,
       text_sha256: createHash("sha256").update(String(value.text)).digest("hex")});
@@ -135,7 +148,19 @@ test("partial scope follows the exact current request revision and append-only r
   publish();
   assert.equal(inspect().kind, "awaiting_conclusion");
   assert.deepEqual(inspect().remaining_work, remaining_work);
-  publish("checked", null);
+  if (late) {
+    // A late reply to the earlier scope extends the delivery chain, but
+    // cannot replace or permanently block the current receiver's milestone.
+    const milestone = inspect().latest_result_key;
+    publish("late-first-scope", remaining_work, 1);
+    assert.equal(inspect().latest_result_key, milestone);
+    assert.throws(() => publish(undefined, null, 1, "conclusion-00000001"));
+    publish(undefined, null, 2, milestone);
+    assert.equal((results.at(-1)!.value as JsonObject).previous_result_key, "conclusion-00000001");
+    assert.throws(() => publish(undefined, null, 2, milestone));
+  } else {
+    publish("checked", null);
+  }
   assert.equal(inspect().kind, "settled");
   assert.equal(inspect().remaining_work, undefined);
   assert.deepEqual((results[0].value as JsonObject).remaining_work, remaining_work);

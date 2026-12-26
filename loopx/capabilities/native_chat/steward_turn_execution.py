@@ -3,17 +3,28 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from functools import partial
 import json
-from typing import Protocol, cast
+from pathlib import Path
+import sys
+import time
+from typing import Any, Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
-from ...file_lock import exclusive_file_lock
+from ...control_plane.quota.effective_action import EffectiveAction
+from ...control_plane.turn_driver.decision_capture import (
+    MAX_HOST_RESULT_CORRECTIONS,
+    RESULT_KIND_GUIDANCE,
+    InvalidCorrectionFormat,
+)
+from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
 from .steward_turn_common import (
     StewardTurnHostProtocol,
     as_dict,
     as_dict_list,
     as_mapping,
     as_optional_dict,
+    delivered_live_steer,
     native_steward_client_id,
     steward_monitor_for,
 )
@@ -22,6 +33,72 @@ from .steward_turn_context import (
     build_steward_turn_prompt,
     finalize_steward_execution_response,
 )
+
+
+_INTERNAL_CONTROL_PAYLOAD_MARKERS = (
+    "<loopx-review-json>",
+    "</loopx-review-json>",
+    '"inbox_actions"',
+    '"inbox_read"',
+    '"read_token"',
+    '"peer_read_tokens"',
+    '"acknowledge_command"',
+    '"steward_actions"',
+)
+
+_STEERED_RAW_WAIT_CLASSIFICATIONS = frozenset({
+    "no_typed_host_result",
+    "unsupported_host_result_kind",
+    "missing_host_execution_evidence",
+})
+
+
+_INBOX_LOCK_RETRY_DELAYS = (1.0, 2.0)
+
+
+def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
+    """Reject raw/truncated JSON or private control envelopes from steered reply promotion."""
+    text = raw_visible.strip()
+    if not text:
+        return False
+    if text[0] in "{[":
+        return False
+    if text.startswith("```"):
+        lines = text.splitlines()
+        body = "\n".join(lines[1:]).lstrip() if len(lines) > 1 else ""
+        if body.startswith(("{", "[")):
+            return False
+    lowered = text.lower()
+    return not any(marker in lowered for marker in _INTERNAL_CONTROL_PAYLOAD_MARKERS)
+
+
+def _managed_answer(built: Mapping[str, object]) -> str:
+    from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
+
+    summary = str(built.get("summary") or "")
+    if built.get("result_kind") == "wait" and ENVELOPED_SHA256_PATTERN.fullmatch(summary):
+        return str(built.get("next_action") or "")
+    return summary
+
+
+def _resolve_live_steered_wait_answer(
+    store: object,
+    *,
+    session_id: str,
+    turn_id: str,
+    built: Mapping[str, object],
+    response: Mapping[str, object],
+    managed_answer: str,
+) -> str:
+    """Return a safe user-visible answer for a wait Turn only after a confirmed mid-turn steer."""
+    if not delivered_live_steer(store, session_id, turn_id):
+        return ""
+    raw_visible = str(response.get("message") or "").strip()
+    if built.get("classification") in _STEERED_RAW_WAIT_CLASSIFICATIONS:
+        return raw_visible if _is_safe_visible_steered_answer(raw_visible) else ""
+    if managed_answer and _is_safe_visible_steered_answer(managed_answer):
+        return managed_answer
+    return raw_visible if _is_safe_visible_steered_answer(raw_visible) else ""
 
 
 class _GuardOwnerProtocol(Protocol):
@@ -41,7 +118,9 @@ class _TurnAdapterProtocol(Protocol):
         message: str,
         event_sink: Callable[[str, dict[str, object]], None] | None,
         policy: dict[str, object],
-        *, on_usage_observed: Callable[[Mapping[str, object]], None] | None = None,
+        *,
+        attachments: list[dict[str, object]] | None = None,
+        on_usage_observed: Callable[[Mapping[str, object]], None] | None = None,
     ) -> dict[str, object]: ...
 
 
@@ -86,6 +165,15 @@ def _resolve_turn_selection_recovery(
     return original, selection_recovery
 
 
+def _allows_contract_correction(
+    candidate: Mapping[str, object] | None, *, expected_turn_key: str, allow_completion: bool,
+) -> bool:
+    if candidate is None or candidate.get("turn_key", expected_turn_key) != expected_turn_key:
+        return False
+    kind = candidate.get("result_kind")
+    return allow_completion or not (isinstance(kind, str) and kind.strip() == "validated_completion")
+
+
 def _finalize_candidate_and_build_result(
     host: StewardTurnHostProtocol,
     *,
@@ -98,25 +186,45 @@ def _finalize_candidate_and_build_result(
     reports: ExecutionReportServiceProtocol | None,
     governance_work: bool,
     report_work: bool,
-    managed_turn_active: bool,
+    managed_completion: bool,
     steward_advancement: bool,
     steward_actions_state: dict[str, object],
     current_fn: Callable[[dict[str, object] | None], None],
     normalize_advancement: Callable[[Mapping[str, object]], dict[str, object]],
     normalize_report: Callable[[Mapping[str, object]], dict[str, object]],
-) -> dict[str, object]:
+) -> tuple[dict[str, object], bool]:
     from ...chat.oar_chat_adapter import OarChatAdapter
-    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from ...control_plane.turn_driver.host_candidate import build_result, parse_model_json
-    from ...control_plane.turn_driver.session_context import requires_remote_context_recovery
     from .antigravity_adapter import AntigravityAdapter
 
     candidate = parse_model_json(str(response.get("message") or ""))
+    # build_result supplies the request key and may normalize a forbidden kind to wait.
+    # Neither transformation may authorize an extra model call.
+    may_correct = _allows_contract_correction(
+        candidate, expected_turn_key=str(native_request.get("turn_key") or ""),
+        allow_completion=not governance_work and managed_completion,
+    )
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
-    if isinstance(adapter, ArkMaChatAdapter) and requires_remote_context_recovery(kernel_candidate):
-        import uuid
+    if kernel_candidate is not None and actor.get("schema_version") == "loopx_managed_session_actor_v0":
+        kernel_candidate.pop("inbox_actions", None)
+        kernel_candidate.pop("inbox_read", None)
+    if (managed_completion or steward_advancement or governance_work) and kernel_candidate is not None:
+        from ...control_plane.turn_driver.host_candidate import normalize_turn_evidence_candidate
+        from .steward_commands import native_goal_source
 
-        adapter.context_generation = uuid.uuid4().hex
+        def _evidence_runtime_root() -> Path | None:
+            controller, gid = getattr(host, "controller", None), actor.get("goal_id")
+            if controller is None or not isinstance(gid, str) or not gid:
+                return None
+            try:
+                root = native_goal_source(controller, gid)[1]
+                return root if isinstance(root, Path) else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        kernel_candidate = normalize_turn_evidence_candidate(
+            kernel_candidate, turn_key=str(native_request.get("turn_key") or ""), runtime_root_resolver=_evidence_runtime_root,
+        )
     if steward_advancement and not governance_work and kernel_candidate is not None:
         steward_actions_state.update(host._normalize_steward_actions(kernel_candidate, context))
         kernel_candidate.pop("context_handoff", None)
@@ -159,17 +267,42 @@ def _finalize_candidate_and_build_result(
         if isinstance(adapter, AntigravityAdapter)
         else f"OAR ({adapter.display_name})"
         if isinstance(adapter, OarChatAdapter)
-        else "Ark Managed Agent"
-        if isinstance(adapter, ArkMaChatAdapter)
         else "Codex app-server"
     )
     built = build_result(
         native_request,
         kernel_candidate,
         host_name=host_name,
-        allow_completion=bool((report_work or managed_turn_active or steward_advancement) and not governance_work),
+        allow_completion=bool((report_work or managed_completion or steward_advancement) and not governance_work),
     )
-    return as_dict(built)
+    return as_dict(built), may_correct
+
+
+def _remediation_raw_reply_matches_turn(
+    raw_message: str,
+    *,
+    expected_turn_key: str,
+    allow_completion: bool = False,
+) -> str | None:
+    from ...control_plane.turn_driver.host_candidate import (
+        ACCEPTED_RESULT_KINDS,
+        parse_model_json,
+    )
+
+    raw_candidate = parse_model_json(raw_message)
+    if raw_candidate is None:
+        raise InvalidCorrectionFormat("The last correction was not a JSON object.")
+    if not _allows_contract_correction(
+        raw_candidate, expected_turn_key=expected_turn_key, allow_completion=allow_completion,
+    ):
+        return None
+    raw_kind = raw_candidate.get("result_kind")
+    normalized_kind = raw_kind.strip() if isinstance(raw_kind, str) else ""
+    if normalized_kind == "validated_completion":
+        return normalized_kind
+    if normalized_kind not in ACCEPTED_RESULT_KINDS:
+        raise InvalidCorrectionFormat(RESULT_KIND_GUIDANCE)
+    return normalized_kind
 
 
 def _append_native_result_with_readback(
@@ -193,25 +326,6 @@ def _append_native_result_with_readback(
             raise
 
 
-def _is_remote_only_ma_adapter(
-    adapter: object,
-    *,
-    execution_policy: Mapping[str, object] | None = None,
-    read_only_turn: bool = False,
-) -> bool:
-    """Return True when Ark MA cannot invoke local context-read shell commands in this turn."""
-    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
-
-    if not isinstance(adapter, ArkMaChatAdapter):
-        return False
-    if not adapter.self_hosted_tools or read_only_turn:
-        return True
-    return bool(
-        execution_policy is not None
-        and execution_policy.get("admittedWriteScope") == "read_only_advisory"
-    )
-
-
 def execute_steward_turn(
     host: StewardTurnHostProtocol,
     *,
@@ -226,13 +340,16 @@ def execute_steward_turn(
 ) -> dict[str, object]:
     """Run in the original Chat worker, through all native settlement owners."""
     from ...chat.oar_chat_adapter import OarChatAdapter
-    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from ...cli_runtime import _build_selected_parser
     from ...cli_commands.turn import handle_turn_command
+    from ...cli_commands.turn_action_selection import NativeTaskSelector
+    from .managed_goal_continuation import current_advancement_choice
+    from .managed_inbox_read import ManagedInbox, managed_inbox_read
     from ...control_plane.turn_driver.host_candidate import build_result, extract_turn_authority
-    from .antigravity_adapter import ANTIGRAVITY_IDLE_TIMEOUT_SEC, AntigravityAdapter
-    from .codex_adapter import CodexAppServerAdapter
-    from .steward_managed_mode import ManagedSessionTurn, ManagedTaskValidationUnavailable
+    from .antigravity_adapter import AntigravityAdapter
+    from .codex_adapter import CodexAppServerAdapter, CodexNetworkTaskGuard
+    from ...control_plane.turn_driver.command_validation import CanonicalTaskValidationUnavailable
+    from .steward_managed_mode import ManagedSessionTurn
     from .steward_commands import native_goal_source
     from .steward_reports import report_service
 
@@ -248,6 +365,7 @@ def execute_steward_turn(
     actor = as_mapping(admitted["actor"])
     local_session = actor.get("schema_version") == "loopx_managed_session_actor_v0"
     report_work = request.get("work_kind") == "report"
+    review_page = request.get("material_review_page_ref")
     managed_native = local_session and request.get("work_kind") == "native_turn"
     steward_advancement = not local_session and not report_work
     managed_turn = ManagedSessionTurn(host.controller) if local_session and not report_work else None
@@ -260,17 +378,17 @@ def execute_steward_turn(
         if todo is None:
             raise ValueError("the original steward monitor Todo is unavailable")
         return as_dict(monitor.observe(host=host, request=request, turn=turn, context=context, todo=todo))
-    if local_session and not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)):
-        raise ValueError("native steward work requires the original Codex app-server, OAR, or Ark Managed Agent adapter")
+    if local_session and not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter)):
+        raise ValueError("native steward work requires the original Codex app-server or OAR adapter")
     if local_session and isinstance(adapter, OarChatAdapter):
         if request.get("host") != "oar" or adapter.permission_mode != "unrestricted_explicit":
             raise ValueError("native OAR managed work requires an explicitly authorized unrestricted OAR session")
     if local_session and isinstance(adapter, CodexAppServerAdapter) and request.get("host") != "codex-app-server":
         raise ValueError("native Codex managed work requires the codex-app-server host")
-    if local_session and isinstance(adapter, ArkMaChatAdapter) and request.get("host") != "ark-managed-agent":
-        raise ValueError("native Ark Managed Agent work requires the ark-managed-agent host")
     if not local_session and not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError("native steward work requires the original Codex app-server or Antigravity adapter")
+    # Only an admitted local member can recover the selector's private Quota capture.
+    local_reader = managed_native and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
     registry_path, runtime_root = native_goal_source(host.controller, str(actor["goal_id"]))
 
     original_thread = getattr(adapter, "upstream_thread_id", None)
@@ -281,10 +399,11 @@ def execute_steward_turn(
     governance_work = False
     report_launch_rejected = False
     managed_answer = ""
-    stop_answers: dict[tuple[object, object], str] = {}
+    stop_answers: dict[tuple[object, object], tuple[str, bool]] = {}
     managed_lease: dict[str, object] | None = None
     managed_lease_request: dict[str, object] | None = None
     host_usage: Mapping[str, object] | None = None
+    captured_material_page_state: dict[str, object] = {}
 
     def record_host_usage(usage: Mapping[str, object]) -> None:
         nonlocal host_usage
@@ -295,7 +414,7 @@ def execute_steward_turn(
 
     usage_callback = (
         {"on_usage_observed": record_host_usage}
-        if isinstance(adapter, (CodexAppServerAdapter, ArkMaChatAdapter))
+        if isinstance(adapter, CodexAppServerAdapter)
         else {}
     )
     usage_readback = read_host_usage if usage_callback else None
@@ -308,19 +427,97 @@ def execute_steward_turn(
         "validation_error": None,
     }
     managed_leases = ExitStack()
+    receivers: dict[str, ManagedInbox] = {}
+
+    def apply_receiver_actions(outcome: dict[str, object]) -> None:
+        receiver = receivers.pop(str(outcome.get("resume_turn_key")), None)
+        if receiver is None:
+            return
+        summary = receiver.apply(
+            outcome, actor, registry_path=registry_path, runtime_root=runtime_root,
+            # Settlement has already closed the task lease. An Inbox decision
+            # uses the current actor grant, never an expired task write grant.
+            recheck=lambda: current_session(None),
+        )
+        if summary:
+            outcome["receiver_followthrough"] = summary
 
     def report_lease_proof() -> dict[str, object]:
         return host._task_lease_proof(request, report_lease)
 
-    def current(observed: dict[str, object] | None = None) -> None:
+    def current_session(observed: dict[str, object] | None, *, returning: bool = False) -> None:
         fresh = host.store.load_turn(session_id, turn_id)
-        host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
+        if returning and managed_turn is not None:
+            managed_turn.admit(request, turn=fresh, selection_recovery=selection_recovery, returning=True)
+        else:
+            host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
             raise ValueError("the original steward native thread changed")
+
+    def current(
+        observed: dict[str, object] | None = None,
+        *,
+        after_reply: bool = False,
+    ) -> None:
+        current_session(observed, returning=after_reply)
         if report_lease:
             report_lease_proof()
         if managed_lease and managed_lease_request is not None:
-            host._task_lease_proof(managed_lease_request, managed_lease)
+            host._task_lease_proof(
+                managed_lease_request,
+                managed_lease,
+                allow_settled_self_release=after_reply and not report_work,
+            )
+
+    def observation_policy() -> dict[str, object]:
+        return (
+            {
+                "type": "unrestricted_explicit",
+                "permissionMode": "unrestricted_explicit",
+                "oarRuntimeId": adapter.runtime_id,
+                "sandboxEnforced": False,
+                "readOnlyEnforced": False,
+                "workspacePath": str(admitted["workspace_path"]),
+                "admittedWriteScope": "read_only_advisory",
+            }
+            if isinstance(adapter, OarChatAdapter)
+            else {"type": "readOnly", "networkAccess": False}
+        )
+
+    def select_task(
+        prompt: str, launch_scope: Callable[[], AbstractContextManager[None]],
+        on_usage: Callable[[Mapping[str, object]], None],
+    ) -> str:
+        """One observation on the accepted native session, before any task lease exists."""
+        if intake or review_page is not None:
+            raise ValueError("inbox review or retained intake cannot select an advancement task")
+        if not original_thread:
+            raise ValueError("Selection requires the original managed thread")
+        current(None)
+        owner = cast(_GuardOwnerProtocol, adapter.session if isinstance(adapter, CodexAppServerAdapter) else adapter)
+        previous = owner._launch_guard
+
+        @contextmanager
+        def launch() -> Iterator[None]:
+            observed = host._observe(actor)
+            with previous() if previous else nullcontext():
+                current(observed)
+                with launch_scope():
+                    yield
+
+        owner._launch_guard = launch
+        try:
+            usage = {"on_usage_observed": on_usage} if usage_callback else {}
+            response = cast(_TurnAdapterProtocol, adapter).start_native_task_turn(
+                prompt, None, observation_policy(), **usage,
+            )
+        finally:
+            owner._launch_guard = previous
+        current(None)
+        answer = response.get("message")
+        if not isinstance(answer, str):
+            raise ValueError("A managed selection requires a typed Todo answer")
+        return answer
 
     def session_binding(envelope: Mapping[str, object]) -> dict[str, object]:
         current(None)
@@ -341,12 +538,22 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, preparation_status
         from ...control_plane.turn_driver.codex_execution_preparation import compact_execution_preparation_request
 
-        preparation = as_optional_dict(compact_execution_preparation_request(decision))
-        if preparation is None:
-            return None
+        claim = as_optional_dict(compact_execution_preparation_request(decision))
+        preparation = claim or as_mapping(decision.get("execution_preparation"))
+        if claim is None:
+            # A preclaimed hard lease can already be ready for Quota. Transfer
+            # it before admission records a proof, then re-read the same Todo
+            # through the ordinary preparation path, just like a new claim.
+            if (managed_lease is not None or preparation.get("schema_version") != "execution_preparation_v0"
+                    or preparation.get("state") != "ready" or preparation.get("handoff_mode") != "hard_lease"
+                    or decision.get("normal_delivery_allowed") is not True or preparation.get("delivery_allowed") is not True):
+                return None
+        if intake or review_page is not None:
+            raise ValueError("inbox review or retained intake cannot acquire a task lease")
         todo_id = str(preparation["todo_id"])
         if (
-            preparation["goal_id"] != actor["goal_id"]
+            decision.get("goal_id") != actor["goal_id"]
+            or as_mapping(decision.get("selected_todo")).get("todo_id") != todo_id
             or preparation["agent_id"] != actor["agent_id"]
             or preparation.get("turn_instance_id", request["turn_instance_id"]) != request["turn_instance_id"]
             or (request["todo_id"] is not None and todo_id != request["todo_id"])
@@ -356,7 +563,7 @@ def execute_steward_turn(
         if managed_turn is not None:
             try:
                 managed_turn.prepare_validation(dict(request), {"work_contract": decision})
-            except ManagedTaskValidationUnavailable:
+            except CanonicalTaskValidationUnavailable:
                 managed_turn.validation_unavailable = True
                 preparation_status = "stopped"
                 raise
@@ -365,28 +572,53 @@ def execute_steward_turn(
                 raise
         managed_lease_request = {**request, "todo_id": todo_id}
         managed_lease = managed_leases.enter_context(
-            host._task_execution_lease(managed_lease_request, turn_id, claim_args=cast(list[str], preparation["claim_args"]))
+            host._task_execution_lease(
+                managed_lease_request, turn_id, claim_args=cast(list[str], claim["claim_args"]) if claim else None,
+            )
         )
         return todo_id
+
+    last_run_remediation_state: dict[str, object] = {}
 
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
+        last_run_remediation_state.clear()
         current(None)
-        remote_only_ma = _is_remote_only_ma_adapter(adapter)
-        authority = as_mapping(
-            extract_turn_authority(
-                native_request,
-                allow_local_capture_reader=not remote_only_ma,
-            )
-        )
+        authority = as_mapping(extract_turn_authority(native_request))
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
+        dispatch_work_lane = bool(
+            managed_native
+            and request.get("todo_id") is None
+            and authority.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
+            and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
+        )
+        if review_page is not None or dispatch_work_lane:
+            from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
+
+            # The idle observation binds the page. Only the fresh work contract can authorize it.
+            active_page, limit = operator_inbox_material_review_lane_fields(authority)
+            if not dispatch_work_lane or not active_page or active_page != review_page:
+                raise ValueError("the original idle inbox review changed before launch")
         dispatch_governance = governance_work or bool(
-            managed_native and request.get("todo_id") is None
+            managed_native
+            and not dispatch_work_lane
+            and request.get("todo_id") is None
             and authority.get("replan_action_packet")
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
+        if intake:
+            from .managed_retry import replan_operation
+            from .steward_monitor_turns import ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+            obligation = as_mapping(authority.get("replan_action_packet")).get("obligation_id")
+            if not dispatch_governance or not isinstance(obligation, str):
+                raise ValueError("an intake review cannot run an ordinary task")
+            client = str(turn.get("client_turn_id"))
+            expected = "managed." + replan_operation(obligation)
+            if client != expected and not client.startswith(expected + "."):
+                raise ValueError("the incoming delegation review changed before launch")
+        managed_todo_execution = bool(managed_turn and not dispatch_governance and not dispatch_work_lane)
         if dispatch_governance and not authority.get("replan_action_packet"):
             return as_dict(
                 build_result(
@@ -398,7 +630,8 @@ def execute_steward_turn(
                     },
                 )
             )
-        if managed_turn and not dispatch_governance:
+        task_validation = None
+        if managed_todo_execution and managed_turn is not None:
             raw_work_identity = authority.get("_work_identity")
             checked_identity = (
                 {str(k): str(v) for k, v in as_mapping(raw_work_identity).items()}
@@ -406,12 +639,12 @@ def execute_steward_turn(
                 else None
             )
             try:
-                managed_turn.prepare_validation(
+                task_validation = managed_turn.prepare_validation(
                     dict(request),
                     dict(native_request),
                     _checked_work_identity=checked_identity,
                 )
-            except ManagedTaskValidationUnavailable:
+            except CanonicalTaskValidationUnavailable:
                 managed_turn.validation_unavailable = True
                 return as_dict(
                     build_result(
@@ -425,13 +658,11 @@ def execute_steward_turn(
                         host_name=(
                             f"OAR ({adapter.display_name})"
                             if isinstance(adapter, OarChatAdapter)
-                            else "Ark Managed Agent"
-                            if isinstance(adapter, ArkMaChatAdapter)
                             else "Codex app-server"
                         ),
                     )
                 )
-            validation_basis = as_mapping(managed_turn.validation_basis)
+            validation_basis = as_mapping(task_validation.validation_basis)
             selected_request = {**request, "todo_id": validation_basis["todo_id"]}
             if managed_lease is None:
                 managed_lease_request = selected_request
@@ -441,17 +672,23 @@ def execute_steward_turn(
             host._task_lease_proof(selected_request, managed_lease)
 
         managed_policy: dict[str, object] | None = None
-        if managed_turn and not dispatch_governance:
+        if task_validation is not None:
             from ...control_plane.effect_runtime import effect_runtime_result
 
-            validation_basis = as_mapping(managed_turn.validation_basis)
             policy_params: dict[str, object] = {
                 "host": request["host"],
                 "actor": actor,
                 "authority": authority,
                 "validation": validation_basis["plan"],
                 "task_lease": managed_lease,
+                **({"creation_read_only": True} if admitted.get("creation_read_only") is True else {}),
+                **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
+            if (managed_native and isinstance(adapter, CodexAppServerAdapter)
+                    and "registered_watch" not in request and not admitted.get("creation_read_only")):
+                session_row = host.store.load_session(session_id) or {}
+                policy_params["session_permission_mode"] = session_row.get("managed_permission_mode", "workspace_write")
+                policy_params["host_network_disabled"] = adapter.native_task_network_disabled()
             if request["host"] == "oar":
                 policy_params["oar_runtime_id"] = (
                     adapter.runtime_id if isinstance(adapter, OarChatAdapter) else ""
@@ -462,55 +699,61 @@ def execute_steward_turn(
                     policy_params,
                 )
             )
-        undeclared_task = bool(
-            managed_turn and not dispatch_governance and managed_turn.observing_undeclared_task
-        )
-        write_authorized_undeclared = bool(
-            undeclared_task
-            and managed_policy is not None
-            and (
-                managed_policy.get("type") == "workspaceWrite"
+            task_validation.bind_managed_access(writable=(
+                managed_policy.get("type") in ("workspaceWrite", "dangerFullAccess")
                 or (
                     managed_policy.get("type") == "unrestricted_explicit"
                     and managed_policy.get("admittedWriteScope") == "workspace_write"
                 )
-                or (
-                    managed_policy.get("type") == "remote_managed_sandbox"
-                    and managed_policy.get("admittedWriteScope") == "workspace_write"
-                )
-            )
-        )
-        if managed_turn is not None:
-            managed_turn.allow_undeclared_progress = write_authorized_undeclared
-        observation_only = bool(undeclared_task and not write_authorized_undeclared)
-        effective_remote_only_ma = _is_remote_only_ma_adapter(
-            adapter,
-            execution_policy=managed_policy,
-            read_only_turn=dispatch_governance or observation_only,
-        )
-        if effective_remote_only_ma and not remote_only_ma:
-            remote_only_ma = True
-            authority = as_mapping(
-                extract_turn_authority(
-                    native_request,
-                    allow_local_capture_reader=False,
-                )
-            )
+            ))
+        observation_only = bool(task_validation and task_validation.observation_only)
+        managed_completion = bool(task_validation and task_validation.allows_completion)
+        local_inbox = local_reader and not (
+            isinstance(adapter, CodexAppServerAdapter) and adapter.uses_oar_backend)
+        # A read-only review can separate two work Turns on the same thread.
+        # Bind its Inbox to the actual review policy, never the last task grant.
+        delivery_policy = observation_policy() if local_inbox and dispatch_governance else managed_policy
         deliver_model_input = None
-        if (managed_turn and managed_policy is not None and isinstance(original_thread, str) and original_thread
-                and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))):
-            from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
-            from ...control_plane.turn_driver.session_context import managed_session_model_delivery
+        prepare_inbox = None
+        progressive = compare = False
+        local_session = bool(managed_turn and local_inbox)
+        file_session = (managed_turn and delivery_policy is not None and isinstance(original_thread, str)
+                        and bool(original_thread)
+                        and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter)))
+        if local_session or file_session:
+            from ..machine_configuration.context_delivery import read_context_delivery_defaults
 
-            deliver_model_input = managed_session_model_delivery(
+            try:
+                preferences, _ = read_context_delivery_defaults(host.controller.coordination_runtime_root)
+            except (OSError, ValueError):
+                # A missing preference has a registered default. A broken one
+                # must still permit the original full read.
+                preferences = {}
+            progressive = preferences.get("mode") == "on"
+            compare = preferences.get("delta_delivery") == "auto"
+        from ...cli_commands.context_machine import OpeningRetention
+
+        retention = OpeningRetention()
+        if file_session:
+            from ...control_plane.turn_driver.session_context import (
+                managed_session_inbox_delivery, managed_session_model_delivery,
+            )
+
+            delivery_scope = dict(
                 root=runtime_root / "context-delivery", host=str(request["host"]),
                 native_session=original_thread, session_id=session_id,
-                identity=as_mapping(authority["_work_identity"]), policy=managed_policy,
+                identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
                 capture_id=str(native_request["turn_key"]),
-                epoch=adapter.context_generation,
-                prune_root=maybe_prune_for_capture_location,
-                remote_sandbox=remote_only_ma,
+                epoch=adapter.context_generation, goal_instance_id=actor.get("goal_instance_id"),
+                retain_capture=retention.retain,
             )
+            if compare:
+                deliver_model_input = managed_session_model_delivery(**delivery_scope)
+            if local_inbox and (progressive or compare):
+                # A proven no-start may still have staged a file the receiver never saw.
+                fresh_inbox = intake and client.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+                prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
+                                        progressive_enabled=progressive, delta_enabled=compare and not fresh_inbox)
         prompt = build_steward_turn_prompt(
             host,
             actor=actor,
@@ -520,21 +763,96 @@ def execute_steward_turn(
             context=context,
             report_work=report_work,
             governance_work=dispatch_governance,
-            managed_turn_active=managed_turn is not None and not undeclared_task,
+            managed_turn_active=managed_completion,
             steward_advancement=steward_advancement,
             report_context=report_context,
+            steward_actions_state=steward_actions_state,
             deliver_model_input=deliver_model_input,
-            remote_only_sandbox=remote_only_ma,
         )
-        if observation_only:
-            prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
-                       "with your concrete observations in summary and the actionable next step in next_action. "
-                       "The task stays open pending independent validation.")
-        elif write_authorized_undeclared:
-            prompt += ("\nThis Task has no declared completion validator; execute authorized work within the "
-                       "approved workspace scope and return result_kind=validated_progress, replan_required, "
-                       "repair_required, user_action_required, or wait (do not return validated_completion "
-                       "without a declared completion validator).")
+        if task_validation is not None:
+            prompt += ("\nFor interrupted or repair work, check this Todo's earlier receipts, workspace and delivery "
+                       "before acting. Decide what remains, verify uncertain effects before repeating them, "
+                       "and report existing results when already complete.")
+        receiver = None
+        if local_inbox:
+            inbox_retry_delays = iter(_INBOX_LOCK_RETRY_DELAYS)
+            while True:
+                receiver = ManagedInbox(session_id if local_session and progressive else None)
+                try:
+                    prompt += managed_inbox_read(
+                        actor=actor, authority=authority, registry_path=registry_path,
+                        runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
+                        bulk_context_reader=local_session and isinstance(adapter, CodexAppServerAdapter) and
+                            getattr(adapter.session, "bulk_context_reader", False) is True,
+                        prepare_context=prepare_inbox, receiver=receiver, capture=retention.capture,
+                        work_turn_key=(native_request.get("turn_key")
+                            if managed_todo_execution and not observation_only else None),
+                    )
+                    break
+                except LockAcquireTimeoutError as exc:
+                    delay = next(inbox_retry_delays, None) if receiver.deferred_supply else None
+                    if delay is not None:
+                        time.sleep(delay)
+                        continue
+                    print(
+                        f"Managed Inbox read timed out waiting for Goal lock "
+                        f"(goal={actor.get('goal_id')}, agent={actor.get('agent_id')}, error={type(exc).__name__})",
+                        file=sys.stderr,
+                    )
+                    note = (
+                        "The required Inbox read timed out waiting for the Goal lock. "
+                        "Retry this Turn once concurrent Goal activity settles."
+                    )
+                    stopped = as_dict(build_result(native_request, {
+                        "result_kind": "wait", "classification": "manager_context_unreadable", "next_action": note,
+                    }))
+                    stop_answers[(stopped["turn_key"], "wait")] = (note, False)
+                    return stopped
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(
+                        f"Managed Inbox read failed "
+                        f"(goal={actor.get('goal_id')}, agent={actor.get('agent_id')}, error={type(exc).__name__})",
+                        file=sys.stderr,
+                    )
+                    # A read may already have recorded delivery. Don't retry an uncertain receipt.
+                    note = "The required Inbox read is incomplete. Check the original receipts before retrying this Turn."
+                    stopped = as_dict(build_result(native_request, {
+                        "result_kind": "wait", "classification": "manager_context_unreadable", "next_action": note,
+                    }))
+                    stop_answers[(stopped["turn_key"], "wait")] = (note, False)
+                    return stopped
+        retention.submit()
+        from ...cli_commands.lark_inbox import capture_material_review_work_lane
+        from ...control_plane.turn_driver.command_validation import MATERIAL_REVIEW_WORK_LANE_REMINDER
+
+        if dispatch_work_lane:
+            captured_material_page_state.clear()
+            captured_material_page_state.update(
+                capture_material_review_work_lane(
+                    registry_path=registry_path, goal_id=str(actor["goal_id"]),
+                    agent_id=str(actor["agent_id"]), page_ref=active_page, limit=limit,
+                )
+            )
+            if captured_material_page_state.get("error"):
+                raise ValueError("the original idle inbox page is unavailable before launch")
+            prompt += MATERIAL_REVIEW_WORK_LANE_REMINDER + str(captured_material_page_state.get("recovery_note") or "")
+        if task_validation is not None:
+            prompt += task_validation.managed_prompt_suffix()
+        full_task = bool(managed_policy and managed_policy.get("type") == "dangerFullAccess")
+        network_task = full_task
+        if full_task:
+            prompt += ("\nThe local owner selected Full Access for this managed Codex Task. "
+                       "The sandbox permits network and files outside the workspace.")
+        if (managed_policy and managed_policy.get("type") == "workspaceWrite"
+                and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
+            # Project the admitted policy, never infer write access from paths in the prompt.
+            prompt += ("\nThis Loop permits edits in the delivery checkout. "
+                       "Use project-relative paths. For tests that need TMPDIR, "
+                       "use a private temporary directory here and clean it up.")
+            network_task = managed_policy.get("networkAccess") is True
+            prompt += ("\nThis Turn's Codex workspace policy requests networkAccess=true. Check actual "
+                       "connectivity and credentials separately."
+                       if network_task else "\nThis Turn's Codex workspace policy sets networkAccess=false.")
         if steward_advancement and not dispatch_governance:
             selected_todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
             if selected_todo_id and managed_lease is None:
@@ -548,6 +866,14 @@ def execute_steward_turn(
         @contextmanager
         def launch() -> Iterator[None]:
             nonlocal report_launch_rejected
+            if intake:
+                from .managed_goal_continuation import verify_idle_review
+
+                verify_idle_review(host.controller, actor, intake, registry_path, runtime_root)
+            if isinstance(bypass, dict):
+                from .managed_goal_continuation import verify_held_frontier_bypass
+
+                verify_held_frontier_bypass(host.controller, actor, bypass)
             observed = host._observe(actor)
             with ExitStack() as stack:
                 try:
@@ -560,8 +886,12 @@ def execute_steward_turn(
                         else exclusive_file_lock(host.bindings.path, operation="native_steward_launch")
                     )
                     current(observed)
-                    if (observation_only or write_authorized_undeclared) and managed_turn:
-                        managed_turn.recheck_observation(dict(request))
+                    if managed_todo_execution and "session_permission_mode" in policy_params:
+                        fresh = host.store.load_session(session_id)
+                        if not fresh or fresh.get("managed_permission_mode", "workspace_write") != policy_params["session_permission_mode"]:
+                            raise ValueError("managed Codex permission changed before launch")
+                    if task_validation and task_validation.observing_undeclared_task:
+                        task_validation.recheck_observation()
                 except FirstPartyHostRuntimeRejected as exc:
                     if not report_work or exc.code != "stale_goal_authority":
                         raise
@@ -572,52 +902,58 @@ def execute_steward_turn(
                     raise BuiltInHostError(str(exc), failure_kind="contract_rejected") from exc
                 yield
 
-        guard_owner._launch_guard = launch
+        guard_owner._launch_guard = (
+            CodexNetworkTaskGuard(launch, adapter.session, full_access=full_task)
+            if network_task and isinstance(adapter, CodexAppServerAdapter) else launch
+        )
         try:
             typed_adapter = cast(_TurnAdapterProtocol, adapter)
             sink_fn = cast(Callable[[str, dict[str, object]], None] | None, event_sink)
-            # Calendar responses are available to Chat after the original result is verified.
+            # Calendar and private receiver results can contain control data even
+            # on a later Turn with no new requests. Keep activity events and
+            # publish the host-verified answer, never raw model answer events.
+            filter_answer = receiver is not None or dispatch_governance or request.get("work_kind") == "scheduled_task"
             invocation_sink = (
                 (
                     lambda kind, payload: sink_fn(kind, payload)
                     if kind not in {"answer.delta", "answer.final", "turn.native_result"}
                     else None
                 )
-                if (dispatch_governance or request.get("work_kind") == "scheduled_task") and sink_fn is not None
+                if filter_answer and sink_fn is not None
                 else sink_fn
             )
-            if managed_native and dispatch_governance:
-                governance_policy: dict[str, object] = (
-                    {
-                        "type": "unrestricted_explicit",
-                        "permissionMode": "unrestricted_explicit",
-                        "oarRuntimeId": "antigravity",
-                        "sandboxEnforced": False,
-                        "readOnlyEnforced": False,
-                        "workspacePath": str(admitted["workspace_path"]),
-                        "admittedWriteScope": "read_only_advisory",
-                    }
-                    if isinstance(adapter, OarChatAdapter)
-                    else {
-                        "type": "remote_managed_sandbox",
-                        "sandboxEnforced": True,
-                        "readOnlyEnforced": False,
-                        "workspacePath": str(admitted["workspace_path"]),
-                        "admittedWriteScope": "read_only_advisory",
-                    }
-                    if isinstance(adapter, ArkMaChatAdapter)
-                    else {"type": "readOnly", "networkAccess": False}
+            if managed_native:
+                from .managed_handoff import previous_context
+
+                prompt = previous_context(
+                    host.store, host.store.load_session(session_id) or {}, adapter, prompt,
+                    lane="native_loopx", runtime_root=Path(runtime_root),
                 )
-                response = as_mapping(typed_adapter.start_native_task_turn(
-                    prompt, invocation_sink, governance_policy,
-                ))
-            elif managed_turn and not dispatch_governance:
-                assert managed_policy is not None
-                response = as_mapping(
-                    typed_adapter.start_native_task_turn(
-                        prompt, invocation_sink, managed_policy, **usage_callback
-                    )
-                )
+            if managed_todo_execution or (managed_native and dispatch_governance):
+                from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
+
+                policy = observation_policy() if dispatch_governance else managed_policy
+                assert policy is not None
+                # Only an admitted native invocation may claim the launch input.
+                initial = host.store.load_unconsumed_initial_input(session_id) if managed_native else None
+                options: dict[str, Any] = {} if dispatch_governance else dict(usage_callback)
+                if initial:
+                    if initial.get("text"):
+                        prompt += (
+                            "\n\nOriginal owner launch input (complete initial request and attachment notes):\n"
+                            + str(initial["text"])
+                        )
+                    if initial.get("attachments"):
+                        options["attachments"] = initial["attachments"]
+                if (managed_todo_execution and isinstance(native_request, NativeFoldRequest)
+                        and isinstance(adapter, CodexAppServerAdapter)
+                        and not adapter.uses_oar_backend and original_thread == adapter.upstream_thread_id):
+                    from .codex_task_fold import prepare_codex_task_fold
+
+                    prompt, options["on_task_completed"] = prepare_codex_task_fold(adapter.session, native_request, prompt)
+                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy, **options))
+                if initial:
+                    host.store.mark_initial_input_consumed(session_id, turn_id)
             else:
                 if (report_work or steward_advancement or dispatch_governance) and isinstance(adapter, AntigravityAdapter):
                     response = as_mapping(
@@ -626,21 +962,17 @@ def execute_steward_turn(
                             invocation_sink,
                             isolated_cascade=True,
                             raw_prompt=True,
-                            idle_timeout_sec=(
-                                adapter.idle_timeout_sec
-                                if adapter.idle_timeout_sec is not None
-                                else ANTIGRAVITY_IDLE_TIMEOUT_SEC
-                            ),
+                            idle_timeout_sec=adapter.idle_timeout_sec,
                         )
                     )
                 else:
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None)
-        if (observation_only or write_authorized_undeclared) and managed_turn:
-            managed_turn.recheck_observation(dict(request))
-        built = _finalize_candidate_and_build_result(
+        current(None, after_reply=True)
+        if task_validation and task_validation.observing_undeclared_task:
+            task_validation.recheck_observation()
+        built, may_correct = _finalize_candidate_and_build_result(
             host,
             native_request=native_request,
             response=response,
@@ -651,31 +983,176 @@ def execute_steward_turn(
             reports=reports,
             governance_work=dispatch_governance,
             report_work=report_work,
-            managed_turn_active=managed_turn is not None and not undeclared_task,
+            managed_completion=managed_completion,
             steward_advancement=steward_advancement,
             steward_actions_state=steward_actions_state,
             current_fn=current,
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
+        if (
+            isinstance(adapter, OarChatAdapter)
+            and adapter.runtime_id == "antigravity"
+            and built.get("result_kind") == "wait"
+            and built.get("classification") == "no_typed_host_result"
+        ):
+            # Force next turn through session_open so bloated or stream-stalled
+            # Antigravity OAR threads rotate cleanly instead of wedging in place.
+            adapter._unhealthy = True
         if observation_only and built.get("result_kind") not in {"wait", "user_action_required", "iteration_failed"}:
             return as_dict(build_result(native_request, None,
                 fallback_reason="Read-only observations cannot settle material work without independent validation."))
-        if write_authorized_undeclared and built.get("result_kind") == "validated_completion":
-            return as_dict(build_result(native_request, None,
-                fallback_reason="Undeclared tasks cannot settle validated_completion without independent completion validation."))
+        if receiver is not None and receiver.has_offers:
+            key = str(built["turn_key"])
+            receiver.propose(str(response.get("message") or ""), key)
+            receivers[key] = receiver
+            # Keep private decisions and read confirmations bound to the original reply.
+            may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
+                           and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
-            managed_answer = str(built.get("summary") or "")
-        kind = built.get("result_kind")
-        if managed_native and not dispatch_governance and (
-            kind == "user_action_required" or (observation_only and kind == "wait")
+            managed_answer = _managed_answer(built)
+        # An OAR transport cannot enforce this sandbox.
+        if (
+            isinstance(adapter, CodexAppServerAdapter)
+            and not adapter.uses_oar_backend
+            and not report_work
+            and not observation_only
+            and may_correct
         ):
-            stopped_answer = managed_answer
+            last_run_remediation_state.update(
+                {
+                    "remaining": MAX_HOST_RESULT_CORRECTIONS,
+                    "inbox_review": built["turn_key"] in receivers,
+                    "turn_key": built["turn_key"],
+                    "authority": authority,
+                    "dispatch_governance": dispatch_governance,
+                    "managed_completion": managed_completion,
+                    "invocation_sink": invocation_sink,
+                    "usage_callback": usage_callback,
+                }
+            )
+        kind = built.get("result_kind")
+        if managed_native and not dispatch_governance and kind in ("user_action_required", "wait"):
+            # An observation in the original Chat result, never a grant for a later task.
+            read_only = managed_policy is not None and managed_policy.get("type") == "readOnly"
+            stopped_answer = managed_answer if kind == "user_action_required" or observation_only else ""
             next_action = built.get("next_action")
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
-            stop_answers[(built["turn_key"], kind)] = stopped_answer
+            if kind == "wait" and not stopped_answer:
+                stopped_answer = _resolve_live_steered_wait_answer(
+                    host.store,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    built=built,
+                    response=response,
+                    managed_answer=managed_answer,
+                )
+            stop_answers[(built["turn_key"], kind)] = (stopped_answer, read_only)
         return built
+
+    def remediate_contract(
+        native_request: Mapping[str, object],
+        _rejected_result: Mapping[str, object],
+        remediation: str,
+        launch_scope: Callable[[], AbstractContextManager[None]],
+    ) -> dict[str, object] | None:
+        nonlocal managed_answer
+        if not isinstance(adapter, CodexAppServerAdapter) or not last_run_remediation_state:
+            return None
+        remaining = cast(int, last_run_remediation_state["remaining"])
+        if remaining <= 0 or native_request.get("turn_key") != last_run_remediation_state["turn_key"]:
+            return None
+        last_run_remediation_state["remaining"] = remaining - 1
+        authority = as_mapping(last_run_remediation_state.get("authority"))
+        dispatch_governance = bool(last_run_remediation_state.get("dispatch_governance"))
+        managed_completion = bool(last_run_remediation_state.get("managed_completion"))
+        invocation_sink = last_run_remediation_state.get("invocation_sink")
+        usage_callback = as_dict(last_run_remediation_state.get("usage_callback"))
+        from ...control_plane.quota.execution_prompt_rules import build_structured_result_schema_rules
+
+        allow_completion = managed_completion and not dispatch_governance
+        schema_rules = build_structured_result_schema_rules(
+            allow_completion=allow_completion,
+            has_execution_profile=bool(authority.get("execution_profile")),
+            include_replan_rules=dispatch_governance or bool(authority.get("replan_action_packet")),
+        )
+        reformat_prompt = (
+            "Your previous Turn result JSON failed host_result_contract validation. "
+            "Do NOT call any tools, do NOT perform new work or edits, and do NOT invent facts. "
+            "Return the COMPLETE Turn result JSON object (preserving all other valid fields, "
+            "and setting a valid top-level result_kind) with ONLY the rejected fields corrected "
+            "using evidence already verified in this turn.\n"
+            f"{remediation}\n\n"
+            f"{schema_rules}"
+        )
+        guard_owner = cast(_GuardOwnerProtocol, adapter.session)
+        previous_guard = guard_owner._launch_guard
+
+        @contextmanager
+        def reformat_launch() -> Iterator[None]:
+            with ExitStack() as stack:
+                if previous_guard is not None:
+                    stack.enter_context(previous_guard())
+                stack.enter_context(launch_scope())
+                yield
+
+        guard_owner._launch_guard = reformat_launch
+        try:
+            response = as_mapping(
+                adapter.start_native_task_turn(
+                    reformat_prompt,
+                    cast(Callable[[str, dict[str, object]], None] | None, invocation_sink),
+                    observation_policy(),
+                    **usage_callback,
+                )
+            )
+        finally:
+            guard_owner._launch_guard = previous_guard
+        current(None, after_reply=True)
+        raw_kind = _remediation_raw_reply_matches_turn(
+            str(response.get("message") or ""),
+            expected_turn_key=str(native_request.get("turn_key") or ""),
+            allow_completion=allow_completion,
+        )
+        if last_run_remediation_state["inbox_review"]:
+            # No correction can acknowledge delivery or propose Inbox actions.
+            receivers.pop(str(native_request["turn_key"]), None)
+            if raw_kind != "replan_required":
+                return None
+        if raw_kind is None:
+            return None
+        built, _ = _finalize_candidate_and_build_result(
+            host,
+            native_request=native_request,
+            response=response,
+            actor=actor,
+            request=request,
+            context=context,
+            adapter=adapter,
+            reports=reports,
+            governance_work=dispatch_governance,
+            report_work=False,
+            managed_completion=managed_completion,
+            steward_advancement=steward_advancement,
+            steward_actions_state=steward_actions_state,
+            current_fn=current,
+            normalize_advancement=normalize_advancement,
+            normalize_report=normalize_report,
+        )
+        if built.get("result_kind") != raw_kind:
+            return None
+        if managed_turn or steward_advancement:
+            managed_answer = _managed_answer(built)
+        if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
+            next_action = built.get("next_action")
+            stopped_answer = managed_answer if raw_kind == "user_action_required" else ""
+            if raw_kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
+                stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
+            stop_answers[(built["turn_key"], raw_kind)] = (stopped_answer, True)
+        return built
+
+    setattr(run, "remediate_contract", remediate_contract)
 
     argv = [
         "turn", "run-once", "--goal-id", str(actor["goal_id"]), "--agent-id", str(actor["agent_id"]),
@@ -689,22 +1166,12 @@ def execute_steward_turn(
         argv += ["--todo-id", str(request["todo_id"])]
     if request.get("validation_command") is not None:
         argv += ["--validation-command-json", json.dumps(request["validation_command"])]
+    if managed_native and turn.get("_automatic_continuation") is False:
+        argv += ["--manual-interval-bypass-reason", "operator_manual_advance"]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
-    if args.host == "oar":
-        args.oar_runtime = "antigravity"
-    elif args.host == "ark-managed-agent":
-        import os
-        from ...control_plane.turn_driver.ark_ma_turn_host import (
-            DEFAULT_ARK_MA_AGENT_ID_ENV,
-            DEFAULT_ARK_MA_BASE_URL_ENV,
-            DEFAULT_ARK_MA_CLI_ENV,
-            DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV,
-        )
-        args.ark_ma_agent_id = os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None
-        args.ark_ma_environment_id = os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None
-        args.ark_ma_base_url = os.environ.get(DEFAULT_ARK_MA_BASE_URL_ENV) or None
-        args.ark_ma_cli = os.environ.get(DEFAULT_ARK_MA_CLI_ENV) or None
+    if isinstance(adapter, OarChatAdapter):
+        args.oar_runtime = adapter.runtime_id
     if managed_native:
         args.validation_command_scope = "selected_todo"
     result: dict[str, object] = {}
@@ -713,8 +1180,19 @@ def execute_steward_turn(
         failure = as_mapping(result.get("host_failure"))
         return report_launch_rejected and failure.get("kind") == "contract_rejected" and failure.get("attempt") == 1
 
+    from ...control_plane.quota.live_decision_turn_reads import (
+        held_frontier_bypass_review,
+        idle_delegation_review,
+    )
+
+    intake = request.get("idle_delegation")
+    bypass = request.get("held_frontier_bypass")
     with (
         managed_leases,
+        (idle_delegation_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], intake)
+         if isinstance(intake, dict) else nullcontext()),
+        (held_frontier_bypass_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], bypass["held_advancement_digest"])
+         if isinstance(bypass, dict) else nullcontext()),
         (
             host._task_execution_lease(
                 request,
@@ -727,6 +1205,7 @@ def execute_steward_turn(
         ) as entered_report_lease,
     ):
         report_lease = as_optional_dict(entered_report_lease)
+        args.requires_separate_replan = True
         if not report_work and request.get("todo_id") and not request.get("resume_turn_key"):
             from .steward_commands import native_command
 
@@ -737,8 +1216,60 @@ def execute_steward_turn(
                 )
             )
             if selected.get("matched") is True:
+                # Only a selected task with a declared validator can carry both results.
+                # Core still rechecks the private declaration before host execution.
+                if managed_native and as_mapping(selected.get("todo")).get("completion_validation_required") is True:
+                    args.requires_separate_replan = False
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
+
+        managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
+        scheduled_work = request.get("work_kind") == "scheduled_task"
+        if managed_native or report_work or scheduled_work:
+            session_row = host.store.load_session(session_id) or {}
+            args.managed_goal_continuation = managed_native and session_row.get("continue_goal") is True
+            if report_work or scheduled_work or args.managed_goal_continuation:
+                from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+                # An already-admitted managed Goal Turn, frozen periodic report, or
+                # scheduled calendar task (including its correlated replan recovery)
+                # must not be preempted by foreign routes or ordinary non-@ inbox
+                # messages: live @ mentions steer natively and ordinary group
+                # messages flow via turn_start hooks.
+                managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
+                    runtime_root_arg=runtime_root,
+                    allowed_reply_routes=(),
+                    defer_material_review_preemption=review_page is None,
+                )
+
+        def invoke_turn(turn_args: object, *, primary: bool = False) -> dict[str, object]:
+            captured: dict[str, object] = {}
+            handle_turn_command(
+                cast(Any, turn_args),
+                registry_path=registry_path,
+                runtime_root_arg=str(runtime_root),
+                output_format=lambda *_a, **_kw: "json",
+                print_payload=lambda value, *_a: captured.update(as_mapping(value)),
+                native_host_runner=run,
+                native_session_binding_resolver=session_binding,
+                native_host_usage_readback=usage_readback,
+                native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
+                **(
+                    {
+                        "native_task_selector": task_selector,
+                        "native_execution_preparer": prepare_native_task if not report_work else None,
+                        "native_completion_lease_resolver": completion_lease_resolver,
+                        "native_task_validator": task_validator,
+                    }
+                    if primary else {}
+                ),
+            )
+            return captured
+
+        task_validator: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]] | None = None
+        completion_lease_resolver: Callable[[], Mapping[str, object]] | None = None
+        task_selector = None
+
         if selection_recovery and "probe" not in selection_recovery:
             governance_work = True
 
@@ -746,18 +1277,7 @@ def execute_steward_turn(
                 governance_args = type(args)(**vars(args))
                 governance_args.todo_id, governance_args.validation_command_json = todo_id, None
                 governance_args.turn_instance_id = str(request["turn_instance_id"]) + ".replan"
-                observed_gov: dict[str, object] = {}
-                handle_turn_command(
-                    governance_args,
-                    registry_path=registry_path,
-                    runtime_root_arg=str(runtime_root),
-                    output_format=lambda *_a, **_kw: "json",
-                    print_payload=lambda value, *_a: observed_gov.update(as_mapping(value)),
-                    native_host_runner=run,
-                    native_session_binding_resolver=session_binding,
-                    native_host_usage_readback=usage_readback,
-                )
-                return observed_gov
+                return invoke_turn(governance_args)
 
             governance = probe_governance(request["todo_id"])
             if (
@@ -765,6 +1285,7 @@ def execute_steward_turn(
                 and as_mapping(governance.get("selection_rejection")).get("reason_code") == "autonomous_replan"
             ):
                 governance = probe_governance(None)
+            apply_receiver_actions(governance)
             host.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=governance)
             if governance.get("status") != "committed" or governance.get("result_kind") != "replan_required":
                 assert original is not None
@@ -794,69 +1315,43 @@ def execute_steward_turn(
         def steward_validator(_plan: Mapping[str, object], candidate_result: Mapping[str, object]) -> dict[str, object]:
             if steward_actions_state.get("validation_error"):
                 return {
-                    "status": "failed",
-                    "validator_kind": "callback",
+                    "status": "failed", "validator_kind": "callback", "recovery_kind": "repair_required",
                     "summary": str(steward_actions_state["validation_error"]),
-                    "recovery_kind": "repair_required",
                 }
-            if candidate_result.get("result_kind") in {"validated_progress", "validated_completion"}:
-                return {
-                    "status": "passed",
-                    "validator_kind": "callback",
-                    "summary": "steward advancement actions passed validation",
-                }
-            return {
-                "status": "passed",
-                "validator_kind": "callback",
-                "summary": "steward advancement non-completion result recorded",
-            }
+            summary = (
+                "steward advancement actions passed validation"
+                if candidate_result.get("result_kind") in {"validated_progress", "validated_completion"}
+                else "steward advancement non-completion result recorded"
+            )
+            return {"status": "passed", "validator_kind": "callback", "summary": summary}
 
         def managed_completion_lease_proof() -> dict[str, object]:
             return host._task_lease_proof(managed_lease_request or request, managed_lease)
 
-        task_validator: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]] | None = None
-        completion_lease_resolver: Callable[[], Mapping[str, object]] | None = None
         if report_work:
-            task_validator = host._report_validator(request)
-            completion_lease_resolver = report_lease_proof
+            task_validator, completion_lease_resolver = host._report_validator(request), report_lease_proof
         elif managed_turn is not None:
-            task_validator = managed_turn.validator(dict(request), turn_id=turn_id)
+            task_validator = managed_turn.validator(
+                dict(request), turn_id=turn_id,
+                captured_material_page_state=captured_material_page_state if review_page is not None else None,
+            )
             completion_lease_resolver = managed_completion_lease_proof
         elif steward_advancement:
-            task_validator = steward_validator
-            completion_lease_resolver = managed_completion_lease_proof
+            task_validator, completion_lease_resolver = steward_validator, managed_completion_lease_proof
 
-        managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
-        if managed_native:
-            session_row = host.store.load_session(session_id) or {}
-            if session_row.get("continue_goal") is True:
-                from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
-
-                # An already-admitted managed Goal Turn must not be preempted by
-                # foreign routes or ordinary non-@ messages: live @ mentions steer
-                # it natively and ordinary group messages flow via turn_start hooks.
-                managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-                    runtime_root_arg=runtime_root,
-                    allowed_reply_routes=(),
-                    defer_material_review_preemption=True,
-                )
+        if managed_native and not request.get("todo_id") and not request.get("resume_turn_key") and not request.get("creation_request"):
+            revisions = as_optional_dict(request.get("advancement_choices"))
+            task_selector = NativeTaskSelector(
+                select_task, tuple(sorted(revisions or {})),
+                (lambda tid, fresh: current_advancement_choice(
+                    host.store, host.controller, dict(actor), revisions, tid, fresh,
+                )) if revisions is not None else None,
+                local_reader=local_reader,
+            )
 
         def run_primary_turn() -> None:
             result.clear()
-            handle_turn_command(
-                args,
-                registry_path=registry_path,
-                runtime_root_arg=str(runtime_root),
-                output_format=lambda *_a, **_kw: "json",
-                print_payload=lambda value, *_a: result.update(as_mapping(value)),
-                native_host_runner=run,
-                native_session_binding_resolver=session_binding,
-                native_host_usage_readback=usage_readback,
-                native_execution_preparer=prepare_native_task if not report_work else None,
-                native_completion_lease_resolver=completion_lease_resolver,
-                native_task_validator=task_validator,
-                native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
-            )
+            result.update(invoke_turn(args, primary=True))
 
         run_primary_turn()
         if (
@@ -868,20 +1363,9 @@ def execute_steward_turn(
             governance_args = type(args)(**vars(args))
             governance_args.todo_id, governance_args.validation_command_json = None, None
             governance_args.turn_instance_id = str(request["turn_instance_id"]) + ".replan"
-            adv_governance: dict[str, object] = {}
             governance_work = True
             try:
-                handle_turn_command(
-                    governance_args,
-                    registry_path=registry_path,
-                    runtime_root_arg=str(runtime_root),
-                    output_format=lambda *_a, **_kw: "json",
-                    print_payload=lambda value, *_a: adv_governance.update(as_mapping(value)),
-                    native_host_runner=run,
-                    native_session_binding_resolver=session_binding,
-                    native_host_usage_readback=usage_readback,
-                    native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
-                )
+                adv_governance = invoke_turn(governance_args)
                 gov_receipt = as_mapping(adv_governance.get("receipt"))
                 gov_effects = as_mapping(adv_governance.get("effects"))
                 gov_validation = as_mapping(adv_governance.get("validation"))
@@ -901,22 +1385,10 @@ def execute_steward_turn(
                     retry_gov_args.turn_instance_id = None
                     retry_gov_args.resume_turn_key = gov_resume_key
                     retry_gov_args.retry_failed_turn = True
-                    adv_governance_retry: dict[str, object] = {}
-                    handle_turn_command(
-                        retry_gov_args,
-                        registry_path=registry_path,
-                        runtime_root_arg=str(runtime_root),
-                        output_format=lambda *_a, **_kw: "json",
-                        print_payload=lambda value, *_a: adv_governance_retry.update(as_mapping(value)),
-                        native_host_runner=run,
-                        native_session_binding_resolver=session_binding,
-                        native_host_usage_readback=usage_readback,
-                        native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
-                    )
-                    if adv_governance_retry:
-                        adv_governance = adv_governance_retry
+                    adv_governance = invoke_turn(retry_gov_args) or adv_governance
             finally:
                 governance_work = False
+            apply_receiver_actions(adv_governance)
             host.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=adv_governance)
             replan_cleared = (
                 adv_governance.get("status") == "committed" and adv_governance.get("result_kind") == "replan_required"
@@ -940,7 +1412,15 @@ def execute_steward_turn(
             result.update(ok=True, result_kind="user_action_required")
     managed_stop_answer = ""
     if preparation_status is None and result.get("status") == "stopped":
-        managed_stop_answer = stop_answers.get((result.get("resume_turn_key"), result.get("result_kind")), "")
+        managed_stop_answer, read_only = stop_answers.get(
+            (result.get("resume_turn_key"), result.get("result_kind")), ("", False))
+        if read_only:
+            result["task_read_only"] = True
+    if managed_native and result.get("status") == "committed":
+        from .managed_handoff import delivered_context
+
+        delivered_context(adapter, lane="native_loopx")
+    apply_receiver_actions(result)
     _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
     return finalize_steward_execution_response(
         host,

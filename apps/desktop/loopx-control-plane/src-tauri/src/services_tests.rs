@@ -1014,6 +1014,13 @@ fn bundled_node_fixture(bundle_dir: &Path, body: &str, mode: u32) -> (PathBuf, P
     (app_exe, sidecar)
 }
 
+// Homebrew tools can precede inferred manager directories on macOS. Use
+// distinct names to test discovery without assuming manager precedence.
+#[cfg(unix)]
+const CODEX_FIXTURE: &str = "loopx-test-codex";
+#[cfg(unix)]
+const CLAUDE_FIXTURE: &str = "loopx-test-claude";
+
 #[test]
 #[cfg(unix)]
 fn bundled_node_sidecar_uses_direct_env_passthrough_without_shims_or_probing() {
@@ -1030,8 +1037,8 @@ fn bundled_node_sidecar_uses_direct_env_passthrough_without_shims_or_probing() {
     node_fixture(&nvm_bin, "24.22.1");
     let volta_bin = home.join(".volta/bin");
     fs::create_dir_all(&volta_bin).expect("Volta tool directory");
-    let codex = volta_bin.join("codex");
-    let claude = nvm_bin.join("claude");
+    let codex = volta_bin.join(CODEX_FIXTURE);
+    let claude = nvm_bin.join(CLAUDE_FIXTURE);
     for tool in [&codex, &claude] {
         std::os::unix::fs::symlink("/bin/sh", tool).expect("executable CLI fixture");
     }
@@ -1076,11 +1083,11 @@ fn bundled_node_sidecar_uses_direct_env_passthrough_without_shims_or_probing() {
         "inherited PATH entries must remain reachable for non-Node tools"
     );
     assert_eq!(
-        resolve_executable_path("codex", Some(&environment.path)),
+        resolve_executable_path(CODEX_FIXTURE, Some(&environment.path)),
         Some(codex)
     );
     assert_eq!(
-        resolve_executable_path("claude", Some(&environment.path)),
+        resolve_executable_path(CLAUDE_FIXTURE, Some(&environment.path)),
         Some(claude)
     );
     assert!(
@@ -1484,8 +1491,8 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
         node_fixture(&node_bin, "24.21.0");
         let cli_bin = home.join(cli_rel);
         fs::create_dir_all(&cli_bin).expect("manager cli bin");
-        let codex = cli_bin.join("codex");
-        let claude = cli_bin.join("claude");
+        let codex = cli_bin.join(CODEX_FIXTURE);
+        let claude = cli_bin.join(CLAUDE_FIXTURE);
         symlink("/bin/sh", &codex).expect("codex cli fixture");
         symlink("/bin/sh", &claude).expect("claude cli fixture");
         let nvm_root = if has_nvm {
@@ -1548,12 +1555,12 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
                     "{case}: manager Node dir missing from PATH"
                 );
                 assert_eq!(
-                    resolve_executable_path("codex", Some(environment.path.as_os_str())),
+                    resolve_executable_path(CODEX_FIXTURE, Some(environment.path.as_os_str())),
                     Some(mgr.codex.clone()),
                     "{case}: codex CLI must remain discoverable"
                 );
                 assert_eq!(
-                    resolve_executable_path("claude", Some(environment.path.as_os_str())),
+                    resolve_executable_path(CLAUDE_FIXTURE, Some(environment.path.as_os_str())),
                     Some(mgr.claude.clone()),
                     "{case}: claude CLI must remain discoverable"
                 );
@@ -1974,8 +1981,7 @@ fn service_supervisor_reuses_matching_replaces_stale_and_rejects_foreign() {
         },
     })
     .to_string();
-    let (mut stale, stale_port) =
-        spawn_listener_fixture(&stale_executable, "chat", &stale_payload);
+    let (mut stale, stale_port) = spawn_listener_fixture(&stale_executable, "chat", &stale_payload);
     wait_for_probe(
         ServiceKind::Chat,
         stale_port,
@@ -2300,6 +2306,7 @@ fn a_failed_service_set_stops_owned_children() {
                 kind: ServiceKind::Chat,
             }),
             healed: false,
+            scan_roots_notice: None,
             result: Err(ServiceError("LoopX chat did not become ready".into())),
         }],
         SelectedRuntime {
@@ -2484,6 +2491,7 @@ fn private_recovery_cannot_start_an_unowned_or_development_service() {
         SERVICE_KINDS.map(|_| ServiceOutcome {
             owned: None,
             healed: false,
+            scan_roots_notice: None,
             result: Ok(()),
         }),
         SelectedRuntime {
@@ -2584,12 +2592,112 @@ fn runtime_alignment_requires_exact_identity_and_keeps_recovery_codes() {
             reason
         );
     }
+    payload["reason"] = "chat_work_pending".into();
+    for (ok, status) in [(true, "deferred"), (false, "failed")] {
+        payload["ok"] = ok.into();
+        payload["status"] = status.into();
+        assert_ne!(
+            managed_runtime_alignment_result(output(payload.clone(), 1), Some(&identity))
+                .unwrap_err()
+                .to_string(),
+            "chat_work_pending"
+        );
+    }
     assert_eq!(
         managed_runtime_alignment_result(None, Some(&identity))
             .unwrap_err()
             .to_string(),
         "service_runtime_alignment_unavailable"
     );
+}
+
+fn serve_chat_probe(
+    endpoints: &ServiceEndpoints,
+    responses: impl IntoIterator<Item = serde_json::Value> + Send + 'static,
+) -> thread::JoinHandle<()> {
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", endpoints.port(ServiceKind::Chat))).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        for payload in responses {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut request = [0; 1024];
+                    let _ = stream.read(&mut request);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}"
+                    );
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    })
+}
+
+#[test]
+fn busy_chat_opens_only_the_shared_workbench_without_claiming_the_target_runtime() {
+    let runtime = SelectedRuntime {
+        executable: "unused".into(),
+        identity: Some(serde_json::json!({"release_id":"new"})),
+    };
+    let mut endpoints = ServiceEndpoints::allocate(true).unwrap();
+    endpoints.isolated = false;
+    let busy = || Err(ServiceError("chat_work_pending".into()));
+    let ready = serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
+        "state":"ready","runtime_identity":{"release_id":"old"}});
+    let server = serve_chat_probe(
+        &endpoints,
+        [ready.clone(), ready, serde_json::json!({"ok":true})],
+    );
+    let no_launch = || panic!("cannot admit the workspace");
+    for code in [
+        "chat_state_unverified",
+        "chat_service_unverified",
+        "service_runtime_route_unverified",
+        "native_account_work_pending",
+    ] {
+        assert!(ServiceSet::open_workspace(
+            &runtime,
+            &endpoints,
+            Err(ServiceError(code.into())),
+            no_launch
+        )
+        .is_err());
+    }
+    endpoints.isolated = true;
+    assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
+    endpoints.isolated = false;
+    endpoints.surface = WorkspaceSurface::LegacyDashboard;
+    assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
+    endpoints.surface = WorkspaceSurface::Workbench;
+    let url: tauri::Url = endpoints.workspace_origin().parse().unwrap();
+    let pending =
+        ServiceSet::open_workspace(&runtime, &endpoints, busy(), || Ok((url.clone(), None)))
+            .unwrap();
+    assert_eq!(pending.workspace_launch_url(), Some(&url));
+    assert!(pending.chat_deferred());
+    assert!(pending.runtime_identity().is_none());
+    assert!(pending.owned.is_empty() && !pending.healed);
+
+    let failed = ServiceSet::open_workspace(&runtime, &endpoints, busy(), || {
+        Err(ServiceError("workbench_build_required".into()))
+    });
+    assert_eq!(
+        failed.err().unwrap().to_string(),
+        "workbench_build_required"
+    );
+
+    assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
+    server.join().unwrap();
 }
 
 #[test]
@@ -2607,32 +2715,13 @@ fn connected_runtime_requires_healthy_exact_identity_listener() {
         let endpoints =
             ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
                 .unwrap();
-        let listener =
-            std::net::TcpListener::bind(("127.0.0.1", endpoints.port(ServiceKind::Chat))).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let payload = serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
-            "state":"ready","runtime_identity":chat_identity});
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let mut request = [0; 1024];
-                    let _ = stream.read(&mut request);
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}"
-                    );
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        });
+        let server = serve_chat_probe(
+            &endpoints,
+            [
+                serde_json::json!({"ok":true,"schema_version":"loopx_chat_readiness_v1",
+            "state":"ready","runtime_identity":chat_identity}),
+            ],
+        );
         assert_eq!(runtime_ready(&runtime, &endpoints), expected);
         server.join().unwrap();
     }
@@ -2688,4 +2777,62 @@ fn workbench_launch_url_parser_validates_loopback_origin_and_errors() {
         assert!(terminal_service_error(code));
         assert!(!runtime_alignment_error(code));
     }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn foreign_listener_on_shared_port_returns_service_port_occupied_without_stopping_it() {
+    let fixture_root = std::env::temp_dir().join(format!(
+        "loopx-foreign-port-occupied-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&fixture_root).expect("create foreign fixture dir");
+    let foreign_executable = fixture_root.join("foreign-server");
+    let (mut foreign, port) =
+        spawn_listener_fixture(&foreign_executable, "chat", r#"{"detail":"Not Found"}"#);
+    wait_for_probe(ServiceKind::Chat, port, None, Probe::Foreign);
+
+    let runtime = SelectedRuntime {
+        executable: fixture_root.join("loopx").to_string_lossy().into_owned(),
+        identity: None,
+    };
+    let mut owned = None;
+    let mut healed = false;
+    let mut notice = None;
+    let error = connect_service_on_port(
+        ServiceKind::Chat,
+        port,
+        &runtime,
+        None,
+        &mut owned,
+        &mut healed,
+        &mut notice,
+    )
+    .expect_err("foreign listener must return service_port_occupied");
+    assert_eq!(error.to_string(), "service_port_occupied");
+    assert_eq!(
+        activation_error_code(&error.to_string()),
+        Some("service_port_occupied")
+    );
+    assert!(!terminal_service_error("service_port_occupied"));
+    assert!(!runtime_alignment_error("service_port_occupied"));
+    assert!(retry_backoff_service_error("service_port_occupied"));
+    assert!(owned.is_none());
+    assert!(!healed);
+    assert!(notice.is_none());
+    assert!(
+        foreign
+            .try_wait()
+            .expect("foreign listener status")
+            .is_none(),
+        "LoopX must never stop a non-LoopX listener"
+    );
+
+    foreign.kill().expect("stop foreign fixture");
+    foreign.wait().expect("reap foreign fixture");
+    fs::remove_dir_all(&fixture_root).expect("remove foreign fixture dir");
 }

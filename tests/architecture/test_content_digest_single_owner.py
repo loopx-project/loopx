@@ -170,15 +170,19 @@ CONSUMER_MODULES = (
     "loopx.capabilities.benchmark_toolkit.study_projection",
     "loopx.capabilities.benchmark_toolkit.trajectory_assessment_store",
     "loopx.capabilities.content_ops.item_lifecycle",
+    "loopx.capabilities.content_ops.queue_inventory",
     "loopx.capabilities.deep_research.runtime",
     "loopx.capabilities.issue_fix.cli",
     "loopx.capabilities.issue_fix.outcome_projection",
     "loopx.capabilities.issue_fix.reviewer_notification",
     "loopx.capabilities.machine_configuration.store",
+    "loopx.capabilities.machine_configuration.verify_tree_packs",
     "loopx.capabilities.manager_context.execution",
     "loopx.capabilities.manager_context.roundtrip",
     "loopx.capabilities.manager_context.tracking",
     "loopx.capabilities.native_chat.codex_adapter",
+    "loopx.capabilities.native_chat.managed_subscription",
+    "loopx.capabilities.native_chat.steward_turn_execution",
     "loopx.capabilities.periodic_report.adapters",
     "loopx.capabilities.periodic_report.archive",
     "loopx.capabilities.periodic_report.bindings",
@@ -188,9 +192,8 @@ CONSUMER_MODULES = (
     "loopx.capabilities.periodic_report.review",
     "loopx.capabilities.pr_review_queue.review_body",
     "loopx.capabilities.progress_review.receipt",
-    "loopx.chat.action_normalization",
-    "loopx.chat.goal_lifecycle_actions",
     "loopx.chat.result_files_api",
+    "loopx.chat.steward_uploads",
     "loopx.capabilities.manager_context.chat_history",
     "loopx.cli_commands.context_delivery_retention_scan",
     "loopx.cli_commands.quota_capture",
@@ -216,11 +219,11 @@ CONSUMER_MODULES = (
     "loopx.control_plane.quota.heartbeat_receipt",
     "loopx.control_plane.quota.turn_envelope",
     "loopx.control_plane.scheduler.monitor_batch_receipts",
+    "loopx.control_plane.runtime.held_out_verify_tree_attestation",
     "loopx.control_plane.runtime.local_state_migration",
     "loopx.control_plane.status.goal_source",
     "loopx.control_plane.testing.cli_output_semantics",
     "loopx.control_plane.testing.release_commit_qualification",
-    "loopx.control_plane.testing.release_evaluation_gate",
     "loopx.control_plane.todos.completion_result",
     "loopx.control_plane.todos.completion_validation",
     "loopx.control_plane.todos.completion_validation_store",
@@ -231,7 +234,9 @@ CONSUMER_MODULES = (
     "loopx.control_plane.turn_driver.codex_sessions",
     "loopx.control_plane.turn_driver.decision_capture",
     "loopx.control_plane.turn_driver.epoch_prefetch",
+    "loopx.control_plane.turn_driver.host_candidate",
     "loopx.control_plane.turn_driver.host_recovery",
+    "loopx.control_plane.turn_driver.oar_turn_host",
     "loopx.control_plane.turn_driver.operation_requests",
     "loopx.control_plane.turn_driver.session_recovery",
     "loopx.control_plane.work_items.governed_transition_proposal",
@@ -251,6 +256,8 @@ CONSUMER_MODULES = (
     "loopx.self_update",
 )
 
+_VERIFY_TREE_PACKS = "loopx.capabilities.machine_configuration.verify_tree_packs"
+
 # A consumer that hands `re` a pattern this file cannot fold. Folding reads
 # every construction except the declared readers, each fenced below.
 UNREADABLE_CONSUMER_CONSTRUCTIONS: dict[str, str] = {
@@ -267,6 +274,10 @@ UNREADABLE_CONSUMER_CONSTRUCTIONS: dict[str, str] = {
         "authoring_input_observations matches an escaped, local literal instruction "
         "inside a complete Markdown Todo line, not a whole-value digest. A focused "
         "fence pins its sole unreadable call, surrounding grammar and literal input."
+    ),
+    _VERIFY_TREE_PACKS: (
+        "_compile_discovery_pattern compiles a bounded `.py` filename glob validated "
+        "by _DISCOVERY_PATTERN_RE for VerifyTree v2 suite_discovery, not a whole-value digest."
     ),
 }
 
@@ -1282,6 +1293,57 @@ def test_no_module_rebuilds_the_shape_from_the_owner_text() -> None:
 # --- layer 3: a consumer has to stay readable --------------------------------------------
 
 
+def _assert_discovery_site(source: str, sites: list[dict[str, Any]]) -> None:
+    """Only the validated, escaped filename glob may supply a dynamic regex."""
+    tree = ast.parse(source)
+    guards = [
+        node for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "_DISCOVERY_PATTERN_RE" for t in node.targets)
+    ]
+    readers = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef)
+        and node.name == "_compile_discovery_pattern"
+    ]
+    assert len(guards) == len(readers) == 1
+    # Compare syntax without formatting, annotations or absolute line numbers.
+    guard, reader = ast.parse(r'''
+_DISCOVERY_PATTERN_RE = re.compile(r"^[A-Za-z0-9_.*-]+$")
+def check(pattern):
+    if (not isinstance(pattern, str) or not pattern or ".." in pattern
+            or not pattern.endswith(".py")
+            or _DISCOVERY_PATTERN_RE.fullmatch(pattern) is None):
+        return None
+    escaped = re.sub(r"([.+^${}()|\[\]\\-])", r"\\\1", pattern).replace("*", ".*")
+    return re.compile(f"^{escaped}$")
+''').body
+    assert isinstance(reader, ast.FunctionDef)
+    assert ast.dump(guards[0]) == ast.dump(guard)
+    assert [ast.dump(n) for n in readers[0].body] == [ast.dump(n) for n in reader.body]
+    ret = readers[0].body[-1]
+    assert isinstance(ret, ast.Return) and isinstance(ret.value, ast.Call)
+    assert [(s["line"], s["construction"]) for s in sites] == [(ret.value.lineno, "compile")]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ('f"^{escaped}$"', 'pattern'),
+    ('f"^{escaped}$"', 'f"{escaped}"'),
+    ('[A-Za-z0-9_.*-]', '[A-Za-z0-9_.*?-]'),
+    ('or ".." in pattern', ''),
+    ('.replace("*", ".*")', '.replace("*", ".+")'),
+    ('return re.compile(f"^{escaped}$")',
+     'return re.compile(f"^{escaped}$")\n\ndef other(value):\n    return re.compile(value)'),
+    ('return re.compile(f"^{escaped}$")',
+     'return None\n\ndef other(escaped):\n    return re.compile(f"^{escaped}$")'),
+])
+def test_discovery_exception_rejects_changed_or_additional_matchers(old: str, new: str) -> None:
+    source = read_text_cached(_module_of(_VERIFY_TREE_PACKS)["path"])
+    assert source.count(old) == 1
+    changed = source.replace(old, new)
+    sites = [s for s in _analyse(changed)["constructions"] if not s["readable"]]
+    with pytest.raises(AssertionError):
+        _assert_discovery_site(changed, sites)
+
+
 def test_no_consumer_holds_a_regex_this_file_cannot_read() -> None:
     offenders = {}
     for dotted in CONSUMER_MODULES:
@@ -1291,6 +1353,8 @@ def test_no_consumer_holds_a_regex_this_file_cannot_read() -> None:
         if unreadable:
             offenders[dotted] = unreadable
     for dotted in UNREADABLE_CONSUMER_CONSTRUCTIONS:
+        if dotted == _VERIFY_TREE_PACKS:
+            _assert_discovery_site(read_text_cached(_module_of(dotted)["path"]), offenders.get(dotted, []))
         offenders.pop(dotted, None)
     assert not offenders, (
         "a consumer handed `re` a pattern this scan cannot fold; fold it back into a "
@@ -1806,6 +1870,17 @@ def test_chat_bundle_source_digest_uses_the_owner_bare_shape() -> None:
     from loopx.presentation import chat_bundle
 
     assert chat_bundle.BARE_SHA256_PATTERN is BARE_SHA256_PATTERN
+
+
+def test_content_ops_queue_inventory_normalizer_uses_owner_digest_shapes() -> None:
+    from loopx.capabilities.content_ops import queue_inventory
+
+    assert queue_inventory.BARE_SHA256_PATTERN is BARE_SHA256_PATTERN
+    assert queue_inventory.ENVELOPED_SHA256_PATTERN is ENVELOPED_SHA256_PATTERN
+    assert queue_inventory._normalize_digest_field(HEX64, "content_digest") == ENVELOPED
+    assert queue_inventory._normalize_digest_field(ENVELOPED.upper(), "content_digest") == ENVELOPED
+    with pytest.raises(ValueError, match="content_digest must use"):
+        queue_inventory._normalize_digest_field(HEX64[:-1], "content_digest")
 
 
 @pytest.mark.parametrize("digest", (*BARE_ACCEPTS, *BARE_REJECTS))

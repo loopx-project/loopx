@@ -11,11 +11,11 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat import acp, dsh, providers
-from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
+from loopx.chat.agent import CodexChatAgentError, CodexChatTimeoutError
 from loopx.cli_commands import turn_dsh_host
 from loopx.control_plane.turn_driver import codex_cli, host_binding
 from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
-from loopx.hosts.dsh import session_profile, turn_host_adapter
+from loopx.hosts.dsh import turn_host_adapter
 from loopx.hosts.oar_client import OarHostError
 from tests.test_dsh_goal_mode import _signed_request
 from tests.test_loopx_turn_codex_cli import _request
@@ -60,34 +60,6 @@ class ResultClient:
 
     def abort(self, key):
         self.aborted.append(key)
-
-
-def install_sdk(monkeypatch):
-    calls = []
-
-    class Harness:
-        def __init__(self, config):
-            calls.append(("config", config))
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def run(self, prompt, session_id=None):
-            calls.append(("run", session_id))
-            return SimpleNamespace(final_response=ANSWER, finish_reason="stop", events=[], session_id=session_id)
-
-        def resume_session(self, session_id):
-            calls.append(("resume", session_id))
-            return SimpleNamespace(id=session_id, run=lambda prompt: self.run(prompt, session_id))
-
-    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
-        DeepSeekHarness=Harness, DeepSeekHarnessConfig=lambda **kwargs: kwargs,
-    ))
-    monkeypatch.setattr(session_profile, "version", lambda _name: "0.2.1a3")
-    return calls
 
 
 def test_ordinary_dsh_host_runs_single_track_on_oar_and_rejects_legacy_engine(tmp_path, monkeypatch):
@@ -253,6 +225,7 @@ def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_
     class MixedSessionClient(ResultClient):
         def prompt_stream(self, _params, *, on_event, timeout, idle_timeout=None):
             self.read_timeout = timeout
+            self.idle_timeout = idle_timeout
             for lane in [
                 {"sessionId": "other", "agentPath": []},
                 {"sessionId": "fixture-native", "agentPath": ["worker"]},
@@ -281,8 +254,14 @@ def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_
     response = adapter.start_turn("Status", record_delta)
     assert response["message"] == "Root answer."
     assert "".join(deltas) == "Root answer."
-    if adapter_kind == "acp":
-        assert client.read_timeout is None
+    assert client.read_timeout is client.idle_timeout is None
+    if adapter_kind == "claude":
+        adapter = providers.ClaudeCodeAdapter.start(
+            claude_bin=__file__, work_dir=tmp_path, oar_client=client,
+            hard_timeout_sec=31.0, idle_timeout_sec=17.0,
+        )
+        adapter.start_turn("Status", record_delta)
+        assert (client.read_timeout, client.idle_timeout) == (31.0, 17.0)
 
 
 @pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (0.05, 15.05), (2.0, 17.0)])
@@ -914,7 +893,7 @@ def test_bounded_codex_does_not_dispatch_after_open_consumes_its_deadline(tmp_pa
 
 def test_codex_chat_enforces_subsecond_deadline_on_native_stream(tmp_path):
     from loopx.hosts.oar_client import OarSessionClient
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
 
     client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
     session = CodexChatAgentSession.start(

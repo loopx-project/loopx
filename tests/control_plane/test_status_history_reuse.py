@@ -239,6 +239,57 @@ def test_status_reuses_one_history_scan_without_hiding_runtime_only_audit(
     ]
 
 
+def test_status_inspects_members_and_boundary_at_the_same_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry, runtime = _write_fixture(tmp_path)
+    original_read = Path.read_bytes
+
+    def replace_after_read(path: Path) -> bytes:
+        data = original_read(path)
+        if path == registry:
+            registry.write_text(json.dumps({"registry_role": "global-local", "goals": []}), encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+
+    def status():
+        return collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+
+    first = status()
+    assert first["goal_count"] == 2
+    assert "registry goals checked: 2" in first["contract"]["checks"]
+    assert any("registry boundary: project_local_private_registry" in c for c in first["contract"]["checks"])
+    second = status()
+    assert second["goal_count"] == 0
+    assert "registry goals checked: 0" in second["contract"]["checks"]
+    assert any("registry boundary: shared_local_registry" in c for c in second["contract"]["checks"])
+
+
+def test_history_batches_digest_without_changing_physical_rows(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from loopx.control_plane.runtime import run_index_source as source
+
+    path = tmp_path / "index.jsonl"
+    rows = [json.dumps({"generated_at": str(i), "text": "x" * 4096}).encode() for i in range(600)]
+    rows.insert(300, json.dumps({"generated_at": "large", "text": "大" * 400_000}, ensure_ascii=False).encode())
+    # Overlay the first row after several batches, with blank and damaged rows
+    # in the source and no final newline. All bytes belong to the snapshot.
+    raw = b"\r\n".join(rows) + b'\n\n\xff\n{\n{"generated_at":"0","note":"last"}'
+    path.write_bytes(raw)
+    digest = Mock(wraps=hashlib.sha256())
+    monkeypatch.setattr(source, "hashlib", Mock(sha256=Mock(return_value=digest)))
+    snapshot = source.read_run_index_snapshot(
+        path, tolerate_undecodable=True, skip_invalid_encoding=False, observe_source_revision=True,
+    )
+
+    assert snapshot.digest == "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert (snapshot.raw_count, snapshot.invalid_count, snapshot.undecodable_count) == (604, 2, 1)
+    assert snapshot.source_revision is not None and not snapshot.rows_preserved
+    assert snapshot.records == [{**json.loads(rows[0]), "note": "last"}, *map(json.loads, rows[1:])]
+    # Bound transitions into the digest provider without a wall-clock threshold.
+    assert 1 < digest.update.call_count < len(rows) // 10
+
+
 def test_status_projects_the_exact_run_index_digest(tmp_path: Path) -> None:
     registry_path, runtime_root = _write_fixture(tmp_path)
     index_path = (
@@ -355,3 +406,519 @@ def test_status_ledger_uses_monitor_observation_facts(
     for window in ("24h", "7d"):
         assert goal[f"by_class_{window}"] == expected
         assert ledger["totals"][f"by_class_{window}"] == expected
+
+
+def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from loopx.control_plane.runtime.run_index_source import turn_history_scope
+    from loopx.control_plane.work_items import replan_history_codec
+    from loopx.control_plane.work_items.replan_context_codec import project_replan_context
+
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    initialize_canonical_source_fixture(root, goal, state_path=registry.parent.parent / f"{goal}.md")
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    rows = [
+        {"generated_at": f"2026-09-17T00:00:0{i}Z", "agent_id": agent,
+         "classification": "bounded_probe", "health_check": f"probe {i}"}
+        for i, agent in enumerate(("agent-a", "agent-b", "agent-b", "agent-a"))
+    ]
+    # A duplicate overlay updates position 3 in place, not at the end.
+    _write_run_index(root, goal, [*rows, {**rows[-1], "health_check": "updated", "agent_vision": None}])
+    load = history_module.load_index_snapshot
+    reads, positions = [], []
+    project = replan_history_codec.project_replan_request
+
+    def count_reads(index, **kwargs):
+        reads.append(index)
+        return load(index, **kwargs)
+
+    def observe(request, **kwargs):
+        if kwargs.get("method") != "work_item.replan_context":
+            return project(request, **kwargs)
+        positions.append([row["_source_facts"]["history_position"] for row in request["rows"]
+                          if "_source_facts" in row])
+        return project(request, **kwargs)
+
+    def context(payload, agent="agent-a", **kwargs):
+        return project_replan_context(
+            goal_id=goal, agent_id=agent, runs=(), source_status=payload, **kwargs,
+        )
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+    status = collect_status(
+        registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+        agent_lane_id="agent-a", include_presentation_projections=False,
+    )
+    assert reads == [path]
+    monkeypatch.setattr(replan_history_codec, "project_replan_request", observe)
+    current = context(status)
+    assert current == context(deepcopy(status))
+    bad = deepcopy(status)
+    bad["run_history"]["ok"] = False
+    with pytest.raises(ValueError, match="history source failed"):
+        context(bad)
+    assert current["evidence_count"] == 2 and positions == [[3], [3]]
+    assert "probe 1" not in json.dumps(current)
+    assert reads == [path]
+
+    # JSON callers can't inherit the in-process read. Both paths must agree.
+    plain = json.loads(json.dumps(status))
+    assert current == context(plain)
+    assert context(status, "agent-b")["evidence_count"] == 2
+    assert reads == [path] * 3
+    with turn_history_scope():
+        reads.clear()
+        selected = collect_status(
+            registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+            agent_lane_id="agent-a", include_presentation_projections=False,
+        )
+        assert current == context(deepcopy(selected))
+        assert positions[-1] == [3]
+        assert context(selected, "agent-b")["evidence_count"] == 2
+        assert reads == [path]
+        with path.open("a") as stream:
+            stream.write(json.dumps({**rows[0], "generated_at": "2026-09-17T00:01:00Z"}) + "\n")
+        assert context(selected)["evidence_count"] == 3
+        assert reads == [path] * 2
+    # Neither an expired Turn nor a detached status can mask a source change.
+    assert context(selected)["evidence_count"] == 3
+    old_ref = current["evidence"][0]["evidence_ref"]
+    assert context(status)["evidence_count"] == 3
+    assert reads == [path] * 4
+    path.write_text("")
+    with pytest.raises(ValueError, match="unavailable"):
+        context(status, evidence_ref=old_ref)
+    assert reads == [path] * 5
+
+
+def _initialize_registered_goal(registry: Path, runtime: Path) -> None:
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination.authority_source_capture import (
+        build_todo_runtime_shadow_projection,
+    )
+
+    initialize_canonical_authority(
+        runtime, REGISTERED_GOAL_ID,
+        build_todo_runtime_shadow_projection(goal_id=REGISTERED_GOAL_ID, todos=[]),
+        state_path=registry.parent.parent / f"{REGISTERED_GOAL_ID}.md", provider="sqlite",
+    )
+
+
+def test_status_reuses_stable_legacy_promotion_sources(tmp_path, monkeypatch):
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    calls = []
+    original = readiness._promotion_readiness_rows
+
+    def observe(path, classifications):
+        calls.append(path)
+        return original(path, classifications)
+
+    monkeypatch.setattr(readiness, "_promotion_readiness_rows", observe)
+
+    def read(**kwargs):
+        calls.clear()
+        return collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0, **kwargs)
+
+    before = read()
+    assert not before["promotion_readiness_summary"]["available"]
+    assert calls == []
+
+    # No revision proof means no reuse, even for a previously clean index.
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(readiness, "run_index_source_revision", lambda _path: None)
+        assert not read()["promotion_gate"]["readiness"]["available"]
+        assert len(calls) == len(set(calls)) == 3
+
+    # No cross-request reuse. An unsampled legacy event is visible to both consumers.
+    _write_run_index(runtime, SECOND_REGISTERED_GOAL_ID, [{
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+    }])
+    after = read()
+    assert calls == []
+    assert after["promotion_readiness_summary"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+    assert after["promotion_gate"]["readiness"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+
+    # A scoped summary must not inherit another Goal's runtime-wide result.
+    _initialize_registered_goal(registry, runtime)
+    index = runtime / "goals" / REGISTERED_GOAL_ID / "runs" / "index.jsonl"
+    scoped = read(goal_id=REGISTERED_GOAL_ID)
+    assert not scoped["promotion_readiness_summary"]["available"]
+    assert scoped["promotion_gate"]["readiness"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+    assert index not in calls
+    assert {p.parent.parent.name for p in calls} == {SECOND_REGISTERED_GOAL_ID, RUNTIME_ONLY_GOAL_ID}
+
+    # A matching source revision can serve both lookups without sharing
+    # their winners. The global gate still sees a newer event elsewhere.
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-09-19T00:00:00Z",
+    }
+    _write_run_index(runtime, REGISTERED_GOAL_ID, [event])
+    scoped = read(goal_id=REGISTERED_GOAL_ID)
+    assert scoped["promotion_readiness_summary"]["generated_at"] == event["generated_at"]
+    assert scoped["promotion_gate"]["readiness"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+    assert index not in calls
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(readiness, "run_index_source_revision", lambda _path: None)
+        scoped = read(goal_id=REGISTERED_GOAL_ID)
+        assert scoped["promotion_readiness_summary"]["generated_at"] == event["generated_at"]
+        assert calls.count(index) == 2
+
+    private = read(include_presentation_projections=False)
+    assert "promotion_gate" not in private
+    assert private["promotion_readiness_summary"]["available"]
+    assert len(calls) == len(set(calls)) == 3
+
+
+@pytest.mark.parametrize("change", ["append", "replace", "create"])
+def test_global_status_rechecks_legacy_indexes_at_gate_time(tmp_path, monkeypatch, change):
+    from loopx import status
+    from loopx.control_plane.runtime.promotion_readiness import PROMOTION_READINESS_CLASSIFICATION
+
+    registry, runtime = _write_fixture(tmp_path)
+    goal = "late-goal" if change == "create" else REGISTERED_GOAL_ID
+    path = runtime / "goals" / goal / "runs" / "index.jsonl"
+    original = status.build_promotion_gate
+
+    def change_before_gate(**kwargs):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        event = json.dumps({
+            "classification": PROMOTION_READINESS_CLASSIFICATION,
+            "generated_at": "2026-10-01T00:00:00Z",
+        }) + "\n"
+        if change == "replace":
+            replacement = path.with_suffix(".new")
+            replacement.write_text(event.ljust(path.stat().st_size), encoding="utf-8")
+            replacement.replace(path)
+        else:
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(event)
+        return original(**kwargs)
+
+    monkeypatch.setattr(status, "build_promotion_gate", change_before_gate)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    assert payload["promotion_gate"]["readiness"]["goal_id"] == goal
+    assert payload["promotion_readiness_summary"]["goal_id"] == goal
+
+
+@pytest.mark.parametrize("shape", ["overlay", "bare-cr", "embedded-cr", "escaped"])
+def test_global_status_preserves_raw_legacy_promotion_events(tmp_path, shape):
+    from loopx.control_plane.runtime.promotion_readiness import PROMOTION_READINESS_CLASSIFICATION
+
+    registry, runtime = _write_fixture(tmp_path)
+    path = runtime / "goals" / RUNTIME_ONLY_GOAL_ID / "runs" / "index.jsonl"
+    stamp = "2026-10-01T00:00:00Z"
+    event = json.dumps({"classification": PROMOTION_READINESS_CLASSIFICATION, "generated_at": stamp})
+    other = json.dumps({"classification": "ordinary", "generated_at": stamp})
+    rows = {
+        "overlay": event + "\n" + other,
+        "bare-cr": other + "\r" + event,
+        "embedded-cr": '{"nested":\r' + event + '\r}',
+        "escaped": event.replace("canary", r"\u0063anary"),
+    }
+    path.write_bytes(rows[shape].encode())
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    assert payload["promotion_gate"]["readiness"]["goal_id"] == RUNTIME_ONLY_GOAL_ID
+    assert payload["promotion_readiness_summary"]["generated_at"] == stamp
+
+
+@pytest.mark.parametrize("overlay", [False, True])
+def test_global_readiness_keeps_first_raw_tie_and_checks_artifacts_at_gate(tmp_path, monkeypatch, overlay):
+    from loopx import status
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    runs = runtime / "goals" / REGISTERED_GOAL_ID / "runs"
+    artifact = runs / "first.json"
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+        "json_path": str(artifact),
+        "recommended_action": "first",
+    }
+    rows = [
+        event,
+        dict(event, json_path=str(artifact if overlay else runs / "second.json"), recommended_action="tie"),
+        dict(event, generated_at="2026-09-01T00:00:00Z", recommended_action="older"),
+    ]
+    index = runs / "index.jsonl"
+    index.write_bytes(b"\r\n".join(json.dumps(row).encode() for row in rows))
+    original = status.build_promotion_gate
+
+    def publish_artifact(**kwargs):
+        artifact.write_text("{}", encoding="utf-8")
+        return original(**kwargs)
+
+    monkeypatch.setattr(status, "build_promotion_gate", publish_artifact)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    result = payload["promotion_gate"]["readiness"]
+    assert result["recommended_action"] == "first"
+    assert result["json_exists"] is True
+    assert payload["promotion_readiness_summary"]["goal_id"] == REGISTERED_GOAL_ID
+
+
+@pytest.mark.parametrize("change", ["remove", "rewrite", "runtime"])
+def test_global_status_rechecks_positive_readiness_before_projection(tmp_path, monkeypatch, change):
+    from loopx import status
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+    }
+    _write_run_index(runtime, REGISTERED_GOAL_ID, [event])
+    index = runtime / "goals" / REGISTERED_GOAL_ID / "runs" / "index.jsonl"
+    original = status.build_promotion_gate
+
+    def change_before_gate(**kwargs):
+        if change == "runtime":
+            ledger = runtime / readiness.PROMOTION_READINESS_RUNTIME_INDEX
+            ledger.parent.mkdir(parents=True)
+            # Runtime evidence has priority even when a legacy event is newer.
+            ledger.write_text(json.dumps(dict(event, generated_at="2026-09-01T00:00:00Z")))
+        elif change == "remove":
+            index.unlink()
+        else:
+            index.write_text('{"classification":"ordinary"}\\n')
+        return original(**kwargs)
+
+    monkeypatch.setattr(status, "build_promotion_gate", change_before_gate)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    gate = payload["promotion_gate"]["readiness"]
+    summary = payload["promotion_readiness_summary"]
+    if change == "runtime":
+        for result in (gate, summary):
+            assert result["available"]
+            assert result["source"] == "runtime_release_ledger"
+            assert result["generated_at"] == "2026-09-01T00:00:00Z"
+    else:
+        # The history sample predates the change. It cannot grant readiness.
+        assert not gate["available"]
+        assert not payload["promotion_gate"]["can_promote"]
+        assert summary["available"] and summary["source"] == "run_history"
+        assert summary["generated_at"] == event["generated_at"]
+
+
+def test_scoped_readiness_does_not_attach_private_replan_evidence(tmp_path):
+    from loopx.control_plane.work_items.replan_context_codec import ReplanRunHistory
+
+    registry, runtime = _write_fixture(tmp_path)
+    _initialize_registered_goal(registry, runtime)
+    for presentation in (True, False):
+        payload = collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), limit=0,
+            goal_id=REGISTERED_GOAL_ID, agent_lane_id="agent-a",
+            include_presentation_projections=presentation,
+        )
+        assert isinstance(payload["run_history"], ReplanRunHistory) is (not presentation)
+
+
+@pytest.mark.parametrize("change", ["replace", "runtime", "artifact"])
+def test_scoped_readiness_rechecks_sources_after_global_gate(tmp_path, monkeypatch, change):
+    from loopx import status
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    _initialize_registered_goal(registry, runtime)
+    goal = REGISTERED_GOAL_ID
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+    }
+    # Leave the event outside sampled history so only the full lookup can
+    # supply its artifact flags. A sampled tie retains the earlier snapshot.
+    later = [
+        {"classification": "ordinary", "generated_at": f"2026-12-01T00:00:{i:02d}Z"}
+        for i in range(status.STATUS_CONTROL_PLANE_CONTEXT_LIMIT)
+    ]
+    _write_run_index(runtime, goal, [event, *later])
+    index = runtime / "goals" / goal / "runs" / "index.jsonl"
+    original = status.build_promotion_gate
+
+    def change_after_gate(**kwargs):
+        gate = original(**kwargs)
+        if change == "replace":
+            new = index.with_suffix(".new")
+            new.write_bytes(index.read_bytes().replace(b"2026-10", b"2026-11"))
+            new.replace(index)
+        elif change == "runtime":
+            ledger = runtime / readiness.PROMOTION_READINESS_RUNTIME_INDEX
+            ledger.parent.mkdir(parents=True)
+            ledger.write_text(json.dumps(dict(event, generated_at="2026-09-01T00:00:00Z")))
+        else:
+            index.with_name("artifact.json").unlink()
+        return gate
+
+    monkeypatch.setattr(status, "build_promotion_gate", change_after_gate)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0, goal_id=goal)
+    gate = payload["promotion_gate"]["readiness"]
+    summary = payload["promotion_readiness_summary"]
+    assert summary["sample_run_count"] == 0
+    assert gate["generated_at"] == event["generated_at"]
+    assert gate["json_exists"]
+    if change == "runtime":
+        assert summary["source"] == "runtime_release_ledger"
+        assert summary["generated_at"] == "2026-09-01T00:00:00Z"
+    elif change == "replace":
+        assert summary["generated_at"] == "2026-11-01T00:00:00Z"
+    else:
+        assert summary["generated_at"] == event["generated_at"]
+        assert not summary["json_exists"]
+
+
+def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from loopx.control_plane.runtime import run_index_source as source
+    from loopx.control_plane.work_items import replan_context_codec as codec
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    initialize_canonical_source_fixture(root, goal, state_path=registry.parent.parent / f"{goal}.md")
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    row = {"generated_at": "2026-09-17T00:00:00Z", "agent_id": "agent-a",
+           "classification": "bounded_probe", "progress_observation": {"evidence_ids": ["first"]}}
+    _write_run_index(root, goal, [row, {**row, "health_check": "updated"}])
+    reads = []
+    load = history_module.load_index_snapshot
+    collect = history_module.collect_history
+    projected = []
+
+    def capture_history(**kwargs):
+        result = collect(**kwargs)
+        projected.append(result["runs"])
+        return result
+
+    def count_reads(index, **kwargs):
+        reads.append(index)
+        return load(index, **kwargs)
+
+    captures = []
+    project = codec.ScopedReplanIndex.from_index
+
+    def observe(*args, **kwargs):
+        captures.append(args[1])
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(codec.ScopedReplanIndex, "from_index", staticmethod(observe))
+
+    def read():
+        captures.clear()
+        status = collect_status(
+            registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+            agent_lane_id="agent-a", include_presentation_projections=False,
+        )
+        history = status["run_history"]
+        if not path.exists():
+            assert not hasattr(history, "scoped_index")
+            assert not history["goals"][0]["latest_runs"]
+            return ()
+        if source.turn_history_source.get() is not None:
+            # Selecting work and copying a status must never build a lane archive.
+            assert type(deepcopy(history)) is dict
+            assert not captures
+            invalid = dict(status, run_history=dict(history, ok=False))
+            with pytest.raises(ValueError, match="history source failed"):
+                codec._current_index(invalid, goal, "agent-a")
+        view = codec._current_index(status, goal, "agent-a")
+        assert captures == ["agent-a"]
+        return view.entries
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+    monkeypatch.setattr(history_module, "collect_history", capture_history)
+    with source.turn_history_scope():
+        first = read()
+        assert first[0][1]["health_check"] == "updated"
+        first[0][1]["progress_observation"]["evidence_ids"].append("caller")
+        projected[-1][0]["progress_observation"]["evidence_ids"].append("projection")
+        assert read()[0][1]["progress_observation"]["evidence_ids"] == ["first"]
+        assert reads == [path]
+        # Matching metadata cannot excuse a different digest.
+        revision = source.run_index_source_revision(path)
+        with monkeypatch.context() as same_stat:
+            same_stat.setattr(source, "_run_index_revision", lambda _: revision)
+            # A change between selection and the deferred read must also
+            # invalidate the snapshot, even before another status collection.
+            selected = collect_status(
+                registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+                agent_lane_id="agent-a", include_presentation_projections=False,
+            )
+            path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+            assert codec._current_index(selected, goal, "agent-a") is None
+            assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
+        assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
+        with path.open("ab") as stream:
+            stream.write(b"\xff")
+        with pytest.raises(UnicodeDecodeError):
+            read()
+        path.unlink()
+        assert read() == ()
+        _write_run_index(root, goal, [row])
+        assert len(read()) == 1
+    reads.clear()
+    assert len(read()) == 1
+    assert reads == [path]
+
+
+def test_turn_history_rechecks_retry_clock_and_isolates_filtered_reads(tmp_path, monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as policy
+    from loopx.control_plane.runtime.run_index_source import TurnHistorySource
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    start, due = "2026-12-20T12:00:00Z", "2026-12-20T12:10:00Z"
+    waiting = {
+        "generated_at": start, "agent_id": "agent-a", "todo_id": "todo_retry1",
+        "turn_instance_id": "turn-1", "delivery_outcome": "outcome_gap",
+        "progress_observation": {"result_class": "blocked"},
+        "blocked_retry": {
+            "schema_version": "quota_blocked_retry_v0", "source": "turn_settlement",
+            "todo_id": "todo_retry1", "observed_at": start, "due_at": due, "resume_when": f"resume_at:{due}",
+        },
+    }
+    peer = {"generated_at": due, "agent_id": "agent-b", "human_reward": {"score": 1}}
+    _write_run_index(root, goal, [waiting, peer])
+    source = TurnHistorySource()
+    batches = []
+    evaluate = policy._evaluate
+
+    def observe(operation, payload):
+        if operation == "select_semantic_history":
+            batches.append(len(payload["runs"]))
+        return evaluate(operation, payload)
+
+    monkeypatch.setattr(policy, "_evaluate", observe)
+
+    def read(at, **filters):
+        monkeypatch.setattr(policy, "now_utc_iso", lambda: at)
+        return collect_history(
+            registry_path=registry, runtime_root=root, goal_id=goal, limit=1,
+            _turn_source=source, index_observer=lambda *_: None, **filters,
+        )["goals"][0]["semantic_history"]
+
+    expired = read(due)
+    assert expired["active_blocked_retry_runs"] == []
+    expired["latest_owner_correction_run"]["human_reward"]["score"] = 0
+    live = read(start, agent_lane_id="agent-b")
+    assert live["latest_owner_correction_run"]["human_reward"]["score"] == 1
+    assert [row["turn_instance_id"] for row in live["active_blocked_retry_runs"]] == ["turn-1"]
+    assert read(due)["active_blocked_retry_runs"] == []
+    assert batches == [2]
+    assert read(start, scoped_agent_id="agent-b")["active_blocked_retry_runs"] == []
+    assert read(start, since=due)["active_blocked_retry_runs"] == []
+    assert read(start) == live
+    assert batches == [2, 1, 1, 2]
+    progress = {"generated_at": "2026-12-20T12:11:00Z", "agent_id": "agent-a", "todo_id": waiting["todo_id"]}
+    _write_run_index(root, goal, [waiting, peer, progress])
+    assert read(start)["active_blocked_retry_runs"] == []
+    assert batches[-1] == 3

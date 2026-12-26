@@ -57,19 +57,31 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    `packages/**`, permissions/authority, persisted state/receipts,
    quota/scheduler/todo, CLI/API contracts) require explicit maintainer merge
    authorization regardless of diff size, green CI, or published reviews.
-6. **TypeScript-first single authority:** Prefer TypeScript and the existing
-   typed owner for domain-neutral control-plane/orchestration/projection logic
-   ([migration RFC](docs/architecture/rfcs/typescript-control-plane-migration-v0.md));
-   never create a parallel Python decision owner or unrelated language rewrites
-   (stable domain providers and transport adapters may stay Python with a
-   placement rationale).
-7. **Source-checkout Python:** From the worktree root, prepare with
+6. **TypeScript-first single authority & clean cutover:** Prefer TypeScript and
+   the existing typed owner for domain-neutral control-plane/orchestration/projection
+   logic ([migration RFC](docs/architecture/rfcs/typescript-control-plane-migration-v0.md));
+   never create a parallel Python decision owner or parallel TS decision owner,
+   duplicate state machine, or
+   indefinite dual-language Strangler-Fig fallback (cut over cleanly and delete
+   superseded code in the same slice; stable domain providers and transport
+   adapters may stay Python with a placement rationale).
+7. **Pre-work authority & in-flight PR dedup + slice budget:** Before writing
+   code, search existing canonical owners (`loop_controller.ts`,
+   `host_harness_capabilities.ts`, `turn_envelope.ts`, capability/package owners)
+   and open GitHub PRs in the same directory/domain (`gh pr list --state open`)
+   to reuse or converge instead of building parallel modules. Target the
+   fast-lane slice budget (`<= 10` files, `<= 500` net added lines, `<= 300`
+   deletions); diffs touching `loopx/control_plane/**`, `tests/control_plane_ts/**`,
+   or `apps/workbench/**` must pass `tsc` typecheck in `loopx canary premerge`,
+   and oversized pure-additive diffs (`> 1,500` additions with `del/add < 0.15`)
+   trigger an architectural bloat hold.
+8. **Source-checkout Python:** From the worktree root, prepare with
    `uv sync --extra test` and run `uv run --extra test python|loopx ...`
    ([environment](docs/development/testing-and-quality.md#local-validation-environment--本地验证环境)).
    Keep subprocesses on `sys.executable` (not nested `uv run`), verify
    `sys.executable`/`loopx.__file__` when uncertain, never rewrite historical
    receipts, and never commit an unrelated `uv.lock`.
-8. **Complete, right-sized delivery:** Resolve the real outcome against latest
+9. **Complete, right-sized delivery:** Resolve the real outcome against latest
    `main`, open PRs, and canonical Todos without inventing roadmap ids or making
    every fix wait for every RFC; carry one compact public-safe delivery brief
    (goal/source, gap, observable result, owning boundary, decisive evidence).
@@ -79,11 +91,11 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    honor real authorization/cost/stop gates). Before delivery, reconcile against
    the current goal, update task/RFC checkpoints when boundaries change, and
    preserve passed/failed/untested and proposed/packaged/installed distinctions.
-9. **Multi-Agent & companion surfaces:** Qualify dependency artifacts, receiver
-   adoption, claim/lease handling, independent acceptance, and result return;
-   inspect frontend, Lark, and CLI entrypoints before calling a change
-   backend-only.
-10. **Self-repair recurring failures:** When behavior is surprising, too small,
+10. **Multi-Agent & companion surfaces:** Qualify dependency artifacts, receiver
+    adoption, claim/lease handling, independent acceptance, and result return;
+    inspect frontend, Lark, and CLI entrypoints before calling a change
+    backend-only.
+11. **Self-repair recurring failures:** When behavior is surprising, too small,
     contradictory, or user-flagged as wrong, use
     [loopx-self-repair](skills/loopx-self-repair/SKILL.md) to fix the owning
     rule, skill, projection, or smoke—never lower gates, guess around
@@ -104,6 +116,7 @@ Read linked owners **only when their trigger applies**:
 | All product changes, including frontend, Lark, CLI journeys, new/extended caller-facing capabilities, or media captures | [frontend delivery](docs/development/frontend-delivery.md#task-first-delivery--从用户任务开始), [design system](docs/development/design.md), [viewport attention](docs/development/design.md#earn-the-users-attention), [populated-page review](docs/development/design.md#populated-page-review), [capture retention](docs/development/documentation-layout.md#visual-evidence-retention) | Read the delivery guide before implementation. Inspect existing settings and capability editors before declaring a change backend-only. **Let layout do the explaining:** remove secondary label/slogan/agent-prose clutter while keeping accessible names, constraints, errors, and recovery. Ship full journeys over typed owners; validate packaged builds on populated/narrow views with the real backend (artifact outputs like HTML/games/video use existing conversation preview/download/revision unless a workflow requires an editor). |
 | Size/structure/latency budget failure or prose edits | [budget decisions](docs/development/testing-and-quality.md#budget-failure-decisions) | Compare same base/head workload and info value vs redundancy; never relabel failures. Agent-consumed prose is behavior: audit clauses via `observable_semantics.decision_text_assessment` and route detail instead of silently truncating. |
 | Refactors or storage/authority backends | [real-path gate](docs/development/testing-and-quality.md#refactor-real-path-gate--重构真实路径门), [default provider](docs/development/testing-and-quality.md#default-provider-performance-qualification--默认-provider-性能资格) | Validate production entrypoint + real backend beyond mocks; PostgreSQL requires isolated real server (unavailable = evidence gap, not pass); never mutate active Goal/registry/Todo state. SQLite qualifies default local perf; correctness/durability apply to every affected backend. |
+| Imports across distributions, optional capabilities, packaging or missing modules | [distribution ownership](docs/development/README.md#distribution-ownership) | Check the smallest supported install before moving code. Keep optional behavior out of Core. Verify absence, activation and removal in clean installs. |
 | New module, capability, extension, field, flag, fixture, or abstraction | [placement](docs/reference/extensions.md#placement-decision-for-agents), [scope fit](docs/development/README.md#scope-fit-review) | Name capabilities after caller outcomes; record capability/provider/origin and owner gap first; require active caller/contract; characterize before moving; derive tests from independent semantics; keep contracts typed and domain-neutral; disclose default changes. |
 | Automation & recurring watch Todos | [prompt layers](docs/heartbeat-automation-prompt.md#two-prompt-layers) | Keep generic heartbeat prompts free of one-off monitor policy; store watches in canonical `continuous_monitor` Todos (`claimed_by`, `unblocks_todo_id`, evidence); edit saved prompts only for lifecycle contract changes or explicit scheduler requests. |
 | Display / projection sinks | [projection contract](docs/product/core-control-plane/state-machine.md#7-projection-sink-machine) | Project bounded public-safe state with lineage; redact multi-user sinks; require explicit user auth for owner-only boards. A sink displays state; it never becomes authority. |
@@ -113,6 +126,15 @@ Read linked owners **only when their trigger applies**:
 ## Pinned Root Contracts
 
 ### Author Submission And Review Entry
+
+Before switching tasks, reconcile completed changes with current `main` and open
+PRs. When authorized, submit or update the matching PR and verify its head.
+If submission is blocked, preserve the scoped diff including new files in the
+approved workspace. Use the existing private task or request to return the base
+commit, paths, patch digest, checks, blocker and next owner/action. Distinguish
+a tested candidate awaiting submission from unfinished work. The receiving
+owner checks for prior adoption, verifies the delta on current `main` and
+returns the PR or remaining gap to that same request.
 
 Open a completed, independently reviewable proposal as a normal PR. Reserve
 Draft strictly for unfinished author work with a concrete remaining step—never

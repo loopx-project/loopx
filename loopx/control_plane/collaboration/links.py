@@ -6,12 +6,44 @@ reuse inbox request and exact Goal-instance admission, never Todo authority.
 
 from __future__ import annotations
 
+
 from ...control_plane.todos.list_readback import list_goal_todos
 from ..runtime.public_safety import public_safe_compact_text
 from ..todos.contract import TODO_ID_PATTERN
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 from .inbox import _entry, _now, _receipt, _request_lock, _root, _write
 from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle
+
+
+def followup_todos(scope, root, original, todo_ids):
+    """Read gates under the caller's Goal lifetime and original request locks."""
+    core = _request_todos(scope, root, original, todo_ids)
+    if scope.exact and any(tid not in core for tid in todo_ids):
+        raise ValueError("linked follow-up Todo is unavailable")
+    return core
+
+
+def _request_todos(scope, root, original, todo_ids, *, cached_todos=None):
+    """Resolve links and reminders against the same read-only Goal authority."""
+    if not scope.exact:
+        return _core_todos(scope.registry_path, root, scope.goal_id, todo_ids=todo_ids, cached_todos=cached_todos)
+
+    from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted
+    from .goal_instance_scope import registered_request_root
+
+    ref = original.get("goal_ref")
+    if not ref or ref != scope.current_goal_ref:
+        raise ValueError("original request Goal authority is unavailable")
+    registered_request_root(scope.registry_path, root)
+    # Exact snapshots include completed work. Missing IDs remain unknown.
+    if cached_todos is not None:
+        return cached_todos
+    try:
+        snapshot = read_canonical_todos_if_promoted(runtime_root=root, goal_id=scope.goal_id, goal_ref=ref)
+    except LocalCoordinationAuthorityUnavailable as exc:
+        # Match ordinary handoff admission before any reminder is recorded.
+        raise ValueError("Core Todo authority unavailable") from exc
+    return {todo["todo_id"]: todo for todo in snapshot["todos"]}
 
 
 def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None):
@@ -40,7 +72,7 @@ def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None)
 
 
 def read_linked_work(
-    root, registry_path, item, todos_cache, *, include_core_details, observe_peer_handoffs=False,
+    root, registry_path, item, todos_cache, *, include_core_details, observe_handoffs=False,
 ):
     """Read explicit links and current Core facts under the caller's projection scope."""
     links, error = _receipt(root, "links", item)
@@ -68,19 +100,27 @@ def read_linked_work(
                 admission = decide_collaboration_lifecycle(scope, operation="inbox_observe", record=item)
                 todos_cache[cache_key] = (
                     None if admission.get("kind") == "omit"
-                    else _core_todos(registry_path, root, gid, todo_ids=tids, cached_todos=core)
+                    else _request_todos(scope, root, item, tids, cached_todos=core)
                 )
         except (OSError, ValueError, RuntimeError):
             todos_cache[cache_key] = None
     core = todos_cache.get(cache_key)
     linked = []
-    observe_peer_handoffs = observe_peer_handoffs and item.get("source_kind") == "peer"
+    # Keep receipt times separate from the receiver's existing compact Todo view.
+    activity = [links.get("updated_at")]
+    # link() verified receiver ownership when the link was made. A later
+    # takeover is visible to that receiver regardless of the request route.
     for tid in tids:
         todo = core.get(tid) if core is not None else None
         belongs = todo and aid in (todo.get("claimed_by"), todo.get("bound_agent"))
-        if (observe_peer_handoffs and todo and not belongs and todo.get("status") in {"open", "done"}
+        if belongs:
+            activity.append(todo.get("updated_at"))
+        if (observe_handoffs and todo and not belongs and todo.get("status") in {"open", "done"}
                 and (todo.get("claimed_by") or todo.get("bound_agent"))):
-            linked.append({"todo_id": tid, "status": todo["status"], "handoff_confirmed": True})
+            # A conversation request establishes the transfer only. It cannot
+            # disclose the new owner's work status, name or title.
+            status = todo["status"] if item.get("source_kind") == "peer" else "unknown"
+            linked.append({"todo_id": tid, "status": status, "handoff_confirmed": True})
             continue
         linked.append({
             "todo_id": tid,
@@ -90,9 +130,12 @@ def read_linked_work(
         })
     return {
         "linked_todos": linked,
+        "linked_activity": [stamp for stamp in activity if isinstance(stamp, str)],
         "evidence_refs": links.get("evidence_ids", []),
         "warnings": [error] if error else [],
-        "evidence_unavailable": bool(error) or any(t["status"] == "unknown" for t in linked),
+        "evidence_unavailable": bool(error) or any(
+            t["status"] == "unknown" and not t.get("handoff_confirmed") for t in linked
+        ),
     }
 
 
@@ -101,15 +144,13 @@ def receiver_work_observations(root, registry_path, items):
     todos_cache, observations = {}, []
     for item in items:
         work = read_linked_work(root, registry_path, item, todos_cache,
-                                include_core_details=True, observe_peer_handoffs=True)
+                                include_core_details=True, observe_handoffs=True)
         observations.append({
             "kind": item["inbox_state"], "recorded_decision": item["recorded_decision"],
             "linked_todos": work["linked_todos"], "evidence_refs": work["evidence_refs"],
             "evidence_unavailable": work["evidence_unavailable"],
-            "peer_input_unavailable": item.get("source_kind") == "peer" and any(
-                observed["status"] in {"changed", "unavailable", "outside_workspace"}
-                for observed in item.get("input_readiness", [])
-            ),
+            "source_kind": item.get("source_kind"),
+            "input_statuses": [row["status"] for row in item.get("input_readiness", [])],
         })
         if work["warnings"]:
             item.setdefault("warnings", []).extend(work["warnings"])
@@ -160,7 +201,7 @@ def link(
         record=row,
     )
     if todo_ids:
-        rows = _core_todos(registry_path, root, goal_id, todo_ids=todo_ids)
+        rows = _request_todos(scope, root, row, todo_ids)
         for tid in todo_ids:
             todo = rows.get(tid) or {}
             if todo.get("claimed_by") != agent_id and todo.get("bound_agent") != agent_id:

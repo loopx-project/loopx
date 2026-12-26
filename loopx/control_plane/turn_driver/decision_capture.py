@@ -14,6 +14,7 @@ from typing import Any
 
 from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
+from ..runtime.file_paths import open_regular_capture as open_regular_capture
 from ..quota.error_codes import QuotaCommandValidationError
 from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
 from .native_context_profile import (
@@ -144,31 +145,17 @@ def write_decision_capture(
         Path(temporary).unlink(missing_ok=True)
 
 
-def open_regular_capture(path: Path) -> int:
-    """Bind a regular file to its directory entry before reading.
-
-    Nonblocking open avoids waiting on FIFOs under the journal lock. Checking
-    descriptor identity also rejects substituted entries on hosts without
-    O_NOFOLLOW. Callers retain their own size and privacy checks.
-    """
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    try:
-        opened, entry = os.fstat(descriptor), os.lstat(path)
-        if not stat.S_ISREG(opened.st_mode):
-            raise ValueError("capture must be a regular file")
-        if stat.S_ISLNK(entry.st_mode):
-            raise ValueError("capture must not be a symlink")
-        if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
-            raise ValueError("capture changed while it was opened")
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
 def read_turn_observation_text(path: Path) -> str:
     with os.fdopen(open_regular_capture(path), encoding="utf-8", newline="") as source:
         return source.read()
+
+
+MAX_HOST_RESULT_CORRECTIONS = 3
+RESULT_KIND_GUIDANCE = "Set the top-level JSON field 'result_kind' (not 'status') to a supported result_kind value."
+
+
+class InvalidCorrectionFormat(ValueError):
+    """A malformed correction with a static diagnosis, never the raw reply."""
 
 
 @dataclass(frozen=True)
@@ -176,6 +163,9 @@ class LocalChatHostRunner:
     """An in-process managed chat whose native client can read local capture files."""
 
     run: Callable[[Mapping[str, Any]], dict[str, Any]]
+    remediate_contract: (
+        Callable[[Mapping[str, Any], Mapping[str, Any], str], dict[str, Any] | None] | None
+    ) = None
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self.run(request)
@@ -242,7 +232,7 @@ def stage_turn_decision_capture(
     host_kind = host.get("kind") if isinstance(host, Mapping) else None
     reader_admitted = current and (
         local_capture_reader or host_kind == "generic-cli"
-        or host_kind in ("oar", "ark-managed-agent")
+        or host_kind == "oar"
         or (isinstance(host_kind, str) and host_kind in ("codex-cli", "codex-app-server", "dsh")
             and host_supports_capability(host_kind, "local_file_pointer_read"))
     )
@@ -395,25 +385,21 @@ _CONTEXT_CAPTURE_PAGE_END = (
     "Do not rerun admission or ask the owner. File existence and page EOF are not retention proof."
 )
 CONTEXT_CAPTURE_SELECTION_GUIDANCE = (
-    "For known required pointers, repeat --select in one call without listing again. "
-    "For unknown pointers, use --list on the nearest known parent; add --list-depth 2 "
-    "when nested discovery helps, expanding only needed branches. "
-    "Size batches against the combined output budget; avoid selecting both a parent and its children. "
-    "A missing pointer rejects the batch: inspect its parent in this capture before retrying. "
+    "Batch known pointers with one --select per path. Skip listing. "
+    "For unknown pointers --list the nearest known parent, adding --list-depth 2 as needed. "
+    "Expand only relevant branches. Respect the combined output budget and avoid parent/child overlap. "
+    "A missing pointer rejects the batch. Inspect its parent in this capture before retrying. "
 )
 
 # A durable capture is a source library, not an instruction to import it all.
 CONTEXT_CAPTURE_NAVIGATION_GUIDANCE = (
-    "The complete decision is saved locally. Choose the sections needed for the current decision; "
-    "you do not need to read the whole file or drain all pages before working. "
+    "The full decision is saved locally. Read the sections you need and skip unrelated pages. "
     + CONTEXT_CAPTURE_SELECTION_GUIDANCE +
-    "Read applicable goals, acceptance criteria, constraints and stop conditions before dependent work; "
-    "read the current operation/settlement contract before effects, and supporting evidence when verification needs it. "
-    "An index is navigation, not evidence of reading or fresh authority. "
-    "Keep the original Turn/capture/effect identities. After compaction recover only missing necessary facts "
-    "from this capture; never rerun admission or repeat effects just to recover context. "
-    "Saved-file deltas may use unread baseline files; this is not a claim of retained model input. "
-    "Selected/index reads never establish full model-context retention. "
+    "Read applicable goals, acceptance criteria, constraints and stop conditions before dependent work, "
+    "the current operation/settlement contract before effects, and supporting evidence as verification requires. "
+    "An index cannot prove reading or fresh authority. Keep the original Turn/capture/effect IDs. "
+    "After compaction recover only missing required facts from this capture. Never repeat admission or effects for recovery. "
+    "File deltas may use unread bases and cannot prove retained input. Selected/index reads cannot prove full retention. "
 )
 
 # Native paging verifies capture bytes; the existing codec separately declares
@@ -537,17 +523,26 @@ def read_context_read_reference(value: str) -> tuple[Path, Payload]:
 
 def read_context_capture_file(
     value: str, digest: str, *, private: bool = False, allow_oversized: bool = False,
+    byte_budget: int | None = None,
 ) -> tuple[Path, bytes, Payload]:
     """One bounded physical-file/hash check for readers and native observations."""
     from ..effect_runtime import MAX_REQUEST_BYTES
 
     if not isinstance(digest, str) or BARE_SHA256_PATTERN.fullmatch(digest) is None or not value:
         raise ValueError("context-read requires the original capture file and its exact SHA-256")
+    limit = None if allow_oversized else MAX_REQUEST_BYTES
+    size_error = "capture must be a regular JSON file within the existing transport size limit"
+    if byte_budget is not None:
+        if type(byte_budget) is not int or byte_budget <= 0:
+            raise ValueError("capture byte budget must be a positive integer")
+        if limit is None or byte_budget < limit:
+            limit = byte_budget
+            size_error = f"decision capture exceeds the {limit}-byte retained input budget"
     path, raw = _read_physical_bytes(
-        value, max_bytes=None if allow_oversized else MAX_REQUEST_BYTES,
+        value, max_bytes=limit,
         private_uid=private_capture_uid() if private else None,
         symlink_error="context-read requires the physical original capture path, not a symlink",
-        size_error="capture must be a regular JSON file within the existing transport size limit",
+        size_error=size_error,
         private_error="native context requires a private capture owned by this user",
         exact_size=True,
         length_mismatch_error="capture digest mismatch; restore the original capture, do not rerun admission")
@@ -584,7 +579,7 @@ def capture_context_projection(
     """Save the full projection independently of the optional presentation codec."""
     from ...command_invocation import current_loopx_cli_argv
 
-    if filename not in ("projection.json", "required-context.json"):
+    if filename not in ("projection.json", "required-context.json", "delivery.json"):
         raise ValueError("unsupported captured context filename")
     projection = directory / filename
     digest = write_decision_capture(projection, payload)
@@ -651,7 +646,7 @@ def capture_context_recovery(
 
 
 def capture_progressive_context(
-    payload: PayloadView, *, directory: Path, surface: str = "quota_packet",
+    payload: PayloadView, *, directory: Path, surface: str = "quota_packet", scope: PayloadView | None = None,
     selection_command_args_template: str | None = None, captured_decision: Mapping[str, str] | None = None,
     replan_reader_argv: list[str] | None = None, max_page_output_bytes: int | None = None,
     include_initial_read_plan: bool = False, initial_read: bool = False,
@@ -672,7 +667,7 @@ def capture_progressive_context(
         ("captured_decision", dict(captured_decision) if captured_decision is not None else None),
         ("replan_reader_argv", replan_reader_argv),
     ) if v is not None}
-    transaction = prepare_progressive_context(payload, surface=surface, source_reference={
+    transaction = prepare_progressive_context(payload, surface=surface, scope=scope, source_reference={
         "path": source["path"], "sha256": source["sha256"], "source_path": source["path"],
         "command_template": f"{source['command']} --select '<pointer>'", **optional,
     }, include_initial_read_plan=include_initial_read_plan, initial_read=initial_read,

@@ -1,3 +1,4 @@
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 
@@ -60,7 +61,11 @@ export function selectQueuedChatTurns(input: JsonObject): JsonObject {
 export function planNativeMentionIngress(input: JsonObject): JsonObject {
   if (input.mentioned !== true) return {action: "configured"};
   if (input.binding_matches !== true) return {action: "reject", error_code: "live_steering_session_not_attached"};
-  if (input.text_only !== true) return {action: "reject", error_code: "queue_steering_attachments_unavailable"};
+  const liveSteeringSupported = input.live_steering_supported !== false;
+  const queueAttachmentsSupported = input.queue_attachments_supported !== false;
+  if (input.text_only !== true && (liveSteeringSupported || !queueAttachmentsSupported)) {
+    return {action: "reject", error_code: "queue_steering_attachments_unavailable"};
+  }
 
   if (input.receipt != null) {
     const receipt = requireJsonObject(input.receipt, "mention ingress receipt");
@@ -81,7 +86,7 @@ export function planNativeMentionIngress(input: JsonObject): JsonObject {
   // A recovered source event without a Chat receipt cannot bind to a newer
   // active Turn. Keep the original message available for explicit recovery.
   if (input.may_deliver_new !== true) return {action: "unresolved"};
-  if (input.target_turn_id === null) return {action: "enqueue"};
+  if (!liveSteeringSupported || input.target_turn_id === null) return {action: "enqueue"};
   return {action: "steer", target_turn_id: requireNonEmptyString(input.target_turn_id, "target_turn_id")};
 }
 
@@ -134,18 +139,52 @@ export function planQueuedChatSteering(input: JsonObject): QueueSteeringPlan {
       error_code: "live_steering_turn_mismatch", reservation: {...held, status: "failed"}};
     return reject("live_steering_turn_mismatch");
   }
-  // Native live steering currently accepts text only. Retain attachments and
-  // the pending Turn instead of silently dropping them during conversion.
-  if (turn.attachment_count !== 0) return reject("queue_steering_attachments_unavailable");
+  // All attachments must be validated local images from the original web input.
+  if (turn.attachment_count !== 0 && (turn.origin !== "web" || session.web_origin_only === true ||
+      !Number.isSafeInteger(turn.attachment_count) || Number(turn.attachment_count) < 1 ||
+      turn.attachment_count !== turn.validated_web_images)) {
+    return reject("queue_steering_attachments_unavailable");
+  }
   return {action: "dispatch", reservation: {
     schema_version: QUEUE_STEERING_SCHEMA, client_ingress_id: id,
     target_turn_id: target, operation_id: requireNonEmptyString(request.operation_id, "operation_id"), status: "pending",
   }};
 }
 
+function sameSteeringInput(message: string, images: unknown[], content: unknown[]): boolean {
+  const text = message.trim();
+  const firstImage = text ? 1 : 0;
+  if (content.length !== firstImage + images.length) return false;
+  if (text) {
+    const part = requireJsonObject(content[0], "native user text");
+    if (part.type !== "text" || part.text !== text) return false;
+  }
+  return images.every((value, index) => {
+    const expected = requireJsonObject(value, "steering image");
+    const part = requireJsonObject(content[firstImage + index], "native user image");
+    return part.type === "image" && typeof expected.sha256 === "string" &&
+      BARE_SHA256_PATTERN.test(expected.sha256) && part.sha256 === expected.sha256;
+  });
+}
+
 /** Positive native evidence can settle an uncertain send, never authorize a retry. */
 export function planChatSteeringReadback(input: JsonObject): JsonObject {
   const receipt = requireJsonObject(input.receipt, "steering receipt");
+  const images = receipt.image_fingerprints === undefined ? [] : receipt.image_fingerprints;
+  if (
+    !Array.isArray(images) ||
+    (images.length && !["codex_app_server", "oar_runtime"].includes(String(input.session_adapter_kind)))
+  ) {
+    return {action: "unresolved"};
+  }
+  if (
+    images.some(value => {
+      const row = requireJsonObject(value, "steering image");
+      return typeof row.sha256 !== "string" || !BARE_SHA256_PATTERN.test(row.sha256);
+    })
+  ) {
+    return {action: "unresolved"};
+  }
   const capture = receipt.native_steering;
   if (capture == null) return {action: "unresolved"};
   const native = requireJsonObject(capture, "native steering capture");
@@ -154,7 +193,7 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
     .every(value => typeof value === "string" && value.length > 0);
   if (!validIds || receipt.mode !== "live_steering" ||
       !["pending", "failed"].includes(String(receipt.status)) ||
-      typeof receipt.message !== "string" || !receipt.message.trim() ||
+      typeof receipt.message !== "string" || (!receipt.message.trim() && !images.length) ||
       turn.turn_id !== native.local_turn_id || turn.upstream_turn_id !== native.turn_id ||
       (receipt.expected_turn_id != null && receipt.expected_turn_id !== native.local_turn_id) ||
       input.session_thread_id !== native.thread_id || input.adapter_thread_id !== native.thread_id) {
@@ -176,7 +215,8 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
       receipt.status !== "pending" ||
       receipt.error_code != null ||
       expectedDeliveryMode == null ||
-      native.delivery_mode !== expectedDeliveryMode
+      native.delivery_mode !== expectedDeliveryMode ||
+      (images.length > 0 && native.landed !== "steered")
     ) {
       return {action: "unresolved"};
     }
@@ -192,11 +232,17 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
   if (items.some(entry => entry.turnId !== native.turn_id)) return {action: "unresolved"};
   const matches = items.map(entry => requireJsonObject(entry.item, "native Turn item"))
     .filter(item => item.type === "userMessage" && item.clientId === native.client_message_id);
-  if (matches.length !== 1 || !Array.isArray(matches[0].content) || matches[0].content.length !== 1) {
-    return {action: "unresolved"};
-  }
-  const text = requireJsonObject(matches[0].content[0], "native user text");
-  return {action: text.type === "text" && text.text === receipt.message.trim() ? "confirmed" : "unresolved"};
+  const content = matches.length === 1 ? matches[0].content : null;
+  return {action: Array.isArray(content) && sameSteeringInput(receipt.message, images, content)
+    ? "confirmed" : "unresolved"};
+}
+
+function isMutableWebTurn(turn: JsonObject): boolean {
+  return turn.origin === "web" &&
+    turn.has_collaboration_request !== true &&
+    turn.has_external_agent_target !== true &&
+    turn.loopx_execution !== true &&
+    turn.has_acceptance !== true;
 }
 
 /** Pending input changes share the queue consumer's Session/Turn fence.
@@ -219,8 +265,7 @@ export function planQueuedChatMutation(input: JsonObject): JsonObject {
       request.action === "cancel" && "message" in request) throw new Error("Invalid queued message");
   const reject = (error_code: string): JsonObject => ({action: "reject", error_code});
   if (session.status === "closed") return reject("session_closed");
-  if (turn.origin !== "web" || turn.has_collaboration_request === true ||
-      turn.has_external_agent_target === true || turn.loopx_execution === true || turn.has_acceptance === true) {
+  if (!isMutableWebTurn(turn)) {
     return reject("queue_mutation_source_unavailable");
   }
   const pending = mutation(turn.mutation);
@@ -248,4 +293,58 @@ export function planQueuedChatMutation(input: JsonObject): JsonObject {
       operation_id: operationId, input_revision: receipt.input_revision}}
       : {kind: "turn.interrupted", payload: {reason: "queued_input_cancelled", operation_id: operationId}},
   };
+}
+
+/** Reorder persisted queued turns under the Session fence without touching Turn payloads. */
+export function planQueuedChatReorder(input: JsonObject): JsonObject {
+  const session = requireJsonObject(input.session, "session");
+  if (!Array.isArray(input.turns)) throw new Error("Queue turns must be an array");
+  const request = requireJsonObject(input.request, "queue reorder request");
+  if (Object.keys(request).some(key => key !== "turn_ids") || !Array.isArray(request.turn_ids) ||
+      request.turn_ids.length === 0) {
+    throw new Error("Invalid queue reorder request");
+  }
+  const requestedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of request.turn_ids) {
+    const id = requireNonEmptyString(raw, "turn_ids[]");
+    if (id.length > 160 || seen.has(id)) throw new Error("Invalid queue reorder request");
+    seen.add(id);
+    requestedIds.push(id);
+  }
+  const reject = (error_code: string): JsonObject => ({action: "reject", error_code});
+  if (session.status === "closed") return reject("session_closed");
+  const currentTurns = input.turns.map(value => requireJsonObject(value, "queued turn"));
+  const byId = new Map<string, JsonObject>();
+  const origIndex = new Map<string, number>();
+  for (let idx = 0; idx < currentTurns.length; idx += 1) {
+    const turn = currentTurns[idx];
+    const id = requireNonEmptyString(turn.turn_id, "turn.turn_id");
+    byId.set(id, turn);
+    origIndex.set(id, idx);
+  }
+  let maxRequestedIndex = -1;
+  for (const id of requestedIds) {
+    const turn = byId.get(id);
+    if (!turn || turn.status !== "queued" || session.active_turn_id === id) {
+      return reject("queue_turn_already_started");
+    }
+    const idx = origIndex.get(id)!;
+    if (idx > maxRequestedIndex) maxRequestedIndex = idx;
+    if (!isMutableWebTurn(turn)) return reject("queue_mutation_source_unavailable");
+    if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
+    if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
+  }
+  for (let idx = 0; idx < maxRequestedIndex; idx += 1) {
+    const turn = currentTurns[idx];
+    const id = String(turn.turn_id);
+    if (seen.has(id)) continue;
+    if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
+    if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
+    if (!isMutableWebTurn(turn)) return reject("queue_mutation_source_unavailable");
+  }
+  const trailing = currentTurns
+    .map(turn => String(turn.turn_id))
+    .filter(id => !seen.has(id));
+  return {action: "apply", turn_ids: [...requestedIds, ...trailing]};
 }

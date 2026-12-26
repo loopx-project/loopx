@@ -13,64 +13,136 @@ import argparse
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
-from ..capabilities.explore.activation import (
-    sync_explore_graph_after_material_refresh,
-)
-from ..control_plane.agents.capability_gate import (
-    runtime_capabilities_for_cli_projection,
-)
-from ..control_plane.capability_hooks import PostWritebackHookRegistration
-from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.goal_vision_policy import (
     GOAL_VISION_ADVANCEMENT_POLICY_CHOICES,
-)
-from ..control_plane.quota.settlement import (
-    attach_settled_replan_scheduler_handoff,
-    attach_settlement_progress,
-    read_heartbeat_settlement,
-    settlement_result_payload,
 )
 from ..control_plane.work_items.delivery_batch_scale import (
     DELIVERY_BATCH_SCALE_INPUT_CHOICES,
 )
 from ..control_plane.work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
-from ..control_plane.work_items.progress_observation import ProgressResultClass
-from ..control_plane.work_items.semantic_replan_writeback import (
-    ReplanWritebackRejected,
-    project_replan_writeback_rejection,
-)
-from ..file_lock import lock_timeout_error_fields
-from ..history import load_registry
-from ..paths import resolve_runtime_root
-from ..state_refresh import (
+from ..control_plane.work_items.progress_result import ProgressResultClass
+from ..control_plane.work_items.refresh_cli_constants import (
     DEFAULT_REFRESH_ACTION,
     DEFAULT_REFRESH_CLASSIFICATION,
     PROGRESS_SCOPE_CHOICES,
     REPAIR_DELTA_KIND_CHOICES,
-    refresh_state_run,
-    render_state_refresh_markdown,
-)
-from .post_writeback import (
-    PostWritebackProjectionBuilder,
-    dispatch_committed_cli_post_writeback_hooks,
 )
 from .project_lifecycle_checkpoint_context import (
     configure_checkpoint_context_parser,
     handle_checkpoint_context_command,
 )
-from .project_lifecycle_inputs import (
-    parse_refresh_state_inputs,
-)
-from .quota_reward_memory import (
-    attach_reward_memory_ingest_after_spend,
-    reward_memory_candidate_details,
-    stage_reward_memory_outcome_candidate,
-)
-from ..control_plane.quota.cli_projection import compact_refresh_state_cli_payload
-from .refresh_settlement import settle_requested_refresh
-from .refresh_recovery import attach_refresh_settlement_recovery
+
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import PostWritebackHookRegistration
+    from .post_writeback import PostWritebackProjectionBuilder
+
+_LAZY_REFRESH_EXPORTS = {
+    "turn_rollout_identity_fields": ("loopx.cli_rollout", "turn_rollout_identity_fields"),
+    "sync_explore_graph_after_material_refresh": (
+        "loopx.capabilities.explore.activation",
+        "sync_explore_graph_after_material_refresh",
+    ),
+    "runtime_capabilities_for_cli_projection": (
+        "loopx.control_plane.agents.capability_gate",
+        "runtime_capabilities_for_cli_projection",
+    ),
+    "effect_runtime_request_scope": (
+        "loopx.control_plane.effect_runtime",
+        "effect_runtime_request_scope",
+    ),
+    "attach_settled_replan_scheduler_handoff": (
+        "loopx.control_plane.quota.settlement",
+        "attach_settled_replan_scheduler_handoff",
+    ),
+    "attach_settlement_progress": (
+        "loopx.control_plane.quota.settlement",
+        "attach_settlement_progress",
+    ),
+    "attach_settlement_receipt": (
+        "loopx.control_plane.quota.settlement",
+        "attach_settlement_receipt",
+    ),
+    "read_heartbeat_settlement": (
+        "loopx.control_plane.quota.settlement",
+        "read_heartbeat_settlement",
+    ),
+    "ReplanWritebackRejected": (
+        "loopx.control_plane.work_items.semantic_replan_writeback",
+        "ReplanWritebackRejected",
+    ),
+    "project_replan_writeback_rejection": (
+        "loopx.control_plane.work_items.semantic_replan_writeback",
+        "project_replan_writeback_rejection",
+    ),
+    "lock_timeout_error_fields": ("loopx.file_lock", "lock_timeout_error_fields"),
+    "effective_runtime_root": ("loopx.paths", "effective_runtime_root"),
+    "refresh_state_run": ("loopx.state_refresh", "refresh_state_run"),
+    "render_state_refresh_markdown": (
+        "loopx.state_refresh",
+        "render_state_refresh_markdown",
+    ),
+    "dispatch_committed_cli_post_writeback_hooks": (
+        "loopx.cli_commands.post_writeback",
+        "dispatch_committed_cli_post_writeback_hooks",
+    ),
+    "parse_refresh_state_inputs": (
+        "loopx.cli_commands.project_lifecycle_inputs",
+        "parse_refresh_state_inputs",
+    ),
+    "attach_reward_memory_ingest_after_spend": (
+        "loopx.cli_commands.quota_reward_memory",
+        "attach_reward_memory_ingest_after_spend",
+    ),
+    "reward_memory_candidate_details": (
+        "loopx.cli_commands.quota_reward_memory",
+        "reward_memory_candidate_details",
+    ),
+    "stage_reward_memory_outcome_candidate": (
+        "loopx.cli_commands.quota_reward_memory",
+        "stage_reward_memory_outcome_candidate",
+    ),
+    "compact_refresh_state_cli_payload": (
+        "loopx.control_plane.quota.cli_projection",
+        "compact_refresh_state_cli_payload",
+    ),
+    "refresh_from_current_source": (
+        "loopx.cli_commands.refresh_settlement",
+        "refresh_from_current_source",
+    ),
+    "settle_requested_refresh": (
+        "loopx.cli_commands.refresh_settlement",
+        "settle_requested_refresh",
+    ),
+    "attach_refresh_settlement_recovery": (
+        "loopx.cli_commands.refresh_recovery",
+        "attach_refresh_settlement_recovery",
+    ),
+}
+
+
+def _lazy_export(name: str) -> Any:
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    target = _LAZY_REFRESH_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module_name, attr_name = target
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy_export(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_REFRESH_EXPORTS))
 
 
 def register_refresh_state_command(
@@ -204,7 +276,8 @@ def register_refresh_state_command(
     refresh_state_parser.add_argument("--execution-loss-closeout", action="store_true",
         help="Close an original prepared Turn after its execution generation is lost, without debit.")
     refresh_state_parser.add_argument("--archive-unsettled-turn", action="store_true",
-        help="Archive a historical unsettled Turn that produced no external side effects, without debit.")
+        help="Archive a historical Turn without external side effects or debit. Supply its original identity "
+             "and optional --dry-run. Do not combine with writeback or settlement options.")
     refresh_state_parser.add_argument("--completion-todo-id", help=argparse.SUPPRESS)
     refresh_state_parser.add_argument("--completion-turn-key", help=argparse.SUPPRESS)
     refresh_state_parser.add_argument(
@@ -429,8 +502,31 @@ def register_refresh_state_command(
     )
 
 
-@effect_runtime_request_scope()
 def handle_refresh_state_command(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    print_payload: Callable[
+        [dict[str, object], str, Callable[[dict[str, object]], str]], None
+    ],
+    output_format: Callable[[argparse.Namespace], str],
+    append_cli_rollout_event: Callable[..., dict[str, object]],
+    post_writeback_hooks: Sequence[PostWritebackHookRegistration] | None = None,
+    post_writeback_projection_builder: PostWritebackProjectionBuilder | None = None,
+) -> int | None:
+    with _lazy_export("effect_runtime_request_scope")():
+        return _handle_refresh_state_command(
+            args,
+            registry_path=registry_path,
+            print_payload=print_payload,
+            output_format=output_format,
+            append_cli_rollout_event=append_cli_rollout_event,
+            post_writeback_hooks=post_writeback_hooks,
+            post_writeback_projection_builder=post_writeback_projection_builder,
+        )
+
+
+def _handle_refresh_state_command(
     args: argparse.Namespace,
     *,
     registry_path: Path,
@@ -451,6 +547,46 @@ def handle_refresh_state_command(
         )
     if args.command != "refresh-state":
         return None
+    turn_rollout_identity_fields = _lazy_export("turn_rollout_identity_fields")
+    sync_explore_graph_after_material_refresh = _lazy_export(
+        "sync_explore_graph_after_material_refresh"
+    )
+    runtime_capabilities_for_cli_projection = _lazy_export(
+        "runtime_capabilities_for_cli_projection"
+    )
+    attach_settled_replan_scheduler_handoff = _lazy_export(
+        "attach_settled_replan_scheduler_handoff"
+    )
+    attach_settlement_progress = _lazy_export("attach_settlement_progress")
+    attach_settlement_receipt = _lazy_export("attach_settlement_receipt")
+    read_heartbeat_settlement = _lazy_export("read_heartbeat_settlement")
+    ReplanWritebackRejected = _lazy_export("ReplanWritebackRejected")
+    project_replan_writeback_rejection = _lazy_export(
+        "project_replan_writeback_rejection"
+    )
+    lock_timeout_error_fields = _lazy_export("lock_timeout_error_fields")
+    effective_runtime_root = _lazy_export("effective_runtime_root")
+    refresh_state_run = _lazy_export("refresh_state_run")
+    render_state_refresh_markdown = _lazy_export("render_state_refresh_markdown")
+    dispatch_committed_cli_post_writeback_hooks = _lazy_export(
+        "dispatch_committed_cli_post_writeback_hooks"
+    )
+    parse_refresh_state_inputs = _lazy_export("parse_refresh_state_inputs")
+    attach_reward_memory_ingest_after_spend = _lazy_export(
+        "attach_reward_memory_ingest_after_spend"
+    )
+    reward_memory_candidate_details = _lazy_export("reward_memory_candidate_details")
+    stage_reward_memory_outcome_candidate = _lazy_export(
+        "stage_reward_memory_outcome_candidate"
+    )
+    compact_refresh_state_cli_payload = _lazy_export(
+        "compact_refresh_state_cli_payload"
+    )
+    refresh_from_current_source = _lazy_export("refresh_from_current_source")
+    settle_requested_refresh = _lazy_export("settle_requested_refresh")
+    attach_refresh_settlement_recovery = _lazy_export(
+        "attach_refresh_settlement_recovery"
+    )
     fmt = output_format(args)
     if args.execution_loss_closeout and getattr(args, "archive_unsettled_turn", False):
         payload = {"ok": False, "goal_id": args.goal_id, "appended": False,
@@ -463,16 +599,20 @@ def handle_refresh_state_command(
         from ..control_plane.quota.execution_preparation import commit_side_effect_free_turn_archival
 
         try:
-            ref = (exact_goal_ref(args.goal_id, args.goal_instance_id) if args.goal_instance_id
-                   else capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id))
-            if (
-                args.settle_turn
-                or args.classification != DEFAULT_REFRESH_CLASSIFICATION
-                or args.delivery_outcome
-                or args.vision_summary
-                or args.next_action
+            # Reject mixed CLI intents before dropping fields from the typed archival request.
+            # False is an absent switch. An explicit zero or empty string is still an input.
+            archive_options = {
+                "command", "registry", "runtime_root", "format", "subcommand_format", "control_cli_bin",
+                "goal_id", "goal_instance_id", "agent_id", "todo_id", "replan_obligation_id", "turn_instance_id",
+                "archive_unsettled_turn", "classification", "dry_run", "no_global_sync", "suppress_external_sinks",
+            }
+            if args.classification != DEFAULT_REFRESH_CLASSIFICATION or any(
+                key not in archive_options and value is not None and value is not False
+                for key, value in vars(args).items()
             ):
                 raise ValueError("--archive-unsettled-turn accepts only archival identity and preview flags")
+            ref = (exact_goal_ref(args.goal_id, args.goal_instance_id) if args.goal_instance_id
+                   else capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id))
             payload = commit_side_effect_free_turn_archival(
                 registry_path=registry_path, runtime_root_override=args.runtime_root,
                 goal_id=args.goal_id, agent_id=args.agent_id or "", todo_id=args.todo_id or None,
@@ -585,7 +725,8 @@ def handle_refresh_state_command(
                 # Preview the same ordered composition as execution: the typed
                 # refinement owner supplies the prospective acceptance facts.
                 goal_acceptance_preview = refinement_result["goal_acceptance_contract"]
-        payload = refresh_state_run(
+        payload = refresh_from_current_source(
+            refresh_state_run,
             external_delivery={"suppress": bool(args.suppress_external_sinks),
                                "resume_key": getattr(args, "resume_external_sinks", None)},
             registry_path=registry_path,
@@ -668,7 +809,7 @@ def handle_refresh_state_command(
                 from .context_machine import capture_context_recovery
 
                 reference = capture_context_recovery(recovery,
-                    runtime_root=resolve_runtime_root(load_registry(registry_path), args.runtime_root))
+                    runtime_root=effective_runtime_root(registry_path, args.runtime_root))
                 transition["context_recovery"] = {
                     "received_context_id": recovery["received_context_id"],
                     "current_context_id": recovery["replan_context"]["context_id"],
@@ -711,11 +852,7 @@ def handle_refresh_state_command(
 
         record_verified_agent_capability_observation(
             registry_path=registry_path,
-            runtime_root=resolve_runtime_root(
-                load_registry(registry_path),
-                args.runtime_root,
-                registry_path=registry_path,
-            ),
+            runtime_root=effective_runtime_root(registry_path, args.runtime_root),
             goal_id=args.goal_id,
             agent_id=str(args.agent_id),
             available=args.available_capabilities,
@@ -731,9 +868,7 @@ def handle_refresh_state_command(
         stage_reward_memory_outcome_candidate(
             payload,
             registry_path=registry_path,
-            runtime_root=resolve_runtime_root(
-                load_registry(registry_path), args.runtime_root
-            ),
+            runtime_root=effective_runtime_root(registry_path, args.runtime_root),
             goal_id=args.goal_id,
             agent_id=str(args.agent_id),
             todo_id=str(args.todo_id),
@@ -814,18 +949,10 @@ def handle_refresh_state_command(
                 **reward_memory_candidate_details(payload),
             },
             idempotency_fields=(
-                [
-                    "goal_id",
-                    "event_kind",
-                    "agent_id",
-                    *(
-                        ["todo_id"]
-                        if getattr(args, "todo_id", None)
-                        else []
-                    ),
-                    "run_id",
-                    *(["goal_ref"] if goal_ref is not None else []),
-                ]
+                turn_rollout_identity_fields(
+                    goal_ref=goal_ref,
+                    include_todo=bool(getattr(args, "todo_id", None)),
+                )
                 if getattr(args, "turn_instance_id", None)
                 else None
             ),
@@ -834,10 +961,7 @@ def handle_refresh_state_command(
             getattr(args, "todo_id", None)
             or getattr(args, "replan_obligation_id", None)
         ):
-            runtime_root = resolve_runtime_root(
-                load_registry(registry_path),
-                args.runtime_root,
-            )
+            runtime_root = effective_runtime_root(registry_path, args.runtime_root)
             settlement_readback = read_heartbeat_settlement(
                 runtime_root,
                 goal_id=args.goal_id,
@@ -870,16 +994,9 @@ def handle_refresh_state_command(
                 payload, settlement_readback, registry_path=registry_path, runtime_root=runtime_root,
                 goal_ref=goal_ref,
             )
-            payload["settlement_result"] = settlement_result_payload(
-                settlement_result
+            attach_settlement_receipt(
+                payload, settlement_result, repair_requested=settlement_receipt_repair,
             )
-            if settlement_result.failure is not None:
-                payload["ok"] = False
-                payload["receipt_repair_required"] = True
-                payload["error"] = settlement_result.failure.reason
-            elif settlement_receipt_repair:
-                payload["receipt_repair_required"] = False
-                payload["receipt_repaired"] = True
             attach_settled_replan_scheduler_handoff(
                 payload, settlement_readback, registry_path=registry_path,
                 runtime_root=runtime_root, goal_ref=goal_ref,
@@ -927,6 +1044,16 @@ def handle_refresh_state_command(
             attach_refresh_settlement_recovery(payload, args, registry_path, goal_ref)
             print_payload(compact_refresh_state_cli_payload(payload) if fmt == "json" else payload, fmt, render_state_refresh_markdown)
             return 0 if payload.get("ok") else 1
+        if payload.get("external_sink_delivery_authorized") is True and payload.get("settlement_identity"):
+            from ..capabilities.turn_memory.hooks import capture_quota_refresh
+
+            capture_quota_refresh(
+                payload, root=effective_runtime_root(registry_path, args.runtime_root), registry_path=registry_path,
+                goal_id=args.goal_id, agent_id=str(args.agent_id or ""),
+                todo_id=str(getattr(args, "todo_id", "") or ""),
+                classification=str(args.classification or ""),
+                recommended_action=str(getattr(args, "recommended_action", "") or ""),
+            )
         from .project_lifecycle_sinks import (
             apply_external_sink_postcondition,
             lark_explore_graph_syncer,

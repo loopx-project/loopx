@@ -310,7 +310,10 @@ def collect_companion_distribution_diagnostics(
     runtime_identity: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Inspect installed companions and companions required by the matching Meta."""
-    from .python_install_owner import inspect_cli_compatibility_distribution, monolithic_cli_available
+    from .python_install_owner import (
+        WORKSPACE_DISTRIBUTION, active_core_distribution,
+        inspect_cli_compatibility_distribution, monolithic_cli_available,
+    )
 
     if monolithic_cli_available():
         return [], [], None
@@ -319,10 +322,29 @@ def collect_companion_distribution_diagnostics(
     except PackageNotFoundError:
         return [], [], None
     if getattr(owner.distribution, "name", None) != "loopx-core":
+        # A full wheel and Core overwrite the same files in either install
+        # order. A dependency-only Meta does not own these runtime files.
+        if active_core_distribution() is not None and any(
+            str(item) == "loopx/python_install_owner.py"
+            and distribution_record_path(item).resolve()
+            == Path(__file__).with_name("python_install_owner.py").resolve()
+            for item in owner.distribution.files or ()
+        ):
+            return [], [{
+                "id": "python_runtime_distribution_exclusive",
+                "required": True,
+                "ok": False,
+                "detail": "The ordinary loopx distribution and loopx-core own the same runtime files.",
+            }], (
+                "Install either the ordinary loopx distribution or a matching split package set "
+                "in a separate clean environment, run `loopx doctor --installation-only --deep` "
+                "there, then switch executables. Do not uninstall either overlapping package "
+                "to repair this environment: uninstalling can remove the other package's files."
+            )
         return [], [], None
     required_pins = owner.matched_meta_requirements
     from .capabilities.agent_turn_recall.catalog_entry import inspect_agent_turn_recall_distribution
-    from .capabilities.benchmark_toolkit.catalog_entry import inspect_benchmark_toolkit_distribution
+    from .capabilities.benchmark_catalog.catalog_entry import inspect_benchmark_toolkit_distribution
     from .capabilities.deep_research.catalog_entry import inspect_research_workflow_distribution
     from .capabilities.issue_fix.catalog_entry import inspect_issue_fix_workflow_distribution
     from .capabilities.pr_review_queue.catalog_entry import inspect_pull_request_review_distribution
@@ -344,6 +366,16 @@ def collect_companion_distribution_diagnostics(
     ]
     checks: list[dict[str, Any]] = []
     fix_parts: list[str] = []
+    # RECORD ownership alone cannot prove the dashboard can serve the bundle.
+    # Keep content verification on the Doctor path, off ordinary CLI dispatch.
+    for item in companions:
+        if item["distribution"] == WORKSPACE_DISTRIBUTION and item["ready"]:
+            from .presentation.chat_bundle import validate_bundle
+
+            try:
+                validate_bundle(Path(__file__).resolve().parent / "web" / "chat")
+            except RuntimeError:
+                item.update(ready=False, reason="invalid_chat_bundle", reasons=["invalid_chat_bundle"])
     if companions:
         failing = [item for item in companions if not item["ready"]]
         if failing:
@@ -435,6 +467,25 @@ def collect_companion_distribution_diagnostics(
     return companions, checks, " ".join(fix_parts) if fix_parts else None
 
 
+def progress_review_api_check() -> dict[str, Any]:
+    """Check Core's observer API without installing or invoking an observer."""
+    check = {"id": "progress_review_api", "required": True, "ok": False}
+    try:
+        from .extensions import PROGRESS_REVIEW_EXPORTS
+
+        if not PROGRESS_REVIEW_EXPORTS:
+            return {**check, "detail": "Empty loopx.extensions.progress_review export declaration"}
+        api = importlib.import_module(".extensions.progress_review", __package__)
+        missing = [name for name in PROGRESS_REVIEW_EXPORTS if not hasattr(api, name)]
+    except Exception as exc:
+        # A damaged installation can fail during module initialization as well
+        # as lookup. Report only the failure class in the public diagnostic.
+        return {**check, "detail": f"Cannot load loopx.extensions.progress_review ({type(exc).__name__})"}
+    if missing:
+        return {**check, "detail": "Missing loopx.extensions.progress_review exports: " + ", ".join(missing)}
+    return {**check, "ok": True}
+
+
 def collect_installation_doctor(*, deep: bool) -> dict[str, Any]:
     """Validate the package/toolchain without opening registered user projects.
 
@@ -461,6 +512,8 @@ def collect_installation_doctor(*, deep: bool) -> dict[str, Any]:
          "ok": bool(runtime.get("ready")), "detail": runtime.get("status")},
         *companion_checks,
     ]
+    if deep:
+        checks.append(progress_review_api_check())
     payload: dict[str, Any] = {
         "mode": "deep" if deep else "standard",
         "scope": "installation_only",

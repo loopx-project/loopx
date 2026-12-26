@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {planChatSteeringReadback, planNativeMentionIngress, planQueuedChatMutation, planQueuedChatSteering, selectQueuedChatTurns, QUEUE_STEERING_SCHEMA} from "../../loopx/control_plane/turn_driver/chat_queue_steering.ts";
+import {planChatSteeringReadback, planNativeMentionIngress, planQueuedChatMutation, planQueuedChatReorder, planQueuedChatSteering, selectQueuedChatTurns, QUEUE_STEERING_SCHEMA} from "../../loopx/control_plane/turn_driver/chat_queue_steering.ts";
 
 function facts() {
   return {phase: "prepare", session: {status: "busy", active_turn_id: "active"}, active_status: "running",
@@ -121,7 +121,8 @@ test("partial input writes exclude both FIFO and steering; exact retries finish 
   assert.deepEqual(selectQueuedChatTurns({turns: [turn], include_reserved: true}).turn_ids, ["queued"]);
   assert.deepEqual(selectQueuedChatTurns({turns: [{...turn, expires_at: "2020-01-01T00:00:00Z"}],
     capacity_at: "2026-01-01T00:00:00Z", include_reserved: true}).turn_ids, ["queued"]);
-  assert.equal(planQueuedChatSteering({...f, turn}).error_code, "queue_mutation_in_progress");
+  const steering = planQueuedChatSteering({...f, turn});
+  assert.equal("error_code" in steering ? steering.error_code : undefined, "queue_mutation_in_progress");
   assert.equal(planQueuedChatMutation({...f, turn, request}).action, "apply");
   assert.equal(planQueuedChatMutation({...f, turn, request: {...request, operation_id: "different"}}).error_code, "queue_mutation_in_progress");
   const ended = {...f.turn, status: "interrupted", input_revision: 1, operations: [pending]};
@@ -155,6 +156,15 @@ test("queued steering requires an unclaimed original and exact live target", () 
   for (const change of [{origin: "peer"}, {has_collaboration_request: true}, {has_external_agent_target: true}, {loopx_execution: true}]) {
     assert.deepEqual(planQueuedChatSteering({...f, turn: {...f.turn, ...change}}), {action: "reject", error_code: "queue_steering_source_unavailable"});
   }
+});
+
+test("steering cannot drop an unverified queued attachment or import an external image", () => {
+  const input = facts();
+  const turn = { ...input.turn, attachment_count: 2, validated_web_images: 2 };
+  assert.equal(planQueuedChatSteering({ ...input, turn }).action, "dispatch");
+  assert.equal(planQueuedChatSteering({ ...input, turn: { ...turn, origin: "external" } }).action, "reject");
+  assert.equal(planQueuedChatSteering({ ...input, turn: { ...turn, validated_web_images: 1 } }).action, "reject");
+  assert.equal(planQueuedChatSteering({ ...input, turn, session: { ...input.session, web_origin_only: true } }).action, "reject");
 });
 
 test("uncertain delivery never dispatches again or becomes eligible FIFO work", () => {
@@ -215,4 +225,162 @@ test("native mention admission preserves the observed target and prior ingress",
   assert.equal(planNativeMentionIngress({...input, receipt: {...receipt, status: "failed",
     error_code: "live_steering_turn_mismatch"}}).action, "reject");
   assert.equal(planNativeMentionIngress({...input, receipt: {mode: "session_queue"}}).action, "enqueue");
+});
+
+test("non-steerable native mentions fall back to FIFO session_queue while keeping fail-closed fences", () => {
+  const input = {
+    mentioned: true,
+    binding_matches: true,
+    live_steering_supported: false,
+    queue_attachments_supported: true,
+    text_only: true,
+    may_deliver_new: true,
+    target_turn_id: "running-turn-1",
+    receipt_message_matches: true,
+  };
+  assert.deepEqual(planNativeMentionIngress(input), {action: "enqueue"});
+  assert.deepEqual(planNativeMentionIngress({...input, target_turn_id: null}), {action: "enqueue"});
+  assert.deepEqual(planNativeMentionIngress({...input, text_only: false}), {action: "enqueue"});
+  assert.deepEqual(
+    planNativeMentionIngress({...input, text_only: false, queue_attachments_supported: false}),
+    {action: "reject", error_code: "queue_steering_attachments_unavailable"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, binding_matches: false}),
+    {action: "reject", error_code: "live_steering_session_not_attached"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, may_deliver_new: false, queued_turn_exists: false}),
+    {action: "unresolved"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, may_deliver_new: false, queued_turn_exists: true}),
+    {action: "enqueue"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, receipt: {mode: "session_queue"}}),
+    {action: "enqueue"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({
+      ...input,
+      receipt: {mode: "live_steering", status: "failed", error_code: "live_steering_session_not_attached"},
+    }),
+    {action: "reject", error_code: "live_steering_session_not_attached"},
+  );
+});
+
+test("queued chat reorder validates membership, preserves concurrent arrivals, and blocks active steering/mutations", () => {
+  const session = {status: "busy", active_turn_id: "active"};
+  const turns = [
+    {turn_id: "q-1", status: "queued", origin: "web", reservation: null, mutation: null},
+    {turn_id: "q-2", status: "queued", origin: "web", reservation: null, mutation: null},
+    {turn_id: "q-3", status: "queued", origin: "web", reservation: null, mutation: null},
+  ];
+  assert.deepEqual(
+    planQueuedChatReorder({session, turns, request: {turn_ids: ["q-3", "q-1", "q-2"]}}),
+    {action: "apply", turn_ids: ["q-3", "q-1", "q-2"]},
+  );
+  // Concurrent arrival q-3 not in request is preserved at the tail.
+  assert.deepEqual(
+    planQueuedChatReorder({session, turns, request: {turn_ids: ["q-2", "q-1"]}}),
+    {action: "apply", turn_ids: ["q-2", "q-1", "q-3"]},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({session: {status: "closed", active_turn_id: null}, turns, request: {turn_ids: ["q-2", "q-1"]}}),
+    {action: "reject", error_code: "session_closed"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({session, turns, request: {turn_ids: ["missing", "q-1"]}}),
+    {action: "reject", error_code: "queue_turn_already_started"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], reservation: held}, turns[1]],
+      request: {turn_ids: ["q-2", "q-1"]},
+    }),
+    {action: "reject", error_code: "queue_steering_in_progress"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], mutation: {operation_id: "op", action: "cancel", expected_revision: 0, input_revision: 1}}, turns[1]],
+      request: {turn_ids: ["q-2", "q-1"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_in_progress"},
+  );
+  // Non-web origins and non-mutable turn flags cannot be reordered by web clients.
+  for (const extra of [
+    {origin: "external"},
+    {origin: "lark"},
+    {origin: "peer"},
+    {origin: "native_loopx"},
+    {has_collaboration_request: true},
+    {has_external_agent_target: true},
+    {loopx_execution: true},
+    {has_acceptance: true},
+  ]) {
+    assert.deepEqual(
+      planQueuedChatReorder({
+        session,
+        turns: [{...turns[0], ...extra}, turns[1]],
+        request: {turn_ids: ["q-2", "q-1"]},
+      }),
+      {action: "reject", error_code: "queue_mutation_source_unavailable"},
+    );
+  }
+  // Concurrent non-web arrival not in request.turn_ids is preserved untouched at the tail.
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [turns[0], turns[1], {turn_id: "lark-3", status: "queued", origin: "lark", reservation: null, mutation: null}],
+      request: {turn_ids: ["q-2", "q-1"]},
+    }),
+    {action: "apply", turn_ids: ["q-2", "q-1", "lark-3"]},
+  );
+  // Omitting a protected head turn (origIndex < maxRequestedIndex) must NOT push it behind requested turns.
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{turn_id: "lark-1", status: "queued", origin: "lark", reservation: null, mutation: null}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_source_unavailable"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], reservation: held}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_steering_in_progress"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], mutation: {operation_id: "op", action: "edit", expected_revision: 0, input_revision: 1, message: "x"}}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_in_progress"},
+  );
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{...turns[0], has_acceptance: true}, turns[1], turns[2]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_mutation_source_unavailable"},
+  );
+  // Displaced non-web head with pending steering reports queue_steering_in_progress.
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [{turn_id: "lark-1", status: "queued", origin: "lark", reservation: held, mutation: null}, turns[1]],
+      request: {turn_ids: ["q-2"]},
+    }),
+    {action: "reject", error_code: "queue_steering_in_progress"},
+  );
+  assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: []}}));
+  assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: ["q-1", "q-1"]}}));
 });

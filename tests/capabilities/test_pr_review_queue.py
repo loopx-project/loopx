@@ -66,6 +66,62 @@ def test_merge_candidate_evidence_uses_the_pull_requests_repository() -> None:
     assert "https://github.com/owner/secondary.git refs/pull/1/merge" in candidate_fetch
 
 
+@pytest.mark.parametrize("signal", [{"mergeability": "CONFLICTING"}, {"merge_state": "DIRTY"}])
+@pytest.mark.parametrize(("decision", "kind"), [
+    ("REVIEW_REQUIRED", "review_pull_request_exact_head"),
+    ("CHANGES_REQUESTED", "rereview_pull_request_exact_head"),
+])
+def test_conflict_keeps_review_action_and_blocks_merge(signal, decision, kind):
+    from loopx.capabilities.pr_review_queue.merge_readiness import build_merge_readiness
+
+    item = _concluded_item(conclusion={"valid": False}, decision=decision) | signal
+    result = materialize_review_execution(item, fresh_audit_exact_heads=set())
+    assert result["review_action_kind"] == kind
+    assert result["review_plan"] and "gh pr diff 1 --patch" in result["evidence_commands"]
+    assert _action_kind(item | {"is_draft": True}) is None
+    readiness = build_merge_readiness(repository="owner/repo", expected_exact_head=f"1@{item['head_oid']}",
+                                     item=item, review_threads={}, source="fixture")
+    assert readiness["ready"] is False
+    assert "merge_state_requires_update" in readiness["blocking_reasons"]
+
+
+@pytest.mark.parametrize(("file_rows", "overrides", "effort"), [
+    ([{"path": "docs/guide.md"}], {}, "medium"),
+    ([{"path": "docs/guide.md", "changeType": "MODIFIED"}], {}, "medium"),
+    ([{"path": "docs/new.md", "changeType": "RENAMED", "previousPath": "docs/old.md"}], {}, "medium"),
+    ([{"path": "docs/guide.md", "changeType": "RENAMED", "previousPath": "loopx/pr_review.py"}], {}, None),
+    ([{"path": "docs/guide.md", "status": "renamed", "previous_filename": "src/helper.py"}], {}, None),
+    ([{"path": "docs/guide.md", "changeType": "RENAMED"}], {}, None),
+    ([{"path": "docs/guide.md", "status": "renamed"}], {}, None),
+    ([{"path": "docs/guide.md"}], {"changedFiles": 2}, None),
+    ([{"path": "docs/guide.md"}], {"additions": None}, None),
+    ([{"path": "docs/guide.md"}], {"additions": 900}, "xhigh"),
+    ([{"path": "docs/guide.md"}, {"path": "src/api.ts"}], {}, None),
+    ([{"path": "docs/helper.py"}], {}, None),
+    ([{"path": "docs/SKILL.md"}], {}, None),
+    ([{"path": "CONTRIBUTING.md"}], {}, None),
+])
+def test_review_effort_advice_preserves_exact_head_review(file_rows, overrides, effort):
+    from loopx.pr_review import build_pr_review_packet, render_pr_review_markdown
+
+    row = {
+        "number": 1, "state": "OPEN", "headRefOid": "a" * 40,
+        "changedFiles": len(file_rows), "files": file_rows,
+        "additions": 5, "deletions": 1, **overrides,
+    }
+    packet = build_pr_review_packet(pull_requests=[row], limit=1, source="fixture",
+                                    repository="example/sample", wait_for_ci=False)
+    item = packet["pull_requests"][0]
+    plan = item["review_plan"]
+    assert plan["suggested_reasoning_effort"] == effort
+    assert plan["target"]["head_oid"] == row["headRefOid"]
+    assert item["review_action_kind"] == "review_pull_request_exact_head"
+    assert "validation_matrix" in plan["required_evidence_ids"]
+    assert item["evidence_commands"] and item["review_template"]
+    markdown = render_pr_review_markdown(packet)
+    assert ("suggested starting reasoning effort" in markdown) == bool(effort)
+
+
 @pytest.mark.parametrize("state,draft,reason", [
     ("OPEN", True, "Draft"),
     ("CLOSED", False, "closed"),
@@ -809,17 +865,95 @@ def test_model_queue_does_not_treat_unknown_approval_as_matching(author_only, de
     assert gpt.get("independent_review") == ordinary.get("independent_review")
 
 
-def test_matching_model_request_changes_does_not_count_as_approval():
-    gpt_dissent = _github_model_review(
-        10, login="independent", family="gpt-6.2-sol", state="CHANGES_REQUESTED",
-        source="runtime_reported",
+@pytest.mark.parametrize("author_owned", [False, True])
+def test_matching_model_request_changes_stays_blocking_without_repeating_work(author_owned):
+    from loopx.pr_review import build_pr_review_packet
+
+    dissent = _github_model_review(
+        10, login="shared-review-account" if author_owned else "independent",
+        family="gpt-6.2-sol", state="CHANGES_REQUESTED", source="runtime_reported",
     )
-    pr = _github_model_pr([gpt_dissent], reviewDecision="CHANGES_REQUESTED")
-    ordinary = _model_queue_row(pr, family=None)
-    gpt = _model_queue_row(pr)
-    assert gpt["review_action_kind"] == "rereview_pull_request_exact_head"
-    assert gpt["review_conclusion"] == ordinary["review_conclusion"]
-    assert gpt["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    if author_owned:
+        dissent["state"] = "COMMENTED"
+        dissent["body"] = dissent["body"].replace(
+            "Approval conclusion (author-owned PR; GitHub blocks formal self-approval)",
+            "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)",
+        )
+    pr = _github_model_pr([dissent], reviewDecision="CHANGES_REQUESTED")
+    row = _model_queue_row(pr)
+    assert row["review_conclusion"] == _model_queue_row(pr, family=None)["review_conclusion"]
+    assert row["review_conclusion"]["valid"] and row["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert row["review_action_kind"] is None and row["review_plan"] is None
+    assert row["evidence_commands"] == []
+    assert _model_queue_row(pr, family="gemini")["review_action_kind"] == "rereview_pull_request_exact_head"
+    audit = build_pr_review_packet(
+        pull_requests=[pr], repository="example/project", reviewer_login="shared-review-account",
+        reviewer_model_family="gpt", source="fixture", limit=1,
+        fresh_audit_exact_heads=["1@" + "1" * 40],
+    )
+    assert audit["pull_requests"][0]["review_action_kind"] == "audit_pull_request_exact_head"
+
+    concern = _github_model_review(11, login="other", family="Gemini", state="CHANGES_REQUESTED")
+    reopened = _model_queue_row(_github_model_pr([dissent, concern]))
+    assert reopened["review_action_kind"] == "rereview_pull_request_exact_head"
+    assert reopened["review_conclusion"]["reviewer"] == "other"
+
+
+@pytest.mark.parametrize("boundary", ["bot", "association", "unknown", "dismissed", "old", "predates"])
+def test_unqualified_dissent_does_not_suppress_review(boundary):
+    review = _github_model_review(
+        10, login="peer", family="gpt-6.2-sol", state="CHANGES_REQUESTED", source="runtime_reported",
+    )
+    pr = _github_model_pr([review], reviewDecision="CHANGES_REQUESTED")
+    if boundary == "bot":
+        review["author"]["is_bot"] = True
+    elif boundary == "association":
+        review["authorAssociation"] = "NONE"
+    elif boundary == "unknown":
+        review["body"] = review["body"].split("\n\n", 1)[1]
+    elif boundary == "dismissed":
+        review["state"] = "DISMISSED"
+    elif boundary == "old":
+        pr["headRefOid"] = "2" * 40
+    else:
+        pr["commits"] = [{"oid": pr["headRefOid"], "committedDate": "2026-10-02T00:00:00Z"}]
+    assert _model_queue_row(pr)["review_action_kind"] == "rereview_pull_request_exact_head"
+
+
+@pytest.mark.parametrize("direction,expected", [("forward", [3, 4]), ("reverse", [4, 3])])
+@pytest.mark.parametrize("multi_repo", [False, True])
+def test_review_slots_skip_dissent_and_keep_readiness_as_fallback(direction, expected, multi_repo):
+    from loopx.pr_review import build_pr_review_packet
+
+    repos = ["example/first", "example/second"]
+    prs = []
+    for number, state in enumerate(["CHANGES_REQUESTED", "APPROVED", None, None], 1):
+        head = f"{number:040x}"
+        reviews = [_github_model_review(
+            10, login="peer", family="gpt-6.2-sol", state=state, sha=head, source="runtime_reported",
+        )] if state else []
+        prs.append(_github_model_pr(reviews, number=number, headRefOid=head,
+                                    repository=repos[int(multi_repo and number > 2)], createdAt=f"2026-09-0{number}T00:00:00Z"))
+    options = dict(repository=repos[0], repositories=repos if multi_repo else [], review_order=direction)
+
+    def packet(limit):
+        return build_pr_review_packet(
+            **options, pull_requests=prs, reviewer_login="shared-review-account",
+            reviewer_model_family="gpt", source="fixture", limit=limit, state_filter="open",
+        )
+
+    assert [item["number"] for item in packet(2)["review_sequence"]] == expected
+    full = packet(4)
+    assert [item["number"] for item in full["review_sequence"]] == [*expected, 2]
+    previous = None
+    for index, number in enumerate([*expected, 2]):
+        previous = build_pull_request_review_queue_observation(
+            **options, pull_requests=full["pull_requests"], result_completeness=full["result_completeness"],
+            previous_observation=previous, handled_exact_heads=[f"{n}@{n:040x}" for n in expected[:index]],
+        )
+        assert previous["candidate"]["number"] == number
+        assert previous["review_backlog"]["actionable_unhandled_count"] == 3 - index
+        assert not previous["write_authority_granted"]
 
 
 @pytest.mark.parametrize("shared_login", [True, False])
@@ -1161,3 +1295,170 @@ def test_model_review_is_due_even_when_approval_readiness_was_observed():
     item = _model_queue_row(pr, readiness_observations=observations)
     assert item["review_action_kind"] == "rereview_pull_request_exact_head"
     assert item["review_conclusion"] == before["review_conclusion"]
+
+
+def test_transient_unknown_merge_state_defers_without_declaring_merge_ready() -> None:
+    from copy import deepcopy
+    from loopx.capabilities.pr_review_queue.readiness_observation import (
+        transient_unknown_merge_fields,
+    )
+
+    repository = "example/project"
+    threads = {"complete": True, "total_count": 1, "unresolved_count": 0}
+    stable = _concluded_item(
+        conclusion={
+            "valid": True,
+            "status": "valid",
+            "state": "APPROVED",
+            "verdict": "APPROVE",
+            "review_commit": "1" * 40,
+            "invalid_reasons": [],
+        },
+        decision="APPROVED",
+    ) | {
+        "repository": repository,
+        "base_oid": "a" * 40,
+        "merge_state": "CLEAN",
+        "mergeability": "MERGEABLE",
+        "checks": {
+            "total": 1,
+            "counts": {"success": 1, "failure": 0, "pending": 0, "unknown": 0},
+            "failures": [],
+            "pending": [],
+        },
+        "wait_for_ci": True,
+    }
+    material = readiness_material_state(
+        repository=repository,
+        item=stable,
+        review_threads=threads,
+        wait_for_ci=True,
+    )
+    exact_head = f"1@{stable['head_oid']}"
+    observed_record = {
+        "schema_version": MERGE_READINESS_OBSERVATION_SCHEMA_VERSION,
+        "material_fingerprint": readiness_material_fingerprint(material),
+        "material_state": material,
+        "ready": True,
+    }
+    observations = {observation_key(repository, exact_head): observed_record}
+
+    # 1. Baseline stable state -> observed_unchanged
+    stable_exec = materialize_review_execution(
+        stable,
+        fresh_audit_exact_heads=set(),
+        readiness_observations=observations,
+        repository=repository,
+        review_threads=threads,
+    )
+    assert stable_exec["review_action_kind"] is None
+    assert stable_exec["merge_readiness_observation"]["observation_state"] == "observed_unchanged"
+    baseline_queue = build_pull_request_review_queue_observation(
+        repository=repository,
+        pull_requests=[stable | stable_exec],
+        result_completeness={"complete": True},
+    )
+
+    # 2. Transient UNKNOWN on merge_state, mergeability, or both -> deferred & queue stays quiet
+    for patch, expected_fields in [
+        ({"merge_state": "UNKNOWN"}, ["merge_state"]),
+        ({"mergeability": "UNKNOWN"}, ["mergeability"]),
+        ({"merge_state": "UNKNOWN", "mergeability": "UNKNOWN"}, ["merge_state", "mergeability"]),
+    ]:
+        transient = deepcopy(stable) | patch
+        transient_exec = materialize_review_execution(
+            transient,
+            fresh_audit_exact_heads=set(),
+            readiness_observations=observations,
+            repository=repository,
+            review_threads=threads,
+        )
+        assert transient_exec["review_action_kind"] is None
+        obs = transient_exec["merge_readiness_observation"]
+        assert obs["observation_state"] == "transient_unknown_deferred"
+        assert obs["transient_unknown_fields"] == expected_fields
+        assert obs["merge_readiness_confirmed"] is False
+        assert "--check-merge-readiness" in transient_exec["review_goal"]
+        queue_obs = build_pull_request_review_queue_observation(
+            repository=repository,
+            pull_requests=[transient | transient_exec],
+            result_completeness={"complete": True},
+            previous_observation=baseline_queue,
+        )
+        assert queue_obs["observation_state"] == "observed_unchanged"
+        assert queue_obs["candidate"] is None
+        assert queue_obs["items"][0]["review_action_kind"] is None
+
+    # 3. Recovery back to known state -> observed_unchanged again
+    recovered = materialize_review_execution(
+        stable,
+        fresh_audit_exact_heads=set(),
+        readiness_observations=observations,
+        repository=repository,
+        review_threads=threads,
+    )
+    assert recovered["review_action_kind"] is None
+    assert recovered["merge_readiness_observation"]["observation_state"] == "observed_unchanged"
+
+    # 4. Real transitions alongside UNKNOWN MUST NOT defer
+    real_changes = [
+        (deepcopy(stable) | {"merge_state": "UNKNOWN", "mergeability": "CONFLICTING"}, threads),
+        (deepcopy(stable) | {"merge_state": "DIRTY", "mergeability": "UNKNOWN"}, threads),
+        (deepcopy(stable) | {"merge_state": "UNKNOWN", "base_oid": "b" * 40}, threads),
+        (deepcopy(stable) | {"merge_state": "UNKNOWN"}, dict(threads, unresolved_count=1)),
+        (
+            deepcopy(stable) | {
+                "merge_state": "UNKNOWN",
+                "checks": {
+                    "total": 1,
+                    "counts": {"success": 0, "failure": 1, "pending": 0, "unknown": 0},
+                    "failures": ["ci"],
+                    "pending": [],
+                },
+            },
+            threads,
+        ),
+    ]
+    for mutated, mutated_threads in real_changes:
+        mat = readiness_material_state(
+            repository=repository,
+            item=mutated,
+            review_threads=mutated_threads,
+            wait_for_ci=True,
+        )
+        assert transient_unknown_merge_fields(observed_record, mat) == ()
+        res = materialize_review_execution(
+            mutated,
+            fresh_audit_exact_heads=set(),
+            readiness_observations=observations,
+            repository=repository,
+            review_threads=mutated_threads,
+        )
+        assert res["review_action_kind"] == "qualify_pull_request_merge_readiness"
+        assert res["merge_readiness_observation"]["observation_state"] == "material_transition"
+
+    # 5. Missing material_state in observation or unobserved PR MUST NOT defer
+    legacy_obs = {
+        observation_key(repository, exact_head): {
+            "schema_version": MERGE_READINESS_OBSERVATION_SCHEMA_VERSION,
+            "material_fingerprint": observed_record["material_fingerprint"],
+        }
+    }
+    legacy_res = materialize_review_execution(
+        deepcopy(stable) | {"merge_state": "UNKNOWN", "mergeability": "UNKNOWN"},
+        fresh_audit_exact_heads=set(),
+        readiness_observations=legacy_obs,
+        repository=repository,
+        review_threads=threads,
+    )
+    assert legacy_res["review_action_kind"] == "qualify_pull_request_merge_readiness"
+    assert legacy_res["merge_readiness_observation"]["observation_state"] == "material_transition"
+
+    unobserved_res = materialize_review_execution(
+        deepcopy(stable) | {"merge_state": "UNKNOWN", "mergeability": "UNKNOWN"},
+        fresh_audit_exact_heads=set(),
+        readiness_observations={},
+        repository=repository,
+        review_threads=threads,
+    )
+    assert unobserved_res["review_action_kind"] == "qualify_pull_request_merge_readiness"

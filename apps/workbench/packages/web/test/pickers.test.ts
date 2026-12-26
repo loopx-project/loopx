@@ -296,6 +296,18 @@ test('an agent that flags its default model (pi) gets the same treatment as one 
   assert.equal(rows[0].hint, '当前是 GLM-5.3');
 });
 
+test('a model that carries a full name shows it under its label, on the default row too', () => {
+  // Two gateway models can share one display name; the ID is what tells them apart.
+  const models = [
+    { id: 'relay/GLM-5.4', label: 'GLM-5.4', fullName: 'relay/GLM-5.4' },
+    { id: 'zcode/GLM-5.4', label: 'GLM-5.4', fullName: 'zcode/GLM-5.4', isDefault: true },
+    { id: 'zai/glm', label: 'GLM', description: 'zai' },
+  ];
+  const rows = modelRows(models);
+  assert.deepEqual(rows.map((r) => r.hint), ['当前是 GLM-5.4 · zcode/GLM-5.4', 'relay/GLM-5.4', 'zcode/GLM-5.4', 'zai']);
+  assert.equal(rows[0].label, '默认', 'the row still names the choice, not the model');
+});
+
 test('imagesBlocked says why pictures cannot be sent, and nothing when they can or it is unknown', () => {
   const models = [
     { id: 'a', label: 'Vision', images: true },
@@ -462,7 +474,9 @@ test('UsageMeter expands to show window percentage, 3-column request breakdown, 
         onCompact: async () => { compacted += 1; },
       }));
     });
-    const trigger = renderer.root.findByProps({ className: 'usage' });
+    const trigger = renderer.root.findAll((node) => node.type === 'button'
+      && typeof node.props.className === 'string'
+      && node.props.className.split(/\s+/).includes('usage-trigger'))[0]!;
     assert.match(trigger.props['aria-label'], /46%/);
     await act(async () => { trigger.props.onClick(); });
     const percentEl = renderer.root.findByProps({ className: 'context-percent' });
@@ -480,6 +494,132 @@ test('UsageMeter expands to show window percentage, 3-column request breakdown, 
     const compactBtn = renderer.root.findByProps({ className: 'usage-act context-compact' });
     await act(async () => { await compactBtn.props.onClick(); });
     assert.equal(compacted, 1, 'clicking compact triggers onCompact');
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    setLocale('zh');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (prevResizeObserver) Object.defineProperty(globalThis, 'ResizeObserver', prevResizeObserver); else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+    if (prevMatchMedia) Object.defineProperty(globalThis, 'matchMedia', prevMatchMedia); else Reflect.deleteProperty(globalThis, 'matchMedia');
+  }
+});
+
+test('ModelPicker only shows a filter input for more than 10 models, filters case-insensitively, and resets on back or selection', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevResizeObserver = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  const prevMatchMedia = Object.getOwnPropertyDescriptor(globalThis, 'matchMedia');
+  const { createElement } = await import('react');
+  const { default: TestRenderer, act } = await import('react-test-renderer');
+  const { ModelPicker } = await import('../src/components/Pickers.js');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      body: { nodeType: 1, children: [], createNodeMock: () => null },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    configurable: true,
+    value: class { observe() {} disconnect() {} },
+  });
+  Object.defineProperty(globalThis, 'matchMedia', {
+    configurable: true,
+    value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  });
+  try {
+    setLocale('en');
+    const makeModels = (count: number) => Array.from({ length: count }, (_, idx) => ({
+      id: idx === 10 ? 'vendor/alpha-eleven' : `model-${idx + 1}`,
+      label: idx === 10 ? 'Omega Eleven' : `Model ${idx + 1}`,
+      efforts: ['low', 'high'],
+    }));
+    const picked: Array<string | null> = [];
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    const mount = async (count: number) => {
+      await act(async () => {
+        renderer = TestRenderer.create(createElement(ModelPicker, {
+          models: makeModels(count),
+          model: 'model-1',
+          efforts: ['low', 'high'],
+          effort: 'high',
+          onModel: (value) => picked.push(value),
+          onEffort() {},
+        }));
+      });
+    };
+    const openModelList = async () => {
+      const trigger = renderer.root.findAll((n) => n.type === 'button' && String(n.props.className).includes('model-control-trigger'))[0]!;
+      await act(async () => { trigger.props.onClick(); });
+      const switchBtn = renderer.root.findAllByProps({ className: 'effort-model' })[0];
+      if (switchBtn) await act(async () => { switchBtn.props.onClick(); });
+    };
+
+    // 10 models: no filter input.
+    await mount(10);
+    await openModelList();
+    assert.equal(renderer.root.findAllByProps({ className: 'pop-search' }).length, 0);
+    await act(async () => { renderer.unmount(); });
+
+    // 11 models: filter input shown, filters by id/label, handles empty state, resets on back/selection.
+    await mount(11);
+    await openModelList();
+    const searchInput = () => renderer.root.findByProps({ 'aria-label': t('personal.searchModels') });
+    const rows = () => renderer.root.findAllByProps({ role: 'menuitemradio' });
+    assert.equal(rows().length, 12, 'default row plus 11 models');
+
+    await act(async () => { searchInput().props.onChange({ target: { value: '  ALPHA-ELEVEN  ' } }); });
+    assert.equal(rows().length, 1, 'case-insensitive trimmed id match');
+
+    await act(async () => { searchInput().props.onChange({ target: { value: 'omega' } }); });
+    assert.equal(rows().length, 1, 'case-insensitive label match');
+
+    await act(async () => { searchInput().props.onChange({ target: { value: 'no-such-model' } }); });
+    assert.equal(rows().length, 0);
+    assert.ok(renderer.root.findAll((n) => n.children.includes(t('common.noMatch'))).length > 0);
+
+    // If the catalog shrinks to <= 10 while a query is active, the hidden input must not keep filtering rows.
+    await act(async () => {
+      renderer.update(createElement(ModelPicker, {
+        models: makeModels(10),
+        model: 'model-1',
+        efforts: ['low', 'high'],
+        effort: 'high',
+        onModel: (value) => picked.push(value),
+        onEffort() {},
+      }));
+    });
+    assert.equal(renderer.root.findAllByProps({ className: 'pop-search' }).length, 0);
+    assert.equal(rows().length, 11, 'default row plus all 10 models remain visible');
+
+    // Restore 11 models and verify query resets on back/selection.
+    await act(async () => {
+      renderer.update(createElement(ModelPicker, {
+        models: makeModels(11),
+        model: 'model-1',
+        efforts: ['low', 'high'],
+        effort: 'high',
+        onModel: (value) => picked.push(value),
+        onEffort() {},
+      }));
+    });
+
+    await act(async () => { renderer.root.findByProps({ 'aria-label': t('pickers.backToEffort') }).props.onClick(); });
+    await act(async () => { renderer.root.findByProps({ className: 'effort-model' }).props.onClick(); });
+    assert.equal(searchInput().props.value, '', 'query resets after going back');
+    assert.equal(rows().length, 12);
+
+    await act(async () => { searchInput().props.onChange({ target: { value: 'alpha-eleven' } }); });
+    await act(async () => { rows()[0]!.props.onClick(); });
+    assert.deepEqual(picked, ['vendor/alpha-eleven']);
+    await act(async () => { renderer.root.findByProps({ className: 'effort-model' }).props.onClick(); });
+    assert.equal(searchInput().props.value, '', 'query resets after selecting a model');
     await act(async () => { renderer.unmount(); });
   } finally {
     setLocale('zh');

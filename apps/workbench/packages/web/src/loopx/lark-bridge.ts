@@ -9,7 +9,7 @@
  *
  * Every mutation confirms the outcome via Core readback and never retries a failed write automatically.
  */
-import { localeTag } from '../i18n';
+import { localeTag, t } from '../i18n';
 import { loopxApiPath } from './host-url';
 
 export type LarkListenerStatus =
@@ -97,6 +97,14 @@ export function isStewardMonitorCadence(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 30 && value <= 10080;
 }
 
+export interface LarkStewardVoiceHealth {
+  enabled: boolean;
+  provider: string | null;
+  profileMatched: boolean;
+  credentialConfigured: boolean;
+  ready: boolean;
+}
+
 export interface LarkManagedStewardHealth {
   available: boolean;
   prepared: boolean;
@@ -145,6 +153,9 @@ export interface LarkBridgeConnection {
   projectTitle: string;
   contextAvailable: boolean;
   executorEndpointId: string;
+  executorModel?: string | null;
+  executorEffort?: string | null;
+  editableProject?: boolean;
   grant: string;
   audience: string;
   groupCount: number;
@@ -155,6 +166,7 @@ export interface LarkBridgeConnection {
   recoveryCount: number;
   ownerAttentionEnabled: boolean | null;
   ownerAttention: LarkOwnerAttentionHealth | null;
+  stewardVoice?: LarkStewardVoiceHealth | null;
   managedSteward: LarkManagedStewardHealth | null;
 }
 
@@ -533,6 +545,32 @@ function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
   };
 }
 
+function parseStewardVoice(value: unknown): LarkStewardVoiceHealth | null {
+  if (!isRec(value)) return null;
+  const enabled = value.enabled === true;
+  const credentialConfigured = value.credential_configured === true;
+  return {
+    enabled,
+    provider: str(value.provider),
+    profileMatched: value.profile_matched === true,
+    credentialConfigured,
+    ready: typeof value.ready === 'boolean' ? value.ready : (enabled && credentialConfigured),
+  };
+}
+
+function privateDiagnostics(r: Record<string, unknown>) {
+  const ownerAttention = parseOwnerAttention(r.owner_attention);
+  return {
+    listenerStatus: normalizeListenerStatus(r.listener_status),
+    pendingCount: int(r.pending_count),
+    recoveryCount: int(r.recovery_count),
+    ownerAttentionEnabled: ownerAttention?.available ? ownerAttention.enabled : null,
+    ownerAttention,
+    stewardVoice: parseStewardVoice(r.steward_voice),
+    managedSteward: parseManagedSteward(r.managed_steward),
+  };
+}
+
 export function parsePrivateConnections(payload: unknown): {
   revision: number;
   appStewardBindingId: string | null;
@@ -556,6 +594,9 @@ export function parsePrivateConnections(payload: unknown): {
   }
   const revision = p.revision;
   const appStewardBindingId = str(p.app_steward_binding_id);
+  if (p.app_steward_binding_id != null && !appStewardBindingId) {
+    throw new LarkBridgeError(502, 'bridge_invalid_readback', 'Core returned an invalid App steward selection.');
+  }
   const rawList = p.connections;
   const connections: LarkBridgeConnection[] = rawList.flatMap((entry) => {
     const r = rec(entry);
@@ -563,7 +604,6 @@ export function parsePrivateConnections(payload: unknown): {
     const appRef = str(r.app_ref);
     const projectRef = str(r.project_ref);
     if (!bindingId || !appRef || !projectRef) return [];
-    const ownerAttention = parseOwnerAttention(r.owner_attention);
     return [{
       bindingId,
       appRef,
@@ -572,17 +612,17 @@ export function parsePrivateConnections(payload: unknown): {
       projectTitle: str(r.project_title) ?? projectRef,
       contextAvailable: r.context_available !== false,
       executorEndpointId: str(r.executor_endpoint_id) ?? 'unknown',
+      executorModel: str(r.executor_model),
+      executorEffort: str(r.executor_reasoning_effort),
+      editableProject: r.context_kind === 'project' && r.audience === 'owner' && r.context_available === true
+        && (r.grant === 'workspace_write' || r.grant === 'workspace_read')
+        && Array.isArray(r.agent_targets) && !r.agent_targets.length,
       grant: str(r.grant) ?? 'workspace_read',
       audience: str(r.audience) ?? 'owner',
       groupCount: int(r.group_count),
       goalCount: int(r.goal_count),
       goalScope: str(r.goal_scope),
-      listenerStatus: normalizeListenerStatus(r.listener_status),
-      pendingCount: int(r.pending_count),
-      recoveryCount: int(r.recovery_count),
-      ownerAttentionEnabled: ownerAttention?.available ? ownerAttention.enabled : null,
-      ownerAttention,
-      managedSteward: parseManagedSteward(r.managed_steward),
+      ...privateDiagnostics(r),
     }];
   });
   const rawRecoveries = Array.isArray(p.stop_recoveries) ? p.stop_recoveries : [];
@@ -769,10 +809,11 @@ export async function configureLarkStewardPresets(
 export async function fetchLarkBridgeSnapshot(
   token: string | undefined,
   signal?: AbortSignal,
+  hostId?: string | null,
 ): Promise<LarkBridgeSnapshot> {
   const [privResult, goalResult] = await Promise.allSettled([
-    callBridge<unknown>(token, PRIVATE_CONVERSATIONS_PATH, { signal }),
-    callBridge<unknown>(token, GOAL_CONNECTIONS_PATH, { signal }),
+    callBridge<unknown>(token, PRIVATE_CONVERSATIONS_PATH, { signal }, hostId),
+    callBridge<unknown>(token, GOAL_CONNECTIONS_PATH, { signal }, hostId),
   ]);
 
   if (privResult.status === 'rejected') {
@@ -875,17 +916,52 @@ export async function fetchLarkBridgeOptions(
   };
 }
 
+export async function readBridgeSettings(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
+  const raw = await callBridge(token, PRIVATE_CONVERSATIONS_PATH + '?view=settings', { signal }, hostId);
+  return parsePrivateConnections(raw);
+}
+
+/** A diagnostics row carries no settings. Join only a complete matching binding revision. */
+export async function readBridgeDiagnostics(token: string | undefined, settings: ReturnType<typeof parsePrivateConnections>,
+  signal?: AbortSignal, hostId?: string | null) {
+  const raw = rec(await callBridge(token, PRIVATE_CONVERSATIONS_PATH + '?view=diagnostics&revision=' + settings.revision,
+    { signal }, hostId));
+  const invalid = () => new LarkBridgeError(409, 'bridge_invalid_readback', 'Refresh to verify the current bindings.');
+  if (raw.revision !== settings.revision || !Array.isArray(raw.connections)
+      || raw.connections.length !== settings.connections.length) throw invalid();
+  const rows = new Map(raw.connections.map(item => {
+    const row = rec(item);
+    return [str(row.binding_id), row] as const;
+  }));
+  const connections = settings.connections.map(connection => {
+    const row = rows.get(connection.bindingId);
+    if (!row) throw invalid();
+    return { ...connection, ...privateDiagnostics(row) };
+  });
+  return { ...settings, connections, stopRecoveries: parsePrivateConnections(raw).stopRecoveries };
+}
+
 export interface ConnectLarkBridgeInput {
   appRef: string;
   projectRef: string;
   executorEndpointId: string;
   projectGrant: 'workspace_read' | 'workspace_write';
+  change?: { bindingId: string; revision: number; model: string; effort: string; hostId: string | null };
 }
 
 export async function connectLarkBridge(
   token: string | undefined,
   input: ConnectLarkBridgeInput,
 ): Promise<LarkBridgeSnapshot> {
+  const change = input.change;
+  if (change) {
+    const current = await readBridgeSettings(token, undefined, change.hostId);
+    const row = current.connections.find(item => item.bindingId === change.bindingId);
+    if (current.revision !== change.revision || !row?.editableProject || row.appRef !== input.appRef
+        || row.projectRef !== input.projectRef || row.grant !== input.projectGrant) {
+      throw new Error(t('loopx.bridge.modelStale'));
+    }
+  }
   try {
     await callBridge(token, `${PRIVATE_CONVERSATIONS_PATH}?response=minimal`, {
       method: 'POST',
@@ -895,17 +971,25 @@ export async function connectLarkBridge(
         executor_endpoint_id: input.executorEndpointId,
         context_kind: 'project',
         project_grant: input.projectGrant,
+        ...(change && {
+          binding_id: change.bindingId, revision: change.revision,
+          executor_model: change.model, executor_reasoning_effort: change.effort,
+        }),
       }),
-    });
+    }, change?.hostId);
   } catch (err) {
     const status = err instanceof LarkBridgeError ? err.status : 502;
     const code = err instanceof LarkBridgeError ? err.code : 'bridge_connect_failed';
-    const message = err instanceof Error ? err.message : String(err);
+    const message = change && status === 409 && code === 'conversation_binding_conflict'
+      ? t('loopx.bridge.modelStale')
+      : err instanceof Error ? err.message : String(err);
     throw new LarkBridgeError(status, code, message, status >= 500);
   }
   let after: LarkBridgeSnapshot;
   try {
-    after = await fetchLarkBridgeSnapshot(token);
+    after = change
+      ? { ...await readBridgeSettings(token, undefined, change.hostId), goalConnections: [], goalConnectionsError: null }
+      : await fetchLarkBridgeSnapshot(token);
   } catch (err) {
     const status = err instanceof LarkBridgeError ? err.status : 502;
     const code = err instanceof LarkBridgeError ? err.code : 'bridge_readback_failed';
@@ -919,7 +1003,8 @@ export async function connectLarkBridge(
       row.executorEndpointId === input.executorEndpointId &&
       row.contextKind === 'project' &&
       row.audience === 'owner' &&
-      row.grant === input.projectGrant,
+      row.grant === input.projectGrant &&
+      (!change || (row.executorModel === change.model && row.executorEffort === change.effort)),
   );
   if (!confirmed) {
     throw new LarkBridgeError(
@@ -1317,17 +1402,19 @@ export async function applyStewardReport(
   };
 }
 
-/**
- * Resolve the active App Steward's bound monitoring Goal ID from a Lark bridge snapshot.
- * Shared by both StewardStatusDock (via App.tsx) and StewardOverview so both surfaces always
- * target the exact same bound Steward Goal when multiple active steward-agent-* Goals exist.
- */
-export function resolveBoundStewardGoalId(snap: LarkBridgeSnapshot | null): string | null {
+// An explicit choice never falls through to another connection, even while
+// its original source is offline or absent from the diagnostics snapshot.
+export function resolveAppSteward(snap: LarkBridgeSnapshot): LarkBridgeConnection | null {
+  const matches = snap.connections.filter(c => c.contextKind === 'steward' && c.audience === 'owner'
+    && (snap.appStewardBindingId === null || c.bindingId === snap.appStewardBindingId));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** Only a verified unbound installation without a private steward may use local Goal discovery. */
+export function resolveBoundStewardGoalId(snap: LarkBridgeSnapshot | null): string | null | undefined {
   if (!snap) return null;
-  const stewardConn =
-    snap.connections.find((c) => c.bindingId === snap.appStewardBindingId) ??
-    snap.connections.find((c) => c.contextKind === 'steward') ??
-    null;
-  const goalId = stewardConn?.managedSteward?.goalId;
-  return typeof goalId === 'string' && goalId.trim() ? goalId.trim() : null;
+  if (snap.appStewardBindingId === null && !snap.connections.some(c => c.contextKind === 'steward')) return undefined;
+  const connection = resolveAppSteward(snap);
+  if (!connection?.contextAvailable || !connection.managedSteward?.goalActive) return null;
+  return connection.managedSteward.goalId?.trim() || null;
 }

@@ -160,7 +160,7 @@ def _execution(
     material = result_kind in {
         LoopXTurnResultKind.VALIDATED_COMPLETION,
         LoopXTurnResultKind.VALIDATED_PROGRESS,
-    }
+    } or (result_kind is LoopXTurnResultKind.REPLAN_REQUIRED and validation["status"] == "committed")
     effect_id = str(validation.get("settlement_effect_id") or "")
     execution: dict[str, Any] = {
         "ok": validation["ok"],
@@ -901,8 +901,11 @@ def test_material_progress_requires_committed_status() -> None:
         )
 
 
-def test_phase_only_committed_mapping_cannot_prove_material_effect() -> None:
-    execution = _execution(result_kind=LoopXTurnResultKind.VALIDATED_PROGRESS)
+@pytest.mark.parametrize("kind", [
+    LoopXTurnResultKind.VALIDATED_PROGRESS, LoopXTurnResultKind.REPLAN_REQUIRED,
+])
+def test_phase_only_committed_mapping_cannot_prove_material_effect(kind: LoopXTurnResultKind) -> None:
+    execution = _execution(result_kind=kind)
     execution.pop("settlement_result")
     with pytest.raises(ValueError, match="settlement"):
         ValidatedTurnReceipt.from_execution(execution)

@@ -174,6 +174,10 @@ def render_state_refresh_markdown(payload: Mapping[str, object]) -> str:
     ]
     lines.extend(delivery_lines)
     lines.extend(render_settlement_progress_markdown(payload_dict))
+    retirement = _mapping_value(payload_dict, "causal_wait_lease_retirement")
+    if retirement:
+        result = "released" if retirement.get("released") is True else retirement.get("reason_code")
+        lines.append(f"- causal wait workspace lease: `{result}`")
     handoff = _mapping_value(payload_dict, "scheduler_handoff")
     if handoff.get("read_only") is True and handoff.get("command"):
         lines.extend(["", "## Scheduler Handoff", str(handoff["instruction"]), "",

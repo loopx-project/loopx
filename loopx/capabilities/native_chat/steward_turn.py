@@ -8,20 +8,20 @@ read-only native control client. Chat retains its own execution fence.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeAdapter
-    from ...chat_store import ChatSessionStore
+    from ...chat.runtime import ChatRuntimeAdapter
+    from ...chat.store import ChatSessionStore
 
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
+from .turn_release import guard_submission, session_owner
 from .report_failure_proof import (
     build_report_quota_request,
     build_report_timeout_request,
-    is_report_failure_contradicted,
     observe_report_failure,
     verify_report_window_failure,
 )
@@ -46,7 +46,6 @@ from .steward_turn_common import (
     _REPORT_VALIDATOR_PREFIX as _REPORT_VALIDATOR_PREFIX,
     _USER_ACTION_DEDUPE_KEY as _USER_ACTION_DEDUPE_KEY,
     _WORKER_EXITED_ERROR as _WORKER_EXITED_ERROR,
-    append_bounded_ellipsis,
     as_dict,
     as_dict_list,
     as_mapping,
@@ -60,14 +59,13 @@ from .steward_turn_common import (
     report_turn as report_turn,
     steward_monitor_for,
     same_report_validator_command as _same_report_validator_command,
-    split_bounded_evidence_items,
-    split_evidence_text_chunks,
 )
 
 from .steward_turn_context import (
     apply_steward_user_actions,
     governance_replan_context,
     normalize_steward_actions,
+    resolve_steward_validation_context,
     steward_followup_context,
 )
 from .steward_turn_execution import execute_steward_turn
@@ -88,16 +86,13 @@ from .steward_turn_recovery import (
     stopped_report_candidate_recovery,
 )
 
-_append_bounded_ellipsis = append_bounded_ellipsis
-_split_bounded_evidence_items = split_bounded_evidence_items
-_split_evidence_text_chunks = split_evidence_text_chunks
-
 
 class StewardTurnHost:
     """Host bridge preserving original-Session identity across admission, recovery, and execution."""
 
     def __init__(self, controller: StewardControllerProtocol) -> None:
         self.controller: StewardControllerProtocol = controller
+        self.handoff_allowed: Callable[[], bool] | None = None
         self.store: StewardStoreProtocol = controller.store
         self.bindings: StewardBindingsProtocol | None = controller.project_contexts.conversation_bindings
         self.managed: StewardManagedProtocol = cast(StewardManagedProtocol, StewardManagedMode(controller, self.bindings))
@@ -369,13 +364,6 @@ class StewardTurnHost:
             )
         )
 
-    def report_failure_contradicted(self, original: Mapping[str, object], window: dict[str, object]) -> bool:
-        """Return True when a prior live observation contradicted this Turn's failure proof."""
-        from .steward_commands import native_goal_source
-
-        _, root = native_goal_source(self.controller, str(window["goal_id"]))
-        return bool(is_report_failure_contradicted(root, original, window))
-
     def report_quota_request(
         self, original: Mapping[str, object], *, report_window: dict[str, object] | None = None
     ) -> dict[str, object] | None:
@@ -466,30 +454,20 @@ class StewardTurnHost:
         )
 
     def _task_lease_proof(
-        self, request: Mapping[str, object], lease: Mapping[str, object] | None
+        self,
+        request: Mapping[str, object],
+        lease: Mapping[str, object] | None,
+        *,
+        allow_settled_self_release: bool = False,
     ) -> dict[str, object]:
-        from .steward_commands import native_command
+        from ...managed_runtime.task_lease import task_lease_proof
 
-        actor = as_mapping(request["actor"])
-        observed = as_optional_dict(
-            as_mapping(
-                native_command(
-                    self.controller,
-                    ["task-lease", "inspect", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"])],
-                )
-            ).get("lease")
+        return task_lease_proof(
+            self.controller,
+            request,
+            lease,
+            allow_settled_self_release=allow_settled_self_release,
         )
-        if (
-            not lease
-            or not observed
-            or observed.get("status") != "active"
-            or any(observed.get(key) != lease.get(key) for key in ("owner", "idempotency_key", "lease_epoch", "version"))
-        ):
-            raise ValueError("the original task execution lease changed")
-        return {
-            "task_lease_idempotency_key": observed["idempotency_key"],
-            "task_lease_expected_version": observed["version"],
-        }
 
     @contextmanager
     def _task_execution_lease(
@@ -500,54 +478,23 @@ class StewardTurnHost:
         recovery: bool = False,
         admission_retry: bool = False,
         claim_args: list[str] | None = None,
+        recovery_binding: tuple[Mapping[str, object], str] | None = None,
         retain_for_retry: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, object]]:
         """Both generation and cached validation use the original Todo owner."""
-        from .steward_commands import acquire_steward_task_lease, native_command
+        from ...managed_runtime.task_lease import task_execution_lease
 
-        actor = as_mapping(request["actor"])
-        goal_id = str(actor["goal_id"])
-        lease = as_dict(
-            acquire_steward_task_lease(
-                self.controller,
-                request,
-                turn_id,
-                recovery=recovery,
-                admission_retry=admission_retry,
-                claim_args=claim_args,
-            )
-        )
-        try:
+        with task_execution_lease(
+            self.controller,
+            request,
+            turn_id,
+            recovery=recovery,
+            admission_retry=admission_retry,
+            claim_args=claim_args,
+            recovery_binding=recovery_binding,
+            retain_for_retry=retain_for_retry,
+        ) as lease:
             yield lease
-        finally:
-            if retain_for_retry is None or not retain_for_retry():
-                try:
-                    retained = as_optional_dict(
-                        as_mapping(
-                            native_command(
-                                self.controller,
-                                ["task-lease", "inspect", "--goal-id", goal_id, "--todo-id", str(request["todo_id"])],
-                            )
-                        ).get("lease")
-                    )
-                    if retained and retained.get("status") == "active":
-                        proof = self._task_lease_proof(request, lease)
-                        native_command(
-                            self.controller,
-                            [
-                                "task-lease", "release", "--goal-id", goal_id, "--todo-id", str(request["todo_id"]),
-                                "--owner", str(actor["agent_id"]),
-                                "--idempotency-key", str(proof["task_lease_idempotency_key"]),
-                                "--expected-version", str(proof["task_lease_expected_version"]),
-                            ],
-                        )
-                except (OSError, ValueError, RuntimeError):
-                    self.store.append_event(
-                        str(actor["session_id"]),
-                        turn_id,
-                        kind="native_loopx.task_lease_release_unconfirmed",
-                        payload={"todo_id": request["todo_id"], "lease_epoch": lease["lease_epoch"]},
-                    )
 
     def _frozen_report_contract_recovery(
         self,
@@ -779,6 +726,7 @@ class StewardTurnHost:
             "selection_recovery": selection_recovery,
         }
 
+    @guard_submission
     def submit(
         self,
         binding_id: str,
@@ -836,7 +784,8 @@ class StewardTurnHost:
             )
         if self.bindings is None:
             raise ValueError("the original steward binding is unavailable")
-        with controller.lock, exclusive_file_lock(self.bindings.path, operation="admit_native_steward_turn"):
+        with ExitStack() as admission, controller.lock, exclusive_file_lock(
+                self.bindings.path, operation="admit_native_steward_turn"):
             current = self._prepare_submission(
                 self._submission_binding(binding_id),
                 turn_instance_id=turn_instance_id,
@@ -864,6 +813,7 @@ class StewardTurnHost:
                     monitor_deadline=monitor_deadline,
                     monitor_lease_version=retained["version"] if retained else 0,
                 )
+            admission.enter_context(session_owner(controller, str((carrier or session)["session_id"])))
             admitted = self._admit(
                 request,
                 observed=observed,
@@ -943,11 +893,12 @@ class StewardTurnHost:
     ) -> dict[str, object]:
         return governance_replan_context(self, actor, authority)
 
-    @staticmethod
     def _normalize_steward_actions(
-        candidate: Mapping[str, object], context: Mapping[str, object]
+        self, candidate: Mapping[str, object], context: Mapping[str, object]
     ) -> dict[str, object]:
-        return normalize_steward_actions(candidate, context)
+        override = getattr(self, "_validation_context", None)
+        effective = override if isinstance(override, Mapping) and not isinstance(as_mapping(context.get("context_delegation")).get("targets"), list) else context
+        return normalize_steward_actions(candidate, effective)
 
     def _apply_steward_user_actions(
         self, actor: Mapping[str, object], actions: Sequence[Mapping[str, str]], turn_instance_id: str
@@ -964,17 +915,24 @@ class StewardTurnHost:
         context: dict[str, object],
     ) -> dict[str, object]:
         """Run in the original Chat worker, through all native settlement owners."""
-        return execute_steward_turn(
-            self,
-            session_id=session_id,
-            turn_id=turn_id,
-            adapter=adapter,
-            event_sink=event_sink,
-            context=context,
-            normalize_advancement=_normalize_steward_advancement_kernel_candidate,
-            normalize_report=_normalize_report_kernel_candidate,
-            is_replan_deferral=_is_zero_effect_replan_selection_deferral,
+        self.handoff_allowed = None
+        self._validation_context: dict[str, object] | None = resolve_steward_validation_context(
+            self, session_id=session_id, turn_id=turn_id, adapter=adapter, context=context,
         )
+        try:
+            return execute_steward_turn(
+                self,
+                session_id=session_id,
+                turn_id=turn_id,
+                adapter=adapter,
+                event_sink=event_sink,
+                context=context,
+                normalize_advancement=_normalize_steward_advancement_kernel_candidate,
+                normalize_report=_normalize_report_kernel_candidate,
+                is_replan_deferral=_is_zero_effect_replan_selection_deferral,
+            )
+        finally:
+            self._validation_context = None
 
 
 _DEFAULT_REPORT_FAILURE_OBSERVATION = StewardTurnHost.report_failure_observation

@@ -1,10 +1,21 @@
 /** Frozen administrative archival record for a side-effect-free historical Turn. */
+import {DEFAULT_TASK_LEASE_TTL_SECONDS} from "../work_items/task_lease_record.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 
 export const SIDE_EFFECT_FREE_TURN_ARCHIVAL_SCHEMA = "quota_side_effect_free_turn_archival_v0";
 export const SIDE_EFFECT_FREE_TURN_ARCHIVAL_TRIGGERS = ["auto_stale_turn", "explicit_archive"] as const;
 export type SideEffectFreeTurnArchivalTrigger = (typeof SIDE_EFFECT_FREE_TURN_ARCHIVAL_TRIGGERS)[number];
+
+export const STALE_UNSETTLED_TURN_AUTO_ARCHIVE_SECONDS = DEFAULT_TASK_LEASE_TTL_SECONDS + 3600;
+
+/** A preflight observation never replaces the commit-time check under lock. */
+export function autoArchiveCooldownElapsed(recordedAt: unknown, observedMicros: bigint | null): boolean {
+  if (typeof recordedAt !== "string" || observedMicros === null) return false;
+  const recordedMicros = parseTodoTimestampMicros(recordedAt, true);
+  return recordedMicros !== null &&
+    observedMicros - recordedMicros >= BigInt(STALE_UNSETTLED_TURN_AUTO_ARCHIVE_SECONDS) * 1_000_000n;
+}
 
 /** Historical readback validates the frozen record shape without reading current leases. */
 export function isSideEffectFreeTurnArchival(

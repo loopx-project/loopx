@@ -30,6 +30,8 @@ from .paths import configured_runtime_route, default_runtime_route, global_regis
 from .python_install_owner import (
     PythonInstallOwner,
     SPLIT_UPDATE_GUIDANCE,
+    active_core_distribution,
+    core_distribution_version,
     core_upgrade_requires_matched_release,
     distribution_record_path,
     installed_loopx_distribution,
@@ -41,11 +43,9 @@ from .capabilities.project_skill_delivery import discover_project_scoped_skill_i
 from .registry_writability import probe_registry_write_path
 from .release_manifest import load_release_manifest, release_runtime_identity, release_version_tag
 from .skill_install_readback import (
-    ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
     PACKAGED_HOST_SKILL_IDS,
-    configured_host_skills_dir,
+    REQUIRED_HOST_SKILL_IDS,
     inspect_skill_install_readback,
-    skill_install_doctor_checks,
 )
 
 
@@ -599,15 +599,8 @@ def _oar_runtime_from_effect_readiness(
     typescript_control_plane: Mapping[str, object],
 ) -> dict[str, object]:
     """Derive OAR runtime readiness from the single Node observation made for Effect."""
-    from .control_plane.runtime.node_probe import (
-        MINIMUM_NODE_VERSION_TEXT,
-        _parse_node_version,
-        is_supported_node_version,
-    )
-    from .hosts.oar_client import (
-        legacy_execution_engine_env_error,
-        oar_package_manifest_path,
-    )
+    from .control_plane.runtime.node_probe import _parse_node_version, is_supported_node_version
+    from .hosts.oar_client import oar_runtime_readiness
 
     has_detected_key = "detected_node_version" in typescript_control_plane
     raw_detected = typescript_control_plane.get("detected_node_version")
@@ -638,34 +631,9 @@ def _oar_runtime_from_effect_readiness(
         node_status = "probe_failed" if raw_status else "missing"
         node_ready = False
 
-    pkg_path = oar_package_manifest_path()
-    oar_version: str | None = None
-    if pkg_path.is_file():
-        try:
-            oar_version = (
-                str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "")
-                or None
-            )
-        except (OSError, json.JSONDecodeError):
-            oar_version = None
-
-    legacy_error = legacy_execution_engine_env_error()
-    result: dict[str, object] = {
-        "schema_version": "loopx_oar_readiness_v0",
-        "ready": node_ready and oar_version is not None and legacy_error is None,
-        "engine_selected": True,
-        "node_status": node_status,
-        "detected_node_version": detected_node_version,
-        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
-        "oar_package_installed": oar_version is not None,
-        "oar_version": oar_version,
-        "process_containment": (
-            "windows_job_object" if os.name == "nt" else "posix_process_group"
-        ),
-    }
-    if legacy_error is not None:
-        result["legacy_engine_error"] = legacy_error
-    return result
+    return oar_runtime_readiness(
+        node_ready=node_ready, node_status=node_status, version=detected_node_version,
+    )
 
 
 def _oar_runtime_doctor_check(
@@ -692,7 +660,10 @@ def _oar_runtime_doctor_check(
                 parts.append(f"node probe_failed ({code})" if code else "node probe_failed")
             else:
                 parts.append(f"node {node_status} (requires >={min_node})")
-        if not oar_runtime.get("oar_package_installed"):
+        dependency_error = oar_runtime.get("oar_dependency_error")
+        if isinstance(dependency_error, str) and dependency_error:
+            parts.append(dependency_error)
+        elif not oar_runtime.get("oar_package_installed"):
             parts.append("@botiverse/oar not installed")
         legacy_error = oar_runtime.get("legacy_engine_error")
         if isinstance(legacy_error, str) and legacy_error:
@@ -722,6 +693,20 @@ def collect_doctor(
 
         if installation_only or not agent_type or normalize_agent_type(agent_type) != "zcode":
             raise ValueError("ZCode paths require --agent-type zcode and host integration scope")
+    # Both scopes need a readable Core version before resolving launchers,
+    # matching companions or deriving upgrade guidance from the installation.
+    core = active_core_distribution()
+    if core is not None and core_distribution_version(core) is None:
+        return {
+            "ok": False,
+            "mode": "deep" if deep else "standard",
+            **({"scope": "installation_only"} if installation_only else {}),
+            "checks": [{
+                "id": "invalid_core_metadata", "required": True, "ok": False,
+                "detail": "Cannot read the installed loopx-core version.",
+            }],
+            "fix": "Reinstall loopx-core and its companions from the same release.",
+        }
     if installation_only:
         from .release_candidate import collect_installation_doctor
 
@@ -749,15 +734,6 @@ def collect_doctor(
         and agent_type_uses_host_managed_skills(canonical_agent_type)
     )
     installed_skills_required = not host_managed_skill_delivery
-    host_skill_install_readback = (
-        inspect_skill_install_readback(
-            skills_dir=configured_host_skills_dir(os.environ),
-            required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
-            source_root=Path(__file__).resolve().parents[1],
-        )
-        if canonical_agent_type == "ark-managed-agent"
-        else None
-    )
     loopx_path = resolve_command_path("loopx")
     invocation_path, module_owns_route = doctor_invocation_path()
     loopx_canary_path = resolve_command_path("loopx-canary")
@@ -804,7 +780,7 @@ def collect_doctor(
     skill_roots: tuple[Path, ...]
     if canonical_agent_type == "zcode":
         from .slash_command_install import inspect_skill_facades
-        from .zcode_goal_mode import zcode_home
+        from .hosts.zcode_goal_mode import zcode_home
 
         selected_zcode_home = zcode_home()
         skill_roots = (selected_zcode_home / "skills",)
@@ -954,8 +930,6 @@ def collect_doctor(
             )
             else "repair_recommended"
         )
-    elif host_skill_install_readback:
-        skill_delivery_status = str(host_skill_install_readback["status"])
     else:
         skill_delivery_status = "external_readback_required"
     skill_delivery = {
@@ -967,11 +941,7 @@ def collect_doctor(
                 else "loopx_surface_installer"
             )
             if installed_skills_required
-            else (
-                "loopx_install_script"
-                if canonical_agent_type == "ark-managed-agent"
-                else "custom_agent_host"
-            )
+            else "custom_agent_host"
         ),
         "mode": "surface_managed" if installed_skills_required else "host_managed",
         "codex_skills_root_applicable": installed_skills_required
@@ -983,11 +953,6 @@ def collect_doctor(
         **(
             {"repair_command": zcode_skill_repair_command}
             if zcode_skill_repair_command else {}
-        ),
-        **(
-            {"filesystem_readback": host_skill_install_readback}
-            if host_skill_install_readback
-            else {}
         ),
     }
     default_global_registry = global_registry_path(selected_runtime_root)
@@ -1172,7 +1137,6 @@ def collect_doctor(
                 else ",".join(globally_visible_project_skills)
             ),
         },
-        *skill_install_doctor_checks(host_skill_install_readback),
         {
             "id": "local_state_route_unambiguous",
             "required": True,
@@ -1236,7 +1200,10 @@ def collect_doctor(
         })
     if deep_validation:
         checks.extend(deep_validation["checks"])
-    from .release_candidate import collect_companion_distribution_diagnostics
+    from .release_candidate import collect_companion_distribution_diagnostics, progress_review_api_check
+
+    if deep:
+        checks.append(progress_review_api_check())
 
     runtime_identity = release_runtime_identity()
     companions, companion_checks, companion_fix = collect_companion_distribution_diagnostics(
@@ -1309,15 +1276,8 @@ def collect_doctor(
         "globally_visible_project_skills": globally_visible_project_skills,
         "checks": checks,
         "fix": (
-            "Set `LOOPX_SKILLS_DIR=<PROJECT_WORKSPACE>/.agents/skills` and rerun "
-            f"`{local_install_command(repo_root)}`; then rerun doctor "
-            "with the same environment. Filesystem readback proves materialization; "
-            "the host must still report its runtime loaded-skill readback."
-            if canonical_agent_type == "ark-managed-agent"
-            else (
-                "Do not infer custom-host skill delivery from `~/.codex/skills`; "
-                "verify the host-managed loaded-skill readback from `loopx agent-onboard`."
-            )
+            "Do not infer custom-host skill delivery from `~/.codex/skills`; "
+            "verify the host-managed loaded-skill readback from `loopx agent-onboard`."
             if canonical_agent_type
             and agent_type_uses_host_managed_skills(canonical_agent_type)
             else (
@@ -1357,7 +1317,7 @@ def collect_doctor(
     if companion_fix:
         payload["fix"] = f"{companion_fix}\n{payload['fix']}"
     if canonical_agent_type == "zcode":
-        from .zcode_goal_mode.diagnostics import collect_zcode_host_diagnostics
+        from .hosts.zcode_goal_mode.diagnostics import collect_zcode_host_diagnostics
 
         payload["zcode"] = collect_zcode_host_diagnostics(
             cli_path=zcode_cli, desktop_path=zcode_desktop, source_root=zcode_source,
@@ -1393,7 +1353,7 @@ def collect_doctor(
         legacy_agy_home = agy_home()
         agy_workflow_readback = inspect_skill_install_readback(
             skills_dir=agy_cfg_home / "skills",
-            required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+            required_skill_ids=REQUIRED_HOST_SKILL_IDS,
             source_root=repo_root,
         )
         agy_facades = inspect_skill_facades(
@@ -1482,6 +1442,16 @@ def collect_doctor(
         )
     if deep_validation:
         payload["release_candidate"] = deep_validation
+    from .control_plane.agents.lark_inbox_binding_doctor import (
+        build_lark_inbox_binding_doctor_check,
+    )
+
+    inbox_binding_check = build_lark_inbox_binding_doctor_check(
+        registry_path=diagnostic_registry_path,
+        runtime_root=selected_runtime_root,
+    )
+    if inbox_binding_check is not None:
+        checks.append(inbox_binding_check)
     return payload
 
 
@@ -1738,7 +1708,7 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
             ])
         zcode = payload.get("zcode")
         if isinstance(zcode, dict):
-            from .zcode_goal_mode.diagnostics import render_zcode_diagnostics_markdown
+            from .hosts.zcode_goal_mode.diagnostics import render_zcode_diagnostics_markdown
 
             lines.extend(render_zcode_diagnostics_markdown(zcode))
     restart = payload.get("effect_runtime_restart")

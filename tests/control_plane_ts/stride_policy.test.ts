@@ -59,8 +59,12 @@ test("previous-outcome claims need subsequent evidence; old comparison evidence 
   assert.match(String(strideReviewMismatch(decision, context)), /subsequent/);
   assert.equal(strideReviewMismatch({...decision, previous_review: {...review,
     evidence_refs: ["evidence:before", "evidence:after"]}}, context), null);
-  assert.equal(strideReviewMismatch({...decision, previous_review: {...review,
-    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}}, context), null);
+  const allUnknown = {...decision, previous_review: {...review,
+    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}};
+  assert.match(String(strideReviewMismatch(allUnknown, context)),
+    /cannot leave adoption, information_gain and goal_gain all unknown/);
+  assert.equal(strideReviewMismatch(allUnknown, {...context,
+    decision_followthrough: {previous_decision: {evidence_ref: previous}, observations: []}}), null);
 });
 
 test("another Todo's activity cannot establish execution or benefit of the declared experiment", () => {
@@ -80,8 +84,14 @@ test("another Todo's activity cannot establish execution or benefit of the decla
   // Negative experiments may complete; neither a score threshold nor success is required.
   assert.equal(strideReviewMismatch({...proposal, previous_review: {...review,
     goal_gain: "regressed", evidence_refs: ["evidence:experiment"]}}, context), null);
-  assert.equal(strideReviewMismatch({...proposal, previous_review: {...review,
-    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}}, context), null);
+  const allUnknown = {...proposal, previous_review: {...review,
+    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}};
+  assert.match(String(strideReviewMismatch(allUnknown, context)),
+    /cannot leave adoption, information_gain and goal_gain all unknown/);
+  assert.equal(strideReviewMismatch(allUnknown, {decision_followthrough: {
+    previous_decision: {evidence_ref: previous, todo_id: "todo-experiment"},
+    observations: [{evidence_ref: "evidence:other", todo_id: "todo-other"}],
+    planned_work: [{todo_id: "todo-experiment", current: {status: "open"}, observation_refs: []}]}}), null);
 });
 
 test("Explore review keeps bare lowercase digest revisions and unavailable null distinct", () => {
@@ -218,7 +228,7 @@ for (const kind of decisionReviewTriggers) test(`${kind} records stride even whe
   const obligation = {obligation_id: proposal.reference_obligation_id,
     triggers: [{kind}],
     replan_context: {stride_strategy: "evidence_conditioned_v1", context_id: contextId}};
-  const authored = buildVisionCheckpoint(request).agent_vision;
+  const authored = buildVisionCheckpoint(request).agent_vision as Record<string, unknown>;
   const withoutDecision = {...authored, stride_decision: undefined};
   for (const outcome of ["new_surface", "new_runnable_successor", "new_concrete_blocker"]) {
     const observation_delta = {delta_kinds: [outcome], evidence_novel: true};
@@ -243,7 +253,11 @@ for (const kind of decisionReviewTriggers) test(`${kind} records stride even whe
       reference_context_id: "replan-context-" + "b".repeat(24)}}});
   assert.equal(foreignContext.accepted, false);
   assert.equal(foreignContext.reason_code, "stride_review_basis_mismatch");
-  const recovery = foreignContext.context_recovery as Record<string, any>;
+  const recovery = foreignContext.context_recovery as {
+    replan_context: Record<string, unknown>;
+    stride_control: Record<string, unknown>;
+    received_context_id: unknown;
+  };
   assert.deepEqual(recovery.replan_context, obligation.replan_context);
   assert.equal(recovery.stride_control.reference_context_id, contextId);
   assert.equal(recovery.received_context_id, "replan-context-" + "b".repeat(24));
@@ -262,7 +276,7 @@ for (const kind of decisionReviewTriggers) test(`${kind} can record a terminal d
   const terminalPacket = {...packet,
     state: "no_followup", path_delta: {...packet.path_delta, outcome: "stop"}};
   const terminal = buildVisionCheckpoint({...request,
-    agent_vision_packet: terminalPacket}).agent_vision;
+    agent_vision_packet: terminalPacket}).agent_vision as Record<string, unknown>;
   const obligation = {obligation_id: proposal.reference_obligation_id,
     triggers: [{kind}],
     replan_context: {stride_strategy: "evidence_conditioned_v1", context_id: contextId}};
@@ -350,7 +364,7 @@ test("Explore evidence and previous adoption are bound without inferring gain or
     revision: "c".repeat(64)}}, context)), /revision/);
   assert.match(String(strideReviewMismatch({...decision, explore_review: {...reviewed.explore_review,
     considered_refs: ["finding-foreign"]}}, context)), /foreign/);
-  assert.equal(basis.result_page.remaining, 4); // Omitted evidence is not an empty graph.
+  assert.equal((basis.result_page as Record<string, unknown>).remaining, 4); // Omitted evidence is not an empty graph.
   const measuredBasis = projectStrideExploreBasis({ok: true, goal_id: "goal-a", agent_id: "agent-a",
     graph_enabled: true, harness_enabled: true,
     graph: {writeback_results: [{finding_id: "finding-negative", node_id: "question-route", status: "refuted"}],
@@ -367,11 +381,13 @@ test("Explore evidence and previous adoption are bound without inferring gain or
       result_page: {remaining: 4, revision: "b".repeat(64)}},
     harness: {selected_branches: [{todo_id: "todo-route", selection_status: "selected", actionable_open: true}]}}, "goal-a", "agent-a")!;
   assert.equal(measuredBasis.revision, basis.revision);
-  assert.equal((measuredBasis.measurement_feedback as Record<string, unknown>[])[0].improvement, 10);
-  assert.deepEqual(measuredBasis.measurement_feedback[0].latest, {candidate_ref: "candidate:b", value: 20});
-  assert.deepEqual(measuredBasis.measurement_feedback[0].best, {candidate_ref: "candidate:b", value: 20});
-  assert.equal(measuredBasis.measurement_feedback_page.remaining, 1);
-  assert.equal(measuredBasis.measurement_feedback_page.next_command.at(-1), "b".repeat(64));
+  const feedback = measuredBasis.measurement_feedback as Record<string, unknown>[];
+  const feedbackPage = measuredBasis.measurement_feedback_page as {remaining: unknown; next_command: string[]};
+  assert.equal(feedback[0].improvement, 10);
+  assert.deepEqual(feedback[0].latest, {candidate_ref: "candidate:b", value: 20});
+  assert.deepEqual(feedback[0].best, {candidate_ref: "candidate:b", value: 20});
+  assert.equal(feedbackPage.remaining, 1);
+  assert.equal(feedbackPage.next_command.at(-1), "b".repeat(64));
   assert.equal(measuredBasis.omitted_measurement_feedback, 1);
   assert.equal((measuredBasis.work_yardsticks as Record<string, unknown>[])[0].proxy_order_reversed, true);
   assert.equal(measuredBasis.omitted_work_yardsticks, 2);
@@ -407,8 +423,8 @@ test("recorded fixed-vector decisions remain readable but cannot be newly author
   const {action, axes, ...legacy} = proposal;
   const {minimum_evidence, ...oldProbe} = legacy.next_probe;
   const recorded = {...legacy, schema_version: "stride_decision_v1", next_probe: oldProbe};
-  assert.equal(normalizeRecordedStrideDecision(recorded)?.axes.work_slice, "shrink");
-  assert.equal(normalizeStrideDecision(recorded)[0]?.axes.work_slice, "shrink");
+  assert.equal((normalizeRecordedStrideDecision(recorded)?.axes as Record<string, unknown> | undefined)?.work_slice, "shrink");
+  assert.equal((normalizeStrideDecision(recorded)[0]?.axes as Record<string, unknown> | undefined)?.work_slice, "shrink");
   const oldVision = {...packet, stride_decision: recorded};
   assert.equal(projectReplanSemantics({operation: "qualify", obligation: {obligation_id: proposal.reference_obligation_id,
     triggers: [{kind: "vision_acceptance_gap"}], replan_context: {stride_strategy: "evidence_conditioned_v1"}}, agent_vision: oldVision}).accepted, false);
@@ -537,5 +553,132 @@ test("all decision codecs reject non-string reference identities without coercio
   assert.equal(initialContract.explore_basis, null);
   assert.match(String(initialContract.rule), /Omit previous_review when stride_control\.previous_decision_ref is null/);
   assert.match(String(initialContract.rule), /When stride_control\.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable/);
-  assert.match(String(initialContract.rule), /post-decision evidence \(decision_followthrough or scoped history; else unknown, not pre-decision evidence\)/);
+  assert.match(String(initialContract.rule), /post-decision evidence \(decision_followthrough or scoped history\)\..*All three unknowns are valid only when no attributable bound-Todo history exists/);
+});
+
+test("stride_decision_v3 provides lightweight always-on default stride without weakening governance", () => {
+  const contract = strideControlContract(
+    {stride_strategy: "evidence_conditioned_v1", context_id: contextId},
+    proposal.reference_obligation_id,
+  )!;
+  assert.equal(contract.compact_schema, "stride_decision_v3");
+  assert.match(String(contract.rule), /compact_authoring \(stride_decision_v3: string axes, 2-field next_probe\)/);
+  const compactAuthoring = contract.compact_authoring as Record<string, unknown>;
+  assert.equal(compactAuthoring.schema_version, "stride_decision_v3");
+  assert.deepEqual(compactAuthoring.required_fields, [
+    "schema_version", "reference_context_id", "reference_obligation_id",
+    "basis", "action", "axes", "next_probe",
+  ]);
+  assert.equal(compactAuthoring.axis_limit, 160);
+  assert.deepEqual(compactAuthoring.required_probe_fields, ["scope", "minimum_evidence"]);
+  const compactFromContract = compactAuthoring.minimal_example as Record<string, unknown>;
+  assert.equal(compactFromContract.schema_version, "stride_decision_v3");
+  assert.equal(Object.hasOwn(compactFromContract, "strategy_version"), false);
+  assert.ok(
+    JSON.stringify(compactFromContract).length < JSON.stringify(contract.minimal_example).length,
+    "compact_authoring.minimal_example must be materially lighter than stride_decision_v2 minimal_example",
+  );
+  const [normalizedContractExample] = normalizeStrideDecision(compactFromContract);
+  assert.equal(normalizedContractExample?.schema_version, "stride_decision_v3");
+  assert.equal(normalizedContractExample?.strategy_version, "evidence_conditioned_v1");
+
+  const followContract = strideControlContract(
+    {
+      stride_strategy: "evidence_conditioned_v1",
+      context_id: contextId,
+      decision_followthrough: {previous_decision: {evidence_ref: "replan-decision-" + "a".repeat(24)}},
+      explore_basis: {availability: "available", revision: "b".repeat(64)},
+    },
+    proposal.reference_obligation_id,
+  )!;
+  const followCompact = followContract.compact_authoring as Record<string, unknown>;
+  assert.ok((followCompact.required_fields as string[]).includes("previous_review"));
+  assert.ok((followCompact.required_fields as string[]).includes("explore_review"));
+  const followCompactExample = followCompact.minimal_example as Record<string, unknown>;
+  assert.ok(followCompactExample.previous_review);
+  assert.ok(followCompactExample.explore_review);
+
+  const compactDecision = {
+    schema_version: "stride_decision_v3",
+    reference_context_id: contextId,
+    reference_obligation_id: proposal.reference_obligation_id,
+    basis: "supported_progress",
+    action: "grow",
+    axes: {
+      work_slice: "Ship implementation and parity tests in one bounded slice.",
+      route_distance: "Keep current control-plane owner; no competing bottleneck.",
+      validation_scope: "Run unit, parity, and maintainability ratchet checks.",
+    },
+    next_probe: {
+      scope: "Verify end-to-end delivery under real canonical state.",
+      minimum_evidence: "Passing parity tests and verified writeback receipt.",
+    },
+  };
+  assert.ok(
+    JSON.stringify(compactDecision).length < JSON.stringify(contract.minimal_example).length,
+    "stride_decision_v3 must be materially lighter than stride_decision_v2 minimal_example",
+  );
+
+  const [normalized, usage] = normalizeStrideDecision(compactDecision);
+  assert.ok(normalized);
+  assert.equal(normalized.schema_version, "stride_decision_v3");
+  assert.equal(normalized.strategy_version, "evidence_conditioned_v1");
+  assert.equal(Object.keys(normalized.next_probe as object).length, 2);
+  assert.ok(usage["stride_decision.axes.work_slice"] > 0);
+
+  const checkpoint = buildVisionCheckpoint({
+    ...request,
+    agent_vision_packet: {...packet, stride_decision: compactDecision},
+  });
+  const vision = checkpoint.agent_vision as Record<string, unknown>;
+  const budget = vision.vision_budget as Record<string, unknown>;
+  const limits = budget.field_limits as Record<string, number>;
+  assert.equal(limits["stride_decision.axes.work_slice"], 160);
+  assert.equal(limits["stride_decision.next_probe.scope"], 120);
+  assert.equal(limits["stride_decision.next_probe.minimum_evidence"], 120);
+  assert.equal(Object.hasOwn(limits, "stride_decision.next_probe.cost_bound"), false);
+
+  const qualified = projectReplanSemantics({
+    operation: "qualify",
+    obligation: {
+      obligation_id: proposal.reference_obligation_id,
+      replan_context: {context_id: contextId},
+      triggers: [{kind: "periodic_review_due"}],
+    },
+    agent_vision: vision,
+  });
+  assert.equal(qualified.accepted, true);
+  assert.deepEqual(qualified.satisfying_outcomes, ["fresh_vision_path_outcome"]);
+
+  // Optional next_probe fields remain supported and validated when provided.
+  const enriched = normalizeStrideDecision({
+    ...compactDecision,
+    next_probe: {...compactDecision.next_probe, cost_bound: "One bounded run."},
+  })[0]!;
+  assert.equal((enriched.next_probe as Record<string, unknown>).cost_bound, "One bounded run.");
+
+  // Rubber-stamp direction tokens, missing minimum_evidence, invalid strategy_version,
+  // private text, and misplaced stride_decision_v3 all fail closed.
+  for (const invalid of [
+    {axes: {...compactDecision.axes, work_slice: "grow"}},
+    {axes: {...compactDecision.axes, route_distance: "hold"}},
+    {axes: {...compactDecision.axes, validation_scope: "shrink"}},
+    {axes: {...compactDecision.axes, work_slice: "x".repeat(161)}},
+    {next_probe: {scope: "Only scope without evidence."}},
+    {strategy_version: "off"},
+    {next_probe: {...compactDecision.next_probe, scope: "/Users/private-owner/file"}},
+  ]) {
+    assert.throws(() => buildVisionCheckpoint({
+      ...request,
+      agent_vision_packet: {...packet, stride_decision: {...compactDecision, ...invalid}},
+    }));
+  }
+  assert.throws(() => buildVisionCheckpoint({
+    ...request,
+    agent_vision_packet: {
+      ...packet,
+      vision_patch: {...packet.vision_patch, stride_decision: compactDecision},
+      stride_decision: undefined,
+    },
+  }), /agent_vision\.stride_decision/);
 });

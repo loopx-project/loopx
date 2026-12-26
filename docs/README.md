@@ -11,6 +11,9 @@ material available without putting all of it on one page.
 | --- | --- | --- |
 | Understand LoopX before installing | [Public homepage](https://loopx-project.github.io/loopx/) | [Project README](../README.md) |
 | Follow the curated developer curriculum | [Developer Book](/loopx/docs/book/) | [English edition](/loopx/docs/book/en/) |
+| Follow a Goal, inspect work and handle approvals | [Open Workbench](guides/getting-started.md#open-workbench) | [Workbench guide](../apps/workbench/README.md) |
+| Keep an existing host session (Attached) | [LoopX Quota and host plugins](guides/newcomer-command-path.md#choose-the-loop-driver) | [Bind a session to Chat](integrations/attached-agent-session-broker.md) |
+| Let LoopX supervise a run (Managed) | [LoopX Turn quickstart](product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md) | [Session ownership](architecture/rfcs/agent-session-execution-modes-v0.md) |
 | Try LoopX in a repository | [Getting started](guides/getting-started.md) | [Newcomer command path](guides/newcomer-command-path.md) |
 | Run or recover a long-lived goal | [Operations](operations/README.md) | [Integration guide](integration.md) |
 | Understand the control plane | [Architecture](architecture.md) | [Concepts](concepts/README.md) |

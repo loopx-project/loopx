@@ -77,7 +77,7 @@ def monitor_restart_basis(
     recovery = as_optional_dict(request.get("monitor_restart_recovery"))
     if recovery is None:
         return {}
-    from ...chat_store import _read_jsonl
+    from ...chat.store import _read_jsonl
     from ...control_plane.quota.monitor_poll import _monitor_poll_effect_id, _monitor_poll_receipt_path
     from .steward_commands import native_command
     from .steward_monitor import TARGET
@@ -724,6 +724,13 @@ def settle_stopped_report_candidate(
         args.oar_runtime = "antigravity"
     result: dict[str, object] = {}
     host_runner = host._build_replay_runner(normalize_report_candidate(raw_candidate))
+    from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+    report_inbox_projector = build_lark_operator_inbox_urgency_projector(
+        runtime_root_arg=root,
+        allowed_reply_routes=(),
+        defer_material_review_preemption=True,
+    )
     with host._task_execution_lease(request, str(original["turn_id"]), recovery=True) as lease:
         handle_turn_command(
             args,
@@ -739,8 +746,35 @@ def settle_stopped_report_candidate(
             },
             native_task_validator=host._report_validator(request),
             native_completion_lease_resolver=lambda: host._task_lease_proof(request, lease),
+            native_operator_inbox_urgency_projector=report_inbox_projector,
         )
     return result
+
+
+def retire_unrecoverable_report_window(
+    host: StewardTurnHostProtocol,
+    *,
+    actor: Mapping[str, object],
+    window: Mapping[str, object],
+    original: Mapping[str, object],
+    root: Path,
+) -> dict[str, object]:
+    """Retire admission for one terminally unrecoverable failed report window.
+
+    The caller has already proven a frozen validated generation, a terminal
+    failed Turn journal that only a new host attempt could repair, no
+    replayable saved candidate, and a closed generation Todo. This records the
+    retirement receipt on the existing cadence journal without inventing
+    publication, so the next due window can be admitted.
+    """
+    from ..periodic_report.cadence_journal import retire_failed_cadence_window
+
+    return as_dict(retire_failed_cadence_window(
+        runtime_root=root, goal_id=str(actor["goal_id"]),
+        expected_window_id=str(window["window_id"]),
+        source_receipt_id=str(original["turn_id"]),
+        reason="recovery_retired_failed_generation",
+    ))
 
 
 def recover_report_settlement(
@@ -833,6 +867,7 @@ def recover_report_settlement(
         inspection = as_dict(
             inspect_loopx_turn_journal(root, goal_id=goal_id, agent_id=agent_id, turn_key=str(key), retry_failed=True)
         )
+        recovery_decision = as_mapping(inspection.get("recovery_decision"))
         contract_recovery = (
             host._frozen_report_contract_recovery(
                 actor,
@@ -842,9 +877,27 @@ def recover_report_settlement(
                 generation=generation,
                 root=root,
             )
-            if as_mapping(inspection.get("recovery_decision")).get("reinvoke_host") is True
+            if recovery_decision.get("reinvoke_host") is True
             else None
         )
+        if (
+            contract_recovery is None
+            and saved_key is None
+            and recovery_decision.get("reinvoke_host") is True
+            and inspection.get("journal_status") == "failed"
+            and todo.get("status") == "done"
+        ):
+            # The frozen generation is complete and independently validated, but
+            # its Turn failed a host-result contract that only a new model
+            # attempt could repair. Settlement recovery must never invoke a
+            # model and no saved candidate can be replayed, so this window can
+            # never publish and its generation Todo cannot reopen. Retire the
+            # window's admission instead of mutating the journal with a doomed
+            # retry on every pump; the frozen artifacts remain counterevidence.
+            retire_unrecoverable_report_window(
+                host, actor=actor, window=window, original=original, root=root,
+            )
+            return
         admitted = host._admit(
             request,
             observed=observed,
@@ -880,6 +933,13 @@ def recover_report_settlement(
         if args.host == "oar":
             args.oar_runtime = "antigravity"
         result: dict[str, object] = {}
+        from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+        report_inbox_projector = build_lark_operator_inbox_urgency_projector(
+            runtime_root_arg=root,
+            allowed_reply_routes=(),
+            defer_material_review_preemption=True,
+        )
         with (
             host._task_execution_lease(request, original_turn_id, recovery=True)
             if todo.get("status") == "open"
@@ -901,6 +961,7 @@ def recover_report_settlement(
                 native_completion_lease_resolver=(
                     (lambda: host._task_lease_proof(request, lease)) if lease else None
                 ),
+                native_operator_inbox_urgency_projector=report_inbox_projector,
             )
         # Retain the historical outer failure. The actual native owner
         # supplies the new event; no status or publication proof is forged.

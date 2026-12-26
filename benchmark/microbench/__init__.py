@@ -1,15 +1,18 @@
-"""Dual-Model Behavior Constraint x Efficiency Microbenchmark Suite (M1/M2/M3).
+"""Offline context replay, bounded model usage and behavioral checks.
 
-Scope boundary: owns bounded Tier-0 (<15s deterministic differential) and
-Tier-1 (1-3m Base vs Head dual-model scenarios: Codex GPT + DeepSeek V4.1
-Flash ``deepseek-v4-1-flash-260910``) across M1 (#9498/#9504 envelope/recovery),
-M2 (#9503 epoch prefetch / semantic-unit fold gate), and M3 (basic
-claim/block/settle invariants). Long-horizon M4/M5 studies remain in
-``benchmark/edgebench/``.
+M1–M3 run by default. M4 retrieval and M5 Vision reentry are opt-in offline
+suites. Long-horizon experiments remain separate.
 """
 
 from __future__ import annotations
 
+from .m4_live_replay import run_m4_live_pilot
+from .m4_session_retrieval import (
+    M4_SCENARIO_IDS,
+    M4A_SCENARIO_ID,
+    M4B_SCENARIO_ID,
+    run_m4_tier0_gate,
+)
 from .metrics import (
     MICROBENCH_DIFF_SCHEMA_VERSION,
     MICROBENCH_RECEIPT_SCHEMA_VERSION,
@@ -41,6 +44,9 @@ __all__ = [
     "DEFAULT_ARK_FLASH_MODEL",
     "DEFAULT_CODEX_MODEL",
     "EfficiencyMetrics",
+    "M4A_SCENARIO_ID",
+    "M4B_SCENARIO_ID",
+    "M4_SCENARIO_IDS",
     "MICROBENCH_DIFF_SCHEMA_VERSION",
     "MICROBENCH_RECEIPT_SCHEMA_VERSION",
     "MICROBENCH_SCENARIO_IDS",
@@ -54,6 +60,8 @@ __all__ = [
     "run_m1_deterministic_arm",
     "run_m2_deterministic_arm",
     "run_m3_deterministic_arm",
+    "run_m4_live_pilot",
+    "run_m4_tier0_gate",
     "run_tier0_differential",
     "run_tier1_dual_model_suite",
 ]

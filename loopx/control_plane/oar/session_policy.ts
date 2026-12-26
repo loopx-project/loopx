@@ -19,10 +19,33 @@ import type {
   Runtime,
 } from "@botiverse/oar/capabilities";
 import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
-import type { McpServer, SessionFork, SessionOptions } from "@botiverse/oar";
+import { ModelConfirmationError, type McpServer, type Session, type SessionFork, type SessionOptions } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { isStrippedOarSecretKey } from "./runtime_loader.ts";
+
+// OAR rejects a model setter when ACP returns no selectors, even if the
+// original thread can report its current settings. Only this pre-prompt
+// failure permits readback without setters on the same thread.
+export function resumeReadbackOptions(runtimeId: string, options: SessionOptions, error: unknown): SessionOptions {
+  if (runtimeId !== "antigravity" || !options.resume || options.fork || !options.model ||
+      !(error instanceof ModelConfirmationError) || error.requested !== options.model ||
+      error.catalogSelectorIds?.length !== 0 || (error.reported !== null && error.reported !== options.model)) {
+    throw error;
+  }
+  const { model: _model, effort: _effort, ...resume } = options;
+  return resume;
+}
+
+export function assertLiveSelection(session: Session, model?: string, effort?: string): void {
+  if ((model !== undefined && session.model().value !== model) ||
+      (effort !== undefined && session.effort().value !== effort)) {
+    throw new EffectRuntimeRequestError(
+      "OAR could not confirm the requested model or reasoning effort before dispatch",
+      "oar_model_confirmation_failed",
+    );
+  }
+}
 
 export type LoopxPermissionMode =
   | "read_only"
@@ -36,6 +59,7 @@ export interface LoopxOarSessionRequest {
   readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly maxTokens?: number;
   readonly serviceTier?: string;
   readonly resume?: string;
   readonly fork?: SessionFork;
@@ -151,10 +175,7 @@ function maskAmbientEnvKeyCaseInsensitive(
  * Isolate LoopX's single-directory, network-disabled Codex write profile from
  * ordinary `read-only` / `workspace-write` sandbox modes.
  *
- * Even after upstream `botiverse/oar#1337` ships per-session `OAR_CODEX_SANDBOX`
- * support to npm, `OAR_CODEX_SANDBOX` only models built-in Codex sandbox modes,
- * so single-directory scoping remains a dedicated LoopX profile that clears any
- * inherited `OAR_CODEX_SANDBOX` value.
+ * OAR_CODEX_SANDBOX only models built-in modes. Clear it for custom profiles.
  */
 function applyCodexWriteDirectoryProfile(
   writeDirectory: string,
@@ -182,43 +203,21 @@ function applyCodexWriteDirectoryProfile(
   };
 }
 
-/**
- * Upstream-pending compatibility shim for `@botiverse/oar <= 0.144.0`.
- *
- * Upstream `botiverse/oar#1337` honors per-session `options.env.OAR_CODEX_SANDBOX`
- * across `thread/start`, `thread/resume`, and `thread/fork`, but is not yet
- * published in npm `0.144.0`. Until npm ships `#1337`, LoopX pairs
- * `nativePermissions: "inherit"` with explicit `-c sandbox_mode` and
- * `-c approval_policy` launch args so OAR `0.144.0` never defaults to
- * `danger-full-access`.
- *
- * Removal trigger: once `@botiverse/oar` publishes `#1337` to npm, delete this
- * helper and omit `nativePermissions: "inherit"` for ordinary Codex
- * `read_only`/`workspace_write` sessions (`writeDirectory` keeps its own
- * isolated profile in `applyCodexWriteDirectoryProfile`).
- */
-function applyPre1337CodexSandboxCompat(
-  sandboxValue: "read-only" | "workspace-write",
-  launchArgs: string[],
-): void {
-  launchArgs.unshift("-c", `sandbox_mode="${sandboxValue}"`, "-c", 'approval_policy="never"');
-}
-
 function applyCodexOrdinarySandbox(
   permissionMode: "read_only" | "workspace_write",
   env: Record<string, string | null>,
   launchArgs: string[],
 ): { readonly codexSandboxMode: string; readonly enforcementMechanism: string } {
   const sandboxValue = permissionMode === "read_only" ? "read-only" : "workspace-write";
-  // Pin per-session OAR_CODEX_SANDBOX unconditionally so caller env cannot
-  // widen authority and the policy is forward-compatible with botiverse/oar#1337.
+  // OAR forwards the per-session sandbox to start, resume and fork.
+  // A launch-only sandbox override would restore stale rollout permissions.
   deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
   maskAmbientEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX", true);
   env.OAR_CODEX_SANDBOX = sandboxValue;
-  applyPre1337CodexSandboxCompat(sandboxValue, launchArgs);
+  launchArgs.unshift("-c", 'approval_policy="never"');
   return {
     codexSandboxMode: sandboxValue,
-    enforcementMechanism: "codex_sandbox_launch_args",
+    enforcementMechanism: "codex_sandbox_env",
   };
 }
 
@@ -581,6 +580,7 @@ export function buildLoopxSessionOptions(
         const applied = writeDirectory
           ? applyCodexWriteDirectoryProfile(writeDirectory, env, launchArgs)
           : applyCodexOrdinarySandbox(request.permissionMode, env, launchArgs);
+        if (!writeDirectory) nativePermissionsInherited = false;
         codexSandboxMode = applied.codexSandboxMode;
         enforcementMechanism = applied.enforcementMechanism;
       }
@@ -699,6 +699,7 @@ export function buildLoopxSessionOptions(
   if (request.systemPrompt !== undefined) rejectIfRefused(refused, "systemPrompt", runtime.id);
   if (request.appendSystemPrompt !== undefined) rejectIfRefused(refused, "appendSystemPrompt", runtime.id);
   if (request.serviceTier !== undefined) rejectIfRefused(refused, "serviceTier", runtime.id);
+  if (request.maxTokens !== undefined) rejectIfRefused(refused, "maxTokens", runtime.id);
   if (request.name !== undefined) rejectIfRefused(refused, "name", runtime.id);
   if (request.mcpServers && request.mcpServers.length > 0) {
     rejectIfRefused(refused, "mcpServers", runtime.id);
@@ -735,6 +736,7 @@ export function buildLoopxSessionOptions(
     retainedBytes,
     ...(model !== undefined ? { model } : {}),
     ...(request.effort !== undefined ? { effort: request.effort } : {}),
+    ...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
     ...(request.serviceTier !== undefined ? { serviceTier: request.serviceTier } : {}),
     ...(request.resume !== undefined ? { resume: request.resume } : {}),
     ...(request.fork !== undefined ? { fork: request.fork } : {}),

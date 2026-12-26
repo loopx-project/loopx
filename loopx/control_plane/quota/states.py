@@ -20,6 +20,7 @@ class AutomaticTurnPauseCause(str, Enum):
 
     GOAL_STOPPED = "goal_stopped"
     COMPUTE_QUOTA_ZERO = "compute_quota_zero"
+    HOST_TURN_INTERRUPTED = "host_turn_interrupted"
 
 
 def automatic_turn_pause_cause(item: dict[str, Any]) -> AutomaticTurnPauseCause | None:
