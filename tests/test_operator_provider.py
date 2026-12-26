@@ -326,3 +326,136 @@ def test_managed_dsh_host_refuses_a_bare_messages_root(tmp_path) -> None:
     message = str(exc_info.value)
     assert "compat_path_required" in message and "/anthropic" in message
     assert "synthetic-key" not in message
+
+
+@pytest.mark.parametrize("symlink_segment", ["machine", "credentials"])
+def test_credential_store_rejects_symlinked_ancestor_directories(
+    tmp_path, symlink_segment
+):
+    outside = tmp_path / "outside"
+    if symlink_segment == "machine":
+        target_dir = outside / "credentials"
+        target_dir.mkdir(parents=True)
+        rt = tmp_path / "rt"
+        rt.mkdir()
+        (rt / "machine").symlink_to(outside)
+    else:
+        target_dir = outside
+        target_dir.mkdir(parents=True)
+        rt = tmp_path / "rt"
+        (rt / "machine").mkdir(parents=True)
+        (rt / "machine" / "credentials").symlink_to(outside)
+
+    outside_cred = target_dir / "operator_provider.json"
+    outside_cred.write_text(
+        json.dumps(
+            {
+                "schema_version": "operator_provider_credential_v0",
+                PROVIDER_KEY_FIELD: KEY,
+                BASE_URL_FIELD: None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Read fails closed -> projection marks invalid and refuses env fallback.
+    with pytest.raises(ValueError, match="symlink|non-directory"):
+        operator_provider_module.read_operator_provider(rt)
+    projection = operator_provider_projection(rt, environ=ENV)
+    assert projection["status"] == STATUS_INVALID
+    assert "DEEPSEEK_API_KEY" not in operator_provider_environ(rt, environ=ENV)
+
+    # Write and clear refuse to touch external directories or create external locks.
+    with pytest.raises(ValueError, match="symlink|non-directory"):
+        write_operator_provider(runtime_root=rt, api_key=OTHER_KEY, environ={})
+    with pytest.raises(ValueError, match="symlink|non-directory"):
+        operator_provider_module.clear_operator_provider(runtime_root=rt, environ={})
+    assert not (target_dir / "operator_provider.json.lock").exists()
+    assert json.loads(outside_cred.read_text(encoding="utf-8"))[PROVIDER_KEY_FIELD] == KEY
+
+
+def test_credential_store_rejects_symlinks_non_regular_and_oversized_leaves(
+    tmp_path,
+):
+    import os
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    ext = outside / "stolen.json"
+    ext.write_text(
+        json.dumps(
+            {
+                "schema_version": "operator_provider_credential_v0",
+                PROVIDER_KEY_FIELD: KEY,
+                BASE_URL_FIELD: None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Live and dangling symlink leaves fail closed (no env fallback, no unlink).
+    rt_link = tmp_path / "rt-link"
+    leaf = operator_provider_store_path(rt_link)
+    leaf.parent.mkdir(parents=True)
+    leaf.symlink_to(ext)
+    with pytest.raises(ValueError, match="symlink"):
+        operator_provider_module.read_operator_provider(rt_link)
+    assert operator_provider_projection(rt_link, environ=ENV)["status"] == STATUS_INVALID
+    assert "DEEPSEEK_API_KEY" not in operator_provider_environ(rt_link, environ=ENV)
+    with pytest.raises(ValueError, match="symlink"):
+        write_operator_provider(runtime_root=rt_link, api_key=OTHER_KEY, environ={})
+    with pytest.raises(ValueError, match="symlink"):
+        operator_provider_module.clear_operator_provider(runtime_root=rt_link, environ={})
+    assert leaf.is_symlink()
+
+    ext.unlink()
+    with pytest.raises(ValueError, match="symlink"):
+        operator_provider_module.read_operator_provider(rt_link)
+    assert operator_provider_projection(rt_link, environ=ENV)["status"] == STATUS_INVALID
+    assert "DEEPSEEK_API_KEY" not in operator_provider_environ(rt_link, environ=ENV)
+
+    # Symlinked lock file also fails closed before acquiring lock.
+    leaf.unlink()
+    lock_link = leaf.with_name(f"{leaf.name}.lock")
+    lock_link.symlink_to(outside / "escape.lock")
+    with pytest.raises(ValueError, match="symlink"):
+        write_operator_provider(runtime_root=rt_link, api_key=OTHER_KEY, environ={})
+    with pytest.raises(ValueError, match="symlink"):
+        operator_provider_module.clear_operator_provider(runtime_root=rt_link, environ={})
+
+    # 2. Directory leaf fails closed instead of silently falling back to env.
+    rt_dir = tmp_path / "rt-dir"
+    dir_leaf = operator_provider_store_path(rt_dir)
+    dir_leaf.mkdir(parents=True)
+    with pytest.raises(ValueError, match="regular"):
+        operator_provider_module.read_operator_provider(rt_dir)
+    assert operator_provider_projection(rt_dir, environ=ENV)["status"] == STATUS_INVALID
+    assert "DEEPSEEK_API_KEY" not in operator_provider_environ(rt_dir, environ=ENV)
+    with pytest.raises(ValueError, match="regular"):
+        write_operator_provider(runtime_root=rt_dir, api_key=OTHER_KEY, environ={})
+    with pytest.raises(ValueError, match="regular"):
+        operator_provider_module.clear_operator_provider(runtime_root=rt_dir, environ={})
+    assert dir_leaf.is_dir()
+
+    # 3. FIFO leaf fails closed without blocking.
+    if hasattr(os, "mkfifo"):
+        rt_fifo = tmp_path / "rt-fifo"
+        fifo_leaf = operator_provider_store_path(rt_fifo)
+        fifo_leaf.parent.mkdir(parents=True)
+        os.mkfifo(fifo_leaf)
+        with pytest.raises(ValueError, match="regular"):
+            operator_provider_module.read_operator_provider(rt_fifo)
+        assert operator_provider_projection(rt_fifo, environ=ENV)["status"] == STATUS_INVALID
+        with pytest.raises(ValueError, match="regular"):
+            write_operator_provider(runtime_root=rt_fifo, api_key=OTHER_KEY, environ={})
+        with pytest.raises(ValueError, match="regular"):
+            operator_provider_module.clear_operator_provider(runtime_root=rt_fifo, environ={})
+
+    # 4. Oversized file fails closed before decoding.
+    rt_big = tmp_path / "rt-big"
+    big_leaf = operator_provider_store_path(rt_big)
+    big_leaf.parent.mkdir(parents=True)
+    big_leaf.write_bytes(b" " * (operator_provider_module._MAX_CREDENTIAL_FILE_BYTES + 16))
+    with pytest.raises(ValueError, match="maximum size"):
+        operator_provider_module.read_operator_provider(rt_big)
+    assert operator_provider_projection(rt_big, environ=ENV)["status"] == STATUS_INVALID
