@@ -16,6 +16,7 @@ import './workbench-surface.css';
 import './components/goal-surface.css';
 import './components/ConversationSkeleton.css';
 import './components/goal-home.css';
+import './components/goal-task-outcomes.css';
 import './components/goal-loop-turn.css';
 import './components/image-quote.css';
 import './components/selection-menu.css';

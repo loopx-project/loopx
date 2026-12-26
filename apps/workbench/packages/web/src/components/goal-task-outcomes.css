@@ -1,0 +1,202 @@
+/* Task -> Outcome reverse traceability & honest verification tiers (desktop + 390px narrow). */
+
+.goal-task-outcome-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-2, var(--muted));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.goal-task-outcome-pill[data-layer='failed'] {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  color: var(--danger);
+}
+
+.goal-task-outcome-pill[data-layer='stale'],
+.goal-task-outcome-pill[data-layer='agent_self_review'] {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+  color: var(--warn);
+}
+
+.goal-task-outcome-pill[data-layer='user_accepted'],
+.goal-task-outcome-pill[data-layer='real_usage'],
+.goal-task-outcome-pill[data-layer='formal_verified'] {
+  border-color: color-mix(in srgb, var(--positive) 40%, var(--border));
+  background: color-mix(in srgb, var(--positive) 8%, var(--surface));
+  color: var(--positive);
+}
+
+.goal-todo-outcomes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.goal-todo-outcome-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface);
+  color: var(--ink-2, var(--muted));
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.goal-todo-outcome-notice[data-tone='warn'] {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+  color: var(--ink);
+}
+
+.goal-todo-outcome-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.goal-todo-outcome-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.goal-todo-outcome-card[data-layer='failed'] {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+
+.goal-todo-outcome-card[data-layer='stale'] {
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
+}
+
+.goal-todo-outcome-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.goal-todo-outcome-title {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.goal-todo-outcome-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.goal-todo-outcome-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border);
+  background: var(--panel, var(--surface));
+  color: var(--ink-2, var(--muted));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.goal-todo-outcome-badge[data-tone='failed'] {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  color: var(--danger);
+}
+
+.goal-todo-outcome-badge[data-tone='warn'] {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  color: var(--warn);
+}
+
+.goal-todo-outcome-badge[data-tone='positive'] {
+  border-color: color-mix(in srgb, var(--positive) 40%, var(--border));
+  color: var(--positive);
+}
+
+.goal-todo-outcome-evidence {
+  font-size: 12px;
+  color: var(--ink-2, var(--muted));
+}
+
+.goal-todo-outcome-evidence summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.goal-todo-outcome-evidence ul {
+  margin: 6px 0 0;
+  padding-inline-start: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.goal-todo-outcome-evidence li {
+  overflow-wrap: anywhere;
+}
+
+.goal-todo-outcome-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.goal-todo-outcome-jump {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.goal-todo-outcome-jump:hover {
+  background: var(--hover);
+}
+
+.goal-todo-outcome-jump:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

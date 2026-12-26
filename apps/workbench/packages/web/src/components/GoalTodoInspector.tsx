@@ -1,4 +1,10 @@
 import { GoalTodoEdit, type TaskEditDraftSlot } from './GoalTodoEdit';
+import {
+  linkedOutcomesForTodo,
+  type TaskLinkedOutcome,
+  type TaskOutcomeIndexState,
+  type TaskOutcomeVerificationLayer,
+} from '../loopx/task-outcomes';
 import { getLoopxHostId } from '../loopx/host-url';
 import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
@@ -203,6 +209,168 @@ export function TaskResult({ task }: { task: TaskSummary }) {
   </section>;
 }
 
+function outcomeLayerTone(layer: TaskOutcomeVerificationLayer): 'positive' | 'warn' | 'failed' | 'neutral' {
+  if (layer === 'failed') return 'failed';
+  if (layer === 'stale' || layer === 'agent_self_review') return 'warn';
+  if (layer === 'user_accepted' || layer === 'real_usage' || layer === 'formal_verified') return 'positive';
+  return 'neutral';
+}
+
+function outcomeLayerLabel(layer: TaskOutcomeVerificationLayer): string {
+  return t(`loopx.tasks.outcomes.layer.${layer}`);
+}
+
+export function TaskLinkedOutcomesSection({
+  todoId,
+  outcomeIndex,
+  onRetry,
+  onOpenAcceptanceOutcome,
+}: {
+  todoId: string;
+  outcomeIndex: TaskOutcomeIndexState;
+  onRetry?: () => void;
+  onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
+}) {
+  const linked: TaskLinkedOutcome[] = linkedOutcomesForTodo(outcomeIndex, todoId);
+  const gateScope = outcomeIndex.status === 'ready' ? outcomeIndex.gateScope : null;
+
+  return (
+    <section
+      className="goal-todo-inspector-section goal-todo-outcomes"
+      data-inspector-section="outcomes"
+      data-testid="todo-linked-outcomes"
+      data-outcome-state={outcomeIndex.status}
+    >
+      <h5>{t('loopx.tasks.outcomes.title')}</h5>
+
+      {outcomeIndex.status === 'loading' ? (
+        <p className="goal-todo-outcome-notice" role="status">{t('loopx.tasks.outcomes.loading')}</p>
+      ) : outcomeIndex.status === 'permission_restricted' ? (
+        <div className="goal-todo-outcome-notice" data-tone="warn" role="status" data-testid="todo-outcomes-permission-restricted">
+          <span>{t('loopx.tasks.outcomes.permissionRestricted')}</span>
+        </div>
+      ) : outcomeIndex.status === 'unavailable' ? (
+        <div className="goal-todo-outcome-notice" data-tone="warn" role="status" data-testid="todo-outcomes-unavailable">
+          <span>{t('loopx.tasks.outcomes.unavailable')}</span>
+          {onRetry ? (
+            <button type="button" className="goal-task-btn" onClick={onRetry}>{t('common.retry')}</button>
+          ) : null}
+        </div>
+      ) : (
+        <>
+          {outcomeIndex.partial ? (
+            <p className="goal-todo-outcome-notice" data-tone="warn" role="status" data-testid="todo-outcomes-partial">
+              {t('loopx.tasks.outcomes.partialNotice', outcomeIndex.missingSources.join(', '))}
+            </p>
+          ) : null}
+
+          {gateScope && gateScope.candidateRefs.length > 0 ? (
+            <p
+              className="goal-todo-outcome-notice"
+              data-tone={gateScope.hasBasisMismatch ? 'warn' : undefined}
+              data-testid="todo-outcomes-candidate-scope"
+            >
+              {t(
+                'loopx.tasks.outcomes.candidateNote',
+                gateScope.candidateRefs[0].slice(0, 12),
+                gateScope.verifiedDates[0] ?? '',
+                gateScope.hasBasisMismatch,
+              )}
+            </p>
+          ) : null}
+
+          {linked.length === 0 ? (
+            <p className="goal-todo-outcome-notice" data-testid="todo-no-linked-outcomes">
+              {t('loopx.tasks.outcomes.none')}
+            </p>
+          ) : (
+            <div className="goal-todo-outcome-list">
+              {linked.map(outcome => {
+                const verifiedCount =
+                  outcome.counts.userAccepted + outcome.counts.realUsage + outcome.counts.formalVerified;
+                const allEvidenceRefs = [
+                  ...new Set(outcome.requirements.flatMap(req => req.evidenceRefs)),
+                ];
+                return (
+                  <article
+                    key={outcome.id}
+                    className="goal-todo-outcome-card"
+                    data-outcome-id={outcome.id}
+                    data-layer={outcome.primaryLayer}
+                  >
+                    <div className="goal-todo-outcome-head">
+                      <span className="goal-todo-outcome-title">{outcome.objective}</span>
+                      <span
+                        className="goal-todo-outcome-badge"
+                        data-tone={outcomeLayerTone(outcome.primaryLayer)}
+                        data-testid={`outcome-layer-${outcome.id}`}
+                      >
+                        {outcomeLayerLabel(outcome.primaryLayer)}
+                      </span>
+                    </div>
+                    <div className="goal-todo-outcome-badges">
+                      {outcome.ownerAgentId ? (
+                        <span className="goal-todo-outcome-badge">{outcome.ownerAgentId}</span>
+                      ) : null}
+                      {outcome.counts.total > 0 ? (
+                        <span className="goal-todo-outcome-badge">
+                          {t('loopx.tasks.outcomes.reqSummary', verifiedCount, outcome.counts.total)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.agentSelfReview > 0 ? (
+                        <span className="goal-todo-outcome-badge" data-tone="warn">
+                          {t('loopx.tasks.outcomes.selfReviewCount', outcome.counts.agentSelfReview)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.stale > 0 ? (
+                        <span className="goal-todo-outcome-badge" data-tone="warn">
+                          {t('loopx.tasks.outcomes.staleCount', outcome.counts.stale)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.failed > 0 ? (
+                        <span className="goal-todo-outcome-badge" data-tone="failed">
+                          {t('loopx.tasks.outcomes.failedCount', outcome.counts.failed)}
+                        </span>
+                      ) : null}
+                      {outcome.counts.unverified > 0 ? (
+                        <span className="goal-todo-outcome-badge">
+                          {t('loopx.tasks.outcomes.unverifiedCount', outcome.counts.unverified)}
+                        </span>
+                      ) : null}
+                    </div>
+                    {allEvidenceRefs.length > 0 ? (
+                      <details className="goal-todo-outcome-evidence" data-testid={`outcome-evidence-${outcome.id}`}>
+                        <summary>{t('loopx.tasks.outcomes.evidenceToggle', allEvidenceRefs.length)}</summary>
+                        <ul>
+                          {allEvidenceRefs.map(ref => (
+                            <li key={ref}><code>{ref}</code></li>
+                          ))}
+                        </ul>
+                      </details>
+                    ) : null}
+                    {onOpenAcceptanceOutcome ? (
+                      <div className="goal-todo-outcome-foot">
+                        <button
+                          type="button"
+                          className="goal-todo-outcome-jump"
+                          data-testid={`open-outcome-in-acceptance-${outcome.id}`}
+                          onClick={() => onOpenAcceptanceOutcome({ todoId, outcomeId: outcome.id })}
+                        >
+                          {t('loopx.tasks.outcomes.openAcceptance')} →
+                        </button>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 export function GoalTodoInspector({
   token,
   refreshKey = 0,
@@ -216,6 +384,9 @@ export function GoalTodoInspector({
   hasExplicitRegisteredAgents = false,
   knownTaskIds,
   sharedMonitorRun,
+  outcomeIndex = null,
+  onRetryOutcomes,
+  onOpenAcceptanceOutcome,
   onClose,
   onMutated,
   navigation,
@@ -233,6 +404,9 @@ export function GoalTodoInspector({
   hasExplicitRegisteredAgents?: boolean;
   knownTaskIds: string[];
   sharedMonitorRun?: SharedMonitorRunProps;
+  outcomeIndex?: TaskOutcomeIndexState | null;
+  onRetryOutcomes?: () => void;
+  onOpenAcceptanceOutcome?: (target: { todoId: string; outcomeId?: string }) => void;
   onClose: () => void;
   onMutated: () => void;
   navigation?: ReactNode;
@@ -666,6 +840,15 @@ export function GoalTodoInspector({
                 </details>
               ) : null}
             </section>
+          ) : null}
+
+          {outcomeIndex ? (
+            <TaskLinkedOutcomesSection
+              todoId={todoId}
+              outcomeIndex={outcomeIndex}
+              onRetry={onRetryOutcomes}
+              onOpenAcceptanceOutcome={onOpenAcceptanceOutcome}
+            />
           ) : null}
 
           {(detail.dependsOn.length > 0 || detail.blocks.length > 0 || detail.supersededBy) ? (

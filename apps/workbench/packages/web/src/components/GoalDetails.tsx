@@ -651,6 +651,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
       <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} onOpenTaskSession={onOpenTaskSession} readOnly={goalTasksReadOnly(Boolean(bound), directReader, readOnlySession)}
+        acceptanceObservation={goal?.acceptance?.goalId === goalId ? goal.acceptance : null}
+        onOpenAcceptanceOutcome={({ outcomeId }) => selectDirectSection('acceptance', outcomeId ? { acceptance: { ownerId: outcomeId } } : undefined)}
         editContext={machineAvailable && bound?.loopx?.goalId === goalId
           && (bound.loopx.permission === 'workspace_auto' || bound.loopx.permission === 'full_access') ? bound.id : null} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },

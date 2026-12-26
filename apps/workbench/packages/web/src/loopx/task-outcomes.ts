@@ -1,0 +1,355 @@
+/**
+ * Read-only task -> outcome reverse-lookup adapter backed strictly by Core's
+ * `/api/chat/goal-acceptance` contract. Never fabricates links from task text
+ * and explicitly separates unreadable, permission-restricted, partial-coverage,
+ * and honestly unlinked states.
+ */
+import type { Observation } from './acceptance';
+import { loopxApiPath } from './host-url';
+
+export type TaskOutcomeVerificationLayer =
+  | 'user_accepted'
+  | 'real_usage'
+  | 'formal_verified'
+  | 'agent_self_review'
+  | 'stale'
+  | 'failed'
+  | 'unverified';
+
+export interface TaskOutcomeRequirementView {
+  id: string;
+  description: string;
+  status: string;
+  layer: TaskOutcomeVerificationLayer;
+  basisCurrent: boolean | null;
+  independentlyVerified: boolean;
+  evidenceRefs: string[];
+  recordedForAgentId: string | null;
+  note: string | null;
+}
+
+export interface TaskLinkedOutcomeCounts {
+  total: number;
+  userAccepted: number;
+  realUsage: number;
+  formalVerified: number;
+  agentSelfReview: number;
+  stale: number;
+  failed: number;
+  unverified: number;
+}
+
+export interface TaskLinkedOutcome {
+  id: string;
+  objective: string;
+  ownerAgentId: string | null;
+  todoIds: string[];
+  requirements: TaskOutcomeRequirementView[];
+  counts: TaskLinkedOutcomeCounts;
+  primaryLayer: TaskOutcomeVerificationLayer;
+  hasStaleBasis: boolean;
+}
+
+export interface TaskGateScopeSummary {
+  passed: number;
+  total: number;
+  candidateRefs: string[];
+  verifiedDates: string[];
+  hasBasisMismatch: boolean;
+}
+
+export type TaskOutcomeIndexState =
+  | { status: 'loading'; goalId: string }
+  | {
+      status: 'ready';
+      goalId: string;
+      outcomes: TaskLinkedOutcome[];
+      byTodoId: Map<string, TaskLinkedOutcome[]>;
+      gateScope: TaskGateScopeSummary | null;
+      partial: boolean;
+      truncated: boolean;
+      missingSources: string[];
+    }
+  | { status: 'permission_restricted'; goalId: string; detail: string | null }
+  | { status: 'unavailable'; goalId: string; detail: string | null };
+
+const ACCEPTANCE_ENDPOINT = '/api/chat/goal-acceptance';
+
+const asRecord = (value: unknown): Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+
+const asList = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+const asText = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() ? value.trim() : null;
+
+export function classifyRequirementLayer(rawReq: Record<string, unknown>): {
+  layer: TaskOutcomeVerificationLayer;
+  basisCurrent: boolean | null;
+  independentlyVerified: boolean;
+  evidenceRefs: string[];
+  recordedForAgentId: string | null;
+  note: string | null;
+} {
+  const status = asText(rawReq.status) ?? 'unverified';
+  const review = asRecord(rawReq.agent_review);
+  const conclusion = asText(review.conclusion);
+  const basisCurrent = typeof review.basis_current === 'boolean' ? review.basis_current : null;
+  const independentlyVerified = review.independently_verified === true;
+  const evidenceRefs = asList(review.evidence_refs)
+    .map(item => asText(item))
+    .filter((item): item is string => Boolean(item));
+  const recordedForAgentId = asText(review.recorded_for_agent_id);
+  const note = asText(review.note);
+  const explicitLayer = (
+    asText(rawReq.verification_layer)
+    ?? asText(rawReq.acceptance_layer)
+    ?? asText(review.verification_layer)
+  )?.toLowerCase();
+
+  let layer: TaskOutcomeVerificationLayer;
+  if (status === 'failed') {
+    layer = 'failed';
+  } else if (status === 'accepted') {
+    if (explicitLayer === 'real_usage' || explicitLayer === 'real_world_usage') {
+      layer = 'real_usage';
+    } else if (explicitLayer === 'formal_verification' || explicitLayer === 'formal_verified') {
+      layer = 'formal_verified';
+    } else {
+      layer = 'user_accepted';
+    }
+  } else if (status === 'stale') {
+    layer = 'stale';
+  } else if (independentlyVerified) {
+    layer = basisCurrent === false ? 'stale' : 'formal_verified';
+  } else if (conclusion === 'met') {
+    layer = basisCurrent === false ? 'stale' : 'agent_self_review';
+  } else {
+    layer = 'unverified';
+  }
+
+  return { layer, basisCurrent, independentlyVerified, evidenceRefs, recordedForAgentId, note };
+}
+
+function primaryLayerOf(counts: TaskLinkedOutcomeCounts): TaskOutcomeVerificationLayer {
+  if (counts.failed > 0) return 'failed';
+  if (counts.stale > 0) return 'stale';
+  if (counts.unverified > 0) return 'unverified';
+  if (counts.agentSelfReview > 0) return 'agent_self_review';
+  if (counts.formalVerified > 0 && counts.userAccepted === 0 && counts.realUsage === 0) return 'formal_verified';
+  if (counts.realUsage > 0 && counts.userAccepted === 0) return 'real_usage';
+  if (counts.total > 0 && counts.userAccepted + counts.realUsage + counts.formalVerified === counts.total) {
+    return counts.userAccepted > 0 ? 'user_accepted' : counts.realUsage > 0 ? 'real_usage' : 'formal_verified';
+  }
+  return 'unverified';
+}
+
+function parseGateScope(rawTree: unknown): TaskGateScopeSummary | null {
+  const tree = asRecord(rawTree);
+  const rawGates = asList(tree.gates);
+  if (rawGates.length === 0) return null;
+  let passed = 0;
+  let hasBasisMismatch = false;
+  const candidateRefs = new Set<string>();
+  const verifiedDates = new Set<string>();
+
+  for (const item of rawGates) {
+    const gate = asRecord(item);
+    if (gate.verdict === 'passed') passed += 1;
+    const singleRef = asText(gate.verified_candidate_ref);
+    if (singleRef) candidateRefs.add(singleRef);
+    for (const ref of asList(gate.verified_candidate_refs)) {
+      const r = asText(ref);
+      if (r) candidateRefs.add(r);
+    }
+    const verifiedAt = asText(gate.verified_at) ?? asText(gate.last_verified_at);
+    if (verifiedAt) {
+      const dateMatch = verifiedAt.match(/^\d{4}-\d{2}-\d{2}/);
+      verifiedDates.add(dateMatch ? dateMatch[0] : verifiedAt);
+    }
+    const verifiedBasis = asText(gate.verified_basis_digest);
+    const observedBasis = asText(gate.observed_basis_digest);
+    if (verifiedBasis && observedBasis && verifiedBasis !== observedBasis) {
+      hasBasisMismatch = true;
+    }
+  }
+
+  return {
+    passed,
+    total: rawGates.length,
+    candidateRefs: [...candidateRefs],
+    verifiedDates: [...verifiedDates],
+    hasBasisMismatch,
+  };
+}
+
+export function parseTaskOutcomeIndex(
+  goalId: string,
+  rawPayload: unknown,
+  observation?: Observation | null,
+): TaskOutcomeIndexState {
+  const root = asRecord(rawPayload);
+  if (root.ok !== true || (typeof root.goal_id === 'string' && root.goal_id !== goalId)) {
+    const code = (asText(root.error_code) ?? asText(root.code) ?? '').toLowerCase();
+    const message = asText(root.error) ?? asText(root.message);
+    if (code === 'forbidden' || code === 'unauthorized' || code === 'permission_denied' || code === 'permission_restricted') {
+      return { status: 'permission_restricted', goalId, detail: message };
+    }
+    return { status: 'unavailable', goalId, detail: message ?? 'Acceptance readback unavailable' };
+  }
+
+  const contract = asRecord(root.goal_acceptance_contract);
+  const outcomeReq = asRecord(contract.outcome_requirements);
+  const rawOutcomes = asList(outcomeReq.outcomes);
+
+  const outcomes: TaskLinkedOutcome[] = [];
+  const byTodoId = new Map<string, TaskLinkedOutcome[]>();
+
+  for (const item of rawOutcomes) {
+    const rawOutcome = asRecord(item);
+    const id = asText(rawOutcome.id);
+    if (!id) continue;
+
+    const todoIdSet = new Set<string>();
+    for (const tid of asList(rawOutcome.todo_ids)) {
+      const t = asText(tid);
+      if (t) todoIdSet.add(t);
+    }
+    for (const workItem of asList(rawOutcome.work)) {
+      const w = asRecord(workItem);
+      const t = asText(w.todo_id);
+      if (t) todoIdSet.add(t);
+    }
+
+    const counts: TaskLinkedOutcomeCounts = {
+      total: 0,
+      userAccepted: 0,
+      realUsage: 0,
+      formalVerified: 0,
+      agentSelfReview: 0,
+      stale: 0,
+      failed: 0,
+      unverified: 0,
+    };
+    let hasStaleBasis = false;
+
+    const requirements: TaskOutcomeRequirementView[] = asList(rawOutcome.requirements)
+      .map(reqItem => {
+        const req = asRecord(reqItem);
+        const reqId = asText(req.id) ?? '';
+        const info = classifyRequirementLayer(req);
+        counts.total += 1;
+        if (info.layer === 'user_accepted') counts.userAccepted += 1;
+        else if (info.layer === 'real_usage') counts.realUsage += 1;
+        else if (info.layer === 'formal_verified') counts.formalVerified += 1;
+        else if (info.layer === 'agent_self_review') counts.agentSelfReview += 1;
+        else if (info.layer === 'stale') counts.stale += 1;
+        else if (info.layer === 'failed') counts.failed += 1;
+        else counts.unverified += 1;
+        if (info.basisCurrent === false || info.layer === 'stale') hasStaleBasis = true;
+        return {
+          id: reqId,
+          description: asText(req.description) ?? reqId,
+          status: asText(req.status) ?? 'unverified',
+          layer: info.layer,
+          basisCurrent: info.basisCurrent,
+          independentlyVerified: info.independentlyVerified,
+          evidenceRefs: info.evidenceRefs,
+          recordedForAgentId: info.recordedForAgentId,
+          note: info.note,
+        };
+      })
+      .filter(req => req.id || req.description);
+
+    const parsed: TaskLinkedOutcome = {
+      id,
+      objective: asText(rawOutcome.objective) ?? id,
+      ownerAgentId: asText(rawOutcome.owner_agent_id) ?? asText(rawOutcome.declaration_owner_agent_id),
+      todoIds: [...todoIdSet],
+      requirements,
+      counts,
+      primaryLayer: primaryLayerOf(counts),
+      hasStaleBasis,
+    };
+    outcomes.push(parsed);
+
+    for (const tid of parsed.todoIds) {
+      const existing = byTodoId.get(tid);
+      if (existing) existing.push(parsed);
+      else byTodoId.set(tid, [parsed]);
+    }
+  }
+
+  const gateScope = parseGateScope(contract.acceptance_tree);
+  const missingSources = observation?.goalId === goalId ? [...observation.missingSources] : [];
+  const truncated = observation?.goalId === goalId && observation.truncated === true;
+  const partial =
+    truncated
+    || missingSources.length > 0
+    || (observation?.goalId === goalId && observation.coverage === 'unavailable');
+
+  return {
+    status: 'ready',
+    goalId,
+    outcomes,
+    byTodoId,
+    gateScope,
+    partial,
+    truncated,
+    missingSources,
+  };
+}
+
+export function linkedOutcomesForTodo(
+  state: TaskOutcomeIndexState | null | undefined,
+  todoId: string,
+): TaskLinkedOutcome[] {
+  if (!state || state.status !== 'ready' || !todoId) return [];
+  return state.byTodoId.get(todoId) ?? [];
+}
+
+export async function fetchTaskOutcomeIndex(
+  token: string | undefined,
+  goalId: string,
+  observation?: Observation | null,
+  signal?: AbortSignal,
+): Promise<TaskOutcomeIndexState> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let response: Response;
+  try {
+    response = await fetch(
+      `${loopxApiPath(ACCEPTANCE_ENDPOINT)}?goal_id=${encodeURIComponent(goalId)}`,
+      { headers, signal },
+    );
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return {
+      status: 'unavailable',
+      goalId,
+      detail: err instanceof Error ? err.message : null,
+    };
+  }
+
+  const raw = await response.json().catch(() => null);
+  if (response.status === 401 || response.status === 403) {
+    const rec = asRecord(raw);
+    return {
+      status: 'permission_restricted',
+      goalId,
+      detail: asText(rec.error) ?? asText(rec.message),
+    };
+  }
+  if (!response.ok) {
+    const rec = asRecord(raw);
+    return {
+      status: 'unavailable',
+      goalId,
+      detail: asText(rec.error) ?? asText(rec.message) ?? `HTTP ${response.status}`,
+    };
+  }
+
+  return parseTaskOutcomeIndex(goalId, raw, observation);
+}
