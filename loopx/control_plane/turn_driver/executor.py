@@ -97,6 +97,7 @@ from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
     host_runner_exception_observation,
+    quota_reset_fields,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
 )
@@ -699,6 +700,7 @@ def _run_host_runner(
             "reason": exc.reason,
             "returncode": None,
             "failure_kind": exc.failure_kind,
+            **quota_reset_fields(exc, exc.failure_kind),
             **(
                 {"recovery_kind": exc.recovery_kind, "native_session_sha256": exc.native_session_sha256}
                 if exc.recovery_kind is not None
