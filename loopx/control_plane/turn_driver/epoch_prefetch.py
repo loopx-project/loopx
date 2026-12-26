@@ -1434,9 +1434,6 @@ def resolve_codex_context_epoch_prefetch_hook(
             baseline_bytes = Path(source_ref["path"]).stat().st_size
         except OSError:
             baseline_bytes = None
-    goal_label = str(state.get("goal_id") or event.get("goal_id") or "default")
-    agent_label = str(state.get("agent_id") or event.get("agent_id") or "default")
-    context_epoch = str(state.get("context_epoch") or "epoch-0")
     try:
         reclaimed_turns = int(event.get("reclaimed_turns") or cfg.get("reclaimed_turns") or 0)
         dropped_failures = int(event.get("dropped_failures") or cfg.get("dropped_failures") or 0)
@@ -1447,6 +1444,9 @@ def resolve_codex_context_epoch_prefetch_hook(
         return None
     with lock_ctx(directory) as root:
         current_state = read_state_fn(root)
+        goal_label = str(current_state.get("goal_id") or state.get("goal_id") or event.get("goal_id") or "default")
+        agent_label = str(current_state.get("agent_id") or state.get("agent_id") or event.get("agent_id") or "default")
+        context_epoch = str(current_state.get("context_epoch") or state.get("context_epoch") or "epoch-0")
         receipt = resolve_or_execute_epoch_prefetch(
             epoch_prefetch=cfg,
             scope_key=f"codex_context:{goal_label}:{agent_label}",

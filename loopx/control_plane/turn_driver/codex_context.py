@@ -480,6 +480,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
     if name == "PostToolUse" and not pages and not semantic_unit_event_active(event):
         return {}  # ordinary tool use neither invalidates nor rewrites the journal
     state: dict[str, Any] = {}
+    active_state: dict[str, Any] = {}
     recovery = None
     semantic_unit_output: dict[str, Any] | None = None
     with effect_runtime_request_scope():
@@ -487,6 +488,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
             with _locked(directory) as root:
                 try:
                     state = _state(root)
+                    active_state = state
                     read_state = state
                     same_session = state.get("session_id") == session
                     same = same_session and state.get("cwd") == event.get("cwd")
@@ -531,6 +533,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         updated.get("compaction_fold_handoff"),
                     ) != before_semantic_state:
                         _save(root, updated)
+                    active_state = updated
                     saved = updated.get("recovery")
                     current_file_epoch = (isinstance(saved, dict)
                         and saved.get("continuity_basis") == "captured_file"
@@ -547,7 +550,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
         except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
             recovery_needed = True
         return _resolve_codex_context_hook_output(
-            directory=directory, name=name, state=state, event=event,
+            directory=directory, name=name, state=active_state, event=event,
             recovery=recovery, recovery_needed=recovery_needed,
             semantic_unit_output=semantic_unit_output,
         )
