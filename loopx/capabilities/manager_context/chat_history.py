@@ -146,6 +146,75 @@ def _snapshot_prefix_digest(
     return digest
 
 
+def _has_potentially_interleaved_queued_user_rows(
+    messages: list[dict[str, object]],
+) -> bool:
+    """Fast-path check matching TS overlap detection so ordered histories skip IPC."""
+    seen_user_turns: set[str] = set()
+    seen_reply_turns: set[str] = set()
+    open_turns = 0
+    for row in messages:
+        turn_id = row.get("turn_id")
+        if not isinstance(turn_id, str) or not turn_id:
+            continue
+        role = row.get("role")
+        if role == "user":
+            if turn_id not in seen_user_turns:
+                if open_turns > 0:
+                    return True
+                seen_user_turns.add(turn_id)
+                if turn_id not in seen_reply_turns:
+                    open_turns += 1
+        elif (
+            role in {"agent", "error"}
+            and row.get("origin") != "manager_followup"
+            and row.get("message_id") != f"settled.{turn_id}"
+            and turn_id not in seen_reply_turns
+        ):
+            seen_reply_turns.add(turn_id)
+            if turn_id in seen_user_turns:
+                open_turns -= 1
+    return False
+
+
+def order_legacy_queued_messages(
+    messages: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Delegate legacy interleaved transcript ordering to the TypeScript owner."""
+    if len(messages) < 2 or not _has_potentially_interleaved_queued_user_rows(messages):
+        return messages
+    from ...control_plane.effect_runtime import effect_runtime_projection_result
+
+    result = effect_runtime_projection_result(
+        "chat.history.order_legacy_queued",
+        {
+            "rows": [
+                {
+                    "role": row.get("role"),
+                    "turn_id": row.get("turn_id"),
+                    "origin": row.get("origin"),
+                    "message_id": row.get("message_id"),
+                }
+                for row in messages
+            ]
+        },
+    )
+    if not isinstance(result, dict):
+        raise ValueError("chat history ordering result must be an object")
+    if result.get("changed") is False:
+        return messages
+    order = result.get("order")
+    if (
+        result.get("changed") is not True
+        or not isinstance(order, list)
+        or len(order) != len(messages)
+        or any(type(index) is not int or not 0 <= index < len(messages) for index in order)
+        or len(set(order)) != len(messages)
+    ):
+        raise ValueError("chat history ordering result has invalid order")
+    return [messages[index] for index in order]
+
+
 def page_chat_messages(session_id: str, messages: list[dict[str, object]], *,
                  limit: int, cursor: str | None = None, turn_id: str | None = None,
                  tail: bool = False) -> dict[str, object]:

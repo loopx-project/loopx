@@ -176,13 +176,18 @@ def create_queued_turn(
 
 
 def recover_queued_turn_input(
-    host: IngressStoreHostProtocol, session_id: str, turn: Mapping[str, object],
+    host: IngressStoreHostProtocol,
+    session_id: str,
+    turn: Mapping[str, object],
+    *,
+    append_message: bool = True,
 ) -> None:
     """Finish interrupted input IO via the TypeScript store owner."""
     if tid := str(turn.get("turn_id") or ""):
         host.flush_events(session_id, tid)
     chat_store_transact(
-        host.root.parent, "queue.recover_input", {"session_id": session_id, "turn": as_dict(turn)},
+        host.root.parent, "queue.recover_input",
+        {"session_id": session_id, "turn": as_dict(turn), "append_message": append_message},
         number_source=turn, drop_cache=store_cache_dropper(host),
     )
 

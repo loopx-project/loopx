@@ -348,3 +348,194 @@ export function planQueuedChatReorder(input: JsonObject): JsonObject {
     .filter(id => !seen.has(id));
   return {action: "apply", turn_ids: [...requestedIds, ...trailing]};
 }
+
+const QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid";
+const QUEUED_TURN_ATTACHMENTS_INVALID_ERROR =
+  "queued Turn attachments must be null or a list of objects";
+const MESSAGE_REPLAY_FIELDS = [
+  "role",
+  "text",
+  "turn_id",
+  "origin",
+  "attachments",
+  "uploads",
+  "goal_draft",
+  "git_changes",
+] as const;
+
+function findMessageReplayConflict(
+  existingDigests: JsonObject,
+  expectedDigests: JsonObject,
+): string | null {
+  for (const field of MESSAGE_REPLAY_FIELDS) {
+    const existingDigest = requireNonEmptyString(existingDigests[field], `existing.${field}`);
+    const expectedDigest = requireNonEmptyString(expectedDigests[field], `expected.${field}`);
+    if (existingDigest !== expectedDigest) {
+      return field;
+    }
+  }
+  return null;
+}
+
+export const QUEUED_CHAT_CLAIM_ACTIONS = ["claim", "recover_mutation", "skip", "reject"] as const;
+export type QueuedChatClaimAction = (typeof QUEUED_CHAT_CLAIM_ACTIONS)[number];
+type QueuedChatClaimPlan =
+  | {action: "claim"}
+  | {action: "recover_mutation"; receipt: JsonObject}
+  | {action: "skip"; reason: "not_queued" | "steering_in_progress"}
+  | {action: "reject"; error_code: "goal_instance_mismatch"};
+
+export const QUEUED_CHAT_INPUT_RECOVERY_ACTIONS = [
+  "noop",
+  "append_event",
+  "append_and_publish",
+  "quarantine_attachments",
+  "message_conflict",
+  "reject",
+] as const;
+export type QueuedChatInputRecoveryAction = (typeof QUEUED_CHAT_INPUT_RECOVERY_ACTIONS)[number];
+type QueuedChatInputRecoveryPlan =
+  | {action: "noop"; append_event?: boolean}
+  | {action: "append_event"}
+  | {
+      action: "append_and_publish";
+      message_id: string;
+      include_uploads: boolean;
+      queue_input_revision: number | null;
+      append_event: boolean;
+    }
+  | {action: "quarantine_attachments"; error_code: string; error: string}
+  | {action: "message_conflict"; message_id: string; field: string}
+  | {action: "reject"; error_code: string; error: string};
+
+/** Decide whether a locked Turn snapshot may be claimed or must finalize an orphaned mutation. */
+export function planQueuedChatClaim(input: JsonObject): QueuedChatClaimPlan {
+  const turn = input.turn == null ? null : requireJsonObject(input.turn, "queued turn");
+  if (turn === null || turn.status !== "queued" || turn.turn_id === input.active_turn_id) {
+    return {action: "skip", reason: "not_queued"};
+  }
+  const editing = mutation(turn.mutation);
+  const held = reservation(turn.reservation);
+  if (held?.status === "pending") {
+    return {action: "skip", reason: "steering_in_progress"};
+  }
+  if (editing !== null) {
+    return {action: "recover_mutation", receipt: editing};
+  }
+  if (
+    input.admitted_goal_instance_id != null &&
+    turn.goal_instance_id !== input.admitted_goal_instance_id
+  ) {
+    return {action: "reject", error_code: "goal_instance_mismatch"};
+  }
+  return {action: "claim"};
+}
+
+/**
+ * Decide durable queued-input recovery and claim-time transcript
+ * materialization from compact metadata and field SHA-256 digests so large
+ * image attachments never traverse inline IPC.
+ */
+export function planQueuedChatInputRecovery(input: JsonObject): QueuedChatInputRecoveryPlan {
+  const turn = requireJsonObject(input.turn, "queued turn");
+  if (turn.has_acceptance === true) {
+    return {
+      action: "reject",
+      error_code: "acceptance_incomplete",
+      error: "managed Turn acceptance must finish before queue dispatch",
+    };
+  }
+  const turnId = requireNonEmptyString(turn.turn_id, "turn.turn_id");
+  const hasQueuedEvent = input.has_queued_event === true;
+  const appendMessage = input.append_message !== false;
+  if (hasQueuedEvent && !appendMessage) {
+    return {action: "noop"};
+  }
+  if (!appendMessage) {
+    if (turn.attachments_valid !== true) {
+      return {
+        action: "quarantine_attachments",
+        error_code: QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+        error: QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+      };
+    }
+    return {action: "append_event"};
+  }
+  if (!Array.isArray(input.user_inputs)) {
+    throw new Error("user_inputs must be an array");
+  }
+  const userInputs = input.user_inputs.map(value => requireJsonObject(value, "user input"));
+  if (userInputs.length > 1) {
+    return {
+      action: "reject",
+      error_code: "ambiguous_input",
+      error: "queued Turn has ambiguous input messages",
+    };
+  }
+  const messageId = `queue.${turnId}`;
+  if (userInputs.length === 1) {
+    const existing = userInputs[0];
+    if (!hasQueuedEvent || existing.message_id === messageId) {
+      const existingDigests = requireJsonObject(existing.field_digests, "user input field_digests");
+      const expectedDigests = requireJsonObject(
+        turn.expected_field_digests,
+        "turn.expected_field_digests",
+      );
+      const conflictField = findMessageReplayConflict(existingDigests, expectedDigests);
+      if (conflictField !== null) {
+        return {
+          action: "message_conflict",
+          message_id: messageId,
+          field: conflictField,
+        };
+      }
+    }
+    return {action: "noop", append_event: !hasQueuedEvent};
+  }
+  if (turn.attachments_valid !== true) {
+    return {
+      action: "quarantine_attachments",
+      error_code: QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+      error: QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+    };
+  }
+  return {
+    action: "append_and_publish",
+    message_id: messageId,
+    include_uploads: turn.has_uploads_nonempty === true,
+    queue_input_revision:
+      Number.isSafeInteger(turn.input_revision) && Number(turn.input_revision) > 0
+        ? Number(turn.input_revision)
+        : null,
+    append_event: !hasQueuedEvent,
+  };
+}
+
+/** Decide whether steering delivery writes a user row onto the active Turn. */
+export function planQueuedChatSteerTranscript(input: JsonObject): JsonObject {
+  const steeringMessageId = requireNonEmptyString(
+    input.steering_message_id,
+    "steering_message_id",
+  );
+  const queuedTurnId = input.queued_turn_id;
+  if (queuedTurnId === null || queuedTurnId === undefined) {
+    return {append_message: true, include_message_id: true};
+  }
+  if (typeof queuedTurnId !== "string" || !queuedTurnId) {
+    throw new Error("queued_turn_id must be null or a non-empty string");
+  }
+  if (!Array.isArray(input.messages)) {
+    throw new Error("messages must be an array");
+  }
+  const hasLegacyQueuedMessage = input.messages.some(value => {
+    const row = requireJsonObject(value, "transcript message");
+    return (
+      row.turn_id === queuedTurnId &&
+      row.role === "user" &&
+      row.message_id !== steeringMessageId
+    );
+  });
+  return hasLegacyQueuedMessage
+    ? {append_message: false, include_message_id: false}
+    : {append_message: true, include_message_id: true};
+}

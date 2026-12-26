@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import {
+  planQueuedChatInputRecovery,
   planQueuedChatMutation,
   planQueuedChatReorder,
   selectQueuedChatTurns,
@@ -10,12 +11,14 @@ import {
 import {
   CHAT_SESSION_MODE_MANAGED,
   CHAT_TURN_SCHEMA_VERSION,
+  MESSAGE_PAYLOAD_FIELDS,
   QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
   appendEventsUnderLock,
   appendMessageUnderLock,
   applySourceNumberTokens,
   assertContainedNonSymlink,
   atomicWriteChatJson,
+  canonicalJsonWithNumbers,
   chatStorePaths,
   collectOutputNumberTokens,
   compareChronology,
@@ -38,13 +41,14 @@ import {
   readJsonlParsed,
   readStrictTurnState,
   replaceJsonlRows,
-  requireMatchingMessageReplay,
   requireMatchingReplay,
   sessionDir,
   sessionPath,
+  sha256Digest,
   throwChatAcceptanceReadError,
   throwChatAttachmentRecoveryError,
   throwChatKeyError,
+  throwChatMessageConflictError,
   throwChatOsError,
   throwChatRuntimeError,
   throwChatValueError,
@@ -178,7 +182,7 @@ function validateReorderRequest(raw: unknown): string[] {
   return turnIds;
 }
 
-async function queuedTurnsUnlocked(
+export async function queuedTurnsUnlocked(
   paths: ChatStorePaths,
   sessionId: string,
   options: { strict?: boolean; includeReserved?: boolean; capacityAt?: string | null } = {},
@@ -293,36 +297,72 @@ async function readFirstEventLineIsQueued(targetEventPath: string): Promise<bool
   }
 }
 
+function normalizedMessageReplayField(row: JsonObject, field: string): unknown {
+  const raw = Object.hasOwn(row, field) ? row[field] : null;
+  if (field === "attachments" || field === "uploads") {
+    return raw === null || raw === undefined ? [] : raw;
+  }
+  if (field === "git_changes") {
+    return raw === null || raw === undefined || (isRecord(raw) && Object.keys(raw).length === 0)
+      ? null
+      : raw;
+  }
+  return raw;
+}
+
 export async function recoverQueuedTurnInputUnlocked(
   paths: ChatStorePaths,
   sessionId: string,
   turn: JsonObject,
   numbers?: SourceNumbers,
+  options: { appendMessage?: boolean } = {},
 ): Promise<void> {
-  if (Object.hasOwn(turn, "_acceptance")) {
+  const appendMessage = options.appendMessage !== false;
+  const hasAcceptance = Object.hasOwn(turn, "_acceptance");
+  if (hasAcceptance) {
     throwChatValueError("managed Turn acceptance must finish before queue dispatch");
   }
   const turnId = String(turn.turn_id);
   const ePath = eventPath(paths, sessionId, turnId);
-  if (await readFirstEventLineIsQueued(ePath)) {
+  let hasQueuedEvent = await readFirstEventLineIsQueued(ePath);
+  if (!hasQueuedEvent) {
+    const { rows: events } = await readJsonlParsed(ePath, {
+      raiseOnError: true,
+      strict: true,
+      paths,
+    });
+    hasQueuedEvent = events.some((row) => row.kind === "turn.queued");
+  }
+  if (hasQueuedEvent && !appendMessage) {
     return;
   }
-  const { rows: events } = await readJsonlParsed(ePath, { raiseOnError: true, strict: true, paths });
-  if (events.some((row) => row.kind === "turn.queued")) {
-    return;
+
+  let inputs: JsonObject[] = [];
+  let msgNumbers: SourceNumbers | undefined;
+  if (appendMessage) {
+    const mPath = messagesPath(paths, sessionId);
+    const parsed = await readJsonlParsed(mPath, {
+      raiseOnError: true,
+      strict: true,
+      paths,
+    });
+    inputs = parsed.rows.filter((row) => row.turn_id === turnId && row.role === "user");
+    msgNumbers = parsed.numbers;
   }
-  const mPath = messagesPath(paths, sessionId);
-  const { rows: messageRows, numbers: msgNumbers } = await readJsonlParsed(mPath, {
-    raiseOnError: true,
-    strict: true,
-    paths,
-  });
-  const inputs = messageRows.filter(
-    (row) => row.turn_id === turnId && row.role === "user",
-  );
+
   const expectedAttachments = turn.attachments ?? null;
+  let validatedAttachments: JsonObject[] | null = null;
+  let attachmentsValid = true;
+  try {
+    validatedAttachments = validateRecoverableAttachments(expectedAttachments);
+  } catch {
+    attachmentsValid = false;
+  }
+  const storedUploads =
+    Array.isArray(turn.uploads) && turn.uploads.length > 0
+      ? (turn.uploads as JsonObject[])
+      : null;
   const expected: JsonObject = {
-    message_id: `queue.${turnId}`,
     role: "user",
     turn_id: turnId,
     text: String(turn.message ?? ""),
@@ -330,38 +370,86 @@ export async function recoverQueuedTurnInputUnlocked(
     attachments: expectedAttachments,
     ...(Object.hasOwn(turn, "uploads") ? { uploads: turn.uploads } : {}),
   };
-  if (inputs.length > 0) {
-    if (inputs.length !== 1) {
-      throwChatValueError("queued Turn has ambiguous input messages");
-    }
-    requireMatchingMessageReplay(inputs[0], expected, msgNumbers, numbers);
-  } else {
-    const attachments = validateRecoverableAttachments(expectedAttachments);
-    const storedUploads =
-      Array.isArray(turn.uploads) && turn.uploads.length > 0
-        ? (turn.uploads as JsonObject[])
-        : null;
-    await appendMessageUnderLock(
-      paths,
-      sessionId,
-      {
-        messageId: `queue.${turnId}`,
-        role: "user",
-        turnId,
-        text: String(turn.message ?? ""),
-        origin: String(turn.origin ?? ""),
-        attachments,
-        uploads: storedUploads,
-      },
-      numbers,
+  const expectedFieldDigests: JsonObject = {};
+  for (const field of MESSAGE_PAYLOAD_FIELDS) {
+    expectedFieldDigests[field] = sha256Digest(
+      canonicalJsonWithNumbers(normalizedMessageReplayField(expected, field), numbers),
     );
   }
-  await appendEventsUnderLock(
-    ePath,
-    [{ kind: "turn.queued", payload: { delivery_mode: "session_queue" } }],
-    undefined,
-    paths,
-  );
+  const userInputs = inputs.map((row) => {
+    const fieldDigests: JsonObject = {};
+    for (const field of MESSAGE_PAYLOAD_FIELDS) {
+      const expVal = normalizedMessageReplayField(expected, field);
+      const exVal = normalizedMessageReplayField(row, field);
+      fieldDigests[field] = jsonDeepEqualWithNumbers(exVal, msgNumbers, expVal, numbers)
+        ? expectedFieldDigests[field]
+        : sha256Digest(canonicalJsonWithNumbers(exVal, msgNumbers));
+    }
+    return {
+      message_id: row.message_id ?? null,
+      field_digests: fieldDigests,
+    };
+  });
+  const plan = planQueuedChatInputRecovery({
+    turn: {
+      turn_id: turnId,
+      has_acceptance: hasAcceptance,
+      attachments_valid: attachmentsValid,
+      has_uploads_nonempty: storedUploads !== null,
+      input_revision: turn.input_revision ?? null,
+      expected_field_digests: expectedFieldDigests,
+    },
+    has_queued_event: hasQueuedEvent,
+    append_message: appendMessage,
+    user_inputs: userInputs,
+  });
+  let shouldAppendEvent = false;
+  switch (plan.action) {
+    case "reject":
+      throwChatValueError(plan.error);
+    case "quarantine_attachments":
+      throwChatAttachmentRecoveryError();
+    case "message_conflict":
+      throwChatMessageConflictError(plan.message_id, plan.field);
+    case "append_and_publish":
+      await appendMessageUnderLock(
+        paths,
+        sessionId,
+        {
+          messageId: plan.message_id,
+          role: "user",
+          turnId,
+          text: String(expected.text),
+          origin: String(expected.origin),
+          attachments: validatedAttachments,
+          uploads: plan.include_uploads ? storedUploads : null,
+          queueInputRevision: plan.queue_input_revision,
+        },
+        numbers,
+      );
+      shouldAppendEvent = plan.append_event;
+      break;
+    case "append_event":
+      shouldAppendEvent = true;
+      break;
+    case "noop":
+      shouldAppendEvent = plan.append_event === true;
+      break;
+    default: {
+      const _exhaustive: never = plan;
+      throwChatValueError(
+        `queued Turn input recovery returned an unsupported action: ${String(_exhaustive)}`,
+      );
+    }
+  }
+  if (shouldAppendEvent) {
+    await appendEventsUnderLock(
+      ePath,
+      [{ kind: "turn.queued", payload: { delivery_mode: "session_queue" } }],
+      undefined,
+      paths,
+    );
+  }
 }
 
 export async function recoverQueuedTurnInput(params: JsonObject): Promise<JsonObject> {
@@ -369,11 +457,13 @@ export async function recoverQueuedTurnInput(params: JsonObject): Promise<JsonOb
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const turn = isRecord(params.turn) ? params.turn : {};
   const turnId = String(turn.turn_id ?? "");
+  const appendMessage = params.append_message !== false;
   const numbers = applySourceNumberTokens(turn, params.source_number_tokens);
   const mPath = messagesPath(paths, sessionId);
   const ePath = eventPath(paths, sessionId, turnId);
-  await withChatLocks(paths, [mPath, ePath], () =>
-    recoverQueuedTurnInputUnlocked(paths, sessionId, turn, numbers),
+  const lockPaths = appendMessage ? [mPath, ePath] : [ePath];
+  await withChatLocks(paths, lockPaths, () =>
+    recoverQueuedTurnInputUnlocked(paths, sessionId, turn, numbers, { appendMessage }),
   );
   return { ok: true };
 }
@@ -385,7 +475,6 @@ async function applyQueuedInputMessagePatchUnlocked(
   turn: JsonObject,
   receipt: JsonObject,
   messagePatch: JsonObject,
-  allowMissingTranscript: boolean,
   turnNumbers?: SourceNumbers,
   patchNumbers?: SourceNumbers,
 ): Promise<void> {
@@ -395,7 +484,7 @@ async function applyQueuedInputMessagePatchUnlocked(
     paths,
   });
   const matches = rows.filter((r) => r.turn_id === turnId && r.role === "user");
-  if (matches.length === 0 && allowMissingTranscript) return;
+  if (matches.length === 0) return;
   if (matches.length !== 1) {
     throwChatOsError("Original queued input is unavailable");
   }
@@ -440,6 +529,171 @@ async function applyQueuedInputMessagePatchUnlocked(
   }
 }
 
+async function applyQueuedInputMutationUnlocked(
+  paths: ChatStorePaths,
+  sessionId: string,
+  turnId: string,
+  sPath: string,
+  tPath: string,
+  mPath: string,
+  ePath: string,
+  sessionParsed: { value: JsonObject; numbers: SourceNumbers },
+  turnParsed: { value: JsonObject; numbers: SourceNumbers },
+  plan: JsonObject,
+  receipt: JsonObject,
+  patchNumbers?: SourceNumbers,
+): Promise<JsonObject> {
+  const session = sessionParsed.value;
+  let turn = turnParsed.value;
+  if (turn._queue_mutation === null || turn._queue_mutation === undefined) {
+    try {
+      await recoverQueuedTurnInputUnlocked(paths, sessionId, turn, turnParsed.numbers, {
+        appendMessage: false,
+      });
+    } catch (error) {
+      if (
+        !(
+          error instanceof Error &&
+          "code" in error &&
+          (error as { code?: unknown }).code === "chat_attachment_recovery_error" &&
+          receipt.action === "cancel"
+        )
+      ) {
+        throw error;
+      }
+    }
+  }
+  // Receipt precedes all other writes so crashes stay reserved to this identity.
+  const prevTurn = turn;
+  turn = {
+    ...turn,
+    _queue_mutation: receipt,
+    _queue_original_message: Object.hasOwn(turn, "_queue_original_message")
+      ? turn._queue_original_message
+      : turn.message,
+  };
+  propagateObjectNumberTokens(prevTurn, turn, turnParsed.numbers);
+  await atomicWriteChatJson(tPath, turn, {
+    preserveMode: true,
+    numbers: turnParsed.numbers,
+    paths,
+  });
+  const messagePatch = isRecord(plan.message_patch) ? plan.message_patch : {};
+  await applyQueuedInputMessagePatchUnlocked(
+    paths,
+    mPath,
+    turnId,
+    turn,
+    receipt,
+    messagePatch,
+    turnParsed.numbers,
+    patchNumbers,
+  );
+  const event = isRecord(plan.event) ? plan.event : {};
+  const eventKind = String(event.kind ?? "");
+  const eventPayload = isRecord(event.payload) ? event.payload : {};
+  const { rows: existingEvents, numbers: existingEventNumbers } = await readJsonlParsed(
+    ePath,
+    { raiseOnError: false, paths },
+  );
+  const hasEvent = existingEvents.some(
+    (e) =>
+      e.kind === eventKind &&
+      jsonDeepEqualWithNumbers(e.payload, existingEventNumbers, eventPayload, patchNumbers),
+  );
+  if (!hasEvent) {
+    await appendEventsUnderLock(
+      ePath,
+      [{ kind: eventKind, payload: eventPayload }],
+      undefined,
+      paths,
+    );
+  }
+  session.updated_at = utcNowIso();
+  await atomicWriteChatJson(sPath, session, {
+    preserveMode: true,
+    numbers: sessionParsed.numbers,
+    paths,
+  });
+  const turnPatch = isRecord(plan.turn_patch) ? plan.turn_patch : {};
+  Object.assign(turn, turnPatch);
+  const priorOps = Array.isArray(turn._queue_operations)
+    ? [...turn._queue_operations]
+    : [];
+  turn._queue_operations = [...priorOps, receipt];
+  delete turn._queue_mutation;
+  if (receipt.action === "cancel") {
+    turn.completed_at = utcNowIso();
+  }
+  await atomicWriteChatJson(tPath, turn, {
+    preserveMode: true,
+    numbers: turnParsed.numbers,
+    paths,
+  });
+  return turn;
+}
+
+/**
+ * Idempotently finalize a persisted ``_queue_mutation`` receipt while the
+ * caller holds the canonical Session->Turn->messages->events lock chain.
+ * Live ``mutateQueuedInput`` holds those same four locks end to end, so any
+ * receipt observed here was orphaned by an interrupted writer/crash.
+ */
+export async function recoverOrphanedQueuedMutationUnlocked(
+  paths: ChatStorePaths,
+  sessionId: string,
+  turnId: string,
+  sPath: string,
+  tPath: string,
+  mPath: string,
+  ePath: string,
+  sessionParsed: { value: JsonObject; numbers: SourceNumbers },
+  turnParsed: { value: JsonObject; numbers: SourceNumbers },
+  receipt: JsonObject,
+): Promise<{ turn: JsonObject; numbers: SourceNumbers }> {
+  const request: JsonObject = {
+    operation_id: receipt.operation_id,
+    expected_revision: receipt.expected_revision,
+    action: receipt.action,
+    ...(receipt.action === "edit" ? { message: receipt.message } : {}),
+  };
+  propagateObjectNumberTokens(receipt, request, turnParsed.numbers);
+  const turn = turnParsed.value;
+  const turnInput: JsonObject = {
+    ...queuedTurnBase(turn),
+    has_acceptance: Object.hasOwn(turn, "_acceptance"),
+    input_revision: turn.input_revision ?? 0,
+    operations: turn._queue_operations ?? [],
+  };
+  const plan = planQueuedChatMutation({
+    session: sessionProjection(sessionParsed.value),
+    turn: turnInput,
+    request,
+  });
+  if (plan.action === "reject") {
+    throwChatRuntimeError(String(plan.error_code));
+  }
+  if (plan.action !== "apply") {
+    throwChatRuntimeError("queue_mutation_recovery_conflict");
+  }
+  const appliedReceipt = isRecord(plan.receipt) ? plan.receipt : receipt;
+  const updatedTurn = await applyQueuedInputMutationUnlocked(
+    paths,
+    sessionId,
+    turnId,
+    sPath,
+    tPath,
+    mPath,
+    ePath,
+    sessionParsed,
+    turnParsed,
+    plan,
+    appliedReceipt,
+    turnParsed.numbers,
+  );
+  return { turn: updatedTurn, numbers: turnParsed.numbers };
+}
+
 export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject> {
   const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
@@ -462,7 +716,7 @@ export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject>
         throwChatKeyError("chat turn was not found");
       }
       const session = sessionParsed.value;
-      let turn = turnParsed.value;
+      const turn = turnParsed.value;
       const turnInput: JsonObject = {
         ...queuedTurnBase(turn),
         has_acceptance: Object.hasOwn(turn, "_acceptance"),
@@ -479,97 +733,20 @@ export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject>
       }
       const receipt = isRecord(plan.receipt) ? plan.receipt : {};
       if (plan.action === "apply") {
-        let allowMissingTranscript = false;
-        if (turn._queue_mutation === null || turn._queue_mutation === undefined) {
-          try {
-            await recoverQueuedTurnInputUnlocked(paths, sessionId, turn, turnParsed.numbers);
-          } catch (error) {
-            if (
-              error instanceof Error &&
-              "code" in error &&
-              (error as { code?: unknown }).code === "chat_attachment_recovery_error" &&
-              receipt.action === "cancel"
-            ) {
-              allowMissingTranscript = true;
-            } else {
-              throw error;
-            }
-          }
-        } else if (receipt.action === "cancel") {
-          try {
-            validateRecoverableAttachments(turn.attachments);
-          } catch {
-            allowMissingTranscript = true;
-          }
-        }
-        // Receipt precedes all other writes so crashes stay reserved to this identity.
-        const prevTurn = turn;
-        turn = {
-          ...turn,
-          _queue_mutation: receipt,
-          _queue_original_message: Object.hasOwn(turn, "_queue_original_message")
-            ? turn._queue_original_message
-            : turn.message,
-        };
-        propagateObjectNumberTokens(prevTurn, turn, turnParsed.numbers);
-        await atomicWriteChatJson(tPath, turn, {
-          preserveMode: true,
-          numbers: turnParsed.numbers,
+        await applyQueuedInputMutationUnlocked(
           paths,
-        });
-        const messagePatch = isRecord(plan.message_patch) ? plan.message_patch : {};
-        await applyQueuedInputMessagePatchUnlocked(
-          paths,
-          mPath,
+          sessionId,
           turnId,
-          turn,
+          sPath,
+          tPath,
+          mPath,
+          ePath,
+          sessionParsed,
+          turnParsed,
+          plan,
           receipt,
-          messagePatch,
-          allowMissingTranscript,
-          turnParsed.numbers,
           requestNumbers,
         );
-        const event = isRecord(plan.event) ? plan.event : {};
-        const eventKind = String(event.kind ?? "");
-        const eventPayload = isRecord(event.payload) ? event.payload : {};
-        const { rows: existingEvents, numbers: existingEventNumbers } = await readJsonlParsed(
-          ePath,
-          { raiseOnError: false, paths },
-        );
-        const hasEvent = existingEvents.some(
-          (e) =>
-            e.kind === eventKind &&
-            jsonDeepEqualWithNumbers(e.payload, existingEventNumbers, eventPayload, requestNumbers),
-        );
-        if (!hasEvent) {
-          await appendEventsUnderLock(
-            ePath,
-            [{ kind: eventKind, payload: eventPayload }],
-            undefined,
-            paths,
-          );
-        }
-        session.updated_at = utcNowIso();
-        await atomicWriteChatJson(sPath, session, {
-          preserveMode: true,
-          numbers: sessionParsed.numbers,
-          paths,
-        });
-        const turnPatch = isRecord(plan.turn_patch) ? plan.turn_patch : {};
-        Object.assign(turn, turnPatch);
-        const priorOps = Array.isArray(turn._queue_operations)
-          ? [...turn._queue_operations]
-          : [];
-        turn._queue_operations = [...priorOps, receipt];
-        delete turn._queue_mutation;
-        if (receipt.action === "cancel") {
-          turn.completed_at = utcNowIso();
-        }
-        await atomicWriteChatJson(tPath, turn, {
-          preserveMode: true,
-          numbers: turnParsed.numbers,
-          paths,
-        });
       }
       return {
         result: {
@@ -859,11 +1036,10 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
   }
 
   const sPath = sessionPath(paths, sessionId);
-  const mPath = messagesPath(paths, sessionId);
   await assertContainedNonSymlink(paths, sPath);
   return await withChatLocks(
     paths,
-    [paths.runtimeActivationPath, sPath, mPath],
+    [paths.runtimeActivationPath, sPath],
     async () => {
       const turnsDir = join(sessionDir(paths, sessionId), "turns");
       await assertContainedNonSymlink(paths, turnsDir);
@@ -939,7 +1115,9 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
         if (!Object.hasOwn(existing, "_acceptance")) {
           const ePath = eventPath(paths, sessionId, String(existing.turn_id));
           await withChatLocks(paths, [ePath], () =>
-            recoverQueuedTurnInputUnlocked(paths, sessionId, existing, existingParsed.numbers),
+            recoverQueuedTurnInputUnlocked(paths, sessionId, existing, existingParsed.numbers, {
+              appendMessage: false,
+            }),
           );
         }
         const out: JsonObject = { turn: existing, created: false };
@@ -1039,19 +1217,9 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
         numbers: sessionParsed.numbers,
         paths,
       });
-      await appendMessageUnderLock(
-        paths,
-        sessionId,
-        {
-          role: "user",
-          text: message,
-          turnId,
-          origin: originId,
-          attachments: attachmentsPayload,
-          uploads: normalizedUploads,
-        },
-        inputNumbers,
-      );
+      // Defer appending the user message to messages.jsonl until the queued
+      // Turn is claimed for execution (or steered into the active Turn), keeping
+      // transcript order aligned with execution order.
       await withChatLocks(paths, [ePath], () =>
         appendEventsUnderLock(
           ePath,

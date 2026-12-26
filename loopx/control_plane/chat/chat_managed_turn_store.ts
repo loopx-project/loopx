@@ -3,11 +3,16 @@ import { join } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import type { SourceNumbers } from "../runtime_decode.ts";
 import {
+  planQueuedChatClaim,
+} from "../turn_driver/chat_queue_steering.ts";
+import {
   CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
   CHAT_TURN_ACCEPTANCE_REQUEST_SCHEMA,
   planChatTurnAcceptance,
 } from "../turn_driver/chat_turn_acceptance.ts";
 import {
+  queuedTurnsUnlocked,
+  recoverOrphanedQueuedMutationUnlocked,
   recoverQueuedTurnInputUnlocked,
   settleExpiredQueuedTurnsUnlocked,
   failUnrecoverableQueuedTurnUnlocked,
@@ -34,6 +39,7 @@ import {
   messagesPath,
   opaqueId,
   parseHeldLocks,
+  parseInstantMs,
   readChatJsonParsed,
   readJsonlParsed,
   readStrictTurnState,
@@ -839,56 +845,127 @@ export async function claimNextQueuedTurn(params: JsonObject): Promise<JsonObjec
     }
     const settled = await settleExpiredQueuedTurnsUnlocked(paths, sessionId, Date.now());
     const droppedKeys = [...settled.droppedKeys];
+    const queued = await queuedTurnsUnlocked(paths, sessionId, { includeReserved: true });
     const candidates =
       onlyTurnId !== null
-        ? settled.turns.filter((t) => String(t.turn_id ?? "") === onlyTurnId)
-        : settled.turns;
+        ? queued.rows.filter((t) => String(t.turn_id ?? "") === onlyTurnId)
+        : queued.rows;
     for (const turn of candidates) {
       const turnId = String(turn.turn_id);
-      if (
-        admittedGoalInstanceId !== null &&
-        turn.goal_instance_id !== admittedGoalInstanceId
-      ) {
-        throwChatValueError("queued Turn Goal instance does not match its Session");
-      }
-      try {
-        const mPath = messagesPath(paths, sessionId);
-        const ePath = eventPath(paths, sessionId, turnId);
-        await withChatLocks(paths, [mPath, ePath], () =>
-          recoverQueuedTurnInputUnlocked(paths, sessionId, turn, settled.numbers),
-        );
-      } catch (error) {
-        if (
-          typeof error === "object" &&
-          error !== null &&
-          "code" in error &&
-          (error as { code?: unknown }).code === "chat_attachment_recovery_error"
-        ) {
-          await failUnrecoverableQueuedTurnUnlocked(
+      const tPath = turnPath(paths, sessionId, turnId);
+      const mPath = messagesPath(paths, sessionId);
+      const ePath = eventPath(paths, sessionId, turnId);
+      // Share the Session->Turn->messages->events lock order with
+      // mutateQueuedInput so any observed _queue_mutation is provably orphaned
+      // by a crash (live mutations hold all four locks end to end) and can be
+      // finalized idempotently before scanning subsequent turns.
+      const attempt = await withChatLocks(paths, [tPath, mPath, ePath], async () => {
+        let curParsed = await loadTurnFromPath(tPath, paths);
+        let cur = curParsed?.value ?? null;
+        let claimPlan = planQueuedChatClaim({
+          active_turn_id: activeTurnId || null,
+          turn:
+            cur !== null
+              ? {
+                  turn_id: cur.turn_id,
+                  status: cur.status,
+                  goal_instance_id: cur.goal_instance_id ?? null,
+                  mutation: cur._queue_mutation ?? null,
+                  reservation: cur._queue_steering ?? null,
+                }
+              : null,
+          admitted_goal_instance_id: admittedGoalInstanceId,
+        });
+        let recoveredMutation = false;
+        if (claimPlan.action === "recover_mutation" && cur !== null && curParsed !== null) {
+          const recovered = await recoverOrphanedQueuedMutationUnlocked(
             paths,
             sessionId,
             turnId,
-            QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
-            error instanceof Error ? error.message : "queued Turn attachments invalid",
+            sPath,
+            tPath,
+            mPath,
+            ePath,
+            sessionParsed,
+            curParsed,
+            claimPlan.receipt,
           );
+          dropHistoryCacheForSession(paths, sessionId);
           droppedKeys.push([sessionId, turnId]);
-          if (onlyTurnId !== null) {
-            return { turn: null, status: "quarantined", dropped_keys: droppedKeys };
+          recoveredMutation = true;
+          cur = recovered.turn;
+          curParsed = { value: recovered.turn, numbers: recovered.numbers };
+          if (cur.status === "queued") {
+            const expiresMs = parseInstantMs(cur.expires_at);
+            if (expiresMs !== null && expiresMs <= Date.now()) {
+              const completed = utcNowIso();
+              cur.status = "timed_out";
+              cur.error_code = "session_queue_expired";
+              cur.error = "Queued Agent ingress expired before dispatch.";
+              cur.completed_at = completed;
+              cur.last_activity_at = completed;
+              await atomicWriteChatJson(tPath, cur, {
+                preserveMode: true,
+                numbers: curParsed.numbers,
+                paths,
+              });
+              await appendEventsUnderLock(
+                ePath,
+                [{ kind: "turn.failed", payload: { error_code: "session_queue_expired" } }],
+                undefined,
+                paths,
+              );
+              return { outcome: "skip" as const };
+            }
           }
-          continue;
+          claimPlan = planQueuedChatClaim({
+            active_turn_id: activeTurnId || null,
+            turn: {
+              turn_id: cur.turn_id,
+              status: cur.status,
+              goal_instance_id: cur.goal_instance_id ?? null,
+              mutation: cur._queue_mutation ?? null,
+              reservation: cur._queue_steering ?? null,
+            },
+            admitted_goal_instance_id: admittedGoalInstanceId,
+          });
         }
-        throw error;
-      }
-      let claimedTurn = turn;
-      let claimedNumbers = settled.numbers;
-      if (hostClaimId) {
-        const nowText = utcNowIso();
-        const tPath = turnPath(paths, sessionId, turnId);
-        const ePath = eventPath(paths, sessionId, turnId);
-        const claimRes = await withChatLocks(paths, [tPath, ePath], async () => {
-          const curParsed = await loadTurnFromPath(tPath, paths);
-          const cur = curParsed?.value;
-          if (!cur || cur.status !== "queued") return null;
+        switch (claimPlan.action) {
+          case "skip":
+            return { outcome: "skip" as const };
+          case "recover_mutation":
+            throwChatRuntimeError("queue_mutation_recovery_conflict");
+          case "reject":
+            throwChatValueError("queued Turn Goal instance does not match its Session");
+          case "claim":
+            break;
+          default: {
+            const _exhaustive: never = claimPlan;
+            throwChatValueError(`chat queue claim returned an unsupported action: ${String(_exhaustive)}`);
+          }
+        }
+        if (cur === null || curParsed === null) {
+          return { outcome: "skip" as const };
+        }
+        try {
+          await recoverQueuedTurnInputUnlocked(paths, sessionId, cur, curParsed.numbers);
+        } catch (error) {
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            (error as { code?: unknown }).code === "chat_attachment_recovery_error"
+          ) {
+            return {
+              outcome: "quarantine" as const,
+              error: error instanceof Error ? error.message : "queued Turn attachments invalid",
+            };
+          }
+          throw error;
+        }
+        dropHistoryCacheForSession(paths, sessionId);
+        if (hostClaimId) {
+          const nowText = utcNowIso();
           cur.status = "running";
           cur.host_claim_id = opaqueId(hostClaimId, "host_claim_id");
           if (admittedGoalInstanceId !== null) {
@@ -910,15 +987,31 @@ export async function claimNextQueuedTurn(params: JsonObject): Promise<JsonObjec
             undefined,
             paths,
           );
-          return curParsed;
-        });
-        if (!claimRes) {
-          return { turn: null, dropped_keys: droppedKeys };
+          if (!recoveredMutation) {
+            droppedKeys.push([sessionId, turnId]);
+          }
         }
-        claimedTurn = claimRes.value;
-        claimedNumbers = claimRes.numbers;
-        droppedKeys.push([sessionId, turnId]);
+        return { outcome: "claimed" as const, parsed: curParsed };
+      });
+      if (attempt.outcome === "skip") {
+        continue;
       }
+      if (attempt.outcome === "quarantine") {
+        await failUnrecoverableQueuedTurnUnlocked(
+          paths,
+          sessionId,
+          turnId,
+          QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+          attempt.error,
+        );
+        droppedKeys.push([sessionId, turnId]);
+        if (onlyTurnId !== null) {
+          return { turn: null, status: "quarantined", dropped_keys: droppedKeys };
+        }
+        continue;
+      }
+      const claimedTurn = attempt.parsed.value;
+      const claimedNumbers = attempt.parsed.numbers;
       const now = utcNowIso();
       session.status = "busy";
       session.active_turn_id = turnId;

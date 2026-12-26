@@ -371,6 +371,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         origin: str | None = None, message_id: str | None = None, goal_draft: dict[str, Any] | None = None,
         git_changes: dict[str, Any] | None = None,
         return_dispatch_provider: str | None = None, return_source_message_id: str | None = None,
+        queue_input_revision: int | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "session_id": session_id, "role": role, "text": str(text), "turn_id": turn_id,
@@ -378,6 +379,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             "origin": origin, "message_id": message_id, "goal_draft": goal_draft,
             "git_changes": git_changes,
             "return_dispatch_provider": return_dispatch_provider, "return_source_message_id": return_source_message_id,
+            "queue_input_revision": queue_input_revision,
         }
         if message_id and origin == "manager_followup":
             m_path = self._session_dir(session_id) / "messages.jsonl"

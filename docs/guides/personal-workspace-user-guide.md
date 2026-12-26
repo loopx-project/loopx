@@ -669,8 +669,13 @@ Searching does not send messages, start a Turn or persist the query.
 
 这不是完整会话归档：附件、工具活动、未读取历史不在文件内。历史未读完或读取失败时，
 面板与文件都会明确标注；可用原有历史入口重试，读完后重新保存。进行中的消息保留
-`pending`、`preparing`、`queued` 标记；排队后取消的指令保留 `queue_input_cancelled`，
-不会与普通已发送文本混淆。来源 Session、消息、Turn 和时间缺失时保持
+`pending`、`preparing`、`queued` 标记；排队消息在待执行期间保存在 Turn 记录中，
+仅在认领/出队（或转为实时 steering）时写入 `messages.jsonl`，因此会按时间顺序
+排在上一轮回复之后。执行前取消或过期的排队指令不会写入 `messages.jsonl` 历史
+（不会与普通已发送文本混淆；此前已写入的带 `queue_input_cancelled` 的历史旧记录
+仍可正常读取和导出）。待执行期间编辑过的指令会在队列托盘、按轮次读取及开始执行
+写入历史后展示确认后的编辑文本和 `input_revision`（消息字段
+`queue_input_revision`）。来源 Session、消息、Turn 和时间缺失时保持
 `null`，不把临时文字当成完成证据。Markdown 用文本块保留原始标记，JSON 便于后续处理。
 下载失败会显示重试提示；保存不会调用模型、发送消息、读取附件或修改原记录。
 
@@ -679,10 +684,18 @@ loaded conversation in its displayed order. Find filters do not narrow the
 download, and folded replies retain their full loaded text. This private local
 snapshot excludes attachments, tool activity and unread history; it is not a
 complete session archive. Incomplete history and in-flight message flags remain
-explicit. Queued inputs cancelled before starting retain `queue_input_cancelled`
-in both formats. Missing source identifiers and timestamps stay null. Retry a failed
-history read before saving a more complete snapshot. A failed download can be
-retried without changing the conversation or invoking a model.
+explicit. Queued web inputs stay in the Turn record while pending and are
+appended to `messages.jsonl` only when claimed/dequeued (or promoted to live
+steering), so they appear chronologically after the preceding turn's reply.
+Queued inputs cancelled or expired before execution start are not appended to
+`messages.jsonl` history; legacy historical rows previously written with
+`queue_input_cancelled` remain readable and exportable in both formats. Pending
+edited inputs show the confirmed edited text and `input_revision`
+(`queue_input_revision` on the message) in the queue tray, turn-scoped reads,
+and once written at execution start. Missing source identifiers and timestamps
+stay null. Retry a failed history read before saving a more complete snapshot.
+A failed download can be retried without changing the conversation or invoking a
+model.
 
 下图使用合成会话展示下载入口及手机上的两种格式选择。
 

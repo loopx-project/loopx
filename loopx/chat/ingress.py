@@ -180,6 +180,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             origin: str | None = None,
             message_id: str | None = None,
             goal_draft: dict[str, object] | None = None,
+            queue_input_revision: int | None = None,
         ) -> dict[str, object]: ...
 
         def release_active_turn(
@@ -331,9 +332,15 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             lock_fn=exclusive_file_lock,
         )
 
-    def _recover_queued_turn_input(self, session_id: str, turn: Mapping[str, object]) -> None:
+    def _recover_queued_turn_input(
+        self,
+        session_id: str,
+        turn: Mapping[str, object],
+        *,
+        append_message: bool = True,
+    ) -> None:
         """Finish interrupted input IO under the caller's Session fence."""
-        _recover_queued_turn_input(self, session_id, turn)
+        _recover_queued_turn_input(self, session_id, turn, append_message=append_message)
 
     def _fail_unrecoverable_queued_turn(
         self,
