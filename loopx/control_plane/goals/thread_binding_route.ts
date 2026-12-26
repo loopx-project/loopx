@@ -52,7 +52,8 @@ export function decideThreadBindingRoute(params: JsonObject): JsonObject {
       params.invoked_has_common_runtime_root,
       "invoked_has_common_runtime_root",
     );
-    return route(invokedPath, globalPath, hasRuntimeRoot || invokedHasCommonRuntimeRoot);
+    const globalHasGoal = requireBoolean(params.global_has_goal, "global_has_goal");
+    return route(invokedPath, globalPath, hasRuntimeRoot || invokedHasCommonRuntimeRoot || globalHasGoal);
   }
 
   const globalExists = requireBoolean(params.global_registry_exists, "global_registry_exists");

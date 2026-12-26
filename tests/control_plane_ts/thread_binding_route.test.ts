@@ -42,7 +42,7 @@ test("global-authoritative Goal without source_registry routes directly to globa
   });
 });
 
-test("explicit --registry project file routes to that file and enables sync only when runtime root is configured", async () => {
+test("explicit --registry project file routes to that file and syncs when runtime root or global registry owns the Goal", async () => {
   const withoutSync = await dispatchEffectRuntimeMethod(
     handlers,
     "goal.thread_binding.route.decide",
@@ -52,6 +52,7 @@ test("explicit --registry project file routes to that file and enables sync only
       invoked_registry_path: "/repo/.loopx/registry.json",
       invoked_registry_exists: true,
       invoked_has_goal: true,
+      global_has_goal: false,
     },
   ) as Record<string, unknown>;
   assert.equal(withoutSync.kind, "route");
@@ -68,10 +69,32 @@ test("explicit --registry project file routes to that file and enables sync only
       invoked_registry_path: "/repo/.loopx/registry.json",
       invoked_registry_exists: true,
       invoked_has_goal: true,
+      global_has_goal: false,
     },
   ) as Record<string, unknown>;
   assert.equal(withSync.kind, "route");
   assert.equal(withSync.sync_to_global, true);
+
+  const withGlobalGoal = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.thread_binding.route.decide",
+    {
+      ...baseFacts,
+      explicit_registry: true,
+      has_runtime_root: false,
+      invoked_has_common_runtime_root: false,
+      invoked_registry_path: "/repo/.loopx/registry.json",
+      invoked_registry_exists: true,
+      invoked_has_goal: true,
+      global_has_goal: true,
+    },
+  ) as Record<string, unknown>;
+  assert.deepEqual(withGlobalGoal, {
+    kind: "route",
+    target_registry: "/repo/.loopx/registry.json",
+    global_registry: "/runtime/registry.global.json",
+    sync_to_global: true,
+  });
 });
 
 test("project source_registry inside repo routes with sync_to_global=true and rejects invalid/missing/stale targets", async () => {

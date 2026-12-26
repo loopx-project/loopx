@@ -646,13 +646,10 @@ def _resolve_thread_binding_target(
         if explicit_registry and invoked_resolved != global_resolved
         else (False, None, False)
     )
-    global_exists, global_goal, _ = (
-        (False, None, False)
-        if explicit_registry and invoked_resolved != global_resolved
-        else _registry_goal_fact(global_resolved, args.goal_id)
-    )
-    raw_source = global_goal.get("source_registry") if isinstance(global_goal, dict) else None
-    raw_repo = global_goal.get("repo") if isinstance(global_goal, dict) else None
+    global_exists, global_goal, _ = _registry_goal_fact(global_resolved, args.goal_id)
+    use_global_source = not (explicit_registry and invoked_resolved != global_resolved)
+    raw_source = global_goal.get("source_registry") if use_global_source and isinstance(global_goal, dict) else None
+    raw_repo = global_goal.get("repo") if use_global_source and isinstance(global_goal, dict) else None
     source_resolved = Path(str(raw_source)).expanduser().resolve() if raw_source else None
     repo_resolved = Path(str(raw_repo)).expanduser().resolve() if raw_repo else None
     can_read_source = (

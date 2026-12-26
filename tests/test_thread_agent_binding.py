@@ -1226,3 +1226,110 @@ def test_bind_agent_thread_fails_closed_with_typed_error_kinds_for_broken_routes
     # None of the failed routes mutated global_path
     for g in json.loads(global_path.read_text(encoding="utf-8"))["goals"]:
         assert "thread_agent_bindings" not in g["coordination"]
+
+
+def _default_runtime_project_and_global_registries(tmp_path: Path) -> tuple[Path, Path]:
+    from loopx import paths
+
+    repo = tmp_path / "repo"
+    source = _registry(repo, ["agent-a"])
+    data = json.loads(source.read_text(encoding="utf-8"))
+    data["goals"][0]["repo"] = str(repo)
+    assert "common_runtime_root" not in data
+    source.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    runtime = paths.DEFAULT_RUNTIME_ROOT
+    assert sync_project_registry_to_global(
+        registry_path=source, runtime_root_override=str(runtime), goal_id="goal"
+    )["ok"]
+    return source, global_registry_path(runtime)
+
+
+def _run_cli_json(argv: list[str]) -> tuple[int, dict[str, object]]:
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = cli_main(["--format", "json", *argv])
+    return code, json.loads(output.getvalue())
+
+
+def test_bind_agent_thread_explicit_project_registry_syncs_when_global_registers_goal(
+    tmp_path: Path,
+) -> None:
+    source, global_path = _default_runtime_project_and_global_registries(tmp_path)
+
+    code, bound = _run_cli_json([
+        "--registry", str(source),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-s8",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert code == 0, bound
+    assert bound["ok"] is True
+    assert bound["global_sync"]["ok"] is True
+    assert bound["global_sync"]["wrote"] is True
+    assert bound["registration_readback"] == {"verified": True}
+
+    expected = [{"host_surface": "workbench", "thread_id": "thread-s8", "agent_id": "agent-a"}]
+    for path in (source, global_path):
+        rows = json.loads(path.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+        assert rows == expected
+
+    res_code, resolved = _run_cli_json([
+        "--registry", str(global_path),
+        "resolve-agent-thread",
+        "--host-surface", "workbench",
+        "--thread-id", "thread-s8",
+    ])
+    assert res_code == 0, resolved
+    assert resolved["status"] == "bound"
+    assert resolved["goal_id"] == "goal"
+    assert resolved["agent_id"] == "agent-a"
+
+
+def test_unbind_agent_thread_explicit_project_registry_without_runtime_root_clears_global(
+    tmp_path: Path,
+) -> None:
+    source, global_path = _default_runtime_project_and_global_registries(tmp_path)
+
+    bind_code, bound = _run_cli_json([
+        "--runtime-root", str(global_path.parent),
+        "--registry", str(source),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-unbind",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert bind_code == 0, bound
+    assert bound["global_sync"]["wrote"] is True
+
+    unbind_code, unbound = _run_cli_json([
+        "--registry", str(source),
+        "unbind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-unbind",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert unbind_code == 0, unbound
+    assert unbound["ok"] is True
+    assert unbound["global_sync"]["ok"] is True
+    assert unbound["global_sync"]["wrote"] is True
+    assert unbound["registration_readback"] == {"verified": True}
+
+    for path in (source, global_path):
+        rows = json.loads(path.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+        assert rows == []
+
+    res_code, resolved = _run_cli_json([
+        "--registry", str(global_path),
+        "resolve-agent-thread",
+        "--host-surface", "workbench",
+        "--thread-id", "thread-unbind",
+    ])
+    assert res_code == 0, resolved
+    assert resolved["status"] == "missing"
