@@ -172,3 +172,44 @@ def render_index_duplicate_inspection_markdown(payload: Mapping[str, object]) ->
         rows=(row(group) for group in _mapping_list(payload.get("groups"))),
     )
     return rendered if isinstance(rendered, str) else "\n".join(rendered)
+
+
+def render_log_cold_archive_markdown(payload: Mapping[str, object]) -> str:
+    totals = _as_mapping(payload.get("totals"))
+    rows: list[tuple[object, ...]] = []
+    for goal in _mapping_list(payload.get("goals")):
+        goal_id = goal.get("goal_id")
+        for key in ("run_index", "rollout_event_log"):
+            entry = _as_mapping(goal.get(key))
+            if not entry:
+                continue
+            segment = _as_mapping(entry.get("segment"))
+            rows.append(
+                (
+                    markdown_code(goal_id),
+                    markdown_code(key),
+                    markdown_code(entry.get("archived_record_count")),
+                    markdown_code(entry.get("retained_record_count")),
+                    markdown_code(entry.get("before_bytes")),
+                    markdown_code(entry.get("after_bytes")),
+                    markdown_code(segment.get("segment_file") if segment else None),
+                )
+            )
+    rendered = _markdown_report_lines(
+        "LoopX Runtime Log Cold Archive",
+        payload,
+        [
+            ("dry_run", payload.get("dry_run")),
+            ("executed", payload.get("executed")),
+            ("target", payload.get("target")),
+            ("retain_days", payload.get("retain_days")),
+            ("checked_goals", payload.get("checked_goal_count")),
+            ("archived_records", totals.get("archived_record_count")),
+            ("retained_records", totals.get("retained_record_count")),
+            ("before_bytes", totals.get("before_bytes")),
+            ("after_bytes", totals.get("after_bytes")),
+        ],
+        columns=("goal", "log", "archived", "retained", "before_bytes", "after_bytes", "segment"),
+        rows=rows,
+    )
+    return rendered if isinstance(rendered, str) else "\n".join(rendered)
