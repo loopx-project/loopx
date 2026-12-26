@@ -4,8 +4,22 @@ import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
-import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
+import type { Thread } from '../src/api.js';
 import { t } from '../src/i18n';
+import {
+  criterionStates,
+  displayStatus,
+  goalHasFirstScreenAcceptanceTree,
+  parseContract,
+  parseMountedVerifyTree,
+  parseObservation,
+  pickPreparedPlan,
+  resolveAcceptanceTreeView,
+  resolveThreadOverviewOpenState,
+  useThreadOverviewOpenState,
+  type Checks,
+} from '../src/loopx/acceptance.js';
 import type { LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -2534,5 +2548,363 @@ test('External Goal Overview ignores a delayed empty initial GET after manual re
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
+  }
+});
+
+test('first-screen AcceptanceTree covers partial-contract GoalDetails Overview, bound LoopxGoalGroup card, read-only guard, and zero-noise desktop overview auto-open', async () => {
+  const saved = globalThis.fetch;
+  let acceptanceGetCount = 0;
+  let postCount = 0;
+  let currentContract: Record<string, unknown> = {};
+  const openedSections: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') postCount += 1;
+    if (url.includes('status.json')) {
+      return Response.json({
+        goal_filter: 'g-partial',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-partial',
+            status: 'active',
+            user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+            agent_todos: { items: [], total_count: 2, open_count: 1, done_count: 1 },
+          }],
+        },
+      });
+    }
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    if (url.includes('/api/loopx/api/chat/goal-bar')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        goal_bar: {
+          binding: { goal_id: 'g-bound', permission: 'workspace_auto' },
+          state: { title: 'F2 Multi-Hop CLI Retrieval', summary: 'P99 <= 15ms & RSS <= 256MB', todos_done: 1, todos_total: 2 },
+          freshness: 'fresh',
+          observed_at: '2026-12-12T00:00:00Z',
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/loopx/api/chat/goal-acceptance')) {
+      acceptanceGetCount += 1;
+      const gid = new URL(url, 'http://localhost').searchParams.get('goal_id') ?? 'g-partial';
+      return new Response(JSON.stringify({
+        ok: true,
+        goal_id: gid,
+        provider_revision: 'sqlite:rev-10',
+        goal_acceptance_contract: currentContract,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  }) as typeof fetch;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    currentContract = { acceptance_tree: rawQuantitativeTree };
+
+    // Path 1A: Unbound GoalDetails Overview whose status carried a partial contract (`goal_objective` only -> non-null `contract` without `acceptanceTree`) MUST still fallback-read and render AcceptanceTreeAdaptiveCard!
+    const partialObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-partial',
+      coverage: 'partial',
+      goal_acceptance_contract: { goal_objective: 'Maximize recall' },
+    });
+    assert.ok(partialObs?.contract);
+    assert.equal(partialObs?.contract?.acceptanceTree, undefined);
+    const partialGoal: LoopxGoal = {
+      goalId: 'g-partial',
+      parentId: null,
+      title: 'Partial Observation Goal',
+      objective: 'Maximize recall',
+      status: 'active',
+      activationState: 'active',
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: [],
+      acceptance: partialObs,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-partial',
+        goal: partialGoal,
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(acceptanceGetCount, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+
+    // Path 1B: When `status` already inlines `acceptance_tree`, GoalDetails Overview renders synchronously with 0 extra `/goal-acceptance` fetches!
+    await act(async () => renderer!.unmount());
+    acceptanceGetCount = 0;
+    const inlineObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-partial',
+      coverage: 'partial',
+      goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-partial',
+        goal: { ...partialGoal, acceptance: inlineObs },
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(acceptanceGetCount, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+
+    // Path 2A: Bound `LoopxGoalGroup` on a `{}` legacy Goal stays 100% quiet (0 acceptance cards, 0 extra tabs)
+    await act(async () => renderer!.unmount());
+    currentContract = {};
+    const mkBoundThread = (goalId: string): Thread => ({
+      id: `thr-${goalId}`,
+      agent: 'codex',
+      title: 'Session',
+      cwd: '/tmp/proj',
+      createdAt: '2026-12-12T00:00:00Z',
+      updatedAt: '2026-12-12T00:00:00Z',
+      status: 'idle',
+      waiting: false,
+      loopx: { goalId, permission: 'workspace_auto' },
+      loopxInfo: { goalId, goalTitle: 'Bound Goal', missing: false },
+    } as unknown as Thread);
+
+    const plainBoundGoal: LoopxGoal = {
+      ...partialGoal,
+      goalId: 'g-plain',
+      acceptance: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxGoalGroup, {
+        token: 'tok',
+        thread: mkBoundThread('g-plain'),
+        goal: plainBoundGoal,
+        onChanged() {},
+        onOpenSection: (sec) => openedSections.push(sec),
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-overview-open-acceptance' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-overview-open-research' }).length, 0);
+
+    // Path 2B: Bound `LoopxGoalGroup` with AcceptanceTree renders compact climbing curve + 1-click Acceptance & Research buttons
+    await act(async () => renderer!.unmount());
+    const boundTreeObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-bound',
+      coverage: 'partial',
+      goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    const boundTreeGoal: LoopxGoal = {
+      ...partialGoal,
+      goalId: 'g-bound',
+      title: 'F2 Multi-Hop CLI Retrieval',
+      acceptance: boundTreeObs,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxGoalGroup, {
+        token: 'tok',
+        thread: mkBoundThread('g-bound'),
+        goal: boundTreeGoal,
+        onChanged() {},
+        onOpenSection: (sec) => openedSections.push(sec),
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+    assert.equal(renderer!.root.findAllByType('svg').some(n => n.props.className === 'acceptance-tree-curve'), true);
+    renderer!.root.findByProps({ 'data-testid': 'goal-overview-open-acceptance' }).props.onClick();
+    renderer!.root.findByProps({ 'data-testid': 'goal-overview-open-research' }).props.onClick();
+    assert.deepEqual(openedSections, ['acceptance', 'research']);
+
+    // Path 2B-ro: Read-only link session (`writable=false`) renders the AcceptanceTree card cleanly with 0 owner-gate write buttons and 0 writes.
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = create(React.createElement(LoopxGoalGroup, {
+        token: 'tok-readonly',
+        thread: mkBoundThread('g-bound'),
+        goal: boundTreeGoal,
+        writable: false,
+        onChanged() {},
+        onOpenSection: (sec) => openedSections.push(sec),
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+    const roGate = renderer!.root.findAllByProps({ 'data-testid': 'acceptance-owner-gate' });
+    assert.equal(roGate.length, 1);
+    assert.equal(roGate[0]!.findAllByType('button').length, 0, 'read-only session must expose zero owner-gate write buttons');
+    assert.equal(postCount, 0);
+
+    // Path 2C: Desktop overview dock auto-open & manual dismiss rules
+    assert.equal(goalHasFirstScreenAcceptanceTree(null, null), false);
+    assert.equal(goalHasFirstScreenAcceptanceTree(plainBoundGoal, 'g-plain'), false);
+    assert.equal(goalHasFirstScreenAcceptanceTree(boundTreeGoal, 'g-bound'), true);
+
+    const dismissed = new Set<string>();
+    // Non-Goal chat or `{}` Goal stays closed when storedOpen is false
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: false, threadKey: 'local:chat-1', dismissedKeys: dismissed }), false);
+    // Bound Goal with AcceptanceTree auto-opens on desktop without mutating storedOpen
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: true, threadKey: 'local:thr-g-bound', dismissedKeys: dismissed }), true);
+    // Manual collapse on `local:thr-g-bound` is respected for that session while leaving sibling AcceptanceTree Goals eligible
+    dismissed.add('local:thr-g-bound');
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: true, threadKey: 'local:thr-g-bound', dismissedKeys: dismissed }), false);
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: true, threadKey: 'local:thr-g-other', dismissedKeys: dismissed }), true);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('overview cache updates do not reissue reads after gate decisions or task completion', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let reads = 0;
+  let writes = 0;
+  const goalId = 'g-quant';
+  const contract = parseContract({ acceptance_tree: rawQuantitativeTree })!;
+  const tree = resolveAcceptanceTreeView(contract)!;
+  function Overview({ running }: { running: boolean }) {
+    const [cached, setCached] = React.useState<typeof tree | null>(tree);
+    return React.createElement(LoopxGoalGroup, {
+      token: 'tok', thread: { id: 'sample', status: running ? 'running' : 'idle',
+        loopx: { goalId, permission: 'workspace_auto' },
+        loopxInfo: { goalId, goalTitle: 'Bound Goal', missing: false } } as unknown as Thread,
+      onChanged() {}, prefetchedTree: cached, onLiveTreeResolved: (_, value) => setCached(value),
+    });
+  }
+  globalThis.fetch = async (input, init) => {
+    if (!String(input).includes('goal-acceptance')) return Response.json({});
+    if (init?.method === 'POST') {
+      if (++writes === 1) return Response.json({ error: 'conflict' }, { status: 409 });
+    } else if (++reads > 5) throw new Error('unexpected refresh loop');
+    return Response.json({ ok: true, goal_id: goalId, provider_revision: 'current',
+      goal_acceptance_contract: { acceptance_tree: { ...rawQuantitativeTree,
+        ...(writes === 2 ? { revision: 4, pending_owner_gate: null } : {}) } } });
+  };
+  const decide = () => renderer!.root.findByProps({ 'data-testid': 'acceptance-owner-gate' }).findAllByType('button')[0]!.props.onClick();
+  try {
+    await act(async () => { renderer = create(React.createElement(Overview, { running: true })); await tick(); });
+    assert.equal(reads, 0);
+    await act(async () => { await decide(); await tick(); });
+    assert.equal(renderer!.root.findByProps({ role: 'alert' }).children.join(''), t('loopx.accept.unconfirmed'));
+    await act(async () => { await decide(); await tick(); });
+    assert.equal(writes, 2);
+    assert.equal(reads, 3);
+    await act(async () => { renderer!.update(React.createElement(Overview, { running: false })); await tick(); });
+    assert.equal(reads, 4);
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('useThreadOverviewOpenState keeps ordinary chats A -> B -> A aligned with global overview toggle while preserving tree-bound manual collapse', async () => {
+  let latestState: { open: boolean; storedOpen: boolean; setOpen: (next: boolean) => void; dismissedSize: number } | null = null;
+
+  function Harness({ threadKey, autoEligible }: { threadKey: string | null; autoEligible: boolean }) {
+    const [storedOpen, setStoredOpen] = React.useState(true);
+    const { open, setOpen, dismissedKeys } = useThreadOverviewOpenState({
+      storedOpen,
+      setStoredOpen,
+      autoEligible,
+      threadKey,
+    });
+    latestState = { open, storedOpen, setOpen, dismissedSize: dismissedKeys.size };
+    return React.createElement('div', {
+      'data-open': String(open),
+      'data-stored': String(storedOpen),
+    });
+  }
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    // 1. Ordinary chat A (no AcceptanceTree -> autoEligible=false), initial global overview open
+    await act(async () => {
+      renderer = create(React.createElement(Harness, { threadKey: 'local:chat-a', autoEligible: false }));
+    });
+    assert.equal(latestState!.storedOpen, true);
+    assert.equal(latestState!.open, true);
+
+    // 2. Close overview in ordinary chat A -> updates global storedOpen=false without recording per-thread dismissal
+    await act(async () => {
+      latestState!.setOpen(false);
+    });
+    assert.equal(latestState!.storedOpen, false);
+    assert.equal(latestState!.open, false);
+    assert.equal(latestState!.dismissedSize, 0);
+
+    // 3. Switch to ordinary chat B -> stays closed, then user reopens overview in B
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:chat-b', autoEligible: false }));
+    });
+    assert.equal(latestState!.open, false);
+    await act(async () => {
+      latestState!.setOpen(true);
+    });
+    assert.equal(latestState!.storedOpen, true);
+    assert.equal(latestState!.open, true);
+
+    // 4. Switch back to ordinary chat A -> follows global storedOpen=true and reopens immediately (stored=true, visible=true)
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:chat-a', autoEligible: false }));
+    });
+    assert.equal(latestState!.storedOpen, true);
+    assert.equal(latestState!.open, true, 'ordinary chat A must follow global reopen in B');
+
+    // 5. Close global overview in A, then switch to tree-bound thread T1 (autoEligible=true) -> T1 auto-expands without mutating storedOpen
+    await act(async () => {
+      latestState!.setOpen(false);
+    });
+    assert.equal(latestState!.storedOpen, false);
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:tree-1', autoEligible: true }));
+    });
+    assert.equal(latestState!.storedOpen, false);
+    assert.equal(latestState!.open, true);
+
+    // 6. Manually collapse tree-bound thread T1 -> T1 records session dismissal while sibling tree-bound T2 still auto-expands
+    await act(async () => {
+      latestState!.setOpen(false);
+    });
+    assert.equal(latestState!.open, false);
+    assert.equal(latestState!.dismissedSize, 1);
+
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:tree-2', autoEligible: true }));
+    });
+    assert.equal(latestState!.open, true, 'sibling tree-bound thread T2 must still auto-expand');
+
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:tree-1', autoEligible: true }));
+    });
+    assert.equal(latestState!.open, false, 'manually dismissed tree-bound thread T1 must stay collapsed');
+
+    // 7. Reopening T1 clears T1 dismissal without forcing ordinary chats open
+    await act(async () => {
+      latestState!.setOpen(true);
+    });
+    assert.equal(latestState!.open, true);
+    assert.equal(latestState!.storedOpen, false);
+    assert.equal(latestState!.dismissedSize, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
   }
 });
