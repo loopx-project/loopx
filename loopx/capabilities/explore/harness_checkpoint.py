@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .explore_regular_file_io import atomic_write_regular_bytes, read_regular_text
 from .router_state import is_router_state
 
 
@@ -13,16 +14,15 @@ HARNESS_CHECKPOINT_SCHEMA_VERSION = "loopx_explore_harness_checkpoint_v0"
 def write_arm_checkpoint(path: Path, payload: Mapping[str, Any]) -> None:
     """Replace a restart contract only after the complete JSON is durable."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_regular_bytes(
+        path,
+        encoded,
+        mode=0o600,
+        reject_existing_symlink=True,
+        reject_existing_hardlinks=True,
+        fsync_directory=True,
+    )
 
 
 def load_arm_checkpoint(
@@ -30,10 +30,10 @@ def load_arm_checkpoint(
     *,
     expected_signature: Mapping[str, Any],
 ) -> dict[str, Any]:
-    if not path.exists():
-        raise ValueError(f"resume checkpoint does not exist: {path}")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        payload = json.loads(read_regular_text(path, encoding="utf-8-sig"))
+    except FileNotFoundError as error:
+        raise ValueError(f"resume checkpoint does not exist: {path}") from error
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"resume checkpoint is unreadable or invalid JSON: {path}") from error
     if not isinstance(payload, dict):

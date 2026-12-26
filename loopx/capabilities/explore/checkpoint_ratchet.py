@@ -15,12 +15,19 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any
 
 from ...control_plane.runtime.file_paths import open_binary_read_sharing_delete
+from .explore_regular_file_io import (
+    atomic_write_regular_bytes,
+    open_regular_binary_read,
+    read_regular_bytes,
+    read_regular_json,
+    reject_symlink_or_non_regular_if_exists,
+)
 from .quantitative_planning import _as_dict, _as_list, _call_ts_owner
 
 CHECKPOINT_RATCHET_REPORT_SCHEMA = "loopx_explore_checkpoint_ratchet_report_v0"
@@ -95,12 +102,16 @@ def capture_workspace_git_tree(
     root = verify_git_worktree_root(workspace_dir)
     idx_proc = _git_run(["rev-parse", "--git-path", "index"], cwd=root)
     real_index_raw = idx_proc.stdout.decode("utf-8").strip()
-    real_index = (root / real_index_raw).resolve() if not os.path.isabs(real_index_raw) else Path(real_index_raw)
+    real_index = (root / real_index_raw) if not os.path.isabs(real_index_raw) else Path(real_index_raw)
 
     with tempfile.TemporaryDirectory(prefix="loopx-cp-idx-") as tmpdir:
         temp_index = Path(tmpdir) / "index"
-        if real_index.is_file():
-            shutil.copy2(real_index, temp_index)
+        try:
+            index_bytes = read_regular_bytes(real_index, reject_hardlinks=False)
+        except FileNotFoundError:
+            index_bytes = None
+        if index_bytes is not None:
+            atomic_write_regular_bytes(temp_index, index_bytes, mode=0o600, fsync_directory=False)
         env = dict(os.environ)
         env["GIT_INDEX_FILE"] = str(temp_index)
 
@@ -409,9 +420,10 @@ def _ratchet_store_path(runtime_root: Path, goal_id: str) -> Path:
 
 def _load_ratchet_store(runtime_root: Path, goal_id: str) -> dict[str, Any]:
     path = _ratchet_store_path(runtime_root, goal_id)
-    if not path.is_file():
+    try:
+        data = read_regular_json(path)
+    except FileNotFoundError:
         return {"schema_version": CHECKPOINT_RATCHET_STORE_SCHEMA, "goal_id": goal_id, "nodes": {}}
-    data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         return {"schema_version": CHECKPOINT_RATCHET_STORE_SCHEMA, "goal_id": goal_id, "nodes": {}}
     nodes = data.get("nodes")
@@ -426,7 +438,13 @@ def read_checkpoint_ratchet_overview(runtime_root: Path, goal_id: str) -> dict[s
     """Read the compact view at the start of the same atomically written store."""
     path = _ratchet_store_path(runtime_root, goal_id)
     try:
-        with open_binary_read_sharing_delete(path) as handle:
+        if sys.platform == "win32":
+            if reject_symlink_or_non_regular_if_exists(path, reject_hardlinks=True) is None:
+                return None
+            handle_ctx = open_binary_read_sharing_delete(path)
+        else:
+            handle_ctx = open_regular_binary_read(path, reject_hardlinks=True)
+        with handle_ctx as handle:
             # Legacy state has archived checkpoints, but no per-attempt
             # executed decisions. Do not reconstruct them from scores.
             start = handle.read(len(_OVERVIEW_PREFIX))
@@ -480,7 +498,6 @@ def _checkpoint_overview(goal_id: str, nodes: dict[str, Any]) -> dict[str, Any]:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any], *, compact_overview: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     overview = None
     if compact_overview:
         # The preview uses only typed metric fields and fixed-size checkpoint
@@ -488,25 +505,21 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], *, compact_overview:
         overview = json.dumps(payload["overview"], ensure_ascii=True, separators=(",", ":"))
         if len(overview) > _OVERVIEW_BYTES:
             overview = json.dumps({"goal_id": payload["goal_id"], "series": [], "partial": True})
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as fh:
-        if overview is not None:
-            fh.write(_OVERVIEW_PREFIX + overview + ",\n")
-            remainder = {key: value for key, value in payload.items() if key != "overview"}
-            chunks = json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(remainder)
-            next(chunks)  # The header already opened the object.
-            fh.writelines(chunks)
-        else:
-            json.dump(payload, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-        tmp_path = Path(fh.name)
-    os.replace(tmp_path, path)
+    if overview is not None:
+        remainder = {key: value for key, value in payload.items() if key != "overview"}
+        chunks = json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(remainder)
+        next(chunks)  # The header already opened the object.
+        serialized = _OVERVIEW_PREFIX + overview + ",\n" + "".join(chunks) + "\n"
+    else:
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_regular_bytes(
+        path,
+        serialized.encode("utf-8"),
+        mode=0o600,
+        reject_existing_symlink=True,
+        reject_existing_hardlinks=True,
+        fsync_directory=True,
+    )
 
 
 def evaluate_checkpoint_ratchet_decision(params: dict[str, Any]) -> dict[str, Any]:
