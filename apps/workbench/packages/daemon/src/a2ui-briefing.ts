@@ -22,11 +22,32 @@ export interface ComparisonMatrix {
   rows: { label: string; cells: string[]; highlight?: typeof highlights[number]; badge?: string }[];
 }
 
+export interface InsightDecisionOption {
+  id: string;
+  label: string;
+  summary?: string;
+  recommended?: boolean;
+  tradeoffs?: string[];
+  previewUrl?: string;
+}
+
+export interface InsightDeckItem {
+  kind: typeof insightKinds[number];
+  title: string;
+  detail?: string;
+  actionPrompt?: string;
+  actionLabel?: string;
+  /** Declarative hint pointing to a canonical Core user todo_id; never grants authority by itself. */
+  todoId?: string;
+  /** Declarative structured options for in-place AUI decision selection (kind='decision' only). */
+  options?: InsightDecisionOption[];
+}
+
 export interface InsightDeck {
   id: string;
   type: 'InsightDeck';
   title: string;
-  items: { kind: typeof insightKinds[number]; title: string; detail?: string; actionPrompt?: string; actionLabel?: string }[];
+  items: InsightDeckItem[];
 }
 
 type Fields = Record<string, unknown>;
@@ -37,6 +58,30 @@ const plain = (v: unknown, max: number) => typeof v === 'string' && v.length <= 
   && !/[\x00-\x1f\x7f]|<\s*[a-z!/?]|\b(?:javascript|vbscript)\s*:|\b(?:data:text\/html|file:\/\/)|\/data\d+\//i.test(v);
 const optional = (v: unknown, max: number) => v === undefined || plain(v, max);
 const member = (v: unknown, values: readonly string[]) => typeof v === 'string' && values.includes(v);
+const safeHttpUrl = (v: unknown) => {
+  if (typeof v !== 'string' || v.length > 512 || !plain(v, 512)) return false;
+  try {
+    const parsed = new URL(v);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+};
+const validDecisionOptions = (v: unknown): boolean => {
+  if (v === undefined) return true;
+  if (!list(v, 1, 6)) return false;
+  const seen = new Set<string>();
+  return v.every(opt => {
+    if (!record(opt) || !only(opt, ['id', 'label', 'summary', 'recommended', 'tradeoffs', 'previewUrl'])) return false;
+    if (!plain(opt.id, 32) || !plain(opt.label, 80) || !optional(opt.summary, 200)) return false;
+    if (seen.has(opt.id as string)) return false;
+    seen.add(opt.id as string);
+    if (opt.recommended !== undefined && typeof opt.recommended !== 'boolean') return false;
+    if (opt.tradeoffs !== undefined && (!list(opt.tradeoffs, 1, 4) || !opt.tradeoffs.every(entry => plain(entry, 120)))) return false;
+    if (opt.previewUrl !== undefined && !safeHttpUrl(opt.previewUrl)) return false;
+    return true;
+  });
+};
 
 export const bannerFields = {
   title: (v: unknown) => plain(v, 96), subtitle: (v: unknown) => plain(v, 240),
@@ -67,10 +112,13 @@ export function validBriefing(node: Fields, binding: (v: unknown) => boolean): b
     }
     case 'InsightDeck':
       return only(data, ['title', 'items']) && list(items, 1, 5)
-        && items.every(row => record(row) && only(row, ['kind', 'title', 'detail', 'actionPrompt', 'actionLabel'])
+        && items.every(row => record(row) && only(row, ['kind', 'title', 'detail', 'actionPrompt', 'actionLabel', 'todoId', 'options'])
           && member(row.kind, insightKinds) && plain(row.title, 96) && optional(row.detail, 200)
           && optional(row.actionPrompt, 360) && optional(row.actionLabel, 32)
-          && (row.actionLabel === undefined || row.actionPrompt !== undefined));
+          && optional(row.todoId, 64)
+          && (row.kind === 'decision' || (row.todoId === undefined && row.options === undefined))
+          && validDecisionOptions(row.options)
+          && (row.actionLabel === undefined || row.actionPrompt !== undefined || row.todoId !== undefined || row.options !== undefined));
     default:
       return false;
   }

@@ -911,3 +911,47 @@ test('deliveryChecks emits deferred, dependency edges, and https-only links matc
   };
   assert.ok(web.validateGoalSurfaceDataModel(unsafeModel, 'goal-1').length > 0);
 });
+
+test('InsightDeck validates declarative decision todoId/options and rejects unsafe URLs, duplicates, or non-decision options', () => {
+  const validSurface = {
+    version: A2UI_VERSION,
+    catalogId: A2UI_CATALOG_ID,
+    surfaceId: 'goal-g-explore',
+    rootId: 'r',
+    components: [
+      { id: 'r', type: 'Stack', children: ['i'] },
+      {
+        id: 'i',
+        type: 'InsightDeck',
+        title: '待决策',
+        items: [{
+          kind: 'decision',
+          title: '选择 Solutions 布局',
+          detail: '选择后可解锁 Slice 3b。',
+          actionLabel: '选择方案',
+          todoId: 'todo_solutions_layout',
+          options: [
+            { id: 'A', label: '方案 A：紧凑单行', summary: '信息密度平衡', recommended: true, tradeoffs: ['首屏简洁'], previewUrl: 'https://example.com/preview-a' },
+            { id: 'B', label: '方案 B：卡片网格', summary: '对比直观', tradeoffs: ['纵向略长'] },
+          ],
+        }],
+      },
+    ],
+  };
+  assert.equal(validateA2UISurface(validSurface).ok, true);
+
+  // Reject unsafe javascript: previewUrl
+  const unsafeUrl = structuredClone(validSurface);
+  unsafeUrl.components[1].items[0].options[0].previewUrl = 'javascript:alert(1)';
+  assert.equal(validateA2UISurface(unsafeUrl).ok, false);
+
+  // Reject duplicate option IDs
+  const dupId = structuredClone(validSurface);
+  dupId.components[1].items[0].options[1].id = 'A';
+  assert.equal(validateA2UISurface(dupId).ok, false);
+
+  // Reject options/todoId on non-decision insight kinds
+  const wrongKind = structuredClone(validSurface);
+  wrongKind.components[1].items[0].kind = 'risk';
+  assert.equal(validateA2UISurface(wrongKind).ok, false);
+});

@@ -7,10 +7,12 @@
  * down, says so: it is never drawn as a zero, and a trend keeps its gaps.
  */
 import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
-import type { MilestoneTrack, ComparisonMatrix, InsightDeck } from '../../../daemon/src/a2ui-briefing';
+import type { MilestoneTrack, ComparisonMatrix, InsightDeck, InsightDeckItem } from '../../../daemon/src/a2ui-briefing';
 import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
+import { canOpenDecisionPage } from './GoalDecisionPage';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
+import { isTaskDone } from '../loopx/tasks';
 import { AcceptanceTreeAdaptiveCard, DeliveryChecks, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
 import { GoalHorizon } from './GoalHomeArt';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
@@ -39,6 +41,8 @@ export interface SurfaceContext {
   coreHost?: string;
   /** Opens the Goal's acceptance view from unavailable/empty delivery check recovery controls. */
   onOpenAcceptance?: () => void;
+  /** Opens an in-place AUI decision page for an InsightDeck decision item instead of jumping to chat. */
+  onOpenDecision?: (item: InsightDeckItem) => void;
   /** Local preview only. The selected solution still comes from the document. */
   trialId?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
@@ -199,7 +203,7 @@ const milestoneState = {
   done: 'loopx.tasks.state.done', active: 'loopx.running', blocked: 'loopx.tasks.state.blocked', pending: 'loopx.tasks.state.open',
 } as const;
 
-function Briefing({ component, resolve }: { component: MilestoneTrack | ComparisonMatrix | InsightDeck; resolve: Resolve }) {
+function Briefing({ component, resolve, ctx }: { component: MilestoneTrack | ComparisonMatrix | InsightDeck; resolve: Resolve; ctx: SurfaceContext }) {
   const actions = useContext(GoalItemActions);
   const title = text(resolve(component.title));
   const subtitle = 'subtitle' in component && component.subtitle;
@@ -234,15 +238,28 @@ function Briefing({ component, resolve }: { component: MilestoneTrack | Comparis
       })}
     </ol>}
     {component.type === 'ComparisonMatrix' && <Matrix matrix={component} />}
-    {component.type === 'InsightDeck' && component.items.map(({ kind, title, detail, actionPrompt, actionLabel }, i) => {
-      const Mark = kind === 'conclusion' ? IconCheckCircle : kind === 'decision' ? IconTarget : IconAlertTriangle;
-      return <article className="gs-insight" key={i} data-kind={kind}>
+    {component.type === 'InsightDeck' && component.items.map((item, i) => {
+      const { kind, title, detail, actionPrompt, actionLabel } = item;
+      const boundTodo = item.todoId ? ctx.detail?.userTodos.items.find(row => row.id === item.todoId) : undefined;
+      const resolvedInCore = Boolean(boundTodo && isTaskDone(boundTodo.status));
+      const Mark = resolvedInCore || kind === 'conclusion' ? IconCheckCircle : kind === 'decision' ? IconTarget : IconAlertTriangle;
+      const openInPlace = !resolvedInCore && Boolean(ctx.onOpenDecision && canOpenDecisionPage(item, ctx.detail));
+      const canAct = !resolvedInCore && (openInPlace || Boolean(actionPrompt && actions));
+      const label = actionLabel ?? (openInPlace ? t('a2ui.decision.openCta') : t('loopx.tasks.discuss'));
+      return <article className="gs-insight" key={i} data-kind={resolvedInCore ? 'resolved' : kind}>
         <Mark size={17} />
         <div>
-          <strong><span className="sr-only">{t(`a2ui.brief.${kind}`)} </span>{title}</strong>
+          <div className="gs-insight-head">
+            <strong><span className="sr-only">{t(`a2ui.brief.${kind}`)} </span>{title}</strong>
+            {resolvedInCore && <span className="gs-chip" data-testid={`gs-insight-resolved-${item.todoId}`}>{t('a2ui.decision.resolvedBadge')}</span>}
+          </div>
           {detail && <p className="gs-row-detail">{detail}</p>}
-          {actionPrompt && actions && <button type="button" onClick={() => actions.discuss(actionPrompt)}>
-            {actionLabel ?? t('loopx.tasks.discuss')}<IconArrowRight size={14} />
+          {canAct && <button
+            type="button"
+            data-decision-entry={openInPlace ? 'in-place' : 'discuss'}
+            onClick={() => (openInPlace ? ctx.onOpenDecision!(item) : actions!.discuss(actionPrompt!))}
+          >
+            {label}<IconArrowRight size={14} />
           </button>}
         </div>
       </article>;
@@ -786,7 +803,7 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'StatusBanner': return <StatusBanner component={component} resolve={resolve} ctx={ctx} />;
     case 'MilestoneTrack':
     case 'ComparisonMatrix':
-    case 'InsightDeck': return <Briefing component={component} resolve={resolve} />;
+    case 'InsightDeck': return <Briefing component={component} resolve={resolve} ctx={ctx} />;
     case 'MetricCard': return <MetricCard component={component} resolve={resolve} ctx={ctx} />;
     case 'TrendChart': return <TrendChart component={component} resolve={resolve} ctx={ctx} />;
     case 'EvidenceList': return <EvidenceList component={component} resolve={resolve} ctx={ctx} />;

@@ -9,7 +9,10 @@
  *
  * Only the reader menu and caption can request generation. Layout actions cannot start an Agent.
  */
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { InsightDeckItem } from '../../../daemon/src/a2ui-briefing';
+import { GoalDecisionPage } from './GoalDecisionPage';
+import { GoalItemActions } from './GoalItemActions';
 import { GoalReaderMenu } from './GoalReaderMenu';
 import { GoalDispatchOverview } from './GoalDispatchedAgentsStrip';
 import { CoreSummary, GoalPendingUserTodos, GoalSurfaceOverview, SinceLastViewStrip, type GoalSurfaceReader } from './GoalSurfaceOverview';
@@ -193,6 +196,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [working, setWorking] = useState<AllowedSurfaceActionId | null>(null);
   const [outcome, setOutcome] = useState<{ actionId: AllowedSurfaceActionId; ok: boolean; message: string } | null>(null);
   const [confirming, setConfirming] = useState<{ actionId: AllowedSurfaceActionId; payload?: Record<string, unknown> } | null>(null);
+  const [activeDecision, setActiveDecision] = useState<InsightDeckItem | null>(null);
+  const itemActions = useContext(GoalItemActions);
   const [viewBaseline, setViewBaseline] = useState<{ scope: string; checkpoint: GoalViewCheckpoint | null }>(() => ({
     scope: `${hostKey}\0${goalId}`,
     checkpoint: readGoalViewCheckpoint(surfaceModeStorage(), hostId, goalId),
@@ -230,6 +235,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     setMore(false);
     setOutcome(null);
     setConfirming(null);
+    setActiveDecision(null);
   }, [hostKey, goalId]);
 
   useEffect(() => {
@@ -623,6 +629,10 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         <GoalSource goalId={goalId} token={token} summary={overview.goal.objective || overview.goal.title} /> } : undefined,
       core: monitoring ? null : core,
       onOpenAcceptance: overview ? () => overview.onOpen('acceptance') : undefined,
+      onOpenDecision: item => {
+        setOutcome(null);
+        setActiveDecision(item);
+      },
       writable: ready.writable, busy, busyAction: working, run,
     };
     content = <GoalSurfaceCanvas surface={document.surface} ctx={ctx}
@@ -726,6 +736,25 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     {monitoring && <div className="goal-home-monitoring" hidden={!more}>{content}</div>}
     {canExplore && exploring
       ? renderExploration(exploration, ready.unobserved ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)
+      : activeDecision ? <div className="gs-agent-surface">
+        <GoalDecisionPage
+          item={activeDecision}
+          goalId={goalId}
+          hostId={hostId}
+          token={token}
+          detail={ready?.detail}
+          writable={Boolean(ready?.writable)}
+          onBack={() => setActiveDecision(null)}
+          onDiscuss={itemActions?.discuss}
+          onOpenFile={itemActions?.openFile}
+          onResolved={message => {
+            setActiveDecision(null);
+            setOutcome({ actionId: 'select_solution', ok: true, message });
+            setRevision(value => value + 1);
+            onChanged?.();
+          }}
+        />
+      </div>
       : isAgentSurface ? <div className="gs-agent-surface">
         {overview && <GoalPendingUserTodos detail={ready?.detail} fallbackOpenCount={overview.openUserTodoCount} onOpen={overview.onOpen} />}
         {content}

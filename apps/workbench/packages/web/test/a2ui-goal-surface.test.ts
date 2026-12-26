@@ -2340,3 +2340,148 @@ test('DiffPreview distinguishes attached PR without diff from missing PR and loc
   }));
   assert.ok(says(withLines.root).includes(t('a2ui.pr.stats', 2, 18, 4)), 'localizes file/line stats');
 });
+
+test('InsightDeck decision opens in-place AUI GoalDecisionPage, resolves bound Core user_gate via canonical mutation, and handles legacy/advisory fallbacks honestly', async testCtx => {
+  const savedFetch = globalThis.fetch;
+  testCtx.after(async () => {
+    await unmountAll();
+    globalThis.fetch = savedFetch;
+  });
+
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['deck'] },
+    {
+      id: 'deck',
+      type: 'InsightDeck',
+      title: '待决策',
+      items: [
+        {
+          kind: 'decision',
+          title: '选择 Solutions 布局',
+          detail: '选择后可解锁 Slice 3b。',
+          actionPrompt: '你倾向采用 A、B 还是 C？',
+          actionLabel: '选择方案',
+          todoId: 'todo_layout',
+          options: [
+            { id: 'A', label: '方案 A：单行卡片', summary: '移动端最清爽', recommended: true, tradeoffs: ['首屏紧凑'], previewUrl: 'https://example.com/a' },
+            { id: 'B', label: '方案 B：双列网格', summary: '桌面端信息多', tradeoffs: ['手机需折叠'] },
+          ],
+        },
+        {
+          kind: 'decision',
+          title: '发布节奏偏好',
+          detail: '未绑定 Core 待办的建议性方案选择',
+          actionLabel: '选节奏',
+          options: [
+            { id: 'fast', label: '立即灰度', recommended: true },
+            { id: 'slow', label: '下周发布' },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  const stored = stageEnvelope('g-dec', 'explore', layout);
+  const openUserTodos = [
+    { id: 'todo_layout', text: '拍板 Solutions 布局方案（A / B）', status: 'open', role: 'user' as const, priority: 'P1', taskClass: 'user_gate' },
+  ];
+  let resolvedTodo = false;
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalDetail', async () => detail({
+    goalId: 'g-dec',
+    userTodos: {
+      open: resolvedTodo ? 0 : 1,
+      done: resolvedTodo ? 1 : 0,
+      total: 1,
+      complete: true,
+      items: resolvedTodo ? [{ ...openUserTodos[0], status: 'done' }] : openUserTodos,
+    },
+  }));
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stored,
+    revision: 3,
+    authoredBy: 'agent',
+  }));
+
+  const mutationBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/status.json')) {
+      return Response.json({
+        goal_filter: 'g-dec',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-dec',
+            status: 'active_state_user_todo',
+            activation_state: 'active',
+            registered_agents: ['codex'],
+            user_todos: {
+              open_count: resolvedTodo ? 0 : 1,
+              done_count: resolvedTodo ? 1 : 0,
+              total_count: 1,
+              items: [{ todo_id: 'todo_layout', role: 'user', text: '拍板 Solutions 布局方案', status: resolvedTodo ? 'done' : 'open', task_class: 'user_gate', blocks_agent: 'codex' }],
+            },
+            agent_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+          }],
+        },
+      });
+    }
+    if (url.includes('/api/actions/preview')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      mutationBodies.push(body);
+      return Response.json({ ok: true, proposal: { proposal_id: 'prop-dec-1', status: 'previewed', stale: false } });
+    }
+    if (url.includes('/api/actions/prop-dec-1/apply')) {
+      resolvedTodo = true;
+      return Response.json({ ok: true, proposal: { proposal_id: 'prop-dec-1', status: 'applied', stale: false } });
+    }
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+
+  const drafts: string[] = [];
+  let changedCalls = 0;
+  const page = await render(React.createElement(
+    GoalItemActions.Provider,
+    { value: { discuss: text => drafts.push(text) } },
+    React.createElement(GoalSurfaceRenderer, {
+      api, goalId: 'g-dec', token: 'tok', onClassic() {}, onChanged: () => { changedCalls += 1; },
+    }),
+  ));
+  await settle();
+
+  // Clicking 选择方案 opens in-place GoalDecisionPage instead of jumping to chat!
+  await act(async () => buttonSaying(page, '选择方案').props.onClick());
+  assert.equal(drafts.length, 0, 'opening decision page must not jump to chat');
+  const decisionPage = page.root.findByProps({ 'data-testid': 'gs-decision-page' });
+  assert.ok(decisionPage);
+
+  // Option A (recommended) starts selected; switch to Option B and confirm -> writes Core gate.resolve!
+  const optB = page.root.findByProps({ 'data-testid': 'gs-decision-option-B' }).findByType('button');
+  await act(async () => optB.props.onClick());
+  await act(async () => {
+    page.root.findByProps({ 'data-testid': 'gs-decision-submit' }).props.onClick();
+    await settle();
+  });
+
+  assert.equal(mutationBodies.length, 1, 'should submit canonical Core preview/apply mutation');
+  assert.equal(mutationBodies[0]!.action_kind, 'gate.resolve');
+  const params = mutationBodies[0]!.normalized_parameters as Record<string, unknown>;
+  assert.equal(params.todo_id, 'todo_layout');
+  assert.equal(params.decision, 'approve');
+  assert.match(String(params.note), /Selected option B: 方案 B：双列网格/);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'gs-decision-page' }).length, 0, 'returns to Goal surface after Core readback');
+  assert.ok(changedCalls >= 1);
+  assert.equal(drafts.length, 0, 'Core-bound option selection never fell back to chat');
+
+  // Once Core marks todo_layout done, the InsightDeck card reflects live Core truth as resolved!
+  assert.ok(page.root.findByProps({ 'data-testid': 'gs-insight-resolved-todo_layout' }));
+
+  // Advisory decision without a bound Core todo still opens in-place options and honestly sends the choice to chat.
+  await act(async () => buttonSaying(page, '选节奏').props.onClick());
+  const submitAdvisory = page.root.findByProps({ 'data-testid': 'gs-decision-submit' });
+  assert.ok(says(submitAdvisory).includes(t('a2ui.decision.sendOptionToChat', '立即灰度')));
+  await act(async () => submitAdvisory.props.onClick());
+  assert.equal(drafts.length, 1);
+  assert.match(drafts[0]!, /立即灰度/);
+});
