@@ -65,7 +65,8 @@ def _progress_candidate():
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("recreate", [False, True])
+def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, monkeypatch, provider, recreate):
     service, row, agent, _, original, _ = _peer_checkout(
         steward, tmp_path, monkeypatch, provider, candidate=_progress_candidate(),
     )
@@ -78,12 +79,25 @@ def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, 
     checkout = observed_worktree(store, store.load_session(sid))
     assert checkout and (checkout / original.name).read_text() == "ready"
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    if recreate:
+        from loopx.capabilities.native_chat.managed_worktree import admit_idle_request
+
+        git(original.parent, "worktree", "remove", str(checkout))
+        checkout.mkdir()
+        foreign = checkout / "user-data"
+        foreign.write_text("keep")
+        preview = admit_idle_request(service, sid, agent)
+        actor, _ = continuation.check_continuation(service, preview["actor"], (), session=store.load_session(sid))
+        checkout = observed_worktree(store, store.load_session(sid))
+        assert checkout != foreign.parent and actor["workspace_path"] == str(checkout)
     accepted, created = service.submit(sid, agent_id=agent, operation_id="progress", todo_id=todo, _automatic=True)
     assert created and accepted["loopx_request"]["actor"]["workspace_path"] == str(checkout)
     result = finish(runtime, accepted)["response"]["native_loopx"]
     assert result["status"] == "committed" and result["result_kind"] == "validated_progress", result.get("reason")
     assert result["receipt"]["lineage"]["todo_id"] == todo
     assert result["effects"]["state_written"] and result["quota_slot_spend_count"] == 1
+    if recreate:
+        assert list(foreign.parent.iterdir()) == [foreign] and foreign.read_text() == "keep"
     assert original.read_text() == "local edit"
 
 
@@ -628,7 +642,10 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("obstruction", [False, True])
+def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
+    steward, tmp_path, monkeypatch, provider, obstruction,
+):
     from loopx.capabilities.native_chat.managed_worktree import (
         _legacy_branch_matches, admit_idle_request, restore_missing_worktree,
     )
@@ -684,6 +701,21 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
         assert _legacy_branch_matches(service, request, repo, ref, head)
         assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
+    if obstruction:
+        checkout.mkdir()
+        foreign = checkout / "unfinished"
+        foreign.write_text("keep")
+        # Neither a caller-selected directory nor a busy fallback may be used.
+        with pytest.raises(ValueError):
+            store.bind_managed_worktree(enrolled, checkout.with_name("unrelated"),
+                enrolled["managed_worktree_registration"], source=enrolled["managed_worktree_source"], restored=True)
+        fallback = checkout.with_name(checkout.name + ".recovered")
+        fallback.symlink_to(checkout, target_is_directory=True)
+        with pytest.raises(ValueError, match="worktree"):
+            restore_missing_worktree(service, enrolled)
+        assert fallback.is_symlink() and store.load_session(sid) == enrolled
+        fallback.unlink()
+
     # Restore as part of the production tick. Keep model scheduling under its usual owner.
     def check_only(owner, actor, **_):
         continuation.check_continuation(owner, actor, (), session=store.load_session(sid))
@@ -691,6 +723,9 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
     monkeypatch.setattr(continuation, "advance_idle_session", check_only)
     pump_managed_session_monitors(runtime)
     current = store.load_session(sid)
+    if obstruction:
+        assert list(checkout.iterdir()) == [foreign] and foreign.read_text() == "keep"
+        checkout = fallback
     assert observed_worktree(store, current) == checkout
     assert git(checkout, "symbolic-ref", "--short", "HEAD") == branch
     assert git(checkout, "rev-parse", "HEAD") == head
