@@ -41,6 +41,7 @@
   "state.recovery.manifest.verify",
   "runtime.run_compaction.project",
   "runtime.checkpoint_artifacts",
+  "runtime.agent_evidence_history.project",
   "runtime.reward_rendering.project",
   "runtime.run_context_retention.project",
   "explore.yardstick_fidelity.evaluate",
