@@ -18,6 +18,44 @@ import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
 export const OAR_SESSIONS_SQLITE_SCHEMA = "loopx_oar_sessions_sqlite_v1";
 const CHAT_SESSION_STATE_SCHEMA = "loopx_chat_session_state_v1";
 const LEGACY_CHAT_SESSION_SCHEMA = "loopx_chat_session_v1";
+const DEFAULT_FLUSH_INTERVAL_MS = 25;
+const DEFAULT_MAX_BATCH_SIZE = 64;
+
+export interface OarFlushError {
+  readonly sessionKey: string;
+  readonly nativeSessionId: string;
+  readonly seq: number;
+  readonly streamEpoch: number;
+  readonly error: unknown;
+}
+
+export interface OarSessionSqliteStoreOptions {
+  readonly flushIntervalMs?: number;
+  readonly maxBatchSize?: number;
+  readonly onFlushError?: (error: OarFlushError) => void;
+}
+
+export interface AppendRecordOptions {
+  readonly buffered?: boolean;
+  readonly streamEpoch?: number;
+}
+
+interface PendingRecord {
+  readonly sessionKey: string;
+  readonly nativeSessionId: string;
+  readonly streamEpoch: number;
+  readonly seq: number;
+  readonly kind: RawEvent["kind"];
+  readonly encoded: string;
+  readonly recordedAtMs: number;
+}
+
+interface EpochRange {
+  readonly streamEpoch: number;
+  readonly base: number;
+  readonly maxSeq: number;
+  readonly endCursor: number;
+}
 
 export interface PersistedOarSession {
   readonly session_key: string;
@@ -110,14 +148,24 @@ CREATE INDEX IF NOT EXISTS idx_oar_sessions_native ON oar_sessions(native_sessio
 
 CREATE TABLE IF NOT EXISTS oar_records (
   session_key TEXT NOT NULL,
+  stream_epoch INTEGER NOT NULL DEFAULT 0,
   seq INTEGER NOT NULL,
   native_session_id TEXT NOT NULL,
   kind TEXT NOT NULL,
   record_json TEXT NOT NULL,
   recorded_at_ms INTEGER NOT NULL,
-  PRIMARY KEY (session_key, seq)
+  PRIMARY KEY (session_key, stream_epoch, seq)
 );
 `;
+
+const INSERT_RECORD_SQL = `INSERT INTO oar_records (session_key, stream_epoch, seq, native_session_id, kind, record_json, recorded_at_ms)
+       SELECT session_key, ?, ?, native_session_id, ?, ?, ? FROM oar_sessions
+       WHERE session_key = ? AND native_session_id = ?
+       ON CONFLICT(session_key, stream_epoch, seq) DO NOTHING`;
+const EXISTING_RECORD_SQL =
+  "SELECT record_json FROM oar_records WHERE session_key = ? AND stream_epoch = ? AND seq = ? AND native_session_id = ?";
+const TOUCH_SESSION_SQL =
+  "UPDATE oar_sessions SET updated_at_ms = ? WHERE session_key = ?";
 
 function safeOpaqueSessionId(sessionKey: string): boolean {
   return sessionKey !== "." && sessionKey !== ".." && /^[A-Za-z0-9._-]{1,160}$/u.test(sessionKey);
@@ -190,14 +238,236 @@ function readLegacyPage(filePath: string, offset: number, limit: number, respons
   }
 }
 
+function isRowScopedSqliteError(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | null)?.errcode;
+  if (typeof errcode === "number") {
+    const primary = errcode & 0xff;
+    // Lock, I/O, disk-full, readonly, corrupt, memory, and open errors affect the whole DB.
+    if (
+      primary === 5 ||  // SQLITE_BUSY
+      primary === 6 ||  // SQLITE_LOCKED
+      primary === 7 ||  // SQLITE_NOMEM
+      primary === 8 ||  // SQLITE_READONLY
+      primary === 9 ||  // SQLITE_INTERRUPT
+      primary === 10 || // SQLITE_IOERR
+      primary === 11 || // SQLITE_CORRUPT
+      primary === 13 || // SQLITE_FULL
+      primary === 14 || // SQLITE_CANTOPEN
+      primary === 15 || // SQLITE_PROTOCOL
+      primary === 21 || // SQLITE_MISUSE
+      primary === 26    // SQLITE_NOTADB
+    ) {
+      return false;
+    }
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/SQLITE_(BUSY|LOCKED|NOMEM|READONLY|INTERRUPT|IOERR|CORRUPT|FULL|CANTOPEN|PROTOCOL|MISUSE|NOTADB)/i.test(message)) {
+    return false;
+  }
+  return true;
+}
+
+const MAX_ACTIVE_EPOCH_CACHE = 1_024;
+
 export class OarSessionSqliteStore {
   readonly dbPath: string;
   private db: DatabaseSync | null = null;
   private readonly stmtCache = new Map<string, StatementSync>();
   private ownerLease: { slot: number; lock: DatabaseSync } | null = null;
+  private readonly flushIntervalMs: number;
+  private readonly maxBatchSize: number;
+  private readonly flushErrorListeners = new Set<(error: OarFlushError) => void>();
+  private pendingRecords: PendingRecord[] = [];
+  private readonly pendingByKey = new Map<string, string>();
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushing = false;
+  private closeRequested = false;
+  private readonly activeEpochs = new Map<string, number>();
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: OarSessionSqliteStoreOptions = {}) {
     this.dbPath = path.resolve(dbPath);
+    this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+    this.maxBatchSize = Math.max(1, Math.trunc(options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE));
+    if (options.onFlushError) this.flushErrorListeners.add(options.onFlushError);
+  }
+
+  addFlushErrorListener(listener: (error: OarFlushError) => void): () => void {
+    this.flushErrorListeners.add(listener);
+    return () => {
+      this.flushErrorListeners.delete(listener);
+    };
+  }
+
+  private pendingKey(sessionKey: string, streamEpoch: number, seq: number): string {
+    return `${sessionKey}\0${streamEpoch}\0${seq}`;
+  }
+
+  private cancelFlushTimer(): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushTimer !== null || this.pendingRecords.length === 0) return;
+    if (this.flushIntervalMs <= 0) {
+      this.flush();
+      return;
+    }
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      try {
+        this.flush();
+      } catch {
+        // Defensive guard so background timer callbacks never crash the host daemon.
+      }
+    }, this.flushIntervalMs);
+    this.flushTimer.unref?.();
+  }
+
+  private emitFlushError(item: PendingRecord, error: unknown): void {
+    const event: OarFlushError = {
+      sessionKey: item.sessionKey,
+      nativeSessionId: item.nativeSessionId,
+      seq: item.seq,
+      streamEpoch: item.streamEpoch,
+      error,
+    };
+    for (const listener of this.flushErrorListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Listener failures must not abort remaining batch recovery.
+      }
+    }
+  }
+
+  private insertRecordInTxn(db: DatabaseSync, item: PendingRecord): void {
+    const insertStmt = this.stmt(db, INSERT_RECORD_SQL);
+    const existingStmt = this.stmt(db, EXISTING_RECORD_SQL);
+    const inserted = insertStmt.run(
+      item.streamEpoch,
+      item.seq,
+      item.kind,
+      item.encoded,
+      item.recordedAtMs,
+      item.sessionKey,
+      item.nativeSessionId,
+    );
+    if (!inserted.changes) {
+      const existing = existingStmt.get(item.sessionKey, item.streamEpoch, item.seq, item.nativeSessionId);
+      if (existing?.record_json === item.encoded) return;
+      throw new Error("OAR record conflicts with the persisted stream");
+    }
+  }
+
+  private writeSingleRecord(db: DatabaseSync, item: PendingRecord): void {
+    const touchStmt = this.stmt(db, TOUCH_SESSION_SQL);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      this.insertRecordInTxn(db, item);
+      touchStmt.run(item.recordedAtMs, item.sessionKey);
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  flush(): void {
+    this.cancelFlushTimer();
+    if (this.flushing || this.pendingRecords.length === 0) return;
+    this.flushing = true;
+    let abortDrain = false;
+    try {
+      while (!abortDrain && this.pendingRecords.length > 0) {
+        const batch = this.pendingRecords;
+        this.pendingRecords = [];
+        this.pendingByKey.clear();
+        let db: DatabaseSync;
+        try {
+          db = this.ensureOpen();
+        } catch (error) {
+          for (const item of batch) this.emitFlushError(item, error);
+          abortDrain = true;
+          break;
+        }
+        const touchBySession = new Map<string, number>();
+        for (const item of batch) {
+          const prev = touchBySession.get(item.sessionKey);
+          if (prev === undefined || item.recordedAtMs > prev) {
+            touchBySession.set(item.sessionKey, item.recordedAtMs);
+          }
+        }
+        let batchError: unknown;
+        let begun = false;
+        try {
+          const touchStmt = this.stmt(db, TOUCH_SESSION_SQL);
+          db.exec("BEGIN IMMEDIATE");
+          begun = true;
+          for (const item of batch) this.insertRecordInTxn(db, item);
+          for (const [sessionKey, atMs] of touchBySession) touchStmt.run(atMs, sessionKey);
+          db.exec("COMMIT");
+          continue;
+        } catch (error) {
+          batchError = error;
+          if (begun) {
+            try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+          }
+        }
+        if (!isRowScopedSqliteError(batchError)) {
+          // DB/lock/IO/disk-full failure affects the whole batch; avoid N * busy_timeout stalls.
+          for (const item of batch) this.emitFlushError(item, batchError);
+          abortDrain = true;
+          break;
+        }
+        // Fast-path batch hit a row-scoped failure (conflict or constraint/trigger ABORT).
+        // Retry per row so one bad record never drops healthy neighbors.
+        for (let i = 0; i < batch.length; i += 1) {
+          const item = batch[i]!;
+          try {
+            this.writeSingleRecord(db, item);
+          } catch (error) {
+            this.emitFlushError(item, error);
+            if (!isRowScopedSqliteError(error)) {
+              abortDrain = true;
+              for (let j = i + 1; j < batch.length; j += 1) {
+                this.emitFlushError(batch[j]!, error);
+              }
+              break;
+            }
+          }
+        }
+      }
+    } finally {
+      this.flushing = false;
+      if (this.closeRequested) {
+        this.finalizeClose();
+      } else if (this.pendingRecords.length > 0) {
+        this.scheduleFlush();
+      }
+    }
+  }
+
+  private cacheActiveEpoch(sessionKey: string, epoch: number): void {
+    if (this.activeEpochs.has(sessionKey)) {
+      this.activeEpochs.delete(sessionKey);
+    } else if (this.activeEpochs.size >= MAX_ACTIVE_EPOCH_CACHE) {
+      const oldest = this.activeEpochs.keys().next().value;
+      if (oldest !== undefined) this.activeEpochs.delete(oldest);
+    }
+    this.activeEpochs.set(sessionKey, epoch);
+  }
+
+  private resolveActiveEpoch(db: DatabaseSync, sessionKey: string): number {
+    const cached = this.activeEpochs.get(sessionKey);
+    if (cached !== undefined) return cached;
+    const row = this.stmt(db, "SELECT stream_epoch, status FROM oar_sessions WHERE session_key = ?").get(sessionKey);
+    const epoch = typeof row?.stream_epoch === "number" ? row.stream_epoch : 0;
+    if (row?.status === "open") this.cacheActiveEpoch(sessionKey, epoch);
+    return epoch;
   }
 
   private stmt(db: DatabaseSync, sql: string): StatementSync {
@@ -223,7 +493,7 @@ export class OarSessionSqliteStore {
       db.exec("PRAGMA foreign_keys = ON;");
       db.exec("BEGIN IMMEDIATE;");
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 1 && version !== 2 && version !== 3) {
+      if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4) {
         throw new Error(`Unsupported OAR session database version: ${String(version)}`);
       }
       db.exec(SCHEMA_DDL);
@@ -233,12 +503,43 @@ export class OarSessionSqliteStore {
           WHERE legacy_session_id IS NOT NULL AND status = 'open'
             AND NOT EXISTS (SELECT 1 FROM oar_records WHERE session_key = oar_sessions.session_key)`);
       }
-      if (version !== 3) {
-        const columns = db.prepare("PRAGMA table_info(oar_sessions)").all().map(row => row.name);
-        if (!columns.includes("owner_slot")) db.exec("ALTER TABLE oar_sessions ADD COLUMN owner_slot INTEGER");
-        if (!columns.includes("archive_health")) db.exec("ALTER TABLE oar_sessions ADD COLUMN archive_health TEXT");
+      if (version !== 4) {
+        const sessionCols = db.prepare("PRAGMA table_info(oar_sessions)").all().map(row => row.name);
+        if (!sessionCols.includes("owner_slot")) db.exec("ALTER TABLE oar_sessions ADD COLUMN owner_slot INTEGER");
+        if (!sessionCols.includes("archive_health")) db.exec("ALTER TABLE oar_sessions ADD COLUMN archive_health TEXT");
+        if (!sessionCols.includes("stream_epoch")) db.exec("ALTER TABLE oar_sessions ADD COLUMN stream_epoch INTEGER NOT NULL DEFAULT 0");
+        const recordInfo = db.prepare("PRAGMA table_info(oar_records)").all();
+        const recordCols = recordInfo.map(row => row.name);
+        const pkCols = recordInfo
+          .filter(row => Number(row.pk) > 0)
+          .sort((a, b) => Number(a.pk) - Number(b.pk))
+          .map(row => row.name);
+        const needsEpochRebuild =
+          !recordCols.includes("stream_epoch") ||
+          pkCols.length !== 3 ||
+          pkCols[0] !== "session_key" ||
+          pkCols[1] !== "stream_epoch" ||
+          pkCols[2] !== "seq";
+        if (needsEpochRebuild) {
+          const hasEpochCol = recordCols.includes("stream_epoch");
+          db.exec(`CREATE TABLE oar_records_new (
+            session_key TEXT NOT NULL,
+            stream_epoch INTEGER NOT NULL DEFAULT 0,
+            seq INTEGER NOT NULL,
+            native_session_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            record_json TEXT NOT NULL,
+            recorded_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (session_key, stream_epoch, seq)
+          );
+          INSERT INTO oar_records_new (session_key, stream_epoch, seq, native_session_id, kind, record_json, recorded_at_ms)
+            SELECT session_key, ${hasEpochCol ? "stream_epoch" : "0"}, seq, native_session_id, kind, record_json, recorded_at_ms
+            FROM oar_records;
+          DROP TABLE oar_records;
+          ALTER TABLE oar_records_new RENAME TO oar_records;`);
+        }
         db.exec("CREATE INDEX IF NOT EXISTS idx_oar_open_owner ON oar_sessions(owner_slot) WHERE status = 'open'");
-        db.exec("PRAGMA user_version = 3;");
+        db.exec("PRAGMA user_version = 4;");
       }
       if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'oar_session_owner_transition'").get()) {
         db.exec(`UPDATE oar_sessions SET owner_slot = NULL WHERE status = 'closed' AND owner_slot IS NOT NULL;
@@ -308,14 +609,29 @@ export class OarSessionSqliteStore {
     }
   }
 
-  close(): void {
+  private finalizeClose(): void {
+    this.closeRequested = false;
     this.stmtCache.clear();
+    this.activeEpochs.clear();
     try {
       this.db?.close();
     } finally {
       this.db = null;
       this.ownerLease?.lock.close();
       this.ownerLease = null;
+    }
+  }
+
+  close(): void {
+    this.cancelFlushTimer();
+    if (this.flushing) {
+      this.closeRequested = true;
+      return;
+    }
+    try {
+      this.flush();
+    } finally {
+      this.finalizeClose();
     }
   }
 
@@ -332,6 +648,7 @@ export class OarSessionSqliteStore {
     readonly legacySessionId?: string | null;
     readonly openStream?: boolean;
   }): PersistenceHealth | null {
+    this.flush();
     const db = this.ensureOpen();
     const now = Date.now();
     const opened = params.openedAtMs ?? now;
@@ -386,15 +703,18 @@ export class OarSessionSqliteStore {
         "oar_session_exists",
       );
     }
+    this.activeEpochs.delete(params.sessionKey);
     return typeof result.archive_health === "string" ? JSON.parse(result.archive_health) as PersistenceHealth : null;
   }
 
   savePersistenceFailure(sessionKey: string, health: PersistenceHealth): void {
+    if (!this.flushing) this.flush();
     this.ensureOpen().prepare("UPDATE oar_sessions SET archive_health = ? WHERE session_key = ? AND owner_slot = ?")
       .run(JSON.stringify(health), sessionKey, this.ownerLease?.slot ?? null);
   }
 
   releaseFailedOpen(sessionKey: string, health: PersistenceHealth): boolean {
+    this.flush();
     if (health.degraded === false) {
       // Only release a fresh placeholder owned by this writer. A legacy
       // identity, a replayed event, or a failure receipt is durable history.
@@ -404,65 +724,115 @@ export class OarSessionSqliteStore {
            SELECT 1 FROM oar_records WHERE session_key = oar_sessions.session_key
          )`,
       ).run(sessionKey, this.ownerLease?.slot ?? null);
-      if (result.changes) return true;
+      if (result.changes) {
+        this.activeEpochs.delete(sessionKey);
+        return true;
+      }
     }
     return this.markSessionClosed(sessionKey, Date.now(), health.degraded ? health : undefined);
   }
 
   markSessionClosed(sessionKey: string, closedAtMs = Date.now(), health?: PersistenceHealth): boolean {
+    this.flush();
     const db = this.ensureOpen();
     const result = db.prepare(
       `UPDATE oar_sessions
        SET status = 'closed', updated_at_ms = ?, closed_at_ms = ?, archive_health = COALESCE(?, archive_health)
        WHERE session_key = ? AND owner_slot = ?`,
     ).run(closedAtMs, closedAtMs, health ? JSON.stringify(health) : null, sessionKey, this.ownerLease?.slot ?? null);
+    if (result.changes) this.activeEpochs.delete(sessionKey);
     return Boolean(result.changes);
   }
 
   archiveHealth(sessionKey: string): PersistenceHealth | null {
+    this.flush();
     const row = this.ensureOpen().prepare("SELECT archive_health FROM oar_sessions WHERE session_key = ?").get(sessionKey);
     return typeof row?.archive_health === "string" ? JSON.parse(row.archive_health) as PersistenceHealth : null;
   }
 
-  appendRecord(sessionKey: string, nativeSessionId: string, record: RawEvent): void {
+  activeStreamEpoch(sessionKey: string): number {
+    this.flush();
+    return this.resolveActiveEpoch(this.ensureOpen(), sessionKey);
+  }
+
+  epochCursorBase(sessionKey: string, streamEpoch: number): number {
+    this.flush();
+    if (streamEpoch <= 0) return 0;
+    const { ranges } = this.epochRanges(sessionKey);
+    let base = 0;
+    for (const range of ranges) {
+      if (range.streamEpoch >= streamEpoch) break;
+      base = range.endCursor + 1;
+    }
+    return base;
+  }
+
+  advanceStreamEpoch(sessionKey: string): number {
+    this.flush();
+    const db = this.ensureOpen();
+    if (this.ownerLease === null) {
+      throw new Error(`OAR session '${sessionKey}' is not owned by this writer`);
+    }
+    const row = this.stmt(
+      db,
+      "UPDATE oar_sessions SET stream_epoch = stream_epoch + 1, updated_at_ms = ? WHERE session_key = ? AND owner_slot = ? RETURNING stream_epoch",
+    ).get(Date.now(), sessionKey, this.ownerLease.slot);
+    if (!row || typeof row.stream_epoch !== "number") {
+      throw new Error(`OAR session '${sessionKey}' is not owned by this writer or does not exist`);
+    }
+    this.cacheActiveEpoch(sessionKey, row.stream_epoch);
+    return row.stream_epoch;
+  }
+
+  appendRecord(sessionKey: string, nativeSessionId: string, record: RawEvent, options?: AppendRecordOptions): void {
     const db = this.ensureOpen();
     const now = Date.now();
     const encoded = JSON.stringify(record);
-    const insertStmt = this.stmt(
-      db,
-      `INSERT INTO oar_records (session_key, seq, native_session_id, kind, record_json, recorded_at_ms)
-       SELECT session_key, ?, native_session_id, ?, ?, ? FROM oar_sessions
-       WHERE session_key = ? AND native_session_id = ?
-       ON CONFLICT(session_key, seq) DO NOTHING`,
-    );
-    const existingStmt = this.stmt(
-      db,
-      "SELECT record_json FROM oar_records WHERE session_key = ? AND seq = ? AND native_session_id = ?",
-    );
-    const touchStmt = this.stmt(
-      db,
-      "UPDATE oar_sessions SET updated_at_ms = ? WHERE session_key = ?",
-    );
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const inserted = insertStmt.run(record.seq, record.kind, encoded, now, sessionKey, nativeSessionId);
-      if (!inserted.changes) {
-        const existing = existingStmt.get(sessionKey, record.seq, nativeSessionId);
-        if (existing?.record_json === encoded) {
-          db.exec("ROLLBACK");
-          return;
-        }
-        throw new Error("OAR record conflicts with the persisted stream");
-      }
-      touchStmt.run(now, sessionKey);
-      db.exec("COMMIT");
-    } catch (error) {
-      try { db.exec("ROLLBACK"); } catch { /* ignore */ }
-      throw error;
+    const activeEpoch = this.resolveActiveEpoch(db, sessionKey);
+    const streamEpoch = options?.streamEpoch ?? activeEpoch;
+    if (streamEpoch < activeEpoch) {
+      throw new Error("OAR record stream_epoch precedes the active session epoch");
+    }
+    const key = this.pendingKey(sessionKey, streamEpoch, record.seq);
+    const pendingEncoded = this.pendingByKey.get(key);
+    if (pendingEncoded !== undefined) {
+      if (pendingEncoded === encoded) return;
+      throw new Error("OAR record conflicts with the persisted stream");
+    }
+    const buffered = options?.buffered === true && this.flushIntervalMs > 0;
+    const item: PendingRecord = {
+      sessionKey,
+      nativeSessionId,
+      streamEpoch,
+      seq: record.seq,
+      kind: record.kind,
+      encoded,
+      recordedAtMs: now,
+    };
+    if (this.flushing) {
+      // Preserve FIFO ordering across re-entrant calls from flush error listeners.
+      // Outer flush() loop will drain this queue and schedule a timer if aborted.
+      this.pendingRecords.push(item);
+      this.pendingByKey.set(key, encoded);
+      return;
+    }
+    if (!buffered) {
+      // Preserve synchronous error/conflict semantics for direct callers and lifecycle events.
+      if (this.pendingRecords.length > 0) this.flush();
+      this.writeSingleRecord(db, item);
+      return;
+    }
+    this.pendingRecords.push(item);
+    this.pendingByKey.set(key, encoded);
+    if (this.pendingRecords.length >= this.maxBatchSize) {
+      this.flush();
+    } else {
+      this.scheduleFlush();
     }
   }
 
   getSession(sessionKey: string): PersistedOarSession | null {
+    this.flush();
     const db = this.ensureOpen();
     this.reconcileOpenOwners(sessionKey);
     const row = db
@@ -476,6 +846,7 @@ export class OarSessionSqliteStore {
   }
 
   listSessions(options: { readonly limit?: number; readonly status?: PersistedOarSession["status"] } = {}): readonly PersistedOarSession[] {
+    this.flush();
     const db = this.ensureOpen();
     const bounded = Math.max(1, Math.min(500, options.limit ?? 100));
     this.reconcileOpenOwners();
@@ -497,28 +868,123 @@ export class OarSessionSqliteStore {
       .all(bounded) as unknown as PersistedOarSession[];
   }
 
-  lastRecordSeq(sessionKey: string): number {
-    const row = this.ensureOpen().prepare("SELECT MAX(seq) AS max_seq FROM oar_records WHERE session_key = ?")
-      .get(sessionKey);
-    return typeof row?.max_seq === "number" ? row.max_seq : -1;
+  private epochRanges(sessionKey: string): { readonly ranges: readonly EpochRange[]; readonly lastSeq: number } {
+    const db = this.ensureOpen();
+    const rows = this.stmt(
+      db,
+      `SELECT stream_epoch, MAX(seq) AS max_seq
+       FROM oar_records
+       WHERE session_key = ?
+       GROUP BY stream_epoch
+       ORDER BY stream_epoch`,
+    ).all(sessionKey);
+    const ranges: EpochRange[] = [];
+    let nextBase = 0;
+    for (const row of rows) {
+      if (typeof row.stream_epoch !== "number" || typeof row.max_seq !== "number" || row.max_seq < 0) continue;
+      const base = nextBase;
+      const endCursor = base + row.max_seq;
+      ranges.push({ streamEpoch: row.stream_epoch, base, maxSeq: row.max_seq, endCursor });
+      nextBase = endCursor + 1;
+    }
+    const lastSeq = ranges.length > 0 ? ranges[ranges.length - 1]!.endCursor : -1;
+    return { ranges, lastSeq };
   }
 
-  *recordJsonBetween(sessionKey: string, afterSeq: number, lastSeq: number): Iterable<string> {
-    const rows = this.ensureOpen().prepare(
-      "SELECT record_json FROM oar_records WHERE session_key = ? AND seq > ? AND seq <= ? ORDER BY seq",
-    ).iterate(sessionKey, afterSeq, lastSeq);
-    for (const row of rows) yield row.record_json as string;
+  lastRecordSeq(sessionKey: string): number {
+    this.flush();
+    return this.epochRanges(sessionKey).lastSeq;
+  }
+
+  private *recordEntriesFromRanges(
+    sessionKey: string,
+    ranges: readonly EpochRange[],
+    afterSeq: number,
+    lastSeq: number,
+  ): Iterable<{ readonly cursor: number; readonly recordJson: string }> {
+    const db = this.ensureOpen();
+    // Fresh statement per generator so interleaved iterators never invalidate each other.
+    const stmt = db.prepare(
+      "SELECT seq, record_json FROM oar_records WHERE session_key = ? AND stream_epoch = ? AND seq > ? AND seq <= ? ORDER BY seq",
+    );
+    for (const range of ranges) {
+      if (range.endCursor <= afterSeq) continue;
+      if (range.base > lastSeq) break;
+      const minSeq = afterSeq - range.base;
+      const maxSeq = Math.min(range.maxSeq, lastSeq - range.base);
+      const rows = stmt.iterate(sessionKey, range.streamEpoch, minSeq, maxSeq);
+      for (const row of rows) {
+        yield { cursor: range.base + (row.seq as number), recordJson: row.record_json as string };
+      }
+    }
+  }
+
+  recordEntriesBetween(
+    sessionKey: string,
+    afterSeq: number,
+    lastSeq: number,
+  ): Iterable<{ readonly cursor: number; readonly recordJson: string }> {
+    this.flush();
+    const { ranges } = this.epochRanges(sessionKey);
+    const self = this;
+    return (function* () {
+      yield* self.recordEntriesFromRanges(sessionKey, ranges, afterSeq, lastSeq);
+    })();
+  }
+
+  recordJsonBetween(sessionKey: string, afterSeq: number, lastSeq: number): Iterable<string> {
+    this.flush();
+    const { ranges } = this.epochRanges(sessionKey);
+    const self = this;
+    return (function* () {
+      for (const entry of self.recordEntriesFromRanges(sessionKey, ranges, afterSeq, lastSeq)) {
+        yield entry.recordJson;
+      }
+    })();
   }
 
   readRecords(
     sessionKey: string,
-    options: { readonly afterSeq?: number; readonly limit?: number; readonly maxBytes?: number } = {},
+    options: { readonly afterSeq?: number; readonly limit?: number; readonly maxBytes?: number; readonly maxSeq?: number } = {},
   ) {
-    const lastSeq = this.lastRecordSeq(sessionKey);
-    const rows = this.recordJsonBetween(sessionKey, options.afterSeq ?? -1, lastSeq);
+    this.flush();
+    const { ranges, lastSeq: computedLastSeq } = this.epochRanges(sessionKey);
+    const lastSeq = options.maxSeq !== undefined ? Math.min(computedLastSeq, options.maxSeq) : computedLastSeq;
+    const afterSeq = options.afterSeq ?? -1;
     const limit = Math.max(1, Math.min(2_000, options.limit ?? 500));
-    const { page, usedBytes } = oarRecordPageWithBytes(rows, lastSeq, limit, options.maxBytes);
-    return { lastSeq, ...page, usedBytes };
+    const maxBytes = options.maxBytes ?? Infinity;
+    if (ranges.length <= 1 && (ranges.length === 0 || ranges[0]!.base === 0)) {
+      const rows = this.recordEntriesFromRanges(sessionKey, ranges, afterSeq, lastSeq);
+      const jsonRows = (function* () {
+        for (const entry of rows) yield entry.recordJson;
+      })();
+      const { page, usedBytes } = oarRecordPageWithBytes(jsonRows, lastSeq, limit, maxBytes);
+      return { lastSeq, ...page, usedBytes };
+    }
+    const records: RawEvent[] = [];
+    let usedBytes = 2;
+    let remaining = maxBytes;
+    let lastCursor: number | null = null;
+    for (const entry of this.recordEntriesFromRanges(sessionKey, ranges, afterSeq, lastSeq)) {
+      if (Number.isFinite(remaining)) {
+        const size = Buffer.byteLength(entry.recordJson) + 1;
+        if (size > remaining) {
+          if (records.length) break;
+          throw new EffectRuntimeRequestError("One OAR record cannot fit in the requested response", "response_too_large");
+        }
+        remaining -= size;
+        usedBytes += size;
+      }
+      records.push(JSON.parse(entry.recordJson) as RawEvent);
+      lastCursor = entry.cursor;
+      if (records.length >= limit) break;
+    }
+    return {
+      lastSeq,
+      records,
+      next_after_seq: lastCursor !== null && lastCursor < lastSeq ? lastCursor : null,
+      usedBytes,
+    };
   }
 
   *recordsThrough(sessionKey: string, lastSeq: number): Iterable<RawEvent> {
@@ -572,6 +1038,7 @@ export class OarSessionSqliteStore {
     if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new EffectRuntimeRequestError("legacy_offset must be a nonnegative byte offset", "invalid_request");
     }
+    this.flush();
     const sqlite = this.getSession(sessionKey);
     const old = !sqlite && legacyRoot ? this.readLegacySessionMetadata(sessionKey, legacyRoot) : null;
     if (!sqlite && !old) return null;

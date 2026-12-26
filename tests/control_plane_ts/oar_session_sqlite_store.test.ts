@@ -875,3 +875,621 @@ test("OarSessionSqliteStore enforces WAL journal_size_limit, allowExtension=fals
     }
   }
 });
+
+test("OarSessionSqliteStore batches buffered delta writes, guarantees read-your-own-writes, and surfaces deferred flush errors", async (t) => {
+  const dir = await tempDir(t, "oar-sqlite-batch-");
+  const file = path.join(dir, "sessions.sqlite");
+  const flushErrors: Array<{ sessionKey: string; seq: number; streamEpoch: number; message: string }> = [];
+  const store = new OarSessionSqliteStore(file, {
+    flushIntervalMs: 50,
+    maxBatchSize: 64,
+    onFlushError: (err) => {
+      flushErrors.push({
+        sessionKey: err.sessionKey,
+        seq: err.seq,
+        streamEpoch: err.streamEpoch,
+        message: err.error instanceof Error ? err.error.message : String(err.error),
+      });
+    },
+  });
+  t.after(() => store.close());
+
+  const makeDelta = (seq: number, text: string): RawEvent => ({
+    seq,
+    receivedAt: seq,
+    sessionId: "nat-batch",
+    agentPath: [],
+    kind: "frame",
+    body: { type: "frame", native: {}, events: [{ kind: "text_delta", text }] },
+  });
+
+  store.upsertSession({
+    sessionKey: "s-batch",
+    runtimeId: "scripted",
+    nativeSessionId: "nat-batch",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+
+  const internalDb = (store as unknown as { db: DatabaseSync }).db;
+  const origExec = internalDb.exec.bind(internalDb);
+  let beginCount = 0;
+  internalDb.exec = ((sql: string) => {
+    if (sql === "BEGIN IMMEDIATE") beginCount += 1;
+    return origExec(sql);
+  }) as typeof internalDb.exec;
+
+  // 150 buffered delta records with maxBatchSize=64 => 2 full batch flushes + 1 read-triggered flush = 3 transactions.
+  for (let seq = 0; seq < 150; seq += 1) {
+    store.appendRecord("s-batch", "nat-batch", makeDelta(seq, `tok-${seq}`), { buffered: true });
+  }
+  assert.equal(beginCount, 2, "expected only 2 batch transactions before final flush");
+
+  // Pending in-memory conflict check MUST throw synchronously even before flush.
+  assert.throws(
+    () => store.appendRecord("s-batch", "nat-batch", makeDelta(149, "conflicting-tok"), { buffered: true }),
+    /OAR record conflicts with the persisted stream/,
+  );
+  // Pending identical record MUST be an idempotent no-op.
+  store.appendRecord("s-batch", "nat-batch", makeDelta(149, "tok-149"), { buffered: true });
+
+  // Read-your-own-writes: readRecords flushes pending records synchronously without waiting for the timer.
+  const page = store.readRecords("s-batch", { limit: 200 });
+  assert.equal(beginCount, 3, "expected 3 total transactions for 150 delta records");
+  assert.equal(page.lastSeq, 149);
+  assert.equal(page.records.length, 150);
+
+  // Deferred batch error isolation: one failing row triggers onFlushError while healthy siblings commit.
+  internalDb.exec(`
+    CREATE TRIGGER fail_seq_152 BEFORE INSERT ON oar_records
+    WHEN NEW.session_key = 's-batch' AND NEW.seq = 152
+    BEGIN SELECT RAISE(ABORT, 'simulated disk error on 152'); END;
+  `);
+  store.appendRecord("s-batch", "nat-batch", makeDelta(151, "ok-151"), { buffered: true });
+  store.appendRecord("s-batch", "nat-batch", makeDelta(152, "bad-152"), { buffered: true });
+  store.appendRecord("s-batch", "nat-batch", makeDelta(153, "ok-153"), { buffered: true });
+  store.flush();
+
+  assert.equal(flushErrors.length, 1);
+  assert.equal(flushErrors[0]?.sessionKey, "s-batch");
+  assert.equal(flushErrors[0]?.seq, 152);
+  assert.equal(flushErrors[0]?.streamEpoch, 0);
+  assert.match(flushErrors[0]?.message ?? "", /simulated disk error on 152/);
+
+  const afterPartial = store.readRecords("s-batch", { afterSeq: 150 });
+  assert.deepEqual(afterPartial.records.map((r) => r.seq), [151, 153]);
+
+  // close() cancels timer and flushes buffered records synchronously before closing SQLite.
+  store.appendRecord("s-batch", "nat-batch", makeDelta(154, "flushed-on-close"), { buffered: true });
+  store.close();
+  const reopened = new OarSessionSqliteStore(file);
+  t.after(() => reopened.close());
+  assert.equal(reopened.lastRecordSeq("s-batch"), 154);
+
+  // OarSessionHub wires onFlushError to PersistenceHealth for deferred delta failures.
+  const hubStore = new OarSessionSqliteStore(path.join(dir, "hub-sessions.sqlite"), {
+    flushIntervalMs: 50,
+    maxBatchSize: 64,
+  });
+  t.after(() => hubStore.close());
+  const runtime = scriptedRuntime({
+    turn: async (turn) => {
+      turn.say("alpha");
+      turn.say("beta");
+    },
+  });
+  const hub = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: hubStore });
+  t.after(() => hub.disposeAll());
+  await hub.openSession({ sessionKey: "hub-batch", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+  const hubDb = (hubStore as unknown as { db: DatabaseSync }).db;
+  hubDb.exec(`
+    CREATE TRIGGER fail_delta_hub BEFORE INSERT ON oar_records
+    WHEN NEW.session_key = 'hub-batch' AND instr(NEW.record_json, '"text_delta"') > 0
+    BEGIN SELECT RAISE(ABORT, 'deferred delta write failed'); END;
+  `);
+  const promptRes = await hub.sendPrompt({ sessionKey: "hub-batch", input: "go" });
+  const persistence = promptRes.persistence as {
+    degraded: boolean;
+    failed_record_count: number;
+    failed_record_seqs: number[];
+    last_error: string | null;
+  };
+  assert.equal(persistence.degraded, true);
+  assert.ok(persistence.failed_record_count >= 1);
+  assert.ok(persistence.failed_record_seqs.length >= 1);
+  assert.match(String(persistence.last_error), /deferred delta write failed/);
+  await hub.closeSession("hub-batch");
+  assert.equal(hubStore.archiveHealth("hub-batch")?.degraded, true);
+
+  // flushIntervalMs <= 0 writes immediately on every append.
+  const unbuffered = new OarSessionSqliteStore(path.join(dir, "sync.sqlite"), { flushIntervalMs: 0 });
+  t.after(() => unbuffered.close());
+  unbuffered.upsertSession({
+    sessionKey: "s-sync",
+    runtimeId: "scripted",
+    nativeSessionId: "nat-sync",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+  unbuffered.appendRecord("s-sync", "nat-sync", makeDelta(0, "sync-0"), { buffered: true });
+  assert.equal((unbuffered as unknown as { pendingRecords: unknown[] }).pendingRecords.length, 0);
+  const directCheck = new DatabaseSync(path.join(dir, "sync.sqlite"));
+  try {
+    assert.equal(directCheck.prepare("SELECT COUNT(*) AS c FROM oar_records WHERE session_key = 's-sync'").get()?.c, 1);
+  } finally {
+    directCheck.close();
+  }
+});
+
+test("OarSessionSqliteStore migrates legacy v3 schema without stream_epoch and supports multi-epoch resume", async (t) => {
+  const dir = await tempDir(t, "oar-sqlite-epoch-");
+  const file = path.join(dir, "legacy-v3.sqlite");
+
+  // Build a pre-existing v3 database with OLD PRIMARY KEY (session_key, seq) and no stream_epoch column.
+  const v3 = new DatabaseSync(file);
+  try {
+    v3.exec(`
+      CREATE TABLE oar_sessions (
+        session_key TEXT PRIMARY KEY,
+        runtime_id TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        permission_mode TEXT NOT NULL,
+        model TEXT,
+        effort TEXT,
+        service_tier TEXT,
+        status TEXT NOT NULL CHECK(status IN ('open', 'closed')),
+        opened_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        closed_at_ms INTEGER,
+        legacy_session_id TEXT,
+        owner_slot INTEGER,
+        archive_health TEXT
+      );
+      CREATE TABLE oar_records (
+        session_key TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        native_session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        recorded_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (session_key, seq)
+      );
+      PRAGMA user_version = 3;
+    `);
+    v3.prepare(
+      `INSERT INTO oar_sessions (session_key, runtime_id, native_session_id, cwd, permission_mode, status, opened_at_ms, updated_at_ms)
+       VALUES (?, 'codex', 'nat-ep', ?, 'read_only', 'closed', 100, 105)`,
+    ).run("ep-sess", dir);
+    const ins = v3.prepare(
+      "INSERT INTO oar_records (session_key, seq, native_session_id, kind, record_json, recorded_at_ms) VALUES (?, ?, 'nat-ep', 'frame', ?, ?)",
+    );
+    for (let seq = 0; seq < 5; seq += 1) {
+      const rec: RawEvent = {
+        seq,
+        receivedAt: seq,
+        sessionId: "nat-ep",
+        agentPath: [],
+        kind: "frame",
+        body: { type: "frame", native: {}, events: [{ kind: "text_delta", text: `e0-${seq}` }] },
+      };
+      ins.run("ep-sess", seq, JSON.stringify(rec), 100 + seq);
+    }
+  } finally {
+    v3.close();
+  }
+
+  const store = new OarSessionSqliteStore(file);
+  t.after(() => store.close());
+
+  // Existing v3 rows are retained under stream_epoch = 0 with user_version upgraded to 4.
+  assert.equal(store.activeStreamEpoch("ep-sess"), 0);
+  const internalDb = (store as unknown as { db: DatabaseSync }).db;
+  assert.equal(internalDb.prepare("PRAGMA user_version").get()?.user_version, 4);
+  const pkCols = internalDb
+    .prepare("PRAGMA table_info(oar_records)")
+    .all()
+    .filter((row) => Number(row.pk) > 0)
+    .sort((a, b) => Number(a.pk) - Number(b.pk))
+    .map((row) => row.name);
+  assert.deepEqual(pkCols, ["session_key", "stream_epoch", "seq"]);
+  assert.equal(store.lastRecordSeq("ep-sess"), 4);
+
+  // Same-epoch conflict STILL fails closed.
+  const makeEpochRec = (seq: number, label: string): RawEvent => ({
+    seq,
+    receivedAt: seq,
+    sessionId: "nat-ep",
+    agentPath: [],
+    kind: "frame",
+    body: { type: "frame", native: {}, events: [{ kind: "text_delta", text: label }] },
+  });
+  assert.throws(
+    () => store.appendRecord("ep-sess", "nat-ep", makeEpochRec(0, "tampered")),
+    /OAR record conflicts with the persisted stream/,
+  );
+  // Same-epoch identical record stays idempotent.
+  store.appendRecord("ep-sess", "nat-ep", makeEpochRec(0, "e0-0"));
+
+  // Unowned closed legacy session MUST reject advanceStreamEpoch() until owned by a writer.
+  assert.throws(
+    () => store.advanceStreamEpoch("ep-sess"),
+    /not owned by this writer/,
+  );
+  // Acquire this writer's slot via a sibling session and assign ep-sess to this writer for epoch resume testing.
+  store.upsertSession({
+    sessionKey: "ep-owner-anchor",
+    runtimeId: "codex",
+    nativeSessionId: "nat-anchor",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+  const ownerSlot = (store as unknown as { ownerLease: { slot: number } }).ownerLease.slot;
+  internalDb.prepare("UPDATE oar_sessions SET status = 'open', owner_slot = ? WHERE session_key = ?").run(ownerSlot, "ep-sess");
+
+  // Resume starts a new epoch where seq restarts at 0 without conflict.
+  assert.equal(store.advanceStreamEpoch("ep-sess"), 1);
+  assert.equal(store.activeStreamEpoch("ep-sess"), 1);
+  for (let seq = 0; seq < 3; seq += 1) {
+    store.appendRecord("ep-sess", "nat-ep", makeEpochRec(seq, `e1-${seq}`));
+  }
+  // Conflict within epoch 1 STILL fails closed.
+  assert.throws(
+    () => store.appendRecord("ep-sess", "nat-ep", makeEpochRec(1, "e1-tampered")),
+    /OAR record conflicts with the persisted stream/,
+  );
+  assert.equal(store.lastRecordSeq("ep-sess"), 7);
+
+  // Paginate across both epochs with limit=2 and limit=3 and verify zero loss / exact order / original seq preserved.
+  const expectedLabels = ["e0-0", "e0-1", "e0-2", "e0-3", "e0-4", "e1-0", "e1-1", "e1-2"];
+  const expectedNativeSeqs = [0, 1, 2, 3, 4, 0, 1, 2];
+  for (const limit of [2, 3]) {
+    const collectedLabels: string[] = [];
+    const collectedSeqs: number[] = [];
+    let afterSeq = -1;
+    let guard = 0;
+    while (guard++ < 20) {
+      const page = store.readRecords("ep-sess", { afterSeq, limit });
+      for (const rec of page.records) {
+        collectedSeqs.push(rec.seq);
+        const ev = (rec as Frame).body.events[0] as { text: string };
+        collectedLabels.push(ev.text);
+      }
+      if (page.next_after_seq === null) break;
+      assert.ok(page.next_after_seq > afterSeq, "next_after_seq must strictly increase");
+      afterSeq = page.next_after_seq;
+    }
+    assert.deepEqual(collectedLabels, expectedLabels);
+    assert.deepEqual(collectedSeqs, expectedNativeSeqs);
+  }
+
+  // Cold OarSessionHub readRecords paginates cleanly across both epochs too.
+  const hub = new OarSessionHub({ sessionStore: store });
+  const hubLabels: string[] = [];
+  let cursor = -1;
+  while (true) {
+    const page = hub.readRecords({ sessionKey: "ep-sess", afterSeq: cursor, limit: 3 });
+    for (const rec of page.records as Frame[]) {
+      hubLabels.push((rec.body.events[0] as { text: string }).text);
+    }
+    if (page.next_after_seq === null) break;
+    assert.ok(page.next_after_seq > cursor);
+    cursor = page.next_after_seq;
+  }
+  assert.deepEqual(hubLabels, expectedLabels);
+
+  // Epoch survives close & reopen.
+  store.close();
+  const reopened = new OarSessionSqliteStore(file);
+  t.after(() => reopened.close());
+  assert.equal(reopened.activeStreamEpoch("ep-sess"), 1);
+  assert.equal(reopened.lastRecordSeq("ep-sess"), 7);
+});
+
+test("review regressions: BEGIN IMMEDIATE failure, DB-level fast-fail, re-entrancy, ownership, immutable epochs, interleaved iterators, and live multi-epoch eviction", async (t) => {
+  const dir = await tempDir(t, "oar-sqlite-review-fixes-");
+  const makeDelta = (sessionId: string, seq: number, text: string): RawEvent => ({
+    seq,
+    receivedAt: seq,
+    sessionId,
+    agentPath: [],
+    kind: "frame",
+    body: { type: "frame", native: {}, events: [{ kind: "text_delta", text }] },
+  });
+
+  // 1) P0 + P1: BEGIN IMMEDIATE throwing SQLITE_BUSY emits errors for the entire batch without retrying N times or throwing uncaught.
+  {
+    const file = path.join(dir, "busy.sqlite");
+    const errors: Array<{ seq: number; message: string }> = [];
+    const store = new OarSessionSqliteStore(file, {
+      flushIntervalMs: 15,
+      maxBatchSize: 10,
+      onFlushError: (err) => {
+        errors.push({ seq: err.seq, message: err.error instanceof Error ? err.error.message : String(err.error) });
+      },
+    });
+    t.after(() => store.close());
+    store.upsertSession({
+      sessionKey: "busy-sess",
+      runtimeId: "scripted",
+      nativeSessionId: "nat-busy",
+      cwd: dir,
+      permissionMode: "read_only",
+    });
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const origExec = db.exec.bind(db);
+    let beginAttempts = 0;
+    db.exec = ((sql: string) => {
+      if (sql === "BEGIN IMMEDIATE") {
+        beginAttempts += 1;
+        const err = new Error("database is locked") as Error & { errcode: number };
+        err.errcode = 5; // SQLITE_BUSY
+        throw err;
+      }
+      return origExec(sql);
+    }) as typeof db.exec;
+
+    for (let seq = 0; seq < 10; seq += 1) {
+      store.appendRecord("busy-sess", "nat-busy", makeDelta("nat-busy", seq, `b-${seq}`), { buffered: true });
+    }
+    assert.equal(beginAttempts, 1, "DB/lock-level error must fast-fail the whole batch with 1 BEGIN IMMEDIATE attempt");
+    assert.deepEqual(errors.map((e) => e.seq), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    db.exec = origExec;
+
+    // Also verify timer-triggered BEGIN IMMEDIATE failure does not throw uncaught or drop errors.
+    errors.length = 0;
+    beginAttempts = 0;
+    db.exec = ((sql: string) => {
+      if (sql === "BEGIN IMMEDIATE") {
+        beginAttempts += 1;
+        const err = new Error("SQLITE_FULL: disk full") as Error & { errcode: number };
+        err.errcode = 13; // SQLITE_FULL
+        throw err;
+      }
+      return origExec(sql);
+    }) as typeof db.exec;
+    store.appendRecord("busy-sess", "nat-busy", makeDelta("nat-busy", 20, "timer-20"), { buffered: true });
+    store.appendRecord("busy-sess", "nat-busy", makeDelta("nat-busy", 21, "timer-21"), { buffered: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(beginAttempts, 1);
+    assert.deepEqual(errors.map((e) => e.seq), [20, 21]);
+    db.exec = origExec;
+  }
+
+  // 2) P1: Re-entrant close() and appendRecord() inside onFlushError.
+  {
+    const file = path.join(dir, "reentrant.sqlite");
+    const reported: number[] = [];
+    let triggered = false;
+    const store = new OarSessionSqliteStore(file, {
+      flushIntervalMs: 50,
+      maxBatchSize: 4,
+      onFlushError: (err) => {
+        reported.push(err.seq);
+        if (!triggered) {
+          triggered = true;
+          // Re-entrant buffered + sync appends + close() must execute safely in FIFO order without closing db mid-flush.
+          store.appendRecord("re-sess", "nat-re", makeDelta("nat-re", 10, "re-buf"), { buffered: true });
+          store.appendRecord("re-sess", "nat-re", makeDelta("nat-re", 11, "re-sync"), { buffered: false });
+          store.close();
+        }
+      },
+    });
+    store.upsertSession({
+      sessionKey: "re-sess",
+      runtimeId: "scripted",
+      nativeSessionId: "nat-re",
+      cwd: dir,
+      permissionMode: "read_only",
+    });
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    db.exec(`
+      CREATE TRIGGER fail_re_1 BEFORE INSERT ON oar_records
+      WHEN NEW.session_key = 're-sess' AND NEW.seq = 1
+      BEGIN SELECT RAISE(ABORT, 'row abort on 1'); END;
+    `);
+    store.appendRecord("re-sess", "nat-re", makeDelta("nat-re", 0, "ok-0"), { buffered: true });
+    store.appendRecord("re-sess", "nat-re", makeDelta("nat-re", 1, "bad-1"), { buffered: true });
+    store.appendRecord("re-sess", "nat-re", makeDelta("nat-re", 2, "ok-2"), { buffered: true });
+    store.flush();
+    assert.deepEqual(reported, [1]);
+    assert.equal((store as unknown as { db: DatabaseSync | null }).db, null, "deferred close() must finish after flush drains");
+
+    const check = new OarSessionSqliteStore(file);
+    t.after(() => check.close());
+    assert.deepEqual(check.readRecords("re-sess").records.map((r) => r.seq), [0, 2, 10, 11]);
+  }
+
+  // 3) P1: Interleaved recordJsonBetween() iterators, advanceStreamEpoch() ownership, immutable prior epochs, pinned maxSeq.
+  {
+    const file = path.join(dir, "ownership.sqlite");
+    const owner = new OarSessionSqliteStore(file);
+    const other = new OarSessionSqliteStore(file);
+    t.after(() => { other.close(); owner.close(); });
+    owner.upsertSession({
+      sessionKey: "own-sess",
+      runtimeId: "scripted",
+      nativeSessionId: "nat-own",
+      cwd: dir,
+      permissionMode: "read_only",
+    });
+    for (let seq = 0; seq < 4; seq += 1) {
+      owner.appendRecord("own-sess", "nat-own", makeDelta("nat-own", seq, `o0-${seq}`));
+    }
+
+    // Interleaved iteration must never throw ERR_INVALID_STATE.
+    const itA = owner.recordJsonBetween("own-sess", -1, 3)[Symbol.iterator]();
+    const itB = owner.recordJsonBetween("own-sess", 0, 3)[Symbol.iterator]();
+    assert.equal((JSON.parse(itA.next().value as string) as RawEvent).seq, 0);
+    assert.equal((JSON.parse(itB.next().value as string) as RawEvent).seq, 1);
+    assert.equal((JSON.parse(itA.next().value as string) as RawEvent).seq, 1);
+    assert.equal((JSON.parse(itB.next().value as string) as RawEvent).seq, 2);
+    assert.equal((JSON.parse(itA.next().value as string) as RawEvent).seq, 2);
+    assert.equal((JSON.parse(itB.next().value as string) as RawEvent).seq, 3);
+    assert.equal((JSON.parse(itA.next().value as string) as RawEvent).seq, 3);
+    assert.equal(itA.next().done, true);
+    assert.equal(itB.next().done, true);
+
+    // Non-owning store (both unleased and with its own slot on another session) cannot bump owner's epoch.
+    assert.throws(() => other.advanceStreamEpoch("own-sess"), /not owned by this writer/);
+    other.upsertSession({
+      sessionKey: "other-sess",
+      runtimeId: "scripted",
+      nativeSessionId: "nat-other",
+      cwd: dir,
+      permissionMode: "read_only",
+    });
+    assert.throws(() => other.advanceStreamEpoch("own-sess"), /not owned by this writer/);
+    assert.equal(owner.activeStreamEpoch("own-sess"), 0);
+
+    // Owner advances epoch; appending to prior epoch 0 MUST fail closed.
+    assert.equal(owner.advanceStreamEpoch("own-sess"), 1);
+    assert.throws(
+      () => owner.appendRecord("own-sess", "nat-own", makeDelta("nat-own", 9, "late-epoch-0"), { streamEpoch: 0 }),
+      /stream_epoch precedes the active session epoch/,
+    );
+    owner.appendRecord("own-sess", "nat-own", makeDelta("nat-own", 0, "o1-0"));
+    owner.appendRecord("own-sess", "nat-own", makeDelta("nat-own", 1, "o1-1"));
+
+    // Pinned maxSeq prevents next_after_seq from exceeding caller's snapshot lastSeq.
+    const pinned = owner.readRecords("own-sess", { afterSeq: -1, limit: 2, maxSeq: 1 });
+    assert.deepEqual(pinned.records.map((r) => r.seq), [0, 1]);
+    assert.equal(pinned.lastSeq, 1);
+    assert.equal(pinned.next_after_seq, null);
+
+    // Closed session must not stay cached in activeEpochs.
+    owner.markSessionClosed("own-sess");
+    assert.equal(owner.activeStreamEpoch("own-sess"), 1);
+    assert.equal((owner as unknown as { activeEpochs: Map<string, number> }).activeEpochs.has("own-sess"), false);
+  }
+
+  // 4) P1: Live OarSessionHub readRecords across multiple epochs (before and after live buffer eviction).
+  {
+    const file = path.join(dir, "live-epoch.sqlite");
+    const store = new OarSessionSqliteStore(file, { flushIntervalMs: 50, maxBatchSize: 64 });
+    t.after(() => store.close());
+    store.upsertSession({
+      sessionKey: "live-ep",
+      runtimeId: "scripted",
+      nativeSessionId: "nat-live",
+      cwd: dir,
+      permissionMode: "read_only",
+    });
+    for (let seq = 0; seq < 5; seq += 1) {
+      store.appendRecord("live-ep", "nat-live", makeDelta("nat-live", seq, `e0-${seq}`));
+    }
+    assert.equal(store.advanceStreamEpoch("live-ep"), 1);
+    assert.equal(store.epochCursorBase("live-ep", 1), 5);
+    const e1Records = [0, 1, 2, 3, 4].map((seq) => {
+      const rec = makeDelta("nat-live", seq, `e1-${seq}`);
+      store.appendRecord("live-ep", "nat-live", rec);
+      return rec;
+    });
+    const hub = new OarSessionHub({ sessionStore: store });
+    const liveEntry = {
+      sessionKey: "live-ep",
+      runtimeId: "scripted",
+      session: {
+        id: "nat-live",
+        status: () => ({ value: "idle" }),
+        usage: () => ({ value: null }),
+        contextUsage: () => ({ value: null }),
+        dispose: async () => {},
+      },
+      mcpBridge: null,
+      mcpAttached: false,
+      unsubscribe: () => {},
+      records: [...e1Records],
+      recordHead: 0,
+      maxBufferedRecords: 64,
+      view: { conversation: { inputs: new Map(), cursors: new Map() } },
+      tasks: { tasks: new Map(), exitErrors: [] },
+      openedAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+      activeTurnAbort: null,
+      activeTurnAbortOutcome: null,
+      activeTurnId: null,
+      turnBudgetError: null,
+      persistence: { degraded: false, failedRecordCount: 0, failedRecordSeqs: [], lastError: null },
+      activeTurnPersistence: null,
+      epochBase: 5,
+    };
+    (hub as unknown as { sessions: Map<string, unknown> }).sessions.set("live-ep", liveEntry);
+
+    const expectedLabels = ["e0-0", "e0-1", "e0-2", "e0-3", "e0-4", "e1-0", "e1-1", "e1-2", "e1-3", "e1-4"];
+    const expectedSeqs = [0, 1, 2, 3, 4, 0, 1, 2, 3, 4];
+
+    for (const recordHead of [0, 3]) {
+      liveEntry.recordHead = recordHead;
+      const gotLabels: string[] = [];
+      const gotSeqs: number[] = [];
+      let cursor = -1;
+      let guard = 0;
+      while (guard++ < 20) {
+        const page = hub.readRecords({ sessionKey: "live-ep", afterSeq: cursor, limit: 3 });
+        assert.equal(page.source, "live");
+        assert.equal(page.last_seq, 9);
+        for (const rec of page.records as Frame[]) {
+          gotSeqs.push(rec.seq);
+          gotLabels.push((rec.body.events[0] as { text: string }).text);
+        }
+        if (page.next_after_seq === null) break;
+        assert.ok(page.next_after_seq > cursor, "live multi-epoch cursor must strictly increase");
+        cursor = page.next_after_seq;
+      }
+      assert.deepEqual(gotLabels, expectedLabels);
+      assert.deepEqual(gotSeqs, expectedSeqs);
+    }
+
+    // disposeAll detaches flush listener from the shared store.
+    assert.equal((store as unknown as { flushErrorListeners: Set<unknown> }).flushErrorListeners.size, 1);
+    await hub.disposeAll();
+    assert.equal((store as unknown as { flushErrorListeners: Set<unknown> }).flushErrorListeners.size, 0);
+  }
+
+  // 5) P1: openSession failure keeps flush error handler active until releaseFailedOpen flushes.
+  {
+    const file = path.join(dir, "open-fail.sqlite");
+    const store = new OarSessionSqliteStore(file, { flushIntervalMs: 50, maxBatchSize: 64 });
+    t.after(() => store.close());
+    const badRuntime = {
+      id: "scripted",
+      execution: "in-process",
+      probe: async () => ({ kind: "available", via: "builtin", command: "scripted" }),
+      session: async () => ({
+        id: "nat-open-fail",
+        placement: { kind: "local" },
+        capabilities: {},
+        model: () => ({ value: null }),
+        effort: () => ({ value: null }),
+        serviceTier: () => ({ value: null }),
+        status: () => ({ value: "idle" }),
+        usage: () => ({ value: null }),
+        contextUsage: () => ({ value: null }),
+        rawEvents: (cb: (rec: RawEvent) => void) => {
+          const db = (store as unknown as { db: DatabaseSync }).db;
+          db.exec(`
+            CREATE TRIGGER fail_open_delta BEFORE INSERT ON oar_records
+            WHEN NEW.session_key = 'open-fail' AND NEW.seq = 0
+            BEGIN SELECT RAISE(ABORT, 'open delta failed'); END;
+          `);
+          cb(makeDelta("nat-open-fail", 0, "lost-during-open"));
+          throw new Error("boom during subscribe");
+        },
+        dispose: async () => {},
+      }),
+    };
+    const hub = new OarSessionHub({
+      runtimeResolver: async () => badRuntime as never,
+      sessionStore: store,
+    });
+    t.after(() => hub.disposeAll());
+    await assert.rejects(
+      hub.openSession({ sessionKey: "open-fail", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" }),
+      /boom during subscribe/,
+    );
+    const health = store.archiveHealth("open-fail");
+    assert.equal(health?.degraded, true, "flush error during releaseFailedOpen must be recorded in archive_health");
+    assert.deepEqual(health?.failedRecordSeqs, [0]);
+  }
+});
