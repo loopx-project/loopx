@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -12,12 +10,14 @@ import {
   type AuthorityStoreSourceAuthority,
 } from "./authority_store.ts";
 import { hasExactAuthorityKeys, isAuthorityJsonObject, requireAuthorityStoreId } from "./authority_store_codec.ts";
+import { inspectExclusiveRegularFile, readExclusiveRegularUtf8 } from "./exclusive_regular_file_io.ts";
 import { FileAuthorityStore } from "./file_authority_store.ts";
 import { SqliteAuthorityStore, sqliteAuthorityPath } from "./sqlite_authority_store.ts";
 import { loadLegacyCoordinationWriterFence } from "./legacy_writer_fence.ts";
 import { shadowMaintenanceLockPath } from "./shadow_management.ts";
 
 const SCHEMA = "loopx_local_authority_provider_v0";
+const MAX_PROVIDER_SELECTOR_BYTES = 64 * 1024;
 export const DEFAULT_LOCAL_AUTHORITY_PROVIDER = "file" as const satisfies AuthorityStoreProviderKind;
 export type LocalAuthorityProviderKind = "file" | "sqlite" | "postgresql";
 export type LocalAuthoritySource = Extract<AuthorityStoreSourceAuthority,
@@ -135,12 +135,25 @@ async function openSelectedLocal(root: string, goalId: string, provider: "file" 
   const Store = provider === "file" ? FileAuthorityStore : SqliteAuthorityStore;
   try {
     const store = new Store(directory, goalId, {existingOnly: true});
-    try { await stat(store.path); }
-    catch (error) {
-      const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
-      throw new LocalAuthorityProviderOpenError(source,
-        missing ? "local_authority_provider_missing" : "local_authority_provider_open_failed",
-        missing ? `Selected ${provider === "sqlite" ? "SQLite authority database" : "File authority document"} is missing` : `Selected ${provider} authority could not be opened`);
+    let storeStat;
+    try {
+      storeStat = await inspectExclusiveRegularFile(
+        store.path,
+        provider === "sqlite" ? "SQLite authority database" : "File authority document",
+      );
+    } catch {
+      throw new LocalAuthorityProviderOpenError(
+        source,
+        "local_authority_provider_open_failed",
+        `Selected ${provider} authority could not be opened`,
+      );
+    }
+    if (storeStat === null) {
+      throw new LocalAuthorityProviderOpenError(
+        source,
+        "local_authority_provider_missing",
+        `Selected ${provider === "sqlite" ? "SQLite authority database" : "File authority document"} is missing`,
+      );
     }
     const identity = await store.storeIdentity();
     if (identity.status !== "available") {
@@ -222,20 +235,29 @@ export async function openLocalAuthorityStoreHandle(
   options: {existingOnly?: boolean} = {},
 ): Promise<LocalAuthorityStoreHandle> {
   const p = localAuthorityProviderPaths(root, goalId);
-  let raw: string;
-  try { raw = await readFile(p.marker, "utf8"); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new LocalAuthorityProviderOpenError(null, "local_authority_selector_unavailable", "Local authority provider selector could not be read");
-    }
+  let raw: string | null;
+  try {
+    raw = await readExclusiveRegularUtf8(p.marker, {
+      label: "local authority provider selector",
+      maxBytes: MAX_PROVIDER_SELECTOR_BYTES,
+    });
+  } catch {
+    throw new LocalAuthorityProviderOpenError(null, "local_authority_selector_unavailable", "Local authority provider selector could not be read");
+  }
+  if (raw === null) {
     // Lost selector must never silently redirect an initialized SQLite goal.
-    try { await stat(sqliteAuthorityPath(p.sqlite, goalId)); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return {store: new FileAuthorityStore(p.file, goalId, options), provider: DEFAULT_LOCAL_AUTHORITY_PROVIDER,
-          sourceAuthority: sourceFor(DEFAULT_LOCAL_AUTHORITY_PROVIDER)};
-      }
+    let sqliteStat;
+    try {
+      sqliteStat = await inspectExclusiveRegularFile(
+        sqliteAuthorityPath(p.sqlite, goalId),
+        "SQLite authority database",
+      );
+    } catch {
       throw new LocalAuthorityProviderOpenError(null, "local_authority_selector_unavailable", "Local authority selection could not be resolved");
+    }
+    if (sqliteStat === null) {
+      return {store: new FileAuthorityStore(p.file, goalId, options), provider: DEFAULT_LOCAL_AUTHORITY_PROVIDER,
+        sourceAuthority: sourceFor(DEFAULT_LOCAL_AUTHORITY_PROVIDER)};
     }
     throw new LocalAuthorityProviderOpenError(null, "local_authority_selector_missing", "SQLite authority exists but its provider selector is missing");
   }
@@ -272,7 +294,7 @@ export async function selectLocalAuthorityTarget(root: string, goalId: string, p
     if (purpose === "creation_retry" && fence.status === "loaded") {
       return {ok: true, changed: false, executed: false, selection_preserved: true};
     }
-    if (existsSync(p.marker)) {
+    if ((await inspectExclusiveRegularFile(p.marker, "local authority provider selector")) !== null) {
       const selected = await openLocalAuthorityStoreHandle(root, goalId);
       if (selected.provider !== provider) throw new Error("Provider selection cannot replace an existing authority; use a reviewed migration");
       return {ok: true, provider, changed: false, executed: execute};

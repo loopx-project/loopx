@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from loopx.control_plane.coordination.legacy_writer_fence import (
 )
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
+    local_authority_is_promoted,
 )
 from loopx.todos import add_goal_todo
 
@@ -279,3 +281,76 @@ def test_goal_todo_add_uses_provider_at_override_root_when_promoted(
     assert isinstance(params, dict)
     assert params["runtime_root"] == str(runtime_override.resolve())
     assert state.read_text(encoding="utf-8") == state_before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation requires privileges")
+def test_legacy_fence_and_promotion_probe_fail_closed_on_dangling_live_symlink_hardlink_and_directory(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    goal_id = "fence-symlink-goal"
+    fence_path = legacy_coordination_writer_fence_path(
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+    )
+    fence_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Genuine absence still allows legacy writes and reports unpromoted.
+    require_legacy_coordination_write_allowed(
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+    )
+    assert local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id) is False
+
+    # Dangling symlink must FAIL CLOSED (never bypass the promotion fence!).
+    fence_path.symlink_to(tmp_path / "missing-fence.json")
+    with pytest.raises(LegacyCoordinationWriterFenced) as dangling_write:
+        require_legacy_coordination_write_allowed(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+        )
+    assert dangling_write.value.code == "legacy_writer_fence_read_failed"
+    with pytest.raises(LocalCoordinationAuthorityUnavailable) as dangling_promoted:
+        local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id)
+    assert dangling_promoted.value.code == "local_authority_mode_read_failed"
+    fence_path.unlink()
+
+    # Live symlink pointing to an external file must FAIL CLOSED.
+    outside = tmp_path / "outside-fence.json"
+    outside.write_text(json.dumps({"state": "present"}), encoding="utf-8")
+    fence_path.symlink_to(outside)
+    with pytest.raises(LegacyCoordinationWriterFenced) as live_write:
+        require_legacy_coordination_write_allowed(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+        )
+    assert live_write.value.code == "legacy_writer_fence_read_failed"
+    with pytest.raises(LocalCoordinationAuthorityUnavailable) as live_promoted:
+        local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id)
+    assert live_promoted.value.code == "local_authority_mode_read_failed"
+    fence_path.unlink()
+
+    # Hard-linked fence file must FAIL CLOSED.
+    os.link(outside, fence_path)
+    with pytest.raises(LegacyCoordinationWriterFenced) as hard_write:
+        require_legacy_coordination_write_allowed(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+        )
+    assert hard_write.value.code == "legacy_writer_fence_read_failed"
+    with pytest.raises(LocalCoordinationAuthorityUnavailable) as hard_promoted:
+        local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id)
+    assert hard_promoted.value.code == "local_authority_mode_read_failed"
+    fence_path.unlink()
+
+    # Directory at fence path must FAIL CLOSED.
+    fence_path.mkdir()
+    with pytest.raises(LegacyCoordinationWriterFenced) as dir_write:
+        require_legacy_coordination_write_allowed(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+        )
+    assert dir_write.value.code == "legacy_writer_fence_read_failed"
+    with pytest.raises(LocalCoordinationAuthorityUnavailable) as dir_promoted:
+        local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id)
+    assert dir_promoted.value.code == "local_authority_mode_read_failed"
