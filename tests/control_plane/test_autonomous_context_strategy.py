@@ -1832,3 +1832,129 @@ def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
     assert zero_receipt["source_telemetry"]["last_context_input_tokens"] is None
     assert zero_receipt["core_adoption"]["metrics"]["baseline_history_tokens"] == zero_receipt["source_telemetry"]["ledger_tokens"]
     assert zero_receipt["core_adoption"]["adopted_operator"] == "KeepRaw"
+
+
+def test_streaming_rollout_telemetry_replaces_cached_count_on_partial_or_out_of_range_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accepting a new positive last_token_usage sample must synchronously replace cached_input_tokens."""
+    from loopx.capabilities.context_strategy import turn_hooks
+    from loopx.control_plane.quota.codex_session_usage import read_codex_rollout_context_telemetry
+
+    codex_home = tmp_path / "codex_home"
+    sessions_dir = codex_home / "sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(turn_hooks, "_MAX_ROLLOUT_INSPECT_BYTES", 12 * 1024)
+
+    runtime_root = tmp_path / "runtime"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    goal_id = "goal-partial-usage"
+    agent_id = "agent-partial"
+    session_id = "sess-partial-cache"
+    _store_codex_cli_session(
+        runtime_root,
+        lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_1"},
+        session_id=session_id,
+        session_scope="agent",
+        session_profile_digest="prof-1",
+        goal_ref={"goal_id": goal_id},
+    )
+    rollout_path = sessions_dir / f"rollout-2026-12-26-{session_id}.jsonl"
+    padding = json.dumps({"type": "event_msg", "payload": {"type": "agent_trace", "text": "x" * 16_000}})
+    base_lines = [
+        json.dumps({"type": "session_meta", "payload": {"id": session_id}}),
+        padding,
+        json.dumps({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 244_476, "cached_input_tokens": 240_128},
+                },
+            },
+        }),
+    ]
+
+    def _run_consumer(extra_lines: list[str], turn_hex: str) -> dict[str, object]:
+        rollout_path.write_text("\n".join([*base_lines, *extra_lines]) + "\n", encoding="utf-8")
+        evaluate_and_commit_turn_context_strategy(
+            plan={
+                "host": {"kind": "codex-cli"},
+                "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
+                "transaction": {"turn_key": "sha256:" + turn_hex * 64},
+                "route": {"selected_todo": {"todo_id": "todo_1"}},
+            },
+            result={
+                "turn_key": "sha256:" + turn_hex * 64,
+                "result_kind": "validated_progress",
+                "summary": "Partial telemetry check.",
+                "work_evidence": ["checked rollout"],
+                "validation_evidence": ["verified"],
+            },
+            evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            project=workspace,
+            strategy_config={"mode": "auto", "enabled": True},
+        )
+        reg = context_strategy_turn_registration(
+            {
+                "host": {"kind": "codex-cli"},
+                "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
+                "transaction": {"turn_key": "sha256:" + "f" * 64},
+                "route": {"selected_todo": {"todo_id": "todo_1"}},
+            },
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            strategy_config={"mode": "auto", "enabled": True},
+        )
+        return reg.producer()["context_fields"]["context_strategy_contract"]["observed_context_telemetry"]
+
+    # 1. Missing cached_input_tokens on a newer positive input sample -> cached becomes None (not 240128).
+    missing_line = json.dumps({
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 1024}}},
+    })
+    obs_missing = _run_consumer([missing_line], "1")
+    assert obs_missing["last_context_input_tokens"] == 1024
+    assert obs_missing["last_context_cached_input_tokens"] is None
+
+    # 2. Out-of-range cached_input_tokens (> input_tokens) -> cached becomes None.
+    oob_line = json.dumps({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {"last_token_usage": {"input_tokens": 1024, "cached_input_tokens": 2048}},
+        },
+    })
+    obs_oob = _run_consumer([oob_line], "2")
+    assert obs_oob["last_context_input_tokens"] == 1024
+    assert obs_oob["last_context_cached_input_tokens"] is None
+
+    # 3. Valid cached_input_tokens -> replaced with the sample's own cached value; trailing 0-input marker skips pair.
+    valid_line = json.dumps({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {"last_token_usage": {"input_tokens": 1024, "cached_input_tokens": 512}},
+        },
+    })
+    zero_reset_line = json.dumps({
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {"last_token_usage": {"input_tokens": 0, "cached_input_tokens": 0}},
+        },
+    })
+    obs_valid = _run_consumer([valid_line, zero_reset_line], "3")
+    assert obs_valid["last_context_input_tokens"] == 1024
+    assert obs_valid["last_context_cached_input_tokens"] == 512
+    raw = read_codex_rollout_context_telemetry(rollout_path, expected_session_id=session_id)
+    assert raw is not None
+    assert raw["last_context_input_tokens"] == 1024
+    assert raw["last_context_cached_input_tokens"] == 512

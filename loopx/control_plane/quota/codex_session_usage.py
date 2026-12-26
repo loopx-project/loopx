@@ -159,6 +159,8 @@ def read_codex_rollout_context_telemetry(
                     last_input = l_inp
                     if type(l_cached) is int and 0 <= l_cached <= l_inp:
                         last_cached = l_cached
+                    else:
+                        last_cached = None
 
     if not session_id:
         raise CodexSessionUsageError(f"codex session rollout has no session_meta id: {path}")
