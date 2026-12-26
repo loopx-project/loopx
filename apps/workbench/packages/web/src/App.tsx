@@ -170,7 +170,8 @@ import type { GoalPrefill } from './loopx/starter-templates';
 import { GoalDispatchOverview } from './components/GoalDispatchedAgentsStrip';
 import { GoalTaskConversation } from './components/GoalTaskConversation';
 import { extractHostSubagentsFromEvents, isAsyncSubagentHost, isDispatchEvent, type DispatchedAgentEntry } from './loopx/goal-dispatch-activity';
-import { useGoalSubagents } from './loopx/use-goal-subagents';
+import { useGoalSubagents, useManagedSessionSubagents } from './loopx/use-goal-subagents';
+import { buildManagedSubagentEntries } from './loopx/managed-subagents';
 import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
@@ -1150,7 +1151,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
     return grouped;
   }, [api, threadsByGoal, events, selectedId, observedSubagents]);
-  const hostSubagentsByGoal = useMemo(() => new Map(Array.from(threadsByGoal, ([id, localThreads]) => {
+  const threadSubagentsByGoal = useMemo(() => new Map(Array.from(threadsByGoal, ([id, localThreads]) => {
     const memberIds = new Set(localThreads.map(thread => thread.id));
     const scopedObserved = observedSubagents ? {
       byThread: Object.fromEntries(Object.entries(observedSubagents.byThread ?? {}).filter(([threadId]) => memberIds.has(threadId))),
@@ -1561,6 +1562,41 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     ? token
     : undefined;
   const { originals, managedSessions, observe } = useManagedSidebar(sidebarToken, sidebarGoals, listedThreads);
+  const allManagedSidebarSessions = useMemo(() => {
+    const seen = new Map<string, NonNullable<typeof originals> extends Map<string, readonly (infer T)[]> ? T : never>();
+    if (originals) {
+      for (const rows of originals.values()) {
+        for (const row of rows) seen.set(row.sessionId, row);
+      }
+    }
+    if (managedSessions) {
+      for (const row of managedSessions.values()) seen.set(row.sessionId, row);
+    }
+    return [...seen.values()];
+  }, [originals, managedSessions]);
+  const observedManagedSubagents = useManagedSessionSubagents(api, allManagedSidebarSessions);
+  const managedSubagentsByGoal = useMemo(
+    () => buildManagedSubagentEntries(observedManagedSubagents, allManagedSidebarSessions),
+    [observedManagedSubagents, allManagedSidebarSessions],
+  );
+  const hostSubagentsByGoal = useMemo(() => {
+    const merged = new Map<string, DispatchedAgentEntry[]>();
+    for (const [goalId, rows] of threadSubagentsByGoal) {
+      merged.set(goalId, [...rows]);
+    }
+    for (const [goalId, managedRows] of managedSubagentsByGoal) {
+      const existing = merged.get(goalId) ?? [];
+      const seenConv = new Set(existing.map(row => row.conversationId).filter(Boolean));
+      const next = [...existing];
+      for (const row of managedRows) {
+        if (row.conversationId && seenConv.has(row.conversationId)) continue;
+        if (row.conversationId) seenConv.add(row.conversationId);
+        next.push(row);
+      }
+      merged.set(goalId, next);
+    }
+    return merged;
+  }, [threadSubagentsByGoal, managedSubagentsByGoal]);
   const openingOriginal = ownerView && !merging && !readerGoal && readerGoalId && goalRequest?.section === 'conversations'
     ? originals?.get(readerGoalId)?.find(row => row.sessionId === goalRequest.original?.sessionId
       && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)
@@ -3164,7 +3200,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
     if (entry.target.kind !== 'host_subagent') return;
     if (!entry.target.conversationId) {
-      pick(entry.target.threadId);
+      if (entry.target.source !== 'managed_session') pick(entry.target.threadId);
       return;
     }
     const focus = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -3174,6 +3210,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       entryId: entry.id,
       threadId: entry.target.threadId,
       conversationId: entry.target.conversationId,
+      source: entry.target.source === 'managed_session' ? 'managed_session' : 'thread',
       displayName: entry.displayName,
       role: entry.role,
       state: entry.state,
@@ -5265,7 +5302,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               {loopxRead.failure && <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>}
               {openingOriginal ? <OriginalConversations original={openingOriginal} agents={[openingOriginal.agentId]}
                 token={token} goalId={readerGoalId} goalStopped headerSlot={goalTools} api={api ?? undefined}
-                onOpenGit={api && !api.demo ? (opts) => openGoalGit(readerGoalId, opts) : undefined} />
+                onOpenGit={api && !api.demo ? (opts) => openGoalGit(readerGoalId, opts) : undefined} onOpenSubagent={openSubagentPeek} />
                 : loopxRead.failure ? null
                 : update?.goalId && startupPending.current && authKindRead.loading ? <p role="status">{t('common.loading')}</p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
@@ -5334,7 +5371,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           <FileLinkJump.Provider value={loopFileLinks}>
           {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver}
             headerSlot={threadManagedTools} roots={launchedRoots} api={api ?? undefined}
-            onOpenGit={api && !api.demo ? (opts) => openGoalGit(launched.goalId, opts) : undefined}
+            onOpenGit={api && !api.demo ? (opts) => openGoalGit(launched.goalId, opts) : undefined} onOpenSubagent={openSubagentPeek}
             onAskGoalSteward={!readOnlySession && !linkView && goalReaderAvailable ? text => {
               const chars = Array.from(text.trim().slice(0, 2002));
               const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
@@ -5346,7 +5383,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           {showNative && managed && token && <div hidden={!showReceiver}>
             <ManagedConversation onOpened={opening.finish} key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
               headerSlot={threadManagedTools} roots={threadRoots} api={api ?? undefined}
-              onOpenGit={api && !api.demo ? (opts) => openGoalGit(managed.source.goalId, opts) : undefined}
+              onOpenGit={api && !api.demo ? (opts) => openGoalGit(managed.source.goalId, opts) : undefined} onOpenSubagent={openSubagentPeek}
               {...receiverAccess} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined}
               onAskGoalSteward={!readOnlySession && !linkView && goalReaderAvailable ? text => {
@@ -5925,10 +5962,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         }}
       />}
       {subagentPeek && api && (() => {
-        const parentThread = threads.find((item) => item.id === subagentPeek.threadId);
+        const parentThread = subagentPeek.source === 'managed_session'
+          ? undefined
+          : threads.find((item) => item.id === subagentPeek.threadId);
         return (
           <SubagentPeek
-            key={`${hostId ?? 'local'}:${subagentPeek.threadId}:${subagentPeek.conversationId}`}
+            key={`${hostId ?? 'local'}:${subagentPeek.source ?? 'thread'}:${subagentPeek.threadId}:${subagentPeek.conversationId}`}
             api={api}
             target={subagentPeek}
             roots={parentThread ? [parentThread.cwd, parentThread.cwdReal] : []}

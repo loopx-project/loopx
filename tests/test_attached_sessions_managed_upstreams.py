@@ -74,6 +74,7 @@ def test_attached_sessions_reports_non_closed_managed_upstream_ids_without_publi
                 "core_session_id": active["session_id"],
                 "goal_id": "goal-alpha",
                 "managed_agent_id": "worker-1",
+                "executor_endpoint_id": "agy-cli",
                 "adapter_kind": "oar_runtime",
             }
         ]

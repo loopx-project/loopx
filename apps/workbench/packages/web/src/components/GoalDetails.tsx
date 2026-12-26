@@ -655,7 +655,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
           && (bound.loopx.permission === 'workspace_auto' || bound.loopx.permission === 'full_access') ? bound.id : null} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot} api={surfaceApi} onOpenGit={onOpenGit}
+      <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot} api={surfaceApi} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent}
         onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
           const chars = Array.from(text.trim().slice(0, 2002));
           const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
@@ -853,6 +853,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
             headerSlot={headerSlot}
             api={surfaceApi}
             onOpenGit={onOpenGit}
+            onOpenSubagent={onOpenSubagent}
             onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
               const chars = Array.from(text.trim().slice(0, 2002));
               const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');

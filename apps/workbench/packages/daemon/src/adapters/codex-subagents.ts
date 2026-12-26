@@ -646,22 +646,28 @@ function resultRows(rows: ObservedHostSubagent[]): ObservedHostSubagent[] {
     (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0));
 }
 
-function redactedRows(rows: ObservedHostSubagent[]): ObservedHostSubagent[] {
-  return resultRows(rows).flatMap(row => {
-    if (!safeCallId(row.callId) || !['running', 'completed', 'failed', 'cancelled'].includes(row.status)) return [];
-    const conversationId = validId(row.conversationId) ? row.conversationId : undefined;
-    const startedAt = safeTimestamp(row.startedAt);
-    const updatedAt = safeTimestamp(row.updatedAt);
-    const role = sanitizeSubagentLabel(row.role, 80);
-    const typeName = sanitizeSubagentLabel(row.typeName, 40);
-    return [{ callId: row.callId,
+function redactCodexSubagentRow(row: ObservedHostSubagent): ObservedHostSubagent | null {
+  if (!safeCallId(row.callId) || !['running', 'completed', 'failed', 'cancelled'].includes(row.status)) return null;
+  const conversationId = validId(row.conversationId) ? row.conversationId : undefined;
+  const startedAt = safeTimestamp(row.startedAt);
+  const updatedAt = safeTimestamp(row.updatedAt);
+  const role = sanitizeSubagentLabel(row.role, 80);
+  const typeName = sanitizeSubagentLabel(row.typeName, 40);
+  return {
+    callId: row.callId,
     ...(conversationId ? { conversationId } : {}),
     ...(role ? { role } : {}),
     ...(typeName ? { typeName } : {}),
     status: row.status,
     ...(startedAt ? { startedAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),
-  }];
+  };
+}
+
+function redactedRows(rows: ObservedHostSubagent[]): ObservedHostSubagent[] {
+  return resultRows(rows).flatMap(row => {
+    const redacted = redactCodexSubagentRow(row);
+    return redacted ? [redacted] : [];
   });
 }
 
@@ -718,8 +724,7 @@ const inFlight = new Map<string, Promise<RolloutSnapshot | null>>();
 let rolloutParseCount = 0;
 let rolloutBytes = 0;
 
-/** Read-only observation of Codex's native rollout; it never reads or opens hub.db. */
-export async function observeCodexSubagentsFromDisk(configDir: string, sessionId: string): Promise<ObservedHostSubagent[] | null> {
+async function loadCodexRolloutRows(configDir: string, sessionId: string): Promise<ObservedHostSubagent[] | null> {
   if (typeof sessionId !== 'string' || sessionId === '.' || sessionId === '..' || !CODEX_SESSION_ID.test(sessionId)) return null;
   const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
   const rolloutPath = await findSessionFile(join(configDir, 'sessions'), sessionId, 3, matches)
@@ -738,16 +743,35 @@ export async function observeCodexSubagentsFromDisk(configDir: string, sessionId
       try { result = await pending; }
       finally { if (inFlight.get(key) === pending) inFlight.delete(key); }
       if (!result) return null;
-      if (rolloutCache.get(scope) !== cached) return redactedRows([...result.rows.values()]);
+      if (rolloutCache.get(scope) !== cached) return [...result.rows.values()];
       cached = result;
     }
     rolloutCache.delete(scope);
     rolloutCache.set(scope, cached);
     while (rolloutCache.size > MAX_CACHE_ENTRIES) rolloutCache.delete(rolloutCache.keys().next().value!);
-    return redactedRows([...cached.rows.values()]);
+    return [...cached.rows.values()];
   } catch {
     return null;
   }
+}
+
+/** Read-only observation of Codex's native rollout; it never reads or opens hub.db. */
+export async function observeCodexSubagentsFromDisk(configDir: string, sessionId: string): Promise<ObservedHostSubagent[] | null> {
+  const rows = await loadCodexRolloutRows(configDir, sessionId);
+  return rows ? redactedRows(rows) : null;
+}
+
+/** Read-only ownership lookup across all recorded Codex rollout subagents (no 16-terminal cap). */
+export async function findCodexSubagentFromDisk(
+  configDir: string,
+  sessionId: string,
+  conversationId: string,
+): Promise<ObservedHostSubagent | null> {
+  if (!validId(conversationId)) return null;
+  const rows = await loadCodexRolloutRows(configDir, sessionId);
+  if (!rows) return null;
+  const match = rows.find(row => row.conversationId === conversationId);
+  return match ? redactCodexSubagentRow(match) : null;
 }
 
 export function clearCodexSubagentObserverCache() {
