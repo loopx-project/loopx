@@ -39,7 +39,8 @@ export const AUTO_SUPERVISE_ALLOWED_DECISION_SCOPE_KINDS: ReadonlySet<string> = 
 
 /**
  * Mirrors Core `USER_GATE_ACTION_KIND_HINTS` in `loopx/control_plane/todos/user_gate.py`.
- * Checked strictly against the typed `action_kind` field when `task_class` is absent.
+ * Always checked against the typed `action_kind` field whenever present, even when
+ * `task_class: "user_action"` is explicit.
  */
 export const USER_GATE_ACTION_KIND_HINTS: readonly string[] = [
   "approval",
@@ -53,6 +54,12 @@ export const USER_GATE_ACTION_KIND_HINTS: readonly string[] = [
   "leaderboard",
   "submission",
   "public_claim",
+  "merge",
+  "publish",
+  "release",
+  "deploy",
+  "send",
+  "delete",
 ];
 
 const RECOMMENDATION_FIELDS = new Set([
@@ -97,6 +104,8 @@ export interface TodoSupervisePlan extends JsonObject {
   readonly schema_version: typeof TODO_SUPERVISE_PLAN_SCHEMA_VERSION;
   readonly goal_id: string;
   readonly open_count: number;
+  readonly total: number;
+  readonly truncated: boolean;
   readonly blocking_count: number;
   readonly direct_resolve_ids: string[];
   readonly agent_supervise_ids: string[];
@@ -280,11 +289,9 @@ function isHardGateHold(todo: JsonObject): boolean {
     }
   }
 
-  if (!normalizedClass) {
-    const actionKind = asString(todo.action_kind).toLowerCase();
-    if (actionKind && USER_GATE_ACTION_KIND_HINTS.some(hint => actionKind.includes(hint))) {
-      return true;
-    }
+  const actionKind = asString(todo.action_kind).toLowerCase();
+  if (actionKind && USER_GATE_ACTION_KIND_HINTS.some(hint => actionKind.includes(hint))) {
+    return true;
   }
   return false;
 }
@@ -414,6 +421,38 @@ export function evaluateTodoSupervisionPlan(params: JsonObject): TodoSupervisePl
   });
 
   const items = ranked.map(entry => entry.item);
+  let sourceOpenCount: number | null = null;
+  if (params.source_open_count !== undefined && params.source_open_count !== null) {
+    if (
+      typeof params.source_open_count !== "number"
+      || !Number.isSafeInteger(params.source_open_count)
+      || params.source_open_count < 0
+    ) {
+      fail("source_open_count must be a non-negative integer");
+    }
+    sourceOpenCount = params.source_open_count;
+  }
+  let sourceTotalCount: number | null = null;
+  if (params.source_total_count !== undefined && params.source_total_count !== null) {
+    if (
+      typeof params.source_total_count !== "number"
+      || !Number.isSafeInteger(params.source_total_count)
+      || params.source_total_count < 0
+    ) {
+      fail("source_total_count must be a non-negative integer");
+    }
+    sourceTotalCount = params.source_total_count;
+  }
+  let sourceTruncated = false;
+  if (params.source_truncated !== undefined && params.source_truncated !== null) {
+    if (typeof params.source_truncated !== "boolean") {
+      fail("source_truncated must be a boolean");
+    }
+    sourceTruncated = params.source_truncated;
+  }
+  const openCount = Math.max(items.length, sourceOpenCount ?? items.length);
+  const total = Math.max(openCount, sourceTotalCount ?? openCount);
+  const truncated = sourceTruncated || openCount > items.length;
   const directResolveIds = items.filter(i => i.lane === "direct_typed_resolve").map(i => i.todo_id);
   const agentSuperviseIds = items.filter(i => i.lane === "agent_supervise").map(i => i.todo_id);
   const hardGateHoldIds = items.filter(i => i.lane === "hard_gate_hold").map(i => i.todo_id);
@@ -422,7 +461,9 @@ export function evaluateTodoSupervisionPlan(params: JsonObject): TodoSupervisePl
   return {
     schema_version: TODO_SUPERVISE_PLAN_SCHEMA_VERSION,
     goal_id: goalId,
-    open_count: items.length,
+    open_count: openCount,
+    total,
+    truncated,
     blocking_count: items.filter(i => i.blocking_downstream).length,
     direct_resolve_ids: directResolveIds,
     agent_supervise_ids: agentSuperviseIds,

@@ -1811,6 +1811,7 @@ function AgentConversations({
         attentionOpenCount={goalTodoCount}
         canReply={Boolean(canReply && canSendManagedInstruction(currentRoute ?? selected))}
         writable={Boolean(canManage && !goalStopped)}
+        activeTurn={Boolean(activeTurn)}
         onOpenTasks={onOpenGoalTasks}
         onAutoSupervise={handleAutoSuperviseInstruction}
         onChanged={onGoalChanged}

@@ -6167,6 +6167,8 @@ export const zh = {
   'loopx.todoDock.superviseShortCount': (count: number) => `一键督办 (${count})`,
   'loopx.todoDock.superviseAction': (count: number) => `按推荐自动督办 (${count})`,
   'loopx.todoDock.supervising': "正在发送…",
+  'loopx.todoDock.superviseRunning': "当前回合运行中",
+  'loopx.todoDock.superviseQueued': "已发送督办",
   'loopx.todoDock.approve': "批准",
   'loopx.todoDock.complete': "完成",
   'loopx.todoDock.openAllTasks': "打开全部任务",

@@ -5620,6 +5620,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             attentionOpenCount={selectedBoundGoalUserTodoCount}
             canReply={Boolean(!readOnlySession && !activeCliMissing && !(activeInstallDraft !== null && !activeAgentInfo?.available))}
             writable={ownerView}
+            activeTurn={Boolean(running || controller.turn)}
             onOpenTasks={() => openGoalDetailReader(selectedBoundGoalId, 'tasks', { cadenceThreadId: selected.id })}
             onAutoSupervise={async (instruction) => { await send(instruction, []); }}
             onChanged={goalsChanged}

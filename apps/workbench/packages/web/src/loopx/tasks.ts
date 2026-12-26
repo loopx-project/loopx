@@ -71,6 +71,8 @@ export interface CoreTodoSupervisePlan {
   schemaVersion: string;
   goalId: string;
   openCount: number;
+  total: number;
+  truncated: boolean;
   blockingCount: number;
   directResolveIds: string[];
   agentSuperviseIds: string[];
@@ -423,67 +425,171 @@ const CORE_SUPERVISE_LANES = new Set<CoreTodoSuperviseLane>([
   'deferred_or_blocked',
 ]);
 
+function requirePlanIdList(raw: unknown, field: string): string[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`Core todo supervise plan payload is missing a valid ${field} array`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(`Core todo supervise plan ${field}[${i}] must be a non-empty string`);
+    }
+    const id = entry.trim();
+    if (seen.has(id)) {
+      throw new Error(`Core todo supervise plan ${field} contains duplicate todo_id ${id}`);
+    }
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function isPlainRecord(value: unknown): value is Raw {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function parsePlanRecommendation(raw: unknown, index: number): CoreTodoSuperviseRecommendation | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Core todo supervise plan items[${index}].supervise_recommendation must be a JSON object`);
+  }
+  const recAction = str(raw.action)?.trim();
+  const summary = str(raw.summary)?.trim();
+  if ((recAction !== 'complete' && recAction !== 'delegate') || typeof raw.reversible !== 'boolean' || !summary) {
+    throw new Error(`Core todo supervise plan items[${index}].supervise_recommendation is invalid`);
+  }
+  if (raw.note !== undefined && raw.note !== null && typeof raw.note !== 'string') {
+    throw new Error(`Core todo supervise plan items[${index}].supervise_recommendation.note must be a string`);
+  }
+  const note = str(raw.note)?.trim();
+  return {
+    schemaVersion: str(raw.schema_version) ?? 'todo_supervise_recommendation_v0',
+    action: recAction,
+    summary,
+    reversible: raw.reversible,
+    ...(note ? { note } : {}),
+  };
+}
+
+function validateLaneIds(
+  ids: readonly string[],
+  field: string,
+  expectedLane: CoreTodoSuperviseLane,
+  itemById: ReadonlyMap<string, CoreTodoSupervisePlanItem>,
+): void {
+  const expectedCount = [...itemById.values()].filter(item => item.lane === expectedLane).length;
+  for (const id of ids) {
+    const item = itemById.get(id);
+    if (!item || item.lane !== expectedLane) {
+      throw new Error(`Core todo supervise plan ${field} disagrees with items for ${id}`);
+    }
+  }
+  if (ids.length !== expectedCount) {
+    throw new Error(`Core todo supervise plan ${field} count (${ids.length}) disagrees with items (${expectedCount})`);
+  }
+}
+
 function parseCoreSupervisePlan(raw: unknown, fallbackGoalId: string): CoreTodoSupervisePlan {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+  if (!isPlainRecord(raw)) {
     throw new Error('Core todo supervise plan response must be a JSON object');
   }
-  const envelope = raw as Raw;
+  const envelope = raw;
   const rawPlan = Object.hasOwn(envelope, 'plan') ? envelope.plan : envelope;
-  if (!rawPlan || typeof rawPlan !== 'object' || Array.isArray(rawPlan)) {
+  if (!isPlainRecord(rawPlan)) {
     throw new Error('Core todo supervise plan payload is missing a plan object');
   }
-  const p = rawPlan as Raw;
+  const p = rawPlan;
+  if (p.goal_id !== undefined && (typeof p.goal_id !== 'string' || !p.goal_id.trim())) {
+    throw new Error('Core todo supervise plan payload has an invalid goal_id');
+  }
+  if (typeof p.goal_id === 'string' && p.goal_id.trim() !== fallbackGoalId) {
+    throw new Error(`Core todo supervise plan payload goal_id (${p.goal_id}) does not match ${fallbackGoalId}`);
+  }
   if (!Array.isArray(p.items)) {
     throw new Error('Core todo supervise plan payload is missing an items array');
   }
   if (typeof p.open_count !== 'number' || !Number.isInteger(p.open_count) || p.open_count < 0) {
     throw new Error('Core todo supervise plan payload is missing a valid open_count');
   }
-  const itemsRaw = p.items;
-  const items: CoreTodoSupervisePlanItem[] = [];
-  for (const entry of itemsRaw) {
-    const item = rec(entry);
-    const todoId = str(item.todo_id);
-    if (!todoId) continue;
-    const rawLane = str(item.lane) as CoreTodoSuperviseLane | null;
-    if (!rawLane || !CORE_SUPERVISE_LANES.has(rawLane)) continue;
-    const rawRec = rec(item.supervise_recommendation);
-    const recAction = str(rawRec.action);
-    const superviseRecommendation: CoreTodoSuperviseRecommendation | undefined =
-      (recAction === 'complete' || recAction === 'delegate')
-        && typeof rawRec.reversible === 'boolean'
-        && str(rawRec.summary)
-        ? {
-            schemaVersion: str(rawRec.schema_version) ?? 'todo_supervise_recommendation_v0',
-            action: recAction,
-            summary: str(rawRec.summary)!,
-            reversible: rawRec.reversible,
-            ...(str(rawRec.note) ? { note: str(rawRec.note)! } : {}),
-          }
-        : undefined;
-    items.push({
-      todoId,
-      title: str(item.title) ?? todoId,
-      priority: str(item.priority),
-      status: str(item.status) ?? 'open',
-      lane: rawLane,
-      eligible: item.eligible === true,
-      blocking: item.blocking_downstream === true,
-      taskClass: str(item.task_class),
-      boundAgent: str(item.bound_agent),
-      blocksAgent: str(item.blocks_agent),
-      ...(superviseRecommendation ? { superviseRecommendation } : {}),
-    });
+  if (p.total !== undefined && (typeof p.total !== 'number' || !Number.isInteger(p.total) || p.total < p.open_count)) {
+    throw new Error('Core todo supervise plan payload has an invalid total');
   }
+  if (p.truncated !== undefined && typeof p.truncated !== 'boolean') {
+    throw new Error('Core todo supervise plan payload has an invalid truncated flag');
+  }
+  if (p.blocking_count !== undefined && (typeof p.blocking_count !== 'number' || !Number.isInteger(p.blocking_count) || p.blocking_count < 0)) {
+    throw new Error('Core todo supervise plan payload has an invalid blocking_count');
+  }
+  const items: CoreTodoSupervisePlanItem[] = [];
+  const itemById = new Map<string, CoreTodoSupervisePlanItem>();
+  for (let i = 0; i < p.items.length; i += 1) {
+    const entry = p.items[i];
+    if (!isPlainRecord(entry)) {
+      throw new Error(`Core todo supervise plan items[${i}] must be a JSON object`);
+    }
+    const todoId = str(entry.todo_id)?.trim();
+    if (!todoId) {
+      throw new Error(`Core todo supervise plan items[${i}] is missing a valid todo_id`);
+    }
+    if (itemById.has(todoId)) {
+      throw new Error(`Core todo supervise plan items contains duplicate todo_id ${todoId}`);
+    }
+    const rawLane = str(entry.lane)?.trim() as CoreTodoSuperviseLane | undefined;
+    if (!rawLane || !CORE_SUPERVISE_LANES.has(rawLane)) {
+      throw new Error(`Core todo supervise plan items[${i}] has invalid lane`);
+    }
+    if (typeof entry.eligible !== 'boolean') {
+      throw new Error(`Core todo supervise plan items[${i}].eligible must be a boolean`);
+    }
+    if (typeof entry.blocking_downstream !== 'boolean') {
+      throw new Error(`Core todo supervise plan items[${i}].blocking_downstream must be a boolean`);
+    }
+    const superviseRecommendation = parsePlanRecommendation(entry.supervise_recommendation, i);
+    const parsedItem: CoreTodoSupervisePlanItem = {
+      todoId,
+      title: str(entry.title) ?? todoId,
+      priority: str(entry.priority),
+      status: str(entry.status) ?? 'open',
+      lane: rawLane,
+      eligible: entry.eligible,
+      blocking: entry.blocking_downstream,
+      taskClass: str(entry.task_class),
+      boundAgent: str(entry.bound_agent),
+      blocksAgent: str(entry.blocks_agent),
+      ...(superviseRecommendation ? { superviseRecommendation } : {}),
+    };
+    items.push(parsedItem);
+    itemById.set(todoId, parsedItem);
+  }
+  if (p.open_count < items.length) {
+    throw new Error(`Core todo supervise plan open_count (${p.open_count}) is smaller than items length (${items.length})`);
+  }
+  if (p.truncated === false && p.open_count !== items.length) {
+    throw new Error(`Core todo supervise plan open_count (${p.open_count}) disagrees with untruncated items length (${items.length})`);
+  }
+  const directResolveIds = requirePlanIdList(p.direct_resolve_ids, 'direct_resolve_ids');
+  const agentSuperviseIds = requirePlanIdList(p.agent_supervise_ids, 'agent_supervise_ids');
+  const hardGateHoldIds = requirePlanIdList(p.hard_gate_hold_ids, 'hard_gate_hold_ids');
+  const deferredOrBlockedIds = requirePlanIdList(p.deferred_or_blocked_ids, 'deferred_or_blocked_ids');
+  validateLaneIds(directResolveIds, 'direct_resolve_ids', 'direct_typed_resolve', itemById);
+  validateLaneIds(agentSuperviseIds, 'agent_supervise_ids', 'agent_supervise', itemById);
+  validateLaneIds(hardGateHoldIds, 'hard_gate_hold_ids', 'hard_gate_hold', itemById);
+  validateLaneIds(deferredOrBlockedIds, 'deferred_or_blocked_ids', 'deferred_or_blocked', itemById);
+  const total = typeof p.total === 'number' ? p.total : p.open_count;
+  const truncated = p.truncated === true || p.open_count > items.length;
   return {
     schemaVersion: str(p.schema_version) ?? 'todo_supervise_plan_v0',
     goalId: str(p.goal_id) ?? str(envelope.goal_id) ?? fallbackGoalId,
     openCount: p.open_count,
+    total,
+    truncated,
     blockingCount: int(p.blocking_count) ?? items.filter(i => i.blocking).length,
-    directResolveIds: strList(p.direct_resolve_ids),
-    agentSuperviseIds: strList(p.agent_supervise_ids),
-    hardGateHoldIds: strList(p.hard_gate_hold_ids),
-    deferredOrBlockedIds: strList(p.deferred_or_blocked_ids),
+    directResolveIds,
+    agentSuperviseIds,
+    hardGateHoldIds,
+    deferredOrBlockedIds,
     items,
   };
 }

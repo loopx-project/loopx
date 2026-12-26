@@ -6165,6 +6165,8 @@ export const ja: Messages = {
   'loopx.todoDock.superviseShortCount': (count: number) => `自動督促 (${count})`,
   'loopx.todoDock.superviseAction': (count: number) => `推奨案で自動督促 (${count})`,
   'loopx.todoDock.supervising': "送信中…",
+  'loopx.todoDock.superviseRunning': "ターン実行中",
+  'loopx.todoDock.superviseQueued': "送信済み",
   'loopx.todoDock.approve': "承認",
   'loopx.todoDock.complete': "完了",
   'loopx.todoDock.openAllTasks': "すべてのタスクを開く",

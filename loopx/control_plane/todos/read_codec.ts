@@ -366,11 +366,14 @@ function readMetadata(item: JsonObject): JsonObject {
   const decision = readScope(item.decision_scope), required = readScopes(item.required_decision_scopes);
   if (decision) result.decision_scope = decision;
   if (required.length) result.required_decision_scopes = required;
-  if (item.supervise_recommendation != null) {
-    try {
-      const rec = normalizeTodoSuperviseRecommendation(item.supervise_recommendation);
-      if (rec) result.supervise_recommendation = rec;
-    } catch { /* fail closed: omit invalid recommendation from read projection */ }
+  if (Object.hasOwn(item, "supervise_recommendation")) {
+    delete result.supervise_recommendation;
+    if (item.supervise_recommendation != null) {
+      try {
+        const rec = normalizeTodoSuperviseRecommendation(item.supervise_recommendation);
+        if (rec) result.supervise_recommendation = rec;
+      } catch { /* fail closed: omit invalid recommendation from read projection */ }
+    }
   }
   const outcome = compactPythonWhitespace(scalarText(item.decision_outcome)).toLowerCase();
   if (["approve", "reject", "cancel"].includes(outcome)) result.decision_outcome = outcome;

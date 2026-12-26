@@ -28,6 +28,41 @@ def _extract_todos(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return collected
 
 
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _extract_supervise_source_meta(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Derive true user-todo total/open/truncated metadata from a paged list snapshot."""
+    user_summary = snapshot.get("user_todos")
+    if not isinstance(user_summary, dict):
+        return {}
+    raw_items = user_summary.get("items")
+    shown = len(raw_items) if isinstance(raw_items, list) else 0
+    compaction = user_summary.get("payload_compaction")
+    compacted_lanes = compaction.get("compacted_lanes") if isinstance(compaction, dict) else None
+    compacted_items = compacted_lanes.get("items") if isinstance(compacted_lanes, dict) else None
+    compacted_total = _non_negative_int(compacted_items.get("total")) if isinstance(compacted_items, dict) else None
+    total_count = compacted_total if compacted_total is not None else _non_negative_int(user_summary.get("total_count"))
+    source_total = total_count if total_count is not None else shown
+    if source_total <= shown:
+        return {}
+    open_val = _non_negative_int(user_summary.get("open_count"))
+    deferred_val = _non_negative_int(user_summary.get("deferred_count")) or 0
+    if open_val is not None:
+        source_open = open_val + deferred_val
+    else:
+        done_val = _non_negative_int(user_summary.get("done_count")) or 0
+        source_open = max(0, source_total - done_val)
+    return {
+        "source_open_count": source_open,
+        "source_total_count": source_total,
+        "source_truncated": True,
+    }
+
+
 def _load_supervise_context(
     *,
     registry_path: Path,
@@ -35,7 +70,7 @@ def _load_supervise_context(
     runtime_root_arg: str | None = None,
     project: Path | None = None,
     state_file: Path | None = None,
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     goal, _project, _state_file, runtime_root, _source_registry = resolve_todo_read_source(
         registry_path=registry_path,
         goal_id=goal_id,
@@ -48,6 +83,7 @@ def _load_supervise_context(
     canonical = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
     if isinstance(canonical, dict) and isinstance(canonical.get("todos"), list):
         todos = [dict(item) for item in canonical["todos"] if isinstance(item, dict)]
+        source_meta: dict[str, Any] = {}
     else:
         snapshot = list_goal_todos(
             registry_path=registry_path,
@@ -62,7 +98,8 @@ def _load_supervise_context(
             runtime_root_arg=runtime_root_arg,
         )
         todos = _extract_todos(snapshot)
-    return todos, registered_agents
+        source_meta = _extract_supervise_source_meta(snapshot)
+    return todos, registered_agents, source_meta
 
 
 def plan_goal_todo_supervise(
@@ -74,7 +111,7 @@ def plan_goal_todo_supervise(
     state_file: Path | None = None,
 ) -> dict[str, Any]:
     """Read active todos and delegate planning strictly to Core TS ``todo.supervise.plan``."""
-    todos, _agents = _load_supervise_context(
+    todos, _agents, source_meta = _load_supervise_context(
         registry_path=registry_path,
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
@@ -83,7 +120,7 @@ def plan_goal_todo_supervise(
     )
     plan = effect_runtime_result(
         "todo.supervise.plan",
-        {"goal_id": goal_id, "todos": todos},
+        {"goal_id": goal_id, "todos": todos, **source_meta},
     )
     return {
         "ok": True,
@@ -147,7 +184,7 @@ def execute_goal_todo_supervise(
     actor_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute ONLY Core-approved ``direct_resolve_ids`` via canonical ``complete_goal_todo``."""
-    before_todos, registered_agents = _load_supervise_context(
+    before_todos, registered_agents, before_meta = _load_supervise_context(
         registry_path=registry_path,
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
@@ -157,7 +194,7 @@ def execute_goal_todo_supervise(
     raw_by_id = {str(todo["todo_id"]): todo for todo in before_todos if todo.get("todo_id")}
     plan = effect_runtime_result(
         "todo.supervise.plan",
-        {"goal_id": goal_id, "todos": before_todos},
+        {"goal_id": goal_id, "todos": before_todos, **before_meta},
     )
     items_by_id = {
         str(item["todo_id"]): item
@@ -210,7 +247,7 @@ def execute_goal_todo_supervise(
             failed_todos.append({"todo_id": todo_id, "error": str(exc)})
 
     if completed_ids:
-        after_todos, _ = _load_supervise_context(
+        after_todos, _, after_meta = _load_supervise_context(
             registry_path=registry_path,
             goal_id=goal_id,
             runtime_root_arg=runtime_root_arg,
@@ -219,7 +256,7 @@ def execute_goal_todo_supervise(
         )
         refreshed_plan = effect_runtime_result(
             "todo.supervise.plan",
-            {"goal_id": goal_id, "todos": after_todos},
+            {"goal_id": goal_id, "todos": after_todos, **after_meta},
         )
         unblocked_ids = _compute_unblocked_ids(before_todos, after_todos, completed_ids, receipt_ids)
     else:

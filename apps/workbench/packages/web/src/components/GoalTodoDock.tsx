@@ -3,6 +3,7 @@ import { locale, t } from '../i18n';
 import {
   buildAutoSuperviseInstruction,
   isNormalizedUserGateClass,
+  supervisePlanSignature,
 } from '../loopx/goal-supervise';
 import {
   defaultTodoActorAgent,
@@ -26,6 +27,7 @@ export interface GoalTodoDockProps {
   attentionOpenCount: number;
   canReply: boolean;
   writable?: boolean;
+  activeTurn?: boolean;
   refreshKey?: number;
   onOpenTasks: () => void;
   onAutoSupervise?: (instruction: string) => Promise<void>;
@@ -39,6 +41,7 @@ export function GoalTodoDock({
   attentionOpenCount,
   canReply,
   writable,
+  activeTurn = false,
   refreshKey = 0,
   onOpenTasks,
   onAutoSupervise,
@@ -53,6 +56,7 @@ export function GoalTodoDock({
   const [expanded, setExpanded] = useState(false);
   const [busyTodoId, setBusyTodoId] = useState<string | null>(null);
   const [supervising, setSupervising] = useState(false);
+  const [sentSignature, setSentSignature] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
@@ -89,6 +93,7 @@ export function GoalTodoDock({
     setExpanded(false);
     setBusyTodoId(null);
     setSupervising(false);
+    setSentSignature(null);
     setActionError(null);
     setNotice(null);
     setLocalRefresh(0);
@@ -179,6 +184,24 @@ export function GoalTodoDock({
   const canSupervise = canDirect || canAgentSupervise;
   const actionableCount = (canDirect ? directResolveIds.length : 0) + (canAgentSupervise ? agentSuperviseIds.length : 0);
   const busy = busyTodoId !== null || supervising;
+  const planSignature = plan ? supervisePlanSignature(plan) : null;
+  const alreadySent = Boolean(canAgentSupervise && planSignature && sentSignature === planSignature);
+  const superviseBlocked = busy || activeTurn || alreadySent;
+  const superviseState = supervising
+    ? 'sending'
+    : activeTurn
+      ? 'turn-active'
+      : alreadySent
+        ? 'queued'
+        : 'ready';
+  const superviseLabel = (expandedView: boolean) => {
+    if (supervising) return t('loopx.todoDock.supervising');
+    if (activeTurn) return t('loopx.todoDock.superviseRunning');
+    if (alreadySent) return t('loopx.todoDock.superviseQueued');
+    return expandedView
+      ? t('loopx.todoDock.superviseAction', actionableCount)
+      : t('loopx.todoDock.superviseShortCount', actionableCount);
+  };
 
   async function resolveQuickActorAgent(item: CoreTodoSupervisePlanItem, signal: AbortSignal): Promise<string> {
     const isGate = isNormalizedUserGateClass(item.taskClass);
@@ -260,7 +283,7 @@ export function GoalTodoDock({
   }
 
   async function handleAutoSupervise() {
-    if (!goalId || !plan || !canSupervise || busy) return;
+    if (!goalId || !plan || !canSupervise || superviseBlocked) return;
     const gen = ++actionGenRef.current;
     const capturedScope = scopeIdentity;
     setSupervising(true);
@@ -298,6 +321,7 @@ export function GoalTodoDock({
         if (instruction) {
           await onAutoSupervise(instruction);
           if (!mountedRef.current || actionGenRef.current !== gen || scopeRef.current !== capturedScope) return;
+          setSentSignature(planSignature);
           setExpanded(false);
           setNotice(
             directDoneCount > 0
@@ -409,12 +433,13 @@ export function GoalTodoDock({
               type="button"
               className="goal-todo-dock-primary"
               data-testid="goal-todo-dock-supervise-btn"
+              data-supervise-state={superviseState}
               title={t('loopx.todoDock.guardrail')}
-              disabled={busy}
+              disabled={superviseBlocked}
               aria-busy={supervising}
               onClick={() => void handleAutoSupervise()}
             >
-              {supervising ? t('loopx.todoDock.supervising') : t('loopx.todoDock.superviseShortCount', actionableCount)}
+              {superviseLabel(false)}
             </button>
           )}
         </div>
@@ -539,14 +564,13 @@ export function GoalTodoDock({
                   type="button"
                   className="goal-todo-dock-primary"
                   data-testid="goal-todo-dock-supervise-footer-btn"
+                  data-supervise-state={superviseState}
                   title={t('loopx.todoDock.guardrail')}
-                  disabled={busy}
+                  disabled={superviseBlocked}
                   aria-busy={supervising}
                   onClick={() => void handleAutoSupervise()}
                 >
-                  {supervising
-                    ? t('loopx.todoDock.supervising')
-                    : t('loopx.todoDock.superviseAction', actionableCount)}
+                  {superviseLabel(true)}
                 </button>
               )}
             </div>

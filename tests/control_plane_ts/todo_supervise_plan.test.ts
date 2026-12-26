@@ -6,6 +6,7 @@ import {
   TODO_SUPERVISE_PLAN_SCHEMA_VERSION,
   TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
 } from "../../loopx/control_plane/todos/supervise_plan.ts";
+import { structureCanonicalTodo } from "../../loopx/control_plane/todos/read_codec.ts";
 import { isBoundUserActionMetadataUpdate } from "../../loopx/control_plane/coordination/task_lease_proof.ts";
 import type { CoordinationTodoUpdateInput } from "../../loopx/control_plane/coordination/todo_update_intent.ts";
 
@@ -328,4 +329,92 @@ test("isBoundUserActionMetadataUpdate rejects lease-exempt supervise_recommendat
 test("evaluateTodoSupervisionPlan rejects invalid request shapes", () => {
   assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "", todos: [] }));
   assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: "nope" }));
+  assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: [], source_open_count: -1 }));
+  assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: [], source_total_count: "5" }));
+  assert.throws(() => evaluateTodoSupervisionPlan({ goal_id: "g1", todos: [], source_truncated: "yes" }));
+});
+
+test("evaluateTodoSupervisionPlan holds explicit user_action todos with irreversible action_kind hints", () => {
+  const irreversibleKinds = [
+    "merge_pr",
+    "publish_release",
+    "release_tag",
+    "deploy_prod",
+    "send_notification",
+    "delete_records",
+  ];
+  const todos = irreversibleKinds.map((actionKind, idx) => ({
+    todo_id: `todo_irrev_${idx}`,
+    role: "user",
+    status: "open",
+    priority: "P1",
+    title: `Routine step ${idx}`,
+    task_class: "user_action",
+    action_kind: actionKind,
+    supervise_recommendation: {
+      schema_version: TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
+      action: "complete",
+      reversible: true,
+      summary: "Attempted auto-complete must be held",
+    },
+  }));
+  const plan = evaluateTodoSupervisionPlan({ goal_id: "goal-irrev", todos });
+  assert.deepEqual(plan.direct_resolve_ids, []);
+  assert.deepEqual(plan.agent_supervise_ids, []);
+  assert.deepEqual(plan.deferred_or_blocked_ids, []);
+  assert.deepEqual(
+    plan.hard_gate_hold_ids,
+    irreversibleKinds.map((_, idx) => `todo_irrev_${idx}`),
+  );
+  assert.equal(plan.items.every(item => item.lane === "hard_gate_hold" && !item.eligible), true);
+  assert.equal(plan.total, irreversibleKinds.length);
+  assert.equal(plan.truncated, false);
+});
+
+test("evaluateTodoSupervisionPlan preserves source total and truncated counts when list is capped", () => {
+  const plan = evaluateTodoSupervisionPlan({
+    goal_id: "goal-paged",
+    todos: [
+      { todo_id: "todo_1", role: "user", status: "open", title: "Item 1", task_class: "user_action" },
+      { todo_id: "todo_2", role: "user", status: "open", title: "Item 2", task_class: "user_action" },
+    ],
+    source_open_count: 520,
+    source_total_count: 535,
+    source_truncated: true,
+  });
+  assert.equal(plan.items.length, 2);
+  assert.equal(plan.open_count, 520);
+  assert.equal(plan.total, 535);
+  assert.equal(plan.truncated, true);
+});
+
+test("structureCanonicalTodo deletes malformed, blank, and null supervise_recommendation values", () => {
+  const malformedInputs: unknown[] = [
+    { action: "complete", reversible: true, summary: "Leak /home/alice/secret.txt" },
+    { action: "complete", reversible: true, summary: "ok", internal_debug: "secret" },
+    { action: "complete", reversible: "yes", summary: "bad bool" },
+    "{invalid-json",
+    "   ",
+    null,
+  ];
+  for (const [idx, badRec] of malformedInputs.entries()) {
+    const projected = structureCanonicalTodo(
+      {
+        todo_id: `todo_bad_${idx}`,
+        role: "user",
+        status: "open",
+        text: "Check projection safety",
+        supervise_recommendation: badRec,
+      },
+      "user",
+      "User Todo",
+      500,
+      false,
+    );
+    assert.equal(
+      Object.hasOwn(projected, "supervise_recommendation"),
+      false,
+      `Expected malformed supervise_recommendation #${idx} to be deleted`,
+    );
+  }
 });

@@ -6175,6 +6175,8 @@ export const en: Messages = {
   'loopx.todoDock.superviseShortCount': (count: number) => `Auto-supervise (${count})`,
   'loopx.todoDock.superviseAction': (count: number) => `Auto-supervise recommended (${count})`,
   'loopx.todoDock.supervising': "Sending…",
+  'loopx.todoDock.superviseRunning': "Turn running",
+  'loopx.todoDock.superviseQueued': "Queued",
   'loopx.todoDock.approve': "Approve",
   'loopx.todoDock.complete': "Complete",
   'loopx.todoDock.openAllTasks': "Open all tasks",

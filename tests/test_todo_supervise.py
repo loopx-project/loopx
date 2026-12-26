@@ -201,3 +201,97 @@ def test_cli_and_chat_http_todo_supervise(tmp_path: Path, monkeypatch, capsys) -
         if any(scoped_dir.glob("runtime-*.json")):
             effect_runtime.restart_effect_runtime(wait_for_exit=True)
         effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)
+
+
+@pytest.mark.parametrize(
+    "action_kind",
+    [
+        "merge_pr",
+        "publish_release",
+        "release_tag",
+        "deploy_prod",
+        "send_message",
+        "delete_data",
+    ],
+)
+def test_user_gate_holds_irreversible_action_kinds_even_with_user_action_class(action_kind: str) -> None:
+    from loopx.control_plane.todos.user_gate import is_user_gate_todo_item
+
+    item = {
+        "todo_id": f"todo_{action_kind}",
+        "role": "user",
+        "status": "open",
+        "task_class": "user_action",
+        "action_kind": action_kind,
+        "supervise_recommendation": {
+            "schema_version": "todo_supervise_recommendation_v0",
+            "action": "complete",
+            "reversible": True,
+            "summary": "Must still be held",
+        },
+    }
+    assert is_user_gate_todo_item(item) is True
+    plan = effect_runtime.effect_runtime_result(
+        "todo.supervise.plan",
+        {"goal_id": "goal-gate-check", "todos": [item]},
+    )
+    assert plan["hard_gate_hold_ids"] == [item["todo_id"]]
+    assert plan["direct_resolve_ids"] == []
+    assert plan["agent_supervise_ids"] == []
+
+
+def test_user_gate_preserves_benign_user_actions_and_holds_explicit_user_gate() -> None:
+    from loopx.control_plane.todos.user_gate import is_user_gate_todo_item
+
+    assert is_user_gate_todo_item({"task_class": "user_action", "action_kind": "reminder"}) is False
+    assert is_user_gate_todo_item({"task_class": "user_action", "action_kind": "review_periodic_report"}) is False
+    assert is_user_gate_todo_item({"task_class": " USER_GATE ", "action_kind": "reminder"}) is True
+
+
+def test_plan_goal_todo_supervise_preserves_truncated_source_totals(tmp_path: Path, monkeypatch) -> None:
+    from loopx.control_plane.todos import supervise as supervise_mod
+
+    capped_user_items = [
+        {
+            "todo_id": f"todo_u_{i}",
+            "role": "user",
+            "status": "open",
+            "title": f"User item {i}",
+            "task_class": "user_action",
+        }
+        for i in range(500)
+    ]
+    fake_snapshot = {
+        "todos": capped_user_items,
+        "user_todos": {
+            "total_count": 535,
+            "open_count": 518,
+            "deferred_count": 2,
+            "done_count": 17,
+            "items": capped_user_items,
+            "payload_compaction": {
+                "compacted_lanes": {
+                    "items": {"shown": 500, "total": 535},
+                },
+            },
+        },
+        "agent_todos": {"items": []},
+    }
+    monkeypatch.setattr(
+        supervise_mod,
+        "resolve_todo_read_source",
+        lambda **_kwargs: ({"agents": ["agent-a"]}, None, tmp_path / "state.md", tmp_path, tmp_path / "reg.json"),
+    )
+    monkeypatch.setattr(supervise_mod, "read_canonical_todos_if_promoted", lambda **_kwargs: None)
+    monkeypatch.setattr(supervise_mod, "list_goal_todos", lambda **_kwargs: fake_snapshot)
+
+    result = supervise_mod.plan_goal_todo_supervise(
+        registry_path=tmp_path / "reg.json",
+        goal_id="goal-paged",
+        runtime_root_arg=str(tmp_path),
+    )
+    plan = result["plan"]
+    assert len(plan["items"]) == 500
+    assert plan["open_count"] == 520
+    assert plan["total"] == 535
+    assert plan["truncated"] is True
