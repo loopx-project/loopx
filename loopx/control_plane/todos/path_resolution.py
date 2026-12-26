@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..projects.registry_codec import load_registry
 from ..goals.state_resolution import resolve_goal_state
+from .todos_regular_file_io import read_regular_text
 
 
 def resolve_todo_state_path(
@@ -43,5 +44,5 @@ def resolve_todo_state(
         project=project,
         state_file=state_file,
     )
-    original = resolved_state_file.read_text(encoding="utf-8")
+    original = read_regular_text(resolved_state_file)
     return resolved_project, resolved_state_file, original, original.splitlines()

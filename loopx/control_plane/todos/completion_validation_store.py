@@ -7,7 +7,6 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ...registry import read_json
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ..runtime.document_io import atomic_write_private_json as atomic_write_json, fsync_state_directory
 from ..runtime.file_paths import windows_extended_path
@@ -16,6 +15,7 @@ from .completion_validation_projection import (
     completion_validation_declaration,
     completion_validation_declaration_sha256,
 )
+from .todos_regular_file_io import read_regular_json_object
 from ..content_digest import BARE_SHA256_PATTERN
 
 
@@ -90,11 +90,13 @@ def prepare_completion_validation_declaration(
     payload = {"schema_version": "loopx_todo_validation_blob_v0", "goal_id": goal_id,
                "declaration_sha256": digest, "declaration": normalized}
     with exclusive_cross_runtime_file_lock(path, operation="prepare_validation_declaration"):
-        if path.exists():
-            if read_json(path) != payload:
-                raise ValueError("prepared validation declaration digest mismatch")
-        else:
+        try:
+            existing = read_regular_json_object(path)
+        except FileNotFoundError:
             atomic_write_json(path, payload)
+        else:
+            if existing != payload:
+                raise ValueError("prepared validation declaration digest mismatch")
         protect_private_path(path.parent, directory=True)
         protect_private_path(path)
         # Also re-establish directory durability on an idempotent retry.
@@ -106,7 +108,7 @@ def _read_prepared_declaration(path: Path, goal_id: str, digest: str) -> dict[st
     if not BARE_SHA256_PATTERN.fullmatch(digest):
         raise ValueError("canonical validation digest must be SHA-256")
     try:
-        value = read_json(path.parent / "blobs" / f"{digest}.json")
+        value = read_regular_json_object(path.parent / "blobs" / f"{digest}.json")
     except FileNotFoundError:
         return None
     if not isinstance(value, Mapping) or not isinstance(value.get("declaration"), dict):
@@ -133,7 +135,7 @@ def read_completion_validation_declaration(
         if prepared is not None:
             return prepared
     try:
-        value = read_json(path)
+        value = read_regular_json_object(path)
     except FileNotFoundError:
         return None
     if not isinstance(value, Mapping):

@@ -30,6 +30,7 @@ from .machine_section_projection import (
 from .completion_validation_store import load_completion_validation_declarations
 from ..runtime.document_io import atomic_write_state_text, verify_state_text_durable
 from .projection_document import recovered_todo_projection_skeleton
+from .todos_regular_file_io import read_regular_text
 
 
 TODO_PROJECTION_DELIVERY_SCHEMA = "loopx_todo_projection_delivery_v0"
@@ -69,8 +70,7 @@ def projection_delivery_for_mutation(changed: bool) -> ProjectionDeliveryStatus:
 
 
 def _read_text_exact(path: Path) -> str:
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        return handle.read()
+    return read_regular_text(path)
 
 
 @effect_runtime_request_scope()

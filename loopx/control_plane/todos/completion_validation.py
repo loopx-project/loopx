@@ -36,6 +36,7 @@ from .completion_validation_store import (
     persist_completion_validation_declaration,
     read_completion_validation_declaration,
 )
+from .todos_regular_file_io import read_regular_text
 from ..content_digest import BARE_SHA256_PATTERN
 
 # Kept safely under the 30s outer CLI/MCP subprocess budget so a timed-out
@@ -289,7 +290,7 @@ def _materialized_todo_item(
     *, state_file: Path, todo_id: str, role: str | None
 ) -> dict[str, Any] | None:
     try:
-        lines = state_file.read_text(encoding="utf-8").splitlines()
+        lines = read_regular_text(state_file).splitlines()
     except FileNotFoundError:
         return None
     match = find_todo_block(lines, todo_id=todo_id, role=role)
