@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +183,7 @@ class ActiveTaskLeaseKeepalive:
         self._lease_epoch = int(lease_epoch)
         self._join_timeout_seconds = join_timeout_seconds
         self._lock = threading.Lock()
+        self._renewal_op_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._current_version = self._initial_version
@@ -219,33 +221,42 @@ class ActiveTaskLeaseKeepalive:
             and version >= self._initial_version
         )
 
+    @contextmanager
+    def synchronize_renewal(self) -> Iterator[None]:
+        """Serialize callers verifying the live lease version against in-flight renewals."""
+        with self._renewal_op_lock:
+            yield
+
     def _renew_once(self) -> Mapping[str, Any] | None:
-        with self._lock:
-            expected_version = self._current_version
-            ttl_seconds = self._ttl_seconds
-        renewed = renew_task_lease(
-            registry_path=self._registry_path,
-            runtime_root=self._runtime_root,
-            goal_id=self._goal_id,
-            todo_id=self._todo_id,
-            owner=self._agent_id,
-            idempotency_key=self._idempotency_key,
-            expected_version=expected_version,
-            ttl_seconds=ttl_seconds,
-        )
-        if not isinstance(renewed, Mapping) or renewed.get("ok") is not True:
-            return None
-        lease = renewed.get("lease")
-        if not self._matches_admitted_generation(lease):
-            return None
-        assert isinstance(lease, Mapping)
-        new_version = int(lease["version"])
-        if new_version <= expected_version:
-            return None
-        with self._lock:
-            self._current_version = new_version
-            self._renewal_count += 1
-        return lease
+        with self._renewal_op_lock:
+            if self._stop_event.is_set():
+                return None
+            with self._lock:
+                expected_version = self._current_version
+                ttl_seconds = self._ttl_seconds
+            renewed = renew_task_lease(
+                registry_path=self._registry_path,
+                runtime_root=self._runtime_root,
+                goal_id=self._goal_id,
+                todo_id=self._todo_id,
+                owner=self._agent_id,
+                idempotency_key=self._idempotency_key,
+                expected_version=expected_version,
+                ttl_seconds=ttl_seconds,
+            )
+            if not isinstance(renewed, Mapping) or renewed.get("ok") is not True:
+                return None
+            lease = renewed.get("lease")
+            if not self._matches_admitted_generation(lease):
+                return None
+            assert isinstance(lease, Mapping)
+            new_version = int(lease["version"])
+            if new_version <= expected_version:
+                return None
+            with self._lock:
+                self._current_version = new_version
+                self._renewal_count += 1
+            return lease
 
     def _run_loop(self, initial_wait_seconds: float) -> None:
         wait_seconds = initial_wait_seconds

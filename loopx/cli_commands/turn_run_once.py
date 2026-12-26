@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from functools import partial
 import sys as _sys
 from collections.abc import Callable, Mapping
@@ -425,19 +426,25 @@ def execute_turn_run_once(
                     LoopXTurnResultKind.REPAIR_REQUIRED.value,
                     LoopXTurnResultKind.REPLAN_REQUIRED.value,
                 )
-                effective_proof = (
-                    (lease_keepalive.renewed_lease_proof() if lease_keepalive is not None else None)
-                    or initial_lease_proof
-                )
-                effective_validation_lease = prepared_lease_receipt_fields(
-                    effective_proof, lease_epoch=initial_lease_epoch,
-                )
-                if not active_task_lease_matches_prepared_receipt(
-                    runtime_root=runtime_root, goal_id=args.goal_id,
-                    todo_id=validation_todo_id, agent_id=args.agent_id,
-                    prepared_lease=effective_validation_lease,
-                    allow_same_generation_lease_renewal=allows_renewal,
+                with (
+                    lease_keepalive.synchronize_renewal()
+                    if lease_keepalive is not None
+                    else nullcontext()
                 ):
+                    effective_proof = (
+                        (lease_keepalive.renewed_lease_proof() if lease_keepalive is not None else None)
+                        or initial_lease_proof
+                    )
+                    effective_validation_lease = prepared_lease_receipt_fields(
+                        effective_proof, lease_epoch=initial_lease_epoch,
+                    )
+                    lease_matches = active_task_lease_matches_prepared_receipt(
+                        runtime_root=runtime_root, goal_id=args.goal_id,
+                        todo_id=validation_todo_id, agent_id=args.agent_id,
+                        prepared_lease=effective_validation_lease,
+                        allow_same_generation_lease_renewal=allows_renewal,
+                    )
+                if not lease_matches:
                     return {
                         "status": "unavailable",
                         "validator_kind": "command",

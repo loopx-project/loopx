@@ -283,3 +283,179 @@ def test_turn_run_once_renews_immediately_when_lease_already_in_latter_half(
     assert after_lease["lease_epoch"] == initial_lease["lease_epoch"]
     assert after_lease["version"] > initial_lease["version"]
 
+
+@pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])
+def test_turn_run_once_keeps_lease_alive_through_slow_independent_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result_kind: str,
+) -> None:
+    """Keepalive must remain active through independent task validation and stop before writeback."""
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv(HOST_LEASE_SUPERVISED_ENV, raising=False)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    project, runtime, registry = _write_live_fixture(
+        tmp_path, provider="sqlite", handoff_mode="hard_lease",
+    )
+    ttl = 4
+    selected = ["--goal-id", "loopx-turn-fixture", "--todo-id", "todo_fixture0001"]
+    agent = ["--agent-id", "codex-fixture"]
+    code, claim = _cli(
+        registry,
+        runtime,
+        "todo",
+        "claim",
+        *selected,
+        *agent,
+        "--claimed-by",
+        "codex-fixture",
+        "--claim-operation-id",
+        f"keepalive-val-{result_kind}",
+        "--task-lease-idempotency-key",
+        f"keepalive-val-key-{result_kind}",
+        "--ttl-seconds",
+        str(ttl),
+    )
+    assert code == 0 and claim["ok"], claim
+    initial_lease = claim["lease"]
+    host_script = _sleeping_host_script(tmp_path, sleep_seconds=ttl + 1.5, result_kind=result_kind)
+
+    code, payload = _cli(
+        registry,
+        runtime,
+        "turn",
+        "run-once",
+        *selected,
+        *agent,
+        "--host",
+        "generic-cli",
+        "--host-adapter-request-schema",
+        "loopx_turn_host_request_v1",
+        "--project",
+        str(project),
+        "--host-command-json",
+        json.dumps([sys.executable, str(host_script)]),
+        "--validation-command-json",
+        json.dumps([sys.executable, "-c", "import time; time.sleep(5.0)"]),
+        "--timeout-seconds",
+        "30",
+        "--turn-instance-id",
+        f"keepalive-val-turn-{result_kind}",
+        "--no-global-sync",
+        "--execute",
+    )
+    assert code == 0 and payload["ok"] and payload["status"] == "committed", payload
+    assert datetime.now(UTC) >= datetime.fromisoformat(initial_lease["expires_at"])
+
+    inspected = inspect_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        todo_id="todo_fixture0001",
+    )
+    assert inspected["ok"], inspected
+    after_lease = inspected["lease"]
+    assert after_lease["owner"] == initial_lease["owner"]
+    assert after_lease["idempotency_key"] == initial_lease["idempotency_key"]
+    assert after_lease["lease_epoch"] == initial_lease["lease_epoch"]
+    if result_kind == "validated_progress":
+        assert after_lease["status"] == "active"
+        assert after_lease["version"] >= initial_lease["version"] + 3
+    else:
+        assert after_lease["status"] == "released"
+        assert after_lease["version"] >= initial_lease["version"] + 4
+
+
+def test_turn_run_once_slow_validation_fails_closed_when_lease_externally_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External lease release during independent validation must still block writeback fail-closed."""
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv(HOST_LEASE_SUPERVISED_ENV, raising=False)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    project, runtime, registry = _write_live_fixture(
+        tmp_path, provider="sqlite", handoff_mode="hard_lease",
+    )
+    ttl = 4
+    selected = ["--goal-id", "loopx-turn-fixture", "--todo-id", "todo_fixture0001"]
+    agent = ["--agent-id", "codex-fixture"]
+    code, claim = _cli(
+        registry,
+        runtime,
+        "todo",
+        "claim",
+        *selected,
+        *agent,
+        "--claimed-by",
+        "codex-fixture",
+        "--claim-operation-id",
+        "keepalive-val-ext-rel",
+        "--task-lease-idempotency-key",
+        "keepalive-val-ext-rel-key",
+        "--ttl-seconds",
+        str(ttl),
+    )
+    assert code == 0 and claim["ok"], claim
+    initial_lease = claim["lease"]
+    host_script = _sleeping_host_script(tmp_path, sleep_seconds=1.0, result_kind="validated_progress")
+    release_validator = tmp_path / "release_during_validation.py"
+    release_validator.write_text(
+        f"""import time
+from pathlib import Path
+from loopx.control_plane.work_items.task_lease import inspect_task_lease, release_task_lease
+
+inspected = inspect_task_lease(
+    registry_path=Path({str(registry)!r}),
+    runtime_root=Path({str(runtime)!r}),
+    goal_id="loopx-turn-fixture",
+    todo_id="todo_fixture0001",
+)
+lease = inspected["lease"]
+res = release_task_lease(
+    registry_path=Path({str(registry)!r}),
+    runtime_root=Path({str(runtime)!r}),
+    goal_id="loopx-turn-fixture",
+    todo_id="todo_fixture0001",
+    owner=lease["owner"],
+    idempotency_key=lease["idempotency_key"],
+    expected_version=lease["version"],
+)
+assert res["ok"], res
+time.sleep(2.5)
+""",
+        encoding="utf-8",
+    )
+
+    code, payload = _cli(
+        registry,
+        runtime,
+        "turn",
+        "run-once",
+        *selected,
+        *agent,
+        "--host",
+        "generic-cli",
+        "--host-adapter-request-schema",
+        "loopx_turn_host_request_v1",
+        "--project",
+        str(project),
+        "--host-command-json",
+        json.dumps([sys.executable, str(host_script)]),
+        "--validation-command-json",
+        json.dumps([sys.executable, str(release_validator)]),
+        "--timeout-seconds",
+        "30",
+        "--turn-instance-id",
+        "keepalive-val-ext-rel-turn",
+        "--no-global-sync",
+        "--execute",
+    )
+    assert code != 0 or payload.get("ok") is False, payload
+    assert payload.get("status") != "committed", payload
+    inspected = inspect_task_lease(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        todo_id="todo_fixture0001",
+    )
+    assert inspected["active"] is False
+    assert inspected["lease"]["status"] == "released"
+    assert inspected["lease"]["lease_epoch"] == initial_lease["lease_epoch"]
