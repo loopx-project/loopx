@@ -16,7 +16,7 @@ import tempfile
 
 from loopx.paths import codex_automation_database
 
-from .automation_upgrade import SCHEMA, _atomic, apply_offline, bootstrap_binding, build_plan
+from .automation_upgrade import SCHEMA, _atomic, _read_manifest_text, apply_offline, bootstrap_binding, build_plan
 from .bootstrap_prompt import host_bootstrap_binding
 
 
@@ -112,7 +112,7 @@ def reconcile(*, before: dict, registry: Path, home: Path,
                 # complete prompt-only request, plus a precondition to re-view.
                 import tomllib
                 try:
-                    manifest = tomllib.loads((home / "automations" / identifier / "automation.toml").read_text(encoding="utf-8"))
+                    manifest = tomllib.loads(_read_manifest_text(home / "automations" / identifier / "automation.toml"))
                 except (OSError, ValueError):
                     manifest = {}
                 required = {"name", "status", "rrule", "target_thread_id"}
