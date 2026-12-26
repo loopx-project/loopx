@@ -52,6 +52,8 @@
   "goals.goal_channel_projection.policy",
   "goal.lifecycle_board.project",
   "goal.vision_packet.compact",
+  "goal.acceptance_observation.project",
+  "goal.artifact_lifecycle.project",
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
   "agents.scope.evaluate",
