@@ -4893,6 +4893,8 @@ export const en: Messages = {
   'loopx.switch.subscription': 'Choose a subscription or use the local default. No previous pin carries over.',
   'loopx.switch.reader': 'Used only to check the original. The receiver keeps the worktree and history and starts a new thread with its own account.',
   'loopx.switch.open': (name: string) => 'Hand off to ' + name,
+  'loopx.switch.openInPlace': (name: string) => 'In-place hand off (' + name + ')',
+  'loopx.switch.inPlaceOption': (name: string) => name + ' (new thread)',
   'loopx.switch.unsupported': 'Managed execution is unsupported.',
   'loopx.switch.unavailable': 'Executor unavailable. Check the local login and executor.',
   'loopx.switch.select': 'Choose',

@@ -187,8 +187,7 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || source.upstream_mode !== (host === "oar" ? "default" : "chat")
         || move.from_executor !== source.agent_id
         || (move.permission_only === true
-          ? move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined
-          : !reconnect && move.executor === source.agent_id)
+          && (move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined))
         || (!target && move.executor !== "codex")
         || move.confirm_unrestricted !== (move.if_permission_mode === "unrestricted_explicit")
         || (target ? move.if_permission_mode !== "unrestricted_explicit" : !codexTaskPermission(move.if_permission_mode))
