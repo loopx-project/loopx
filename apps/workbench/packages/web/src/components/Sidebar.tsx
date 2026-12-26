@@ -16,19 +16,83 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, classifySidebarOriginal, classifySidebarSession, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarBindingStatus, type SidebarKindFilter, type SidebarSessionClassification, type SidebarSessionMode, type SidebarSessionStateTone, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
+import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconInfo, IconMore, IconPin, IconPlus, IconSearch, IconSessionAttached, IconSessionManaged, IconSessionOrdinary, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
 import { LoopCycleIcon, type LoopCycleState } from './LoopCycleIcon';
 import { formatDateTime, t } from '../i18n';
 import './fork-subchat.css';
 
 export { folderName } from '../paths';
+
+function bindingStatusDetail(status: SidebarBindingStatus): string | null {
+  switch (status) {
+    case 'managed_receiver_unverified':
+      return t('sidebar.sessionBinding.managed_receiver_unverified');
+    case 'handoff_incomplete':
+      return t('sidebar.sessionBinding.handoff_incomplete');
+    case 'launch_unconfirmed':
+      return t('sidebar.sessionBinding.launch_unconfirmed');
+    case 'attached_unverified':
+      return t('sidebar.sessionBinding.attached_unverified');
+    case 'attached_detached':
+      return t('sidebar.sessionBinding.attached_detached');
+    case 'goal_missing':
+      return t('sidebar.sessionBinding.goal_missing');
+    default:
+      return null;
+  }
+}
+
+function describeSidebarSession(
+  classification: SidebarSessionClassification,
+  opts: { title: string; offline?: string; openOnLabel?: string | null; hint?: string | null },
+): { summary: string; tooltip: string; ariaLabel: string } {
+  const modeLabel = t(`sidebar.sessionMode.${classification.mode}` as const);
+  const stateLabel = opts.offline
+    ? t('sidebar.sessionState.offline')
+    : t(`sidebar.sessionState.${classification.stateTone}` as const);
+  const bindingDetail = bindingStatusDetail(classification.bindingStatus);
+  const summary = [modeLabel, stateLabel, bindingDetail].filter(Boolean).join(' · ');
+  const tooltip = [summary, opts.openOnLabel, opts.hint].filter(Boolean).join(' · ');
+  const ariaLabel = [opts.title, summary, opts.openOnLabel, opts.hint].filter(Boolean).join(' · ');
+  return { summary, tooltip, ariaLabel };
+}
+
+function SessionModeGlyph({
+  mode,
+  stateTone,
+  bindingStatus,
+  size = 14,
+}: {
+  mode: SidebarSessionMode;
+  stateTone: SidebarSessionStateTone;
+  bindingStatus?: SidebarBindingStatus;
+  size?: number;
+}) {
+  return (
+    <span
+      className={`thread-mode-icon is-${mode} is-${stateTone}`}
+      data-session-mode={mode}
+      data-session-state={stateTone}
+      data-binding-status={bindingStatus}
+      aria-hidden="true"
+    >
+      {mode === 'managed' ? (
+        <IconSessionManaged size={size} />
+      ) : mode === 'attached' ? (
+        <IconSessionAttached size={size} />
+      ) : (
+        <IconSessionOrdinary size={size} />
+      )}
+    </span>
+  );
+}
 
 /** A sidebar row an extension view pinned: its name, its icon, and whether it is on screen. */
 export interface ExtensionNavEntry {
@@ -277,6 +341,32 @@ export function Sidebar({
   const [pagesMenu, setPagesMenu] = useState<[number, number] | null>(null);
   // Where the unified top-bar "New" menu opened from; null when closed.
   const [newMenu, setNewMenu] = useState<[number, number] | null>(null);
+  // On-demand touch & keyboard session icon/state legend popover.
+  const [legendOpen, setLegendOpen] = useState(false);
+  const legendRef = useRef<HTMLDivElement>(null);
+  const legendBtnRef = useRef<HTMLButtonElement>(null);
+  const legendTitleId = useId();
+  useEffect(() => {
+    if (!legendOpen || typeof document === 'undefined') return;
+    const onPointerDown = (e: PointerEvent) => {
+      const node = e.target as Node | null;
+      if (!node) return;
+      if (legendRef.current?.contains(node) || legendBtnRef.current?.contains(node)) return;
+      setLegendOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLegendOpen(false);
+        legendBtnRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [legendOpen]);
   const closeSearch = () => {
     setSearch('');
     setSearching(false);
@@ -525,8 +615,9 @@ export function Sidebar({
       && session.agentId === (handoff ? handoff.source.agentId : binding.managedAgentId)) return session;
   };
 
-  /** Single-line quiet row: left status dot, single-line title, right status or time. */
+  /** Single-line quiet row: unified left SVG mode icon, single-line title, right status or time. */
   const runningHostThreads = new Set<string>();
+  const selectedSession: { current: { title: string; summary: string; mode: SidebarSessionMode; stateTone: SidebarSessionStateTone } | null } = { current: null };
   const row = (thread: Thread, rawTitle = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false) => {
     const title = sanitizeSidebarTitle(rawTitle, {
       goalTitle: thread.loopx?.goalTitle ?? thread.loopxInfo?.goalTitle ?? thread.external?.loopx?.goalTitle,
@@ -552,19 +643,37 @@ export function Sidebar({
     const loopRow = isLoopxRow(thread);
     const childList = loopRow ? (dispatchedChildren?.get(thread.id) ?? []) : [];
     const isWaiting = mark === 'waiting' || childList.some((c) => c.waiting);
-    const isRunning = !isWaiting && (thread.status === 'running' || !!receiver?.activeTurnId || runningHostThreads.has(thread.id) || childList.some((c) => c.status === 'running'));
-    const dotTone = isWaiting ? 'waiting' : mark === 'error' ? 'error' : isRunning ? 'running' : 'idle';
-    const auto = !offline && dotTone === 'idle' && receiver?.continueGoal === true && canContinue(receiver.goalId);
+    const isError = mark === 'error' || receiver?.status === 'failed' || receiver?.status === 'error';
+    const isRunning = !isWaiting && !isError && (thread.status === 'running' || !!receiver?.activeTurnId || runningHostThreads.has(thread.id) || childList.some((c) => c.status === 'running'));
+    const classification = classifySidebarSession(thread, {
+      receiver,
+      canContinue: receiver ? canContinue(receiver.goalId) : false,
+      offline: Boolean(offline),
+      isWaiting,
+      isError,
+      isRunning,
+    });
+    const desc = describeSidebarSession(classification, {
+      title,
+      offline,
+      openOnLabel: on?.label && open ? t('sidebar.merged.openOn', on.label) : null,
+      hint: hint || null,
+    });
+    if (thread.id === selectedId) {
+      selectedSession.current = { title, summary: desc.summary, mode: classification.mode, stateTone: classification.stateTone };
+    }
     const rightMeta = offline ? (
       <span className="thread-status-tag is-muted">{offline}</span>
     ) : isWaiting ? (
       <span className="thread-status-tag is-waiting" title={mark === 'waiting' ? waitingLabel(thread) : t('sidebar.statusPendingShort')}>
         {t('sidebar.statusPendingShort')}
       </span>
-    ) : mark === 'error' ? (
+    ) : isError ? (
       <span className="thread-status-tag is-error">{t('sidebar.failed')}</span>
     ) : isRunning ? (
       <span className="thread-status-tag is-running">{t('sidebar.statusRunningShort')}</span>
+    ) : classification.handoffIncomplete ? (
+      <span className="thread-status-tag is-waiting">{t('loopx.handoff.incomplete')}</span>
     ) : back ? (
       <span className="thread-status-tag is-muted">{t('sidebar.snoozedNote', snoozeTimeLabel(back))}</span>
     ) : (
@@ -574,6 +683,9 @@ export function Sidebar({
     <div
       key={thread.id}
       data-thread-id={thread.id}
+      data-session-mode={classification.mode}
+      data-session-state={classification.stateTone}
+      data-binding-status={classification.bindingStatus}
       className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || isWaiting ? ' attention' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -581,24 +693,25 @@ export function Sidebar({
       }}
       {...longPress(thread)}
     >
-      <button className="thread-item" onClick={() => (open ? open() : onSelect(thread.id))} title={[on?.label && open ? t('sidebar.merged.openOn', on.label) : null, hint].filter(Boolean).join(' · ') || undefined}>
+      <button
+        className="thread-item"
+        onClick={() => (open ? open() : onSelect(thread.id))}
+        title={desc.tooltip}
+        data-tooltip={desc.tooltip}
+        aria-label={desc.ariaLabel}
+        aria-description={desc.summary}
+      >
         <span className="thread-text">
           <span className="thread-head">
-            {loopRow && (dotTone === 'running' || dotTone === 'waiting') ? (
-              <span className={`thread-row-loop is-${dotTone}`} aria-hidden="true"><LooMark size={10} /></span>
-            ) : auto ? (
-              <span className="thread-row-loop is-autocontinue" aria-hidden="true">∞</span>
-            ) : (
-              <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
-            )}
+            <SessionModeGlyph
+              mode={classification.mode}
+              stateTone={classification.stateTone}
+              bindingStatus={classification.bindingStatus}
+            />
             <span className="thread-title">{title}</span>
             {parentDone && <span className="thread-note parent-done">{t('sidebar.parentDone')}</span>}
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
-            {handoff || managed
-              ? <span className={auto ? 'thread-note is-autocontinue' : 'thread-note'}>
-                {t(auto ? 'loopx.original.autoContinue' : managed ? 'loopx.handoff.managed' : 'loopx.handoff.incomplete')}
-              </span>
-              : flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
+            {!handoff && !managed && flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
           </span>
           {detail && <span className="thread-preview">{detail}</span>}
         </span>
@@ -618,23 +731,35 @@ export function Sidebar({
     const session = thread.external!;
     const key = `${session.agent}:${session.sessionId}`;
     const busy = importingExternal === key;
-    const loopRow = isLoopxRow(thread);
-    const dotTone = busy ? 'running' : 'idle';
+    const classification = classifySidebarSession(thread, { isRunning: busy });
+    const desc = describeSidebarSession(classification, {
+      title: thread.title,
+      hint: t('sidebar.externalHint'),
+    });
     return (
-      <div key={thread.id} className="thread-row external">
+      <div
+        key={thread.id}
+        data-session-mode={classification.mode}
+        data-session-state={classification.stateTone}
+        data-binding-status={classification.bindingStatus}
+        className="thread-row external"
+      >
         <button
           className="thread-item"
           disabled={importingExternal !== null}
           onClick={() => onImportExternal?.(session)}
-          title={t('sidebar.externalHint')}
+          title={desc.tooltip}
+          data-tooltip={desc.tooltip}
+          aria-label={desc.ariaLabel}
+          aria-description={desc.summary}
         >
           <span className="thread-text">
             <span className="thread-head">
-              {loopRow && busy ? (
-                <span className="thread-row-loop is-running" aria-hidden="true"><LooMark size={10} /></span>
-              ) : (
-                <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
-              )}
+              <SessionModeGlyph
+                mode={classification.mode}
+                stateTone={classification.stateTone}
+                bindingStatus={classification.bindingStatus}
+              />
               <span className="thread-title">{thread.title}</span>
               {flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
             </span>
@@ -1152,7 +1277,7 @@ export function Sidebar({
             {need && <span className="sidebar-ws-dot is-waiting" role="img" aria-label={t('sidebar.statusGroup.need')} />}
             {!need && !!running && <span className="sidebar-ws-dot is-running" role="img" aria-label={t('status.running')} />}
             {auto && <span className="loop-goal-autocontinue" role="img"
-              aria-label={t('loopx.original.autoContinueOn')} title={t('loopx.original.autoContinueOn')}>∞</span>}
+              aria-label={t('loopx.original.autoContinueOn')} title={t('loopx.original.autoContinueOn')}><IconSessionManaged size={13} /></span>}
             <span className="loop-goal-count">{group.items.length + sidebarOriginals.length}</span>
           </button>
           {!compact && directory && !group.hostId && !hostId && (
@@ -1240,19 +1365,45 @@ export function Sidebar({
             return <>
               {sidebarOriginals.map(row => {
                 const nestedChildren = (!query || byGoal) ? subagentsByOriginalSession.get(row.sessionId) : undefined;
-                const auto = !row.activeTurnId && row.continueGoal === true && canContinue(row.goalId);
-                const tone = row.activeTurnId ? ' is-live' : auto ? ' is-autocontinue' : '';
+                const classification = classifySidebarOriginal(row, { canContinue: canContinue(row.goalId) });
+                const label = formatManagedOriginalLabel(row, agents);
+                const metaHint = [row.agentId, row.executorId, row.modelId].filter(Boolean).join(' · ');
+                const desc = describeSidebarSession(classification, {
+                  title: label,
+                  hint: metaHint || null,
+                });
+                const isSelectedOriginal = directory?.selectedOriginal === row.sessionId;
+                if (isSelectedOriginal) {
+                  selectedSession.current = { title: label, summary: desc.summary, mode: classification.mode, stateTone: classification.stateTone };
+                }
+                const updatedText = row.updatedAt ? compactRowTime(row.updatedAt) : '';
                 return <Fragment key={row.sessionId}>
                   <button type="button" className="loop-goal-dispatch-row"
                     data-testid="sidebar-original-row"
                     data-agent-id={row.agentId}
-                    aria-current={directory?.selectedOriginal === row.sessionId ? 'page' : undefined}
-                    title={[row.agentId, row.executorId, row.modelId].filter(Boolean).join(' · ')}
+                    data-session-mode={classification.mode}
+                    data-session-state={classification.stateTone}
+                    data-binding-status={classification.bindingStatus}
+                    aria-current={isSelectedOriginal ? 'page' : undefined}
+                    title={desc.tooltip}
+                    data-tooltip={desc.tooltip}
+                    aria-label={desc.ariaLabel}
+                    aria-description={desc.summary}
                     onClick={() => directory?.openOriginal?.(row)}>
-                    <span className={`wb-managed-chip${tone}`} aria-hidden="true">∞</span>
-                    <span className="wb-dispatch-name">{formatManagedOriginalLabel(row, agents)}</span>
-                    <span className={`wb-dispatch-state${tone}`}>
-                      {t(row.activeTurnId ? 'status.running' : auto ? 'loopx.original.autoContinue' : 'loopx.handoff.managed')}
+                    <SessionModeGlyph
+                      mode={classification.mode}
+                      stateTone={classification.stateTone}
+                      bindingStatus={classification.bindingStatus}
+                    />
+                    <span className="wb-dispatch-name">{label}</span>
+                    <span className="thread-right-meta">
+                      {classification.stateTone === 'error' ? (
+                        <span className="thread-status-tag is-error">{t('sidebar.failed')}</span>
+                      ) : classification.stateTone === 'running' ? (
+                        <span className="thread-status-tag is-running">{t('sidebar.statusRunningShort')}</span>
+                      ) : updatedText ? (
+                        <time className="thread-time" dateTime={row.updatedAt ?? undefined}>{updatedText}</time>
+                      ) : null}
                     </span>
                   </button>
                   {nestedChildren && nestedChildren.length > 0 && (
@@ -1894,20 +2045,98 @@ export function Sidebar({
         {/* Standing business that must not scroll away with the sessions: the login-link notice.
             It sits above the buttons, on the float's own fade. */}
         {footerNotice}
-        <div className="sidebar-float-row">
-          <button
-            type="button"
-            className="round-btn sidebar-foot-btn"
-            data-testid="sidebar-settings-btn"
-            aria-label={t('sidebar.settings')}
-            title={t('sidebar.settings')}
-            onClick={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              onOpenSettings(rect.left, rect.top - 8);
-            }}
+        {legendOpen && (
+          <div
+            ref={legendRef}
+            className="sidebar-legend-popover"
+            data-testid="sidebar-legend-popover"
+            role="dialog"
+            aria-labelledby={legendTitleId}
           >
-            <IconSettings size={compact ? 19 : 16} />
-          </button>
+            <div className="sidebar-legend-head">
+              <strong id={legendTitleId}>{t('sidebar.sessionLegend.title')}</strong>
+              <button
+                type="button"
+                className="sidebar-legend-close"
+                aria-label={t('common.close')}
+                onClick={() => setLegendOpen(false)}
+              >
+                <IconClose size={13} />
+              </button>
+            </div>
+            {selectedSession.current && (
+              <div className="sidebar-legend-selected" data-testid="sidebar-legend-selected">
+                <span className="sidebar-legend-section">{t('sidebar.sessionLegend.selectedLabel')}</span>
+                <div className="sidebar-legend-row">
+                  <SessionModeGlyph mode={selectedSession.current.mode} stateTone={selectedSession.current.stateTone} />
+                  <span className="sidebar-legend-selected-text">
+                    <strong>{selectedSession.current.title}</strong>
+                    <span>{selectedSession.current.summary}</span>
+                  </span>
+                </div>
+              </div>
+            )}
+            <div className="sidebar-legend-group">
+              <span className="sidebar-legend-section">{t('sidebar.sessionLegend.modes')}</span>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="managed" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.managedDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="attached" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.attachedDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="ordinary" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.ordinaryDesc')}</span>
+              </div>
+            </div>
+            <div className="sidebar-legend-group">
+              <span className="sidebar-legend-section">{t('sidebar.sessionLegend.states')}</span>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="ordinary" stateTone="running" />
+                <span>{t('sidebar.sessionLegend.runningDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="managed" stateTone="autocontinue" />
+                <span>{t('sidebar.sessionLegend.autoDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="ordinary" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.idleDesc')}</span>
+              </div>
+            </div>
+          </div>
+        )}
+        <div className="sidebar-float-row">
+          <span className="sidebar-float-leading">
+            <button
+              type="button"
+              className="round-btn sidebar-foot-btn"
+              data-testid="sidebar-settings-btn"
+              aria-label={t('sidebar.settings')}
+              title={t('sidebar.settings')}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                onOpenSettings(rect.left, rect.top - 8);
+              }}
+            >
+              <IconSettings size={compact ? 19 : 16} />
+            </button>
+            <button
+              ref={legendBtnRef}
+              type="button"
+              className={`round-btn sidebar-foot-btn${legendOpen ? ' on' : ''}`}
+              data-testid="sidebar-legend-btn"
+              aria-label={t('sidebar.sessionLegend.button')}
+              title={t('sidebar.sessionLegend.button')}
+              aria-haspopup="dialog"
+              aria-expanded={legendOpen}
+              onClick={() => setLegendOpen((open) => !open)}
+            >
+              <IconInfo size={compact ? 18 : 15} />
+            </button>
+          </span>
           {(() => {
             const extraNavItems = [
               ...(onOpenSteward ? [{ id: 'steward', label: t('sidebar.steward'), icon: IconSparkle, onSelect: onOpenSteward }] : []),

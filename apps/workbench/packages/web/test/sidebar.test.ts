@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, groupLoopsByGoal, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionLoopGoalGroups, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, classifySidebarOriginal, classifySidebarSession, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, groupLoopsByGoal, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionLoopGoalGroups, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -633,4 +633,146 @@ test('partitionLoopGoalGroups folds explicitly stopped Goals away from active an
   assert.deepEqual(partitioned.active.map(g => g.available), [true, false, false], 'unavailable or missing-binding Goals are never folded as stopped');
   assert.deepEqual(partitioned.stopped.map(g => g.goalId), ['g-stopped']);
   assert.equal(partitioned.stopped[0]?.available, true);
+});
+
+test('classifySidebarSession distinguishes Managed, Attached, and Ordinary strictly from authoritative binding/runtime data', () => {
+  // Negative case: titles naming Managed/Attached/LoopX never promote an ordinary thread without authoritative binding.
+  const fakeManagedTitle = thread('ordinary-fake-title', {
+    title: '[已托管] Managed LoopX 重构任务',
+    status: 'running',
+  });
+  const ordRun = classifySidebarSession(fakeManagedTitle, { isRunning: true });
+  assert.equal(ordRun.mode, 'ordinary');
+  assert.equal(ordRun.stateTone, 'running');
+  assert.equal(ordRun.bindingStatus, 'ordinary');
+
+  // Attached thread without Managed pill stays Attached (never demoted to Ordinary), both idle and running.
+  const attachedCore = thread('attached-core', {
+    title: 'Synthetic Platform Refactor',
+    loopxInfo: { goalId: 'g-1', goalTitle: 'Goal 1', basis: 'core', source: 'codex-app' },
+    loopx: {
+      goalId: 'g-1', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: 'inst-1',
+      workspace: '/work/code', permission: 'workspace_auto', basis: 'core', attachedAgentId: 'agent-a',
+    },
+  });
+  const attIdle = classifySidebarSession(attachedCore);
+  assert.equal(attIdle.mode, 'attached');
+  assert.equal(attIdle.stateTone, 'idle');
+  assert.equal(attIdle.bindingStatus, 'attached_core');
+  const attRunning = classifySidebarSession(attachedCore, { isRunning: true });
+  assert.equal(attRunning.mode, 'attached', 'running never overwrites attached mode');
+  assert.equal(attRunning.stateTone, 'running');
+
+  // Managed confirmed launch: bound vs unverified receiver, auto-continue only when active+idle+canContinue+online.
+  const managedLaunch = thread('managed-launch', {
+    loopxInfo: { goalId: 'g-1', goalTitle: 'Goal 1', basis: 'workbench', source: 'launch' },
+    loopx: {
+      goalId: 'g-1', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'inst-1',
+      workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench',
+      managedLaunch: { sessionId: 'sess-1', confirmed: true },
+    },
+  });
+  const mUnverified = classifySidebarSession(managedLaunch);
+  assert.equal(mUnverified.mode, 'managed');
+  assert.equal(mUnverified.bindingStatus, 'managed_receiver_unverified');
+  assert.equal(mUnverified.stateTone, 'idle');
+
+  const mAuto = classifySidebarSession(managedLaunch, {
+    receiver: { goalId: 'g-1', continueGoal: true, activeTurnId: null },
+    canContinue: true,
+  });
+  assert.equal(mAuto.mode, 'managed');
+  assert.equal(mAuto.bindingStatus, 'managed_bound');
+  assert.equal(mAuto.autoContinue, true);
+  assert.equal(mAuto.stateTone, 'autocontinue');
+
+  // Offline or paused Goal suppresses auto-continue without dropping Managed mode.
+  assert.equal(classifySidebarSession(managedLaunch, {
+    receiver: { goalId: 'g-1', continueGoal: true, activeTurnId: null },
+    canContinue: false,
+  }).stateTone, 'idle');
+  assert.equal(classifySidebarSession(managedLaunch, {
+    receiver: { goalId: 'g-1', continueGoal: true, activeTurnId: null },
+    canContinue: true,
+    offline: true,
+  }).stateTone, 'idle');
+
+  // Strict execution tone precedence: waiting > error > running > autocontinue > idle.
+  assert.equal(classifySidebarSession(managedLaunch, {
+    receiver: { goalId: 'g-1', continueGoal: true, activeTurnId: 'turn-1' },
+    canContinue: true, isRunning: true, isError: true, isWaiting: true,
+  }).stateTone, 'waiting');
+  assert.equal(classifySidebarSession(managedLaunch, {
+    receiver: { goalId: 'g-1', continueGoal: true, activeTurnId: 'turn-1' },
+    canContinue: true, isRunning: true, isError: true,
+  }).stateTone, 'error');
+  assert.equal(classifySidebarSession(managedLaunch, {
+    receiver: { goalId: 'g-1', continueGoal: true, activeTurnId: 'turn-1' },
+    canContinue: true, isRunning: true,
+  }).stateTone, 'running');
+
+  // Incomplete/unconfirmed/unverified/detached/missing bindings remain explicit and never falsified.
+  const handoffIncomplete = thread('handoff-inc', {
+    loopx: {
+      goalId: 'g-1', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: 'inst-1',
+      workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench',
+      handoff: { phase: 'activating', source: { goalId: 'g-1', agentId: 'writer', goalInstanceId: 'inst-1' }, model: 'm', effort: 'low' },
+    },
+  });
+  const inc = classifySidebarSession(handoffIncomplete);
+  assert.equal(inc.mode, 'attached');
+  assert.equal(inc.handoffIncomplete, true);
+  assert.equal(inc.bindingStatus, 'handoff_incomplete');
+
+  const unconfirmedLaunch = thread('launch-unconf', {
+    loopx: {
+      goalId: 'g-1', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'inst-1',
+      workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench',
+      managedLaunch: { sessionId: 'sess-pending', confirmed: false },
+    },
+  });
+  assert.equal(classifySidebarSession(unconfirmedLaunch).mode, 'attached');
+  assert.equal(classifySidebarSession(unconfirmedLaunch).bindingStatus, 'launch_unconfirmed');
+
+  const missingGoal = thread('missing-goal', {
+    loopxInfo: { goalId: 'g-gone', goalTitle: 'Gone', missing: true, basis: 'core', source: 'binding' },
+  });
+  assert.equal(classifySidebarSession(missingGoal).mode, 'attached');
+  assert.equal(classifySidebarSession(missingGoal).bindingStatus, 'goal_missing');
+  assert.equal(classifySidebarSession(missingGoal).goalMissing, true);
+
+  const contentBasis = thread('content-basis', {
+    loopxInfo: { goalId: 'g-2', goalTitle: 'Guessed', basis: 'content', source: 'scan' },
+  });
+  assert.equal(classifySidebarSession(contentBasis).mode, 'attached');
+  assert.equal(classifySidebarSession(contentBasis).bindingStatus, 'attached_unverified');
+
+  const detached = thread('detached-thread', {
+    loopx: {
+      goalId: 'g-1', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: 'inst-1',
+      workspace: '/work/code', permission: 'workspace_auto', basis: 'core',
+      nativeHistory: true, attachedAgentId: null,
+    },
+  });
+  assert.equal(classifySidebarSession(detached).mode, 'attached');
+  assert.equal(classifySidebarSession(detached).bindingStatus, 'attached_detached');
+
+  // External session classification: external loop is attached, external ordinary is ordinary.
+  const extAttached = externalThreadRow({
+    agent: 'codex', sessionId: 's-ext-1', cwd: '/work/code', title: 'External attached',
+    updatedAt: '2026-01-01T00:00:00Z', loopx: { goalId: 'g-1', goalTitle: 'Goal 1', basis: 'core', source: 'binding' },
+  });
+  assert.equal(classifySidebarSession(extAttached, { isRunning: true }).mode, 'attached');
+  assert.equal(classifySidebarSession(extAttached, { isRunning: true }).stateTone, 'running');
+  const extOrdinary = externalThreadRow({
+    agent: 'codex', sessionId: 's-ext-2', cwd: '/work/code', title: 'External plain',
+    updatedAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(classifySidebarSession(extOrdinary).mode, 'ordinary');
+
+  // Core-discovered managed originals.
+  assert.equal(classifySidebarOriginal({ activeTurnId: 't1', continueGoal: true }, { canContinue: true }).stateTone, 'running');
+  assert.equal(classifySidebarOriginal({ activeTurnId: null, continueGoal: true }, { canContinue: true }).stateTone, 'autocontinue');
+  assert.equal(classifySidebarOriginal({ activeTurnId: null, continueGoal: true }, { canContinue: false }).stateTone, 'idle');
+  assert.equal(classifySidebarOriginal({ activeTurnId: null, status: 'failed' }, { canContinue: true }).stateTone, 'error');
 });

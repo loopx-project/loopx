@@ -18,7 +18,7 @@ registerHooks({ load(url, context, next) {
 } });
 const { Sidebar } = await import('../src/components/Sidebar.js');
 
-test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Loop marks, single-line dot rows, and a single brand orbital infinity emblem', () => {
+test('the sidebar keeps mutually exclusive segment tabs, unified SVG 3-mode session icons, no permanent managed/auto pills, and a single brand orbital infinity emblem', () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'all' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
   try {
@@ -32,8 +32,10 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
       threads: [direct('Confirmed', true), direct('Pending', false)], agents: [], sections: [], selectedId: null,
       needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
-    assert.equal(launchHtml.split(t('loopx.handoff.managed')).length - 1, 1);
-    assert.ok(launchHtml.includes('Confirmed</span><span class="thread-note">' + t('loopx.handoff.managed')));
+    // Confirmed managed launch renders Managed SVG mode without permanent inline managed pill; unconfirmed stays Attached with launch_unconfirmed binding status.
+    assert.match(launchHtml, /data-thread-id="Confirmed"[^>]*data-session-mode="managed"[^>]*data-binding-status="managed_receiver_unverified"/);
+    assert.match(launchHtml, /data-thread-id="Pending"[^>]*data-session-mode="attached"[^>]*data-binding-status="launch_unconfirmed"/);
+    assert.doesNotMatch(launchHtml, /class="thread-note[^"]*">[^<]*(?:已托管|Managed|自动续跑|Auto-continue)/);
 
     const extLoop: ExternalSession = { agent: 'claude', sessionId: 'ext-loop-1', cwd: '/workspace/project', title: 'External loop', updatedAt: '2026-01-01', loopx: { goalId: 'g-ext', goalTitle: 'Ext', basis: 'workbench', source: 'binding' } };
     const html = renderToStaticMarkup(createElement(Sidebar, {
@@ -50,8 +52,8 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
     assert.doesNotMatch(html, /Plain conversation/, 'loop tab excludes ordinary conversations');
     assert.match(html, /data-loop-goal="goal"[\s\S]*Bound goal[\s\S]*Goal conversation/);
     assert.match(html, /data-loop-goal="g-ext"[\s\S]*Ext[\s\S]*External loop/);
-    assert.doesNotMatch(html, /thread-row-loop is-waiting/, 'Goal attention must not flag each idle loop');
-    assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">External loop/);
+    assert.doesNotMatch(html, /data-session-state="waiting"/, 'Goal attention must not flag each idle loop');
+    assert.match(html, /class="thread-mode-icon is-attached is-idle"[^>]*data-session-mode="attached"[^>]*><svg width="14" height="14"[\s\S]*?<\/svg><\/span><span class="thread-title">External loop/);
     assert.doesNotMatch(html, /group-name|sidebar-order-btn|sidebar-ws-strip/, 'loop groups cannot be split by time or workspace');
     assert.doesNotMatch(html, /sidebar-filter-all|sidebar-filter-loop|sidebar-filter-steward/, 'workspace strip does not inline Loop or Steward chips');
     assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders orbital infinity icon only once in the top-left brand');
@@ -67,7 +69,7 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
     assert.match(chatTabHtml, /Plain conversation/, 'Chat tab shows ordinary conversations');
     assert.doesNotMatch(chatTabHtml, /Goal conversation/, 'Chat tab excludes loop conversations so they do not appear in both tabs');
     assert.doesNotMatch(chatTabHtml, /External loop/, 'Chat tab excludes external loop conversations');
-    assert.match(chatTabHtml, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">Plain conversation/, 'ordinary row keeps its 6px dot');
+    assert.match(chatTabHtml, /class="thread-mode-icon is-ordinary is-idle"[^>]*data-session-mode="ordinary"[^>]*><svg width="14" height="14"[\s\S]*?<circle[^>]*>(?:<\/circle>)?<\/svg><\/span><span class="thread-title">Plain conversation/, 'ordinary row uses the unified 14x14 dot SVG');
     // The bell red dot still alerts for a Goal waiting on the person even while viewing Chat.
     assert.match(chatTabHtml, /data-testid="sidebar-order-btn"[\s\S]*?<span class="bell-dot"/, 'the bell keeps its dot on Chat tab');
 
@@ -90,7 +92,7 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
       threads: [thread('Running loop', true, 'running')], agents: [], sections: [], selectedId: null,
       needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
-    assert.match(runningLoopHtml, /class="thread-row-loop is-running"[^>]*><svg width="10" height="10"/);
+    assert.match(runningLoopHtml, /class="thread-mode-icon is-attached is-running"[^>]*data-session-mode="attached"[^>]*><svg width="14" height="14"/);
 
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.activity') ? '1' : null; } } });
     const parent = thread('Parent thread');
@@ -178,8 +180,8 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, props)); });
     const rows = () => renderer.root.findAll(node => node.type === 'button'
-      && node.props.className === 'loop-goal-dispatch-row'
-      && typeof node.props.title === 'string' && node.props.title.startsWith('antigravity · codex'));
+      && node.props['data-testid'] === 'sidebar-original-row'
+      && typeof node.props.title === 'string' && node.props.title.includes('antigravity · codex'));
     const title = () => renderer.root.findByProps({ className: 'loop-goal-title' });
     assert.equal(rows().length, 0, 'local Goal work hides unselected managed sessions');
     assert.equal(title().findByProps({ className: 'loop-goal-count' }).children.join(''), '1');
@@ -196,10 +198,10 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
     await act(async () => renderer.root.findByProps({ className: 'sidebar-search' }).props.onChange({ target: { value: 'codex' } }));
     assert.equal(rows().length, 2, 'search reveals matching managed sessions');
     assert.equal(rows()[0]!.findByProps({ className: 'wb-dispatch-name' }).children.join(''), t('loopx.original.managedSessionNamed', 'Codex'));
-    assert.equal(rows()[0]!.findByProps({ className: 'wb-dispatch-state is-live' }).children.join(''), t('status.running'));
+    assert.equal(rows()[0]!.findByProps({ className: 'thread-status-tag is-running' }).children.join(''), t('sidebar.statusRunningShort'));
     assert.equal(rows()[0]!.findAllByProps({ className: 'sidebar-ws-dot is-idle' }).length, 0);
-    assert.equal(rows()[0]!.findByProps({ className: 'wb-managed-chip is-live' }).children.join(''), '∞');
-    assert.equal(rows()[0]!.props.title, 'antigravity · codex');
+    assert.equal(rows()[0]!.findByProps({ 'data-session-mode': 'managed', 'data-session-state': 'running' }).findAllByType('svg').length, 1);
+    assert.ok(String(rows()[0]!.props.title).includes('antigravity · codex'));
     await act(async () => renderer.root.findByProps({ 'aria-label': t('sidebar.closeSearch') }).props.onClick());
 
     await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: true })));
@@ -225,8 +227,9 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
     assert.equal(title().findByProps({ className: 'loop-goal-count' }).children.join(''), '2');
     const settled = rows()[1]!;
     assert.equal(settled.findByProps({ className: 'wb-dispatch-name' }).children.join(''), t('loopx.original.managedSessionNamed', 'Codex'));
-    assert.equal(settled.findAll(node => typeof node.props.className === 'string' && node.props.className.startsWith('wb-dispatch-state'))[0]!.children.join(''),
-      t('loopx.handoff.managed'));
+    assert.equal(settled.props['data-session-mode'], 'managed');
+    assert.equal(settled.props['data-session-state'], 'idle');
+    assert.equal(settled.findAllByType('time').length, 1, 'idle managed original shows right-aligned timestamp instead of permanent managed pill');
   } finally {
     if (priorStorage) Object.defineProperty(globalThis, 'localStorage', priorStorage);
     else Reflect.deleteProperty(globalThis, 'localStorage');
@@ -292,22 +295,30 @@ test('managed Goal leaves expose running, automatic continuation, and neutral id
     try {
       const group = (id: string) => renderer.root.findByProps({ 'data-loop-goal': id });
       const leaf = (id: string) => renderer.root.findByProps({ 'data-thread-id': id });
-      const auto = (item: typeof renderer.root) => item.findAllByProps({ className: 'thread-note is-autocontinue' });
+      const autoIcon = (item: typeof renderer.root) => item.findAllByProps({ className: 'thread-mode-icon is-managed is-autocontinue' });
       const badge = (id: string) => group(id).findAllByProps({ className: 'loop-goal-autocontinue' });
       const rows = group(originalGoal).findAllByProps({ 'data-testid': 'sidebar-original-row' });
       assert.equal(rows.length, 3);
-      assert.equal(rows[0]!.findByProps({ className: 'wb-dispatch-state is-live' }).children.join(''), t('status.running'));
-      assert.equal(rows[1]!.findByProps({ className: 'wb-dispatch-state is-autocontinue' }).children.join(''), t('loopx.original.autoContinue'));
-      assert.equal(rows[2]!.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('loopx.handoff.managed'));
+      assert.equal(rows[0]!.findByProps({ className: 'thread-status-tag is-running' }).children.join(''), t('sidebar.statusRunningShort'));
+      assert.equal(rows[0]!.props['data-session-mode'], 'managed');
+      assert.equal(rows[0]!.props['data-session-state'], 'running');
+      assert.equal(rows[1]!.props['data-session-mode'], 'managed');
+      assert.equal(rows[1]!.props['data-session-state'], 'autocontinue');
+      assert.equal(rows[1]!.findAllByType('time').length, 1);
+      assert.equal(rows[2]!.props['data-session-mode'], 'managed');
+      assert.equal(rows[2]!.props['data-session-state'], 'idle');
+      assert.equal(rows[2]!.findAllByType('time').length, 1);
       assert.equal(badge(originalGoal).length, 0);
-      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-row-loop is-running' }).length, 1);
-      assert.equal(auto(leaf('thread-auto'))[0]!.children.join(''), t('loopx.original.autoContinue'));
-      assert.equal(auto(leaf('thread-paused')).length, 0);
+      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-mode-icon is-managed is-running' }).length, 1);
+      assert.equal(autoIcon(leaf('thread-auto')).length, 1);
+      assert.equal(autoIcon(leaf('thread-paused')).length, 0);
+      assert.equal(leaf('thread-paused').findAllByProps({ className: 'thread-mode-icon is-managed is-idle' }).length, 1);
       assert.equal(badge(threadGoal).length, 0, 'live receiver outranks the idle continuation');
       const toggle = group(collapsedGoal).findByProps({ className: 'loop-goal-toggle' });
       if (toggle.props['aria-expanded']) await act(async () => toggle.props.onClick());
       assert.equal(group(collapsedGoal).findAllByProps({ 'data-testid': 'sidebar-original-row' }).length, 0);
       assert.equal(badge(collapsedGoal)[0]!.props['aria-label'], t('loopx.original.autoContinueOn'));
+      assert.equal(badge(collapsedGoal)[0]!.findAllByType('svg').length, 1, 'Goal heading auto-continue badge uses SVG instead of text ∞');
       await act(async () => renderer.update(createElement(Sidebar, { ...props, needsYouGoals: new Set([collapsedGoal]) })));
       assert.equal(badge(collapsedGoal).length, 0, 'attention takes priority');
       const handedOff = { ...threads[1]!, loopx: { ...threads[1]!.loopx, managedLaunch: undefined,
@@ -316,25 +327,26 @@ test('managed Goal leaves expose running, automatic continuation, and neutral id
       const handoffProps = { ...props, threads: [handedOff] };
       await act(async () => renderer.update(createElement(Sidebar, handoffProps)));
       assert.equal(badge(threadGoal).length, 1);
-      assert.equal(auto(leaf('thread-auto')).length, 1);
+      assert.equal(autoIcon(leaf('thread-auto')).length, 1);
       await act(async () => renderer.update(createElement(Sidebar, { ...handoffProps, coreDirectory: {
         ...coreDirectory, goals: coreDirectory.goals.map(goal => ({ ...goal, status: 'stopped' })),
       } })));
-      assert.equal(auto(leaf('thread-auto')).length, 0);
+      assert.equal(autoIcon(leaf('thread-auto')).length, 0);
       assert.equal(badge(threadGoal).length, 0);
       const wrong = structuredClone(handedOff);
       wrong.loopx!.handoff!.source.goalId = 'other';
       await act(async () => renderer.update(createElement(Sidebar, { ...props, threads: [wrong] })));
       assert.equal(badge(threadGoal).length, 0);
-      assert.equal(auto(leaf('thread-auto')).length, 0);
+      assert.equal(autoIcon(leaf('thread-auto')).length, 0);
       const mismatch = new Map(managedSessions);
       mismatch.set('thread-auto-session', { ...mismatch.get('thread-auto-session')!, instance: 'other' });
       mismatch.set('thread-running-session', { ...mismatch.get('thread-running-session')!, agentId: 'other' });
       await act(async () => renderer.update(createElement(Sidebar, {
         ...props, coreDirectory: { ...coreDirectory, managedSessions: mismatch },
       })));
-      assert.equal(auto(leaf('thread-auto')).length, 0);
-      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-row-loop is-running' }).length, 0);
+      assert.equal(autoIcon(leaf('thread-auto')).length, 0);
+      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-mode-icon is-managed is-running' }).length, 0);
+      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-mode-icon is-managed is-idle' }).length, 1);
     } finally {
       await act(async () => renderer.unmount());
     }
@@ -1104,7 +1116,7 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       coreDirectory: { ...coreDirectory, goals: [], pending: true, newChat: (id: string) => premature.push(id),
         originals: new Map([['g-managed', [{ ...original, goalTitle: 'Release checks' }]]]) },
     })));
-    assert.equal(renderer.root.findAllByProps({ title: 'release-reviewer · local-adapter' }).length, 1);
+    assert.equal(renderer.root.findAll(n => n.props['data-testid'] === 'sidebar-original-row' && String(n.props.title ?? '').includes('release-reviewer · local-adapter')).length, 1);
     // An early original is readable, but cannot authorize either action.
     for (const action of ['new-chat', 'rename']) {
       const control = renderer.root.findByProps({ 'data-testid': `loop-goal-${action}-g-managed` });
@@ -1118,7 +1130,7 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       coreDirectory: { ...coreDirectory, originals: new Map([['g-managed', [original]]]),
         openOriginal: row => { selectedReceiver = row; } },
     })));
-    const receiver = renderer.root.findByProps({ title: 'release-reviewer · local-adapter' });
+    const receiver = renderer.root.find(n => n.props['data-testid'] === 'sidebar-original-row' && String(n.props.title ?? '').includes('release-reviewer · local-adapter'));
     await act(async () => receiver.props.onClick());
     assert.equal(selectedReceiver, original);
     assert.equal(opened.length, 0);
@@ -1349,6 +1361,179 @@ test('sidebar header icon buttons carry self-explanatory hover titles across urg
     }));
     assert.match(folderHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byActivityHint')}"`));
   } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
+test('sidebar session UI renders unified SVG mode icons across state transitions, accessible descriptions, touch/keyboard legend, and reduced-motion CSS', async () => {
+  const { readFileSync } = await import('node:fs');
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  let activeTab: 'main' | 'ordinary' = 'main';
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => (k.endsWith('.kindFilter') ? activeTab : k.endsWith('.activity') ? '1' : null),
+      setItem: (_k: string, v: string) => { if (v === 'main' || v === 'ordinary') activeTab = v; },
+    },
+  });
+  const at = '2026-12-20T09:00:00Z';
+  const goalId = 'g-ui-simplify';
+  const makeThread = (id: string, over: Partial<Thread> = {}): Thread => ({
+    id, title: id, agent: 'codex', cwd: '/synthetic/work', cwdReal: '/synthetic/work',
+    agentSessionId: `sess-${id}`, status: 'idle', pinned: false, permissionMode: 'workspace_auto',
+    model: null, effort: null, archivedAt: null, sectionId: null, forkedFrom: null,
+    unread: false, preview: null, terminalActivity: false, waiting: false, queued: [],
+    resumeCommand: null, createdAt: at, updatedAt: at,
+    ...over,
+  });
+  const managedSession = (activeTurnId: string | null, continueGoal: boolean) => ({
+    goalId, agentId: 'architect', executorId: 'codex', sessionId: 'orig-m1',
+    instance: 'inst-1', updatedAt: at, activeTurnId, status: activeTurnId ? 'active' : 'ready', continueGoal,
+  });
+  let renderer!: ReactTestRenderer;
+  try {
+    const attachedThread = makeThread('att-1', {
+      title: 'Long synthetic attached session title that should truncate cleanly on one line without inline managed pills',
+      status: 'idle',
+      loopxInfo: { goalId, goalTitle: 'Synthetic Goal', basis: 'core', source: 'codex-app' },
+      loopx: {
+        goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: 'inst-1',
+        workspace: '/synthetic/work', permission: 'workspace_auto', basis: 'core', attachedAgentId: 'architect',
+      },
+    });
+    const managedThread = makeThread('man-1', {
+      title: 'Synthetic managed session',
+      status: 'idle',
+      loopxInfo: { goalId, goalTitle: 'Synthetic Goal', basis: 'workbench', source: 'launch' },
+      loopx: {
+        goalId, goalAgentId: 'codex', managedAgentId: 'architect', goalInstanceId: 'inst-1',
+        workspace: '/synthetic/work', permission: 'workspace_auto', basis: 'workbench',
+        managedLaunch: { sessionId: 'orig-m1', confirmed: true },
+      },
+    });
+    const handoffThread = makeThread('inc-1', {
+      title: 'Synthetic incomplete handoff',
+      loopxInfo: { goalId, goalTitle: 'Synthetic Goal', basis: 'workbench', source: 'join' },
+      loopx: {
+        goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: 'inst-1',
+        workspace: '/synthetic/work', permission: 'workspace_auto', basis: 'workbench',
+        handoff: { phase: 'activating', source: { goalId, agentId: 'architect', goalInstanceId: 'inst-1' }, model: 'm', effort: 'low' },
+      },
+    });
+    const unknownBasisThread = makeThread('unk-1', {
+      title: 'Synthetic unverified binding',
+      loopxInfo: { goalId, goalTitle: 'Synthetic Goal', basis: 'content', source: 'scan' },
+    });
+    const ordinaryThread = makeThread('ord-1', {
+      title: '已托管 Managed Fake Title Ordinary Chat',
+      status: 'running',
+    });
+
+    const baseCoreDirectory = {
+      active: true,
+      selectedGoalId: goalId,
+      goals: [{ goalId, title: 'Synthetic Goal', activationState: 'active' as const, registeredAgents: ['architect'] }],
+      managedSessions: new Map([['orig-m1', managedSession(null, true)]]),
+      originals: new Map(),
+      pending: false,
+      failure: null,
+      retry() {},
+      open() {},
+    };
+    const baseProps = {
+      threads: [managedThread, attachedThread, handoffThread, unknownBasisThread, ordinaryThread],
+      agents: [], sections: [], selectedId: 'att-1', compact: false, coreDirectory: baseCoreDirectory,
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    };
+
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, baseProps)); });
+
+    const rowOf = (id: string) => renderer.root.findByProps({ 'data-thread-id': id });
+    const btnOf = (id: string) => rowOf(id).findByProps({ className: 'thread-item' });
+    const iconOf = (id: string) => rowOf(id).find(n => typeof n.props.className === 'string' && n.props.className.startsWith('thread-mode-icon'));
+
+    // 1. Distinct SVG shapes at idle & auto-continue; no text ∞ or permanent managed/auto pills.
+    assert.equal(iconOf('man-1').props['data-session-mode'], 'managed');
+    assert.equal(iconOf('man-1').props['data-session-state'], 'autocontinue');
+    assert.equal(iconOf('man-1').findAllByType('svg').length, 1);
+    assert.equal(iconOf('att-1').props['data-session-mode'], 'attached');
+    assert.equal(iconOf('att-1').props['data-session-state'], 'idle');
+    assert.equal(iconOf('att-1').findAllByType('svg').length, 1);
+    assert.notDeepEqual(
+      iconOf('man-1').findAllByType('path').map(p => p.props.d),
+      iconOf('att-1').findAllByType('path').map(p => p.props.d),
+      'Managed and Attached render distinct SVG shapes',
+    );
+    assert.equal(rowOf('man-1').findAllByProps({ className: 'thread-note' }).length, 0);
+    assert.equal(rowOf('man-1').findAllByProps({ className: 'thread-note is-autocontinue' }).length, 0);
+    assert.ok(String(btnOf('man-1').props['aria-label']).includes(t('sidebar.sessionMode.managed')));
+    assert.ok(String(btnOf('man-1').props['aria-label']).includes(t('sidebar.sessionState.autocontinue')));
+    assert.ok(String(btnOf('man-1').props['data-tooltip']).includes(t('sidebar.sessionMode.managed')));
+    assert.ok(String(btnOf('att-1').props['aria-label']).includes(t('sidebar.sessionMode.attached')));
+
+    // 2. Incomplete handoff & unverified binding stay explicit and right-aligned.
+    assert.equal(rowOf('inc-1').props['data-binding-status'], 'handoff_incomplete');
+    assert.equal(rowOf('inc-1').findByProps({ className: 'thread-status-tag is-waiting' }).children.join(''), t('loopx.handoff.incomplete'));
+    assert.equal(rowOf('unk-1').props['data-binding-status'], 'attached_unverified');
+    assert.ok(String(btnOf('unk-1').props['aria-label']).includes(t('sidebar.sessionBinding.attached_unverified')));
+
+    // 3. Real state transitions: Attached idle -> running keeps Attached shape; Managed auto -> running -> waiting -> error -> offline.
+    await act(async () => renderer.update(createElement(Sidebar, {
+      ...baseProps,
+      threads: [
+        { ...managedThread, status: 'running' },
+        { ...attachedThread, status: 'running' },
+        handoffThread,
+        unknownBasisThread,
+        ordinaryThread,
+      ],
+      coreDirectory: { ...baseCoreDirectory, managedSessions: new Map([['orig-m1', managedSession('turn-live', true)]]) },
+    })));
+    assert.equal(iconOf('att-1').props['data-session-mode'], 'attached', 'running never overwrites Attached shape');
+    assert.equal(iconOf('att-1').props['data-session-state'], 'running');
+    assert.equal(rowOf('att-1').findByProps({ className: 'thread-status-tag is-running' }).children.join(''), t('sidebar.statusRunningShort'));
+    assert.equal(iconOf('man-1').props['data-session-mode'], 'managed', 'running keeps Managed infinity shape');
+    assert.equal(iconOf('man-1').props['data-session-state'], 'running');
+
+    await act(async () => renderer.update(createElement(Sidebar, {
+      ...baseProps,
+      threads: [{ ...managedThread, waiting: true }, attachedThread, handoffThread, unknownBasisThread, ordinaryThread],
+    })));
+    assert.equal(iconOf('man-1').props['data-session-state'], 'waiting');
+    assert.equal(rowOf('man-1').findByProps({ className: 'thread-status-tag is-waiting' }).children.join(''), t('sidebar.statusPendingShort'));
+
+    await act(async () => renderer.update(createElement(Sidebar, {
+      ...baseProps,
+      threads: [{ ...managedThread, status: 'error', unread: true }, attachedThread, handoffThread, unknownBasisThread, ordinaryThread],
+    })));
+    assert.equal(iconOf('man-1').props['data-session-state'], 'error');
+    assert.equal(rowOf('man-1').findByProps({ className: 'thread-status-tag is-error' }).children.join(''), t('sidebar.failed'));
+
+    // 4. Touch/keyboard legend popover toggles on demand and shows selected session summary + 3 modes + 3 tones.
+    const legendBtn = renderer.root.findByProps({ 'data-testid': 'sidebar-legend-btn' });
+    assert.equal(legendBtn.props['aria-expanded'], false);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-legend-popover' }).length, 0);
+    await act(async () => legendBtn.props.onClick());
+    const popover = renderer.root.findByProps({ 'data-testid': 'sidebar-legend-popover' });
+    assert.equal(popover.props.role, 'dialog');
+    assert.equal(popover.findAllByProps({ 'data-testid': 'sidebar-legend-selected' }).length, 1);
+    assert.equal(popover.findAllByProps({ 'data-session-mode': 'managed' }).length >= 1, true);
+    assert.equal(popover.findAllByProps({ 'data-session-mode': 'attached' }).length >= 1, true);
+    assert.equal(popover.findAllByProps({ 'data-session-mode': 'ordinary' }).length >= 1, true);
+
+    // 5. Ordinary session in Chat tab keeps ordinary dot SVG even when title mimics Managed and status is running.
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick());
+    assert.equal(iconOf('ord-1').props['data-session-mode'], 'ordinary');
+    assert.equal(iconOf('ord-1').props['data-session-state'], 'running');
+    assert.equal(iconOf('ord-1').findAllByType('circle').length, 1);
+    assert.ok(String(btnOf('ord-1').props['aria-label']).includes(t('sidebar.sessionMode.ordinary')));
+
+    // 6. Reduced-motion CSS disables breathing animation on .thread-mode-icon.is-running.
+    const css = readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
+    assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.thread-mode-icon\.is-running[\s\S]*?animation:\s*none;/);
+  } finally {
+    if (renderer) await act(async () => renderer.unmount());
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
     else Reflect.deleteProperty(globalThis, 'localStorage');
   }
