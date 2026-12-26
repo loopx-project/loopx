@@ -6,6 +6,8 @@ import {
   TODO_SUPERVISE_PLAN_SCHEMA_VERSION,
   TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
 } from "../../loopx/control_plane/todos/supervise_plan.ts";
+import { isBoundUserActionMetadataUpdate } from "../../loopx/control_plane/coordination/task_lease_proof.ts";
+import type { CoordinationTodoUpdateInput } from "../../loopx/control_plane/coordination/todo_update_intent.ts";
 
 test("normalizeTodoSuperviseRecommendation validates strict v0 schema and rejects unsafe/unknown fields", () => {
   assert.equal(normalizeTodoSuperviseRecommendation(null), null);
@@ -98,6 +100,46 @@ test("evaluateTodoSupervisionPlan classifies all four lanes strictly fail-closed
         title: "Task with malformed recommendation",
         task_class: "user_action",
         supervise_recommendation: { action: "complete", reversible: "yes", summary: "bad" },
+      },
+      {
+        todo_id: "todo_missing_rev_rec",
+        role: "user",
+        status: "open",
+        priority: "P4",
+        title: "Task with recommendation missing reversible",
+        task_class: "user_action",
+        supervise_recommendation: { action: "complete", summary: "legacy bad row" },
+      },
+      {
+        todo_id: "todo_req_scope_prod",
+        role: "user",
+        status: "open",
+        priority: "P1",
+        title: "Approve production rollout",
+        task_class: "user_action",
+        required_decision_scopes: [
+          { kind: "production", granularity: "goal", scope_key: "release" },
+        ],
+      },
+      {
+        todo_id: "todo_req_scope_malformed",
+        role: "user",
+        status: "open",
+        priority: "P2",
+        title: "Task with malformed required_decision_scopes",
+        task_class: "user_action",
+        required_decision_scopes: ["bad-scope"],
+      },
+      {
+        todo_id: "todo_req_scope_direction",
+        role: "user",
+        status: "open",
+        priority: "P3",
+        title: "Task with direction-only required_decision_scopes",
+        task_class: "user_action",
+        required_decision_scopes: [
+          { kind: "direction", granularity: "goal", scope_key: "docs" },
+        ],
       },
       {
         todo_id: "todo_nonrev_rec",
@@ -204,16 +246,83 @@ test("evaluateTodoSupervisionPlan classifies all four lanes strictly fail-closed
   assert.equal(plan.schema_version, TODO_SUPERVISE_PLAN_SCHEMA_VERSION);
   assert.equal(plan.goal_id, "goal-supervise-1");
   assert.deepEqual(plan.direct_resolve_ids, ["todo_direct"]);
-  assert.deepEqual(plan.agent_supervise_ids, ["todo_plain", "todo_delegate", "todo_bad_rec"]);
-  assert.deepEqual(plan.hard_gate_hold_ids, ["todo_gate", "todo_scope_hold", "todo_malformed_scope", "todo_action_kind_hold", "todo_nonrev_rec"]);
+  assert.deepEqual(plan.agent_supervise_ids, ["todo_plain", "todo_delegate", "todo_req_scope_direction"]);
+  assert.deepEqual(
+    plan.hard_gate_hold_ids,
+    [
+      "todo_gate",
+      "todo_req_scope_prod",
+      "todo_scope_hold",
+      "todo_malformed_scope",
+      "todo_req_scope_malformed",
+      "todo_action_kind_hold",
+      "todo_bad_rec",
+      "todo_missing_rev_rec",
+      "todo_nonrev_rec",
+    ],
+  );
   assert.deepEqual(plan.deferred_or_blocked_ids, ["todo_deferred", "todo_blocked"]);
-  assert.equal(plan.open_count, 11);
+  assert.equal(plan.open_count, 15);
   // Blocking items: todo_gate (user_gate), todo_direct (blocks live agent), todo_plain (agent resume_when).
   assert.equal(plan.blocking_count, 3);
   assert.deepEqual(plan.items.slice(0, 3).map(item => item.todo_id), ["todo_gate", "todo_direct", "todo_plain"]);
   assert.equal(plan.items.find(item => item.todo_id === "todo_delegate")?.blocking_downstream, false);
   assert.equal(plan.items.find(item => item.todo_id === "todo_deferred")?.eligible, false);
   assert.equal(plan.items.find(item => item.todo_id === "todo_blocked")?.eligible, false);
+  assert.equal(plan.items.find(item => item.todo_id === "todo_bad_rec")?.eligible, false);
+  assert.equal(plan.items.find(item => item.todo_id === "todo_missing_rev_rec")?.eligible, false);
+  assert.equal(plan.items.find(item => item.todo_id === "todo_req_scope_prod")?.lane, "hard_gate_hold");
+  assert.equal(plan.items.find(item => item.todo_id === "todo_req_scope_prod")?.eligible, false);
+  assert.equal(plan.items.find(item => item.todo_id === "todo_gate")?.task_class, "USER_GATE");
+});
+
+test("isBoundUserActionMetadataUpdate rejects lease-exempt supervise_recommendation writes (base parity)", () => {
+  const userActionTodo = {
+    todo_id: "todo_user_1",
+    role: "user",
+    task_class: "user_action",
+    status: "open",
+    claimed_by: null,
+    bound_agent: "agent-a",
+  };
+  const makeInput = (actor: string, planningIntent: Record<string, unknown>): CoordinationTodoUpdateInput => ({
+    goal_id: "goal-a",
+    todo_id: "todo_user_1",
+    actor_agent_id: actor,
+    registered_agents: ["agent-a", "agent-b"],
+    expected_role: "user",
+    patch: {},
+    clear_fields: [],
+    planning_intent: planningIntent,
+    now: new Date("2026-12-26T00:00:00Z"),
+  } as unknown as CoordinationTodoUpdateInput);
+
+  // Bound agent and non-bound registered agent are both denied lease-exempt supervise_recommendation writes.
+  assert.equal(
+    isBoundUserActionMetadataUpdate(userActionTodo, makeInput("agent-a", {
+      supervise_recommendation: { action: "complete", reversible: true, summary: "Try bypass" },
+    })),
+    false,
+  );
+  assert.equal(
+    isBoundUserActionMetadataUpdate(userActionTodo, makeInput("agent-b", {
+      supervise_recommendation: { action: "complete", reversible: true, summary: "Try bypass" },
+    })),
+    false,
+  );
+  // Existing evidence-only metadata edit stays permitted for bound agent.
+  assert.equal(
+    isBoundUserActionMetadataUpdate(userActionTodo, makeInput("agent-a", {
+      evidence: "https://example.com/check",
+    })),
+    true,
+  );
+  assert.equal(
+    isBoundUserActionMetadataUpdate(userActionTodo, makeInput("agent-b", {
+      evidence: "https://example.com/check",
+    })),
+    false,
+  );
 });
 
 test("evaluateTodoSupervisionPlan rejects invalid request shapes", () => {

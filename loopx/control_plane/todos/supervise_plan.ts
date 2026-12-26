@@ -9,7 +9,10 @@ import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { compactPythonWhitespace } from "../coordination/todo_agents.ts";
-import { normalizeTodoDecisionScope } from "./decision_metadata.ts";
+import {
+  normalizeTodoDecisionScope,
+  normalizeTodoRequiredDecisionScopes,
+} from "./decision_metadata.ts";
 
 export const TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION = "todo_supervise_recommendation_v0";
 export const TODO_SUPERVISE_PLAN_SCHEMA_VERSION = "todo_supervise_plan_v0";
@@ -84,6 +87,9 @@ export interface TodoSupervisePlanItem extends JsonObject {
   readonly lane: TodoSuperviseLane;
   readonly eligible: boolean;
   readonly blocking_downstream: boolean;
+  readonly task_class: string | null;
+  readonly bound_agent: string | null;
+  readonly blocks_agent: string | null;
   readonly supervise_recommendation?: TodoSuperviseRecommendation;
 }
 
@@ -109,6 +115,13 @@ function hasPrivateAbsolutePath(value: string): boolean {
 
 function hasRawDecisionScope(value: unknown): boolean {
   if (value === null || value === undefined) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+function hasRawRequiredDecisionScopes(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (Array.isArray(value)) return value.length > 0;
   if (typeof value === "string") return value.trim().length > 0;
   return true;
 }
@@ -252,6 +265,21 @@ function isHardGateHold(todo: JsonObject): boolean {
     }
   }
 
+  if (hasRawRequiredDecisionScopes(todo.required_decision_scopes)) {
+    try {
+      const scopes = normalizeTodoRequiredDecisionScopes(todo.required_decision_scopes);
+      if (
+        !scopes
+        || scopes.length === 0
+        || scopes.some(scope => !AUTO_SUPERVISE_ALLOWED_DECISION_SCOPE_KINDS.has(scope.kind))
+      ) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+
   if (!normalizedClass) {
     const actionKind = asString(todo.action_kind).toLowerCase();
     if (actionKind && USER_GATE_ACTION_KIND_HINTS.some(hint => actionKind.includes(hint))) {
@@ -261,12 +289,19 @@ function isHardGateHold(todo: JsonObject): boolean {
   return false;
 }
 
-function tryNormalizeRecommendation(value: unknown): TodoSuperviseRecommendation | null {
-  if (value === null || value === undefined) return null;
+type RecommendationParseState =
+  | { readonly kind: "absent" }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "valid"; readonly value: TodoSuperviseRecommendation };
+
+function parseRecommendationState(value: unknown): RecommendationParseState {
+  if (value === null || value === undefined) return { kind: "absent" };
+  if (typeof value === "string" && !value.trim()) return { kind: "absent" };
   try {
-    return normalizeTodoSuperviseRecommendation(value);
+    const normalized = normalizeTodoSuperviseRecommendation(value);
+    return normalized ? { kind: "valid", value: normalized } : { kind: "absent" };
   } catch {
-    return null;
+    return { kind: "invalid" };
   }
 }
 
@@ -329,13 +364,21 @@ export function evaluateTodoSupervisionPlan(params: JsonObject): TodoSupervisePl
     const status = normalizedStatus(todo);
     const priority = extractPriority(todo);
     const title = extractTitle(todo);
+    const taskClass = asString(todo.task_class) || null;
+    const boundAgent = asString(todo.bound_agent) || null;
+    const blocksAgent = asString(todo.blocks_agent) || null;
     const blocking = isBlockingDownstream(todo, todoId, agentTodos, agentById);
-    const recommendation = tryNormalizeRecommendation(todo.supervise_recommendation);
+    const recState = parseRecommendationState(todo.supervise_recommendation);
+    const recommendation = recState.kind === "valid" ? recState.value : null;
 
     let lane: TodoSuperviseLane;
     if (status === "deferred" || status === "blocked") {
       lane = "deferred_or_blocked";
-    } else if (isHardGateHold(todo) || (recommendation && recommendation.reversible === false)) {
+    } else if (
+      isHardGateHold(todo)
+      || recState.kind === "invalid"
+      || (recommendation && recommendation.reversible === false)
+    ) {
       lane = "hard_gate_hold";
     } else if (recommendation && recommendation.reversible === true && recommendation.action === "complete") {
       lane = "direct_typed_resolve";
@@ -353,6 +396,9 @@ export function evaluateTodoSupervisionPlan(params: JsonObject): TodoSupervisePl
         lane,
         eligible: lane === "direct_typed_resolve" || lane === "agent_supervise",
         blocking_downstream: blocking,
+        task_class: taskClass,
+        bound_agent: boundAgent,
+        blocks_agent: blocksAgent,
         ...(recommendation ? { supervise_recommendation: recommendation } : {}),
       },
     });

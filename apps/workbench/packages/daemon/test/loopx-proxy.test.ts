@@ -296,4 +296,10 @@ test('POST /api/chat/goals/<id>/todo-supervise requires localOwner and localCore
   const r3 = await fetch(base, { method: 'POST', headers: { 'x-test-owner': '1' }, body: '{}' });
   assert.equal(r3.status, 200);
   assert.equal(seenOwnerHeader, '1');
+
+  // Read-only GET plan works without localOwner and does not attach x-loopx-local-owner.
+  seenOwnerHeader = undefined;
+  const r4 = await fetch(base, { method: 'GET' });
+  assert.equal(r4.status, 200);
+  assert.equal(seenOwnerHeader, undefined);
 });

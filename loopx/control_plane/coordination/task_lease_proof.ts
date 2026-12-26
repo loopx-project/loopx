@@ -38,7 +38,7 @@ export function isBoundUserActionMetadataUpdate(todo: JsonObject, input: Coordin
     input.registered_agents.includes(input.actor_agent_id) &&
     input.completion === undefined && input.completion_validation_revision === undefined &&
     input.monitor_observation === undefined &&
-    Object.keys(input.planning_intent ?? {}).every(field => field === "evidence" || field === "supervise_recommendation");
+    Object.keys(input.planning_intent ?? {}).every(field => field === "evidence");
 }
 
 /** Released history survives policy migration but is not a soft-claim execution

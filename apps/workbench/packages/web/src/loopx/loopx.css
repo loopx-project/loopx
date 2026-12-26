@@ -5599,6 +5599,10 @@ button.goal-distance-chip:hover {
   background: var(--loop-pill-mist-bg);
   color: var(--loop-pill-mist-fg);
 }
+.goal-todo-dock-tag.is-deferred {
+  background: var(--surface-2);
+  color: var(--muted);
+}
 .goal-todo-dock-tag.is-hold {
   background: var(--todo-dock-amber-bg);
   color: var(--todo-dock-amber-fg);
@@ -5641,7 +5645,7 @@ button.goal-distance-chip:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
   padding: 8px 10px;
   border-top: 1px solid var(--border);
