@@ -1,6 +1,15 @@
 import { localCore } from './proxy.js';
 import { HttpError } from '../../errors.js';
-import { knownPermission, permissionRequest, permissions, preparedContinuationState, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
+import {
+  isManagedUnrestrictedAvailable,
+  isNativeManagedExecutor,
+  knownPermission,
+  permissionRequest,
+  permissions,
+  preparedContinuationState,
+  supportsTurnPrecondition,
+  type PermissionMode,
+} from './handoff-destination.js';
 import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
@@ -77,29 +86,25 @@ export class ManagedSessions {
 
   async executor(unrestrictedExecutor?: string, fullAccess = false) {
     const capabilitiesPath = '/api/chat/capabilities';
+    const cap = await this.request<{ adapters: Record<string, unknown>[] }>(capabilitiesPath);
     if (unrestrictedExecutor !== undefined) {
-      const cap = await this.request<{ adapters: Record<string, unknown>[] }>(capabilitiesPath);
       const rows = cap.adapters?.filter(row => row.agent_id === unrestrictedExecutor);
       const row = rows?.[0];
       // Ordinary Chat is unavailable for a runtime without a read-only sandbox (except claude-code's
       // dedicated read-only CLI adapter). Only Core's explicit managed capability authorizes unrestricted OAR.
-      const validOarRow = row?.source === 'builtin_oar' && row.adapter_kind === 'oar_runtime'
-        && row.trust_scope === 'unrestricted_native';
-      const validClaudeRow = unrestrictedExecutor === 'claude-code' && row?.source === 'builtin'
-        && row.adapter_kind === 'claude_code_cli' && row.trust_scope === 'read_only'
-        && row.oar_runtime_id === 'claude';
-      this.require(rows?.length === 1 && (validOarRow || validClaudeRow)
-        && row?.managed_session_supported === true && row.managed_unrestricted_available === true
-        && row.tool_calls === true
-        && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable')), 'executor');
+      this.require(rows?.length === 1 && row && unrestrictedExecutor !== 'codex'
+        && isNativeManagedExecutor(row, { requireOarRuntimeId: false })
+        && isManagedUnrestrictedAvailable(row), 'executor');
       return;
     }
-    const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>(capabilitiesPath);
-    this.require(cap.adapters?.some(a => a.agent_id === 'codex' && a.adapter_kind === 'codex_app_server'
-      && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only'), 'executor');
+    const codexRows = cap.adapters?.filter(row => row.agent_id === 'codex');
+    const codex = codexRows?.[0];
+    this.require(codexRows?.length === 1 && codex
+      && (codex.source === undefined || codex.source === 'builtin')
+      && codex.adapter_kind === 'codex_app_server'
+      && codex.available === true && codex.tool_calls === true && codex.trust_scope === 'read_only', 'executor');
     if (fullAccess) {
-      const codex = cap.adapters.find(a => a.agent_id === 'codex') as Record<string, unknown> | undefined;
-      if (!codex || !supportsTurnPrecondition(cap.adapters) || codex.managed_handoff_supported !== true
+      if (!supportsTurnPrecondition(cap.adapters) || codex.managed_handoff_supported !== true
         || codex.managed_session_supported !== true || !permissions(codex)?.includes('unrestricted_explicit')) {
         throw new HttpError(400, 'Full access requires a compatible Core', { code: 'managed_launch_unavailable' });
       }

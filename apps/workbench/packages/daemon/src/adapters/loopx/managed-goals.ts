@@ -7,7 +7,7 @@ import type { ThreadManager } from '../../threads.js';
 import type { LoopxBinding, LoopxBindings } from './binding.js';
 import { mergeTurns, workbenchGate, workbenchTurn, actionGate, coreTurns, rows,
   type GoalInlineTurnsCoverage, type Row } from './inline-turns.js';
-import type { LoopxCli } from './status.js';
+import { cliSourceArgs, type LoopxCli } from './status.js';
 
 const base = '/api/chat/sessions';
 const path = (session: Row) => base + '/' + encodeURIComponent(session.session_id);
@@ -71,7 +71,7 @@ export class ManagedGoals {
       let value: Row | undefined;
       try {
         const { stdout } = await promisify(execFile)(exe,
-          [...prefix, ...(this.cli.registry ? ['--registry', this.cli.registry] : []),
+          [...prefix, ...cliSourceArgs(this.cli),
             '--format', 'json', 'quota', 'status', '--goal-id', goalId],
           { cwd: this.cli.cwd, timeout: 10000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' } });
         const payload = JSON.parse(stdout);

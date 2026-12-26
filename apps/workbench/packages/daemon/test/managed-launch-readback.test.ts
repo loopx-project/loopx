@@ -110,3 +110,85 @@ for (const scenario of ['unsupported', 'conflict', 'member', 'instance', 'host',
       ...(drift ? ['GET /api/chat/sessions/' + sessionId] : [])]);
   });
 }
+
+test('ManagedSessions.executor shares single-owner native validation and rejects mismatched oar_runtime_id or duplicate executors', async ctx => {
+  const validAgy = {
+    agent_id: 'agy-cli',
+    source: 'builtin_oar',
+    adapter_kind: 'oar_runtime',
+    oar_runtime_id: 'antigravity',
+    trust_scope: 'unrestricted_native',
+    managed_session_supported: true,
+    managed_unrestricted_available: true,
+    available: false,
+    unavailable_reason: 'oar_read_only_unavailable',
+    tool_calls: true,
+  };
+  const validCodex = {
+    agent_id: 'codex',
+    source: 'builtin',
+    adapter_kind: 'codex_app_server',
+    trust_scope: 'read_only',
+    available: true,
+    tool_calls: true,
+  };
+
+  let adapters: Record<string, unknown>[] = [validAgy, validCodex];
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, adapters }));
+
+  const managed = new ManagedSessions(new URL('http://localhost'));
+  await managed.executor('agy-cli');
+  await managed.executor();
+
+  // Mismatched oar_runtime_id must be rejected consistently with handoffDestinations().
+  adapters = [{ ...validAgy, oar_runtime_id: 'codex' }, validCodex];
+  await assert.rejects(managed.executor('agy-cli'), (err: unknown) => err instanceof HttpError && err.status === 409);
+
+  // Duplicate codex rows or non-builtin spoofed codex must be rejected.
+  adapters = [validCodex, { ...validCodex }];
+  await assert.rejects(managed.executor(), (err: unknown) => err instanceof HttpError && err.status === 409);
+
+  adapters = [{ ...validCodex, source: 'custom' }];
+  await assert.rejects(managed.executor(), (err: unknown) => err instanceof HttpError && err.status === 409);
+});
+
+test('ManagedGoals.quota forwards both --registry and --runtime-root via shared cliSourceArgs', async () => {
+  const { ManagedGoals } = await import('../src/adapters/loopx/managed-goals.js');
+  const { LoopxBindings } = await import('../src/adapters/loopx/binding.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'managed-goals-quota-'));
+  try {
+    const cliScript = [
+      "const args = process.argv.slice(1);",
+      "process.stdout.write(JSON.stringify({ groups: { g: [{ goal_id: 'goal-1', observed_args: args }] } }));",
+    ].join('');
+    const bindings = new LoopxBindings(join(dir, 'bindings.json'));
+    const managed = new ManagedGoals(
+      new URL('http://127.0.0.1:1'),
+      {
+        command: [process.execPath, '-e', cliScript, '--'],
+        cwd: dir,
+        registry: '/tmp/custom-registry.json',
+        runtimeRoot: '-leading-dash-runtime',
+      },
+      bindings,
+    );
+    const row = await managed.quota('goal-1');
+    assert.ok(row, 'expected parsed quota row');
+    assert.deepEqual(row.observed_args, [
+      '--registry',
+      '/tmp/custom-registry.json',
+      '--runtime-root=-leading-dash-runtime',
+      '--format',
+      'json',
+      'quota',
+      'status',
+      '--goal-id',
+      'goal-1',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
