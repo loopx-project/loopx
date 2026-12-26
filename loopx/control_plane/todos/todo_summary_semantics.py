@@ -251,7 +251,7 @@ def todo_summary_non_watch_only_monitor_due_items(
 def _count_scoped_raw_monitor_items(
     raw_items: list[object],
     *,
-    agent_id: str,
+    agent_id: str | None,
     predicate: Callable[[TodoObject], bool],
 ) -> int:
     total = 0
@@ -259,8 +259,11 @@ def _count_scoped_raw_monitor_items(
         if not isinstance(raw, dict):
             continue
         item = cast(TodoObject, raw)
-        if predicate(item) and todo_item_allows_normalized_agent(
-            item, normalized_agent_id=agent_id
+        if predicate(item) and (
+            not agent_id
+            or todo_item_allows_normalized_agent(
+                item, normalized_agent_id=agent_id
+            )
         ):
             total += 1
     return total
@@ -338,6 +341,42 @@ def todo_summary_watch_only_monitor_due_count(
             text_mode=text_mode,
         )
     )
+
+
+def todo_summary_eligible_non_watch_only_monitor_due_count(
+    summary: TodoMapping | None,
+    *,
+    due_items: list[TodoObject] | None = None,
+    can_poll: Callable[[TodoObject], bool] | None = None,
+    task_text_keys: tuple[str, ...] = ("title", "text"),
+    text_mode: str = "label",
+) -> int | None:
+    if not isinstance(summary, Mapping):
+        return None
+    if not todo_summary_monitor_writeback_supported(summary):
+        return 0
+    projected_count = summary.get("eligible_non_watch_only_monitor_due_count")
+    if isinstance(projected_count, int) and not isinstance(projected_count, bool):
+        return max(0, projected_count)
+    agent_id = todo_summary_claim_scope_agent_id(summary)
+    if isinstance(raw_items := summary.get("monitor_open_items"), list):
+        return _count_scoped_raw_monitor_items(
+            raw_items,
+            agent_id=agent_id,
+            predicate=lambda item: (
+                not todo_item_is_watch_only_monitor(item)
+                and todo_item_is_due_monitor(item, task_text_keys=task_text_keys)
+                and (can_poll is None or can_poll(item))
+            ),
+        )
+    if due_items is not None:
+        return sum(1 for item in due_items if can_poll is None or can_poll(item))
+    items = todo_summary_non_watch_only_monitor_due_items(
+        summary,
+        task_text_keys=task_text_keys,
+        text_mode=text_mode,
+    )
+    return sum(1 for item in items if can_poll is None or can_poll(item))
 
 
 def todo_summary_monitor_schedule_gap_items(

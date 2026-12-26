@@ -549,6 +549,15 @@ def _compact_work_lane_todo_items(
     ]
 
 
+def _first_eligible_ordinary_monitor(
+    items: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    return next(
+        (item for item in items if due_monitor_can_preempt_advancement(item)),
+        items[0] if items else None,
+    )
+
+
 def _auxiliary_monitor_poll(
     ranked: dict[str, Any] | None,
     ordinary: dict[str, Any] | None,
@@ -558,17 +567,30 @@ def _auxiliary_monitor_poll(
     limit: int,
     total_due_count: int = 0,
     watch_only_due_count: int = 0,
+    eligible_ordinary_due_count: int | None = None,
 ) -> dict[str, Any] | None:
     """Offer the qualified quota head, falling back to the watch-only route."""
-    ordinary_eligible = bool(
+    ordinary_head_eligible = bool(
         not ordinary_suppressed
         and ordinary
         and ordinary.get("todo_id")
         and due_monitor_can_preempt_advancement(ordinary)
     )
+    eligible_ordinary_count = (
+        max(0, int(eligible_ordinary_due_count))
+        if eligible_ordinary_due_count is not None
+        else None
+    )
+    ordinary_eligible = bool(
+        not ordinary_suppressed
+        and (
+            (eligible_ordinary_count is not None and eligible_ordinary_count > 0)
+            or (eligible_ordinary_count is None and ordinary_head_eligible)
+        )
+    )
     items = watches
     if (
-        ordinary_eligible
+        ordinary_head_eligible
         and ordinary is not None
         and ranked
         and ranked.get("todo_id") == ordinary.get("todo_id")
@@ -577,11 +599,16 @@ def _auxiliary_monitor_poll(
     if not items:
         return None
     effective_watch_count = max(len(watches), int(watch_only_due_count))
-    effective_due_count = (
-        max(len(items), int(total_due_count), effective_watch_count)
-        if ordinary_eligible
-        else max(len(items), effective_watch_count)
-    )
+    if not ordinary_eligible:
+        effective_due_count = max(len(items), effective_watch_count)
+    elif eligible_ordinary_count is not None:
+        effective_due_count = max(
+            len(items), effective_watch_count + eligible_ordinary_count
+        )
+    else:
+        effective_due_count = max(
+            len(items), int(total_due_count), effective_watch_count
+        )
     return {
         "schema_version": "auxiliary_monitor_poll_v0",
         "required": False,
@@ -605,6 +632,7 @@ def build_work_lane_contract(
     watch_only_monitor_due_count: int = 0,
     watch_only_due_monitor_items: list[dict[str, Any]] | None = None,
     non_watch_only_due_monitor_items: list[dict[str, Any]] | None = None,
+    eligible_non_watch_only_monitor_due_count: int | None = None,
     first_advancement: dict[str, Any] | None,
     due_monitor_preempts_advancement: bool,
     outcome_followthrough: dict[str, Any] | None,
@@ -644,7 +672,7 @@ def build_work_lane_contract(
         if non_watch_only_due_monitor_items is not None
         else due_monitor_items
     )
-    first_preemptive_due_monitor = ordinary_due_items[0] if ordinary_due_items else None
+    first_preemptive_due_monitor = _first_eligible_ordinary_monitor(ordinary_due_items)
     blocked_by_monitor_items = resume_blocked_by_monitor_items or []
     schedule_gap_items = monitor_schedule_gap_items or []
     first_schedule_gap = schedule_gap_items[0] if schedule_gap_items else None
@@ -745,6 +773,7 @@ def build_work_lane_contract(
                 limit=monitor_due_item_limit,
                 total_due_count=max(0, int(monitor_due_count)),
                 watch_only_due_count=max(0, int(watch_only_monitor_due_count)),
+                eligible_ordinary_due_count=eligible_non_watch_only_monitor_due_count,
             )
             if auxiliary:
                 contract["auxiliary_monitor_poll"] = auxiliary

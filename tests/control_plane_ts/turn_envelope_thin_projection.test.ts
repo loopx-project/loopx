@@ -463,6 +463,11 @@ test("thin summary and staged replan review keep overdue and unscheduled monitor
     monitor_due_count: 9,
     watch_only_monitor_due_count: 5,
     monitor_schedule_gap_count: 1,
+    stale_peer_watches: {
+      count: 1,
+      items: [{claimed_by: "observer", todo_id: "todo_peer_watch", next_due_at: "2026-01-01T00:00:00Z"}],
+      action: "Verify peer readiness.",
+    },
     overdue_monitor_turn: {todo_id: "todo_ordinary_due", after_todo_id: "todo_primary_01"},
     monitor_due_items: [{
       todo_id: "todo_watch_due", priority: "P2", action_kind: "monitor",
@@ -500,6 +505,9 @@ test("thin summary and staged replan review keep overdue and unscheduled monitor
   assert.equal(reviewSummary.watch_only_monitor_due_count, 5);
   assert.equal(reviewSummary.monitor_schedule_gap_count, 1);
   assert.deepEqual(reviewSummary.overdue_monitor_turn, {todo_id: "todo_ordinary_due", after_todo_id: "todo_primary_01"});
+  assert.equal((reviewSummary.stale_peer_watches as Record<string, unknown>).count, 1);
+  assert.equal((reviewSummary.stale_peer_watches as Record<string, unknown>).diagnostic_only, true);
+  assert.equal((reviewSummary.stale_peer_watches as Record<string, unknown>).pointer, "/agent_todo_summary/stale_peer_watches");
   assert.deepEqual(reviewSummary.non_watch_only_monitor_due_items, [{
     todo_id: "todo_ordinary_due", priority: "P2", action_kind: "monitor",
     target_key: "legacy-due-only", next_due_at: "2026-01-01T00:05:00Z",
@@ -511,6 +519,7 @@ test("thin summary and staged replan review keep overdue and unscheduled monitor
     cleanSummary.monitor_due_count = invalid;
     cleanSummary.watch_only_monitor_due_count = invalid;
     cleanSummary.monitor_schedule_gap_count = invalid;
+    delete cleanSummary.stale_peer_watches;
     delete cleanSummary.overdue_monitor_turn;
     const cleanDecision = evaluateTurnEnvelope({operation: "compose_complete", payload: cleanRaw, scheduler_execution_args: ""});
     const cleanHash = (cleanDecision.contract_binding as Record<string, string>).content_hash;

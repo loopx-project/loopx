@@ -175,6 +175,8 @@ def test_nine_overdue_monitors_and_due_only_legacy_rows_stay_visible_in_thin_and
     assert review_summary["watch_only_monitor_due_count"] == 5
     assert review_summary["monitor_schedule_gap_count"] == 1
     assert review_summary["stale_peer_watches"]["count"] == 1
+    assert review_summary["stale_peer_watches"]["diagnostic_only"] is True
+    assert review_summary["stale_peer_watches"]["pointer"] == "/agent_todo_summary/stale_peer_watches"
     ordinary_sample, = review_summary["non_watch_only_monitor_due_items"]
     assert ordinary_sample["todo_id"] == "todo_due_1"
     assert ordinary_sample["next_due_at"] == "2001-01-01T01:01:00Z"
@@ -199,3 +201,71 @@ def test_nine_overdue_monitors_and_due_only_legacy_rows_stay_visible_in_thin_and
     watch_row = next(row for row in gov_context["open_agent_todos"] if row["todo_id"] == "todo_watch_0")
     assert watch_row["watch_only"] == "true"
     assert watch_row["next_due_at"] == "2001-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_mixed_restricted_ordinary_monitor_permutations_keep_exact_eligible_auxiliary_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    if not private_capture_supported():
+        pytest.skip("private capture reader unavailable")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve()))
+
+    def _run_case(case_dir: Path, restricted_indices: set[int]) -> tuple[dict[str, object], dict[str, object]]:
+        extra_lines: list[str] = []
+        for index in range(5):
+            extra_lines.extend((
+                f"- [ ] [P2] Watch external feed {index}.",
+                f"  <!-- loopx:todo todo_id=todo_watch_{index} status=open claimed_by=codex-fixture "
+                f"task_class=continuous_monitor action_kind=monitor target_key=watch-{index} "
+                f"watch_only=true next_due_at=2001-01-01T00%3A0{index}%3A00Z priority=P2 -->",
+            ))
+        for index in range(4):
+            action_kind = "private_monitor" if index in restricted_indices else "monitor"
+            cadence_attr = "cadence=30m " if index >= 2 else ""
+            extra_lines.extend((
+                f"- [ ] [P2] Poll ordinary monitor {index}.",
+                f"  <!-- loopx:todo todo_id=todo_due_{index} status=open claimed_by=codex-fixture "
+                f"task_class=continuous_monitor action_kind={action_kind} target_key=due-{index} "
+                f"{cadence_attr}next_due_at=2001-01-01T01%3A0{index}%3A00Z priority=P2 -->",
+            ))
+        _project, runtime, registry = _write_live_fixture(
+            case_dir, provider=provider, extra_agent_todo_lines=tuple(extra_lines),
+        )
+        rc, plan = _run_cli(
+            registry, runtime, "turn", "plan",
+            "--goal-id", "loopx-turn-fixture",
+            "--agent-id", "codex-fixture",
+            "--available-capability", "network",
+            "--available-capability", "external_evidence_poll",
+            "--turn-instance-id", f"turn-mixed-{case_dir.name}",
+            "--host", "generic-cli", "--execution-mode", "isolated-headless",
+            "--include-transaction-detail",
+        )
+        assert rc == 0 and plan["route"]["would_invoke_host"], plan
+        captured = prepare_turn_decision_capture(
+            plan, journal_path=case_dir / "journal.json",
+            decision=plan["work_contract"], existing_journal=False,
+        )
+        model = extract_turn_authority(build_loopx_turn_host_request(captured))["_model_input"]
+        return (
+            model["task_context"]["agent_todo_summary"],
+            model["task_context"]["interaction_contract"]["agent_channel"]["auxiliary_monitor_poll"],
+        )
+
+    # Swapping the single restricted monitor between 1st and 2nd ordinary slot yields identical counts (9 total, 8 eligible).
+    for label, restricted in (("first", {0}), ("second", {1})):
+        thin_summary, aux = _run_case(tmp_path / f"perm-{label}", restricted)
+        assert thin_summary["monitor_due_count"] == 9
+        assert thin_summary["watch_only_monitor_due_count"] == 5
+        assert aux["monitor_due_count"] == 8
+        assert aux["selected_todo_id"] == "todo_watch_0"
+
+    # Control: when all 4 ordinary monitors are restricted, auxiliary count drops strictly to the 5 watch-only rows.
+    all_restricted_summary, all_restricted_aux = _run_case(tmp_path / "all-restricted", {0, 1, 2, 3})
+    assert all_restricted_summary["monitor_due_count"] == 9
+    assert all_restricted_summary["watch_only_monitor_due_count"] == 5
+    assert all_restricted_aux["monitor_due_count"] == 5
+    assert all_restricted_aux["selected_todo_id"] == "todo_watch_0"

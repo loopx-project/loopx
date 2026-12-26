@@ -657,4 +657,24 @@ def test_auxiliary_poll_preserves_full_eligible_due_count_across_sampled_lanes()
         turn_instance_id="turn-restricted-plus-watches",
     )
     assert restricted_guard["agent_todo_summary"]["monitor_due_count"] == 6
+    assert restricted_guard["agent_todo_summary"]["eligible_non_watch_only_monitor_due_count"] == 0
     assert restricted_guard["work_lane_contract"]["auxiliary_monitor_poll"]["monitor_due_count"] == 5
+
+    # Swapping a restricted ordinary monitor between index 0 and index 1 yields identical eligible count (5 + 3 = 8).
+    for restricted_idx in (0, 1):
+        mixed_ordinary = [
+            {**item, "action_kind": "private_monitor"} if idx == restricted_idx else dict(item)
+            for idx, item in enumerate(ordinary)
+        ]
+        mixed_guard = build_quota_should_run(
+            _status(agent_todo_items=[advancement, *watches, *mixed_ordinary]),
+            goal_id=GOAL_ID,
+            turn_instance_id=f"turn-mixed-restricted-{restricted_idx}",
+        )
+        mixed_summary = mixed_guard["agent_todo_summary"]
+        assert mixed_summary["monitor_due_count"] == 9
+        assert mixed_summary["watch_only_monitor_due_count"] == 5
+        assert mixed_summary["eligible_non_watch_only_monitor_due_count"] == 3
+        mixed_poll = mixed_guard["work_lane_contract"]["auxiliary_monitor_poll"]
+        assert mixed_poll["monitor_due_count"] == 8
+        assert mixed_poll["selected_todo_id"] == "todo_watch_0"

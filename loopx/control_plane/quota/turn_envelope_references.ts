@@ -1132,6 +1132,14 @@ function compactReviewMonitorSummary(
   const watchDueItems = watchDueCount ? compactItems(summary.watch_only_monitor_due_items) : undefined;
   const ordinaryDueItems = dueCount > watchDueCount ? compactItems(summary.non_watch_only_monitor_due_items) : undefined;
   const gapItems = gapCount ? compactItems(summary.monitor_schedule_gap_items) : undefined;
+  const compactPeerWatches = hasPeerWatches && peerWatches
+    ? retain({
+      ...peerWatches,
+      count: peerWatches.count,
+      diagnostic_only: true,
+      pointer: "/agent_todo_summary/stale_peer_watches",
+    }, peerWatches)
+    : undefined;
   return retain({
     ...(dueCount ? {monitor_due_count: dueCount} : {}),
     ...(watchDueCount ? {watch_only_monitor_due_count: watchDueCount} : {}),
@@ -1141,7 +1149,7 @@ function compactReviewMonitorSummary(
     ...(ordinaryDueItems ? {non_watch_only_monitor_due_items: ordinaryDueItems} : {}),
     ...(gapItems ? {monitor_schedule_gap_items: gapItems} : {}),
     ...(hasOverdueTurn && overdueTurn ? {overdue_monitor_turn: overdueTurn} : {}),
-    ...(hasPeerWatches && peerWatches ? {stale_peer_watches: peerWatches} : {}),
+    ...(compactPeerWatches ? {stale_peer_watches: compactPeerWatches} : {}),
   }, summary);
 }
 
