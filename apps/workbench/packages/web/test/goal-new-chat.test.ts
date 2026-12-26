@@ -27,6 +27,9 @@ const { GoalChatCanvas } = await import('../src/components/GoalChatCanvas');
 const h = React.createElement;
 const goal = { goalId: 'g', title: 'Release review', status: 'active', activationState: 'active',
   objective: 'Review the release', registeredAgents: ['claude-code'] } as LoopxGoal;
+// The retry/fallback tests exercise capability and request identity, not the
+// registration gate, so they use a Goal without a roster (older Core behavior).
+const rosterlessGoal = { ...goal, registeredAgents: undefined } as LoopxGoal;
 const agents = ['codex', 'account', 'hidden', 'ordinary'].map(id => ({
   id, label: id.toUpperCase(), icon: 'M0 0', available: true, hidden: id === 'hidden',
 })) as AgentInfo[];
@@ -91,9 +94,43 @@ for (const source of ['classic', 'synthesized', 'agent_override']) {
   });
 }
 
+test('the canvas hides and disables agents outside the Goal roster', async context => {
+  const rosterGoal = { ...goal, registeredAgents: ['claude-code'] } as LoopxGoal;
+  // CODEX maps to goal agent "codex"; ACCOUNT maps to "claude-code".
+  const dialog = h(GoalChatCanvas, {
+    goal: rosterGoal, recent, agents, capabilities, api: { thread: async () => recent }, onCreated() {}, onClose() {},
+  });
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(dialog); });
+  context.after(() => act(async () => renderer.unmount()));
+  const options = renderer.root.findByProps({ className: 'join-agents' }).findAllByType('button');
+  assert.deepEqual(options.map(option => option.findByType('span').children[0]), ['CODEX', 'ACCOUNT']);
+  assert.equal(options[0].props.disabled, true);
+  assert.equal(options[0].findByType('small').children[0], t('loopx.newChat.notRegisteredShort'));
+  assert.equal(options[1].props.disabled, false);
+  assert.equal(options[1].findByType('small').children[0], t('loopx.newChat.registered'));
+  assert.equal(options[1].props['aria-pressed'], true);
+  assert.equal(renderer.root.findByProps({ className: 'send-btn' }).props.disabled, false);
+});
+
+test('an empty Goal roster keeps every agent selectable for older Cores', async context => {
+  const emptyGoal = { ...goal, registeredAgents: [] } as LoopxGoal;
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(h(GoalChatCanvas, {
+      goal: emptyGoal, recent, agents, capabilities, api: { thread: async () => recent }, onCreated() {}, onClose() {},
+    }));
+  });
+  context.after(() => act(async () => renderer.unmount()));
+  const options = renderer.root.findByProps({ className: 'join-agents' }).findAllByType('button');
+  assert.equal(options.length, 2);
+  assert.ok(options.every(option => !option.props.disabled));
+  assert.equal(renderer.root.findAllByType('p').length, 0);
+});
+
 test('the canvas falls back to an offered agent and disables creation when none is eligible', async context => {
   const dialog = (available: AgentInfo[]) => h(GoalChatCanvas, {
-    goal, recent, agents: available, capabilities, api: { thread: async () => recent }, onCreated() {}, onClose() {},
+    goal: rosterlessGoal, recent, agents: available, capabilities, api: { thread: async () => recent }, onCreated() {}, onClose() {},
   });
   let renderer: ReactTestRenderer;
   await act(async () => { renderer = create(dialog([agents[0], agents[2]])); });
@@ -121,7 +158,7 @@ test('new Goal chat stays open on refusal and retries readback without joining t
   } };
   let renderer: ReactTestRenderer;
   await act(async () => { renderer = create(h(GoalChatCanvas, {
-    goal, recent, agents, capabilities, api, onCreated: thread => opened.push(thread.id), onClose: () => opened.push('closed'),
+    goal: rosterlessGoal, recent, agents, capabilities, api, onCreated: thread => opened.push(thread.id), onClose: () => opened.push('closed'),
   })); });
   context.after(() => act(async () => renderer.unmount()));
   const root = renderer!.root;
@@ -135,7 +172,6 @@ test('new Goal chat stays open on refusal and retries readback without joining t
   const options = root.findByProps({ className: 'join-agents' }).findAllByType('button');
   assert.deepEqual(options.map(option => option.findByType('span').children[0]), ['CODEX', 'ACCOUNT']);
   assert.equal(options[1].props['aria-pressed'], true);
-  assert.equal(options[1].findByType('small').children[0], t('loopx.newChat.registered'));
   const submit = () => act(async () => { await root.findByProps({ className: 'send-btn' }).props.onClick(); });
   await submit();
   const key = requests[0]!.clientRequestId;
@@ -195,7 +231,7 @@ for (const recover of [true, false]) {
       throw new Error('lost response');
     });
     const dialog = (available: boolean) => h(GoalChatCanvas, {
-      goal, recent, agents, api: { thread: async () => recent }, onCreated() {}, onClose() {},
+      goal: rosterlessGoal, recent, agents, api: { thread: async () => recent }, onCreated() {}, onClose() {},
       capabilities: capabilities.map(cap => cap.agent === 'account' ? { ...cap, available } : cap),
     });
     let ui!: ReactTestRenderer;
@@ -398,6 +434,7 @@ test('coreBindingNoticeMessage maps typed Core error reasons and rebindGoalConve
   assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'bind_timeout' }), t('loopx.newChat.reason.timeout'));
   assert.equal(coreBindingNoticeMessage({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'bind_failed' }), t('loopx.newChat.unavailable'));
   assert.equal(canRetryCoreBinding({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'recorded' }), false);
+  assert.equal(canRetryCoreBinding({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'agent_not_registered', reason: 'agent_not_registered' }), false);
   assert.equal(canRetryCoreBinding({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'thread_agent_binding_conflict' }), false);
   assert.equal(canRetryCoreBinding({ threadId: 't1', agentId: 'codex', hostSurface: 'workbench', status: 'unavailable', reason: 'goal_not_found' }), true);
 
@@ -561,7 +598,7 @@ test('existing Goal uses host-scoped choices and keeps one retry ID until model,
   const api = new Api('owner', '', 'desk');
   let ui!: ReactTestRenderer;
   await act(async () => { ui = create(h(GoalChatCanvas, {
-    api, token: 'owner', goal, agents: [agent], capabilities, recent, onCreated() {}, onClose() {},
+    api, token: 'owner', goal: rosterlessGoal, agents: [agent], capabilities, recent, onCreated() {}, onClose() {},
     modelsByAgent: { codex: [{ id: 'large', label: 'Large' }] }, onNeedModels() {},
   })); });
   context.after(() => act(async () => ui.unmount()));

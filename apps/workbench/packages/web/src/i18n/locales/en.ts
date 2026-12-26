@@ -4337,6 +4337,8 @@ export const en: Messages = {
   'loopx.newChat.workspaceLabel': 'Workspace',
   'loopx.newChat.agentLabel': 'Agent',
   'loopx.newChat.registered': 'Registered',
+  'loopx.newChat.notRegisteredShort': 'Not registered',
+  'loopx.newChat.noRegisteredAgent': 'None of these agents is registered for this Goal yet. Register one in the Goal details first.',
   'loopx.newChat.promptLabel': 'First message (optional)',
   'loopx.newChat.promptPlaceholder': 'Leave blank to open an empty conversation under this Goal',
   'loopx.newChat.submit': 'Create chat',

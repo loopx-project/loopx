@@ -4333,6 +4333,8 @@ export const ja: Messages = {
   'loopx.newChat.workspaceLabel': 'ワークスペース',
   'loopx.newChat.agentLabel': 'エージェント',
   'loopx.newChat.registered': '登録済み',
+  'loopx.newChat.notRegisteredShort': '未登録',
+  'loopx.newChat.noRegisteredAgent': 'この Goal に登録されている Agent がありません。先に Goal 詳細で登録してください。',
   'loopx.newChat.promptLabel': '最初のメッセージ（任意）',
   'loopx.newChat.promptPlaceholder': '空欄のままにすると、この Goal 配下に空のチャットを開きます',
   'loopx.newChat.submit': 'チャットを作成',
