@@ -234,8 +234,7 @@ _PROGRESS_RESULT_CLASS_CHOICES = " | ".join(
 )
 
 HOST_RESULT_VISION_DELTA_GUIDANCE = (
-    "Unchanged path without Vision update: vision_unchanged_reason, empty agent_vision_json. "
-    "Otherwise include a supported nonempty field such as vision_patch.last_patch_summary "
+    "In agent_vision_json include a supported nonempty field such as vision_patch.last_patch_summary "
     "and sibling path_delta with outcome, "
     "nonempty prior_assumption and observed_reality, and at least one nonempty item "
     "in retained, changed or stopped. When path_delta_mode is unchanged, "
@@ -265,7 +264,8 @@ MATERIAL_PATH_DELTA_MODE_RULE = (
 
 UNCHANGED_PATH_DELTA_MODE_RULE = (
     "Same-path continuation/retry/replan/successor: path_delta_mode=unchanged. "
-    "Reuse checkpoint or supply fresh agent_vision_json with empty vision_unchanged_reason."
+    "Reuse checkpoint with vision_unchanged_reason and empty agent_vision_json, "
+    "or supply fresh agent_vision_json with empty vision_unchanged_reason."
 )
 
 AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
@@ -286,7 +286,7 @@ AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
 PROGRESS_OBSERVATION_RULE = (
     f"Encode {PROGRESS_OBSERVATION_SCHEMA_VERSION} in progress_observation_json for "
     "delivery_outcome=outcome_gap or a required replan_action_packet semantic delta. "
-    "Else leave empty. Gaps need result_class=blocked, work_item_id matching the Todo or "
+    "Gaps need result_class=blocked, work_item_id matching the Todo or "
     "replan obligation, blocker_id and 1-12 independently checked evidence_ids. No completion. "
     f"Other deltas use result_class ({_PROGRESS_RESULT_CLASS_CHOICES}) and observed "
     "surface_id/hypothesis_id/probe_kind or blocker_id/coverage_scope_id. "
@@ -300,12 +300,15 @@ EXECUTION_PROFILE_EVIDENCE_RULE = (
     "Use null for missing legacy evidence without execution_profile, both null for stops."
 )
 
+STRUCTURED_RESULT_RULE = (
+    "When finished, return only one JSON object with result_kind and the applicable public-safe fields. "
+    "No Markdown fence. Omit unused optional fields."
+)
+
 STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
-    " Because execution_profile is present, every material result must "
-    "also return work_evidence as an array of 1-8 short public-safe strings "
-    "(<=240 characters each, <=1200 characters total); validation_evidence "
-    "is optional. Omit both fields for wait, user_action_required and "
-    "iteration_failed."
+    "- work_evidence: material work requires 1-8 public-safe strings (<=240 characters each, "
+    "<=1200 total). validation_evidence is optional. Omit both for wait, user_action_required "
+    "and iteration_failed."
 )
 
 
@@ -324,7 +327,8 @@ def build_codex_material_result_instructions(
         f"Schema result only. {SELECTED_TODO_RESULT_RULE} "
         "Adapter validates and durably closes completed Todos before writeback. "
         "Fill all material fields with public-safe evidence for validated_progress, "
-        "validated_completion, repair_required and replan_required.",
+        "validated_completion, repair_required and replan_required. "
+        "Leave progress_observation_json empty unless required.",
         EXECUTION_PROFILE_EVIDENCE_RULE,
         PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         MATERIAL_PATH_DELTA_MODE_RULE,
@@ -346,32 +350,24 @@ def build_structured_result_schema_rules(
     *, allow_completion: bool, has_execution_profile: bool, include_replan_rules: bool = True,
 ) -> str:
     """Assemble structured-host JSON output-schema rules from shared canonical rules."""
-    replan_field = (
-        f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
-        if include_replan_rules
-        else "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
-    )
     return (
-        "When finished, return only one JSON object (no Markdown fence) with "
-        "these public-safe fields:\n"
-        "- result_kind: one of validated_progress | "
+        f"{STRUCTURED_RESULT_RULE}\n"
+        "- result_kind: choose one. Material: validated_progress | "
         + ("validated_completion | " if allow_completion else "")
-        + "repair_required | "
-        "replan_required | user_action_required | wait | iteration_failed\n"
+        + "repair_required | replan_required. Stop: wait | user_action_required | iteration_failed\n"
         + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE + "\n" if has_execution_profile else "")
         + "- summary: what changed or why stopped (<=400 chars, optional for wait)\n"
         "- next_action: concrete next step (<=1200 chars). For wait, give the reason and resume condition here once.\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
-        "- vision_unchanged_reason: why a material result's goal path is unchanged "
-        "(<=240 chars)\n"
-        f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
-        + replan_field
+        "- vision_unchanged_reason: for material work on the same path without a Vision update, "
+        "explain why (<=240 chars) and omit path_delta_mode and agent_vision_json.\n"
         + (SELECTED_TODO_RESULT_RULE + "\n" if allow_completion else "")
-        + "For material result kinds (validated_progress, repair_required, and "
-        + ("validated_completion, " if allow_completion else "")
-        + "replan_required), describe the path outcome. "
-        f"{MATERIAL_PATH_DELTA_MODE_RULE} {UNCHANGED_PATH_DELTA_MODE_RULE} "
+        + f"{PROGRESS_OBSERVATION_RULE} Otherwise omit progress_observation_json.\n"
+        + (AUTONOMOUS_REPLAN_SUCCESSOR_RULE + "\n" if include_replan_rules else "")
+        + "For a fresh Vision on the same path use path_delta_mode=unchanged with agent_vision_json "
+        "and omit vision_unchanged_reason. "
+        f"{MATERIAL_PATH_DELTA_MODE_RULE} "
         f"{HOST_RESULT_VISION_DELTA_GUIDANCE} These fields "
         "describe the result only; they grant no authority. For stop results "
         "(wait, user_action_required, iteration_failed), omit both "

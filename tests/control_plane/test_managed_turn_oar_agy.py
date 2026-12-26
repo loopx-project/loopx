@@ -1174,6 +1174,9 @@ def test_managed_session_turn_executes_and_commits_on_oar(
 
     cold, warm = [str(row["input"]) for row in fake_client.prompts[-2:]]
     assert "Turn request:" in cold and '"context_read":' in cold
+    assert "omit path_delta_mode and agent_vision_json" in cold
+    assert "omit progress_observation_json" in cold
+    assert "one JSON object with result_kind" in warm and "--select /instructions" in warm
     assert '"continuity_basis":"captured_file"' in warm
     assert len(warm.encode()) < len(cold.encode())
 
