@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
-import { appendFile, copyFile, mkdtemp, open, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { linkSync } from "node:fs";
+import { appendFile, copyFile, lstat, mkdir, mkdtemp, open, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 
+import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   DEFAULT_MAX_RETAINED_BYTES,
   DEFAULT_MAX_RETAINED_LOGS,
   isDeeplyFrozenReceiptLogRecords,
   readReceiptLogSnapshot as read,
   readReceiptLogSnapshotWithStat as readWithStat,
+  statReceiptLog,
 } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -540,5 +543,134 @@ test("warm streaming bounds tail reads strictly to fdStat.size under concurrent 
     } finally {
       readHook.mock.restore();
     }
+  });
+});
+
+function linkOrSkip(t: TestContext, existing: string, path: string): void {
+  try {
+    linkSync(existing, path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EXDEV" || code === "ENOSYS") {
+      t.skip(`hard links are unavailable on this platform (${code})`);
+    }
+    throw error;
+  }
+}
+
+async function symlinkOrSkip(t: TestContext, target: string, path: string): Promise<void> {
+  try {
+    await symlink(target, path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS") {
+      t.skip(`symbolic links are unavailable on this platform (${code})`);
+    }
+    throw error;
+  }
+}
+
+function assertUnsafeReceiptLog(error: unknown, reason: RegExp): void {
+  assert.ok(error instanceof EffectRuntimeRequestError);
+  assert.equal(error.code, "receipt_log_path_unsafe");
+  assert.match(error.message, reason);
+}
+
+test("receipt log reads and stat fail closed on live symlink, dangling symlink, hard link, and directory", async (t) => {
+  await fixture(async (path) => {
+    const root = join(path, "..");
+    const victim = join(root, "outside.jsonl");
+    const victimRow = '{"schema_version":"v0","turn":"foreign"}\n';
+    await writeFile(victim, victimRow, "utf8");
+
+    // Live symlink must fail closed on read, readWithStat, and statReceiptLog.
+    await symlinkOrSkip(t, victim, path);
+    for (const op of [
+      () => read(path, "v0"),
+      () => readWithStat(path, "v0"),
+      () => statReceiptLog(path),
+    ]) {
+      await assert.rejects(op, (error: unknown) => {
+        assertUnsafeReceiptLog(error, /symbolic link/);
+        return true;
+      });
+    }
+    assert.equal(await readFile(victim, "utf8"), victimRow);
+    await rm(path);
+
+    // Dangling symlink must fail closed rather than appearing missing.
+    await symlinkOrSkip(t, join(root, "missing.jsonl"), path);
+    for (const op of [
+      () => read(path, "v0"),
+      () => readWithStat(path, "v0"),
+      () => statReceiptLog(path),
+    ]) {
+      await assert.rejects(op, (error: unknown) => {
+        assertUnsafeReceiptLog(error, /symbolic link/);
+        return true;
+      });
+    }
+    await rm(path);
+
+    // Hard link must fail closed without reading the shared external inode.
+    linkOrSkip(t, victim, path);
+    for (const op of [
+      () => read(path, "v0"),
+      () => readWithStat(path, "v0"),
+      () => statReceiptLog(path),
+    ]) {
+      await assert.rejects(op, (error: unknown) => {
+        assertUnsafeReceiptLog(error, /hard link/);
+        return true;
+      });
+    }
+    assert.equal((await lstat(path)).nlink, 2);
+    await rm(path);
+
+    // Directory preserves EISDIR semantics.
+    await mkdir(path);
+    for (const op of [
+      () => read(path, "v0"),
+      () => readWithStat(path, "v0"),
+      () => statReceiptLog(path),
+    ]) {
+      await assert.rejects(op, { code: "EISDIR" });
+    }
+  });
+});
+
+test("replacing a warm cached receipt log with a symlink or hard link evicts cache and fails closed", async (t) => {
+  await fixture(async (path) => {
+    const root = join(path, "..");
+    const opts = { warmStreamThresholdBytes: 16 };
+    await writeFile(path, '{"turn":"original"}\n{"turn":"second"}\n', "utf8");
+    const warm = await read(path, undefined, [], opts);
+    assert.deepEqual(warm!.records.map((r) => r.turn), ["original", "second"]);
+
+    const foreign = join(root, "foreign.jsonl");
+    await writeFile(foreign, '{"turn":"forged"}\n', "utf8");
+    await rm(path);
+    await symlinkOrSkip(t, foreign, path);
+
+    await assert.rejects(
+      () => read(path, undefined, [], opts),
+      (error: unknown) => {
+        assertUnsafeReceiptLog(error, /symbolic link/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => readWithStat(path, undefined, [], opts),
+      (error: unknown) => {
+        assertUnsafeReceiptLog(error, /symbolic link/);
+        return true;
+      },
+    );
+
+    // Replacing with a fresh exclusive regular file reads fresh data cleanly.
+    await rm(path);
+    await writeFile(path, '{"turn":"fresh"}\n', "utf8");
+    const recovered = await read(path, undefined, [], opts);
+    assert.deepEqual(recovered!.records, [{ turn: "fresh" }]);
   });
 });
