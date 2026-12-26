@@ -213,12 +213,12 @@ export function useOriginalQueue({
       const confirmed = await reorderOriginalQueuedTurns(selected, token, nextTurnIds, signal);
       if (signal.aborted) return false;
       setRows((previous) => applyQueueOrder(previous, (row) => row.turnId, confirmed));
-      refresh();
+      reload();
       return true;
     } catch (cause) {
       if (!signal.aborted) {
-        setError(cause instanceof Error && cause.message.trim() ? cause.message : t('loopx.original.queueActionFailed'));
-        refresh();
+        setError(formatQueueMutationError(cause));
+        reload();
       }
       return false;
     } finally {

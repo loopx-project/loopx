@@ -41,6 +41,7 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   steering?: boolean;
   queueInputGate?: Promise<Response>;
   queueInputHandler?: (url: string, body: Record<string, unknown>) => Response;
+  queueReorderHandler?: (url: string, body: Record<string, unknown>) => Response;
   directMessageId?: string;
   queuedText?: string;
   readInputGate?: Promise<Response>;
@@ -98,6 +99,7 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       posts.push({ url, body });
       if (url.endsWith('/queue/reorder')) {
+        if (options.queueReorderHandler) return options.queueReorderHandler(url, body);
         const order = Array.isArray(body.turn_ids) ? body.turn_ids.map(String) : [];
         const byId = new Map(queue.map(row => [String(row.turn_id), row]));
         queue = [
@@ -697,6 +699,31 @@ test('queued tray renders drag handles for multiple items and reorders via keybo
 test('single queued item hides the drag handle to stay quiet', async ctx => {
   const env = await mountConversation(ctx, { queue: [queueRow('q-1', 'Sole queued task', 0)] });
   assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+});
+
+test('failed queue reorder displays localized error without clearing it or leaking snake_case error_code', async ctx => {
+  const env = await mountConversation(ctx, {
+    queue: [
+      queueRow('q-1', 'First waiting task', 0),
+      queueRow('q-2', 'Second waiting task', 0),
+    ],
+    queueReorderHandler: () => Response.json(
+      { ok: false, error: 'queue_steering_in_progress', error_code: 'queue_steering_in_progress' },
+      { status: 409 },
+    ),
+  });
+  await env.expandQueue();
+  const grips = env.ui.root.findAllByProps({ className: 'queue-grip' });
+  await env.act(async () => {
+    grips[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+    await env.flush();
+    await env.flush();
+  });
+  assert.equal(env.posts.length, 1);
+  assert.equal(env.posts[0]!.url, `${queuePath}/reorder`);
+  const alert = env.ui.root.findByProps({ role: 'alert' });
+  assert.equal(textOf(alert), t('loopx.original.queueErrorSteeringInProgress'));
+  assert.doesNotMatch(textOf(alert), /queue_steering_in_progress/);
 });
 
 test('queue mutation errors show localized copy without exposing snake_case codes, and cancel/Esc clears them', async ctx => {

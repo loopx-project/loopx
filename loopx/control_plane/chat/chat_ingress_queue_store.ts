@@ -644,10 +644,7 @@ export async function reorderQueuedTurns(params: JsonObject): Promise<JsonObject
       });
       const plan = planQueuedChatReorder({
         session: sessionProjection(session),
-        turns: rows.map((turn) => ({
-          ...queuedTurnBase(turn),
-          has_acceptance: Object.hasOwn(turn, "_acceptance"),
-        })),
+        turns: rows.map((turn) => queuedTurnBase(turn)),
         request: { turn_ids: validatedIds },
       });
       if (plan.action === "reject") {
