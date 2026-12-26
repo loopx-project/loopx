@@ -87,9 +87,16 @@ def quota_cooldown_due_ms(turn: Mapping[str, Any], *, quota_attempt: int = 1) ->
 
 
 def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
+    host_failure = execution.get("host_failure")
     return (
         execution.get("result_kind") in ("validation_failed", "writeback_failed")
-        or (execution.get("result_kind") == "host_failure" and _is_quota_exhausted_native(execution))
+        or (
+            execution.get("result_kind") == "host_failure"
+            and (
+                _is_quota_exhausted_native(execution)
+                or (isinstance(host_failure, Mapping) and host_failure.get("retryable") is True)
+            )
+        )
     )
 
 

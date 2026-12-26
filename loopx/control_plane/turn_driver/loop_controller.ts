@@ -681,10 +681,10 @@ function unspentFirstFailure(result: JsonObject, observed: JsonObject): boolean 
     && object(result.scheduler).completed !== true;
 }
 
-function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
+function provenReplanUnspentHostFailure(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
   const recovery = object(observed.recovery), binding = unspentBinding(result, observed);
   const host = object(result.host).kind;
-  return isQuotaExhaustedHostFailure(result) && unspentFirstFailure(result, observed) && result.agent_selection == null
+  return unspentFirstFailure(result, observed) && result.agent_selection == null
     && observed.automatic === true && object(observed.route).kind === "replan_required"
     && object(observed.route).selected_todo == null
     && binding?.binding_kind === "autonomous_replan" && binding.replan_obligation_id === obligation
@@ -695,6 +695,30 @@ function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, o
     && recovery.schema_version === "loopx_turn_recovery_decision_v0"
     && recovery.retry_failed === true && recovery.can_continue === true && recovery.action === "continue"
     && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
+}
+
+function replanHostFailureBackoff(
+  result: JsonObject, observed: JsonObject, obligation: unknown, waitCount: unknown,
+): number | null {
+  if (result.result_kind !== "host_failure" || !provenReplanUnspentHostFailure(result, observed, obligation)) {
+    return null;
+  }
+  const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
+  if (isQuotaExhaustedHostFailure(result)) return quotaCooldownSeconds(result, attempt);
+  let normalized: JsonObject;
+  try {
+    normalized = normalizeHostFailure(result.host_failure);
+  } catch {
+    return null;
+  }
+  if (!normalized || normalized.retryable !== true) return null;
+  const retry = object(normalized.retry);
+  const maxAttempts = retry.max_attempts, backoff = retry.backoff_seconds;
+  if (typeof maxAttempts !== "number" || !Number.isSafeInteger(maxAttempts) || maxAttempts < 2
+      || typeof backoff !== "number" || !Number.isSafeInteger(backoff) || backoff < 0) {
+    return null;
+  }
+  return attempt < maxAttempts ? backoff : null;
 }
 
 function provenReplanRejection(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
@@ -1030,12 +1054,12 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       return replanFollowup(decision, waitCount, null);
     return {};
   }
-  const quotaExhaustedReplan = fresh.route === "replan_required"
+  const hostFailureReplan = fresh.route === "replan_required"
     && result.result_kind === "host_failure"
-    && (result.error_code === "quota_exhausted" || object(result.host_failure).kind === "quota_exhausted");
+    && (isQuotaExhaustedHostFailure(result) || object(result.host_failure).retryable === true);
   const rejected = (fresh.route === "replan_required"
     && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"))
-    || quotaExhaustedReplan;
+    || hostFailureReplan;
   const failedChoice = fresh.route !== "replan_required"
     && result.status === "failed"
     && result.ok === false
@@ -1062,9 +1086,9 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || requestedObligation !== obligation) return {};
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
-    if (quotaExhaustedReplan && provenReplanQuotaExhaustion(result, observed, obligation)) {
-      const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
-      return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
+    if (hostFailureReplan) {
+      const backoff = replanHostFailureBackoff(result, observed, obligation, waitCount);
+      return backoff !== null ? replanFollowup(decision, waitCount, null, backoff) : {};
     }
     if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {
