@@ -15,13 +15,7 @@ CHAT_TURN_ACCEPTANCE_REQUEST_SCHEMA = "loopx_chat_turn_acceptance_request_v0"
 CHAT_TURN_ACCEPTANCE_RESULT_SCHEMA = "loopx_chat_turn_acceptance_result_v0"
 CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA = "loopx_chat_turn_acceptance_v0"
 TERMINAL_TURN_STATUSES = {"completed", "interrupted", "timed_out", "failed"}
-_STEERING_RECEIPT_FIELDS = (
-    "status",
-    "mode",
-    "expected_turn_id",
-    "active_turn_id",
-    "error_code",
-)
+_STEERING_RECEIPT_FIELDS = ("status", "mode", "expected_turn_id", "active_turn_id", "error_code")
 _DISPATCH_NOT_REQUIRED_REASONS = {"already_started", "completion_in_progress", "terminal"}
 
 
@@ -49,20 +43,12 @@ def _json_digest(value: object) -> str:
     payload: object = value
     if isinstance(value, Mapping) and not isinstance(value, dict):
         payload = {str(key): item for key, item in value.items()}
-    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        if not isinstance(value, list) or any(
-            isinstance(item, Mapping) and not isinstance(item, dict) for item in value
-        ):
-            payload = [
-                {str(k): v for k, v in item.items()}
-                if isinstance(item, Mapping) and not isinstance(item, dict)
-                else item
-                for item in value
-            ]
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and (
+        not isinstance(value, list) or any(isinstance(i, Mapping) and not isinstance(i, dict) for i in value)
+    ):
+        payload = [{str(k): v for k, v in i.items()} if isinstance(i, Mapping) and not isinstance(i, dict) else i for i in value]
     try:
-        encoded = json.dumps(
-            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True
-        )
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
     except (TypeError, ValueError):
         return "invalid"
     return _sha256(encoded)
@@ -87,62 +73,39 @@ def _turn_status_projection(turn: Mapping[str, object] | None) -> dict[str, obje
 
 
 def _is_owner_instruction(turn: Mapping[str, object]) -> bool:
-    request = turn.get("loopx_request")
-    return (
-        isinstance(request, Mapping)
-        and request.get("operation") == "native_turn"
-        and request.get("work_kind") == "owner_instruction"
-    )
+    req = turn.get("loopx_request")
+    return isinstance(req, Mapping) and req.get("operation") == "native_turn" and req.get("work_kind") == "owner_instruction"
 
 
 def _queued_turn_base(turn: Mapping[str, object]) -> dict[str, object]:
     return {
-        "turn_id": turn["turn_id"],
-        "status": turn["status"],
-        "origin": turn.get("origin"),
-        "loopx_execution": turn.get("loopx_execution", False),
-        "is_owner_instruction": _is_owner_instruction(turn),
-        "has_acceptance": "_acceptance" in turn,
-        "has_collaboration_request": turn.get("collaboration_request") is not None,
+        "turn_id": turn["turn_id"], "status": turn["status"], "origin": turn.get("origin"),
+        "loopx_execution": turn.get("loopx_execution", False), "is_owner_instruction": _is_owner_instruction(turn),
+        "has_acceptance": "_acceptance" in turn, "has_collaboration_request": turn.get("collaboration_request") is not None,
         "has_external_agent_target": turn.get("external_agent_target") is not None,
-        "reservation": turn.get("_queue_steering"),
-        "mutation": turn.get("_queue_mutation"),
+        "reservation": turn.get("_queue_steering"), "mutation": turn.get("_queue_mutation"),
     }
 
 
 def _single_match(
-    rows: Sequence[Mapping[str, object]],
-    predicate: Callable[[Mapping[str, object]], bool],
+    rows: Sequence[Mapping[str, object]], predicate: Callable[[Mapping[str, object]], bool],
 ) -> tuple[int, Mapping[str, object] | None]:
-    count = 0
-    first: Mapping[str, object] | None = None
-    for row in rows:
-        if predicate(row):
-            count += 1
-            if count == 1:
-                first = row
-    return count, first
+    matches = [row for row in rows if predicate(row)]
+    return len(matches), (matches[0] if matches else None)
 
 
 def _attachment_digest(attachments: object, uploads: object) -> str:
-    # The TS owner compares the same fact for the request, prepared Turn and
-    # transcript. Preserve the historical digest for all file-free receipts.
-    if not uploads:
-        return _json_digest(attachments or None)
-    return _json_digest({"attachments": attachments or None, "uploads": uploads})
+    # Preserve the historical digest for all file-free receipts.
+    return _json_digest(attachments or None) if not uploads else _json_digest({"attachments": attachments or None, "uploads": uploads})
 
 
 def _acceptance_facts(turn: Mapping[str, object]) -> dict[str, object] | None:
     acceptance = turn.get("_acceptance")
-    if acceptance is None:
-        return None
     if not isinstance(acceptance, Mapping):
-        return {"schema_version": None}
+        return None if acceptance is None else {"schema_version": None}
     return {
-        "schema_version": acceptance.get("schema_version"),
-        "phase": acceptance.get("phase"),
-        "request_sha256": acceptance.get("request_sha256"),
-        "message_id": acceptance.get("message_id"),
+        "schema_version": acceptance.get("schema_version"), "phase": acceptance.get("phase"),
+        "request_sha256": acceptance.get("request_sha256"), "message_id": acceptance.get("message_id"),
         "display_message_sha256": _text_digest(acceptance.get("display_message")),
         "attachments_sha256": _attachment_digest(acceptance.get("attachments"), turn.get("uploads")),
     }
@@ -152,14 +115,10 @@ def _turn_facts(turn: Mapping[str, object] | None) -> dict[str, object] | None:
     if turn is None:
         return None
     return {
-        "turn_id": turn.get("turn_id"),
-        "client_turn_id": turn.get("client_turn_id"),
-        "status": turn.get("status"),
-        "execution_message_sha256": _text_digest(turn.get("message")),
-        "origin": turn.get("origin"),
-        "loopx_execution": turn.get("loopx_execution", False),
-        "loopx_request_sha256": _json_digest(turn.get("loopx_request")),
-        "acceptance": _acceptance_facts(turn),
+        "turn_id": turn.get("turn_id"), "client_turn_id": turn.get("client_turn_id"),
+        "status": turn.get("status"), "execution_message_sha256": _text_digest(turn.get("message")),
+        "origin": turn.get("origin"), "loopx_execution": turn.get("loopx_execution", False),
+        "loopx_request_sha256": _json_digest(turn.get("loopx_request")), "acceptance": _acceptance_facts(turn),
     }
 
 
@@ -170,11 +129,8 @@ def _transcript_facts(messages: Sequence[Mapping[str, object]], turn_id: str | N
     if count != 1 or msg is None:
         return {"count": count}
     return {
-        "count": 1,
-        "message_id": msg.get("message_id"),
-        "display_message_sha256": _text_digest(msg.get("text")),
-        "attachments_sha256": _attachment_digest(msg.get("attachments"), msg.get("uploads")),
-        "origin": msg.get("origin"),
+        "count": 1, "message_id": msg.get("message_id"), "display_message_sha256": _text_digest(msg.get("text")),
+        "attachments_sha256": _attachment_digest(msg.get("attachments"), msg.get("uploads")), "origin": msg.get("origin"),
     }
 
 
@@ -222,14 +178,12 @@ class AcceptedManagedTurn:
 
 class QueuedChatMutationEvent(TypedDict):
     """Event emitted by TypeScript queue mutation planning."""
-
     kind: str
     payload: dict[str, object]
 
 
 class QueuedChatMutationPlan(TypedDict, total=False):
     """Typed plan returned by `chat.queue.mutate` for storage application."""
-
     action: str
     error_code: str
     receipt: dict[str, object]
@@ -286,16 +240,12 @@ def decode_input_mutation_allowed_ids(raw_allowed: object, turn_ids: Collection[
 
 def select_queued_chat_turns(
     turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
-    include_reserved: bool = False, capacity_at: str | None = None,
-    session_status: str | None = None,
+    include_reserved: bool = False, capacity_at: str | None = None, session_status: str | None = None,
 ) -> tuple[list[str], set[str]]:
     """Project storage observations to the typed queue/Turn owner."""
     raw_result: object = effect_runtime_result("chat.queue.select", {
-        "active_turn_id": active_turn_id,
-        "include_reserved": include_reserved,
-        "capacity_at": capacity_at,
-        "session_status": session_status,
-        "turns": [{**_queued_turn_base(t), "expires_at": t.get("expires_at")} for t in turns],
+        "active_turn_id": active_turn_id, "include_reserved": include_reserved, "capacity_at": capacity_at,
+        "session_status": session_status, "turns": [{**_queued_turn_base(t), "expires_at": t.get("expires_at")} for t in turns],
     })
     if not isinstance(raw_result, Mapping):
         raise ValueError("chat queue selection result has invalid turn_ids")
@@ -305,15 +255,12 @@ def select_queued_chat_turns(
 
 def queued_chat_turn_ids(
     turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
-    include_reserved: bool = False, capacity_at: str | None = None,
-    session_status: str | None = None,
+    include_reserved: bool = False, capacity_at: str | None = None, session_status: str | None = None,
 ) -> list[str]:
     """Return ordered selectable queued turn IDs from the typed queue/Turn owner."""
-    turn_ids, _ = select_queued_chat_turns(
-        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at,
-        session_status=session_status,
-    )
-    return turn_ids
+    return select_queued_chat_turns(
+        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at, session_status=session_status,
+    )[0]
 
 
 def plan_native_mention_ingress(**facts: object) -> dict[str, object]:
@@ -343,9 +290,7 @@ def plan_queued_chat_steering(
     if turn.get("loopx_execution") is True and _is_owner_instruction(turn):
         session_payload.update({k: session[k] for k in _MANAGED_STEER_SESSION_FIELDS if k in session})
         turn_payload.update({k: turn[k] for k in _MANAGED_STEER_TURN_FIELDS if k in turn})
-    turn_payload["attachment_count"] = sum(
-        _steering_attachment_count(turn.get(field)) for field in ("attachments", "uploads")
-    )
+    turn_payload["attachment_count"] = sum(_steering_attachment_count(turn.get(f)) for f in ("attachments", "uploads"))
     turn_payload["validated_web_images"] = len(image_fingerprints or [])
     raw_result: object = effect_runtime_result("chat.queue.steer", {
         "phase": phase,
@@ -382,18 +327,19 @@ def plan_queued_chat_mutation(
         label="chat queued mutation",
     )
     plan: QueuedChatMutationPlan = {}
-    if isinstance(action := decoded.get("action"), str):
+    action, error_code = decoded.get("action"), decoded.get("error_code")
+    if isinstance(action, str):
         plan["action"] = action
-    if isinstance(error_code := decoded.get("error_code"), str):
+    if isinstance(error_code, str):
         plan["error_code"] = error_code
     if decoded.get("receipt") is not None:
-        plan["receipt"] = _as_object_dict(decoded.get("receipt"), label="chat queued mutation receipt")
+        plan["receipt"] = _as_object_dict(decoded["receipt"], label="chat queued mutation receipt")
     if decoded.get("message_patch") is not None:
-        plan["message_patch"] = _as_object_dict(decoded.get("message_patch"), label="chat queued mutation message_patch")
+        plan["message_patch"] = _as_object_dict(decoded["message_patch"], label="chat queued mutation message_patch")
     if decoded.get("turn_patch") is not None:
-        plan["turn_patch"] = _as_object_dict(decoded.get("turn_patch"), label="chat queued mutation turn_patch")
+        plan["turn_patch"] = _as_object_dict(decoded["turn_patch"], label="chat queued mutation turn_patch")
     if decoded.get("event") is not None:
-        plan["event"] = _decode_mutation_event(decoded.get("event"))
+        plan["event"] = _decode_mutation_event(decoded["event"])
     return plan
 
 
@@ -412,18 +358,21 @@ def managed_turn_recovery_allowed(
     )
 
 
+_SIMPLE_REJECTIONS: dict[str, tuple[type[Exception], str]] = {
+    "session_not_found": (KeyError, "chat session was not found"),
+    "session_closed": (KeyError, "chat session was not found"),
+    "request_conflict": (ManagedTurnReplayConflictError, "client_turn_id already belongs to a different request"),
+    "original_request_unavailable": (ValueError, "client_turn_id original request is unavailable"),
+    "durable_state_conflict": (ManagedTurnReplayConflictError, "chat turn acceptance state is inconsistent"),
+}
+
+
 def _raise_rejection(result: Mapping[str, object]) -> None:
     code = result.get("code")
-    if code in {"session_not_found", "session_closed"}:
-        raise KeyError("chat session was not found")
-    if code == "request_conflict":
-        raise ManagedTurnReplayConflictError("client_turn_id already belongs to a different request")
     if code == "active_turn_conflict":
         raise RuntimeError(str(result.get("active_turn_id") or "chat session already has an active turn"))
-    if code == "original_request_unavailable":
-        raise ValueError("client_turn_id original request is unavailable")
-    if code == "durable_state_conflict":
-        raise ManagedTurnReplayConflictError("chat turn acceptance state is inconsistent")
+    if isinstance(code, str) and (spec := _SIMPLE_REJECTIONS.get(code)) is not None:
+        raise spec[0](spec[1])
     raise ValueError("chat turn acceptance returned an unsupported rejection")
 
 
@@ -450,16 +399,12 @@ def _decode_plan(value: object) -> ManagedTurnAcceptancePlan:
     ):
         raise ValueError("chat turn acceptance dispatch reason is unsupported")
     return ManagedTurnAcceptancePlan(
-        disposition=disposition,
-        turn_id=_required_string(value, "turn_id"),
-        message_id=_required_string(value, "message_id"),
-        request_sha256=_required_string(value, "request_sha256"),
+        disposition=disposition, turn_id=_required_string(value, "turn_id"),
+        message_id=_required_string(value, "message_id"), request_sha256=_required_string(value, "request_sha256"),
         created=_required_bool(value, "created"),
         writes=ManagedTurnAcceptanceWrites(
-            prepare_turn=_required_bool(writes, "prepare_turn"),
-            activate_session=_required_bool(writes, "activate_session"),
-            append_message=_required_bool(writes, "append_message"),
-            append_queued_event=_required_bool(writes, "append_queued_event"),
+            prepare_turn=_required_bool(writes, "prepare_turn"), activate_session=_required_bool(writes, "activate_session"),
+            append_message=_required_bool(writes, "append_message"), append_queued_event=_required_bool(writes, "append_queued_event"),
             settle_turn=_required_bool(writes, "settle_turn"),
         ),
         dispatch_required=dispatch_kind == "required",
