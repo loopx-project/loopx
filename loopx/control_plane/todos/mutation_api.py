@@ -93,6 +93,8 @@ def add_goal_todo(
     shadow_runtime_root = effective_runtime_root(registry_path, runtime_root_arg)
     if role not in TODO_SECTION_HEADINGS:
         raise ValueError("todo role must be one of: user, agent")
+    if role != "agent" and required_decision_scopes is not None:
+        raise ValueError("required_decision_scopes is only valid for agent todos")
     replan_obligation_id = require_replan_successor_scope(
         role=role,
         task_class=task_class,
@@ -296,6 +298,7 @@ def update_goal_todo(
     append_explore_result_node_refs: list[str] | None = None,
     decision_scope: Any = None,
     required_decision_scopes: Any = None,
+    supervise_recommendation: Any = None,
     claimed_by: str | None = None,
     bound_agent: str | None = None,
     goal_bound: bool = False,
@@ -447,6 +450,7 @@ def update_goal_todo(
         append_explore_result_node_refs=append_explore_result_node_refs,
         decision_scope=decision_scope,
         required_decision_scopes=required_decision_scopes,
+        supervise_recommendation=supervise_recommendation,
         claimed_by=claimed_by, bound_agent=bound_agent, goal_bound=goal_bound,
         blocks_agent=blocks_agent, clear_blocks_agent=clear_blocks_agent,
         excluded_agents=excluded_agents,

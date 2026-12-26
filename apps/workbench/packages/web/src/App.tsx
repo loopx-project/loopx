@@ -152,6 +152,7 @@ import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { RenameGoalDialog } from './components/RenameGoalDialog';
 import { GoalDetails } from './components/GoalDetails';
+import { GoalTodoDock } from './components/GoalTodoDock';
 import { GoalsPage } from './components/GoalsPage';
 import {
   directoryNeedsYouIds,
@@ -4387,6 +4388,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     () => (selectedMainGoalId ? loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId) : undefined),
     [loopxStatus, selectedMainGoalId],
   );
+  const selectedBoundGoalId = selected && !onPage && !selected.loopxInfo?.missing
+    ? (goalOf(selected)?.goalId ?? selected.loopxInfo?.goalId ?? null)
+    : null;
+  const selectedBoundGoalUserTodoCount = selectedBoundGoalId
+    ? (loopxStatus?.attention.find((a) => a.goalId === selectedBoundGoalId)?.userTodos.open ?? 0)
+    : 0;
   const showRightRail = Boolean(!compact && overviewDock && !onPage && hostUp && !showcase && selected && !isOptimisticThreadId(selected.id));
   // Where the thread runs, beside its title; a page or a team task names itself instead.
   const placeShown = Boolean(selected && !viewTitle && !(host && !hostUp) && !selected.coordination?.team && !atMember);
@@ -4955,22 +4962,26 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 </button>
               );
             };
-            const selectedBoundGoalId = selected && !onPage && !selected.loopxInfo?.missing
-              ? (goalOf(selected)?.goalId ?? selected.loopxInfo?.goalId ?? null)
-              : null;
             return (
             <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
               <div className="managed-thread-header-tools" ref={setThreadManagedTools} />
               {selectedBoundGoalId && goalReaderAvailable && (
                 <button
                   type="button"
-                  className="ghost goals-action-btn topbar-goal-detail-btn"
+                  className={`ghost goals-action-btn topbar-goal-detail-btn${selectedBoundGoalUserTodoCount > 0 ? ' attention' : ''}`}
                   data-testid="thread-open-goal-detail"
-                  title={t('loopx.goalsPage.openDetail')}
+                  title={selectedBoundGoalUserTodoCount > 0
+                    ? `${t('loopx.goalsPage.openDetail')} · ${t('loopx.todoDock.summary', selectedBoundGoalUserTodoCount)}`
+                    : t('loopx.goalsPage.openDetail')}
                   onClick={() => openGoalDetailReader(selectedBoundGoalId, 'overview', { cadenceThreadId: selected!.id })}
                 >
                   <IconInfo size={14} />
                   <span>{t('loopx.goalsPage.openDetail')}</span>
+                  {selectedBoundGoalUserTodoCount > 0 && (
+                    <span className="topbar-badge" data-testid="thread-goal-detail-badge">
+                      {selectedBoundGoalUserTodoCount > 9 ? '9+' : selectedBoundGoalUserTodoCount}
+                    </span>
+                  )}
                 </button>
               )}
               {/* The thread at a glance: one panel for the team, the plan, the changes, the pictures
@@ -5378,12 +5389,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', selected?.title || launched.goalId) + '\n' + excerpt);
               openGoalDetailReader(launched.goalId, 'steward', { stewardDraft: { hostId, ...(selectedId ? { threadId: selectedId } : {}), text: quote + '\n\n' } });
             } : undefined}
+            goalTodoCount={!api.demo && selectedBoundGoalId ? selectedBoundGoalUserTodoCount : undefined}
+            onOpenGoalTasks={selectedBoundGoalId && selected ? () => openGoalDetailReader(selectedBoundGoalId, 'tasks', { cadenceThreadId: selected.id }) : undefined}
+            onGoalChanged={goalsChanged}
             note={showReceiver && noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
             onNoteConsumed={consumeNote} onNotesChange={onNotesChange} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
             <ManagedConversation onOpened={opening.finish} key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
               headerSlot={threadManagedTools} roots={threadRoots} api={api ?? undefined}
               onOpenGit={api && !api.demo ? (opts) => openGoalGit(managed.source.goalId, opts) : undefined} onOpenSubagent={openSubagentPeek}
+              goalTodoCount={!api.demo && selectedBoundGoalId ? selectedBoundGoalUserTodoCount : undefined}
+              onOpenGoalTasks={selectedBoundGoalId && selected ? () => openGoalDetailReader(selectedBoundGoalId, 'tasks', { cadenceThreadId: selected.id }) : undefined}
+              onGoalChanged={goalsChanged}
               {...receiverAccess} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined}
               onAskGoalSteward={!readOnlySession && !linkView && goalReaderAvailable ? text => {
@@ -5595,6 +5612,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </>
         )}
         {selectedId && <WorkSummary items={workSources} />}
+        {selected && selectedBoundGoalId && !openingOriginal && !onSteward && !api.demo && !showcase && !showReceiver && !checkingReceiver && !managed && !handoffActive && !voice.state.active && !voice.state.error && !controller.turn && (
+          <GoalTodoDock
+            goalId={selectedBoundGoalId}
+            token={token}
+            hostId={hostId}
+            attentionOpenCount={selectedBoundGoalUserTodoCount}
+            canReply={Boolean(!readOnlySession && !activeCliMissing && !(activeInstallDraft !== null && !activeAgentInfo?.available))}
+            writable={ownerView}
+            activeTurn={Boolean(running || controller.turn)}
+            onOpenTasks={() => openGoalDetailReader(selectedBoundGoalId, 'tasks', { cadenceThreadId: selected.id })}
+            onAutoSupervise={async (instruction) => { await send(instruction, []); }}
+            onChanged={goalsChanged}
+          />
+        )}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}
           levels={voice.levels} empty={timeline.items.length === 0} awaitingApproval={Boolean(waitingOn) || teamWaiting}
           tasks={[...(running && selected ? [{ id: selected.id, title: selected.title, since: selected.runningSince }] : []), ...(coordination?.members.filter(m => m.thread?.status === 'running').map(m => ({ id: m.id, title: m.name, since: m.thread?.runningSince })) ?? [])]}

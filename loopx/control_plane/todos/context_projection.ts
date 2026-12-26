@@ -33,7 +33,7 @@ const CONTEXT_FIELDS = [
   "todo_id", "role", "status", "priority", "task_class", "claimed_by",
   "bound_agent", "goal_bound", "blocks_agent", "global_gate", "unblocks_todo_id",
   "action_kind", "next_due_at", "expires_at", "resume_when", "resume_ready",
-  "successor_todo_ids", "decision_scope", "required_decision_scopes",
+  "successor_todo_ids", "decision_scope", "required_decision_scopes", "supervise_recommendation",
 ] as const;
 
 /** Select before redaction; never convert nested scopes or booleans to prose. */

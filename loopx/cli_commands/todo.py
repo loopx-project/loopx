@@ -170,6 +170,40 @@ def handle_todo_command(
             format_name=format_name,
             list_reader=_lazy("list_goal_todos"),
         )
+    if args.todo_command == "supervise":
+        from ..control_plane.todos.supervise import (
+            execute_goal_todo_supervise,
+            plan_goal_todo_supervise,
+            render_todo_supervise_markdown,
+        )
+
+        output_format = format_name or str(getattr(args, "format", None) or "markdown")
+        try:
+            project_path = Path(args.project).expanduser() if args.project else None
+            state_path = Path(args.state_file).expanduser() if args.state_file else None
+            if getattr(args, "execute", False):
+                payload = execute_goal_todo_supervise(
+                    registry_path=registry_path,
+                    goal_id=args.goal_id,
+                    runtime_root_arg=runtime_root_arg,
+                    project=project_path,
+                    state_file=state_path,
+                    actor_agent_id=getattr(args, "agent_id", None),
+                )
+            else:
+                payload = plan_goal_todo_supervise(
+                    registry_path=registry_path,
+                    goal_id=args.goal_id,
+                    runtime_root_arg=runtime_root_arg,
+                    project=project_path,
+                    state_file=state_path,
+                )
+        except Exception as exc:
+            payload = _lazy("todo_error_payload")(
+                args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+            )
+        print_payload(payload, output_format, render_todo_supervise_markdown)
+        return 0 if payload.get("ok") else 1
     output_format = format_name or str(getattr(args, "format", None) or "markdown")
 
     def _render_default_todo_markdown(item: dict[str, object]) -> str:

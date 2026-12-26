@@ -9,6 +9,7 @@ import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {normalizeTodoNoFollowup} from "./completion_state.ts";
 import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, todoResumeWhenMatchesWireGrammar} from "./resume_condition.ts";
 import {normalizeTodoDecisionScope} from "./decision_metadata.ts";
+import {normalizeTodoSuperviseRecommendation} from "./supervise_plan.ts";
 import {normalizeTodoCapabilities, normalizeTodoRepository} from "./work_requirements.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import codec from "./read_legacy_codec.json" with {type: "json"};
@@ -365,6 +366,15 @@ function readMetadata(item: JsonObject): JsonObject {
   const decision = readScope(item.decision_scope), required = readScopes(item.required_decision_scopes);
   if (decision) result.decision_scope = decision;
   if (required.length) result.required_decision_scopes = required;
+  if (Object.hasOwn(item, "supervise_recommendation")) {
+    delete result.supervise_recommendation;
+    if (item.supervise_recommendation != null) {
+      try {
+        const rec = normalizeTodoSuperviseRecommendation(item.supervise_recommendation);
+        if (rec) result.supervise_recommendation = rec;
+      } catch { /* fail closed: omit invalid recommendation from read projection */ }
+    }
+  }
   const outcome = compactPythonWhitespace(scalarText(item.decision_outcome)).toLowerCase();
   if (["approve", "reject", "cancel"].includes(outcome)) result.decision_outcome = outcome;
   const binding = stripPythonWhitespace(scalarText(item.capability_binding_ref)).toLowerCase();

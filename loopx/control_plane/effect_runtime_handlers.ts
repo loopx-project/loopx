@@ -1035,6 +1035,10 @@ export function createEffectRuntimeHandlers(
       "heartbeat.task_body.evaluate",
       lazyHandler(() => import("./heartbeat/task_body_policy.ts"), ({evaluateHeartbeatTaskBody}) => evaluateHeartbeatTaskBody),
     ],
+    [
+      "todo.supervise.plan",
+      lazyHandler(() => import("./todos/supervise_plan.ts"), ({evaluateTodoSupervisionPlan}) => evaluateTodoSupervisionPlan),
+    ],
   ]);
 }
 

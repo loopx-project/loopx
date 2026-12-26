@@ -1,5 +1,6 @@
 import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
+import { GoalTodoDock } from './GoalTodoDock';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -592,7 +593,7 @@ function OriginalMessageActions({
 }
 
 function AgentConversations({
-  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, goalTodoCount, onOpenGoalTasks, onGoalChanged,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -614,6 +615,9 @@ function AgentConversations({
   api?: Api;
   onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onAskGoalSteward?: (text: string) => void;
+  goalTodoCount?: number;
+  onOpenGoalTasks?: () => void;
+  onGoalChanged?: () => void;
 } & ManagedHeaderAccess) {
   const effectiveRoots = useMemo(
     () => (roots?.length ? roots : binding?.workspace?.trim() ? [binding.workspace.trim()] : undefined),
@@ -1740,11 +1744,79 @@ function AgentConversations({
       </Popover>
     </div>
   ) : null;
+  const superviseGenRef = useRef(0);
+  const superviseAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    superviseGenRef.current += 1;
+    superviseAbortRef.current?.abort();
+    superviseAbortRef.current = null;
+  }, [selected?.sessionId]);
+
+  async function handleAutoSuperviseInstruction(text: string): Promise<void> {
+    const target = currentRoute ?? selected;
+    if (!target || !canReply || !canSendManagedInstruction(target)) {
+      throw new Error(t('loopx.original.sendError'));
+    }
+    const sessionId = target.sessionId;
+    const operationId = randomUuid();
+    const gen = ++superviseGenRef.current;
+    superviseAbortRef.current?.abort();
+    const controller = new AbortController();
+    superviseAbortRef.current = controller;
+    try {
+      const ack = await sendManagedInstruction(target, token, text, operationId, controller.signal, []);
+      if (controller.signal.aborted || superviseGenRef.current !== gen || selectedRef.current?.sessionId !== sessionId) {
+        throw new DOMException('Auto-supervise request superseded', 'AbortError');
+      }
+      const createdAt = new Date().toISOString();
+      const input: ManagerMessage = {
+        id: operationId,
+        turnId: ack.turnId,
+        role: 'user',
+        text,
+        createdAt,
+      };
+      setRefreshError(false);
+      setControlError(null);
+      setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === ack.turnId || item.id === input.id)
+        ? prev : { ...prev, messages: [...prev.messages, input] });
+      if (ack.status === 'queued' && activeTurnRef.current && activeTurnRef.current.turnId !== ack.turnId) {
+        queue.enqueue(ack.turnId, input);
+      } else {
+        attachTurn({
+          turnId: ack.turnId,
+          status: ack.status,
+          eventsPath: ack.eventsPath,
+          startedAt: createdAt,
+        });
+      }
+      onGoalChanged?.();
+    } finally {
+      if (superviseAbortRef.current === controller) {
+        superviseAbortRef.current = null;
+      }
+    }
+  }
+
   const reply = <>
     {access?.readOnly && initial && view.kind === 'history' && <div className="original-reply-access">
       <span>{t('loopx.handoff.linkReadOnly')}</span>
       {access.onOpenAccess && <button type="button" className="ghost" onClick={access.onOpenAccess}>{t('loopx.handoff.replyAccess')}</button>}
     </div>}
+    {view.kind === 'history' && selected && goalTodoCount !== undefined && onOpenGoalTasks && (
+      <GoalTodoDock
+        goalId={goalId}
+        token={token}
+        hostId={getLoopxHostId()}
+        attentionOpenCount={goalTodoCount}
+        canReply={Boolean(canReply && canSendManagedInstruction(currentRoute ?? selected))}
+        writable={Boolean(canManage && !goalStopped)}
+        activeTurn={Boolean(activeTurn)}
+        onOpenTasks={onOpenGoalTasks}
+        onAutoSupervise={handleAutoSuperviseInstruction}
+        onChanged={onGoalChanged}
+      />
+    )}
     {view.kind === 'history' && selected && queue.tray}
     {view.kind === 'history' && selected && canReply &&
       <OriginalConversationComposer
@@ -2009,7 +2081,7 @@ function AgentConversations({
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, goalTodoCount, onOpenGoalTasks, onGoalChanged, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean;
   roots?: readonly string[];
@@ -2017,6 +2089,9 @@ export function LaunchedConversation({ binding, token, active, onOpened, headerS
   api?: Api;
   onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onAskGoalSteward?: (text: string) => void;
+  goalTodoCount?: number;
+  onOpenGoalTasks?: () => void;
+  onGoalChanged?: () => void;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
   const sessionId = managedLaunch?.sessionId;
@@ -2024,12 +2099,13 @@ export function LaunchedConversation({ binding, token, active, onOpened, headerS
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
       headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      goalTodoCount={goalTodoCount} onOpenGoalTasks={onOpenGoalTasks} onGoalChanged={onGoalChanged}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, goalTodoCount, onOpenGoalTasks, onGoalChanged, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   threadId?: string;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
@@ -2038,6 +2114,9 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   api?: Api;
   onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onAskGoalSteward?: (text: string) => void;
+  goalTodoCount?: number;
+  onOpenGoalTasks?: () => void;
+  onGoalChanged?: () => void;
 }) {
   const { goalId, agentId, goalInstanceId } = handoff.source;
   const linked = isLinked(access);
@@ -2061,6 +2140,7 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
       headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      goalTodoCount={goalTodoCount} onOpenGoalTasks={onOpenGoalTasks} onGoalChanged={onGoalChanged}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
