@@ -28,14 +28,11 @@ def content_reference_operation(operation: str, request: Mapping[str, Any]) -> d
 
 def inspect_reference_materials(*, library_path: Path, goal_id: str, store_id: str, observed_at: str) -> dict[str, Any]:
     """Inventory the original bytes; never infer lifecycle state or claim a backup."""
-    try:
-        from ..material_lifecycle.inventory import build_material_store_inventory
-    except ModuleNotFoundError as exc:
-        if not (exc.name or "").startswith("loopx.capabilities.material_lifecycle"):
-            raise
-        from ..material_lifecycle.catalog_entry import MATERIAL_LIFECYCLE_INSTALL_HINT
+    from ..material_lifecycle.catalog_entry import MATERIAL_LIFECYCLE_INSTALL_HINT, material_lifecycle_installed
 
-        raise ValueError(f"material-lifecycle is unavailable in this environment. {MATERIAL_LIFECYCLE_INSTALL_HINT}") from exc
+    if not material_lifecycle_installed():
+        raise ValueError(f"material-lifecycle is unavailable in this environment. {MATERIAL_LIFECYCLE_INSTALL_HINT}")
+    from ..material_lifecycle.inventory import build_material_store_inventory
 
     source = library_path.read_bytes()
     library = json.loads(source)

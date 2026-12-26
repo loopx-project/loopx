@@ -234,6 +234,21 @@ def test_installed_content_ops_doctor_companion_ready(core_python, tmp_path):
     assert companion["installed"] is True and companion["ready"] is True
 
 
+def test_inventory_rejects_importable_material_without_distribution(tmp_path, monkeypatch):
+    from loopx import python_install_owner
+    from loopx.capabilities.content_ops.reference import inspect_reference_materials
+
+    # Source modules remain importable, as after losing only the wheel metadata.
+    assert importlib.util.find_spec("loopx.capabilities.material_lifecycle.inventory")
+    monkeypatch.setattr(python_install_owner, "monolithic_cli_available", lambda: False)
+    monkeypatch.setattr(python_install_owner, "_lookup_distribution", lambda name: (None, False))
+    with pytest.raises(ValueError, match="loopx-capability-material-lifecycle"):
+        inspect_reference_materials(
+            library_path=tmp_path / "must-not-be-read.json", goal_id="g", store_id="s",
+            observed_at="2026-01-01T00:00:00Z",
+        )
+
+
 def test_missing_ts_resource_reports_not_ready(tmp_path, monkeypatch):
     from importlib.machinery import ModuleSpec
     from importlib.metadata import PathDistribution
