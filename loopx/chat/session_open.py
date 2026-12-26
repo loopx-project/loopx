@@ -23,7 +23,9 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from hashlib import sha256
 from pathlib import Path
+import os
 import threading
+import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from ..attached_session import (
@@ -58,6 +60,7 @@ from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
 from .attachments import ManagedInitialInput
 from .agent import CodexChatAgentError, agent_endpoint_error
+from .async_subagent import is_async_subagent_session
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
 from .manager import (
@@ -188,6 +191,20 @@ def session_context(controller: ChatRuntimeController, session: dict[str, object
                     goal_context: Callable[[str], dict[str, object]]) -> dict[str, object]:
     if session.get("project_context") is not None:
         return controller.project_contexts.session_context(session)
+    if is_async_subagent_session(session):
+        meta = cast(Mapping[str, Any], session["async_subagent"])
+        role = str(meta.get("role") or "Subagent").strip() or "Subagent"
+        workspace_raw = meta.get("workspace_path")
+        project = (
+            Path(workspace_raw.strip()).expanduser().resolve()
+            if isinstance(workspace_raw, str) and workspace_raw.strip()
+            else Path.cwd().resolve()
+        )
+        return {
+            "project": project,
+            "objective": f"Async subagent role: {role}",
+            "title": role,
+        }
     if is_manager_channel(session.get("channel_id")):
         channel_id = str(session["channel_id"])
         raw_steward_ctx = session.get("steward_context")
@@ -711,7 +728,76 @@ class ChatSessionLifecycleMixin:
         history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
         oar_permission_mode: str = "read_only",
+        session_id: str | None = None,
+        is_async_subagent: bool = False,
     ) -> ChatRuntimeAdapter:
+        def _managed_subagent_env() -> dict[str, str] | None:
+            chat_url = getattr(self, "local_chat_url", None)
+            if not (isinstance(chat_url, str) and bool(chat_url.strip()) and bool(session_id)):
+                return None
+            from .async_subagent import issue_subagent_capability_token
+
+            return {
+                "LOOPX_SUBAGENT_TOKEN": issue_subagent_capability_token(
+                    store_root=self.store.root,
+                    parent_session_id=str(session_id),
+                    goal_id=goal_id,
+                    workspace_root=work_dir,
+                ),
+            }
+
+        def _managed_client_env() -> dict[str, str] | None:
+            chat_url = getattr(self, "local_chat_url", None)
+            has_chat_context = isinstance(chat_url, str) and bool(chat_url.strip()) and bool(session_id)
+            if not is_async_subagent:
+                if not has_chat_context:
+                    return None
+                from ..hosts.oar_client import _client_environment as _base_oar_client_environment
+
+                env = _base_oar_client_environment()
+                env["LOOPX_CHAT_URL"] = chat_url.strip()
+                env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
+                return env
+            # For async subagent sessions only, OAR's `oarProcessEnvironment`
+            # replaces `process.env` with `clientEnvironment`, so fail closed
+            # to a minimal safe allowlist:
+            # - Common base includes locale/temp/proxy/CA variables (no secrets, no LOOPX_*).
+            # - `claude-code` receives base + Anthropic/Claude/Bedrock/Vertex keys.
+            # - `agy-cli` and any unknown runtime receive ONLY the minimal safe base.
+            base_keys = (
+                "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM",
+                "TMPDIR", "TMP", "TEMP", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "NO_COLOR",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+                "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+            )
+            base_prefixes = ("LC_", "XDG_")
+            claude_keys = (
+                "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
+                "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+                "GOOGLE_CLOUD_PROJECT", "CLOUD_ML_REGION",
+            )
+            claude_prefixes = ("ANTHROPIC_", "CLAUDE_", "VERTEX_")
+
+            env: dict[str, str] = {}
+            if agent_id == "claude-code":
+                for key, value in os.environ.items():
+                    if (
+                        key in base_keys
+                        or key.startswith(base_prefixes)
+                        or key in claude_keys
+                        or key.startswith(claude_prefixes)
+                    ):
+                        env[key] = value
+            else:
+                for key, value in os.environ.items():
+                    if key in base_keys or key.startswith(base_prefixes):
+                        env[key] = value
+
+            if has_chat_context:
+                env["LOOPX_CHAT_URL"] = chat_url.strip()
+                env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
+            return env
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
         if manager_runtime is not None and manager_runtime.get("runtime_profile") == "trusted_owner":
@@ -785,6 +871,8 @@ class ChatSessionLifecycleMixin:
                     model=agent_config.get("model") if agent_config else None,
                     reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
                     permission_mode="unrestricted_explicit",
+                    client_environment=_managed_client_env(),
+                    session_env=_managed_subagent_env(),
                 )
             return ClaudeCodeAdapter.start(
                 idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
@@ -870,6 +958,8 @@ class ChatSessionLifecycleMixin:
                 model=oar_config.get("model"),
                 reasoning_effort=oar_config.get("reasoning_effort"),
                 permission_mode=oar_permission_mode,
+                client_environment=_managed_client_env(),
+                session_env=_managed_subagent_env(),
             )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
@@ -1130,7 +1220,10 @@ class ChatSessionLifecycleMixin:
                 if initial_checkout:
                     session_id, adapter_dir, registration, branch_source = initial_checkout
                     initial_worktree = (adapter_dir, registration, branch_source)
+            if session_id is None:
+                session_id = uuid.uuid4().hex
             adapter = launch.open(self,
+                session_id=session_id,
                 work_dir=adapter_dir,
                 goal_id=agent_goal_id or goal_id,
                 objective=objective,
@@ -1374,6 +1467,17 @@ class ChatSessionLifecycleMixin:
             trusted_owner_oar,
         )
 
+        is_async_subagent = is_async_subagent_session(session)
+        async_subagent_permission = (
+            (session.get("async_subagent") or {}).get("permission_mode")
+            if is_async_subagent
+            else None
+        )
+        async_subagent_unrestricted = is_async_subagent and async_subagent_permission == "unrestricted_explicit"
+        is_unbound_async_subagent = is_async_subagent and (
+            not str(session.get("upstream_thread_id") or "").strip()
+            or str(session.get("upstream_thread_id") or "").startswith("pending-")
+        )
         resume_unrestricted_oar = bool(
             session.get("managed_agent_id") is not None
             and session.get("session_mode") == "managed_runtime"
@@ -1390,7 +1494,7 @@ class ChatSessionLifecycleMixin:
         refresh_oar_model = resume_trusted_steward_oar and model_allocation is not None and not quota_route
         last_model = session.get("agent_model_id")
         requested_model = last_model
-        if refresh_oar_model or resume_unrestricted_oar:
+        if refresh_oar_model or resume_unrestricted_oar or is_async_subagent:
             # A previous observation is not a selection to reapply on resume.
             requested_model = session.get("requested_agent_model_id")
         elif session["agent_id"] == "codex":
@@ -1554,7 +1658,13 @@ class ChatSessionLifecycleMixin:
                     answer_review=answer_fallback, read_only_review=bool(recovery.get("read_only_review")))
             working_continuation = history_restore.working_continuation
             native_resume = (
-                None if working_continuation or legacy_provider_context or legacy_manager_context or legacy_project_context
+                None if (
+                    working_continuation
+                    or legacy_provider_context
+                    or legacy_manager_context
+                    or legacy_project_context
+                    or is_unbound_async_subagent
+                )
                 else str(session["upstream_thread_id"]))
             # Isolated answer review receives verified results at dispatch;
             # importing unrelated conversation history needlessly compacts it.
@@ -1610,12 +1720,14 @@ class ChatSessionLifecycleMixin:
             recovered_empty_oar_resume = False
             start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
+                session_id=session_id,
+                is_async_subagent=is_async_subagent,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
                 objective=objective, history=native_history,
                 execution_mode=str(session.get("channel_id") or "").startswith("task."),
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
-                managed_read_default=session.get("managed_agent_id") is not None,
+                managed_read_default=session.get("managed_agent_id") is not None or async_subagent_unrestricted,
                 managed_agent_id=(
                     str(session["managed_agent_id"])
                     if isinstance(session.get("managed_agent_id"), str) and session.get("managed_agent_id")
@@ -1632,7 +1744,7 @@ class ChatSessionLifecycleMixin:
                 working_continuation=working_continuation,
                 oar_permission_mode=(
                     "unrestricted_explicit"
-                    if resume_unrestricted_oar or resume_trusted_steward_oar
+                    if resume_unrestricted_oar or resume_trusted_steward_oar or async_subagent_unrestricted
                     else "read_only"
                 ),
             )
@@ -1759,6 +1871,15 @@ class ChatSessionLifecycleMixin:
                     # not when a service happens to start in a new environment.
                     self.store.update_session(
                         session_id, codex_home=str(codex_context.home_for_project(selected_codex_home, session.get("project_context"))))
+                if (is_unbound_async_subagent
+                        and adapter.upstream_thread_id
+                        and adapter.upstream_thread_id != session.get("upstream_thread_id")):
+                    self.store.update_session(
+                        session_id,
+                        expected_statuses={session["status"], "resuming"},
+                        expected_upstream_thread_id=session["upstream_thread_id"],
+                        upstream_thread_id=adapter.upstream_thread_id,
+                    )
                 recovery_changes: dict[str, Any] = {}
                 if recovered_empty_oar_resume:
                     # Publish the replacement identity in the same commit block

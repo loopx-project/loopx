@@ -375,12 +375,15 @@ def _storage_path(override: Path | None, env_key: str) -> Path | None:
 def _client_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     # Each process-backed runtime belongs to the caller, independent of which
     # caller happened to start the shared daemon. Never lend host/hub authority.
+    # Unconditionally strip LOOPX_SUBAGENT_TOKEN (case-insensitive) from
+    # client_environment; Core injects per-session tokens via open_params["env"].
     source = os.environ if environ is None else environ
     return {
         key: value
         for key, value in source.items()
         if (upper := key.upper()) not in _PRIVATE_HOST_ENV_KEYS
         and not upper.startswith(_PRIVATE_HOST_ENV_PREFIXES)
+        and upper != "LOOPX_SUBAGENT_TOKEN"
     }
 
 

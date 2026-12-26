@@ -62,6 +62,7 @@ import {
   loadWorkbenchCursorRuntime,
   oarProcessEnvironment,
   oarSecretDenyOverlay,
+  subagentTokenDenyOverlay,
   type OarEnvironment,
   loadOarRuntime,
   loadedOarRuntimeIds,
@@ -1077,12 +1078,30 @@ export class OarSessionHub {
           : await this.resolveRuntime(params.runtimeId, params.clientEnvironment);
       openSignal.throwIfAborted();
       const snapshot = params.workbenchEnvironment ? params.env : params.clientEnvironment;
+      // Channel separation: client_environment and workbenchEnvironment never carry
+      // LOOPX_SUBAGENT_TOKEN. Only Core (!workbenchEnvironment) may pass a minted
+      // canonical LOOPX_SUBAGENT_TOKEN via params.env.
+      const explicitSubagentToken =
+        !params.workbenchEnvironment &&
+        typeof params.env?.LOOPX_SUBAGENT_TOKEN === "string" &&
+        params.env.LOOPX_SUBAGENT_TOKEN.trim().length > 0
+          ? params.env.LOOPX_SUBAGENT_TOKEN.trim()
+          : undefined;
+      const effectiveOverrides = params.workbenchEnvironment ? undefined : params.env;
+      const tokenOverlay = subagentTokenDenyOverlay(
+        [snapshot, effectiveOverrides],
+        { preserveCanonical: explicitSubagentToken !== undefined },
+      );
       const processEnv = runtime.execution === "process"
         ? snapshot
-          ? oarProcessEnvironment(snapshot, params.env)
-          : { ...(params.env ?? {}), ...oarSecretDenyOverlay(params.env) }
+          ? oarProcessEnvironment(snapshot, effectiveOverrides)
+          : { ...(effectiveOverrides ?? {}), ...oarSecretDenyOverlay(effectiveOverrides), ...tokenOverlay }
         : undefined;
-      const sessionEnv = processEnv ?? (params.env ? { ...params.env, ...oarSecretDenyOverlay(params.env) } : undefined);
+      const sessionEnv =
+        processEnv ??
+        (params.env
+          ? { ...params.env, ...oarSecretDenyOverlay(params.env), ...tokenOverlay }
+          : undefined);
       const installation = await resolveRuntimeInstallation(runtime, params.executablePath, processEnv);
       openSignal.throwIfAborted();
 

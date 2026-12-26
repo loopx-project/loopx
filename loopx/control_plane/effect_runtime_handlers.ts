@@ -1035,6 +1035,18 @@ export function createEffectRuntimeHandlers(
       "heartbeat.task_body.evaluate",
       lazyHandler(() => import("./heartbeat/task_body_policy.ts"), ({evaluateHeartbeatTaskBody}) => evaluateHeartbeatTaskBody),
     ],
+    [
+      "async_subagent.spawn.plan",
+      lazyHandler(() => import("./collaboration/async_subagent.ts"), ({evaluateAsyncSubagentSpawnPlan}) => evaluateAsyncSubagentSpawnPlan),
+    ],
+    [
+      "async_subagent.callback.plan",
+      lazyHandler(() => import("./collaboration/async_subagent.ts"), ({evaluateAsyncSubagentCallbackPlan}) => evaluateAsyncSubagentCallbackPlan),
+    ],
+    [
+      "async_subagent.list.project",
+      lazyHandler(() => import("./collaboration/async_subagent.ts"), ({projectAsyncSubagentList}) => projectAsyncSubagentList),
+    ],
   ]);
 }
 

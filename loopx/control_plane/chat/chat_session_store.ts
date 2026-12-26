@@ -2,11 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import {
+  ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEY_SET,
+  ASYNC_SUBAGENT_MAX_SETTLED_TURNS,
+  projectPublicAsyncSubagentMeta,
+  validateAsyncSubagentMeta,
+} from "../collaboration/async_subagent.ts";
+import {
   projectConversationIdentity,
   resolveConversationScope,
   stewardConversationIdentity,
 } from "../collaboration/conversation_scope.ts";
 import type { JsonObject } from "../effect_program.ts";
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import type { SourceNumbers } from "../runtime_decode.ts";
 import { coerceContextUsage, projectContextUsage } from "./chat_context_usage.ts";
 import { settleExpiredQueuedTurnsUnlocked } from "./chat_ingress_queue_store.ts";
@@ -610,6 +617,10 @@ function buildPublicSessionSync(
   out.project_ref = isRecord(payload.project_context)
     ? (payload.project_context.project_ref ?? null)
     : null;
+  const publicSubagent = projectPublicAsyncSubagentMeta(payload.async_subagent);
+  if (publicSubagent !== null) {
+    out.async_subagent = publicSubagent;
+  }
   out.manager_runtime =
     channel.startsWith("manager") && payload.manager_runtime_profile
       ? {
@@ -660,7 +671,35 @@ async function fsyncDirectory(dirPath: string): Promise<void> {
   }
 }
 
+function validateAsyncSubagentOrThrow(raw: unknown): JsonObject {
+  try {
+    return validateAsyncSubagentMeta(raw) as unknown as JsonObject;
+  } catch (error) {
+    if (error instanceof EffectRuntimeRequestError) {
+      throwChatValueError(error.message);
+    }
+    throw error;
+  }
+}
+
 export async function createSession(params: JsonObject): Promise<JsonObject> {
+  if (params.async_subagent !== null && params.async_subagent !== undefined) {
+    throwChatValueError("async_subagent metadata can only be created via internal async subagent spawn");
+  }
+  return await createSessionInternal(params, { allowAsyncSubagent: false });
+}
+
+export async function createAsyncSubagentSession(params: JsonObject): Promise<JsonObject> {
+  if (params.async_subagent === null || params.async_subagent === undefined) {
+    throwChatValueError("async_subagent metadata is required");
+  }
+  return await createSessionInternal(params, { allowAsyncSubagent: true });
+}
+
+async function createSessionInternal(
+  params: JsonObject,
+  { allowAsyncSubagent }: { allowAsyncSubagent: boolean },
+): Promise<JsonObject> {
   const paths = chatStorePaths(String(params.runtime_root));
   const inputNumbers = applySourceNumberTokens(params, params.source_number_tokens);
   await ensureChatDirs(paths);
@@ -699,6 +738,24 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
   let stewardContext: JsonObject | null = isRecord(params.steward_context)
     ? params.steward_context
     : null;
+  let asyncSubagent: JsonObject | null = null;
+  if (allowAsyncSubagent) {
+    const validated = validateAsyncSubagentOrThrow(params.async_subagent);
+    asyncSubagent = {
+      ...validated,
+      callback_revision:
+        typeof validated.callback_revision === "number" ? validated.callback_revision : 0,
+      settled_callback_turn_ids: Array.isArray(validated.settled_callback_turn_ids)
+        ? [...validated.settled_callback_turn_ids]
+        : [],
+    };
+    if (normalizedMode !== CHAT_SESSION_MODE_MANAGED) {
+      throwChatValueError("async subagent sessions require managed_runtime mode");
+    }
+    if (params.channel_id !== `subagent.${token}`) {
+      throwChatValueError("async subagent sessions require channel_id matching subagent.<session_id>");
+    }
+  }
   const rawGoalId = params.goal_id ?? null;
   const rawGoalInstanceId = params.goal_instance_id ?? null;
   const rawChannelId = params.channel_id ?? null;
@@ -739,7 +796,7 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
   }
   const normalizedGoalId =
     rawGoalId !== null ? opaqueId(rawGoalId, "goal_id") : null;
-  if (normalizedGoalId === null && projectContext === null) {
+  if (normalizedGoalId === null && projectContext === null && asyncSubagent === null) {
     throwChatValueError("goal_id is required outside ordinary project Sessions");
   }
   const normalizedAgentId = opaqueId(params.agent_id, "agent_id");
@@ -808,6 +865,7 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
     ...(managedSubscription !== null ? { managed_subscription: managedSubscription } : {}),
     ...(projectContext !== null ? { project_context: projectContext } : {}),
     ...(stewardContext !== null ? { steward_context: stewardContext } : {}),
+    ...(asyncSubagent !== null ? { async_subagent: asyncSubagent } : {}),
     ...(rawGoalInstanceId !== null
       ? { goal_instance_id: opaqueId(rawGoalInstanceId, "goal_instance_id") }
       : {}),
@@ -896,6 +954,172 @@ export async function createSession(params: JsonObject): Promise<JsonObject> {
     ...out,
     source_number_tokens: collectOutputNumberTokens(out, inputNumbers),
   };
+}
+
+export async function updateAsyncSubagentCallback(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(String(params.runtime_root));
+  const sessionId = dirOpaqueId(params.session_id, "session_id");
+  const sPath = sessionPath(paths, sessionId);
+  const rawChanges = params.changes ?? {};
+  if (!isRecord(rawChanges)) {
+    throwChatValueError("changes must be an object");
+  }
+  const disallowed = Object.keys(rawChanges)
+    .filter((k) => !ASYNC_SUBAGENT_CALLBACK_MUTABLE_KEY_SET.has(k))
+    .sort();
+  if (disallowed.length > 0) {
+    throwChatValueError(`unsupported async_subagent callback fields: [${disallowed.join(", ")}]`);
+  }
+  const expectedStateRaw = params.expected_callback_state;
+  let expectedStates: Set<string> | null = null;
+  if (expectedStateRaw !== undefined && expectedStateRaw !== null) {
+    if (typeof expectedStateRaw === "string") {
+      expectedStates = new Set([expectedStateRaw]);
+    } else if (Array.isArray(expectedStateRaw) && expectedStateRaw.every((v) => typeof v === "string")) {
+      expectedStates = new Set(expectedStateRaw as string[]);
+    } else {
+      throwChatValueError("expected_callback_state must be a string or list of strings");
+    }
+  }
+  const expectedRevision =
+    params.expected_callback_revision === undefined || params.expected_callback_revision === null
+      ? null
+      : params.expected_callback_revision;
+  if (
+    expectedRevision !== null &&
+    (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+  ) {
+    throwChatValueError("expected_callback_revision must be a non-negative integer");
+  }
+  const addSettledTurnId =
+    params.add_settled_turn_id === undefined || params.add_settled_turn_id === null
+      ? null
+      : opaqueId(params.add_settled_turn_id, "add_settled_turn_id");
+
+  const heldLocks = parseHeldLocks(params.held_locks);
+  return await withChatLocks(
+    paths,
+    [sPath],
+    async () => {
+      const parsed = await loadSessionParsed(sPath, paths);
+      if (parsed === null) throwChatKeyError("chat session was not found");
+      const payload = parsed.value;
+      if (!isRecord(payload.async_subagent)) {
+        throwChatValueError("session is not an async subagent session");
+      }
+      const currentMeta = payload.async_subagent;
+      const currentState =
+        typeof currentMeta.callback_state === "string" ? currentMeta.callback_state : "pending";
+      const currentRevision =
+        typeof currentMeta.callback_revision === "number" &&
+        Number.isSafeInteger(currentMeta.callback_revision) &&
+        currentMeta.callback_revision >= 0
+          ? currentMeta.callback_revision
+          : 0;
+      if (expectedStates !== null && !expectedStates.has(currentState)) {
+        throwChatConflictError(`async_subagent callback_state changed (${currentState})`);
+      }
+      if (expectedRevision !== null && currentRevision !== expectedRevision) {
+        throwChatConflictError(`async_subagent callback_revision changed (${currentRevision})`);
+      }
+      const nextState =
+        typeof rawChanges.callback_state === "string" ? rawChanges.callback_state : currentState;
+      if (
+        (currentState === "delivered" || currentState === "skipped") &&
+        nextState !== currentState
+      ) {
+        throwChatConflictError(
+          `async_subagent callback_state cannot transition from ${currentState} to ${nextState}`,
+        );
+      }
+      const existingSettled = Array.isArray(currentMeta.settled_callback_turn_ids)
+        ? currentMeta.settled_callback_turn_ids.filter((v): v is string => typeof v === "string")
+        : [];
+      const nextSettled = [...existingSettled];
+      if (addSettledTurnId !== null && !nextSettled.includes(addSettledTurnId)) {
+        nextSettled.push(addSettledTurnId);
+      }
+      let nextWatermark: string | null =
+        typeof currentMeta.settled_callback_watermark === "string"
+          ? currentMeta.settled_callback_watermark
+          : null;
+      if (nextSettled.length > ASYNC_SUBAGENT_MAX_SETTLED_TURNS) {
+        const nonEmpty = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+        const turnTs = (turn: JsonObject): string =>
+          nonEmpty(turn.completed_at) || nonEmpty(turn.last_activity_at) || nonEmpty(turn.created_at);
+        const cmpKey = (aTs: string, aId: string, bTs: string, bId: string): number => {
+          const ka = chronologyKey(aTs);
+          const kb = chronologyKey(bTs);
+          if (ka[0] !== kb[0]) return ka[0] - kb[0];
+          if (ka[1] !== kb[1]) return ka[1] < kb[1] ? -1 : 1;
+          if (ka[2] !== kb[2]) return ka[2] < kb[2] ? -1 : 1;
+          return aId < bId ? -1 : aId > bId ? 1 : 0;
+        };
+        const parseWm = (wm: string | null): readonly [string, string] | null => {
+          if (wm === null) return null;
+          const sepIdx = wm.lastIndexOf("|");
+          if (sepIdx < 0) return null;
+          const wmTs = wm.slice(0, sepIdx).trim();
+          const wmId = wm.slice(sepIdx + 1);
+          if (!wmTs || chronologyKey(wmTs)[0] !== 1) return null;
+          return [wmTs, wmId];
+        };
+        const initialWm = parseWm(nextWatermark);
+        const overflow = nextSettled.splice(0, nextSettled.length - ASYNC_SUBAGENT_MAX_SETTLED_TURNS);
+        const trackedSet = new Set<string>([...nextSettled, ...overflow]);
+        const turnsDir = dirname(turnPath(paths, sessionId, overflow[0]));
+        const unsettledTerminal: Array<{ ts: string; id: string }> = [];
+        for (const entry of await listDirEntriesSafe(turnsDir)) {
+          if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+          const tid = entry.name.slice(0, -5);
+          if (trackedSet.has(tid)) continue;
+          const tParsed = await loadTurnFromPath(join(turnsDir, entry.name), paths);
+          if (tParsed === null) continue;
+          const status = typeof tParsed.value.status === "string" ? tParsed.value.status : "";
+          if (!TERMINAL_TURN_STATES.has(status)) continue;
+          const ts = turnTs(tParsed.value);
+          if (!ts || chronologyKey(ts)[0] !== 1) continue;
+          if (initialWm !== null && cmpKey(ts, tid, initialWm[0], initialWm[1]) <= 0) continue;
+          unsettledTerminal.push({ ts, id: tid });
+        }
+        for (const evictedId of overflow) {
+          const evictedParsed = await loadTurnFromPath(turnPath(paths, sessionId, evictedId), paths);
+          if (evictedParsed === null) continue;
+          const evictedTs = turnTs(evictedParsed.value);
+          if (!evictedTs || chronologyKey(evictedTs)[0] !== 1) continue;
+          // Do not jump the watermark past an earlier unsettled terminal turn still on disk.
+          if (unsettledTerminal.some((u) => cmpKey(u.ts, u.id, evictedTs, evictedId) < 0)) {
+            continue;
+          }
+          const curWm = parseWm(nextWatermark);
+          if (curWm === null || cmpKey(evictedTs, evictedId, curWm[0], curWm[1]) > 0) {
+            nextWatermark = `${evictedTs}|${evictedId}`;
+          }
+        }
+      }
+      const merged: JsonObject = {
+        ...currentMeta,
+        ...rawChanges,
+        callback_revision: currentRevision + 1,
+        settled_callback_turn_ids: nextSettled,
+        ...(nextWatermark !== null ? { settled_callback_watermark: nextWatermark } : {}),
+      };
+      const validated = validateAsyncSubagentOrThrow(merged);
+      payload.async_subagent = validated;
+      payload.updated_at = utcNowIso();
+      await atomicWriteChatJson(sPath, payload, {
+        preserveMode: true,
+        numbers: parsed.numbers,
+        paths,
+      });
+      const out: JsonObject = { session: payload };
+      return {
+        ...out,
+        source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
+      };
+    },
+    { heldLocks },
+  );
 }
 
 export async function loadSession(params: JsonObject): Promise<JsonObject> {

@@ -52,6 +52,7 @@ from .codex_goal import (
     parse_native_goal_command,
     validate_goal_chat,
 )
+from .async_subagent import is_async_subagent_session
 from .dsh import DshChatAdapter as DshChatAdapter
 from .endpoint_catalog import builtin_chat_endpoints
 from .endpoints import AgentEndpointRegistry
@@ -355,6 +356,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # controller without one still answers; the projection is what makes an
         # admitted preview reachable as a card the owner can confirm.
         self.team_plan_projector: TeamPlanProjector | None = None
+        self.local_chat_url: str | None = None
 
     def manager_runtime_profile(
         self, channel_id: str = "manager", *,
@@ -973,6 +975,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 )
                 if finalized is not None:
                     self.turn_release_wakeup.notify()
+                    if is_async_subagent_session(session):
+                        try:
+                            from .async_subagent import settle_async_subagent_callback
+                            settle_async_subagent_callback(self, session_id, turn_id)
+                        except Exception:  # noqa: BLE001 - recovery must fail open.
+                            pass
                 return
             if managed_turn_recovery_allowed(session, turn, managed=managed, owner_dead=True):
                 code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
@@ -1024,6 +1032,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     recovered += 1
             except (OSError, ValueError, KeyError, RuntimeError):
                 continue
+        try:
+            from .async_subagent import recover_pending_async_subagent_callbacks
+            recover_pending_async_subagent_callbacks(self)
+        except Exception:  # noqa: BLE001 - recovery must fail open.
+            pass
         return recovered
 
     def _run_turn(
@@ -1535,6 +1548,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 turn_id,
                 coordination_runtime_root=self.coordination_runtime_root,
             )
+            if finalized and is_async_subagent_session(current_session):
+                from .async_subagent import settle_async_subagent_callback
+                settle_async_subagent_callback(self, session_id, turn_id)
             if current_session.get("continue_goal") is True:
                 if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
                     from ..managed_runtime import wake_managed_continuation
@@ -1746,6 +1762,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
         self.store.release_active_turn(session_id, turn_id, last_activity_at=completed, last_error_code=error_code)
         session = self.store.load_session(session_id) or {}
+        if is_async_subagent_session(session):
+            from .async_subagent import settle_async_subagent_callback
+            settle_async_subagent_callback(self, session_id, turn_id)
         if session.get("continue_goal") is True:
             try:
                 from ..extensions.lark.managed_inbox_steering import (
@@ -1923,6 +1942,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             with self.lock:
                 self.session_queue_wakeups.add(session_id)
             self.turn_release_wakeup.notify()
+        if is_async_subagent_session(session):
+            from .async_subagent import settle_async_subagent_callback
+            settle_async_subagent_callback(self, session_id, turn_id)
         if session and session.get("continue_goal") is True:
             try:
                 from ..extensions.lark.managed_inbox_steering import (
