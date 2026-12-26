@@ -6,6 +6,7 @@ import {
   resolveConversationScope,
   stewardConversationIdentity,
 } from "../collaboration/conversation_scope.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
 import type { SourceNumbers } from "../runtime_decode.ts";
 import { coerceContextUsage, projectContextUsage } from "./chat_context_usage.ts";
@@ -56,7 +57,6 @@ export {
   acceptManagedTurn,
   claimNextQueuedTurn,
 } from "./chat_managed_turn_store.ts";
-import { BARE_SHA256_PATTERN as BARE_SHA256 } from "../content_digest.ts";
 import { readPagedHistoryMessagesUnlocked } from "./chat_session_history.ts";
 export {
   appendMessage,
@@ -233,7 +233,7 @@ function normalizeSubscriptionBinding(value: unknown): JsonObject {
     slot === "openai-api" ||
     !SLOT_PATTERN.test(slot) ||
     typeof accountRef !== "string" ||
-    !BARE_SHA256.test(accountRef)
+    !BARE_SHA256_PATTERN.test(accountRef)
   ) {
     throwChatValueError("Invalid managed subscription binding.");
   }
@@ -407,7 +407,7 @@ function validateNativeWorkingUpdate(
     val.provider.length >= 1 &&
     val.provider.length <= 128 &&
     typeof val.affinity_sha256 === "string" &&
-    BARE_SHA256.test(val.affinity_sha256);
+    BARE_SHA256_PATTERN.test(val.affinity_sha256);
 
   if (Object.hasOwn(changes, "native_working_checkpoint")) {
     const cp = changes.native_working_checkpoint;
@@ -470,7 +470,7 @@ function validateNativeWorkingUpdate(
     !isStrictInt(parked.prefix_count) ||
     parked.prefix_count < 0 ||
     typeof parked.prefix_sha256 !== "string" ||
-    !BARE_SHA256.test(parked.prefix_sha256)
+    !BARE_SHA256_PATTERN.test(parked.prefix_sha256)
   ) {
     throwChatValueError("invalid parked working history or review Turn");
   }
@@ -1366,9 +1366,9 @@ export async function bindManagedWorktree(params: JsonObject): Promise<JsonObjec
     const row = parsed?.value;
     const sibling = restored && typeof row?.managed_worktree === "string"
       && typeof row.managed_workspace_path === "string" && source !== null
-      && row.managed_worktree_source === source && /^[a-f0-9]{64}$/.test(source)
+      && row.managed_worktree_source === source && BARE_SHA256_PATTERN.test(source)
       && typeof row.managed_worktree_registration === "string" && registration !== row.managed_worktree_registration
-      && /^[a-f0-9]{64}$/.test(registration) && basename(dirname(row.managed_worktree)) === "loopx-" + sid
+      && BARE_SHA256_PATTERN.test(registration) && basename(dirname(row.managed_worktree)) === "loopx-" + sid
       && basename(row.managed_worktree) === basename(row.managed_workspace_path)
       && target === row.managed_worktree + ".recovered";
     if (

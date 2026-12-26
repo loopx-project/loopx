@@ -101,6 +101,8 @@ def _exercise_reentry(root: Path, scenario_id: str, *, combined: bool) -> dict[s
         if json.loads(probe).get("write_requires_explicit_grant") is True:
             args = validation_writeback_args(following, "evidence-permission-config")
             if args:
+                if "--delivery-workspace-path" not in args:
+                    args = [*args, "--delivery-workspace-path", str(fx.project_root)]
                 result = cli(*args)
                 active.extend([probe, result])
                 verified = result.get("settlement_progress", {}).get("state") == "settled"

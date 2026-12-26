@@ -410,9 +410,7 @@ def resolve_advancement_attempt_id(
             and nl.get("error_code") == "action_selection_required"
         )
 
-    existing = _cached_turn_lookup(
-        store, actor, base, cache, native_steward_client_id
-    )
+    existing = _cached_turn_lookup(store, actor, base, cache, native_steward_client_id)
     if existing is None:
         return base
     primary_token = base
@@ -420,9 +418,7 @@ def resolve_advancement_attempt_id(
         if not reconciled(base, existing):
             return None
         primary_token = base + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
-        existing = _cached_turn_lookup(
-            store, actor, primary_token, cache, native_steward_client_id
-        )
+        existing = _cached_turn_lookup(store, actor, primary_token, cache, native_steward_client_id)
         if existing is None:
             return primary_token
     if recheck is not None and is_selection_required(existing):
@@ -433,9 +429,7 @@ def resolve_advancement_attempt_id(
     elif not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
         return None
     retry_token = primary_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
-    retry_existing = _cached_turn_lookup(
-        store, actor, retry_token, cache, native_steward_client_id
-    )
+    retry_existing = _cached_turn_lookup(store, actor, retry_token, cache, native_steward_client_id)
     if retry_existing is None:
         return retry_token
     deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)

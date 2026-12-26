@@ -92,15 +92,12 @@ def test_queue_admission_reuses_terminal_observation_but_reads_replay(
 def test_managed_admission_uses_terminal_observations_and_full_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.capabilities.native_chat.file_discovery import file_change_fingerprint
-
     store, sid = _dedup_store(tmp_path)
     request = {"client_turn_id": "original-managed", "message": "Original App request"}
     original, _ = store.create_turn(sid, **request)
     tid = original["turn_id"]
     store.update_turn(sid, tid, status="completed", response={"message": "Original App answer"})
     assert store.release_active_turn(sid, tid)
-    path = store._turn_path(sid, tid)
     assert store.queued_turns(sid, strict=True) == []
     _, created = store.create_turn(sid, client_turn_id="new-managed", message="New App request")
     assert created
@@ -125,7 +122,6 @@ def test_settled_managed_replay_skips_later_unverified_history(tmp_path):
     damaged_path = store._turn_path(sid, "unrelated-history")
     damaged_path.write_text("{")
     messages = store.messages(sid)
-    original_bytes = original_path.read_bytes()
 
     # With the verified hint, settled replay skips later unverified history.
     replay = store.accept_managed_turn(sid, **request)

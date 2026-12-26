@@ -5,7 +5,7 @@ import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
 import {capturedOutcomeSelection, isRoutineNormalRun} from "./turn_envelope_scoping.ts";
-import {isReusablePeerDigest} from "../goals/peer_coordination_digest.ts";
+import {isReusablePeerDigest} from "../goals/peer_coordination_digest_schema.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";

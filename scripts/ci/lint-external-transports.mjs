@@ -6,6 +6,7 @@ import ts from "typescript";
 
 const owners = new Map([
   ["packages/dsh-loopx-plugin/src/client/dashboard.tsx", "fetch"],
+  ["loopx/control_plane/chat/http_gateway.ts", "http"],
   ["loopx/control_plane/coordination/remote_authority_http.ts", "https"],
   ["loopx/control_plane/oar/loopback_http.ts", "fetch"],
   ["loopx/control_plane/runtime/usage_statistics.ts", "fetch"],

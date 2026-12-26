@@ -166,10 +166,24 @@ for raw in sys.stdin:
     emit({"method": "item/agentMessage/delta", "params": {"threadId": "thread", "turnId": turn, "delta": "Ready."}})
     emit({"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": turn, "status": "completed"}}})
 ''', encoding="utf-8")
+    real_which = chat_agent.shutil.which
     popen = chat_agent.subprocess.Popen
-    monkeypatch.setattr(chat_agent.shutil, "which", lambda _: sys.executable)
-    monkeypatch.setattr(chat_agent.subprocess, "Popen", lambda command, **kwargs:
-                        popen([sys.executable, str(peer), *command[1:]], **kwargs))
+    monkeypatch.setattr(
+        chat_agent.shutil,
+        "which",
+        lambda name, *args, **kwargs: (
+            sys.executable if name == "fixture-host" else real_which(name, *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(
+        chat_agent.subprocess,
+        "Popen",
+        lambda command, **kwargs: (
+            popen([sys.executable, str(peer), *command[1:]], **kwargs)
+            if command and command[0] == sys.executable
+            else popen(command, **kwargs)
+        ),
+    )
     session = chat_agent.CodexChatAgentSession.start(
         codex_bin="fixture-host", work_dir=tmp_path, goal_id="fixture",
         objective="Inspect synthetic activity.", codex_home=tmp_path / "host-home",
@@ -342,10 +356,24 @@ for raw in sys.stdin:
         emit({"id": request["id"], "result": {"thread": {"id": "thread"}}})
 ''', encoding="utf-8")
     # Only select a portable fixture host; all stdio, event and file-store code is real.
+    real_which = chat_agent.shutil.which
     popen = chat_agent.subprocess.Popen
-    monkeypatch.setattr(chat_agent.shutil, "which", lambda _: sys.executable)
-    monkeypatch.setattr(chat_agent.subprocess, "Popen", lambda command, **kwargs:
-                        popen([sys.executable, str(peer), *command[1:]], **kwargs))
+    monkeypatch.setattr(
+        chat_agent.shutil,
+        "which",
+        lambda name, *args, **kwargs: (
+            sys.executable if name == "fixture-host" else real_which(name, *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(
+        chat_agent.subprocess,
+        "Popen",
+        lambda command, **kwargs: (
+            popen([sys.executable, str(peer), *command[1:]], **kwargs)
+            if command and command[0] == sys.executable
+            else popen(command, **kwargs)
+        ),
+    )
     session = chat_agent.CodexChatAgentSession.start(
         codex_bin="fixture-host", work_dir=tmp_path, goal_id="fixture",
         objective="Inspect synthetic steps.", codex_home=tmp_path / "host-home",

@@ -150,7 +150,7 @@ class PrivateAnswerImageMixin:
             deliveries = mapping_fn(record.get("deliveries"))
             phase_delivery = mapping_fn(deliveries.get(phase))
             images = cast(
-                list[Payload],
+                "list[Payload]",
                 _resolve("read_answer_images")(origin, raw_targets, images, phase_delivery, local_scope=scope),
             )
         if images is None:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-import errno
 import json
 from pathlib import Path
 import sys
@@ -138,33 +137,34 @@ def run(scenario: str, root: Path) -> int:
 
     failed = False
     if scenario == "before_transcript":
-        original_append_message = store.append_message
+        original_accept_managed_turn = store.accept_managed_turn
+        messages_path = store.sessions_root / session_id / "messages.jsonl"
 
-        def fail_before_transcript(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        def fail_before_transcript(*args: Any, **kwargs: Any) -> Any:
             nonlocal failed
-            if not failed and kwargs.get("role") == "user":
+            if not failed and args and args[0] == session_id:
                 failed = True
-                raise OSError("private transcript fault detail")
-            result = original_append_message(*args, **kwargs)
-            if not isinstance(result, dict):
-                raise TypeError("append_message returned an invalid result")
-            return result
+                messages_path.mkdir()
+                try:
+                    return original_accept_managed_turn(*args, **kwargs)
+                finally:
+                    if messages_path.is_dir():
+                        messages_path.rmdir()
+            return original_accept_managed_turn(*args, **kwargs)
 
-        store.append_message = fail_before_transcript
+        store.accept_managed_turn = fail_before_transcript
     elif scenario == "after_queued":
-        original_append_event = store.append_event
+        original_accept_managed_turn = store.accept_managed_turn
 
-        def fail_after_queued(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        def fail_after_queued(*args: Any, **kwargs: Any) -> Any:
             nonlocal failed
-            result = original_append_event(*args, **kwargs)
-            if not isinstance(result, dict):
-                raise TypeError("append_event returned an invalid result")
-            if not failed and kwargs.get("kind") == "turn.queued":
+            result = original_accept_managed_turn(*args, **kwargs)
+            if not failed and args and args[0] == session_id:
                 failed = True
                 raise OSError("private queued event fault detail")
             return result
 
-        store.append_event = fail_after_queued
+        store.accept_managed_turn = fail_after_queued
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
@@ -208,16 +208,40 @@ def run(scenario: str, root: Path) -> int:
                 original = path, path.read_bytes(), store.messages(session_id)
                 store.__dict__.pop("_terminal_turn_discovery", None)
                 store._forget_client_turn_hint(session_id, "recoverable-request")
-                read_text = Path.read_text
+                original_bytes = original[1]
+                original_accept_managed_turn = store.accept_managed_turn
+                original_create_queued_turn = store.create_queued_turn
 
-                def fail_once(candidate: Path, *args: Any, **kwargs: Any) -> str:
-                    nonlocal failed
-                    if candidate == path and not failed:
-                        failed = True
-                        raise OSError(errno.EIO, "private Turn read fault detail")
-                    return read_text(candidate, *args, **kwargs)
+                def fail_readback_once(
+                    original_fn: Callable[..., Any],
+                ) -> Callable[..., Any]:
+                    def wrapped(*args: Any, **kwargs: Any) -> Any:
+                        nonlocal failed
+                        if not failed:
+                            failed = True
+                            path.write_bytes(b"{")
+                            try:
+                                return original_fn(*args, **kwargs)
+                            finally:
+                                path.write_bytes(original_bytes)
+                        return original_fn(*args, **kwargs)
 
-                fault.enter_context(patch.object(Path, "read_text", fail_once))
+                    return wrapped
+
+                fault.enter_context(
+                    patch.object(
+                        store,
+                        "accept_managed_turn",
+                        fail_readback_once(original_accept_managed_turn),
+                    )
+                )
+                fault.enter_context(
+                    patch.object(
+                        store,
+                        "create_queued_turn",
+                        fail_readback_once(original_create_queued_turn),
+                    )
+                )
                 print(json.dumps({"armed": True}), flush=True)
 
             if sys.stdin.readline().strip() != "inspect":
