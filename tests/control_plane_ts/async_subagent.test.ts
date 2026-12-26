@@ -17,6 +17,8 @@ import {
   evaluateAsyncSubagentSpawnPlan,
   projectAsyncSubagentList,
   projectPublicAsyncSubagentMeta,
+  redactSubagentSecrets,
+  SUBAGENT_TOKEN_REDACTED,
   validateAsyncSubagentMeta,
 } from "../../loopx/control_plane/collaboration/async_subagent.ts";
 import { isStrippedOarSecretKey, oarProcessEnvironment } from "../../loopx/control_plane/oar/runtime_loader.ts";
@@ -735,4 +737,150 @@ test("chat store isolates async_subagent creation, strips public projection, and
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("subagent secret redaction masks capability tokens before truncation without corrupting prose", () => {
+  const makeCapToken = (scope: "session" | "owner", sid: string, ws: string | null) => {
+    const payload = Buffer.from(
+      JSON.stringify({ gid: "goal-1", iat: 1_700_000_000, scope, sid, v: 1, ws }),
+      "utf8",
+    ).toString("base64url");
+    const sig = Buffer.alloc(32, scope === "session" ? 0xab : 0xcd).toString("base64url");
+    return { token: `${payload}.${sig}`, payload, sig };
+  };
+
+  const sessionTok = makeCapToken("session", "parent-session-1", "/tmp/work/repo");
+  const ownerTok = makeCapToken("owner", "parent-session-2", null);
+
+  // Raw, env var, HTTP header, JSON, escaped JSON, curl, and truncated/partial forms.
+  const samples: Array<[string, string[]]> = [
+    [`raw: ${sessionTok.token}`, [sessionTok.token, sessionTok.payload, sessionTok.sig]],
+    [`owner: ${ownerTok.token}`, [ownerTok.token, ownerTok.payload, ownerTok.sig]],
+    [`LOOPX_SUBAGENT_TOKEN=${sessionTok.token}`, [sessionTok.token, sessionTok.payload, sessionTok.sig]],
+    [`LOOPX_SUBAGENT_TOKEN="${sessionTok.token}"`, [sessionTok.token, sessionTok.payload, sessionTok.sig]],
+    [
+      `{"LOOPX_SUBAGENT_TOKEN": "${sessionTok.token}"}`,
+      [sessionTok.token, sessionTok.payload, sessionTok.sig],
+    ],
+    [
+      `{\\"LOOPX_SUBAGENT_TOKEN\\": \\"${sessionTok.token}\\"}`,
+      [sessionTok.token, sessionTok.payload, sessionTok.sig],
+    ],
+    [
+      `curl -H "X-LoopX-Subagent-Token: ${sessionTok.token}" http://127.0.0.1/api`,
+      [sessionTok.token, sessionTok.payload, sessionTok.sig],
+    ],
+    [
+      `X-LoopX-Subagent-Token: Bearer ${sessionTok.token}`,
+      [sessionTok.token, sessionTok.payload, sessionTok.sig],
+    ],
+    [`LOOPX_SUBAGENT_TOKEN=${sessionTok.payload.slice(0, 28)}`, [sessionTok.payload.slice(0, 28)]],
+    [`X-LoopX-Subagent-Token: ${sessionTok.payload.slice(0, 24)}`, [sessionTok.payload.slice(0, 24)]],
+    [`{"LOOPX_SUBAGENT_TOKEN":"${sessionTok.payload.slice(0, 20)}`, [sessionTok.payload.slice(0, 20)]],
+    [
+      `truncated raw: ${sessionTok.payload}.${sessionTok.sig.slice(0, 10)}`,
+      [sessionTok.payload, sessionTok.sig.slice(0, 10)],
+    ],
+  ];
+
+  for (const [input, forbidden] of samples) {
+    const redacted = redactSubagentSecrets(input);
+    assert.ok(redacted.includes(SUBAGENT_TOKEN_REDACTED), `missing marker for: ${input}`);
+    for (const piece of forbidden) {
+      assert.equal(redacted.includes(piece), false, `leaked ${piece} in ${redacted}`);
+    }
+    assert.equal(redactSubagentSecrets(redacted), redacted, `not idempotent: ${redacted}`);
+  }
+
+  // Exact redacted_tokens list + reused provider/bearer patterns.
+  const exactSecret = "opaque-runtime-secret-xyz-987654321";
+  const withExtras = redactSubagentSecrets(
+    `leaked=${exactSecret} auth="Authorization: Bearer super_secret_bearer_token_1234" key=sk-ant-abcdefghijklmnopqrstuvwx`,
+    [exactSecret],
+  );
+  assert.equal(withExtras.includes(exactSecret), false);
+  assert.equal(withExtras.includes("super_secret_bearer_token_1234"), false);
+  assert.equal(withExtras.includes("sk-ant-abcdefghijklmnopqrstuvwx"), false);
+  assert.ok(withExtras.includes(SUBAGENT_TOKEN_REDACTED));
+  assert.ok(withExtras.includes("[REDACTED_SECRET]"));
+
+  // Token spanning the 4000-char callback truncation boundary is redacted BEFORE slicing.
+  const boundarySummary = `${"A".repeat(3_820)} ${sessionTok.token} tail`;
+  const cbPlan = evaluateAsyncSubagentCallbackPlan({
+    child_session_id: "child-redact-1",
+    child_turn_id: "turn-redact-1",
+    parent_session_id: "parent-session-1",
+    role: `Reviewer ${sessionTok.token}`,
+    agent_id: "codex",
+    child_status: "completed",
+    child_summary: boundarySummary,
+    parent_status: "idle",
+    existing_callback_state: "pending",
+  });
+  assert.equal(cbPlan.action, "deliver");
+  if (cbPlan.action === "deliver") {
+    for (const leaked of [sessionTok.token, sessionTok.payload.slice(0, 20), sessionTok.sig.slice(0, 12)]) {
+      assert.equal(cbPlan.callback_summary.includes(leaked), false, `callback_summary leaked ${leaked}`);
+      assert.equal(cbPlan.message.includes(leaked), false, `message leaked ${leaked}`);
+    }
+    assert.ok(cbPlan.message.includes(`Role: Reviewer ${SUBAGENT_TOKEN_REDACTED}`));
+    assert.ok(cbPlan.message.length <= ASYNC_SUBAGENT_MAX_MESSAGE_CHARS);
+  }
+
+  // Only-a-token summary stays visibly redacted rather than collapsing to empty placeholder.
+  const onlyTokenPlan = evaluateAsyncSubagentCallbackPlan({
+    child_session_id: "child-redact-only",
+    child_turn_id: "turn-redact-only",
+    parent_session_id: "parent-session-1",
+    role: "Reviewer",
+    agent_id: "codex",
+    child_status: "completed",
+    child_summary: sessionTok.token,
+    parent_status: "idle",
+    existing_callback_state: "pending",
+  });
+  assert.equal(onlyTokenPlan.action, "deliver");
+  if (onlyTokenPlan.action === "deliver") {
+    assert.equal(onlyTokenPlan.callback_summary, SUBAGENT_TOKEN_REDACTED);
+  }
+
+  // List projection redacts legacy/raw summary_preview BEFORE truncating to 240 chars.
+  const listProjected = projectAsyncSubagentList({
+    parent_session_id: "parent-session-1",
+    items: [
+      {
+        session_id: "child-preview-1",
+        status: "ready",
+        active_turn_id: null,
+        agent_id: "codex",
+        async_subagent: {
+          parent_session_id: "parent-session-1",
+          role: `Worker ${ownerTok.token}`,
+          depth: 1,
+          callback_mode: "auto_wake",
+          callback_state: "delivered",
+        },
+        latest_turn: { turn_id: "t-1", status: "completed", error_code: null },
+        summary_preview: `${"B".repeat(200)} ${ownerTok.token} done`,
+      },
+    ],
+  });
+  const preview = listProjected.subagents[0]?.summary_preview ?? "";
+  assert.equal(preview.includes(ownerTok.token), false);
+  assert.equal(preview.includes(ownerTok.payload.slice(0, 20)), false);
+  assert.equal(preview.includes(ownerTok.sig.slice(0, 12)), false);
+  assert.equal(listProjected.subagents[0]?.role, `Worker ${SUBAGENT_TOKEN_REDACTED}`);
+  assert.ok(preview.length <= 240);
+
+  // Zero false positives on ordinary dotted strings, base64, non-LoopX JSON payloads, and markdown prose.
+  const nonLoopxB64 = Buffer.from(JSON.stringify({ v: 1, scope: "other", sid: "abc" }), "utf8").toString("base64url");
+  const benignJwtLikeTwoPart = `${Buffer.from(JSON.stringify({ alg: "HS256" }), "utf8").toString("base64url")}.${Buffer.alloc(32, 0x11).toString("base64url")}`;
+  const ordinary = [
+    "Checked docs/architecture.md and com.example.very_long_package_name.SubModule.",
+    `Normal base64 dotted value: ${nonLoopxB64}.${"A".repeat(43)}`,
+    `Non-LoopX header: ${benignJwtLikeTwoPart}`,
+    "Config note: max_tokens = 4096, token_count=42, and use Bearer auth.",
+    'Never print LOOPX_SUBAGENT_TOKEN. Empty example: LOOPX_SUBAGENT_TOKEN="".',
+  ].join("\n");
+  assert.equal(redactSubagentSecrets(ordinary), ordinary);
 });

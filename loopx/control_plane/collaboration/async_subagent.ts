@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { PROVIDER_TOKEN_SHAPE_SOURCE } from "../chat/chat_activity.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
@@ -24,6 +25,8 @@ export const ASYNC_SUBAGENT_MAX_LIST_ITEMS = 32;
 export const ASYNC_SUBAGENT_MAX_WORKSPACE_PATH_LENGTH = 4_096;
 export const ASYNC_SUBAGENT_MAX_DELIVERED_AT_LENGTH = 64;
 export const ASYNC_SUBAGENT_MAX_SETTLED_TURNS = 64;
+export const SUBAGENT_TOKEN_REDACTED = "[REDACTED_SUBAGENT_TOKEN]" as const;
+const SUBAGENT_SECRET_REDACTED = "[REDACTED_SECRET]" as const;
 
 export const ASYNC_SUBAGENT_SUPPORTED_AGENTS = [
   "agy-cli",
@@ -119,6 +122,13 @@ export const ASYNC_SUBAGENT_PUBLIC_META_KEYS = [
 
 const OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SUBAGENT_KEY_ASSIGNMENT_RE =
+  /(\b(?:LOOPX_SUBAGENT_TOKEN|X-LoopX-Subagent-Token)(?:\\?["'])?[ \t]*[=:][ \t]*)(?:(\\"|["'`])[^"'`\\\r\n]+(\2|$)|\[REDACTED_SUBAGENT_TOKEN\](?=[\s"'`,;}\]\r\n\\]|$)|(?:bearer[ \t]+)?[^\s"'`,;}\]\r\n\\]+)/gi;
+const SUBAGENT_TOKEN_CANDIDATE_RE =
+  /(?<![A-Za-z0-9_-])(e[w-z0-9_-][A-Za-z0-9_-]{18,4094})\.([A-Za-z0-9_-]{1,512})(?![A-Za-z0-9_-])/g;
+const SUBAGENT_BEARER_RE =
+  /\b(authorization[ \t]*:[ \t]*(?:bearer|basic)[ \t]+|bearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}/gi;
+const SUBAGENT_PROVIDER_TOKEN_RE = new RegExp(`(?:${PROVIDER_TOKEN_SHAPE_SOURCE})`, "gi");
 const SUPPORTED_AGENT_SET = new Set<string>(ASYNC_SUBAGENT_SUPPORTED_AGENTS);
 const PERMISSION_MODE_SET = new Set<string>(ASYNC_SUBAGENT_PERMISSION_MODES);
 const CALLBACK_MODE_SET = new Set<string>(ASYNC_SUBAGENT_CALLBACK_MODES);
@@ -175,6 +185,65 @@ function sanitizeBoundedText(value: string, maxLen: number): string {
   const cleaned = value.replace(/\x00/g, "").replace(/\r\n/g, "\n").trim();
   if (cleaned.length <= maxLen) return cleaned;
   return `${sliceUtf16Safe(cleaned, Math.max(0, maxLen - 14)).trimEnd()}\n…[truncated]`;
+}
+
+function normalizeRedactedTokens(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed.length >= 8) unique.add(trimmed);
+  }
+  return [...unique].sort((a, b) => b.length - a.length);
+}
+
+function isLoopxSubagentCapabilityPayload(payloadB64: string): boolean {
+  if (payloadB64.length % 4 === 1) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return false;
+  }
+  const obj = parsed as Record<string, unknown>;
+  return (
+    obj.v === 1 &&
+    (obj.scope === "session" || obj.scope === "owner") &&
+    typeof obj.sid === "string" &&
+    OPAQUE_ID_RE.test(obj.sid)
+  );
+}
+
+/** Redact LoopX subagent capability tokens and high-confidence credentials before truncation or persistence. */
+export function redactSubagentSecrets(value: string, extraTokens?: readonly string[]): string {
+  let result = value.replace(/\x00/g, "");
+  if (extraTokens && extraTokens.length > 0) {
+    for (const token of extraTokens) {
+      if (token.length >= 8 && result.includes(token)) {
+        result = result.replaceAll(token, SUBAGENT_TOKEN_REDACTED);
+      }
+    }
+  }
+  result = result.replace(
+    SUBAGENT_KEY_ASSIGNMENT_RE,
+    (_match, prefix: string, openQuote?: string, closeQuote?: string) =>
+      `${prefix}${openQuote ?? ""}${SUBAGENT_TOKEN_REDACTED}${openQuote ? closeQuote ?? "" : ""}`,
+  );
+  result = result.replace(
+    SUBAGENT_TOKEN_CANDIDATE_RE,
+    (match, payloadB64: string) =>
+      isLoopxSubagentCapabilityPayload(payloadB64) ? SUBAGENT_TOKEN_REDACTED : match,
+  );
+  result = result.replace(
+    SUBAGENT_BEARER_RE,
+    (_match, prefix: string) => `${prefix}${SUBAGENT_SECRET_REDACTED}`,
+  );
+  result = result.replace(SUBAGENT_PROVIDER_TOKEN_RE, SUBAGENT_SECRET_REDACTED);
+  return result;
 }
 
 function normalizeCallbackMode(value: unknown): AsyncSubagentCallbackMode {
@@ -724,19 +793,26 @@ export function evaluateAsyncSubagentCallbackPlan(params: JsonObject): AsyncSuba
   }
 
   const childStatus = normalizeTerminalStatus(input.child_status);
+  const redactedTokens = normalizeRedactedTokens(input.redacted_tokens);
   const role = sanitizeLineText(
-    typeof input.role === "string" && input.role.trim() ? input.role : "Subagent",
+    redactSubagentSecrets(
+      typeof input.role === "string" && input.role.trim() ? input.role : "Subagent",
+      redactedTokens,
+    ),
     ASYNC_SUBAGENT_MAX_ROLE_LENGTH,
   );
   const agentId = sanitizeLineText(
-    typeof input.agent_id === "string" && input.agent_id.trim() ? input.agent_id : "unknown",
+    redactSubagentSecrets(
+      typeof input.agent_id === "string" && input.agent_id.trim() ? input.agent_id : "unknown",
+      redactedTokens,
+    ),
     80,
   );
   const model = typeof input.model === "string" && input.model.trim()
-    ? sanitizeLineText(input.model, ASYNC_SUBAGENT_MAX_MODEL_LENGTH)
+    ? sanitizeLineText(redactSubagentSecrets(input.model, redactedTokens), ASYNC_SUBAGENT_MAX_MODEL_LENGTH)
     : null;
   const errorCode = typeof input.error_code === "string" && input.error_code.trim()
-    ? sanitizeLineText(input.error_code, 80)
+    ? sanitizeLineText(redactSubagentSecrets(input.error_code, redactedTokens), 80)
     : null;
 
   const headerLines = [
@@ -752,7 +828,7 @@ export function evaluateAsyncSubagentCallbackPlan(params: JsonObject): AsyncSuba
   const summaryBudget = Math.max(120, ASYNC_SUBAGENT_MAX_MESSAGE_CHARS - header.length - 1);
   const rawSummary = typeof input.child_summary === "string" ? input.child_summary : "";
   const summary = rawSummary.trim()
-    ? sanitizeBoundedText(rawSummary, summaryBudget)
+    ? sanitizeBoundedText(redactSubagentSecrets(rawSummary, redactedTokens), summaryBudget)
     : childStatus === "completed"
       ? "(completed with no text summary)"
       : childStatus === "cancelled"
@@ -810,6 +886,7 @@ export function projectAsyncSubagentList(params: JsonObject): ProjectedAsyncSuba
   const input = requireJsonObject(params, "async_subagent.list.project params");
   const parentSessionId = requireOpaqueId(input.parent_session_id, "parent_session_id");
   const rawItems = Array.isArray(input.items) ? input.items : [];
+  const redactedTokens = normalizeRedactedTokens(input.redacted_tokens);
 
   const projected: ProjectedAsyncSubagentItem[] = [];
   for (const rawEntry of rawItems) {
@@ -862,7 +939,10 @@ export function projectAsyncSubagentList(params: JsonObject): ProjectedAsyncSuba
       parent_session_id: parentSessionId,
       parent_turn_id: typeof meta.parent_turn_id === "string" ? meta.parent_turn_id : null,
       role: sanitizeLineText(
-        typeof meta.role === "string" && meta.role.trim() ? meta.role : "Subagent",
+        redactSubagentSecrets(
+          typeof meta.role === "string" && meta.role.trim() ? meta.role : "Subagent",
+          redactedTokens,
+        ),
         ASYNC_SUBAGENT_MAX_ROLE_LENGTH,
       ),
       depth: typeof meta.depth === "number" && Number.isInteger(meta.depth) && meta.depth >= 1
@@ -885,7 +965,9 @@ export function projectAsyncSubagentList(params: JsonObject): ProjectedAsyncSuba
       created_at: typeof row.created_at === "string" ? row.created_at : null,
       updated_at: typeof row.updated_at === "string" ? row.updated_at : null,
       last_activity_at: typeof row.last_activity_at === "string" ? row.last_activity_at : null,
-      summary_preview: rawSummary ? sanitizeBoundedText(rawSummary, 240) : null,
+      summary_preview: rawSummary
+        ? sanitizeBoundedText(redactSubagentSecrets(rawSummary, redactedTokens), 240)
+        : null,
     });
   }
 

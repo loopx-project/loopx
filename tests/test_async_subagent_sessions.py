@@ -1472,3 +1472,169 @@ def test_async_subagent_get_list_readonly_and_session_context_reuse(tmp_path: Pa
         assert wake_calls[0][2] == "Real goal objective from registry"
     finally:
         cleanup()
+
+
+def test_async_subagent_redacts_capability_tokens_in_callback_messages_and_list(tmp_path: Path) -> None:
+    """Real minted capability tokens echoed in child output must never persist or leak via GET /subagents."""
+    minted: dict[str, str] = {}
+
+    def handler(_adapter: _FakeAdapter, message: str, _sink) -> dict[str, Any]:
+        if "ECHO_SESSION_RAW" in message:
+            tok = minted["session"]
+            return {"message": f"Debug dump: {tok} done"}
+        if "ECHO_ENV_AND_HEADER" in message:
+            tok = minted["owner"]
+            return {
+                "message": (
+                    f"LOOPX_SUBAGENT_TOKEN={tok}\n"
+                    f"X-LoopX-Subagent-Token: {tok}\n"
+                    "Config: max_tokens = 4096 in docs/foo.md; use Bearer auth."
+                )
+            }
+        if "ECHO_BOUNDARY" in message:
+            tok = minted["session"]
+            return {"message": ("A" * 3810) + " " + tok + " tail"}
+        return {"message": "PARENT_OK"}
+
+    store, controller, base_url, cleanup = _make_harness(tmp_path, handler)
+    try:
+        parent = store.create_session(
+            goal_id="goal-demo",
+            agent_id="agy-cli",
+            adapter_kind="oar_runtime",
+            upstream_thread_id="parent-redact-thread",
+            channel_id="goal.goal-demo",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+        )
+        parent = store.update_session(parent["session_id"], manager_runtime_profile="trusted_owner")
+        parent_id = parent["session_id"]
+
+        minted["session"] = issue_subagent_capability_token(
+            store_root=store.root,
+            parent_session_id=parent_id,
+            goal_id="goal-demo",
+            workspace_root=tmp_path,
+            scope="session",
+        )
+        minted["owner"] = issue_subagent_capability_token(
+            store_root=store.root,
+            parent_session_id=parent_id,
+            goal_id="goal-demo",
+            workspace_root=tmp_path,
+            scope="owner",
+        )
+        parent_headers = {SUBAGENT_TOKEN_HEADER: minted["session"]}
+
+        spawned_ids: list[str] = []
+        for role, prompt in (
+            ("Raw Echo", "ECHO_SESSION_RAW"),
+            ("Env Header Echo", "ECHO_ENV_AND_HEADER"),
+            ("Boundary Echo", "ECHO_BOUNDARY"),
+        ):
+            st, body = _http_json(
+                base_url,
+                "POST",
+                f"/api/chat/sessions/{parent_id}/subagents",
+                body={"role": role, "prompt": prompt, "workspace_path": str(tmp_path)},
+                headers=parent_headers,
+            )
+            assert st == 201, (st, body)
+            spawned_ids.append(body["child_session_id"])
+
+        for cid in spawned_ids:
+            _wait_until(
+                lambda cid=cid: (store.load_session(cid) or {}).get("async_subagent", {}).get("callback_state")
+                == "delivered"
+            )
+
+        forbidden_parts: list[str] = []
+        for tok in minted.values():
+            payload_b64, sig_b64 = tok.split(".", 1)
+            forbidden_parts.extend([tok, payload_b64[:24], sig_b64[:16]])
+
+        # 1) Persisted callback_summary on every child session must be redacted.
+        for cid in spawned_ids:
+            cb_summary = str((store.load_session(cid) or {})["async_subagent"]["callback_summary"])
+            for part in forbidden_parts:
+                assert part not in cb_summary, (cid, part, cb_summary)
+            assert "[REDACTED_SUBAGENT_TOKEN]" in cb_summary, (cid, cb_summary)
+        # Ordinary prose/markdown on the env+header child stays intact.
+        env_summary = str((store.load_session(spawned_ids[1]) or {})["async_subagent"]["callback_summary"])
+        assert "Config: max_tokens = 4096 in docs/foo.md; use Bearer auth." in env_summary
+        assert env_summary.count("[REDACTED_SUBAGENT_TOKEN]") == 2
+
+        # 2) Parent session durable messages.jsonl (raw file + store API) must never contain any token part.
+        parent_messages = store.messages(parent_id)
+        cb_user_texts = [str(m.get("text") or "") for m in parent_messages if m.get("role") == "user"]
+        assert len(cb_user_texts) == 3
+        for text in cb_user_texts:
+            for part in forbidden_parts:
+                assert part not in text, (part, text)
+        raw_messages_path = store._session_dir(parent_id) / "messages.jsonl"
+        assert raw_messages_path.is_file()
+        raw_jsonl = raw_messages_path.read_text(encoding="utf-8")
+        for part in forbidden_parts:
+            assert part not in raw_jsonl, part
+        assert "[REDACTED_SUBAGENT_TOKEN]" in raw_jsonl
+
+        # 3) Legacy unredacted callback_summary already on disk is redacted on GET /subagents AND overwritten on settle.
+        legacy_child = store.create_async_subagent_session(
+            session_id="legacy-unredacted-child",
+            goal_id="goal-demo",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="legacy-thread",
+            channel_id="subagent.legacy-unredacted-child",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+            async_subagent={
+                "schema_version": "loopx_async_subagent_meta_v0",
+                "parent_session_id": parent_id,
+                "parent_turn_id": None,
+                "role": "Legacy Child",
+                "depth": 1,
+                "callback_mode": "auto_wake",
+                "callback_state": "pending",
+                "callback_reason": None,
+                "callback_turn_id": None,
+                "delivered_at": None,
+                "workspace_path": str(tmp_path),
+                "callback_summary": f"Legacy leak {minted['session']}",
+            },
+        )
+        legacy_turn, _ = store.create_queued_turn(
+            legacy_child["session_id"],
+            client_turn_id="legacy-t1",
+            message="legacy work",
+            origin="subagent_spawn",
+        )
+        store.update_turn(
+            legacy_child["session_id"],
+            legacy_turn["turn_id"],
+            expected_statuses={"queued"},
+            status="completing",
+            response={"message": f"Legacy leak {minted['session']}"},
+        )
+        store.finalize_managed_turn_completion(legacy_child["session_id"], legacy_turn["turn_id"])
+
+        list_status, listed = _http_json(base_url, "GET", f"/api/chat/sessions/{parent_id}/subagents")
+        assert list_status == 200
+        for row in listed["subagents"]:
+            preview = str(row.get("summary_preview") or "")
+            for part in forbidden_parts:
+                assert part not in preview, (row["child_session_id"], part, preview)
+        legacy_row = next(r for r in listed["subagents"] if r["child_session_id"] == "legacy-unredacted-child")
+        assert "[REDACTED_SUBAGENT_TOKEN]" in str(legacy_row["summary_preview"])
+
+        settled = settle_async_subagent_callback(controller, "legacy-unredacted-child", legacy_turn["turn_id"])
+        assert settled is not None and settled["action"] == "deliver"
+        refreshed_legacy_summary = str(
+            (store.load_session("legacy-unredacted-child") or {})["async_subagent"]["callback_summary"]
+        )
+        assert "[REDACTED_SUBAGENT_TOKEN]" in refreshed_legacy_summary
+        for part in forbidden_parts:
+            assert part not in refreshed_legacy_summary
+        final_jsonl = raw_messages_path.read_text(encoding="utf-8")
+        for part in forbidden_parts:
+            assert part not in final_jsonl, part
+    finally:
+        cleanup()
