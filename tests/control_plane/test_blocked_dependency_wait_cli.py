@@ -8,7 +8,6 @@ import pytest
 from canonical_authority_fixture import initialize_canonical_source_fixture
 from tests.control_plane.test_dated_vision_wait_cli import (
     AGENT, GOAL, TODO, cli, fixture,
-    isolated_effect as isolated_effect,
 )
 
 
@@ -53,7 +52,7 @@ def mixed_wait_fixture(root: Path, *, optional_notice: bool = False, target_stat
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("optional_notice", [False, True])
 def test_blocked_peer_and_clock_waits_remain_quiet_without_polling(
-    tmp_path, isolated_effect, provider, optional_notice,
+    tmp_path, provider, optional_notice,
 ):
     registry, runtime, state, waiting_ids = mixed_wait_fixture(tmp_path, optional_notice=optional_notice)
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
@@ -99,7 +98,7 @@ def test_blocked_peer_and_clock_waits_remain_quiet_without_polling(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("extra_work", ["advancement_task", "continuous_monitor"])
 def test_pending_peer_dependency_does_not_hide_independent_or_due_work(
-    tmp_path, isolated_effect, provider, extra_work,
+    tmp_path, provider, extra_work,
 ):
     registry, runtime, state, _ = mixed_wait_fixture(tmp_path)
     with state.open("a", encoding="utf-8") as output:
@@ -120,7 +119,7 @@ def test_pending_peer_dependency_does_not_hide_independent_or_due_work(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_missing_peer_source_records_observation_before_quiet_wait(
-    tmp_path, isolated_effect, provider,
+    tmp_path, provider,
 ):
     registry, runtime, state, waiting_ids = mixed_wait_fixture(tmp_path, target_status=None)
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
@@ -147,7 +146,7 @@ def test_missing_peer_source_records_observation_before_quiet_wait(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_completed_peer_dependency_restores_explicit_resume(tmp_path, isolated_effect, provider):
+def test_completed_peer_dependency_restores_explicit_resume(tmp_path, provider):
     registry, runtime, state, _ = mixed_wait_fixture(tmp_path, target_status="done")
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
     original = state.read_bytes()

@@ -1060,7 +1060,9 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
             else:
                 vision["vision_patch"]["advancement_policy"] = policy
             if scenario == "newer_evidence":
-                row["generated_at"] = (acknowledgement_at + timedelta(seconds=1)).isoformat()
+                # Equality is covered by cooldown. Even the next representable
+                # instant must rearm the review, including on fresh CLI replay.
+                row["generated_at"] = (acknowledgement_at + timedelta(microseconds=1)).isoformat()
             vision["todo_delta"] = [f"retain:{linked_todo_id}"] if scenario == "typed_wait" else []
     index.write_text("".join(json.dumps(row) + "\n" for row in rows))
     turn = f"verifytree-unbound-vision-{provider}-{scenario}-{policy or 'omitted'}"
@@ -1080,6 +1082,8 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         "--agent-id", AGENT, "--turn-instance-id", turn, "--include-detail", "scheduler",
     )
     replay = _guard(fresh_cli, turn)
+    assert first["heartbeat_receipt"]["status"] == "committed"
+    assert replay["heartbeat_receipt"]["status"] == "replayed"
     if scenario == "cooldown":
         for decision in (first, replay):
             assert decision["should_run"] is False
@@ -1117,7 +1121,11 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
             assert decision["should_run"] is True
             assert decision["effective_action"] == "autonomous_replan_required"
             obligation = decision["autonomous_replan_obligation"]
-            assert obligation["triggers"][0]["kind"] == "vision_acceptance_gap"
+            trigger = obligation["triggers"][0]
+            assert trigger["kind"] == "vision_acceptance_gap"
+            assert trigger["agent_id"] == AGENT
+            if scenario == "newer_evidence":
+                assert datetime.fromisoformat(trigger["generated_at"]) == acknowledgement_at + timedelta(microseconds=1)
             assert obligation["obligation_id"] != acknowledged_id
             assert obligation["obligation_id"] == decision["heartbeat_receipt"]["settlement_identity"]["replan_obligation_id"]
             assert "vision_recheck_deadline" not in decision["goal_frontier_projection"]
