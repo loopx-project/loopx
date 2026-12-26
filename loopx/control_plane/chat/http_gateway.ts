@@ -22,6 +22,14 @@ import {
   type Context as UsageContext,
   type Env,
 } from "../runtime/usage_statistics.ts";
+import type { JsonObject } from "../effect_program.ts";
+import type { OpenSessionOptions, TsChatOarRuntime } from "./chat_oar_runtime.ts";
+import {
+  CHAT_OAR_NATIVE_ROUTES,
+  CHAT_STORE_NATIVE_ROUTES,
+  tryHandleNativeSessionRoute,
+  type NativeSessionGatewayDeps,
+} from "./http_gateway_sessions.ts";
 
 export const CHAT_GATEWAY_HEALTH_PATH = "/api/chat/gateway/health";
 export const CHAT_USAGE_STATISTICS_PATH = "/api/chat/usage-statistics";
@@ -103,6 +111,13 @@ export interface ChatHttpGatewayOptions {
   readonly maxProxyBodyBytes?: number;
   readonly upstreamTimeoutMs?: number;
   readonly upstreamHealthTimeoutMs?: number;
+  readonly runtimeRoot?: string;
+  readonly oarRuntime?: TsChatOarRuntime;
+  readonly ownsOarRuntime?: boolean;
+  readonly ssePollIntervalMs?: number;
+  readonly sseHeartbeatIntervalMs?: number;
+  readonly syncTurnWaitTimeoutMs?: number | null;
+  readonly openSessionDefaults?: (session: JsonObject) => Partial<OpenSessionOptions>;
 }
 
 export interface ChatHttpGateway {
@@ -499,10 +514,12 @@ function sendError(
   status: number,
   origin: string | null,
   errorCode?: string,
+  extra?: Record<string, unknown>,
 ): void {
   const payload: Record<string, unknown> = {
     ok: false,
     error: compactText(message),
+    ...(extra ?? {}),
   };
   if (errorCode) {
     payload.error_code = compactText(errorCode, 80);
@@ -854,6 +871,128 @@ function proxyRequest(
   });
 }
 
+function proxyBufferedRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  body: Buffer,
+  options: {
+    readonly upstreamUrl: URL;
+    readonly hostTuple: readonly [string, number];
+    readonly origin: string | null;
+    readonly upstreamTimeoutMs?: number;
+  },
+): void {
+  if (res.destroyed || req.destroyed) return;
+  const targetPath = normalizeProxyTarget(req.url);
+  if (targetPath === null) {
+    sendEarlyProxyError(req, res, "invalid request target", 400, options.origin, "invalid_request_target");
+    return;
+  }
+
+  const headers = buildUpstreamHeaders(req, options.hostTuple);
+  delete headers["transfer-encoding"];
+  headers["content-length"] = body.byteLength;
+
+  const hostname = options.upstreamUrl.hostname.replace(/^\[|\]$/g, "");
+  const port = Number(options.upstreamUrl.port);
+  let settled = false;
+  let receivedHeaders = false;
+
+  const upstreamReq = http.request({
+    hostname,
+    port,
+    method: req.method,
+    path: targetPath,
+    headers,
+    agent: false,
+  });
+
+  const abortOnClientClose = () => {
+    if (!res.writableEnded) {
+      upstreamReq.destroy();
+    }
+  };
+  res.once("close", abortOnClientClose);
+
+  const failUpstream = () => {
+    if (settled) return;
+    settled = true;
+    res.off("close", abortOnClientClose);
+    if (!receivedHeaders && !res.headersSent && !res.writableEnded) {
+      sendEarlyProxyError(
+        req,
+        res,
+        "LoopX Chat upstream server is unavailable.",
+        503,
+        options.origin,
+        "chat_upstream_unavailable",
+      );
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  };
+
+  if (options.upstreamTimeoutMs !== undefined && options.upstreamTimeoutMs > 0) {
+    upstreamReq.setTimeout(options.upstreamTimeoutMs, () => {
+      if (!receivedHeaders) {
+        upstreamReq.destroy(new Error("upstream_timeout"));
+      }
+    });
+  }
+
+  upstreamReq.once("error", failUpstream);
+  upstreamReq.once("response", (upstreamRes) => {
+    receivedHeaders = true;
+    upstreamReq.setTimeout(0);
+    res.statusCode = upstreamRes.statusCode ?? 502;
+    if (upstreamRes.statusMessage) {
+      res.statusMessage = upstreamRes.statusMessage;
+    }
+    const isSse = copySafeResponseHeaders(upstreamRes, res);
+    if (isSse) {
+      if (res.getHeader("x-accel-buffering") === undefined) {
+        res.setHeader("X-Accel-Buffering", "no");
+      }
+      if (res.getHeader("cache-control") === undefined) {
+        res.setHeader("Cache-Control", "no-store");
+      }
+      req.socket?.setNoDelay(true);
+      res.flushHeaders();
+    }
+
+    const onDrain = () => upstreamRes.resume();
+    const cleanup = () => {
+      res.off("close", abortOnClientClose);
+      res.off("drain", onDrain);
+    };
+
+    upstreamRes.on("data", (chunk: Buffer) => {
+      if (res.writableEnded || res.destroyed) {
+        upstreamReq.destroy();
+        return;
+      }
+      const ok = res.write(chunk);
+      if (!ok && !upstreamRes.isPaused()) {
+        upstreamRes.pause();
+        res.once("drain", onDrain);
+      }
+    });
+    upstreamRes.once("end", () => {
+      settled = true;
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    });
+    upstreamRes.once("error", () => {
+      cleanup();
+      failUpstream();
+    });
+  });
+
+  upstreamReq.end(body);
+}
+
 export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttpGateway {
   const upstreamUrl = validateUpstreamUrl(options.upstreamUrl);
   if (typeof options.pythonVersion !== "string" || !PYTHON_VERSION_RE.test(options.pythonVersion)) {
@@ -866,6 +1005,19 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
   const version = options.version ?? readPackageVersion();
   const pythonVersion = options.pythonVersion;
   const channel = options.installChannel ?? detectInstallChannel();
+  const oarRuntime = options.oarRuntime;
+  const ownsOarRuntime = options.ownsOarRuntime === true;
+  const effectiveRuntimeRoot = options.runtimeRoot
+    ? path.resolve(options.runtimeRoot)
+    : oarRuntime?.runtimeRoot;
+  const activeSseControllers = new Set<AbortController>();
+  const activeSseTasks = new Set<Promise<void>>();
+  let closing = false;
+  const nativeRoutes: readonly string[] = Object.freeze([
+    ...NATIVE_CHAT_ROUTES,
+    ...(effectiveRuntimeRoot ? CHAT_STORE_NATIVE_ROUTES : []),
+    ...(oarRuntime ? CHAT_OAR_NATIVE_ROUTES : []),
+  ]);
 
   const usageContext = (): UsageContext => ({
     env,
@@ -970,6 +1122,13 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
     }
     const origin = origins.length === 1 ? origins[0] : null;
 
+    if (closing) {
+      res.setHeader("Connection", "close");
+      sendError(res, "LoopX Chat gateway is shutting down.", 503, origin, "chat_gateway_closing");
+      req.resume();
+      return;
+    }
+
     if (req.method === "OPTIONS") {
       res.writeHead(204, chatCorsResponseHeaders(origin));
       res.end();
@@ -990,7 +1149,7 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
           {
             ok: true,
             schema_version: "loopx_chat_http_gateway_health_v0",
-            native_routes: [...NATIVE_CHAT_ROUTES],
+            native_routes: [...nativeRoutes],
             upstream: {
               url: upstreamUrl.origin,
               reachable: upstream.reachable,
@@ -1016,29 +1175,87 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
       // Match Python ChatRequestHandler 1:1 (PUT and other methods return upstream 501).
     }
 
-    proxyRequest(req, res, {
-      upstreamUrl,
-      hostTuple,
-      origin,
-      maxProxyBodyBytes:
-        explicitMaxProxyBodyBytes ?? proxyBodyLimitBytes(rawPathname, req.method, CHAT_TURN_MAX_BODY_BYTES),
-      upstreamTimeoutMs: options.upstreamTimeoutMs,
-    });
+    const doProxy = (
+      proxyReq: http.IncomingMessage,
+      proxyRes: http.ServerResponse,
+      proxyOrigin: string | null,
+    ) => {
+      proxyRequest(proxyReq, proxyRes, {
+        upstreamUrl,
+        hostTuple,
+        origin: proxyOrigin,
+        maxProxyBodyBytes:
+          explicitMaxProxyBodyBytes ??
+          proxyBodyLimitBytes(rawPathname, proxyReq.method, CHAT_TURN_MAX_BODY_BYTES),
+        upstreamTimeoutMs: options.upstreamTimeoutMs,
+      });
+    };
+
+    if (effectiveRuntimeRoot) {
+      const deps: NativeSessionGatewayDeps = {
+        runtimeRoot: effectiveRuntimeRoot,
+        oarRuntime,
+        maxJsonBodyBytes,
+        maxTurnBodyBytes: explicitMaxProxyBodyBytes ?? CHAT_TURN_MAX_BODY_BYTES,
+        ssePollIntervalMs: options.ssePollIntervalMs,
+        sseHeartbeatIntervalMs: options.sseHeartbeatIntervalMs,
+        syncTurnWaitTimeoutMs: options.syncTurnWaitTimeoutMs,
+        openSessionDefaults: options.openSessionDefaults,
+        activeSseControllers,
+        activeSseTasks,
+        isClosing: () => closing,
+        corsHeaders: chatCorsResponseHeaders,
+        sendJson,
+        sendError,
+        readBoundedBody,
+        parseStrictJsonObject,
+        proxy: doProxy,
+        proxyBuffered: (proxyReq, proxyRes, body, proxyOrigin) => {
+          proxyBufferedRequest(proxyReq, proxyRes, body, {
+            upstreamUrl,
+            hostTuple,
+            origin: proxyOrigin,
+            upstreamTimeoutMs: options.upstreamTimeoutMs,
+          });
+        },
+      };
+      if (tryHandleNativeSessionRoute(deps, req, res, rawPathname, targetPath, origin)) {
+        return;
+      }
+    }
+
+    doProxy(req, res, origin);
   });
 
-  const close = (): Promise<void> =>
-    new Promise((resolve, reject) => {
-      server.closeAllConnections?.();
+  const close = async (): Promise<void> => {
+    closing = true;
+    const serverClosePromise = new Promise<void>((resolve, reject) => {
       server.close((error) => {
-        if (error) reject(error);
-        else resolve();
+        if (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") {
+          reject(error);
+        } else {
+          resolve();
+        }
       });
     });
+    for (const controller of activeSseControllers) {
+      controller.abort();
+    }
+    activeSseControllers.clear();
+    if (activeSseTasks.size > 0) {
+      await Promise.allSettled([...activeSseTasks]);
+    }
+    if (ownsOarRuntime && oarRuntime) {
+      await oarRuntime.close();
+    }
+    server.closeAllConnections?.();
+    await serverClosePromise;
+  };
 
   return {
     server,
     upstreamUrl,
-    nativeRoutes: NATIVE_CHAT_ROUTES,
+    nativeRoutes,
     close,
   };
 }

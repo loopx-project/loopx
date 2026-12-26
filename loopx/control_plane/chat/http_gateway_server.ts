@@ -4,11 +4,14 @@
  * Usage:
  *   node --experimental-strip-types loopx/control_plane/chat/http_gateway_server.ts \
  *     --host 127.0.0.1 --port 0 --upstream http://127.0.0.1:18980 \
- *     --python-version 3.12 [--usage-state-path <file>]
+ *     --python-version 3.12 [--usage-state-path <file>] \
+ *     [--runtime-root <dir> [--native-oar-runtime]]
  */
 
 import path from "node:path";
 import type { AddressInfo } from "node:net";
+import { OarSessionHub } from "../oar/session_hub.ts";
+import { TsChatOarRuntime } from "./chat_oar_runtime.ts";
 import {
   createChatHttpGateway,
   isLoopbackHost,
@@ -25,6 +28,8 @@ interface CliArgs {
   pythonVersion: string;
   version?: string;
   installChannel?: string;
+  runtimeRoot?: string;
+  nativeOarRuntime: boolean;
 }
 
 function parseArgs(argv: readonly string[]): CliArgs {
@@ -35,6 +40,8 @@ function parseArgs(argv: readonly string[]): CliArgs {
   let pythonVersion = "";
   let version: string | undefined;
   let installChannel: string | undefined;
+  let runtimeRoot: string | undefined;
+  let nativeOarRuntime = false;
 
   const requireValue = (flag: string, index: number): string => {
     const value = argv[index];
@@ -65,6 +72,10 @@ function parseArgs(argv: readonly string[]): CliArgs {
       version = requireValue(flag, ++i);
     } else if (flag === "--install-channel") {
       installChannel = requireValue(flag, ++i);
+    } else if (flag === "--runtime-root") {
+      runtimeRoot = path.resolve(requireValue(flag, ++i));
+    } else if (flag === "--native-oar-runtime") {
+      nativeOarRuntime = true;
     } else {
       throw new Error(`unknown flag: ${flag}`);
     }
@@ -80,15 +91,20 @@ function parseArgs(argv: readonly string[]): CliArgs {
   if (!PYTHON_VERSION_RE.test(pythonVersion)) {
     throw new Error("--python-version is required and must match 3.x (e.g. 3.12)");
   }
+  if (nativeOarRuntime && !runtimeRoot) {
+    throw new Error("--native-oar-runtime requires --runtime-root");
+  }
 
   return {
     host,
     port,
     upstream,
     pythonVersion,
+    nativeOarRuntime,
     ...(usageStatePath !== undefined ? { usageStatePath } : {}),
     ...(version !== undefined ? { version } : {}),
     ...(installChannel !== undefined ? { installChannel } : {}),
+    ...(runtimeRoot !== undefined ? { runtimeRoot } : {}),
   };
 }
 
@@ -101,12 +117,22 @@ function formatListenUrl(host: string, port: number): string {
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const bindHost = args.host.trim().replace(/^\[|\]$/g, "");
+  const oarRuntime =
+    args.nativeOarRuntime && args.runtimeRoot
+      ? new TsChatOarRuntime({
+          runtimeRoot: args.runtimeRoot,
+          hub: new OarSessionHub(),
+        })
+      : undefined;
   const gateway = createChatHttpGateway({
     upstreamUrl: args.upstream,
     usageStatePath: args.usageStatePath,
     pythonVersion: args.pythonVersion,
     version: args.version,
     installChannel: args.installChannel,
+    runtimeRoot: args.runtimeRoot,
+    oarRuntime,
+    ownsOarRuntime: oarRuntime !== undefined,
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -137,11 +163,13 @@ async function main(): Promise<void> {
       process.exit(0);
     }, 3_000);
     forceTimer.unref();
-    gateway.server.close(() => {
-      clearTimeout(forceTimer);
-      process.exit(0);
-    });
-    gateway.server.closeIdleConnections?.();
+    void gateway
+      .close()
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
   };
 
   process.once("SIGINT", shutdown);

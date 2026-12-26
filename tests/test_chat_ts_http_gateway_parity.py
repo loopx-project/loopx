@@ -58,27 +58,31 @@ def _start_python_chat_server(runtime_root: Path) -> tuple[ChatHTTPServer, threa
 def _start_ts_gateway(
     upstream_port: int,
     extra_env: dict[str, str],
+    extra_args: list[str] | None = None,
 ) -> tuple[subprocess.Popen[str], dict[str, Any]]:
     node = shutil.which("node")
     assert node is not None, "node 24 runtime is required for TS Chat HTTP Gateway parity test"
     env = {**os.environ, **extra_env}
+    cmd = [
+        node,
+        "--no-warnings",
+        "--experimental-strip-types",
+        str(GATEWAY_ENTRY),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--upstream",
+        f"http://127.0.0.1:{upstream_port}",
+        "--python-version",
+        f"{sys.version_info.major}.{sys.version_info.minor}",
+        "--install-channel",
+        "source",
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
     proc = subprocess.Popen(
-        [
-            node,
-            "--no-warnings",
-            "--experimental-strip-types",
-            str(GATEWAY_ENTRY),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--upstream",
-            f"http://127.0.0.1:{upstream_port}",
-            "--python-version",
-            f"{sys.version_info.major}.{sys.version_info.minor}",
-            "--install-channel",
-            "source",
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -289,6 +293,91 @@ def test_ts_chat_http_gateway_parity_with_python_server(
         assert gw_sse_hdrs["content-type"].startswith("text/event-stream")
         assert gw_sse_hdrs["x-accel-buffering"] == py_sse_hdrs["x-accel-buffering"] == "no"
         assert gw_sse_raw == py_sse_raw
+    finally:
+        if gw_proc is not None:
+            gw_proc.terminate()
+            try:
+                gw_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                gw_proc.kill()
+                gw_proc.wait(timeout=5)
+        py_server.shutdown()
+        py_thread.join(timeout=5)
+        py_server.server_close()
+
+
+def test_ts_chat_http_gateway_native_store_routes_parity_with_python(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".loopx").mkdir(parents=True)
+    goal_runtime_root = tmp_path / "goal-runtime"
+    goal_runtime_root.mkdir(parents=True)
+    monkeypatch.setattr("loopx.paths.DEFAULT_RUNTIME_ROOT", home / ".loopx")
+    monkeypatch.setattr("loopx.paths.LEGACY_RUNTIME_ROOT", home / ".codex" / "loopx")
+    env = {"HOME": str(home), "USERPROFILE": str(home)}
+
+    py_server, py_thread = _start_python_chat_server(goal_runtime_root)
+    gw_proc: subprocess.Popen[str] | None = None
+    try:
+        gw_proc, ready = _start_ts_gateway(
+            py_server.server_port,
+            env,
+            extra_args=["--runtime-root", str(goal_runtime_root)],
+        )
+        py_port = py_server.server_port
+        gw_port = int(ready["port"])
+
+        # Health advertises native store-backed routes.
+        h_status, _, h_raw = _http_request(gw_port, "GET", "/api/chat/gateway/health")
+        assert h_status == 200
+        health = json.loads(h_raw)
+        assert "/api/chat/sessions" in health["native_routes"]
+        assert "/api/chat/sessions/:session_id/turns/:turn_id/events" in health["native_routes"]
+
+        session = py_server.chat_store.create_session(
+            goal_id="goal-native-parity",
+            agent_id="opencode",
+            adapter_kind="oar_runtime",
+            upstream_thread_id="thread-native-parity",
+        )
+        session_id = str(session["session_id"])
+        turn, _ = py_server.chat_store.create_turn(
+            session_id,
+            client_turn_id="client-native-parity-1",
+            message="hello native",
+        )
+        turn_id = str(turn["turn_id"])
+        py_server.chat_store.append_event(session_id, turn_id, kind="turn.started", payload={"ok": True})
+        py_server.chat_store.append_event(session_id, turn_id, kind="answer.delta", payload={"text": "hi"})
+        py_server.chat_store.update_turn(session_id, turn_id, status="completed")
+        py_server.chat_store.append_event(session_id, turn_id, kind="turn.completed", payload={"ok": True})
+
+        # 1. GET /api/chat/sessions byte-for-byte parity (directly from Node 24).
+        py_sess_status, _, py_sess_raw = _http_request(py_port, "GET", "/api/chat/sessions")
+        gw_sess_status, _, gw_sess_raw = _http_request(gw_port, "GET", "/api/chat/sessions")
+        assert gw_sess_status == py_sess_status == 200
+        assert gw_sess_raw == py_sess_raw
+
+        # 2. Live SSE frames parity (directly from Node 24).
+        sse_path = f"/api/chat/sessions/{session_id}/turns/{turn_id}/events"
+        py_sse_status, py_sse_hdrs, py_sse_raw = _http_request(py_port, "GET", sse_path)
+        gw_sse_status, gw_sse_hdrs, gw_sse_raw = _http_request(gw_port, "GET", sse_path)
+        assert gw_sse_status == py_sse_status == 200
+        assert gw_sse_hdrs["content-type"].startswith("text/event-stream")
+        assert gw_sse_hdrs["x-accel-buffering"] == py_sse_hdrs["x-accel-buffering"] == "no"
+        assert gw_sse_raw == py_sse_raw
+
+        # 3. Last-Event-ID reconnect parity.
+        py_rec_status, _, py_rec_raw = _http_request(
+            py_port, "GET", sse_path, headers={"Last-Event-ID": "1"}
+        )
+        gw_rec_status, _, gw_rec_raw = _http_request(
+            gw_port, "GET", sse_path, headers={"Last-Event-ID": "1"}
+        )
+        assert gw_rec_status == py_rec_status == 200
+        assert gw_rec_raw == py_rec_raw
     finally:
         if gw_proc is not None:
             gw_proc.terminate()
