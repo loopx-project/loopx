@@ -989,14 +989,14 @@ def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_pa
     adapter.close_session()
 
 
-@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("declared,echo", [(True, False), (False, False), pytest.param(True, True, id="echo")])
 @pytest.mark.parametrize("provider,endpoint,runtime_id", [
     ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
     ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
 ])
 def test_managed_session_turn_executes_and_commits_on_oar(
     steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
-    declared: bool,
+    declared: bool, echo: bool,
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
@@ -1148,6 +1148,11 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     assert created
     assert finish(runtime, observed)["response"]["native_loopx"]["effects"]["host_invoked"]
 
+    if echo:
+        # A background tool finishes after the first answer. The host
+        # repeats the entire answer within the same root text stream.
+        answer = json.dumps(candidate)
+        fake_client.stream_events = [{"kind": "text_delta", "text": part} for part in (answer[:12], answer[12:])]
     accepted, created = service.submit(
         session["session_id"],
         agent_id=actor["agent_id"],
@@ -1156,7 +1161,9 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     )
     assert created
     completed = finish(runtime, accepted)
+    fake_client.stream_events = []
     result = completed["response"]["native_loopx"]
+    assert result["quota_slot_spend_count"] == 1
     assert result["status"] == "committed", json.dumps(result)
     assert result["effects"]["host_invoked"] is True
     assert result["effects"]["quota_spent"] is True
