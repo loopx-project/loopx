@@ -7,7 +7,7 @@ import pytest
 
 from canonical_authority_fixture import initialize_canonical_source_fixture
 from loopx.cli_runtime import report_json_text
-from loopx.contract import check_contract, display_report_value
+from loopx.contract import check_contract, display_report_value, scan_public_boundary
 from loopx.control_plane.goals.contract_health import (
     contract_error_diagnostic,
     contract_error_views,
@@ -697,3 +697,72 @@ def test_missing_state_guidance_keeps_other_skip_routes_unchanged() -> None:
             goal_id=GOAL_A,
         )
         assert payload == before
+
+
+def test_public_boundary_scan_skips_mypy_cache_binary_files(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("# Clean public doc\n", encoding="utf-8")
+    mypy_dir = tmp_path / ".mypy_cache" / "3.11"
+    mypy_dir.mkdir(parents=True)
+    (mypy_dir / "cache.db-shm").write_bytes(b"\xff\xfe\x00\x80invalid-utf8")
+    (mypy_dir / "cache.db-wal").write_bytes(b"\x80\x81\xfe\xffinvalid-utf8")
+
+    boundary = scan_public_boundary([tmp_path])
+
+    assert boundary["ok"] is True
+    assert boundary["unreadable_files"] == []
+    assert boundary["blocking_hits"] == []
+    assert boundary["scanned_files"] == 1
+
+    contract = check_contract(
+        registry_path=tmp_path / ".loopx" / "registry.json",
+        runtime_root_override=str(tmp_path / "runtime"),
+        scan_roots=[tmp_path],
+        limit=5,
+        allow_missing_registry=True,
+    )
+
+    assert contract["ok"] is True
+    assert contract["errors"] == []
+    assert contract["public_boundary_scan"]["unreadable_files"] == []
+
+
+def test_downgraded_credential_references_stay_out_of_warnings_while_blocking_hits_remain(
+    tmp_path: Path,
+) -> None:
+    auth_header = "Author" + "ization:"
+    bearer = "Bear" + "er"
+    doc = tmp_path / "doc.md"
+    doc.write_text(f"{auth_header} {bearer} $SERVICE_TOKEN\n", encoding="utf-8")
+
+    boundary = scan_public_boundary([tmp_path])
+
+    assert boundary["ok"] is True
+    assert boundary["blocking_hits"] == []
+    assert boundary["credential_reference_hits"] == ["doc.md:1: credential"]
+    assert boundary["warnings"] == []
+
+    contract = check_contract(
+        registry_path=tmp_path / ".loopx" / "registry.json",
+        runtime_root_override=str(tmp_path / "runtime"),
+        scan_roots=[tmp_path],
+        limit=5,
+        allow_missing_registry=True,
+    )
+
+    assert contract["ok"] is True
+    assert contract["errors"] == []
+    assert contract["public_boundary_scan"]["warnings"] == []
+    assert "doc.md:1: credential" not in contract["warnings"]
+    assert not any(item.endswith(": credential") for item in contract["warnings"])
+    assert "credential references downgraded: 1 non-literal hits" in contract["checks"]
+    assert "public boundary scan clean: 1 files" in contract["checks"]
+
+    real_value = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    (tmp_path / "leak.md").write_text(f"{auth_header} {bearer} {real_value}\n", encoding="utf-8")
+
+    leaked = scan_public_boundary([tmp_path])
+
+    assert leaked["ok"] is False
+    assert leaked["blocking_hits"] == ["leak.md:1: credential"]
+    assert leaked["credential_reference_hits"] == ["doc.md:1: credential"]
+    assert leaked["warnings"] == []

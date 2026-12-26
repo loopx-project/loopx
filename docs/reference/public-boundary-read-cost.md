@@ -27,18 +27,24 @@ uploads/messages are not automatically covered by a successful file check.
 选择当前存在的变更文件。这不是统一外发拦截器：生成文本的 presentation guard
 保留既有独立 owner 和策略，任意上传或消息不因文件检查成功而自动获得覆盖。
 
-The existing scanner retains all rule locations in `hits`. Literal credentials,
-private source/path content and non-public registries remain blockers in
-`blocking_hits`. A private IP alone is ambiguous: it remains a located warning,
-as do existing credential environment/example references. These warnings do not
-block the check and are labelled **completed with warnings**, never clean. This
-is heuristic assistance, not proof that arbitrary content is safe or secret.
+The existing scanner retains non-credential rule locations in `hits`. Literal
+credentials, private source/path content and non-public registries remain
+blockers in `blocking_hits`. Non-literal credential environment/example
+references are recorded separately in `credential_reference_hits` and counted in
+the checks summary instead of being copied into `warnings`. A private IP alone is
+ambiguous: it remains a located warning. Neither such warnings nor downgraded
+credential references block the check: warnings label it **completed with
+warnings**, never clean, while downgraded credential references stay visible in
+`credential_reference_hits` and the checks summary. This is heuristic assistance,
+not proof that arbitrary content is safe or secret.
 
-既有扫描器在 `hits` 保留全部规则定位，`blocking_hits` 保留字面凭据、私有来源/
-路径内容及非公开 registry 等阻断项。单独内网 IP 属于含糊信号，仍显示带位置的
-提示；原有凭据环境变量/示例引用同样提示。提示不阻断检查，显示为
-**completed with warnings**，不称 clean。规则是辅助检查，不能证明任意内容安全
-或含有秘密。
+既有扫描器在 `hits` 保留非凭据规则定位，`blocking_hits` 保留字面凭据、私有来源/
+路径内容及非公开 registry 等阻断项。非字面凭据环境变量/示例引用另存入
+`credential_reference_hits`，并在检查摘要中计数，不再复制进 `warnings`。单独
+内网 IP 属于含糊信号，仍显示带位置的提示。提示与降级的凭据引用均不阻断检查：
+提示使检查显示为 **completed with warnings**，不称 clean；降级的凭据引用仍在
+`credential_reference_hits` 与检查摘要中可见。规则是辅助检查，不能证明任意内容
+安全或含有秘密。
 
 Missing roots, unreadable directories/files and undecodable UTF-8 fail the check.
 Explicit private-file/directory selection cannot hide behind Git ignore or
