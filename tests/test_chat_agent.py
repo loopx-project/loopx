@@ -2350,6 +2350,36 @@ def test_chat_provider_override_does_not_select_managed_goal_executor_provider(m
         assert "modelProvider" not in start["params"]
 
 
+@pytest.mark.parametrize("missing", [None, "threadId", "id", "status", "unknown", "compaction"])
+def test_native_task_only_confirms_a_bound_completion(monkeypatch, tmp_path, missing):
+    session = chat_agent.CodexChatAgentSession(
+        process=_FakeAppServerProcess(), messages=queue.Queue(), thread_id="thread-fixture",
+        work_dir=tmp_path, _launch_guard=contextlib.nullcontext,
+    )
+    params = {"threadId": session.thread_id, "turnId": "turn-fixture"}
+    terminal = {"threadId": session.thread_id, "turn": {"id": "turn-fixture", "status": "completed"}}
+    events = []
+    if missing == "compaction":
+        events.append({"method": "item/completed", "params": {**params, "item": {"type": "contextCompaction"}}})
+    elif missing == "unknown":
+        terminal["turn"]["status"] = "unknown"
+    elif missing:
+        (terminal if missing == "threadId" else terminal["turn"]).pop(missing)
+    events.extend([
+        {"method": "item/agentMessage/delta", "params": {**params, "delta": "Result retained."}},
+        {"method": "turn/completed", "params": terminal},
+    ])
+    monkeypatch.setattr(session, "_request", lambda *a, **kw: {"turn": {"id": "turn-fixture"}})
+    monkeypatch.setattr(session, "_next_event", lambda **kw: events.pop(0))
+    confirmed = []
+    response = chat_runtime.CodexAppServerAdapter(session).start_native_task_turn(
+        "Review the result.", None, {"type": "readOnly", "networkAccess": False},
+        on_task_completed=lambda turn, usage: confirmed.append(turn),
+    )
+    assert response["message"] == "Result retained."
+    assert confirmed == (["turn-fixture"] if missing is None else [])
+
+
 @pytest.mark.parametrize("commentary", ["I will read the context.", '{"answer":"not-final"}'])
 @pytest.mark.parametrize("final_phase", [None, "final_answer"])
 def test_structured_turn_uses_completed_answer_not_commentary_or_partial_deltas(
