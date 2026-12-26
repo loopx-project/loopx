@@ -13,7 +13,7 @@ from loopx.capabilities.native_chat.conversation_bindings import ChatConversatio
 from loopx.extensions.lark.conversation_identity import identity_ref
 
 
-@pytest.mark.parametrize("fault", ["revoked", "reservation-crash"])
+@pytest.mark.parametrize("fault", ["revoked", "reservation-crash", "resumed-writer"])
 def test_original_project_worker_reviews_existing_partial_results_without_business_replay(ordinary, monkeypatch, fault):  # noqa: F811
     from datetime import datetime, timedelta, timezone
     from pathlib import Path
@@ -63,16 +63,30 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
         ended = store.load_turn(sid, original["turn_id"])
         old_bytes = store._turn_path(sid, original["turn_id"]).read_bytes()
         native = ended["upstream_turn_id"]
+        # A crashed host may leave a final answer but no persisted command or live terminal.
+        effects = [] if fault == "resumed-writer" else [{"turnId": native, "item": {
+            "id": "effect", "type": "commandExecution", "status": "failed", "exitCode": 130}}]
         inventory.write_text(json.dumps({"turns": [{"id": native, "status": "completed"}],
-            "items": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}},
-                {"turnId": native, "item": {"id": "effect", "type": "commandExecution", "status": "failed", "exitCode": 130}},
+            "items": [{"turnId": native, "item": {"id": "user", "type": "userMessage"}}, *effects,
                 {"turnId": native, "item": {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": partial}}],
             "background": [{"itemId": "effect", "processId": "owned"}] if fault == "background" else []}))
+        if fault == "resumed-writer":
+            original_owner = runtime.adapters[sid]
+            thread = store.load_session(sid)["upstream_thread_id"]
+            assert original_owner.completed_work_observation(thread_ids=[thread], turn_id=native)
+            assert not original_owner.session.owns_unfinished_work("another-turn")
+            assert original_owner.completed_work_observation(thread_ids=["another-thread"], turn_id=native) is None
         artifact = workspace / "existing-result.md"
         artifact.write_text("Already produced by the original execution.\n")
         retained = artifact.read_bytes()
         if fault not in {"owned-adapter", "background"}:
             runtime.adapters.pop(sid).close_session()
+        if fault == "resumed-writer":
+            replacement = runtime._ensure_adapter(store.load_session(sid), work_dir=workspace, objective="")
+            assert replacement is not original_owner and replacement.upstream_thread_id == thread
+            assert not original_owner.session.owns_unfinished_work(native)
+            assert replacement.healthcheck() and not replacement.session.read_only_review
+            assert replacement.completed_work_observation(thread_ids=[thread], turn_id=native) is None
         owner = runtime.adapters.get(sid)
         Path(store.load_session(sid)["codex_home"]).mkdir(parents=True, exist_ok=True)
         if fault == "source-changed":

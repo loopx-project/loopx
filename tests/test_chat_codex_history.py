@@ -131,7 +131,7 @@ def test_history_guard_rechecks_after_native_start_before_publishing(conversatio
     runtime.close()
 
 
-@pytest.mark.parametrize("fault", [None, "image-view", "known-later", "settled-command", "later-settled-command",
+@pytest.mark.parametrize("fault", [None, "restored", "image-view", "known-later", "settled-command", "later-settled-command",
     "later-image-view", "later-image-moved",
     "command-no-exit", "command-open", "command-invalid-clock", "command-signal", "command-timeout", "command-bool-exit",
     "command-no-output", "command-bool-clock", "command-zero-exit",
@@ -219,6 +219,7 @@ def test_completed_work_readback_requires_stable_correlated_settled_inventory(fa
         return iter(rows)
 
     native = SimpleNamespace(thread_id="native", work_dir=Path("/synthetic/notes"), response_timeout_sec=.1, _control_items=items,
+        owns_unfinished_work=lambda tid: tid == "original-turn" and fault != "restored",
         _background_terminals=lambda deadline: [{"processId": "live"}] if fault == "background" else [])
     proof = completed_work_readback(native, "original-turn", known_turn_ids={"later"}
         if fault in {"known-later", "later-settled-command", "later-image-view", "later-image-moved", "later-failed-effect", "later-moving-items", "later-unknown"} else None)

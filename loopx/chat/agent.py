@@ -222,6 +222,8 @@ class CodexChatAgentSession:
     _message_dispatch_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False
     )
+    # A resumed thread restores history, never the old app-server's terminal inventory.
+    _unfinished_turns: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
     _command_items: dict[str, set[str]] = field(default_factory=dict, repr=False)
     _command_items_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _host_model_auth: Any = field(default=None, repr=False)
@@ -1181,6 +1183,10 @@ class CodexChatAgentSession:
             raise self._runtime_error("Codex returned an unbound command item.")
         return item_id
 
+    def owns_unfinished_work(self, turn_id: str | None) -> bool:
+        return (isinstance(turn_id, str) and not self.read_only_review and (self.thread_id, turn_id) in self._unfinished_turns
+                and self.process is not None and self.process.poll() is None)
+
     def background_turn_ids(self, turn_ids: list[str]) -> list[str]:
         """Observe live terminals owned by the supplied canonical native Turns."""
         candidates = list(dict.fromkeys(turn_ids))
@@ -1464,7 +1470,7 @@ class CodexChatAgentSession:
             deadline=start_deadline,
             **({"write_guard": turn_start_guard} if turn_start_guard is not None else {}),
         )
-        turn_id = _extract_id(turn_result, "turn", "turnId")
+        started_turn_id = turn_id = _extract_id(turn_result, "turn", "turnId")
         task_usage: Mapping[str, object] | None = None
         self.current_turn_id = turn_id
         with self._command_items_lock:
@@ -1652,6 +1658,11 @@ class CodexChatAgentSession:
         response = native_turn_response(self, raw_response, output_schema=output_schema,
                                         reply_image_turn_id=reply_image_turn_id, reply_documents=reply_documents,
                                         envelope_intents=envelope_intents)
+        # Retain only unfinished requests observed on this transport. Writable
+        # continuation still needs the complete native inventory at dispatch.
+        if (not _native_task and not self.read_only_review and output_schema is None and response.get("unfinished_work")
+                and started_turn_id and started_turn_id == event_turn_id and event_thread_id and event_thread_id == self.thread_id):
+            self._unfinished_turns.add((self.thread_id, started_turn_id))
         if output_schema is None and on_event:
             if not _native_task and (
                 CHAT_REVIEW_OPEN_TAG not in raw_response

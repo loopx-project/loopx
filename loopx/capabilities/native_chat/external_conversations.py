@@ -178,8 +178,9 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             from .codex_adapter import CodexAppServerAdapter
             with self.controller.lock:
                 adapter = self.controller.adapters.get(row["session_id"])
-            live_work_owner = (isinstance(adapter, CodexAppServerAdapter) and not adapter.session.read_only_review
-                and adapter.upstream_thread_id == session["upstream_thread_id"])
+            if isinstance(adapter, CodexAppServerAdapter) and adapter.upstream_thread_id == session["upstream_thread_id"]:
+                live_work_owner = (adapter.session.owns_unfinished_work(turn.get("upstream_turn_id"))
+                                   if unfinished else not adapter.session.read_only_review)
         if retained_review is not None:
             events += store.events_after(session["session_id"], retained_review["turn"]["turn_id"], None)
         # This only selects read-only result probes. Adoption still requires
