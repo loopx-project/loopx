@@ -5,8 +5,8 @@
 这份练习展示底层工作状态，供需要直接检查 CLI 的开发者选读。普通试用从 AI 助手入门开始。
 
 创建一个临时 Goal，检查一份发布说明，再从新的 CLI 进程读回结果。
-示例使用 POSIX shell、LoopX 2.3.0、受支持的 Node（22 系列需
-22.22.3 或更新版本）和 `jq`。尚未安装 `loopx` 时，先看[安装指南](../../../guides/getting-started.md)。
+示例使用 POSIX shell、LoopX 2.4.5、Node.js 24.21.0 或更新版本（Node 24
+LTS）和 `jq`。尚未安装 `loopx` 时，先看[安装指南](../../../guides/getting-started.md)。
 
 | 术语 | 在这个例子里 |
 | --- | --- |

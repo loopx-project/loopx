@@ -21,7 +21,7 @@
 当前助手，再重新打开它。看到一份设置预览，还不能确认任务已开始；
 宿主无法启用续跑时，请助手告诉你具体缺哪一步，再决定如何继续。
 
-上述入口来自 [LoopX 2.3.0](https://github.com/loopx-project/loopx/releases/tag/v2.3.0)。
+上述入口来自 [LoopX 2.4.5](https://github.com/loopx-project/loopx/releases/tag/v2.4.5)（需要 Node.js 24.21.0 或更新版本，详见[安装指南](../../../guides/installing-loopx.md)）。
 其他助手可查[各宿主的入口和续跑方式](../../../guides/newcomer-command-path.md#choose-the-loop-driver)。
 手边没有失败测试，可以用[修 Bug 练习项目](../../../guides/first-bugfix-loop.zh-CN.md)。
 

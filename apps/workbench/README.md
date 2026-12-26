@@ -227,7 +227,7 @@ loopx workbench stop
 `status` 只读检查实际服务及 Core 连通性，不创建配置、不签发登录链接。
 `stop` 保留配置和会话数据，存在运行中的 Agent 时拒绝停止；明确要中断时使用
 `loopx workbench stop --force`。Core 仍独立管理，以上命令不会启动、替换或停止 Core。
-已有本机 Core 时，`status` 应显示 `http://127.0.0.1:8767`、可达且 `managed: false`。Core 不可达时，仍可使用普通 Agent 会话。
+已有本机 Core 时，`status` 应显示 `http://127.0.0.1:8767`、可达且 `managed: false`。Core 不可达时，仍可使用普通 Agent 会话。注意：对尚未启动的自定义 `--state-dir` 执行 `status` 时，也会按默认规则探测 `LOOPX_WORKBENCH_LOOPX_CORE_URL`（默认 `http://127.0.0.1:8767`，显示 `managed: false`）以支持无感复用已有 Core；如需隔离 Core，请在启动时传入 `--with-core --core-port <port>` 或在该目录 `.env` 中显式设置 `LOOPX_WORKBENCH_LOOPX_CORE_URL`。另外，macOS / Linux 下 Unix socket 路径受 103 字节上限约束（含 `data/<role>/calli.sock`），自定义 `--state-dir` 或 `LOOPX_WORKBENCH_DATA_DIR` 请使用较短路径。
 
 首次启动会生成登录 token，并使用当前 LoopX 运行时的全局注册表。已登记的 Goal 可以在 Goal 列表里查看。要让普通 Agent 自动使用相应目录，还需要匹配本机 Core 的项目写授权。若要自己指定目录，可在启动时使用 `--workdir ./project`。目录选择、注册表覆盖和停止后切换的用法见[安装指南](docs/install-agent.md#用-loopx-cli-管理-workbench)。
 
