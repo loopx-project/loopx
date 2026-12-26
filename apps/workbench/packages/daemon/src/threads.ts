@@ -10,7 +10,7 @@ import { LarkChannel } from './channels/lark.js';
 import { PersonalService } from './personal.js';
 import { LoopDiscovery } from './loop-discovery.js';
 import { LoopGoalDraft } from './loop-goal-draft.js';
-import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
+import { AutoHandover, type AutoHandoverView, type HandoverTarget } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
 import {
@@ -561,9 +561,10 @@ export class ThreadManager {
   /** Read-only goal drafts for starters and candidates; nothing to close at shutdown. */
   readonly loopGoalDraft: LoopGoalDraft;
 
-  /** Marks the timeline: the quota came back and the daemon resent the failed turn by itself. */
-  recordQuotaResume(id: string, resetsAt: string | null): void {
-    this.emitThreadEvent(id, null, 'handover.resume', { ...(resetsAt ? { resetsAt } : {}) });
+  /** The quota is healthy but the ask could not start. Release independently queued messages. */
+  releaseQuotaQueue(id: string): void {
+    this.autoHandover.clearNotice(id);
+    this.startNextQueued(id);
   }
 
   /** The person's 「额度恢复后自动继续」 on an exhausted turn, or its cancel. */
@@ -3772,7 +3773,8 @@ export class ThreadManager {
   private async startTurnReady(
     threadId: string,
     input: { [routerSignalKeys]?: string[]; [subscribedSignal]?: SubscribedWorkerInput; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
-    delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
+    delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void;
+      onCommit?: { events: StoredEvent[]; notify: () => void } },
     fromQueue = false,
     reservedTurnId?: string,
     admission?: QueuedTurn['beforeStart'] | HandoffAdmission,
@@ -4031,11 +4033,22 @@ export class ThreadManager {
           ...(input.scheduled === true ? { scheduled: true } : {}),
           ...(input.review === true ? { review: true } : {}),
           ...(input.proactive === true ? { proactive: true } : {}),
-        });
+        }, delivery?.onCommit?.events);
         if (prepared?.direct) return this.coordination?.recordDirectNotice(started, prepared.direct);
       });
       publishDirectNotice?.();
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
+    if (delivery?.onCommit) {
+      // The turn is already durable. A disconnected observer cannot undo admission, silence
+      // another observer, or stop the runner for the turn SQLite says has started.
+      const notify = (observer: () => void) => {
+        try { observer(); } catch (error) { console.warn('Could not publish a committed quota retry', error); }
+      };
+      for (const event of delivery.onCommit.events) {
+        for (const listener of this.listeners) notify(() => listener(event));
+      }
+      notify(delivery.onCommit.notify);
+    }
     void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
   }
@@ -4125,7 +4138,8 @@ export class ThreadManager {
       });
     }
   }
-  async retryAutoHandoverTurn(id: string, failedTurn: string): Promise<void> {
+  async retryAutoHandoverTurn(id: string, failedTurn: string,
+    resume?: { resetsAt: string | null; claim: () => void; committed: () => void }): Promise<void> {
     await this.stopBackgroundTurn(id);
     const failed = this.store.listTurnEvents(id, failedTurn).find(e => e.type === 'turn.started');
     if (!failed) throw new HttpError(409, 'failed turn not found');
@@ -4136,9 +4150,16 @@ export class ThreadManager {
     });
     const text = String(failed.data.displayText ?? failed.data.text ?? '');
     const turnId = randomUUID();
+    const onCommit = resume ? { events: [] as StoredEvent[], notify: resume.committed } : undefined;
     await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, ...(failed.data.childTaskReport ? { childTaskReport: failed.data.childTaskReport as ChildTaskReport } : {}), images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
       turnId, source: { retry: failedTurn }, displayText: text,
-      claim: () => this.coordination?.retryHandoverTurn(id, failedTurn, turnId),
+      onCommit,
+      claim: () => {
+        resume?.claim();
+        this.coordination?.retryHandoverTurn(id, failedTurn, turnId);
+        if (resume && onCommit) this.emitThreadEvent(id, null, 'handover.resume',
+          { ...(resume.resetsAt ? { resetsAt: resume.resetsAt } : {}) }, onCommit.events);
+      },
     }, true);
   }
 
@@ -4669,6 +4690,7 @@ export class ThreadManager {
     const isChildTaskReport = Boolean(start?.data.childTaskReport);
     if (!start?.data.handover && !start?.data.control) this.autoHandover.reserve(thread.id, turnId);
     let finalStatus: ThreadRecord['status'] = 'idle';
+    let finishPark: ((parked: boolean) => void) | undefined;
     // A finished turn is something new to look at. A turn the user stopped is not.
     let unread = true;
     let silentDigest = false;
@@ -4749,6 +4771,7 @@ export class ThreadManager {
         finalStatus = 'error';
         const message = result.error ?? 'agent error';
         const code = result.errorCode ?? (this.adapters.get(thread.agent)?.planExhausted?.(message) ? 'plan_exhausted' : undefined);
+        if (code === 'plan_exhausted') finishPark = this.quotaResume.afterExhaustion(thread.id);
         this.emitThreadEvent(thread.id, turnId, 'turn.error', {
           message,
           ...(code ? { code, ...(code === 'permission_refused' ? { refused: result.refused ?? [] } : {}) } : {}),
@@ -4785,6 +4808,7 @@ export class ThreadManager {
       finalStatus = 'error';
       const message = err instanceof Error ? err.message : String(err);
       const exhausted = this.adapters.get(thread.agent)?.planExhausted?.(message);
+      if (exhausted) finishPark = this.quotaResume.afterExhaustion(thread.id);
       this.emitThreadEvent(thread.id, turnId, 'turn.error', { message, ...(exhausted ? { code: 'plan_exhausted' } : {}) });
       await this.dropSession(thread.id);
     } finally {
@@ -4820,16 +4844,14 @@ export class ThreadManager {
         void this.refreshGoal(thread.id);
         const settling = this.autoHandover.settled(thread.id, turnId);
         this.settlingHandovers.add(settling);
-        let settled: SettledOutcome = 'none';
-        try { settled = await settling; } finally { this.settlingHandovers.delete(settling); }
-        // The turn died of plan exhaustion and the handover did not move the work away: a spot
-        // where the resume watch belongs (armed here when the global setting is on, by the
-        // exhausted turn's card otherwise).
-        const failed = this.store.listTurnEvents(thread.id, turnId).find(e => e.type === 'turn.error');
-        if (failed?.data.code === 'plan_exhausted' && settled !== 'moved') {
-          if (!this.running.has(thread.id) && !this.threadView(thread.id).waiting) this.quotaResume.parked(thread.id);
-        } else {
-          this.startNextQueued(thread.id);
+        let parked = false;
+        try {
+          const settled = await settling;
+          if (finishPark && settled !== 'moved') parked = !this.running.has(thread.id) && !this.threadView(thread.id).waiting;
+          else this.startNextQueued(thread.id);
+        } finally {
+          this.settlingHandovers.delete(settling);
+          finishPark?.(parked);
         }
       }
     }
@@ -5376,7 +5398,8 @@ export class ThreadManager {
     };
   }
 
-  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): StoredEvent {
+  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>,
+    publishOnCommit?: StoredEvent[]): StoredEvent {
     if (turnId && (type === 'turn.done' || type === 'turn.error')) this.approvalTurns.delete(turnId);
     if (type === 'turn.done' && turnId && this.quietTurns.has(turnId) && data.stopReason !== 'cancelled') data = { ...data, quiet: true };
     if (type === 'turn.started') {
@@ -5393,7 +5416,8 @@ export class ThreadManager {
     const stored = this.store.appendEvent(threadId, turnId, type, data);
     // Turn timing is computed once, when the turn ends; a deferred task keeps it off the turn's tail.
     if (turnId && (type === 'turn.done' || type === 'turn.error') && !data.imported && !data.fromTerminal) this.recordTurnStats(threadId, turnId);
-    for (const l of this.listeners) l(stored);
+    if (publishOnCommit) publishOnCommit.push(stored);
+    else for (const listener of this.listeners) listener(stored);
     return stored;
   }
 
