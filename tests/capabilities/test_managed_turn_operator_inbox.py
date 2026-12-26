@@ -637,8 +637,13 @@ def test_deferred_inbox_read_exhausted_lock_timeout_reports_goal_lock_wait(
     sid, agent = session["session_id"], actor["agent_id"]
     _deliver(runtime, actor, allow_workspace=True)
     waits: list[float] = []
-    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
-    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    real_sleep = execution.time.sleep
+    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.011, 0.022))
+    monkeypatch.setattr(
+        execution.time,
+        "sleep",
+        lambda delay: waits.append(delay) if delay in (0.011, 0.022) else real_sleep(delay),
+    )
     attempts = 0
 
     def always_timeout(*args, **kwargs):
@@ -657,4 +662,4 @@ def test_deferred_inbox_read_exhausted_lock_timeout_reports_goal_lock_wait(
     assert response2["native_loopx"]["result_kind"] == "wait"
     assert "Goal lock" in response2["message"]
     assert "original receipts" not in response2["message"]
-    assert attempts == 3 and waits == [0.01, 0.02]
+    assert attempts == 3 and waits == [0.011, 0.022]
