@@ -128,6 +128,34 @@ an identity.
 }
 ```
 
+### Finding a peer before taking action
+
+For overlap, a dependency or independent review, use
+`agent-directory --goal-id <goal> --agent-id <self>`. Adding `--routing-for`
+explains the caller's ranking and skips the roster. A page with another
+registered peer gives a registered caller `collaboration` guidance once.
+This read sends no messages and performs no repository checks.
+
+1. Start with `work.todo_id` and `work.claimed_by`. For a matching same-Goal
+   claim, `work.record_refs` can point to that Todo's own evidence or note.
+   Row references, last activity and the lease summary (`lease_scope=agent`)
+   can come from other tasks. Inspect the exact Todo and its task lease
+   before changing ownership. Missing records or stale activity leave
+   execution unknown.
+2. A blocked or deferred claim may expose `work.resume_dependency` with a
+   typed kind and target. A Todo or monitor identifies related work. A
+   qualified PR identifies a merge dependency only. Confirm authorship and
+   the current remote revision separately. For example, a local candidate
+   on a matching branch can differ from the published head during a rebase.
+   Reconcile with the author before duplicating work. A matching head
+   still needs independent validation.
+3. Where authorized, look up linked requests with `manager-inbox status`
+   and `--related-todo-id`. Reuse the existing request where possible.
+   For same-host assistance, use `manager-inbox request` or bound
+   `request_peer`. Check delivery, returned evidence and the requester's
+   disposition separately. Transferring execution additionally requires
+   receiver acceptance and the handoff and ownership checks.
+
 Rules:
 
 - a row exists per registered Agent of the Goal, whether or not it is running;

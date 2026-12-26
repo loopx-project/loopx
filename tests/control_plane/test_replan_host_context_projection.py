@@ -368,6 +368,8 @@ def test_replan_guidance_survives_cli_and_host_compaction_without_new_authority(
     assert "--registry" in advice and "--runtime-root" in advice
     assert "capability list --outcomes" in advice
     assert "agent-directory --goal-id <goal> --agent-id <self> --routing-for <action-kind>" in advice
+    assert "omit --routing-for to find peers" in advice
+    assert "manager-inbox request" not in advice
     assert "configure-goal" not in advice
     assert "capability show <id>" in advice
     assert "capability inspect --goal-id <goal> --setting <setting-id> --format json" in advice

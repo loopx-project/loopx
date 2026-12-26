@@ -201,7 +201,8 @@ const REPLAN_PLANNING_GUIDANCE = [
     "An empty Todo queue is not a scope limit. Otherwise explain why no such step remains; " +
     "do not invent work or consume budget merely to stay active.",
   "Use existing Vision/path_delta for evidence, judgment and justified no-change. " +
-    "If responsibilities may change, check agent-directory --goal-id <goal> --agent-id <self> --routing-for <action-kind>. " +
+    "For role changes check agent-directory --goal-id <goal> --agent-id <self> --routing-for <action-kind>. " +
+    "For overlap, dependencies or independent review, omit --routing-for to find peers before duplicating work. " +
     "Use goal-acceptance prepare-objective or native prepare_goal_objective for direct user changes to this Goal's purpose or lasting duties. " +
     "Keep commitments. Reconcile its Todos. Explicit new Goals use creation. Distinguish scope conflicts, evidence gaps and stale display. " +
     "Reuse pending proposals and inline facts. Read only missing context. No polls or per-Turn revision receipts. " +

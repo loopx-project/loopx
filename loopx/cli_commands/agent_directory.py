@@ -177,6 +177,14 @@ def render_agent_directory(payload):
             f"{work.get('todo_status') or ''} {work.get('priority') or ''} "
             f"claim_age={work.get('claim_age_state') or 'n/a'}{membership}"
         )
+        if work.get("claimed_by"):
+            lines[-1] += f" claimed_by={work['claimed_by']}"
+        if work.get("record_refs"):
+            lines[-1] += " records=" + ",".join(work["record_refs"])
+        if dependency := work.get("resume_dependency"):
+            lines[-1] += f" waits_for={dependency['kind']}:{dependency['target']}"
+    for step, guidance in (payload.get("collaboration") or {}).items():
+        lines.append(f"{step}: {guidance}")
     rollup = payload.get("rollup")
     if rollup:
         lines.append(
