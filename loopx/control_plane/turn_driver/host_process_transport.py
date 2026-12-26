@@ -31,6 +31,7 @@ _WINDOWS_COMMAND_RELAY = "import subprocess,sys;sys.exit(subprocess.call(sys.arg
 # LoopX run inside the Host cannot overwrite its parent's record.
 HOST_PROCESS_RECORD_ENV = "LOOPX_HOST_PROCESS_RECORD"
 HOST_PROCESS_PARENT_ENV = "LOOPX_HOST_PROCESS_PARENT"
+HOST_LEASE_SUPERVISED_ENV = "LOOPX_LEASE_SUPERVISED_EXTERNALLY"
 HOST_PROCESS_RECORD_SCHEMA_VERSION = "loopx_host_process_record_v0"
 # Drain facts read back from a record; the caller's typed decision interprets them.
 HOST_PROCESS_NOT_LAUNCHED = "not_launched"
@@ -546,10 +547,13 @@ def _bridge_record_scope(
     bridge_environment = os.environ.copy() if environment is None else dict(environment)
     record_value = bridge_environment.pop(HOST_PROCESS_RECORD_ENV, "")
     supervision = bridge_environment.pop(HOST_PROCESS_PARENT_ENV, "direct")
+    bridge_environment.pop(HOST_LEASE_SUPERVISED_ENV, None)
     if supervision not in {"direct", "leased"}:
         raise ValueError("invalid managed Host supervision scope")
     record_path = Path(record_value) if record_value else None
     supervises = HOST_PROCESS_SUPERVISES_HOST
+    if delegated_lease is not None:
+        bridge_environment[HOST_LEASE_SUPERVISED_ENV] = "1"
     if record_path is not None and delegated_lease is not None:
         # A leased run starts the private leased CLI, which records the actual
         # Host it starts under the owner's record. This supervisor records its

@@ -229,6 +229,26 @@ def execute_turn_run_once(
         task_lease_epoch = initial_lease_epoch
         rebound_lease_active = False
         cached_completion_lease: dict[str, Any] | None = None
+        lease_keepalive = None
+        if (
+            args.execute
+            and isinstance(initial_lease_proof, Mapping)
+            and initial_lease_epoch is not None
+            and selected_todo.get("todo_id")
+        ):
+            from ..control_plane.turn_driver.task_lease_keepalive import (
+                ActiveTaskLeaseKeepalive,
+            )
+
+            lease_keepalive = ActiveTaskLeaseKeepalive(
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                todo_id=str(selected_todo["todo_id"]),
+                agent_id=args.agent_id,
+                lease_proof=initial_lease_proof,
+                lease_epoch=int(initial_lease_epoch),
+            )
 
         def resolve_completion_lease() -> dict[str, Any]:
             nonlocal cached_completion_lease
@@ -246,6 +266,10 @@ def execute_turn_run_once(
                         proof = resolve_codex_completion_lease(
                             runtime_root, settlement_identity, proof, initial_lease_epoch,
                         )
+                    elif lease_keepalive is not None:
+                        renewed = lease_keepalive.renewed_lease_proof()
+                        if renewed is not None:
+                            proof = renewed
                     cached_completion_lease = {
                         "task_lease_idempotency_key": proof.get("idempotency_key"),
                         "task_lease_expected_version": proof.get("expected_version"),
@@ -388,9 +412,6 @@ def execute_turn_run_once(
         ):
             validate_task = task_validator
             validation_todo_id = str(selected_todo["todo_id"])
-            validation_lease = prepared_lease_receipt_fields(
-                initial_lease_proof, lease_epoch=initial_lease_epoch,
-            )
 
             def validate_with_original_lease(
                 plan: Mapping[str, Any], result: Mapping[str, Any],
@@ -404,10 +425,17 @@ def execute_turn_run_once(
                     LoopXTurnResultKind.REPAIR_REQUIRED.value,
                     LoopXTurnResultKind.REPLAN_REQUIRED.value,
                 )
+                effective_proof = (
+                    (lease_keepalive.renewed_lease_proof() if lease_keepalive is not None else None)
+                    or initial_lease_proof
+                )
+                effective_validation_lease = prepared_lease_receipt_fields(
+                    effective_proof, lease_epoch=initial_lease_epoch,
+                )
                 if not active_task_lease_matches_prepared_receipt(
                     runtime_root=runtime_root, goal_id=args.goal_id,
                     todo_id=validation_todo_id, agent_id=args.agent_id,
-                    prepared_lease=validation_lease,
+                    prepared_lease=effective_validation_lease,
                     allow_same_generation_lease_renewal=allows_renewal,
                 ):
                     return {
@@ -938,6 +966,7 @@ def execute_turn_run_once(
                 goal_admission.with_launch_decision(current_launch_decision).launch_lifetime,
                 operation="turn_external_host_launch",
             ) if raw_argv is not None and goal_admission is not None else None),
+            host_execution_context=lease_keepalive,
             adopt_session_candidate=(partial(
                 adopt_native_session_candidate, runtime_root, goal_admission=goal_admission, host=args.host,
             ) if args.host in {"codex-cli", "dsh"} else None),

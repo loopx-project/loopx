@@ -893,6 +893,7 @@ def _host_result_stage(
     usage_runtime_root: Path | None = None,
     usage_goal_id: str = "",
     host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
+    host_execution_context: AbstractContextManager[Any] | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
     capture_dispatch: Callable[[str], None] | None = None,
@@ -958,10 +959,13 @@ def _host_result_stage(
             })
 
         try:
-            with observe_goal_execution(
-                usage_runtime_root or project,
-                usage_goal_id,
-                host=str((plan.get("host") or {}).get("kind") or "unknown"),
+            with (
+                observe_goal_execution(
+                    usage_runtime_root or project,
+                    usage_goal_id,
+                    host=str((plan.get("host") or {}).get("kind") or "unknown"),
+                ),
+                host_execution_context if host_execution_context is not None else nullcontext(),
             ):
                 host_observation = (
                     _run_host_runner(
@@ -1613,6 +1617,7 @@ def run_loopx_turn_once(
     confirm_start: Callable[[], None] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
+    host_execution_context: AbstractContextManager[Any] | None = None,
     epoch_prefetch: Mapping[str, Any] | None = None,
     quiet_turn: bool | Mapping[str, Any] = False,
     semantic_unit_fold: Mapping[str, Any] | None = None,
@@ -1880,6 +1885,7 @@ def run_loopx_turn_once(
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
             host_launch_guard=host_launch_guard,
+            host_execution_context=host_execution_context,
             capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(
                 host_runner, plan, request, original_request, metadata=epoch_metadata, options=quiet_options,
