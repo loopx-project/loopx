@@ -1679,8 +1679,29 @@ class OarSessionClient:
     ) -> dict[str, object]:
         if timeout is not None:
             return self._timed_cleanup("oar.close_session", {"session_key": session_key}, timeout)
-        return self._exchange("oar.close_session", {"session_key": session_key},
-                              timeout=None, control_channel=True, existing_host_only=existing_host_only)
+        deadline = time.monotonic() + self._timeout
+
+        def close() -> dict[str, object]:
+            return self._exchange("oar.close_session", {"session_key": session_key},
+                                  timeout=_rpc_timeout(self._timeout, deadline), control_channel=True,
+                                  existing_host_only=existing_host_only)
+
+        try:
+            return close()
+        except OSError:
+            if not existing_host_only:
+                raise
+            # A retiring adapter drops the key. Only retry a lost request if
+            # the same Hub still reports that idle handle. Absence is not a
+            # disposal receipt and must not authorize checkout removal.
+            try:
+                observed = self.session_telemetry(session_key, status_only=True, timeout=_rpc_timeout(self._timeout, deadline))
+            except (OarHostError, OSError):
+                observed = {}
+            status = _bound_live_status(observed, session_key)
+            if status is None or status["kind"] != "idle":
+                raise
+            return close()
 
     def shutdown(self) -> dict[str, object]:
         graceful = False
