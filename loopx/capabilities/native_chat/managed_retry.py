@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from functools import lru_cache
 from itertools import islice
@@ -93,14 +94,33 @@ def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
     )
 
 
-def _executor_handoffs(session: Mapping[str, Any]) -> Iterator[tuple[str, str, object]]:
+def _executor_handoffs(
+    session: Mapping[str, Any], *, for_window: bool = False,
+) -> Iterator[tuple[str, str, object]]:
     """Adjacent recorded executors, newest first, without skipping unknown bindings."""
+    from ...control_plane.collaboration.source_chat_observation import _OPAQUE_ID
     from .steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
 
+    history = session.get("upstream_context_history") or []
     successor = session.get("agent_id")
-    for entry in reversed(session.get("upstream_context_history") or []):
+    active = session.get("upstream_thread_id")
+    # Only Core's timestamped receipt windows may span a thread rotation.
+    # Immediate retry and cooldown checks still need adjacent executor records.
+    if for_window:
+        threads = Counter(row["thread_id"] for row in history
+                          if isinstance(row, Mapping) and isinstance(row.get("thread_id"), str))
+    for entry in reversed(history):
         if not isinstance(entry, Mapping):
             return
+        # rotated_thread_history_changes appends context provenance only.
+        # Missing timestamps alone cannot distinguish an incomplete handoff.
+        if for_window and entry.keys() == {"thread_id", "manager_context_version"}:
+            thread, version = entry["thread_id"], entry["manager_context_version"]
+            if (isinstance(active, str) and _OPAQUE_ID.fullmatch(active)
+                    and isinstance(thread, str) and _OPAQUE_ID.fullmatch(thread)
+                    and not threads[active] and threads[thread] == 1
+                    and (version is None or type(version) is int and version >= 0)):
+                continue
         source = entry.get("agent_id")
         yield (MANAGED_SESSION_EXECUTOR_HOSTS.get(source, ""),
                MANAGED_SESSION_EXECUTOR_HOSTS.get(successor, ""), entry.get("handoff_at"))
@@ -1032,7 +1052,7 @@ def _qualify_progress(
         return None
     handoffs = ()
     if retained_stop and runtime_root is not None and row.get("session_id") == actor["session_id"]:
-        handoffs = tuple(_executor_handoffs(row))
+        handoffs = tuple(_executor_handoffs(row, for_window=True))
     check = None
     if retained_stop:
         execution = completed_native_execution(prior) or {}
@@ -1631,7 +1651,7 @@ def _executor_window(session: Mapping[str, Any], turn: Mapping[str, Any]) -> dic
     from .steward_managed_mode import managed_session_host_for_session
 
     return executor_window(turn["loopx_request"].get("host"), managed_session_host_for_session(session),
-                           tuple(_executor_handoffs(session)), turn.get("completed_at"),
+                           tuple(_executor_handoffs(session, for_window=True)), turn.get("completed_at"),
                            session.get("last_activity_at"))
 
 
