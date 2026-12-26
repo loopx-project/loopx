@@ -1065,3 +1065,54 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     assert step("validated_progress")["client_turn_id"] == f"{original}.progress.13"
     assert completed == 14 and len(replans) == 2
     assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[len(saved):].splitlines()) == 1
+
+
+@pytest.mark.parametrize("provider,review", [("file", False), ("sqlite", True)])
+def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, monkeypatch, provider, review):
+    import subprocess
+    import sys
+
+    service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    agent = owner["agent_id"]
+    task = cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--text", "Check the remaining readiness source.", "--claimed-by", agent, "--action-kind", "validate",
+        "--validation-command-json", json.dumps([sys.executable, "-c",
+        "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]), "--execute")["todo_id"]
+    before = capture.stat().st_size
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
+
+    def answer(host, **kwargs):
+        assert not kwargs["governance_work"]
+        starts = [c["params"] for c in map(json.loads, capture.read_bytes()[before:].splitlines())
+                  if c["method"] == "turn/start"]
+        text = starts[-1]["input"][0]["text"]
+        opening, _ = json.JSONDecoder().raw_decode(text.split("Turn request:\n", 1)[1])
+        route = opening["detail_ref"]["replan_action_packet"]["writeback"]
+        packet = json.loads(subprocess.check_output(shlex.split(route), text=True))
+        offer = packet["writeback_contract"]["periodic_review"]
+        result = json.loads(kwargs["response"]["message"])
+        vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
+            "vision_patch": {"acceptance_summary": "Check the remaining readiness signals."},
+            "todo_delta": ["retain:" + task],
+            "periodic_review": {**{k: v for k, v in offer.items() if k != "options"}, "review": review},
+            "path_delta": {"outcome": "continue", "prior_assumption": "The signal needs verification.",
+                "observed_reality": "The source was ready.", "retained": ["Verify remaining signals."],
+                "evidence_refs": ["managed-source.txt"]}}
+        if review:
+            vision["stride_decision"] = packet["stride_control"]["minimal_example"]
+        result.update(result_kind="validated_progress", path_delta_mode="unchanged", vision_unchanged_reason="", agent_vision_json=json.dumps(vision))
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(result)}})
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
+    pending, _ = service.submit(sid, agent_id=agent, operation_id="selected", todo_id=task)
+    done = finish(runtime, pending)
+    native = done["response"]["native_loopx"]
+    assert native["result_kind"] == "validated_progress" and native["status"] == "committed", native
+    assert native["quota_slot_spend_count"] == 1
+    assert not any(row["kind"] == "native_loopx.replan_result" for row in store.events_after(sid, pending["turn_id"], None))
+    assert sum(json.loads(row)["method"] == "turn/start" for row in capture.read_bytes()[before:].splitlines()) == 1
+    index = runtime.coordination_runtime_root / "goals" / owner["goal_id"] / "runs" / "index.jsonl"
+    work, = [row for row in map(json.loads, index.read_text().splitlines())
+             if row.get("todo_id") == task and row.get("autonomous_replan_ack")]
+    assert work["autonomous_replan_ack"]["semantic_delta"]["periodic_review"]["review"] is review
