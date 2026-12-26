@@ -77,6 +77,8 @@ interface Props {
   /** Starts a new LoopX Goal main conversation. */
   onNewMain?: () => void;
   mainDraftActive?: boolean;
+  /** True when the user is drafting a new ordinary thread (no selected thread or special page). */
+  threadDraftActive?: boolean;
   /** One-shot draft navigation intent from shared App entrypoints (Command Palette, topbar, shortcuts). */
   draftNav?: { seq: number; kind: SidebarTabKind } | null;
   /** Starts a new thread with a directory or section pre-filled, from a group's "+". */
@@ -215,6 +217,7 @@ export function Sidebar({
   onNew,
   onNewMain,
   mainDraftActive = false,
+  threadDraftActive = false,
   draftNav = null,
   onNewIn,
   onThreadMenu,
@@ -275,8 +278,6 @@ export function Sidebar({
   const [searching, setSearching] = useState(false);
   // Where the nav's "more" pages menu opened from; null when closed.
   const [pagesMenu, setPagesMenu] = useState<[number, number] | null>(null);
-  // Where the unified top-bar "New" menu opened from; null when closed.
-  const [newMenu, setNewMenu] = useState<[number, number] | null>(null);
   const closeSearch = () => {
     setSearch('');
     setSearching(false);
@@ -958,9 +959,11 @@ export function Sidebar({
         ? t('sidebar.loading')
         : (search.trim() || activeWsFilter !== null)
           ? t('sidebar.noMatch')
-          : effectiveKind === 'main'
-            ? (compact ? t('sidebar.emptyLoopPhone') : t('sidebar.emptyLoop'))
-            : (compact ? t('sidebar.emptyPhone') : t('sidebar.empty'))}
+          : stewardActive
+            ? (effectiveKind === 'main' ? t('sidebar.emptyLoopReadOnly') : t('sidebar.emptyOrdinaryReadOnly'))
+            : effectiveKind === 'main'
+              ? (!onNewMain ? t('sidebar.emptyLoopReadOnly') : compact ? t('sidebar.emptyLoopPhone') : t('sidebar.emptyLoop'))
+              : (compact ? t('sidebar.emptyPhone') : t('sidebar.empty'))}
     </p>
   );
 
@@ -1544,50 +1547,8 @@ export function Sidebar({
               <button className="round-btn" aria-label={t('sidebar.search')} title={onSearch ? t('sidebar.searchAll') : t('sidebar.search')} onClick={() => setSearching(true)}>
                 <IconSearch size={compact ? 19 : 15} />
               </button>
-              {!down && (
-                <button
-                  type="button"
-                  className={`round-btn sidebar-new-btn${newMenu !== null || mainDraftActive ? ' on' : ''}`}
-                  data-testid="sidebar-new-btn"
-                  aria-label={t('sidebar.new')}
-                  title={onNewMain ? t('sidebar.newHint') : t('sidebar.newThread')}
-                  aria-haspopup={onNewMain ? 'menu' : undefined}
-                  aria-expanded={onNewMain ? newMenu !== null : undefined}
-                  onMouseDown={(e) => {
-                    if (newMenu !== null) e.stopPropagation();
-                  }}
-                  onClick={(e) => {
-                    if (!onNewMain) {
-                      chooseKindFilter('ordinary');
-                      onNew();
-                      return;
-                    }
-                    if (newMenu !== null) {
-                      setNewMenu(null);
-                      return;
-                    }
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    setNewMenu([rect.right, rect.bottom + 6]);
-                  }}
-                >
-                  <IconEdit size={compact ? 19 : 15} />
-                </button>
-              )}
               {!inTitlebar && hideButton}
             </span>
-            {newMenu && onNewMain && (
-              <Menu
-                label={t('sidebar.new')}
-                x={newMenu[0]}
-                y={newMenu[1]}
-                corner="top-right"
-                items={[
-                  { id: 'new-loop', label: t('sidebar.newMain'), icon: LooMark, onSelect: () => { chooseKindFilter('main'); onNewMain(); } },
-                  { id: 'new-thread', label: t('sidebar.newThread'), icon: IconEdit, onSelect: () => { chooseKindFilter('ordinary'); onNew(); } },
-                ]}
-                onClose={() => setNewMenu(null)}
-              />
-            )}
           </>
         )}
       </div>
@@ -1631,47 +1592,79 @@ export function Sidebar({
                 </button>
               )}
             </div>
-            {showGoalsEntry && directory && (
+            {(!stewardActive && ((effectiveKind === 'main' && onNewMain) || (showGoalsEntry && directory))) && (
+              <div className="loop-goals-nav-wrap">
+                {effectiveKind === 'main' && onNewMain && (
+                  <button
+                    type="button"
+                    className={`loop-goals-nav${mainDraftActive ? ' active' : ''}`}
+                    data-testid="sidebar-new-loop-btn"
+                    aria-current={mainDraftActive ? 'page' : undefined}
+                    onClick={() => { chooseKindFilter('main'); onNewMain(); }}
+                  >
+                    <span className="loop-goals-nav-ico" aria-hidden="true">
+                      <IconPlus size={14} />
+                    </span>
+                    <span className="loop-goals-nav-label">{t('sidebar.newMain')}</span>
+                  </button>
+                )}
+                {showGoalsEntry && directory && (
+                  <button
+                    type="button"
+                    className={`loop-goals-nav${goalsEntryActive ? ' active' : ''}`}
+                    data-testid="sidebar-goals-entry"
+                    aria-current={goalsEntryActive ? 'page' : undefined}
+                    aria-label={
+                      directory.pending && goalsEntryTotal === 0
+                        ? t('loopx.goalsPage.entryAriaLoading')
+                        : directory.failure && goalsEntryTotal === 0
+                          ? t('loopx.goalsPage.entryAriaFailed')
+                          : t('loopx.goalsPage.entryAria', goalsEntryTotal, goalsEntryNeeds)
+                    }
+                    onClick={() => (directory.openPage ? directory.openPage() : directory.goals[0] && directory.open(directory.goals[0].goalId))}
+                  >
+                    <span className="loop-goals-nav-ico" aria-hidden="true">
+                      <LooMark size={14} />
+                    </span>
+                    <span className="loop-goals-nav-label">{t('loopx.goalsPage.title')}</span>
+                    <span className="loop-goals-nav-trail">
+                      {goalsEntryNeeds > 0 && (
+                        <span
+                          className="loop-goals-nav-needs"
+                          title={t('loopx.goalsPage.needsYouBadge', goalsEntryNeeds)}
+                        >
+                          <span className="loop-goals-nav-dot" aria-hidden="true" />
+                          <span>{goalsEntryNeeds}</span>
+                        </span>
+                      )}
+                      {directory.pending && goalsEntryTotal === 0 ? (
+                        <span className="loop-goals-nav-count" aria-hidden="true">…</span>
+                      ) : directory.failure && goalsEntryTotal === 0 ? (
+                        <span className="loop-goals-nav-err" title={directory.failure} aria-hidden="true">!</span>
+                      ) : (
+                        <span className="loop-goals-nav-count">{goalsEntryTotal}</span>
+                      )}
+                      <span className="loop-goals-nav-chevron" aria-hidden="true">
+                        <IconChevron size={12} />
+                      </span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+            {!stewardActive && effectiveKind === 'ordinary' && (
               <div className="loop-goals-nav-wrap">
                 <button
                   type="button"
-                  className={`loop-goals-nav${goalsEntryActive ? ' active' : ''}`}
-                  data-testid="sidebar-goals-entry"
-                  aria-current={goalsEntryActive ? 'page' : undefined}
-                  aria-label={
-                    directory.pending && goalsEntryTotal === 0
-                      ? t('loopx.goalsPage.entryAriaLoading')
-                      : directory.failure && goalsEntryTotal === 0
-                        ? t('loopx.goalsPage.entryAriaFailed')
-                        : t('loopx.goalsPage.entryAria', goalsEntryTotal, goalsEntryNeeds)
-                  }
-                  onClick={() => (directory.openPage ? directory.openPage() : directory.goals[0] && directory.open(directory.goals[0].goalId))}
+                  className={`loop-goals-nav${threadDraftActive ? ' active' : ''}`}
+                  data-testid="sidebar-new-thread-btn"
+                  aria-current={threadDraftActive ? 'page' : undefined}
+                  onClick={() => { chooseKindFilter('ordinary'); onNew(); }}
                 >
                   <span className="loop-goals-nav-ico" aria-hidden="true">
-                    <LooMark size={14} />
+                    <IconPlus size={14} />
                   </span>
-                  <span className="loop-goals-nav-label">{t('loopx.goalsPage.title')}</span>
-                  <span className="loop-goals-nav-trail">
-                    {goalsEntryNeeds > 0 && (
-                      <span
-                        className="loop-goals-nav-needs"
-                        title={t('loopx.goalsPage.needsYouBadge', goalsEntryNeeds)}
-                      >
-                        <span className="loop-goals-nav-dot" aria-hidden="true" />
-                        <span>{goalsEntryNeeds}</span>
-                      </span>
-                    )}
-                    {directory.pending && goalsEntryTotal === 0 ? (
-                      <span className="loop-goals-nav-count" aria-hidden="true">…</span>
-                    ) : directory.failure && goalsEntryTotal === 0 ? (
-                      <span className="loop-goals-nav-err" title={directory.failure} aria-hidden="true">!</span>
-                    ) : (
-                      <span className="loop-goals-nav-count">{goalsEntryTotal}</span>
-                    )}
-                    <span className="loop-goals-nav-chevron" aria-hidden="true">
-                      <IconChevron size={12} />
-                    </span>
-                  </span>
+                  <span className="loop-goals-nav-label">{t('sidebar.newThreadAction')}</span>
                 </button>
               </div>
             )}

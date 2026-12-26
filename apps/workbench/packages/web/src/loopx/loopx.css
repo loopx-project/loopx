@@ -2999,19 +2999,6 @@ button.goal-distance-chip:hover {
   .goal-report-frame { min-height: 380px; }
 }
 
-/* Compact sidebar create button & real-data status groups */
-.sidebar-top-actions .sidebar-new-btn {
-  background: var(--hover);
-  color: var(--text);
-}
-.sidebar-top-actions .sidebar-new-btn:hover {
-  background: var(--active);
-}
-.sidebar-top-actions .sidebar-new-btn[aria-expanded='true'] {
-  background: var(--accent);
-  color: var(--accent-fg);
-}
-
 /* Real-data status groups in sidebar (empty groups omitted) */
 .sidebar-status-head {
   font-size: 12px;

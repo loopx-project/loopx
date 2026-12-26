@@ -1050,16 +1050,20 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], true);
 
-    // Empty loop tab shows dedicated loop empty copy.
+    // Empty loop tab shows dedicated loop empty copy (and neutral copy when loop creation is unavailable).
     await act(async () => {
-      renderer.update(createElement(Sidebar, { ...baseProps, threads: [chatThread], selectedId: null }));
+      renderer.update(createElement(Sidebar, { ...baseProps, threads: [chatThread], selectedId: null, onNewMain: undefined }));
     });
     await act(async () => {
       renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
     });
+    assert.equal(renderer.root.findByProps({ className: 'group-empty top' }).children.join(''), t('sidebar.emptyLoopReadOnly'));
+    await act(async () => {
+      renderer.update(createElement(Sidebar, { ...baseProps, threads: [chatThread], selectedId: null, onNewMain() {} }));
+    });
     assert.equal(renderer.root.findByProps({ className: 'group-empty top' }).children.join(''), t('sidebar.emptyLoop'));
     await act(async () => {
-      renderer.update(createElement(Sidebar, { ...baseProps, threads: [chatThread], selectedId: null, compact: true }));
+      renderer.update(createElement(Sidebar, { ...baseProps, threads: [chatThread], selectedId: null, compact: true, onNewMain() {} }));
     });
     assert.equal(renderer.root.findByProps({ className: 'group-empty top' }).children.join(''), t('sidebar.emptyLoopPhone'));
 
@@ -1316,21 +1320,108 @@ test('sidebar header icon buttons carry self-explanatory hover titles across urg
       onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
     assert.match(urgentHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byProjectUrgent', 1)}"`));
-    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-new-btn"[^>]*title="${t('sidebar.newHint')}"`));
+    assert.doesNotMatch(urgentHtml, /data-testid="sidebar-new-btn"/);
+    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-new-thread-btn"[^>]*>.*${t('sidebar.newThreadAction')}`));
     assert.match(urgentHtml, new RegExp(`aria-label="${t('sidebar.search')}"[^>]*title="${t('sidebar.searchAll')}"`));
     assert.match(urgentHtml, new RegExp(`data-testid="sidebar-ws-more"[^>]*title="${t('sidebar.workspacesMore', 2).replace('+', '\\+')}"`));
 
-    // 2. Default activity view with nothing waiting -> bell title explains current mode and click action.
+    // 2. Default activity view with nothing waiting -> bell title explains current mode and click action; tab-scoped New thread button renders directly.
     const quietHtml = renderToStaticMarkup(createElement(Sidebar, {
       threads: [thread('t1', '/code/app-a')],
       agents: [],
       sections: [],
       selectedId: null,
+      threadDraftActive: true,
       needsYouGoals: new Set<string>(),
       onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
     assert.match(quietHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byProjectHint')}"`));
-    assert.match(quietHtml, new RegExp(`data-testid="sidebar-new-btn"[^>]*title="${t('sidebar.newThread')}"`));
+    assert.doesNotMatch(quietHtml, /data-testid="sidebar-new-btn"/);
+    assert.match(quietHtml, new RegExp(`class="loop-goals-nav active"[^>]*data-testid="sidebar-new-thread-btn"[^>]*aria-current="page"[^>]*>.*${t('sidebar.newThreadAction')}`));
+    assert.notEqual(t('sidebar.newThreadAction'), t('sidebar.newThread'), 'zh keeps verb action label separate from draft title');
+
+    // 2b. Steward tab hides both Loop and Chat create rows; Loop tab shows direct New loop row with active state when drafting.
+    const stewardHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('t1', '/code/app-a')],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      stewardActive: true,
+      onNewMain() {},
+      onOpenSteward() {},
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.doesNotMatch(stewardHtml, /data-testid="sidebar-new-loop-btn"/);
+    assert.doesNotMatch(stewardHtml, /data-testid="sidebar-new-thread-btn"/);
+
+    // 2c. Zero-thread empty-state copy stays accurate across Chat, Steward, and Loop (writable vs read-only).
+    const emptyChatHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      onNewMain() {},
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.ok(emptyChatHtml.includes(t('sidebar.empty')), 'desktop empty Chat points to New thread button above');
+    assert.ok(emptyChatHtml.includes(t('sidebar.newThreadAction')));
+
+    const emptyStewardChatHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      stewardActive: true,
+      onNewMain() {},
+      onOpenSteward() {},
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.doesNotMatch(emptyStewardChatHtml, /data-testid="sidebar-new-thread-btn"/);
+    assert.ok(emptyStewardChatHtml.includes(t('sidebar.emptyOrdinaryReadOnly')), 'Steward empty Chat does not tell the user to click a hidden create button');
+    assert.ok(!emptyStewardChatHtml.includes(t('sidebar.empty')));
+
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => (k.endsWith('.kindFilter') ? 'main' : null),
+      },
+    });
+    const emptyStewardLoopHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      stewardActive: true,
+      onNewMain() {},
+      onOpenSteward() {},
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.doesNotMatch(emptyStewardLoopHtml, /data-testid="sidebar-new-loop-btn"/);
+    assert.ok(emptyStewardLoopHtml.includes(t('sidebar.emptyLoopReadOnly')), 'Steward empty Loop uses neutral copy while create row is hidden');
+    assert.ok(!emptyStewardLoopHtml.includes(t('sidebar.emptyLoop')));
+
+    const emptyReadOnlyLoopHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.doesNotMatch(emptyReadOnlyLoopHtml, /data-testid="sidebar-new-loop-btn"/);
+    assert.ok(emptyReadOnlyLoopHtml.includes(t('sidebar.emptyLoopReadOnly')));
+
+    const loopDraftHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('t1', '/code/app-a')],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      mainDraftActive: true,
+      draftNav: { kind: 'main', seq: 1 },
+      onNewMain() {},
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(loopDraftHtml, new RegExp(`class="loop-goals-nav active"[^>]*data-testid="sidebar-new-loop-btn"[^>]*aria-current="page"[^>]*>.*${t('sidebar.newMain')}`));
+    assert.doesNotMatch(loopDraftHtml, /data-testid="sidebar-new-thread-btn"/);
 
     // 3. Project-grouped view on Chat tab -> bell title explains grouped mode and switching back to activity order.
     Object.defineProperty(globalThis, 'localStorage', {

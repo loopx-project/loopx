@@ -494,7 +494,7 @@ test('partitionSidebarStatusGroups groups real waiting/running threads and keeps
   assert.deepEqual(allQuiet.rest.map((t) => t.id), ['th-quiet']);
 });
 
-test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when both) and counts displayed multi-host sessions accurately', async () => {
+test('Sidebar places direct 1-click create buttons inside each tab and counts displayed multi-host sessions accurately', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
   const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -526,7 +526,7 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     const remoteTeamLead = makeThread({ id: 'remote-lead', title: 'Remote lead', coordination: { rootId: 'remote-lead', children: 1, paused: false, retired: false } });
     const remoteTeamMember = makeThread({ id: 'remote-member', title: 'Remote member', coordination: { rootId: 'remote-lead', children: 0, paused: false, retired: false } });
 
-    // Single-mode (no onNewMain): clicking 新建 invokes onNew directly without aria-haspopup="menu".
+    // Single-mode (no onNewMain): Loop tab shows neutral empty/no-create state; Chat tab exposes direct 1-click New thread.
     let singleRenderer!: ReactTestRenderer;
     await act(async () => {
       singleRenderer = create(
@@ -546,16 +546,26 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
       );
       await tick();
     });
-    const singleBtn = singleRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
+    // Single-mode (no onNewMain): no topbar 2-step menu, no broken "New loop" button on Loop tab,
+    // and direct 1-click "New thread" button inside the Chat tab.
+    assert.equal(singleRenderer.root.findAllByProps({ 'data-testid': 'sidebar-new-btn' }).length, 0);
+    assert.equal(singleRenderer.root.findAllByProps({ 'data-testid': 'sidebar-new-loop-btn' }).length, 0);
+    await act(async () => {
+      singleRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick();
+      await tick();
+    });
+    const singleBtn = singleRenderer.root.findByProps({ 'data-testid': 'sidebar-new-thread-btn' });
     assert.equal(singleBtn.props['aria-haspopup'], undefined);
     await act(async () => {
-      singleBtn.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ right: 200, bottom: 40 }) } });
+      singleBtn.props.onClick();
       await tick();
     });
     assert.equal(directNewClicks, 1);
     singleRenderer.unmount();
 
     // Dual-mode + merged multi-host view: counts reflect displayed merged rows (excluding folded team member).
+    let mergedNewMainClicks = 0;
+    let mergedNewThreadClicks = 0;
     let mergedRenderer!: ReactTestRenderer;
     await act(async () => {
       mergedRenderer = create(
@@ -569,8 +579,8 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
           agents: [],
           selectedId: null,
           onSelect() {},
-          onNew() {},
-          onNewMain() {},
+          onNew: () => { mergedNewThreadClicks += 1; },
+          onNewMain: () => { mergedNewMainClicks += 1; },
           onNewIn() {},
           onThreadMenu() {},
           onSectionMenu() {},
@@ -580,8 +590,12 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
       );
       await tick();
     });
-    const dualBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
-    assert.equal(dualBtn.props['aria-haspopup'], 'menu');
+    assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-new-btn' }).length, 0);
+    // On Chat tab: direct 1-click New thread button (no New loop button).
+    const chatNewBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-thread-btn' });
+    assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-new-loop-btn' }).length, 0);
+    await act(async () => { chatNewBtn.props.onClick(); await tick(); });
+    assert.equal(mergedNewThreadClicks, 1);
     // Compact segment tabs strictly partition ordinary chats and Goal loops so no thread appears in both tabs.
     assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-kind-filter-toggle' }).length, 0);
     assert.deepEqual(
@@ -596,6 +610,11 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
       mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
       await tick();
     });
+    // On Loop tab: direct 1-click New loop button (no New thread button).
+    assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-new-thread-btn' }).length, 0);
+    const loopNewBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-loop-btn' });
+    await act(async () => { loopNewBtn.props.onClick(); await tick(); });
+    assert.equal(mergedNewMainClicks, 1);
     assert.deepEqual(
       mergedRenderer.root
         .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')

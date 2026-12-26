@@ -4745,7 +4745,13 @@
 
 /* Loop Sidebar Goals Entry Row + Dedicated Goals Page */
 
-.loop-goals-nav-wrap { padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.loop-goals-nav-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
 
 .loop-goals-nav {
   display: flex;

@@ -3797,7 +3797,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // What the slash menu offers besides the agent's own commands. The keywords include the names
   // these have in the agents' terminals (/clear, /resume, /export, /status), so habits still work.
   const hubActions: HubAction[] = [
-    { id: 'new', label: t('sidebar.newThread'), hint: t('app.cmd.new'), keywords: ['new', 'clear'] },
+    { id: 'new', label: t('sidebar.newThreadAction'), hint: t('app.cmd.new'), keywords: ['new', 'clear'] },
     { id: 'status', label: t('statusPanel.status'), hint: t('app.cmd.status'), keywords: ['status', 'info'] },
     { id: 'term', label: t('term.title'), hint: t('app.cmd.term'), keywords: ['term', 'terminal', 'shell', '命令行'] },
     ...(hasDesktop ? [{ id: 'desktop', label: t('desktop.title'), hint: t('app.cmd.desktop'), keywords: ['desktop', 'vnc', 'screen', 'gui', '桌面', '屏幕'] }] : []),
@@ -4605,7 +4605,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onSelect={pick}
           onNew={() => newThread()}
           onNewMain={demo ? undefined : () => newMain()}
-          mainDraftActive={!selected && !onPage && draftMain}
+          mainDraftActive={!selected && !onPage && !threadPending && !newChatGoal && draftMain}
+          threadDraftActive={!selected && !onPage && !threadPending && !newChatGoal && !draftMain}
           draftNav={
             !selected && !onPage && (draftGeneration > 0 || (typeof start === 'object' && 'draft' in start))
               ? { seq: draftGeneration > 0 ? draftGeneration : -1, kind: draftMain ? 'main' : 'ordinary' }
@@ -4718,7 +4719,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   <LooMark size={16} />
                 </button>
               )}
-              <button className="icon-btn" aria-label={t('sidebar.newThread')} title={t('sidebar.newThread')} onClick={() => newThread()}>
+              <button className="icon-btn" aria-label={t('sidebar.newThreadAction')} title={t('sidebar.newThreadAction')} onClick={() => newThread()}>
                 <IconEdit />
               </button>
             </div>
@@ -4918,7 +4919,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   leaves the bar was the desktop's. The overview has the plan too, one tap away. */}
               {compact && topPlan && !onPage && <PlanButton item={topPlan} />}
               {compact && selected && (
-                <button className="icon-btn topbar-new" aria-label={t('sidebar.newThread')} onClick={() => newThread()}>
+                <button className="icon-btn topbar-new" aria-label={t('sidebar.newThreadAction')} onClick={() => newThread()}>
                   <IconEdit />
                 </button>
               )}

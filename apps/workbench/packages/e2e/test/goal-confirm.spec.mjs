@@ -33,8 +33,11 @@ test('a Goal from the composer is created at once: a directory the core refuses 
         });
         await openUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
-        await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).click();
-        await page.getByRole('menuitem', { name: '新 loop', exact: true }).click();
+        const sidebar = page.locator('.sidebar');
+        if ((await sidebar.getByTestId('sidebar-seg-loop').getAttribute('aria-pressed')) !== 'true') {
+          await sidebar.getByTestId('sidebar-seg-loop').click();
+        }
+        await sidebar.getByRole('button', { name: '新建loop', exact: true }).click();
         const foot = page.locator('.composer-context');
         await foot.waitFor();
         assert.match(await foot.innerText(), new RegExp(daemon.workdir.split('/').pop()), 'the directory chosen is shown where the words are typed');
