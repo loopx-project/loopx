@@ -5,6 +5,7 @@ import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
 import { DiscussItem, GoalItemActions } from './GoalItemActions';
 import { GoalDeliveryGraph } from './GoalDeliveryGraph';
+import { GoalOutcomesTree } from './GoalOutcomesTree';
 import { IconAlertTriangle, IconChevron, IconShield } from './icons';
 import {
   adoptPlan,
@@ -22,6 +23,7 @@ import {
   resolveAcceptanceTreeView,
   resolveTreeOwnerGate,
   runGoalAcceptanceTree,
+  summarizeGateCandidateScope,
   type AcceptanceOperation,
   type AcceptanceStatus,
   type AcceptanceTreeReadArbiter,
@@ -511,6 +513,7 @@ export function AcceptanceTreeAdaptiveCard({
   onRunTree?: () => void;
 }) {
   const { passed, failed, total } = gateCounts(tree);
+  const gateScope = summarizeGateCandidateScope(tree.gates);
   const discuss = useTreeDiscuss(onAskSteward);
   const pendingId = tree.pendingOwnerGate?.gateId;
   const priorityGates = tree.gates.filter(gate => gate.verdict !== 'passed'
@@ -561,6 +564,16 @@ export function AcceptanceTreeAdaptiveCard({
         <span className={`goal-accept-chip is-${gateSummaryStatus}`}>
           {total > 0 ? t('loopx.accept.tree.gatesSummary', passed, total) : t('loopx.accept.tree.metricChecks')}
         </span>
+        {gateScope.candidateRefs.length > 0 && (
+          <span
+            className={`goal-accept-chip${gateScope.hasBasisMismatch ? ' is-stale' : ''}`}
+            data-testid="acceptance-tree-candidate-scope"
+            title={t('loopx.progress.dim.historicalOnly')}
+          >
+            {t('loopx.progress.dim.candidateScope', gateScope.candidateRefs[0].slice(0, 12))}
+            {gateScope.hasBasisMismatch ? ` · ${t('loopx.progress.dim.basisMismatch')}` : ''}
+          </span>
+        )}
         {failed > 0 && <span className="acceptance-tree-failed-count">{t('loopx.accept.tree.failedCount', failed)}</span>}
         <div className="acceptance-tree-escalations">
           {writable && hasRunnableNodes && onRunTree && (
@@ -1154,14 +1167,9 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
       />
     ) : null}
 
-    {contract?.outcomes.map(outcome => <div className="goal-accept-outcome" key={outcome.id}>
-      <p className="goal-accept-objective">{outcome.objective}</p>
-      <ul>{outcome.requirements.map(req => <li key={req.id} tabIndex={req.id === gateId ? -1 : undefined}>
-        <span className={`goal-accept-chip is-${checks ? (outcomeStates.get(req.id) ?? req.status) : req.status}`}>{statusWord(checks ? (outcomeStates.get(req.id) ?? req.status) : req.status)}</span>
-        <span>{req.description}</span>
-        {req.review ? <small>{t(`loopx.accept.review.${req.review.conclusion}`)}{req.review.note ? ` · ${req.review.note}` : ''}</small> : null}
-      </li>)}</ul>
-    </div>)}
+    {contract && contract.outcomes.length > 0 ? (
+      <GoalOutcomesTree outcomes={contract.outcomes} checks={checks} focusGateId={gateId} />
+    ) : null}
 
     {plan ? <div className="goal-accept-plan">
       <h3>{t('loopx.accept.plan.title')}</h3>

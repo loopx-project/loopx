@@ -106,13 +106,52 @@ export function selectGoalSummary(
   return null;
 }
 
-export function executionNext(tasks: GoalSurfaceProgress['executionTasks']) {
-  const item = tasks?.focus ?? tasks?.items.find(row => row.status === 'failed')
-    ?? tasks?.items.find(row => row.awaitingReview)
-    ?? tasks?.items.find(row => row.status === 'running');
+export const STALE_EXECUTION_FAILURE_MS = 72 * 60 * 60 * 1000;
+const SUPERSEDED_FAILURE_AGE_MS = 24 * 60 * 60 * 1000;
+
+function taskTimestamp(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * A failed execution record is stale when it is older than 72h (relative to `now` or the latest
+ * task activity), or older than 24h while strictly newer active/completed execution work exists.
+ * Missing timestamps never force a fresh failure to look stale.
+ */
+export function isStaleExecutionFailure(
+  item: { status: string; updatedAt?: string | null; settledAt?: string | null },
+  tasks: GoalSurfaceProgress['executionTasks'],
+  now = Date.now(),
+): boolean {
+  if (item.status !== 'failed') return false;
+  const itemAt = taskTimestamp(item.updatedAt) ?? taskTimestamp(item.settledAt);
+  if (itemAt === null) return false;
+  const referenceNow = Math.max(now, taskTimestamp(tasks?.updatedAt) ?? 0);
+  if (referenceNow - itemAt >= STALE_EXECUTION_FAILURE_MS) return true;
+  const hasNewerNonFailed = (tasks?.items ?? []).some(row => {
+    if (row.status === 'failed') return false;
+    if (row.status !== 'running' && !row.awaitingReview && row.status !== 'completed') return false;
+    const rowAt = taskTimestamp(row.updatedAt) ?? taskTimestamp(row.settledAt);
+    return rowAt !== null && rowAt > itemAt;
+  });
+  return hasNewerNonFailed && (referenceNow - itemAt >= SUPERSEDED_FAILURE_AGE_MS);
+}
+
+export function executionNext(tasks: GoalSurfaceProgress['executionTasks'], now = Date.now()) {
+  const focus = tasks?.focus;
+  const focusStale = focus ? isStaleExecutionFailure(focus, tasks, now) : false;
+  const freshFailed = tasks?.items.find(row => row.status === 'failed' && !isStaleExecutionFailure(row, tasks, now));
+  const awaiting = tasks?.items.find(row => row.awaitingReview);
+  const running = tasks?.items.find(row => row.status === 'running');
+  const staleFailed = (focus && focusStale ? focus : null)
+    ?? tasks?.items.find(row => row.status === 'failed');
+  const item = (focus && !focusStale ? focus : null) ?? freshFailed ?? awaiting ?? running ?? staleFailed;
   if (!item) return null;
+  const stale = isStaleExecutionFailure(item, tasks, now);
   const action = item.status === 'failed' ? 'fix' : item.awaitingReview ? 'verify' : 'follow';
-  return { item, title: t(`loopx.delivery.${action}`, item.title) };
+  return { item, title: t(`loopx.delivery.${action}`, item.title), stale };
 }
 
 export function progressSegments(done: number, total: number, limit: number) {

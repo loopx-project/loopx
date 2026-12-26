@@ -38,11 +38,11 @@
   border: 1px solid var(--goal-line); font-weight: 500;
 }
 .main > .scroller:has(> .managed-goal-page .gs-bar) { background: var(--goal-paper); padding: 0; }
-.main .managed-goal-page:has(.gs-bar) { max-width: 720px; padding: 14px 16px 32px; }
+.main .managed-goal-page:has(.gs-bar) { max-width: 100%; padding: 14px 16px 32px; }
 .main .managed-goal-page .goal-details:has(.gs-bar) { margin: 0; }
 @media (min-width: 900px) {
-  .main .managed-goal-page:has(.gs-bar) { padding: 18px 28px 36px; }
-  .main .managed-goal-page:has(.gs-agent-surface) { max-width: calc(740px + 2 * 28px); }
+  .main .managed-goal-page:has(.gs-bar) { max-width: min(1080px, 100%); padding: 20px 28px 36px; }
+  .main .managed-goal-page:has(.gs-agent-surface) { max-width: min(1080px, 100%); }
   .app:not(.in-titlebar) .main > .topbar:has(.goal-reader-tools) { padding-inline: 22px; }
 }
 .managed-goal-page:has(.goal-home) { max-width: 70rem; }

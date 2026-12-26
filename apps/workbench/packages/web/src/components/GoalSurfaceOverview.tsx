@@ -5,7 +5,7 @@ import { GoalConversationsList, type GoalConversationActions } from './GoalConve
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
-import type { AcceptanceTreeView } from '../loopx/acceptance';
+import { summarizeGateCandidateScope, summarizeOutcomeRequirements, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from '../loopx/goal-detail';
 import { isTaskDone } from '../loopx/tasks';
 import { goalHome, goalPulse, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
@@ -20,6 +20,7 @@ import { isWritableCadenceThread } from '../loopx/automation-cadence';
 import type { LoopxGoal } from '../loopx/status';
 import { draftQuestion, GoalSource } from './GoalHome';
 import { GoalVerification } from './GoalAcceptance';
+import { GoalOutcomesTree } from './GoalOutcomesTree';
 import { GoalHorizon, IdeaArt } from './GoalHomeArt';
 import type { GoalTurns } from './GoalInlineTurns';
 import { GoalArtifact, GoalItemActions } from './GoalItemActions';
@@ -316,9 +317,17 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     passed: tree.gates.filter(row => row.verdict === 'passed').length,
     total: tree.gates.length,
   } : null;
+  const gateScope = tree?.gates.length ? summarizeGateCandidateScope(tree.gates) : null;
+  const outcomes = goal.acceptance?.goalId === goal.goalId ? (goal.acceptance.contract?.outcomes ?? []) : [];
+  const outcomeSummary = outcomes.length > 0
+    ? summarizeOutcomeRequirements(outcomes, goal.acceptance?.contract?.checks ?? null)
+    : null;
+  const isOngoingGoal = Boolean(
+    outcomeSummary && (outcomeSummary.totalOutcomes >= 2 || outcomeSummary.outcomesWithGaps > 0),
+  );
   const checks = acceptanceGates
     ? t('loopx.accept.tree.gatesSummary', acceptanceGates.passed, acceptanceGates.total) : null;
-  const active = !!(activity || data.latestProgress || checks);
+  const active = !!(activity || data.latestProgress || checks || outcomeSummary);
   const attention = decision || gate || scene === 'decision' ||
     ['blocked', 'pending_approval', 'awaiting_approval', 'active_state_user_gate', 'active_state_user_todo'].includes(status);
   const stopped = goal.activationState === 'stopped' || status === 'stopped';
@@ -348,11 +357,56 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         <IconTarget size={16} />{t('loopx.home.read')}<IconChevron size={14} open={source} />
       </button>
       <h1>{title}</h1>
-      <p role="status">{[(!active || finished || stopped) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
-        active && (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
-        checks, activity, !checks && !activity && data.latestProgress && t('loopx.delivery.progress')].filter(Boolean).join(' · ')}</p>
-      {acceptanceGates && acceptanceGates.total >= 1 ? <div className="gs-progress" aria-label={checks!}>
+      <p role="status">{isOngoingGoal
+        ? [
+            (finished || stopped) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
+            (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
+            t('loopx.progress.dim.ongoingNote'),
+          ].filter(Boolean).join(' · ')
+        : [(!active || finished || stopped) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
+            active && (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
+            checks, activity, !checks && !activity && data.latestProgress && t('loopx.delivery.progress')].filter(Boolean).join(' · ')}</p>
+      {isOngoingGoal && outcomeSummary ? (
+        <div className="gs-dimensions" data-testid="goal-progress-dimensions">
+          <div className="gs-dimension" data-dimension="outcomes">
+            <span className="gs-dim-label">{t('loopx.progress.dim.outcomes')}</span>
+            <strong className="gs-dim-value">
+              {t('loopx.progress.dim.outcomesSummary', outcomeSummary.accepted, outcomeSummary.totalRequirements)}
+            </strong>
+            <span className="gs-dim-meta">
+              {[
+                outcomeSummary.failed > 0 && t('loopx.progress.dim.outcomesFailed', outcomeSummary.failed),
+                outcomeSummary.agentSelfReportedMet > 0 && t('loopx.progress.dim.outcomesSelfReview', outcomeSummary.agentSelfReportedMet),
+                outcomeSummary.unverified > 0 && t('loopx.progress.dim.outcomesUnverified', outcomeSummary.unverified),
+              ].filter(Boolean).join(' · ') || t('loopx.outcomes.summaryLine', outcomeSummary.totalOutcomes, outcomeSummary.totalRequirements)}
+            </span>
+          </div>
+          {acceptanceGates && (
+            <div className="gs-dimension" data-dimension="technical" data-mismatch={gateScope?.hasBasisMismatch || undefined}>
+              <span className="gs-dim-label">{t('loopx.progress.dim.technical')}</span>
+              <strong className="gs-dim-value">{`${acceptanceGates.passed}/${acceptanceGates.total}`}</strong>
+              <span className="gs-dim-meta">
+                {gateScope?.candidateRefs.length
+                  ? `${t('loopx.progress.dim.candidateScope', gateScope.candidateRefs[0].slice(0, 12))}${gateScope.hasBasisMismatch ? ` · ${t('loopx.progress.dim.basisMismatch')}` : ` · ${t('loopx.progress.dim.historicalOnly')}`}`
+                  : checks}
+              </span>
+            </div>
+          )}
+          {tasks && tasks.total > 0 && (
+            <div className="gs-dimension" data-dimension="execution">
+              <span className="gs-dim-label">{t('loopx.progress.dim.execution')}</span>
+              <strong className="gs-dim-value">{t('loopx.delivery.ratio', tasks.completed, tasks.total)}</strong>
+              {activity && <span className="gs-dim-meta">{activity}</span>}
+            </div>
+          )}
+        </div>
+      ) : acceptanceGates && acceptanceGates.total >= 1 ? <div className="gs-progress" aria-label={checks!}>
         <span>{`${acceptanceGates.passed}/${acceptanceGates.total}`}</span>
+        {gateScope?.candidateRefs.length ? (
+          <span className="gs-dim-candidate">
+            {t('loopx.progress.dim.candidateScope', gateScope.candidateRefs[0].slice(0, 12))}
+          </span>
+        ) : null}
         <span className="goals-micro" aria-hidden="true">{progressSegments(acceptanceGates.passed, acceptanceGates.total, 12).map((done, i) =>
           <i key={i} data-done={done || undefined} />)}</span>
       </div> : tasks && tasks.total >= 2 && <div className="gs-progress">
@@ -390,6 +444,15 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
         <IconArrowRight size={17} />
       </button>
     </section>
+    {outcomes.length > 0 && (
+      <GoalOutcomesTree
+        outcomes={outcomes}
+        checks={goal.acceptance?.contract?.checks ?? null}
+        compact
+        onOpenAcceptance={() => onOpen('acceptance')}
+        onOpenTask={todoId => onOpen('tasks', { task: { todoId, role: 'agent' } })}
+      />
+    )}
     <GoalVerification data={data} detail={detail} tree={tree} onOpenAcceptance={() => onOpen('acceptance')} />
     {last && (last.status === 'verified' || last.status === 'completed') && !!last.artifacts?.length &&
       <section className="gs-card gs-products">

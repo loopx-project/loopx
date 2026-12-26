@@ -10,6 +10,68 @@ export interface GateNodeView {
   externalPackId: string | null;
   addedBy: 'cold_start' | 'agent_tightening' | 'owner';
   hasCheckArgv?: boolean;
+  verifiedCandidateRef?: string | null;
+  verifiedBasisDigest?: string | null;
+  observedBasisDigest?: string | null;
+  verifiedAt?: string | null;
+}
+
+export interface GateCandidateScopeSummary {
+  passedCount: number;
+  candidateRefs: string[];
+  hasBasisMismatch: boolean;
+  hasCandidateMismatch: boolean;
+}
+
+function normalizeCandidateToken(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^git:/i, '');
+  return trimmed || null;
+}
+
+export function gateVerificationMismatch(
+  gate: Pick<GateNodeView, 'verdict' | 'verifiedCandidateRef' | 'verifiedBasisDigest' | 'observedBasisDigest'>,
+  currentCandidateRef?: string | null,
+): { basisMismatch: boolean; candidateMismatch: boolean } {
+  const basisMismatch = Boolean(
+    gate.verifiedBasisDigest
+    && gate.observedBasisDigest
+    && gate.verifiedBasisDigest !== gate.observedBasisDigest,
+  );
+  const verified = normalizeCandidateToken(gate.verifiedCandidateRef);
+  const current = normalizeCandidateToken(currentCandidateRef);
+  const candidateMismatch = Boolean(
+    gate.verdict === 'passed'
+    && verified
+    && current
+    && verified !== current
+    && !current.startsWith(verified)
+    && !verified.startsWith(current),
+  );
+  return { basisMismatch, candidateMismatch };
+}
+
+export function summarizeGateCandidateScope(
+  gates: readonly GateNodeView[],
+  currentCandidateRef?: string | null,
+): GateCandidateScopeSummary {
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  let passedCount = 0;
+  let hasBasisMismatch = false;
+  let hasCandidateMismatch = false;
+  for (const gate of gates) {
+    if (gate.verdict === 'passed') passedCount += 1;
+    const ref = normalizeCandidateToken(gate.verifiedCandidateRef);
+    if (ref && !seen.has(ref)) {
+      seen.add(ref);
+      refs.push(ref);
+    }
+    const mismatch = gateVerificationMismatch(gate, currentCandidateRef);
+    if (mismatch.basisMismatch) hasBasisMismatch = true;
+    if (mismatch.candidateMismatch) hasCandidateMismatch = true;
+  }
+  return { passedCount, candidateRefs: refs, hasBasisMismatch, hasCandidateMismatch };
 }
 
 export const PAIRED_ABBA_VARIANCE_THRESHOLD = 0.01;
@@ -152,6 +214,10 @@ export function parseAcceptanceTree(raw: unknown, { text, list }: TreeReader = f
     const verdict: GateNodeView['verdict'] = g.verdict === 'passed' || g.verdict === 'failed' ? g.verdict : 'unverified';
     const tier: GateNodeView['tier'] = g.tier === 'auto_escalated' || g.tier === 'owner_gated' ? g.tier : 'default_on';
     const addedBy: GateNodeView['addedBy'] = g.added_by === 'agent_tightening' || g.added_by === 'owner' ? g.added_by : 'cold_start';
+    const verifiedCandidateRef = text(g.verified_candidate_ref);
+    const verifiedBasisDigest = text(g.verified_basis_digest);
+    const observedBasisDigest = text(g.observed_basis_digest);
+    const verifiedAt = text(g.verified_at) ?? text(g.last_verified_at);
     return {
       id: text(g.id) ?? '',
       title: text(g.title) ?? text(g.id) ?? '',
@@ -163,6 +229,10 @@ export function parseAcceptanceTree(raw: unknown, { text, list }: TreeReader = f
       externalPackId: text(g.external_pack_id),
       addedBy,
       hasCheckArgv: Array.isArray(g.check_argv) && g.check_argv.length > 0,
+      ...(verifiedCandidateRef ? { verifiedCandidateRef } : {}),
+      ...(verifiedBasisDigest ? { verifiedBasisDigest } : {}),
+      ...(observedBasisDigest ? { observedBasisDigest } : {}),
+      ...(verifiedAt ? { verifiedAt } : {}),
     };
   }).filter(g => Boolean(g.id));
 
