@@ -1197,15 +1197,20 @@ test("review regressions: BEGIN IMMEDIATE failure, DB-level fast-fail, re-entran
     body: { type: "frame", native: {}, events: [{ kind: "text_delta", text }] },
   });
 
-  // 1) P0 + P1: BEGIN IMMEDIATE throwing SQLITE_BUSY emits errors for the entire batch without retrying N times or throwing uncaught.
+  // 1) P0 + P1: BEGIN IMMEDIATE throwing SQLITE_BUSY emits ONE aggregated error for the entire batch without retrying N times or throwing uncaught.
   {
     const file = path.join(dir, "busy.sqlite");
-    const errors: Array<{ seq: number; message: string }> = [];
+    const errors: Array<{ seq: number; failedCount: number; failedSeqs: readonly number[]; message: string }> = [];
     const store = new OarSessionSqliteStore(file, {
       flushIntervalMs: 15,
       maxBatchSize: 10,
       onFlushError: (err) => {
-        errors.push({ seq: err.seq, message: err.error instanceof Error ? err.error.message : String(err.error) });
+        errors.push({
+          seq: err.seq,
+          failedCount: err.failedCount,
+          failedSeqs: err.failedSeqs,
+          message: err.error instanceof Error ? err.error.message : String(err.error),
+        });
       },
     });
     t.after(() => store.close());
@@ -1233,7 +1238,9 @@ test("review regressions: BEGIN IMMEDIATE failure, DB-level fast-fail, re-entran
       store.appendRecord("busy-sess", "nat-busy", makeDelta("nat-busy", seq, `b-${seq}`), { buffered: true });
     }
     assert.equal(beginAttempts, 1, "DB/lock-level error must fast-fail the whole batch with 1 BEGIN IMMEDIATE attempt");
-    assert.deepEqual(errors.map((e) => e.seq), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.equal(errors.length, 1, "DB/lock-level error must emit ONE aggregated callback per session");
+    assert.equal(errors[0]?.failedCount, 10);
+    assert.deepEqual(errors[0]?.failedSeqs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     db.exec = origExec;
 
     // Also verify timer-triggered BEGIN IMMEDIATE failure does not throw uncaught or drop errors.
@@ -1252,7 +1259,9 @@ test("review regressions: BEGIN IMMEDIATE failure, DB-level fast-fail, re-entran
     store.appendRecord("busy-sess", "nat-busy", makeDelta("nat-busy", 21, "timer-21"), { buffered: true });
     await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(beginAttempts, 1);
-    assert.deepEqual(errors.map((e) => e.seq), [20, 21]);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0]?.failedCount, 2);
+    assert.deepEqual(errors[0]?.failedSeqs, [20, 21]);
     db.exec = origExec;
   }
 
@@ -1491,5 +1500,172 @@ test("review regressions: BEGIN IMMEDIATE failure, DB-level fast-fail, re-entran
     const health = store.archiveHealth("open-fail");
     assert.equal(health?.degraded, true, "flush error during releaseFailedOpen must be recorded in archive_health");
     assert.deepEqual(health?.failedRecordSeqs, [0]);
+  }
+});
+
+test("PR #12504 review fixes: real 2-conn SQLITE_BUSY aggregation, fail-fast health UPDATE, strict active epoch enforcement, and close during abortDrain", async (t) => {
+  const dir = await tempDir(t, "oar-sqlite-pr12504-");
+  const makeDelta = (sessionId: string, seq: number, text: string): RawEvent => ({
+    seq,
+    receivedAt: seq,
+    sessionId,
+    agentPath: [],
+    kind: "frame",
+    body: { type: "frame", native: {}, events: [{ kind: "text_delta", text }] },
+  });
+
+  // 1) Real 2-connection SQLite write lock + OarSessionHub:
+  //    12 queued delta records must trigger ONE aggregated callback, fail fast on savePersistenceFailure,
+  //    and finish in ~1x busyTimeoutMs (NOT 12x busyTimeoutMs).
+  {
+    const file = path.join(dir, "real-lock.sqlite");
+    const busyTimeoutMs = 120;
+    const flushEvents: Array<{ failedCount: number; failedSeqs: readonly number[] }> = [];
+    const store = new OarSessionSqliteStore(file, {
+      busyTimeoutMs,
+      flushIntervalMs: 50,
+      maxBatchSize: 64,
+      onFlushError: (err) => {
+        flushEvents.push({ failedCount: err.failedCount, failedSeqs: err.failedSeqs });
+      },
+    });
+    let emitRaw!: (rec: RawEvent) => void;
+    const lockRuntime = {
+      id: "scripted",
+      execution: "in-process",
+      probe: async () => ({ kind: "available", via: "builtin", command: "scripted" }),
+      session: async () => ({
+        id: "nat-lock",
+        placement: { kind: "local" },
+        capabilities: {},
+        model: () => ({ value: null }),
+        effort: () => ({ value: null }),
+        serviceTier: () => ({ value: null }),
+        status: () => ({ value: "idle" }),
+        usage: () => ({ value: null }),
+        contextUsage: () => ({ value: null }),
+        rawEvents: (cb: (rec: RawEvent) => void) => {
+          emitRaw = cb;
+          return () => {};
+        },
+        dispose: async () => {},
+      }),
+    };
+    const hub = new OarSessionHub({
+      runtimeResolver: async () => lockRuntime as never,
+      sessionStore: store,
+    });
+    await hub.openSession({ sessionKey: "lock-sess", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+
+    // Hold a real SQLite write lock from a second connection.
+    const locker = new DatabaseSync(file);
+    locker.exec("BEGIN IMMEDIATE");
+    try {
+      for (let seq = 0; seq < 12; seq += 1) {
+        emitRaw(makeDelta("nat-lock", seq, `locked-${seq}`));
+      }
+      const started = Date.now();
+      store.flush();
+      const elapsedMs = Date.now() - started;
+
+      assert.equal(flushEvents.length, 1, "DB-level SQLITE_BUSY must emit ONE aggregated callback");
+      assert.equal(flushEvents[0]?.failedCount, 12);
+      assert.deepEqual(flushEvents[0]?.failedSeqs, Array.from({ length: 12 }, (_, i) => i));
+      assert.ok(
+        elapsedMs < busyTimeoutMs * 4,
+        `expected ~1x busyTimeoutMs (${busyTimeoutMs}ms), got ${elapsedMs}ms`,
+      );
+      const liveRecords = hub.readRecords({ sessionKey: "lock-sess" });
+      const persistence = liveRecords.persistence as { degraded: boolean; failed_record_count: number; failed_record_seqs: number[] };
+      assert.equal(persistence.degraded, true);
+      assert.equal(persistence.failed_record_count, 12);
+      assert.deepEqual(persistence.failed_record_seqs, Array.from({ length: 12 }, (_, i) => i));
+      const internalDb = (store as unknown as { db: DatabaseSync }).db;
+      assert.equal(
+        Number(internalDb.prepare("PRAGMA busy_timeout").get()?.timeout),
+        busyTimeoutMs,
+        "savePersistenceFailure must restore PRAGMA busy_timeout after failing fast",
+      );
+    } finally {
+      try { locker.exec("ROLLBACK"); } catch { /* ignore */ }
+      locker.close();
+      await hub.disposeAll();
+      store.close();
+    }
+  }
+
+  // 2) Strict streamEpoch === activeEpoch: reject future epochs and stale cross-instance activeEpochs cache.
+  {
+    const file = path.join(dir, "strict-epoch.sqlite");
+    const storeA = new OarSessionSqliteStore(file, { flushIntervalMs: 50, maxBatchSize: 64 });
+    const peerDb = new DatabaseSync(file);
+    t.after(() => { peerDb.close(); storeA.close(); });
+    storeA.upsertSession({
+      sessionKey: "strict-sess",
+      runtimeId: "scripted",
+      nativeSessionId: "nat-strict",
+      cwd: dir,
+      permissionMode: "read_only",
+    });
+    storeA.appendRecord("strict-sess", "nat-strict", makeDelta("nat-strict", 0, "e0-0"));
+    assert.throws(
+      () => storeA.appendRecord("strict-sess", "nat-strict", makeDelta("nat-strict", 1, "future-e1"), { streamEpoch: 1 }),
+      /stream_epoch exceeds the active session epoch/,
+    );
+    // Simulate another writer/instance advancing stream_epoch behind storeA's activeEpochs cache.
+    assert.equal((storeA as unknown as { activeEpochs: Map<string, number> }).activeEpochs.get("strict-sess"), 0);
+    peerDb.prepare("UPDATE oar_sessions SET stream_epoch = 1 WHERE session_key = ?").run("strict-sess");
+    assert.throws(
+      () => storeA.appendRecord("strict-sess", "nat-strict", makeDelta("nat-strict", 1, "stale-e0")),
+      /stream_epoch precedes the active session epoch/,
+    );
+    assert.equal((storeA as unknown as { activeEpochs: Map<string, number> }).activeEpochs.get("strict-sess"), 1);
+    storeA.appendRecord("strict-sess", "nat-strict", makeDelta("nat-strict", 0, "e1-0"), { streamEpoch: 1 });
+    assert.equal(storeA.readRecords("strict-sess").records.length, 2);
+  }
+
+  // 3) close() during abortDrain must not silently drop queued pending records.
+  {
+    const file = path.join(dir, "abort-drain-close.sqlite");
+    const seen: Array<{ failedCount: number; failedSeqs: readonly number[] }> = [];
+    let reentered = false;
+    const store = new OarSessionSqliteStore(file, {
+      busyTimeoutMs: 50,
+      flushIntervalMs: 50,
+      maxBatchSize: 64,
+      onFlushError: (err) => {
+        seen.push({ failedCount: err.failedCount, failedSeqs: err.failedSeqs });
+        if (!reentered) {
+          reentered = true;
+          // Enqueue a new record and close while abortDrain is active.
+          store.appendRecord("drain-sess", "nat-drain", makeDelta("nat-drain", 99, "queued-during-abort"), { buffered: true });
+          store.close();
+        }
+      },
+    });
+    store.upsertSession({
+      sessionKey: "drain-sess",
+      runtimeId: "scripted",
+      nativeSessionId: "nat-drain",
+      cwd: dir,
+      permissionMode: "read_only",
+    });
+    const locker = new DatabaseSync(file);
+    locker.exec("BEGIN IMMEDIATE");
+    try {
+      store.appendRecord("drain-sess", "nat-drain", makeDelta("nat-drain", 0, "blocked-0"), { buffered: true });
+      store.appendRecord("drain-sess", "nat-drain", makeDelta("nat-drain", 1, "blocked-1"), { buffered: true });
+      store.flush();
+    } finally {
+      try { locker.exec("ROLLBACK"); } catch { /* ignore */ }
+      locker.close();
+    }
+    assert.equal((store as unknown as { pendingRecords: unknown[] }).pendingRecords.length, 0);
+    assert.equal((store as unknown as { db: DatabaseSync | null }).db, null);
+    assert.deepEqual(
+      seen.flatMap((e) => e.failedSeqs),
+      [0, 1, 99],
+      "no pending record queued during abortDrain+close may be silently dropped",
+    );
   }
 });

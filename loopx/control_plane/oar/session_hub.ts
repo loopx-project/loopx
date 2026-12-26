@@ -1400,26 +1400,33 @@ export class OarSessionHub {
           // event, including a successful append, and again at normal close.
         }
       };
-      const recordPersistenceFailure = (seq: number, error: unknown): void => {
+      const recordPersistenceFailure = (seqs: readonly number[], error: unknown): void => {
+        if (seqs.length === 0) return;
         // Persistence failure must never interrupt live session reduction,
         // but callers MUST be able to observe which records failed to flush.
+        // Note: degraded is intentionally sticky so callers never assume archive
+        // completeness once any record failed to persist.
         entry.persistence.degraded = true;
         this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
-        entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + 1;
-        if (entry.persistence.failedRecordSeqs.length < 1_000) {
-          entry.persistence.failedRecordSeqs.push(seq);
-        }
+        entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + seqs.length;
         const turnPersistence = entry.activeTurnPersistence;
         if (turnPersistence) {
-          turnPersistence.count += 1;
-          if (turnPersistence.seqs.length < 1_000) turnPersistence.seqs.push(seq);
+          turnPersistence.count += seqs.length;
+        }
+        for (const seq of seqs) {
+          if (entry.persistence.failedRecordSeqs.length < 1_000) {
+            entry.persistence.failedRecordSeqs.push(seq);
+          }
+          if (turnPersistence && turnPersistence.seqs.length < 1_000) {
+            turnPersistence.seqs.push(seq);
+          }
         }
         entry.persistence.lastError = error instanceof Error ? error.message : String(error);
         failureNeedsFlush = true;
         flushPersistenceFailure();
       };
       this.sessionFlushHandlers.set(sessionKey, (flushError) => {
-        recordPersistenceFailure(flushError.seq, flushError.error);
+        recordPersistenceFailure(flushError.failedSeqs, flushError.error);
       });
       const unsub = session.rawEvents(
         (record: RawEvent) => {
@@ -1445,7 +1452,7 @@ export class OarSessionHub {
               buffered: isBufferedDeltaRecord(sanitized),
             });
           } catch (error) {
-            recordPersistenceFailure(sanitized.seq, error);
+            recordPersistenceFailure([sanitized.seq], error);
           }
           flushPersistenceFailure();
         },

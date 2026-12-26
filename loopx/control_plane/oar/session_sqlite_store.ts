@@ -20,6 +20,7 @@ const CHAT_SESSION_STATE_SCHEMA = "loopx_chat_session_state_v1";
 const LEGACY_CHAT_SESSION_SCHEMA = "loopx_chat_session_v1";
 const DEFAULT_FLUSH_INTERVAL_MS = 25;
 const DEFAULT_MAX_BATCH_SIZE = 64;
+const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 
 export interface OarFlushError {
   readonly sessionKey: string;
@@ -27,11 +28,14 @@ export interface OarFlushError {
   readonly seq: number;
   readonly streamEpoch: number;
   readonly error: unknown;
+  readonly failedCount: number;
+  readonly failedSeqs: readonly number[];
 }
 
 export interface OarSessionSqliteStoreOptions {
   readonly flushIntervalMs?: number;
   readonly maxBatchSize?: number;
+  readonly busyTimeoutMs?: number;
   readonly onFlushError?: (error: OarFlushError) => void;
 }
 
@@ -277,6 +281,7 @@ export class OarSessionSqliteStore {
   private ownerLease: { slot: number; lock: DatabaseSync } | null = null;
   private readonly flushIntervalMs: number;
   private readonly maxBatchSize: number;
+  private readonly busyTimeoutMs: number;
   private readonly flushErrorListeners = new Set<(error: OarFlushError) => void>();
   private pendingRecords: PendingRecord[] = [];
   private readonly pendingByKey = new Map<string, string>();
@@ -289,6 +294,7 @@ export class OarSessionSqliteStore {
     this.dbPath = path.resolve(dbPath);
     this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     this.maxBatchSize = Math.max(1, Math.trunc(options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE));
+    this.busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS));
     if (options.onFlushError) this.flushErrorListeners.add(options.onFlushError);
   }
 
@@ -327,14 +333,7 @@ export class OarSessionSqliteStore {
     this.flushTimer.unref?.();
   }
 
-  private emitFlushError(item: PendingRecord, error: unknown): void {
-    const event: OarFlushError = {
-      sessionKey: item.sessionKey,
-      nativeSessionId: item.nativeSessionId,
-      seq: item.seq,
-      streamEpoch: item.streamEpoch,
-      error,
-    };
+  private emitFlushError(event: OarFlushError): void {
     for (const listener of this.flushErrorListeners) {
       try {
         listener(event);
@@ -344,7 +343,60 @@ export class OarSessionSqliteStore {
     }
   }
 
+  private emitSingleFlushError(item: PendingRecord, error: unknown): void {
+    this.emitFlushError({
+      sessionKey: item.sessionKey,
+      nativeSessionId: item.nativeSessionId,
+      seq: item.seq,
+      streamEpoch: item.streamEpoch,
+      error,
+      failedCount: 1,
+      failedSeqs: [item.seq],
+    });
+  }
+
+  private emitAggregatedFlushErrors(items: readonly PendingRecord[], error: unknown): void {
+    const bySession = new Map<string, PendingRecord[]>();
+    for (const item of items) {
+      let group = bySession.get(item.sessionKey);
+      if (!group) {
+        group = [];
+        bySession.set(item.sessionKey, group);
+      }
+      group.push(item);
+    }
+    for (const group of bySession.values()) {
+      const first = group[0]!;
+      this.emitFlushError({
+        sessionKey: first.sessionKey,
+        nativeSessionId: first.nativeSessionId,
+        seq: first.seq,
+        streamEpoch: first.streamEpoch,
+        error,
+        failedCount: group.length,
+        failedSeqs: group.map((item) => item.seq),
+      });
+    }
+  }
+
+  private assertActiveEpochForSession(db: DatabaseSync, sessionKey: string, streamEpoch: number): void {
+    const row = this.stmt(db, "SELECT stream_epoch, status FROM oar_sessions WHERE session_key = ?").get(sessionKey);
+    if (!row || typeof row.stream_epoch !== "number") return;
+    if (row.status === "open") {
+      this.cacheActiveEpoch(sessionKey, row.stream_epoch);
+    } else {
+      this.activeEpochs.delete(sessionKey);
+    }
+    if (streamEpoch < row.stream_epoch) {
+      throw new Error("OAR record stream_epoch precedes the active session epoch");
+    }
+    if (streamEpoch > row.stream_epoch) {
+      throw new Error("OAR record stream_epoch exceeds the active session epoch");
+    }
+  }
+
   private insertRecordInTxn(db: DatabaseSync, item: PendingRecord): void {
+    this.assertActiveEpochForSession(db, item.sessionKey, item.streamEpoch);
     const insertStmt = this.stmt(db, INSERT_RECORD_SQL);
     const existingStmt = this.stmt(db, EXISTING_RECORD_SQL);
     const inserted = insertStmt.run(
@@ -376,6 +428,50 @@ export class OarSessionSqliteStore {
     }
   }
 
+  private tryDrainPendingOnClose(): void {
+    if (this.pendingRecords.length === 0) return;
+    const remaining = this.pendingRecords;
+    this.pendingRecords = [];
+    this.pendingByKey.clear();
+    if (this.db === null) {
+      this.emitAggregatedFlushErrors(
+        remaining,
+        new Error("OAR session store closed before pending records could be flushed"),
+      );
+      return;
+    }
+    const touchBySession = new Map<string, number>();
+    for (const item of remaining) {
+      const prev = touchBySession.get(item.sessionKey);
+      if (prev === undefined || item.recordedAtMs > prev) {
+        touchBySession.set(item.sessionKey, item.recordedAtMs);
+      }
+    }
+    let begun = false;
+    try {
+      const touchStmt = this.stmt(this.db, TOUCH_SESSION_SQL);
+      this.db.exec("BEGIN IMMEDIATE");
+      begun = true;
+      for (const item of remaining) this.insertRecordInTxn(this.db, item);
+      for (const [sessionKey, atMs] of touchBySession) touchStmt.run(atMs, sessionKey);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      if (begun) {
+        try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+      }
+      this.emitAggregatedFlushErrors(remaining, error);
+    }
+    if (this.pendingRecords.length > 0) {
+      const stray = this.pendingRecords;
+      this.pendingRecords = [];
+      this.pendingByKey.clear();
+      this.emitAggregatedFlushErrors(
+        stray,
+        new Error("OAR session store closed before pending records could be flushed"),
+      );
+    }
+  }
+
   flush(): void {
     this.cancelFlushTimer();
     if (this.flushing || this.pendingRecords.length === 0) return;
@@ -390,7 +486,7 @@ export class OarSessionSqliteStore {
         try {
           db = this.ensureOpen();
         } catch (error) {
-          for (const item of batch) this.emitFlushError(item, error);
+          this.emitAggregatedFlushErrors(batch, error);
           abortDrain = true;
           break;
         }
@@ -418,8 +514,8 @@ export class OarSessionSqliteStore {
           }
         }
         if (!isRowScopedSqliteError(batchError)) {
-          // DB/lock/IO/disk-full failure affects the whole batch; avoid N * busy_timeout stalls.
-          for (const item of batch) this.emitFlushError(item, batchError);
+          // DB/lock/IO/disk-full failure affects the whole batch; emit ONE aggregated event per session.
+          this.emitAggregatedFlushErrors(batch, batchError);
           abortDrain = true;
           break;
         }
@@ -430,14 +526,12 @@ export class OarSessionSqliteStore {
           try {
             this.writeSingleRecord(db, item);
           } catch (error) {
-            this.emitFlushError(item, error);
             if (!isRowScopedSqliteError(error)) {
               abortDrain = true;
-              for (let j = i + 1; j < batch.length; j += 1) {
-                this.emitFlushError(batch[j]!, error);
-              }
+              this.emitAggregatedFlushErrors(batch.slice(i), error);
               break;
             }
+            this.emitSingleFlushError(item, error);
           }
         }
       }
@@ -485,7 +579,7 @@ export class OarSessionSqliteStore {
     preparePrivateDatabase(this.dbPath);
     const db = new driver.DatabaseSync(this.dbPath, { allowExtension: false });
     try {
-      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs};`);
       db.exec("PRAGMA journal_mode = WAL;");
       db.exec("PRAGMA journal_size_limit = 67108864;");
       db.exec("PRAGMA temp_store = MEMORY;");
@@ -611,14 +705,18 @@ export class OarSessionSqliteStore {
 
   private finalizeClose(): void {
     this.closeRequested = false;
-    this.stmtCache.clear();
-    this.activeEpochs.clear();
     try {
-      this.db?.close();
+      this.tryDrainPendingOnClose();
     } finally {
-      this.db = null;
-      this.ownerLease?.lock.close();
-      this.ownerLease = null;
+      this.stmtCache.clear();
+      this.activeEpochs.clear();
+      try {
+        this.db?.close();
+      } finally {
+        this.db = null;
+        this.ownerLease?.lock.close();
+        this.ownerLease = null;
+      }
     }
   }
 
@@ -709,8 +807,15 @@ export class OarSessionSqliteStore {
 
   savePersistenceFailure(sessionKey: string, health: PersistenceHealth): void {
     if (!this.flushing) this.flush();
-    this.ensureOpen().prepare("UPDATE oar_sessions SET archive_health = ? WHERE session_key = ? AND owner_slot = ?")
-      .run(JSON.stringify(health), sessionKey, this.ownerLease?.slot ?? null);
+    const db = this.ensureOpen();
+    // Diagnostic health writes must fail fast on a locked DB instead of stalling another busy_timeout.
+    db.exec("PRAGMA busy_timeout = 0;");
+    try {
+      db.prepare("UPDATE oar_sessions SET archive_health = ? WHERE session_key = ? AND owner_slot = ?")
+        .run(JSON.stringify(health), sessionKey, this.ownerLease?.slot ?? null);
+    } finally {
+      try { db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs};`); } catch { /* ignore */ }
+    }
   }
 
   releaseFailedOpen(sessionKey: string, health: PersistenceHealth): boolean {
@@ -792,6 +897,9 @@ export class OarSessionSqliteStore {
     const streamEpoch = options?.streamEpoch ?? activeEpoch;
     if (streamEpoch < activeEpoch) {
       throw new Error("OAR record stream_epoch precedes the active session epoch");
+    }
+    if (streamEpoch > activeEpoch) {
+      throw new Error("OAR record stream_epoch exceeds the active session epoch");
     }
     const key = this.pendingKey(sessionKey, streamEpoch, record.seq);
     const pendingEncoded = this.pendingByKey.get(key);
