@@ -1,10 +1,15 @@
 /** Durable, per-goal shadow lifecycle. The journal never grants decision authority. */
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { lstat, mkdir, open, readFile, readdir, rename } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
+import {
+  hashExclusiveRegularFile,
+  readExclusiveRegularText,
+  ShadowRegularFileError,
+} from "./shadow_regular_file_io.ts";
 import {
   canonicalAuthorityBytes, canonicalAuthorityObject, canonicalAuthoritySha256,
   hasExactAuthorityKeys, isAuthorityJsonObject, requireAuthorityStoreId,
@@ -180,9 +185,8 @@ function decodeState(value: unknown, _root: string, goal: string): ShadowManagem
   return value as ShadowManagementState;
 }
 async function readJson(path: string): Promise<JsonObject | null> {
-  let raw: string;
-  try { raw = await readFile(path, "utf8"); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  const raw = await readExclusiveRegularText(path, { optional: true });
+  if (raw === null) return null;
   return canonicalAuthorityObject(JSON.parse(raw), "management document");
 }
 export async function readShadowManagementState(root: string, goal: string): Promise<ShadowManagementState | null> {
@@ -363,7 +367,12 @@ async function replay(request: ManagementRequest, state: ShadowManagementState |
     await validateReplayResult(request, await loadManifest(request, state), state.result, state);
     return { ...state.result, status: "replayed", current_management_status: state.status, current_capture_lineage_id: state.binding?.capture_lineage_id ?? null };
   }
-  const prior = await readJson(resultPath(request));
+  let prior: JsonObject | null;
+  try { prior = await readJson(resultPath(request)); }
+  catch (error) {
+    if (error instanceof ShadowManagementError) throw error;
+    throw new ShadowManagementError("shadow_management_result_invalid");
+  }
   if (!prior) return null;
   if (prior.request_digest !== digest) throw new ShadowManagementError("management_operation_identity_mismatch");
   if (!isAuthorityJsonObject(prior.result)) throw new ShadowManagementError("shadow_management_state_invalid");
@@ -372,7 +381,12 @@ async function replay(request: ManagementRequest, state: ShadowManagementState |
   return { ...prior.result, status: "replayed", current_management_status: state?.status ?? "missing", current_capture_lineage_id: state?.binding?.capture_lineage_id ?? null };
 }
 async function loadManifest(request: ManagementRequest, state: { operation: JsonObject }): Promise<JsonObject> {
-  const manifest = await readJson(manifestPath(request));
+  let manifest: JsonObject | null;
+  try { manifest = await readJson(manifestPath(request)); }
+  catch (error) {
+    if (error instanceof ShadowManagementError) throw error;
+    throw new ShadowManagementError("shadow_management_manifest_invalid");
+  }
   const supportedSchema = manifest?.schema_version === SHADOW_MANAGEMENT_MANIFEST_SCHEMA
     || manifest?.schema_version === SHADOW_MANAGEMENT_EXACT_MANIFEST_SCHEMA;
   const exactManifest = manifest?.schema_version === SHADOW_MANAGEMENT_EXACT_MANIFEST_SCHEMA;
@@ -489,7 +503,10 @@ function failure(error: unknown): JsonObject {
 
 /** Inventory raw bytes, including malformed cursors, without interpreting delivery. */
 async function inventory(path: string): Promise<JsonObject | null> {
-  try { const stat = await lstat(path); if (!stat.isDirectory()) throw new ShadowManagementError("shadow_outbox_layout_invalid"); }
+  try {
+    const stat = await lstat(path);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ShadowManagementError("shadow_outbox_layout_invalid");
+  }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
   const entries: JsonObject[] = [];
   async function visit(directory: string, prefix: string): Promise<void> {
@@ -497,12 +514,19 @@ async function inventory(path: string): Promise<JsonObject | null> {
       const relative = prefix ? `${prefix}/${name}` : name;
       const full = join(directory, name);
       const stat = await lstat(full);
+      if (stat.isSymbolicLink()) throw new ShadowManagementError("shadow_outbox_layout_invalid");
       if (stat.isDirectory()) {
         entries.push({ path: relative, kind: "directory" });
         await visit(full, relative);
       } else if (stat.isFile()) {
-        const bytes = await readFile(full);
-        entries.push({ path: relative, kind: "file", size: bytes.length, sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}` });
+        let hashed: { size: number; sha256: string } | null;
+        try { hashed = await hashExclusiveRegularFile(full); }
+        catch (error) {
+          if (error instanceof ShadowRegularFileError) throw new ShadowManagementError("shadow_outbox_layout_invalid");
+          throw error;
+        }
+        if (hashed === null) throw new ShadowManagementError("shadow_outbox_layout_invalid");
+        entries.push({ path: relative, kind: "file", size: hashed.size, sha256: hashed.sha256 });
       } else throw new ShadowManagementError("shadow_outbox_layout_invalid");
     }
   }
@@ -515,13 +539,18 @@ async function inventory(path: string): Promise<JsonObject | null> {
 export async function readRetainedShadowArtifacts(root: string, goal: string): Promise<JsonObject> {
   async function retainedFile(path: string): Promise<JsonObject | null> {
     try {
-      if (!(await lstat(dirname(path))).isDirectory() || !(await lstat(path)).isFile()) {
+      const parent = await lstat(dirname(path));
+      if (!parent.isDirectory() || parent.isSymbolicLink()) {
         throw new ShadowManagementError("shadow_outbox_layout_invalid");
       }
-      const bytes = await readFile(path);
-      return {path, size: bytes.length, sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`};
+      const hashed = await hashExclusiveRegularFile(path, { optional: true });
+      if (hashed === null) return null;
+      return { path, size: hashed.size, sha256: hashed.sha256 };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      if (error instanceof ShadowRegularFileError) {
+        throw new ShadowManagementError("shadow_outbox_layout_invalid");
+      }
       throw error;
     }
   }
@@ -588,8 +617,15 @@ export async function readRetainedShadowArtifacts(root: string, goal: string): P
   };
 }
 async function fileDigest(path: string): Promise<string | null> {
-  try { return `sha256:${createHash("sha256").update(await readFile(path)).digest("hex")}`; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  try {
+    const hashed = await hashExclusiveRegularFile(path, { optional: true });
+    return hashed === null ? null : hashed.sha256;
+  } catch (error) {
+    if (error instanceof ShadowRegularFileError) {
+      throw new ShadowManagementError("shadow_outbox_layout_invalid");
+    }
+    throw error;
+  }
 }
 async function candidateSnapshot(store: FileAuthorityStore): Promise<JsonObject | null> {
   const loaded = await store.loadAuthority();
