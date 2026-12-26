@@ -527,7 +527,8 @@ if (!process.argv.includes("acp")) {
   process.exit(0);
 }
 const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
-const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const lists = readFileSync(log, "utf8").split("session/list").length - 1;
+const { first, next, last, directory } = JSON.parse(readFileSync("scenario", "utf8"));
 const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
 const configOptions = [first, next, last][attempts];
 for await (const line of createInterface({input: process.stdin})) {
@@ -536,7 +537,11 @@ for await (const line of createInterface({input: process.stdin})) {
   appendFileSync(log, method + "\\n");
   let result;
   if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
-  else if (method === "session/list") result = {sessions:[{sessionId, cwd:process.cwd()}]};
+  else if (method === "session/list") {
+    const cwd = directory === "other" ? process.cwd() + "/other"
+      : directory === "transient" && !lists ? null : process.cwd();
+    result = directory === "unavailable" ? {} : {sessions:directory === "absent" ? [] : [{sessionId, cwd}]};
+  }
   else if (params.sessionId !== sessionId) process.exit(2);
   else if (method === "session/resume") result = {sessionId, configOptions};
   else if (method === "session/prompt") result = {stopReason:"end_turn"};
@@ -579,6 +584,25 @@ for await (const line of createInterface({input: process.stdin})) {
     }
     const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
     assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
+  }
+  const retry = { ...request, model: undefined, effort: undefined };
+  for (const directory of ["transient", "unavailable", "other", "absent"]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ directory, first: live }));
+    if (directory === "transient") {
+      const opened = await hub.openSession(retry);
+      assert.equal(opened.native_session_id, resume);
+      await hub.sendPrompt({ sessionKey: "pin", input: "work" });
+      await hub.closeSession("pin");
+    } else {
+      const reason = directory === "other" ? "other_cwd"
+        : directory === "absent" ? "not_listed" : "listing_unavailable";
+      await assert.rejects(hub.openSession(retry), { reason });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize");
+    assert.deepEqual(calls, directory === "transient"
+      ? ["session/list", "session/list", "session/resume", "session/prompt"]
+      : directory === "unavailable" ? ["session/list", "session/list"] : ["session/list"], directory);
   }
 });
 

@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { handoffTasks, type HandoffTaskSource } from '../loopx/launch';
 import { getLoopxHostId } from '../loopx/host-url';
 import {
-  canPrepareHandoffTree, changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource, prepareHandoffTree,
+  changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   OriginalConversationReadError, type HandoffDestination, type OriginalConversation,
 } from '../loopx/original-conversations';
 import { modes, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
@@ -338,46 +338,6 @@ function ManagedPermissionCard({ source, token, blocked, running, onPending, onR
   </div>;
 }
 
-function HandoffConflict({ source, token }: Pick<Props, 'source' | 'token'>) {
-  const owner = useContext(ManagedHandoffOwner);
-  const [available, setAvailable] = useState(false);
-  const [message, setMessage] = useState('');
-  const request = useRef<AbortController>();
-  useLayoutEffect(() => {
-    setAvailable(false);
-    setMessage('');
-    if (!owner) return;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
-    void canPrepareHandoffTree(source, token, signal).then(allowed => {
-      if (!signal.aborted) setAvailable(allowed);
-    }).catch(() => { /* Keep the original conflict. */ });
-    return () => {
-      controller.abort();
-      request.current?.abort();
-      request.current = undefined;
-    };
-  }, [owner, source, token]);
-
-  const prepare = async () => {
-    if (!owner || !available || request.current) return;
-    const controller = request.current = new AbortController();
-    setMessage(t('loopx.handoff.preparing'));
-    try {
-      await prepareHandoffTree(source, token, AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]));
-      if (!controller.signal.aborted) setMessage(t('loopx.switch.treeReady'));
-    } catch {
-      if (!controller.signal.aborted) setMessage(t('loopx.switch.treeUnconfirmed'));
-    }
-  };
-  if (!available) return <p role="alert">{t('loopx.switch.changed')}</p>;
-  if (message) return <p className="agent-handoff-note" role="status">{message}</p>;
-  return <>
-    <p role="alert">{t('loopx.switch.checkTree')}</p>
-    <button type="button" className="ghost" onClick={prepare}>{t('loopx.switch.prepareTree')}</button>
-  </>;
-}
-
 export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead, continuation }: Props & { destinations: HandoffDestination[]; close: () => void }) {
   const [selection, setSelection] = useState<HandoffSelection>({ id: destinations.length === 1 ? destinations[0].id : '' });
   const { choice, slot } = selection;
@@ -433,7 +393,6 @@ export function ManagedHandoffReview({ source, destinations, token, blocked, clo
       <p className="agent-handoff-note">{t('loopx.switch.effects')}</p>
       {source.subscriptionSlot && <p className="agent-handoff-note">{t('loopx.switch.account')}</p>}
     </div>
-    {conflict ? <HandoffConflict source={source} token={token} />
-      : problem && <p role="alert">{problem}</p>}
+    {problem && <p role="alert">{problem}</p>}
   </Dialog>;
 }

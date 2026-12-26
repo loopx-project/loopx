@@ -190,7 +190,8 @@ def test_activation_recovers_only_unowned_execution_and_preserves_queued_input(s
     assert store.load_turn(sid, tid)["status"] == "failed"
     assert store.load_turn(sid, queued["turn_id"]) == before
     assert [m["text"] for m in store.messages(sid) if m["role"] == "user"] == [
-        "Keep the original request.", "Original queued follow-up."]
+        "Keep the original request."]
+    assert [t["message"] for t in store.queued_turns(sid)] == ["Original queued follow-up."]
 
 
 def test_completion_recovery_does_not_publish_under_a_live_worker(tmp_path):

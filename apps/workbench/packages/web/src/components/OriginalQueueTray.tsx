@@ -3,11 +3,56 @@ import { t } from '../i18n';
 import type { ManagerActiveTurn, ManagerMessage } from '../loopx/manager';
 import { IconChevron, IconClose, IconEdit, IconGrip } from './icons';
 import { randomUuid } from '../random-id';
-import { mutateOriginalQueuedTurn, readOriginalQueue, readOriginalQueuedInput, reorderOriginalQueuedTurns, steerOriginalQueuedTurn, OriginalConversationReadError,
+import { mutateOriginalQueuedTurn, readOriginalQueue, readOriginalQueuedInput, reorderOriginalQueuedTurns, steerOriginalQueuedTurn,
+  OriginalConversationReadError, OriginalQueueMutationError,
   type OriginalConversation, type OriginalQueuedTurn } from '../loopx/original-conversations';
 import { loopxApiPath } from '../loopx/host-url';
 import type { SteeringUpdate } from './OriginalConversationComposer';
 import { applyQueueOrder, useQueueDragReorder } from './queue-reorder';
+
+const QUEUE_ERROR_KEYS = {
+  queue_mutation_source_unavailable: 'loopx.original.queueErrorSourceUnavailable',
+  queue_steering_source_unavailable: 'loopx.original.queueErrorSteerSourceUnavailable',
+  queue_turn_already_started: 'loopx.original.queueErrorAlreadyStarted',
+  queue_input_revision_conflict: 'loopx.original.queueErrorRevisionConflict',
+  queue_mutation_in_progress: 'loopx.original.queueErrorMutationInProgress',
+  queue_steering_in_progress: 'loopx.original.queueErrorSteeringInProgress',
+  queue_mutation_identity_conflict: 'loopx.original.queueErrorIdentityConflict',
+  queue_steering_attachments_unavailable: 'loopx.original.queueSteerImagesBlocked',
+  queue_steering_receipt_conflict: 'loopx.original.queueActionFailed',
+  live_steering_turn_mismatch: 'loopx.original.queueSteerUnavailable',
+  live_steering_session_not_attached: 'loopx.original.queueSteerUnavailable',
+  live_steering_delivery_unresolved: 'loopx.original.queueActionFailed',
+  session_closed: 'loopx.original.queueErrorSessionClosed',
+} as const;
+
+const SNAKE_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
+
+const SUPPORTS_FIELD_SIZING =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+
+export function formatQueueMutationError(cause: unknown): string {
+  if (cause instanceof OriginalQueueMutationError) {
+    const rawCode = cause.errorCode?.trim();
+    const rawMessage = cause.message.trim();
+    if (rawCode && Object.hasOwn(QUEUE_ERROR_KEYS, rawCode)) {
+      return t(QUEUE_ERROR_KEYS[rawCode as keyof typeof QUEUE_ERROR_KEYS]);
+    }
+    if (rawMessage && Object.hasOwn(QUEUE_ERROR_KEYS, rawMessage)) {
+      return t(QUEUE_ERROR_KEYS[rawMessage as keyof typeof QUEUE_ERROR_KEYS]);
+    }
+    if (rawMessage && !SNAKE_CODE_RE.test(rawMessage)) return rawMessage;
+    return t('loopx.original.queueActionFailed');
+  }
+  if (cause instanceof Error) {
+    const rawMessage = cause.message.trim();
+    if (rawMessage && Object.hasOwn(QUEUE_ERROR_KEYS, rawMessage)) {
+      return t(QUEUE_ERROR_KEYS[rawMessage as keyof typeof QUEUE_ERROR_KEYS]);
+    }
+    if (rawMessage && !SNAKE_CODE_RE.test(rawMessage)) return rawMessage;
+  }
+  return t('loopx.original.queueActionFailed');
+}
 
 /** The queue belongs to a session. Stopping the active turn must not abort edits on queued turns. */
 export function useOriginalQueue({
@@ -26,7 +71,12 @@ export function useOriginalQueue({
   const [promoted, setPromoted] = useState<Map<string, string>>(new Map());
   const [insertions, setInsertions] = useState<SteeringUpdate[]>([]);
   const mutation = useRef<AbortController>();
-  const refresh = () => setRevision(n => n + 1);
+  const reload = () => setRevision(n => n + 1);
+  const clearError = () => setError(null);
+  const refresh = () => {
+    setError(null);
+    setRevision(n => n + 1);
+  };
   const turns = rows.filter(row => !cancelled.has(row.turnId) && !promoted.has(row.turnId));
   const latest = useRef({ turns, messages });
   latest.current = { turns, messages };
@@ -71,7 +121,7 @@ export function useOriginalQueue({
       characterCount: input.text.length, attachmentCount: input.images?.length ?? 0,
       steering: null, inputRevision: 0, inputMutationAllowed: false, mutation: null,
     }]);
-    refresh();
+    reload();
   }
 
   // A promoted input has distinct POST and SSE ingress ids. Core keeps its original queued id.
@@ -79,7 +129,7 @@ export function useOriginalQueue({
     const queued = update.queuedTurnId;
     if (queued) {
       setPromoted(prev => new Map(prev).set(queued, target));
-      refresh();
+      reload();
     }
     setInsertions(previous => {
       const same = (row: SteeringUpdate) => row.turnId === target && Boolean(
@@ -135,13 +185,13 @@ export function useOriginalQueue({
             characterCount: text.length, inputRevision: result.inputRevision, mutation: null } : row));
           onEdit(id, text);
         }
-        refresh();
+        reload();
       }
       return true;
     } catch (cause) {
       if (!signal.aborted) {
-        setError(cause instanceof Error && cause.message.trim() ? cause.message : t('loopx.original.queueActionFailed'));
-        refresh();
+        setError(formatQueueMutationError(cause));
+        reload();
       }
       return false;
     } finally {
@@ -163,12 +213,12 @@ export function useOriginalQueue({
       const confirmed = await reorderOriginalQueuedTurns(selected, token, nextTurnIds, signal);
       if (signal.aborted) return false;
       setRows((previous) => applyQueueOrder(previous, (row) => row.turnId, confirmed));
-      refresh();
+      reload();
       return true;
     } catch (cause) {
       if (!signal.aborted) {
-        setError(cause instanceof Error && cause.message.trim() ? cause.message : t('loopx.original.queueActionFailed'));
-        refresh();
+        setError(formatQueueMutationError(cause));
+        reload();
       }
       return false;
     } finally {
@@ -200,8 +250,8 @@ export function useOriginalQueue({
     steeringImages={!!steering?.images} busyTurnId={busy} error={error} readOnly={!canReply}
     messageForTurn={messageForTurn} onSteer={turn => { void change(turn, 'steer'); }}
     onEdit={(turn, text) => change(turn, 'edit', text)} onCancel={turn => { void change(turn, 'cancel'); }}
-    onReorder={reorder} />;
-  return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, promoted };
+    onReorder={reorder} onClearError={clearError} />;
+  return { refresh, reload, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, promoted };
 }
 
 
@@ -225,6 +275,7 @@ export function OriginalQueueTray({
   onEdit,
   onCancel,
   onReorder,
+  onClearError,
 }: {
   turns: OriginalQueuedTurn[];
   activeTurnId: string | null;
@@ -240,6 +291,7 @@ export function OriginalQueueTray({
   onEdit: (turn: OriginalQueuedTurn, text: string) => Promise<boolean>;
   onCancel: (turn: OriginalQueuedTurn) => void;
   onReorder?: (turnIds: string[]) => Promise<boolean>;
+  onClearError?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -247,9 +299,11 @@ export function OriginalQueueTray({
   const [editingTurn, setEditingTurn] = useState<OriginalQueuedTurn | null>(null);
   const [loadError, setLoadError] = useState(false);
   const inputRead = useRef<AbortController>();
+  const editInputRef = useRef<HTMLTextAreaElement>(null);
   const latestTurns = useRef(turns);
   latestTurns.current = turns;
-  const cancelEdit = () => { inputRead.current?.abort(); setEditingId(null); setEditingTurn(null); };
+  const cancelEdit = () => { inputRead.current?.abort(); setEditingId(null); setEditingTurn(null); setLoadError(false); };
+  const dismissEdit = () => { cancelEdit(); onClearError?.(); };
   useEffect(() => () => inputRead.current?.abort(), []);
   const [saving, setSaving] = useState(false);
   const canReorder = Boolean(!readOnly && onReorder && turns.length > 1 && turns.every((turn) => turn.origin === 'web'));
@@ -265,8 +319,18 @@ export function OriginalQueueTray({
 
   useEffect(() => {
     if (turns.length <= 1) setOpen(false);
-    if (editingId && !turns.some(turn => turn.turnId === editingId)) cancelEdit();
+    if (editingId) {
+      const current = turns.find(turn => turn.turnId === editingId);
+      if (!current || !current.inputMutationAllowed) cancelEdit();
+    }
   }, [turns, editingId]);
+
+  useLayoutEffect(() => {
+    const el = editInputRef.current;
+    if (!el || SUPPORTS_FIELD_SIZING) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }, [editingId, draft, expanded]);
 
   if (!turns.length) return error ? <p role="alert" className="goal-failure original-queue-error">{error}</p> : null;
 
@@ -342,7 +406,8 @@ export function OriginalQueueTray({
           )}
           <span className="queue-badge">{t('composer.queue')}</span>
           {editing
-            ? <textarea className="queue-text queue-edit-input" data-queue-edit-input="true"
+            ? <textarea ref={editInputRef} className="queue-edit-input" data-queue-edit-input="true"
+                rows={2}
                 aria-label={t('composer.edit')} value={draft} autoFocus
                 readOnly={!editingTurn || saving} aria-busy={!editingTurn && !loadError}
                 placeholder={!editingTurn && !loadError ? t('common.loading') : undefined}
@@ -354,7 +419,7 @@ export function OriginalQueueTray({
                   }
                   if (event.key === 'Escape') {
                     event.preventDefault();
-                    cancelEdit();
+                    dismissEdit();
                   }
                 }} />
             : <span className="queue-text" title={messageForTurn(turn.turnId)?.text || turn.preview}>
@@ -372,7 +437,7 @@ export function OriginalQueueTray({
               </button>
               <button type="button" className="queue-remove" data-queue-edit-cancel="true"
                 aria-label={t('common.cancel')} title={t('common.cancel')}
-                disabled={busy} onClick={cancelEdit}>
+                disabled={busy} onClick={dismissEdit}>
                 <IconClose size={15} />
               </button>
             </> : <>

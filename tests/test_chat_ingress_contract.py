@@ -309,7 +309,8 @@ def test_recover_queued_turn_input_preserves_valid_and_rejects_malformed_attachm
     )
     assert created is True
     valid_tid = str(valid_turn["turn_id"])
-    (store._session_dir(sid) / "messages.jsonl").unlink()
+    messages_path = store._session_dir(sid) / "messages.jsonl"
+    assert not messages_path.exists()
     store._event_path(sid, valid_tid).unlink()
     claimed = store.claim_next_queued_turn(sid, host_claim_id="claim-valid")
     assert claimed is not None and str(claimed["turn_id"]) == valid_tid
@@ -344,7 +345,7 @@ def test_recover_queued_turn_input_preserves_valid_and_rejects_malformed_attachm
                 if line.strip()
             )
             if row.get("turn_id") != tid
-        ]
+        ] if messages_path.exists() else []
         messages_path.write_text(
             "".join(json.dumps(row) + "\n" for row in filtered_rows),
             encoding="utf-8",
@@ -384,9 +385,16 @@ def test_recover_queued_turn_input_preserves_valid_and_rejects_malformed_attachm
     store._event_path(sid, replay_tid).unlink()
     messages_path = store._session_dir(sid) / "messages.jsonl"
     msg_rows = [json.loads(line) for line in messages_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    for row in msg_rows:
-        if row.get("turn_id") == replay_tid and row.get("role") == "user":
-            row["attachments"] = legacy_att
+    msg_rows.append({
+        "schema_version": "loopx_chat_message_v1",
+        "message_id": f"legacy-{replay_tid}",
+        "turn_id": replay_tid,
+        "role": "user",
+        "text": "legacy replay",
+        "origin": "web",
+        "attachments": legacy_att,
+        "created_at": raw_replay["created_at"],
+    })
     messages_path.write_text(
         "".join(json.dumps(row) + "\n" for row in msg_rows),
         encoding="utf-8",
@@ -456,8 +464,9 @@ def _seed_dual_queued_turns_with_malformed_head(
     store._event_path(sid, first_id).unlink()
     messages_path = store._session_dir(sid) / "messages.jsonl"
     if remove_messages_file:
-        messages_path.unlink()
-    else:
+        if messages_path.exists():
+            messages_path.unlink()
+    elif messages_path.exists():
         kept = [
             row
             for row in (
@@ -578,11 +587,13 @@ def test_malformed_legacy_head_allows_cancel_receipt_and_unblocks_next_valid_tur
         "operation_id": "cancel-bad-1",
     }
     user_messages = [m for m in reopened.messages(sid) if m.get("role") == "user"]
-    assert [m.get("turn_id") for m in user_messages] == [second_id]
+    assert user_messages == []
     assert [t["turn_id"] for t in reopened.queued_turns(sid)] == [second_id]
 
     claimed = reopened.claim_next_queued_turn(sid, host_claim_id="claim-after-cancel")
     assert claimed is not None and str(claimed["turn_id"]) == second_id
+    user_messages_after = [m for m in reopened.messages(sid) if m.get("role") == "user"]
+    assert [m.get("turn_id") for m in user_messages_after] == [second_id]
 
 
 def test_malformed_legacy_head_cancel_recovers_pending_mutation_without_messages_file(

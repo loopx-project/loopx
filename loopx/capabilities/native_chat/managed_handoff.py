@@ -341,7 +341,7 @@ def prepare_core_executor_cutover(
     from_executor: str, to_executor: str, auto_rotation: bool = False,
 ) -> AbstractContextManager[Any]:
     from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
-    from .steward_commands import native_goal_source
+    from .project_context import native_goal_source
     from .steward_managed_mode import managed_session_host_for_session
 
     goal_id, agent_id, sid = str(receiver.get("goal_id") or ""), str(receiver.get("managed_agent_id") or ""), str(receiver.get("session_id") or "")

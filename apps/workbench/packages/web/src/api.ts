@@ -2173,6 +2173,7 @@ export class Api {
     bySession: Record<string, ObservedHostSubagent[]>;
     observedSessionIds: string[];
     sessionMeta: Record<string, { goalId: string | null; managedAgentId: string | null }>;
+    complete?: boolean;
   }> {
     const empty = { bySession: {}, observedSessionIds: [], sessionMeta: {} };
     if (this.demo || (sessionIds && sessionIds.length === 0)) return empty;

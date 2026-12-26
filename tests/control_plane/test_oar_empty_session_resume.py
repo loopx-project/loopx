@@ -17,7 +17,7 @@ from loopx.hosts.oar_client import OarHostError, _decode_error
 
 
 class _ResumeCwdClient:
-    def __init__(self, reason: str = "not_listed", *, fail_once: bool = True) -> None:
+    def __init__(self, reason: str | None = "not_listed", *, fail_once: bool = True) -> None:
         self.reason = reason
         self.fail_once = fail_once
         self.failed = False
@@ -397,19 +397,15 @@ def test_manual_resume_refuses_unproven_replacement(
     assert not client.prompts
 
 
-@pytest.mark.parametrize("legacy_rotation_would_allow", [False, True])
-def test_other_cwd_never_resets_even_for_empty_session(
-    empty_resume_runtime, monkeypatch: pytest.MonkeyPatch, legacy_rotation_would_allow: bool,
+@pytest.mark.parametrize("reason", ["other_cwd", None])
+def test_directory_mismatch_never_resets_even_for_empty_session(
+    empty_resume_runtime, monkeypatch: pytest.MonkeyPatch, reason: str | None,
 ) -> None:
     store, runtime, work_dir = empty_resume_runtime
     session = _create_session(store, work_dir)
     sid = session["session_id"]
-    if legacy_rotation_would_allow:
-        # Even when mainline's managed-worktree rotation predicate authorizes a
-        # replacement, an explicit other_cwd reason must remain fail-closed.
-        monkeypatch.setattr(session_open, "_should_rotate_oar_resume_thread", lambda *_a, **_k: True)
     accepted = _admit_turn(store, session, "empty-other-cwd")
-    client = _ResumeCwdClient("other_cwd", fail_once=False)
+    client = _ResumeCwdClient(reason, fail_once=False)
     monkeypatch.setattr(oar_adapter, "default_oar_client", lambda: client)
 
     with pytest.raises(CodexChatAgentError) as exc_info:
