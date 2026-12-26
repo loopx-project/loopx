@@ -392,9 +392,12 @@ Paired diffs do not certify translation accuracy.
 
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
   ([中文版](mechanism-convergence-and-learning-loop-v0.zh-CN.md))
-  - **Delivery on `main`:** Phase 1 structural convergence closed on `main`
-    (C1/C4/C9 Turn unification, TS stateless read/heartbeat/session-binding
-    ownership, steward optional follow-up `#11625`); active Goal Frontier
+  - **Delivery on `main`:** Phase 1 delivered TS ownership of stateless reads,
+    heartbeat and session binding plus optional steward follow-up `#11625`.
+    C1 Codex preview covers journal readback and original-session recovery.
+    C1/C4/C9 cutover awaits both production composition sites and all supported
+    readers through final Host input. Historical readers remain until outstanding
+    work and recovery windows are reconciled. Active Goal Frontier
     evolution continues under [`goal-frontier-evidence-and-vision-v0`](goal-frontier-evidence-and-vision-v0.md)
     (`#11976`) and [`verify-tree-v0`](verify-tree-v0.md); forecast calibration
     and policy learning remain deferred.
