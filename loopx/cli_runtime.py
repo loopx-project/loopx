@@ -93,6 +93,8 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
         "pr-review",
         "benchmark",
         "issue-fix",
+        "content-ops",
+        "value-connectors",
         "deepresearch",
         "external-evidence",
         "agent-turn-recall",
@@ -785,6 +787,14 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .capabilities.issue_fix.cli import register_issue_fix_commands
 
         register_issue_fix_commands(subparsers, add_subcommand_format)
+    elif command == "content-ops":
+        from .capabilities.content_ops.cli import register_content_ops_commands
+
+        register_content_ops_commands(subparsers, add_subcommand_format)
+    elif command == "value-connectors":
+        from .capabilities.value_connectors.cli import register_value_connector_commands
+
+        register_value_connector_commands(subparsers, add_subcommand_format)
     elif command == "deepresearch":
         from .cli_commands.deepresearch import register_deepresearch_command
 
@@ -1416,6 +1426,18 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             output_format=output_format,
             print_payload=print_payload,
         )
+    elif args.command == "content-ops":
+        from .capabilities.content_ops.cli import handle_content_ops_command
+
+        result = handle_content_ops_command(
+            args, output_format=output_format, print_payload=print_payload,
+        )
+    elif args.command == "value-connectors":
+        from .capabilities.value_connectors.cli import handle_value_connector_command
+
+        result = handle_value_connector_command(
+            args, output_format=output_format, print_payload=print_payload,
+        )
     elif args.command == "deepresearch":
         from .cli_commands.deepresearch import handle_deepresearch_command
 
@@ -1454,6 +1476,7 @@ def _registered_root_command_names(available_commands: frozenset[str] | None) ->
 def _available_selected_commands() -> frozenset[str]:
     from .capabilities.agent_turn_recall.catalog_entry import agent_turn_recall_installed
     from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
+    from .capabilities.content_ops.catalog_entry import content_ops_installed
     from .capabilities.deep_research.catalog_entry import research_workflows_installed
     from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
     from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
@@ -1467,6 +1490,8 @@ def _available_selected_commands() -> frozenset[str]:
         commands.add("pr-review")
     if issue_fix_workflow_installed(builtin_cli_present=False):
         commands.add("issue-fix")
+    if content_ops_installed(builtin_cli_present=False):
+        commands.update(("content-ops", "value-connectors"))
     if research_workflows_installed(builtin_cli_present=False):
         commands.update(("explore", "deepresearch", "external-evidence"))
     return frozenset(commands)
@@ -1697,6 +1722,21 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
             from .capabilities.issue_fix.cli import register_issue_fix_commands as register
 
         register(subparsers, add_subcommand_format)
+        return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
+    if command in {"content-ops", "value-connectors"} and _standalone_core():
+        parser, subparsers = build_cli_parser()
+        from .capabilities.content_ops.catalog_entry import CONTENT_OPS_INSTALL_HINT, content_ops_installed
+
+        if not content_ops_installed(builtin_cli_present=False):
+            parser.error(f"{command} is unavailable in the standalone core. {CONTENT_OPS_INSTALL_HINT}")
+        if command == "content-ops":
+            from .capabilities.content_ops.cli import register_content_ops_commands
+
+            register_content_ops_commands(subparsers, add_subcommand_format)
+        else:
+            from .capabilities.value_connectors.cli import register_value_connector_commands
+
+            register_value_connector_commands(subparsers, add_subcommand_format)
         return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
     if command in {"explore", "deepresearch", "external-evidence"} and _standalone_core():
         parser, subparsers = build_cli_parser()

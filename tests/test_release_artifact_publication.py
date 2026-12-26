@@ -67,8 +67,8 @@ SPLIT_VERSION = "1.2.3rc1"
 SPLIT_PACKAGES = (
     "loopx", "loopx-core", "loopx-workspace",
     "loopx-capability-agent-turn-recall", "loopx-capability-benchmark-toolkit",
-    "loopx-capability-issue-fix", "loopx-capability-pull-request-review",
-    "loopx-capability-research",
+    "loopx-capability-content-ops", "loopx-capability-issue-fix",
+    "loopx-capability-pull-request-review", "loopx-capability-research",
 )
 SPLIT_PINS = tuple(f"{name}=={SPLIT_VERSION}" for name in SPLIT_PACKAGES[1:])
 
@@ -145,7 +145,7 @@ def test_split_artifacts_normalize_and_verify_the_declared_inventory(split_artif
     written = command("write-checksums", "--output", checksums)
     assert written.returncode == 0, written.stderr
     paths = sorted(packages.iterdir())
-    assert len(paths) == (16 if with_capabilities else 6)
+    assert len(paths) == (len(SPLIT_PACKAGES) * 2 if with_capabilities else 6)
     assert checksums.read_text(encoding="ascii").splitlines() == [
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in paths
     ]
@@ -413,7 +413,7 @@ def test_split_optional_inventory_follows_transitive_pins_and_cycles(split_artif
     meta = {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")}
     result = command("write-checksums", "--output", checksums)
     assert result.returncode == 0, result.stderr
-    assert len(checksums.read_text().splitlines()) == 20
+    assert len(checksums.read_text().splitlines()) == len(SPLIT_PACKAGES) * 2 + 4
     assert {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")} == meta
     assert command("verify-checksums", "--checksum-file", checksums).returncode == 0
     # Optional members retain the ordinary wheel/sdist static-metadata checks.

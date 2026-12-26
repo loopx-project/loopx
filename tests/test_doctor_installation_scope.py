@@ -446,6 +446,7 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     from loopx import release_candidate, release_manifest
     from loopx.capabilities.agent_turn_recall import catalog_entry as recall_catalog
     from loopx.capabilities.benchmark_catalog import catalog_entry as benchmark_catalog
+    from loopx.capabilities.content_ops import catalog_entry as content_ops_catalog
     from loopx.capabilities.deep_research import catalog_entry as research_catalog
     from loopx.capabilities.issue_fix import catalog_entry as issue_fix_catalog
     from loopx.capabilities.pr_review_queue import catalog_entry as pr_review_catalog
@@ -509,6 +510,7 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
         (recall_catalog, "inspect_agent_turn_recall_distribution", "loopx-capability-agent-turn-recall"),
         (pr_review_catalog, "inspect_pull_request_review_distribution", "loopx-capability-pull-request-review"),
         (issue_fix_catalog, "inspect_issue_fix_workflow_distribution", "loopx-capability-issue-fix"),
+        (content_ops_catalog, "inspect_content_ops_distribution", "loopx-capability-content-ops"),
         (research_catalog, "inspect_research_workflow_distribution", "loopx-capability-research"),
         (python_install_owner, "inspect_cli_compatibility_distribution", "loopx-cli-compat"),
     )
@@ -1213,8 +1215,9 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     version = "2.0.0"
     packages = (
         "loopx-core", "loopx-workspace", "loopx-capability-agent-turn-recall",
-        "loopx-capability-benchmark-toolkit", "loopx-capability-issue-fix",
-        "loopx-capability-pull-request-review", "loopx-capability-research",
+        "loopx-capability-benchmark-toolkit", "loopx-capability-content-ops",
+        "loopx-capability-issue-fix", "loopx-capability-pull-request-review",
+        "loopx-capability-research",
     )
     compatibility_assets = python_install_owner.CLI_COMPAT_RESOURCES
     if assembly == "unowned-handler":

@@ -32,7 +32,11 @@ from .agent_turn_recall.catalog_entry import (
 from .semantic_preference.catalog_entry import SEMANTIC_PREFERENCE_CATALOG_ENTRY
 from .reward_memory.catalog_entry import REWARD_MEMORY_CATALOG_ENTRY
 from .periodic_report.catalog_entry import PERIODIC_REPORT_CATALOG_ENTRY
-from .content_ops.catalog_entry import CONTENT_OPS_CATALOG_ENTRY
+from .content_ops.catalog_entry import (
+    CONTENT_OPS_CATALOG_ENTRY,
+    CONTENT_OPS_INSTALL_HINT,
+    inspect_content_ops_distribution,
+)
 from .value_connectors.catalog_entry import VALUE_CONNECTORS_CATALOG_ENTRY
 from .explore.catalog_entry import EXPLORE_CATALOG_ENTRY
 from .deep_research.catalog_entry import (
@@ -247,6 +251,16 @@ def build_capability_registry(
         else None
     )
     research_provider = _register_companion_provider(registry, research_state) if research_state is not None else None
+    content_ops_state = (
+        inspect_content_ops_distribution(builtin_cli_present=False)
+        if not builtin_cli_present
+        else None
+    )
+    content_ops_provider = (
+        _register_companion_provider(registry, content_ops_state)
+        if content_ops_state is not None
+        else None
+    )
     for record in BUILTIN_CAPABILITIES:
         if research_provider is not None and research_state is not None and (
             record is EXPLORE_CATALOG_ENTRY
@@ -256,6 +270,14 @@ def build_capability_registry(
             adapted = dict(record) | {"provider_id": research_provider}
             if not research_state["ready"]:
                 adapted["next_real_step"] = RESEARCH_INSTALL_HINT
+            registry.register_capability(adapted)
+        elif content_ops_provider is not None and content_ops_state is not None and (
+            record is CONTENT_OPS_CATALOG_ENTRY
+            or record is VALUE_CONNECTORS_CATALOG_ENTRY
+        ):
+            adapted = dict(record) | {"provider_id": content_ops_provider}
+            if not content_ops_state["ready"]:
+                adapted["next_real_step"] = CONTENT_OPS_INSTALL_HINT
             registry.register_capability(adapted)
         else:
             registry.register_capability(_record_for_installed_capability(
@@ -314,8 +336,6 @@ _FULL_CLI_ENTRY_IDS = frozenset(entry["id"] for entry in (
     SEMANTIC_PREFERENCE_CATALOG_ENTRY,
     REWARD_MEMORY_CATALOG_ENTRY,
     PERIODIC_REPORT_CATALOG_ENTRY,
-    CONTENT_OPS_CATALOG_ENTRY,
-    VALUE_CONNECTORS_CATALOG_ENTRY,
     CONNECTOR_REGISTRY_CATALOG_ENTRY,
     RELIABILITY_DIAGNOSTICS_CATALOG_ENTRY,
     ANTI_ENTROPY_CATALOG_ENTRY,

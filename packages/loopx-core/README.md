@@ -190,6 +190,13 @@ uv pip uninstall --python "$LOOPX_CORE_PYTHON" \
   loopx-capability-agent-turn-recall loopx-capability-pull-request-review loopx-capability-issue-fix
 ```
 
+To add optional Content Operations and Value Connectors workflows (media
+compositions, reference catalogs, layout templates, and connector probes), build
+and install the matching [content-ops wheel](../loopx-capability-content-ops/README.md).
+Core retains `loopx.capabilities.content_ops.surface` (shared with
+`loopx-capability-issue-fix`) and catalog metadata; existing media intents and
+reference catalogs remain intact on rollback.
+
 To add optional Explore orchestration (frontier/multi-branch planning, replay,
 external-evidence observation, and read-only citation export) alongside the
 standalone `deepresearch` evidence ledger and `external-evidence` commands, build
