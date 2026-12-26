@@ -76,6 +76,7 @@ def _process_managed_session(
     now_utc: Callable[[], datetime] | None = None,
 ) -> None:
     from ..capabilities.native_chat.steward_managed_mode import ManagedContinuationPaused, ManagedSessionTurn
+    from ..chat.ingress_common import ChatTurnPreconditionFailed
 
     clock_utc = now_utc or (lambda: datetime.now(timezone.utc))
     session_id, managed_agent_id = str(session["session_id"]), session.get("managed_agent_id")
@@ -168,6 +169,10 @@ def _process_managed_session(
         except ManagedContinuationPaused:
             # Preserve the owner's pause or subsequent resume without adding a failure backoff.
             pass
+        except ChatTurnPreconditionFailed:
+            # New owner activity won the Session lock. Discard this stale poll,
+            # without recording an admission failure or delaying the next wake.
+            return
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             from ..hosts.errors import CodexChatAgentError
 

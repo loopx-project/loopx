@@ -16,6 +16,7 @@ from typing import Any
 from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+from ...chat.ingress_common import ChatTurnPreconditionFailed
 from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...control_plane.turn_driver.command_validation import CanonicalTurnTaskValidation
@@ -1008,11 +1009,12 @@ class ManagedSessionTurn:
                     return existing, False
             if _automatic:
                 row = self.store.load_session(session_id)
-                if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
+                if not row or row.get("continue_goal") is not True:
                     refusal = ManagedContinuationPaused if row and row.get("continue_goal") is False else ValueError
                     raise refusal("the original managed Session is unavailable for automatic continuation")
-                if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
-                    raise ValueError("the managed conversation advanced during admission")
+                if (row.get("active_turn_id") or self.store.queued_turns(session_id)
+                        or (_observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"))):
+                    raise ChatTurnPreconditionFailed("the managed conversation advanced during admission")
                 if _idle_delegation is not None:
                     if todo_id or not operation_id.startswith("replan."):
                         raise ValueError("intake requires an unbound review")
@@ -1119,7 +1121,10 @@ class ManagedSessionTurn:
                     if not self._creation_allowance(request):
                         raise ValueError("the original creation task has no current preparation admission")
                 accepted = self.store.accept_managed_turn(session_id, client_turn_id=client_id,
-                    expected_updated_at=if_session_updated_at, managed_wake_id=self._wake_id,
+                    # A pause or queued correction can win after admission. Use the same
+                    # locked Session precondition as first launch, before creating a Turn.
+                    expected_updated_at=row["updated_at"] if _automatic else if_session_updated_at,
+                    managed_wake_id=self._wake_id,
                     message="Advance the currently admitted native LoopX work.",
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else
