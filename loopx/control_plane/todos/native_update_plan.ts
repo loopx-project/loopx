@@ -16,7 +16,6 @@ import {
   TODO_DECISION_METADATA_FIELDS,
   validateTodoDecisionMetadata,
 } from "./decision_metadata.ts";
-
 import { normalizeMonitorConfiguration, type MonitorPollObservation } from "./monitor_metadata.ts";
 
 const STRINGS = new Set(["status", "evidence", "reason", "task_class", "continuation_policy",

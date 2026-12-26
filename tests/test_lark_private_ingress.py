@@ -315,6 +315,13 @@ def test_live_private_ingress_across_listener_transition(ordinary, tmp_path, mon
             release.set()
             if transition in ("reconnect", "rebind_during_reconnect"):
                 assert received_third.wait(8)
+                if transition == "reconnect":
+                    # The listener records admission before the FIFO worker
+                    # materializes the message. Do not shut down that worker early.
+                    ref = identity_ref(binding["provider_ref"], second["message_id"])
+                    accepted = transport.core.read_request(ref)
+                    controller.wait_for_turn(session_id=accepted["session_id"],
+                                             turn_id=accepted["turn_id"], timeout_sec=15)
             else:
                 assert consumers[0].waited.wait(8)
         finally:
@@ -1555,7 +1562,17 @@ def test_private_ingress_observes_and_recovers_dropped_p2p_thread_reply(source_m
     assert health["source_gap_count"] == 2  # om_thread_replied (reply_observed=True) + om_thread_dropped
     assert health["without_reply_count"] == 1
 
+    # A card is answered outside Core. Its retired capture remains on disk.
+    card = {**f.carrier, "request_ref": "1" * 24, "status": "captured",
+            "event": {**f.carrier["event"], "message_id": "om_card", "content": "/triage"}}
+    path = f.root / "card.json"
+    for pending in (card, {**card, "triage": None}, {**card, "triage": {"action": {"operation": "menu"}}}):
+        path.write_text(json.dumps(pending))
+        assert list(f.monitor.answer_candidates()) == []
+    retired = {**card, "triage": {"retired": "card_delivery_expired"}}
+    path.write_text(json.dumps(retired))
     candidates = list(f.monitor.answer_candidates())
+    assert json.loads(path.read_text()) == retired
     assert len(candidates) == 1
     profile, history = candidates[0]
     assert profile == "owner-app"
@@ -1564,6 +1581,27 @@ def test_private_ingress_observes_and_recovers_dropped_p2p_thread_reply(source_m
     assert history["thread_id"] == "omt_p2p_1"
     assert history["root_id"] == "om_known"
     assert history["parent_id"] == "om_known"
+
+    # The owner retried before discovery. A queued retry or an answer
+    # in another thread cannot stand in for delivery in this one.
+    retry = {**f.carrier, "request_ref": "2" * 24, "status": "accepted",
+             "capture_origin": "provider_history", "context_recovery": {"history_review": True, "version": 1},
+             "event": {**history, "message_id": "om_retry", "create_time": "1085000"}}
+    later = f.root / "retry.json"
+    later.write_text(json.dumps(retry))
+    assert list(f.monitor.answer_candidates()) == candidates
+    turn = {"status": "failed"}
+    f.transport.core.controller = SimpleNamespace(store=SimpleNamespace(load_turn=lambda *_: turn))
+    retry.update(status="delivered", session_id="session", turn_id="retry",
+                 deliveries={"terminal.recovery.1": {"verified": True}})
+    later.write_text(json.dumps(retry))
+    assert list(f.monitor.answer_candidates()) == candidates
+    turn["status"] = "completed"
+    later.write_text(json.dumps({**retry, "event": {**retry["event"], "thread_id": "omt_other"}}))
+    assert list(f.monitor.answer_candidates()) == candidates
+    later.write_text(json.dumps(retry))
+    assert list(f.monitor.answer_candidates()) == []
+    assert f.monitor.health(f.binding["binding_id"]) == health
 
 
 def test_private_ingress_long_thread_keeps_newest_gaps(source_monitor):

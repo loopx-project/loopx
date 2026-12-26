@@ -83,6 +83,13 @@ import {
   TurnEventBuffer,
 } from "./chat_turn_buffer.ts";
 export { type TurnEventBufferOptions, TurnEventBuffer } from "./chat_turn_buffer.ts";
+import {
+  boundLiveStatus,
+  isOarRootEvent,
+  isOarSessionEndedTelemetry,
+  publicOarStatusOrNone,
+} from "./chat_oar_status.ts";
+export { isOarSessionEndedTelemetry, publicOarStatusOrNone } from "./chat_oar_status.ts";
 
 export const SERVER_RESTARTED_MESSAGE =
   "LoopX Chat restarted before this turn finished. " +
@@ -178,6 +185,7 @@ export interface SubmitTurnOptions {
   readonly displayMessage?: string;
   readonly attachments?: readonly JsonObject[];
   readonly openOptions?: OpenSessionOptions;
+  readonly ifSessionUpdatedAt?: string;
   readonly contextSummary?: string;
   readonly rawPrompt?: boolean;
   readonly idleTimeoutMs?: number;
@@ -192,6 +200,7 @@ export interface SubmitTurnResult {
 
 export interface RunTurnOptions {
   readonly openOptions?: OpenSessionOptions;
+  readonly ifSessionUpdatedAt?: string;
   readonly contextSummary?: string;
   readonly rawPrompt?: boolean;
   readonly idleTimeoutMs?: number;
@@ -222,25 +231,6 @@ export interface TsChatOarRuntimeOptions {
   readonly clock?: () => number;
 }
 
-function boundLiveStatus(telemetry: JsonObject, sessionKey: string): JsonObject | null {
-  if (telemetry.session_key !== sessionKey || telemetry.exited === true) return null;
-  const status = telemetry.status;
-  if (!isRecord(status)) return null;
-  if ((status.kind === "idle" || status.kind === "running") && status.released !== true) {
-    return status;
-  }
-  return null;
-}
-
-function isOarRootEvent(event: Record<string, unknown>, nativeSessionId: string): boolean {
-  return (
-    Boolean(nativeSessionId) &&
-    event.sessionId === nativeSessionId &&
-    Array.isArray(event.agentPath) &&
-    event.agentPath.length === 0
-  );
-}
-
 function keyOf(sessionId: string, turnId: string): string {
   return `${sessionId}::${turnId}`;
 }
@@ -265,6 +255,7 @@ export class TsChatOarRuntime {
   private readonly cancelledTurns = new Set<string>();
   private readonly turnBuffers = new Map<string, TurnEventBuffer>();
   private readonly inflightTurns = new Map<string, Promise<JsonObject | null>>();
+  private readonly closeAbortController = new AbortController();
   private closed = false;
 
   constructor(options: TsChatOarRuntimeOptions) {
@@ -283,6 +274,10 @@ export class TsChatOarRuntime {
 
   getBoundSession(sessionId: string): BoundOarSession | undefined {
     return this.boundSessions.get(sessionId);
+  }
+
+  hasInflightTurn(sessionId: string, turnId: string): boolean {
+    return this.inflightTurns.has(keyOf(sessionId, turnId));
   }
 
   async openOrResumeSession(
@@ -402,7 +397,7 @@ export class TsChatOarRuntime {
     if (current !== bound || current.sessionKey !== capturedKey) {
       return null;
     }
-    return telemetry as JsonObject;
+    return publicOarStatusOrNone(telemetry as JsonObject, capturedKey);
   }
 
   async healthcheckSession(
@@ -434,11 +429,6 @@ export class TsChatOarRuntime {
   }
 
   async closeSession(sessionId: string): Promise<boolean> {
-    const bound = this.boundSessions.get(sessionId);
-    if (bound) {
-      this.boundSessions.delete(sessionId);
-      await this.hub.closeSession(bound.sessionKey).catch(() => {});
-    }
     const result = await closeSessionIfIdle({
       runtime_root: this.runtimeRoot,
       session_id: sessionId,
@@ -447,7 +437,15 @@ export class TsChatOarRuntime {
       active_error: "chat session already has an active turn",
       queue_error: "chat session has pending queued turns",
     });
-    return result.closed === true;
+    if (result.closed === true) {
+      const bound = this.boundSessions.get(sessionId);
+      if (bound) {
+        this.boundSessions.delete(sessionId);
+        await this.hub.closeSession(bound.sessionKey).catch(() => {});
+      }
+      return true;
+    }
+    return false;
   }
 
   async submitTurn(
@@ -469,6 +467,7 @@ export class TsChatOarRuntime {
         ),
       );
     }
+    await this.recoverExitedTurn(sessionId);
     const accepted = await acceptManagedTurn({
       runtime_root: this.runtimeRoot,
       session_id: sessionId,
@@ -476,6 +475,9 @@ export class TsChatOarRuntime {
       message: options.message,
       origin: options.origin ?? "web",
       display_message: options.displayMessage ?? options.message,
+      ...(options.ifSessionUpdatedAt
+        ? { expected_updated_at: options.ifSessionUpdatedAt }
+        : {}),
       ...(options.attachments ? { attachments: [...options.attachments] } : {}),
     });
     const turn = isRecord(accepted.turn) ? accepted.turn : {};
@@ -615,6 +617,17 @@ export class TsChatOarRuntime {
       if (await executionEnded()) {
         await buffer.close();
         return await this.loadTurnRecord(sessionId, turnId);
+      }
+
+      // Bind upstream_thread_id before advertising activeUpstreamTurnId so steering
+      // receipts pre-written during Turn 1 match both session and adapter state.
+      const openThreadId = String(session.upstream_thread_id ?? "");
+      if (bound.nativeSessionId && bound.nativeSessionId !== openThreadId) {
+        await updateSession({
+          runtime_root: this.runtimeRoot,
+          session_id: sessionId,
+          changes: { upstream_thread_id: bound.nativeSessionId },
+        });
       }
 
       const upstreamTurnId = randomUUID().replaceAll("-", "");
@@ -1120,9 +1133,14 @@ export class TsChatOarRuntime {
     }
     const bound = this.boundSessions.get(sessionId);
     if (bound && bound.unconfirmedTurnId !== null) {
+      const summary = "Previous cancellation remains unconfirmed; steering blocked.";
       throw new TsChatOarRuntimeError(
-        "Previous cancellation remains unconfirmed; steering blocked.",
+        summary,
         "oar_abort_unconfirmed",
+        hostToolGate(
+          summary,
+          "Inspect or interrupt the active turn before steering.",
+        ),
       );
     }
     if (!bound || bound.unhealthy) {
@@ -1148,9 +1166,27 @@ export class TsChatOarRuntime {
       });
     } catch (error) {
       const code = errorCodeOf(error);
+      if (code === "oar_turn_mismatch") {
+        throw new TsChatOarRuntimeError(
+          `${bound.displayName} steering target did not match the active turn: ${errorMessageOf(error)}`,
+          "live_steering_turn_mismatch",
+        );
+      }
+      if (OAR_TERMINAL_SESSION_REJECTIONS.has(code)) {
+        throw new TsChatOarRuntimeError(
+          `${bound.displayName} session is no longer attached for steering: ${errorMessageOf(error)}`,
+          "live_steering_session_not_attached",
+        );
+      }
+      if (code === "oar_no_active_turn") {
+        throw new TsChatOarRuntimeError(
+          `${bound.displayName} has no active turn to steer: ${errorMessageOf(error)}`,
+          "live_steering_requires_active_turn",
+        );
+      }
       throw new TsChatOarRuntimeError(
-        `${bound.displayName} steering was not delivered: ${errorMessageOf(error)}`,
-        code === "oar_turn_mismatch" ? "steer_turn_mismatch" : "steer_rejected",
+        `${bound.displayName} steering delivery could not be confirmed: ${errorMessageOf(error)}`,
+        "live_steering_delivery_unresolved",
       );
     }
     const rawResult = isRecord(response.result) ? response.result : {};
@@ -1161,6 +1197,10 @@ export class TsChatOarRuntime {
       throw new TsChatOarRuntimeError(
         `${bound.displayName} rejected steering input: ${reason}`,
         "steer_rejected",
+        hostToolGate(
+          `${bound.displayName} rejected steering input: ${reason}`,
+          "Send a new message or retry once the active turn settles.",
+        ),
       );
     }
     if (
@@ -1168,8 +1208,8 @@ export class TsChatOarRuntime {
       confirmedUpstreamTurnId !== bound.activeUpstreamTurnId
     ) {
       throw new TsChatOarRuntimeError(
-        `${bound.displayName} steering did not land on the expected active turn.`,
-        "steer_turn_mismatch",
+        `${bound.displayName} steering delivery could not be confirmed on the expected active turn.`,
+        "live_steering_delivery_unresolved",
       );
     }
     return {
@@ -1355,7 +1395,16 @@ export class TsChatOarRuntime {
         text: UNCONFIRMED_INTERRUPT_MESSAGE,
         turn_id: turnId,
       });
-      throw new TsChatOarRuntimeError(UNCONFIRMED_INTERRUPT_MESSAGE, errCode);
+      throw new TsChatOarRuntimeError(
+        UNCONFIRMED_INTERRUPT_MESSAGE,
+        errCode,
+        errCode === "oar_abort_unconfirmed"
+          ? hostToolGate(
+              UNCONFIRMED_INTERRUPT_MESSAGE,
+              "Retry interrupting the active turn before sending a new prompt.",
+            )
+          : null,
+      );
     }
 
     if (buffer) {
@@ -1416,12 +1465,25 @@ export class TsChatOarRuntime {
     return updated;
   }
 
-  async recoverExitedTurn(sessionId: string, turnId: string): Promise<void> {
-    const lockPath = executionLockPath(this.paths, sessionId, turnId);
+  async recoverExitedTurn(sessionId: string, turnId?: string | null): Promise<void> {
+    let targetTurnId = typeof turnId === "string" && turnId ? turnId : "";
+    if (!targetTurnId) {
+      const initialSession = await this.loadSessionRecord(sessionId);
+      if (!initialSession) return;
+      targetTurnId =
+        typeof initialSession.active_turn_id === "string"
+          ? initialSession.active_turn_id
+          : "";
+      if (!targetTurnId) return;
+    }
+    if (this.inflightTurns.has(keyOf(sessionId, targetTurnId))) {
+      return;
+    }
+    const lockPath = executionLockPath(this.paths, sessionId, targetTurnId);
     const observed = await readChatExecutionOwner(lockPath);
     if (!observed) {
       const session = await this.loadSessionRecord(sessionId);
-      const turn = await this.loadTurnRecord(sessionId, turnId);
+      const turn = await this.loadTurnRecord(sessionId, targetTurnId);
       if (
         session &&
         turn &&
@@ -1431,7 +1493,7 @@ export class TsChatOarRuntime {
         await completeRecoveredTerminalization({
           runtime_root: this.runtimeRoot,
           session_id: sessionId,
-          turn_id: turnId,
+          turn_id: targetTurnId,
           session,
           turn,
           recovery_messages: {
@@ -1451,7 +1513,7 @@ export class TsChatOarRuntime {
       if (!owner || !jsonDeepEqualWithNumbers(owner.record, undefined, observed.record, undefined)) return;
       const {state: currentState, record: current} = owner;
       const session = await this.loadSessionRecord(sessionId);
-      const turn = await this.loadTurnRecord(sessionId, turnId);
+      const turn = await this.loadTurnRecord(sessionId, targetTurnId);
       if (!session || !turn) return;
       if (turn.status === "interrupting" && processIsAlive(current.pid)) {
         return;
@@ -1461,7 +1523,7 @@ export class TsChatOarRuntime {
         await finalizeManagedTurnCompletion({
           runtime_root: this.runtimeRoot,
           session_id: sessionId,
-          turn_id: turnId,
+          turn_id: targetTurnId,
         });
         return;
       }
@@ -1493,7 +1555,7 @@ export class TsChatOarRuntime {
         }
         await this.failTurn(
           sessionId,
-          turnId,
+          targetTurnId,
           code,
           message,
           "failed",
@@ -1504,7 +1566,7 @@ export class TsChatOarRuntime {
         await completeRecoveredTerminalization({
           runtime_root: this.runtimeRoot,
           session_id: sessionId,
-          turn_id: turnId,
+          turn_id: targetTurnId,
           session,
           turn,
           recovery_messages: {
@@ -1561,6 +1623,7 @@ export class TsChatOarRuntime {
     while (!this.closed) {
       const bound = this.boundSessions.get(sessionId);
       if (bound && bound.unconfirmedTurnId !== null) break;
+      await this.recoverExitedTurn(sessionId);
       const claimRes = await claimNextQueuedTurn({
         runtime_root: this.runtimeRoot,
         session_id: sessionId,
@@ -1577,23 +1640,41 @@ export class TsChatOarRuntime {
   async waitForTurn(
     sessionId: string,
     turnId: string,
-    timeoutMs = 10_000,
+    timeoutMs: number | null = null,
   ): Promise<JsonObject> {
     const turnKey = keyOf(sessionId, turnId);
     const inflight = this.inflightTurns.get(turnKey);
     if (inflight) {
+      const closeSignal = this.closeAbortController.signal;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
+      let onClose: (() => void) | undefined;
+      const waiters: Promise<unknown>[] = [
         inflight,
         new Promise<void>((_resolve, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("chat turn wait timed out")),
-            timeoutMs,
-          );
-          timer.unref?.();
+          if (closeSignal.aborted) {
+            reject(new TsChatOarRuntimeError("Chat OAR runtime is closed", "runtime_closed"));
+            return;
+          }
+          onClose = () => {
+            reject(new TsChatOarRuntimeError("Chat OAR runtime is closed", "runtime_closed"));
+          };
+          closeSignal.addEventListener("abort", onClose, { once: true });
         }),
-      ]).finally(() => {
+      ];
+      if (timeoutMs !== null) {
+        waiters.push(
+          new Promise<void>((_resolve, reject) => {
+            timer = setTimeout(
+              () => reject(new Error("chat turn wait timed out")),
+              timeoutMs,
+            );
+            timer.unref?.();
+          }),
+        );
+      }
+      await Promise.race(waiters).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
+        if (onClose !== undefined) closeSignal.removeEventListener("abort", onClose);
       });
     }
     const turn = await this.loadTurnRecord(sessionId, turnId);
@@ -1603,6 +1684,9 @@ export class TsChatOarRuntime {
 
   async close(): Promise<void> {
     this.closed = true;
+    if (!this.closeAbortController.signal.aborted) {
+      this.closeAbortController.abort();
+    }
     const inflight = [...this.inflightTurns.values()];
     if (inflight.length > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;

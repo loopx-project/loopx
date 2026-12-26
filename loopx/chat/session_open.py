@@ -20,7 +20,7 @@ An explicit pick is the caller's own choice and always travels.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 import threading
@@ -84,7 +84,7 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
-from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES
+from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES, resume_cwd_error_code
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -105,8 +105,16 @@ OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE = (
     "safety check or silently start a fresh upstream session and discard conversation history. "
     "Use Handoff to continue the work in a new Agent session."
 )
+OAR_RESUME_CWD_UNVERIFIED_MESSAGE = (
+    "The previous Agent conversation could not be restored because Core could not verify its saved "
+    "directory for this Session's verified workspace. Retry after checking the local runtime, or "
+    "use Handoff to continue the work in a new Agent session."
+)
 OAR_RESUME_CWD_HANDOFF_ACTION = (
     "Use Handoff to continue the existing work in a new Agent session; do not retry resume on this Session."
+)
+OAR_RESUME_CWD_RETRY_OR_HANDOFF_ACTION = (
+    "Retry after checking the local runtime, or use Handoff to continue the existing work in a new Agent session."
 )
 
 
@@ -124,7 +132,7 @@ def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
     if host is None or host.code not in RESUME_CWD_ERROR_CODES:
         return False, None
     reason = host.resume_cwd_reason
-    if host.code == "oar_resume_cwd_unverified":
+    if host.code == "oar_resume_cwd_unverified" and reason != "cwd_unreported":
         return True, "listing_unavailable"
     if host.code == "oar_resume_cwd_unlisted" and reason is None:
         return True, OAR_EMPTY_RESUME_RECOVERABLE_REASON
@@ -139,12 +147,21 @@ def _can_recover_empty_oar_resume(
     native_resume: str | None,
     accepted_turn_id: str | None,
     reason: str | None,
+    host: OarHostError | None = None,
+    work_dir: Path | None = None,
 ) -> bool:
     """Fail-closed boundary for replacing an unstarted OAR upstream thread."""
-    if reason != OAR_EMPTY_RESUME_RECOVERABLE_REASON or not native_resume:
+    if not native_resume or native_resume != session.get("upstream_thread_id"):
         return False
-    if native_resume != session.get("upstream_thread_id"):
-        return False
+    if reason != OAR_EMPTY_RESUME_RECOVERABLE_REASON:
+        # An idle handoff can create an unused thread before the first
+        # delivery needs a checkout. Only this exact transition is eligible.
+        source, target = session.get("managed_workspace_path"), session.get("managed_worktree")
+        if (reason != "other_cwd" or not host or host.code != "oar_resume_cwd_mismatch"
+                or not session.get("upstream_context_history") or not work_dir
+                or not isinstance(source, str) or not Path(source).is_absolute() or source == target
+                or host.saved_cwd != source or host.requested_cwd != target or target != str(work_dir)):
+            return False
     from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
 
     if selected_agent not in OAR_CHAT_RUNTIME_BY_AGENT_ID:
@@ -160,6 +177,11 @@ def _can_recover_empty_oar_resume(
                 or saved.get("parked_native_working") or saved.get("native_working_checkpoint")
                 or saved.get("upstream_context_history") != session.get("upstream_context_history")):
             return False
+        if reason == "other_cwd" and any(
+            saved.get(key) != session.get(key)
+            for key in ("managed_agent_id", "managed_workspace_path", "managed_worktree", "managed_worktree_registration")
+        ):
+            return False
         handoff_at = None
         history = saved.get("upstream_context_history")
         if history:
@@ -173,8 +195,8 @@ def _can_recover_empty_oar_resume(
                 return False
             last = history[-1]
             handoff_at = parse_timestamp(last.get("handoff_at"))
-            if (not saved.get("managed_agent_id") or not last.get("agent_id")
-                    or last["agent_id"] == selected_agent or handoff_at is None):
+            # In-place handoff changes the thread without changing executors.
+            if not saved.get("managed_agent_id") or not last.get("agent_id") or handoff_at is None:
                 return False
         return has_prior_upstream_activity(
             controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id, handoff_at=handoff_at,
@@ -333,6 +355,11 @@ class ManagedSessionConflict(ValueError):
     """The observed empty member directory is no longer current."""
 
 
+def _fresh_oar_thread(session: Mapping[str, Any], thread: str | None) -> bool:
+    return bool(thread and thread.strip() and thread != session.get("upstream_thread_id")
+                and all(row["thread_id"] != thread for row in session.get("upstream_context_history") or []))
+
+
 def rotated_thread_history_changes(session: Mapping[str, Any], new_thread: str) -> dict[str, Any]:
     old = str(session.get("upstream_thread_id") or "")
     if not old or not new_thread or new_thread == old:
@@ -342,23 +369,6 @@ def rotated_thread_history_changes(session: Mapping[str, Any], new_thread: str) 
         "upstream_context_history": [*(session.get("upstream_context_history") or []),
                                      {"thread_id": old, "manager_context_version": session.get("manager_context_version")}],
     }
-
-
-def _should_rotate_oar_resume_thread(
-    exc: BaseException, *, session: Mapping[str, Any], work_dir: Path,
-) -> bool:
-    """Legacy worktree relocation only. Typed resume refusals have their own proof."""
-    from ..hosts.oar_client import OarHostError
-
-    cause = exc.__cause__
-    if not isinstance(cause, OarHostError) or cause.code != "oar_resume_cwd_mismatch":
-        return False
-    registered = session.get("managed_workspace_path")
-    try:
-        return bool(session.get("managed_worktree") and isinstance(registered, str) and registered
-                    and Path(registered).resolve() != work_dir.resolve())
-    except OSError:
-        return False
 
 
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
@@ -1592,7 +1602,6 @@ class ChatSessionLifecycleMixin:
                         "isolated_answer_review": answer_fallback})
             from .oar_chat_adapter import OarChatAdapter, should_rotate_bloated_agy_oar_thread
 
-            oar_worktree_rotated = False
             oar_bloat_rotated = bool(
                 resume_unrestricted_oar
                 and should_rotate_bloated_agy_oar_thread(
@@ -1644,24 +1653,18 @@ class ChatSessionLifecycleMixin:
                     return _can_recover_empty_oar_resume(
                         self, session, selected_agent=str(selected_agent), native_resume=native_resume,
                         accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
+                        host=_oar_host_failure(exc), work_dir=work_dir,
                     )
 
                 recovered_empty_oar_resume = is_resume_cwd and unprompted()
-                oar_worktree_rotated = bool(
-                    resume_unrestricted_oar and native_resume and resume_cwd_reason is None
-                    and _should_rotate_oar_resume_thread(exc, session=session, work_dir=work_dir)
-                )
-                if not (recovered_empty_oar_resume or oar_worktree_rotated):
+                if not recovered_empty_oar_resume:
                     raise
                 adapter = start_adapter(None)
-                if recovered_empty_oar_resume:
-                    # Require a fresh provider ID, then check for activity during the handshake.
-                    confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
-                    if (not confirmed or not confirmed.strip() or confirmed == native_resume
-                            or any(row["thread_id"] == confirmed for row in session.get("upstream_context_history") or [])
-                            or not unprompted()):
-                        adapter.close_session()
-                        raise
+                # Require a fresh provider ID, then check for activity during the handshake.
+                confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
+                if not _fresh_oar_thread(session, confirmed) or not unprompted():
+                    adapter.close_session()
+                    raise
             try:
                 # Recovery reads back the provider-restored configuration.
                 # Only an explicit selection pins the provider across restarts.
@@ -1671,10 +1674,9 @@ class ChatSessionLifecycleMixin:
                         and model_allocation.get("configured_model")):
                     expected_model = (agent_config or {}).get("model") or model_allocation["model"]
                 expected_effort = session.get("requested_agent_reasoning_effort") if verify_selection else None
-                # Check the ID returned by the handshake. Recovery and relocation
-                # can explicitly start a fresh thread above.
+                # Directory uncertainty never authorizes a different thread.
                 if (native_resume and (resume_unrestricted_oar or refresh_oar_model)
-                        and not recovered_empty_oar_resume and not oar_worktree_rotated and not oar_bloat_rotated
+                        and not recovered_empty_oar_resume and not oar_bloat_rotated
                         and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
                     raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
                                               error_code="unsupported_configuration", gate=None)
@@ -1704,17 +1706,23 @@ class ChatSessionLifecycleMixin:
                         active_turn_id=accepted_turn_id, last_error_code=error_code if preserve_error else "resume_failed")
             if preserve_error:
                 raise
-            is_resume_cwd, _reason = _oar_resume_cwd_failure(exc)
+            is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
             host = _oar_host_failure(exc)
             if host is not None and host.code == "oar_model_confirmation_failed":
                 message = "The executor could not confirm the requested model or reasoning effort. No prompt was sent."
                 gate = {"kind": "host_tool_gate", "summary": message, "next_action": "Retry this conversation."}
-            elif is_resume_cwd:
-                message = OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE
+            elif is_resume_cwd and host is not None:
+                cwd_error_code = resume_cwd_error_code(host.code, resume_cwd_reason)
+                unverified = cwd_error_code == "oar_resume_cwd_unverified"
+                message = OAR_RESUME_CWD_UNVERIFIED_MESSAGE if unverified else OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE
                 gate = {
                     "kind": "host_tool_gate",
+                    "error_code": cwd_error_code,
                     "summary": message,
-                    "next_action": OAR_RESUME_CWD_HANDOFF_ACTION,
+                    "next_action": (
+                        OAR_RESUME_CWD_RETRY_OR_HANDOFF_ACTION if unverified else OAR_RESUME_CWD_HANDOFF_ACTION
+                    ),
+                    **({"resume_cwd_reason": resume_cwd_reason} if resume_cwd_reason else {}),
                 }
             else:
                 message = "The previous Agent conversation could not be restored."
@@ -1723,6 +1731,24 @@ class ChatSessionLifecycleMixin:
         try:
             if history_restore.checked:
                 history_restore.check()
+            rotated_changes: dict[str, Any] = {}
+            rotation_cutover: AbstractContextManager[Any] = nullcontext(None)
+            if oar_bloat_rotated and manager_runtime is None:
+                confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
+                if not confirmed or not _fresh_oar_thread(session, confirmed):
+                    raise CodexChatAgentError("Expected a fresh provider thread.", error_code="resume_failed", gate=None)
+                rotated_changes = rotated_thread_history_changes(session, confirmed)
+                if session.get("managed_agent_id"):
+                    from ..managed_runtime import prepare_core_executor_cutover
+
+                    rotation_cutover = prepare_core_executor_cutover(
+                        self,
+                        source=session,
+                        receiver={**session, "upstream_thread_id": confirmed},
+                        from_executor=str(session.get("agent_id") or selected_agent),
+                        to_executor=str(selected_agent),
+                        auto_rotation=True,
+                    )
             with commit():
                 if quota_route:
                     check_route_configuration()
@@ -1793,19 +1819,18 @@ class ChatSessionLifecycleMixin:
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
                 elif (conversation_scope(session)["kind"] == "owner_goal"
-                      and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE) or recovery_changes or oar_bloat_rotated:
+                      and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE) or recovery_changes or rotated_changes:
                     goal_changes: dict[str, Any] = {}
                     if (conversation_scope(session)["kind"] == "owner_goal"
                             and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE):
                         goal_changes["coordination_context_version"] = PROJECT_CONTEXT_VERSION
-                    if oar_worktree_rotated or oar_bloat_rotated:
-                        rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
-                        if rotated:
-                            goal_changes.update(rotated, last_error_code=None)
+                    if rotated_changes:
+                        goal_changes.update(rotated_changes, expected_upstream_thread_id=native_resume, last_error_code=None)
                     goal_changes.update(recovery_changes)
-                    if recovered_empty_oar_resume:
+                    if recovered_empty_oar_resume or rotated_changes:
                         goal_changes["expected_statuses"] = {session["status"], "resuming"}
-                    self.store.update_session(session_id, **goal_changes)
+                    with rotation_cutover:
+                        self.store.update_session(session_id, **goal_changes)
                 self.store.restore_managed_session_if_idle(
                     session_id, upstream_thread_id=adapter.upstream_thread_id,
                     upstream_mode=("chat" if selected_agent == "codex" else "default")

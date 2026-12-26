@@ -57,6 +57,7 @@ export {
   acceptManagedTurn,
   claimNextQueuedTurn,
 } from "./chat_managed_turn_store.ts";
+import { BARE_SHA256_PATTERN as BARE_SHA256 } from "../content_digest.ts";
 import { readPagedHistoryMessagesUnlocked } from "./chat_session_history.ts";
 export {
   appendMessage,
@@ -69,7 +70,6 @@ export const CHAT_STORE_SCHEMA_VERSION = "loopx_chat_store_v1";
 const MANAGED_INITIAL_INPUT_SCHEMA = "loopx_managed_initial_input_v0";
 const MANAGER_AGENT_GOAL_ID = "loopx-manager";
 const PROJECT_CONTEXT_VERSION = 2;
-const BARE_SHA256 = /^[0-9a-f]{64}$/;
 const SLOT_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
 const RESUMABLE_SESSION_STATES = new Set(["ready", "busy", "stale", "resuming"]);
 const MODEL_SETTING_STATES = new Set(["ready", "busy", "resuming", "resume_failed"]);
@@ -1848,7 +1848,7 @@ export async function handoffCheck(params: JsonObject): Promise<JsonObject> {
     if (
       !row ||
       !jsonDeepEqualWithNumbers(row, parsed.numbers, expected, expectedNumbers) ||
-      row.status !== "ready" ||
+      (row.status !== "ready" && row.status !== "resume_failed") ||
       row.active_turn_id !== null ||
       settled.turns.length > 0
     ) {

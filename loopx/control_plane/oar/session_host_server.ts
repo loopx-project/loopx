@@ -22,7 +22,7 @@ import type { JsonObject } from "../effect_program.ts";
 import { effectRuntimeErrorPayload, EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { retireRuntime } from "../effect_runtime_compile_cache.ts";
-import { isSupportedOarNodeVersion } from "../runtime/node_version.ts";
+import { isSupportedOarNodeVersion, unsupportedNodeVersionMessage } from "../runtime/node_version.ts";
 import { requireNonEmptyString } from "../runtime_decode.ts";
 import {
   OarSessionHub,
@@ -80,7 +80,7 @@ function parseIdleMs(raw: string | undefined): number {
 if (!isSupportedOarNodeVersion(process.versions.node)) {
   failStartup(
     "node_unsupported",
-    `LoopX OAR Session Host requires Node.js 24.21.0 or newer (observed ${process.versions.node})`,
+    unsupportedNodeVersionMessage("LoopX OAR Session Host"),
   );
 }
 

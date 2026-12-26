@@ -20,7 +20,36 @@ import {
   groupStewardWorkSteps,
   resolveStewardProgressLabel,
 } from '../loopx/steward-work-steps';
-import { ActivityIcon, IconChevron } from './icons';
+import { ActivityIcon, IconAlertTriangle, IconChevron } from './icons';
+
+export function ManagedSubagentsNotice({
+  status,
+  exhausted,
+  onRetry,
+}: {
+  status: 'error' | 'incomplete';
+  exhausted: boolean;
+  onRetry: () => void;
+}) {
+  const key = status === 'incomplete'
+    ? (exhausted ? 'loopx.subagentCard.incompleteExhausted' : 'loopx.subagentCard.incompleteRetrying')
+    : (exhausted ? 'loopx.subagentCard.loadFailedExhausted' : 'loopx.subagentCard.loadFailedRetrying');
+  return (
+    <div
+      className={`managed-subagents-notice is-${status}`}
+      role={status === 'error' ? 'alert' : 'status'}
+      data-managed-subagents-notice="true"
+      data-subagents-notice-status={status}
+      data-subagents-notice-exhausted={exhausted ? 'true' : undefined}
+    >
+      <IconAlertTriangle size={14} />
+      <span className="managed-subagents-notice-text">{t(key)}</span>
+      <button type="button" className="ghost managed-subagents-notice-retry" onClick={onRetry}>
+        {t('common.retry')}
+      </button>
+    </div>
+  );
+}
 
 export interface ManagedSubagentStepContext {
   goalId: string;

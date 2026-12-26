@@ -284,8 +284,11 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
             SimpleNamespace(registry_path=registry, coordination_runtime_root=runtime),
             actor={"agent_id": AGENT_ID, "goal_id": GOAL_ID, "workspace_path": project},
             session={"agent_id": AGENT_ID}, todo_id=chosen, turn_instance_id=turn, allowed_reply_routes=[])
-        assert managed and managed["normal_delivery_allowed"] and managed["effective_action"] == "normal_run"
-        assert managed["replan_action_packet"]["obligation_id"] == packet["obligation_id"]
+        # This Todo has no declared validator. Only the scripted CLI supplies its own.
+        assert managed and not managed["normal_delivery_allowed"]
+        assert managed["error_code"] == "quota_action_selection_deferred"
+        assert managed["action_selection_qualification"]["reason"] == "autonomous_replan"
+        assert not managed["should_run"]
         runner = _runner(tmp_path, {"result_kind": "validated_progress", "classification": "fixture_sum",
             "summary": "The retained task computed the sum.", "next_action": "Check remaining acceptance.",
             "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision)}, follow=True, with_stride_decision=True,

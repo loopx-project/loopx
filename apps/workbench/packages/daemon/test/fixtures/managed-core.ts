@@ -30,8 +30,10 @@ export function managedFixture() {
       return json({ proposal });
     }
     const base = '/api/chat/sessions';
-    if (path === base + '?goal_id=' + session.goal_id + '&managed_agent_id=' + session.managed_agent_id) {
-      return json({ goal_id: session.goal_id, goal_instance_id: 'instance', managed_agent_id: session.managed_agent_id, sessions });
+    const directory = base + '?goal_id=' + session.goal_id + '&managed_agent_id=' + session.managed_agent_id;
+    if (path === directory || path === directory + '&session_id=' + session.session_id) {
+      return json({ goal_id: session.goal_id, goal_instance_id: 'instance', managed_agent_id: session.managed_agent_id,
+        sessions: path === directory ? sessions : [session] });
     }
     const current = sessions.find(item => path.split('?')[0] === base + '/' + encodeURIComponent(item.session_id));
     if (current) return json({ session: current, message_page: current.message_page,

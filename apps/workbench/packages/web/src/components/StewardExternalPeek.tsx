@@ -22,12 +22,14 @@ export function StewardExternalPeek({
   api,
   target,
   importing = false,
+  onDiscuss,
   onImport,
   onClose,
 }: {
   api: Api;
   target: ExternalPeekTarget;
   importing?: boolean;
+  onDiscuss?: (info: { title: string; summary: string }) => void;
   onImport: () => void;
   onClose: () => void;
 }) {
@@ -115,9 +117,24 @@ export function StewardExternalPeek({
       </div>
       <footer className="steward-external-foot">
         <span>{t('loopx.stewardPeekExternalHint')}</span>
-        <button type="button" className="ghost steward-external-import" disabled={importing} onClick={onImport}>
-          {t('loopx.stewardPeekExternalImport')}
-        </button>
+        <span className="steward-external-foot-actions">
+          {onDiscuss && (
+            <button
+              type="button"
+              className="primary steward-external-discuss"
+              data-testid="external-peek-discuss"
+              onClick={() => {
+                const snippet = result?.chunks.at(-1)?.text.slice(0, 280) ?? '';
+                onDiscuss({ title, summary: snippet });
+              }}
+            >
+              {t('sidebar.stewardNav.discuss')}
+            </button>
+          )}
+          <button type="button" className="ghost steward-external-import" disabled={importing} onClick={onImport}>
+            {t('loopx.stewardPeekExternalImport')}
+          </button>
+        </span>
       </footer>
     </AgentPanelFrame>
   );

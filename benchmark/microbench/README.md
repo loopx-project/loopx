@@ -143,10 +143,13 @@ Run the policy microbenchmark and the scripted behavior pairs from the checkout.
 node benchmark/microbench/m5_replan_choice.mjs
 uv run --extra test python -m pytest -q tests/control_plane/test_turn_replan_writeback.py \
   -k 'periodic_replan_and_selected_work_share_one_effect or repeated_periodic_continuation'
+uv run --extra test python -m pytest -q tests/test_managed_replan_refresh.py tests/test_native_steward_turn_host.py \
+  -k 'selected_managed_work_can_answer or without_a_todo_validator'
 ```
 
 The first command exercises the TS Quota and Replan owners. It checks ordinary,
-cadence, separate validation, mixed triggers and exhausted budget. It rejects
+cadence, validator scope, fresh and bound work, missing delivery grants,
+mixed or incomplete triggers and exhausted budget. It rejects
 stale answers, missing evidence of review and attempts to skip mandatory work.
 The timed section holds the path fixed and alternates decline and reassess in
 ABBA order (50 warmup blocks, 500 measured). It reports compact UTF-8 JSON bytes
@@ -155,6 +158,10 @@ The shared requirements object and the two proposals are separate payloads.
 
 The second command uses File and SQLite, explicit Quota and scripted Turn
 execution, independent arithmetic checks, durable ACK readback, replay and the
-next unhinted admission. The scripted actor fixes the answer. These cases do
-not measure model preference, native Chat parity or long-horizon utility.
+next unhinted admission. The third exercises managed Chat preview, launch,
+both review choices on each store, and replay of the same submission.
+Without a declared check, a managed selection defers to read-only review.
+A CLI Turn supplying its own check can still proceed. Scripted answers test
+the available choices and their effects. Model preference and long-horizon
+utility remain unmeasured.
 The existing M5a/M5b workload and identifiers remain unchanged.
