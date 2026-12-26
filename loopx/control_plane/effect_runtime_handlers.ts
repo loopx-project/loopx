@@ -397,6 +397,7 @@ export function createEffectRuntimeHandlers(
     ["goal.checkpoint_read_context.commit", lazyHandler(() => import("./goals/checkpoint_commit.ts"), ({commitCheckpoint}) => commitCheckpoint)],
     ["goal.checkpoint_read_context.inspect_replay", lazyHandler(() => import("./goals/checkpoint_commit.ts"), ({inspectCheckpointReplay}) => inspectCheckpointReplay)],
     ["goal.vision_wait.project", lazyHandler(() => import("./goals/vision_wait_coverage.ts"), ({projectGoalVisionWaitState}) => projectGoalVisionWaitState)],
+    ["goal.vision_read_model.project", lazyHandler(() => import("./goals/goal_vision_read_model_policy.ts"), ({evaluateGoalVisionReadModelPolicy}) => evaluateGoalVisionReadModelPolicy)],
     ["goal.shared_goal_alignment.project", lazyHandler(() => import("./goals/shared_goal_alignment.ts"), ({projectSharedGoalAlignment}) => projectSharedGoalAlignment)],
     ["goal.shared_goal_alignment.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalAlignmentRuntime}) => readSharedGoalAlignmentRuntime)],
     ["goal.shared_goal_work_source.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalWorkSourceRuntime}) => readSharedGoalWorkSourceRuntime)],
