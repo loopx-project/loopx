@@ -69,6 +69,7 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         f"loopx-workspace=={__version__}",
         f"loopx-capability-agent-turn-recall=={__version__}",
         f"loopx-capability-benchmark-toolkit=={__version__}",
+        f"loopx-capability-content-ops=={__version__}",
         f"loopx-capability-issue-fix=={__version__}",
         f"loopx-capability-pull-request-review=={__version__}",
         f"loopx-capability-research=={__version__}",

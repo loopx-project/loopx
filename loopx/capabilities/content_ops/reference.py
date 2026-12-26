@@ -59,9 +59,4 @@ def write_reference_artifact(path: Path, payload: Mapping[str, Any]) -> None:
         output.write(data)
 
 
-def reference_configuration_descriptor() -> dict[str, Any]:
-    """Discover a native operation in the existing workbench, without a switch."""
-    return {"feature_id": "content_ops", "display_name": "Content production",
-            "availability": "local_artifact_preview",
-            "effect": "Prepare attributed outlines and source-bound local videos. Video rendering requires the optional local extension; source catalog writes and publishing remain separate.",
-            "documentation": {"path": "loopx/capabilities/content_ops/README.md"}}
+from .catalog_entry import reference_configuration_descriptor as reference_configuration_descriptor

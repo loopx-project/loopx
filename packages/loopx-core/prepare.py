@@ -72,6 +72,7 @@ SOURCE_SUFFIXES = {".py", ".ts", ".json", ".mjs", ".js", ".md", ".toml"}
 RECALL_DISTRIBUTION = "loopx-capability-agent-turn-recall"
 PR_REVIEW_DISTRIBUTION = "loopx-capability-pull-request-review"
 ISSUE_FIX_DISTRIBUTION = "loopx-capability-issue-fix"
+CONTENT_OPS_DISTRIBUTION = "loopx-capability-content-ops"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 STANDARD_CAPABILITY_DISTRIBUTIONS = (
     RECALL_DISTRIBUTION,
@@ -121,6 +122,28 @@ RESEARCH_FILES = {
     EXPLORE_DIRECTORY / "todo_branch_plan.py",
     EXPLORE_DIRECTORY / "worker_branch_plan.py",
 }
+CONTENT_OPS_DIRECTORY = Path("loopx/capabilities/content_ops")
+CONTENT_OPS_CORE_FILES = {
+    "__init__.py",
+    "catalog_entry.py",
+    "connector_packets.py",
+    "experiences/x-composer-preflight-v1.json",
+    "markdown.py",
+    "schemas.py",
+    "social_browser_x.py",
+    "surface.py",
+    "README.md",
+}
+VALUE_CONNECTORS_DIRECTORY = Path("loopx/capabilities/value_connectors")
+VALUE_CONNECTORS_CORE_FILES = {
+    "__init__.py", "catalog_entry.py", "README.md",
+}
+CONTENT_OPS_FILES = {
+    Path("loopx/control_plane/capabilities/content_media.ts"),
+    Path("loopx/control_plane/capabilities/content_media_generation.ts"),
+    Path("loopx/control_plane/capabilities/content_media_image.ts"),
+    Path("loopx/control_plane/capabilities/content_reference.ts"),
+}
 CAPABILITY_ENTRY_MODULES = {
     BENCHMARK_DISTRIBUTION: {
         Path("loopx/cli_commands/benchmark_dispatch.py"),
@@ -139,6 +162,13 @@ CAPABILITY_ENTRY_MODULES = {
     },
     ISSUE_FIX_DISTRIBUTION: {
         ISSUE_FIX_DIRECTORY / name for name in ("cli.py", "candidate_preflight.py", "workflow_plan.py", "acceptance_loop.py")
+    },
+    CONTENT_OPS_DISTRIBUTION: {
+        CONTENT_OPS_DIRECTORY / "cli.py",
+        CONTENT_OPS_DIRECTORY / "media.py",
+        CONTENT_OPS_DIRECTORY / "reference.py",
+        VALUE_CONNECTORS_DIRECTORY / "cli.py",
+        *CONTENT_OPS_FILES,
     },
     RESEARCH_DISTRIBUTION: RESEARCH_FILES,
 }
@@ -166,6 +196,11 @@ def _optional_capability_sources(sources: list[Path]) -> dict[str, set[Path]]:
             | (tracked & CAPABILITY_ENTRY_MODULES[PR_REVIEW_DISTRIBUTION])
         ),
         ISSUE_FIX_DISTRIBUTION: _implementation_paths(sources, ISSUE_FIX_DIRECTORY, ISSUE_FIX_CORE_FILES),
+        CONTENT_OPS_DISTRIBUTION: (
+            _implementation_paths(sources, CONTENT_OPS_DIRECTORY, CONTENT_OPS_CORE_FILES)
+            | _implementation_paths(sources, VALUE_CONNECTORS_DIRECTORY, VALUE_CONNECTORS_CORE_FILES)
+            | (tracked & CONTENT_OPS_FILES)
+        ),
         RESEARCH_DISTRIBUTION: (
             _implementation_paths(sources, EXPLORE_DIRECTORY, EXPLORE_CORE_FILES)
             | (tracked & RESEARCH_FILES)

@@ -76,6 +76,7 @@ CLI_COMPAT_RESOURCES = (
     "loopx/control_plane/testing/model_behavior_retained_cases.py",
     "loopx/control_plane/testing/model_tool_behavior.py",
     "loopx/control_plane/testing/onboarding_model_behavior_qualification.py",
+    "loopx/control_plane/testing/patch_reevaluation_policy.py",
     "loopx/control_plane/testing/quota_fixtures.py",
     "loopx/control_plane/testing/quota_should_run_parity.py",
     "loopx/control_plane/testing/release_commit_qualification.py",
@@ -523,6 +524,7 @@ WORKSPACE_NATIVE_CHAT_MODULES = (
     "loopx.capabilities.native_chat.turn_feedback",
     "loopx.capabilities.native_chat.turn_release",
 )
+CONTENT_OPS_DISTRIBUTION = "loopx-capability-content-ops"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
 CORE_RUNTIME_COMPANION_DISTRIBUTIONS = (
@@ -531,6 +533,7 @@ CORE_RUNTIME_COMPANION_DISTRIBUTIONS = (
     "loopx-capability-agent-turn-recall",
     "loopx-capability-pull-request-review",
     "loopx-capability-issue-fix",
+    CONTENT_OPS_DISTRIBUTION,
     RESEARCH_DISTRIBUTION,
 )
 

@@ -10,9 +10,6 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ..capabilities.content_ops.media import MediaWorkspace
-from ..capabilities.content_ops.generation import GenerationWorkspace
-from ..capabilities.content_ops.images import ImageWorkspace
 from ..feedback import validate_goal_id
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from .goal_source_routing import source_registry_for_goal
@@ -20,11 +17,26 @@ from .goal_source_routing import source_registry_for_goal
 CONTENT_MEDIA_PATH = "/api/chat/content-media"
 
 
+def _load_content_media_workspaces() -> tuple[Any, Any, Any]:
+    try:
+        from ..capabilities.content_ops.media import MediaWorkspace
+        from ..capabilities.content_ops.generation import GenerationWorkspace
+        from ..capabilities.content_ops.images import ImageWorkspace
+    except ModuleNotFoundError as exc:
+        if not (exc.name or "").startswith("loopx.capabilities.content_ops"):
+            raise
+        from ..capabilities.content_ops.catalog_entry import CONTENT_OPS_INSTALL_HINT
+
+        raise ValueError(f"content-ops is unavailable in this environment. {CONTENT_OPS_INSTALL_HINT}") from exc
+    return MediaWorkspace, GenerationWorkspace, ImageWorkspace
+
+
 class ContentMediaRequestMixin:
     server: Any
     path: str
 
-    def _media_workspace(self, goal_id: str) -> MediaWorkspace:
+    def _media_workspace(self, goal_id: str) -> Any:
+        MediaWorkspace, _, _ = _load_content_media_workspaces()
         validate_goal_id(goal_id)
         selected = getattr(self.server, "selected_goal_id", None)
         if selected and selected != goal_id:
@@ -43,6 +55,7 @@ class ContentMediaRequestMixin:
             body = self._read_json(max_bytes=4096)
             if set(body) - {"goal_id", "action", "composition_id", "generation_id", "image_id", "expected_revision"}:
                 raise ValueError("Unsupported fields")
+            _, GenerationWorkspace, ImageWorkspace = _load_content_media_workspaces()
             workspace = self._media_workspace(body["goal_id"])
             action = body["action"]
             if action == "image_list" and set(body) == {"goal_id", "action"}:
@@ -109,7 +122,8 @@ class ContentMediaRequestMixin:
                 raise ValueError("Invalid artifact version")
             workspace = self._media_workspace(query["goal_id"][0])
             name = query["file"][0]
-            owner: MediaWorkspace | ImageWorkspace | GenerationWorkspace
+            _, GenerationWorkspace, ImageWorkspace = _load_content_media_workspaces()
+            owner: Any
             if "image_id" in query:
                 owner, ident = ImageWorkspace(workspace), query["image_id"][0]
             elif "generation_id" in query:

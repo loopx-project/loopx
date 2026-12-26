@@ -345,6 +345,7 @@ def collect_companion_distribution_diagnostics(
     required_pins = owner.matched_meta_requirements
     from .capabilities.agent_turn_recall.catalog_entry import inspect_agent_turn_recall_distribution
     from .capabilities.benchmark_catalog.catalog_entry import inspect_benchmark_toolkit_distribution
+    from .capabilities.content_ops.catalog_entry import inspect_content_ops_distribution
     from .capabilities.deep_research.catalog_entry import inspect_research_workflow_distribution
     from .capabilities.issue_fix.catalog_entry import inspect_issue_fix_workflow_distribution
     from .capabilities.pr_review_queue.catalog_entry import inspect_pull_request_review_distribution
@@ -356,6 +357,7 @@ def collect_companion_distribution_diagnostics(
         inspect_agent_turn_recall_distribution,
         inspect_pull_request_review_distribution,
         inspect_issue_fix_workflow_distribution,
+        inspect_content_ops_distribution,
         inspect_research_workflow_distribution,
         inspect_cli_compatibility_distribution,
     )

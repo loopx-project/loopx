@@ -28,6 +28,9 @@ Current co-located distributions, in directory order:
   implementation for a matching standalone `loopx-core` installation;
 - [`loopx-capability-benchmark-toolkit`](loopx-capability-benchmark-toolkit/README.md)
   adds benchmark commands and registered analysis packs to the matching Core.
+- [`loopx-capability-content-ops`](loopx-capability-content-ops/README.md):
+  optional wheel adding `loopx content-ops` and `loopx value-connectors`
+  workflows to a matching standalone `loopx-core` installation;
 - [`loopx-capability-issue-fix`](loopx-capability-issue-fix/README.md):
   optional wheel adding the `loopx issue-fix` workflow commands to a matching
   standalone `loopx-core` installation;
