@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
@@ -25,6 +24,12 @@ from ...file_lock import LockAcquisitionPolicy, exclusive_file_lock
 from .goal_configuration import (
     managed_session_report_destination,
     uses_default_review_destination,
+)
+from .periodic_report_regular_file_io import (
+    atomic_write_regular_bytes,
+    open_regular_binary_read,
+    read_regular_json,
+    reject_symlink_or_non_regular_if_exists,
 )
 from .runtime_hooks import (
     CAPABILITY_ID as CAPABILITY_ID,
@@ -221,10 +226,8 @@ def _superseding_approval_revision(
 def _load_consumption_receipt(
     path: Path, *, intent_digest: str
 ) -> Mapping[str, Any] | None:
-    if not path.is_file():
-        return None
     try:
-        receipt = json.loads(path.read_text(encoding="utf-8"))
+        receipt = read_regular_json(path)
     except (OSError, json.JSONDecodeError):
         return None
     if (
@@ -374,10 +377,10 @@ def pending_periodic_report_intents(
     sidecars = runtime_root / "goals" / goal_id / "post_writeback_hooks"
     if sidecars.is_dir():
         for path in sorted(sidecars.iterdir()):
-            if not path.is_file() or not _DISPATCH_RE.fullmatch(path.name):
+            if not _DISPATCH_RE.fullmatch(path.name):
                 continue
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
+                value = read_regular_json(path)
             except (OSError, json.JSONDecodeError):
                 continue
             sidecar_intent = _valid_sidecar_intent(
@@ -688,12 +691,12 @@ def _actual_work_window(
     # When publication_boundary is set, it is already the minimum allowed bound
     # (every retained timestamp satisfies value >= boundary), so scanning
     # runs/index.jsonl cannot lower the start timestamp.
-    if boundary is None and run_index.is_file():
+    if boundary is None:
         agent_token_utf8 = json.dumps(agent_id, ensure_ascii=False).encode("utf-8")
         agent_token_ascii = json.dumps(agent_id, ensure_ascii=True).encode("utf-8")
         has_distinct_ascii = agent_token_ascii != agent_token_utf8
         try:
-            with run_index.open("rb") as handle:
+            with open_regular_binary_read(run_index, reject_hardlinks=False) as handle:
                 for raw_bytes in handle:
                     if (
                         agent_token_utf8 not in raw_bytes
@@ -784,10 +787,10 @@ def _load_frozen_editorial_request(
     goal_id: str,
     agent_id: str,
 ) -> dict[str, Any] | None:
-    if not request_path.is_file():
-        return None
     try:
-        request = json.loads(request_path.read_text(encoding="utf-8"))
+        request = read_regular_json(request_path)
+    except FileNotFoundError:
+        return None
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError("periodic-report editorial request is unreadable") from exc
     if not isinstance(request, Mapping):
@@ -817,7 +820,7 @@ def _load_editorial_response(
     *, request: Mapping[str, Any], response_path: Path
 ) -> dict[str, Any]:
     try:
-        response = json.loads(response_path.read_text(encoding="utf-8"))
+        response = read_regular_json(response_path)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError("periodic-report editorial response is unreadable") from exc
     if not isinstance(response, Mapping):
@@ -948,20 +951,15 @@ def _load_editorial_response(
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
+    atomic_write_regular_bytes(
+        path,
+        text.encode("utf-8"),
+        mode=0o600,
+        reject_existing_symlink=True,
+        reject_existing_hardlinks=True,
+        fsync_directory=True,
+        replace_fn=os.replace,
     )
-    temporary_path = Path(temporary)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
 
 
 def _build_authored_source(
@@ -1186,7 +1184,11 @@ def _consume_pending_periodic_report_intent(
         )
     if steward_review:
         facts = editorial_request["facts"]
-    if not response_path.is_file():
+    try:
+        response_exists = reject_symlink_or_non_regular_if_exists(response_path) is not None
+    except OSError as exc:
+        raise ValueError("periodic-report editorial response is unreadable") from exc
+    if not response_exists:
         editorial_result = {
             "ok": True,
             "schema_version": CONSUMPTION_RECEIPT_SCHEMA,
