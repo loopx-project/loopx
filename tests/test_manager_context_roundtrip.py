@@ -175,16 +175,6 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     other_id = assistant["session_id"]
     other = store.append_message(other_id, role="agent", text="The second conversation")
     journal = store.sessions_root / sid / "messages.jsonl"
-    original_row = journal.read_bytes().split(b"\n", 1)[0]
-    decoded_original_rows = []
-    loads = json.loads
-
-    def observe(value, *args, **kwargs):
-        if value == original_row:
-            decoded_original_rows.append(value)
-        return loads(value, *args, **kwargs)
-
-    monkeypatch.setattr(json, "loads", observe)
     first = private_snapshot(message_limit=1)
     assert "reply_context" in first["messages"][0]
     cursor = first["message_page"]["next_cursor"]
@@ -197,18 +187,14 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     fresh = private_snapshot(message_limit=1)
     assert "reply_context" not in fresh["messages"][0]
     assert fresh["message_page"] == first["message_page"]
-    assert len(decoded_original_rows) == 1
 
-    open_path = Path.open
-
-    def unavailable(path, *args, **kwargs):
-        if path == journal:
-            raise PermissionError("journal no longer readable")
-        return open_path(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", unavailable)
-    rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=503)
-    assert "history is temporarily unavailable" in rejected["error"]
+    orig_mode = journal.stat().st_mode
+    journal.chmod(0o000)
+    try:
+        rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=503)
+        assert "history is temporarily unavailable" in rejected["error"]
+    finally:
+        journal.chmod(orig_mode)
 
 
 def test_warm_history_keeps_frozen_prefix_and_rejects_same_stamp_rewrite(

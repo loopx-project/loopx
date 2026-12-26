@@ -563,6 +563,8 @@ for (const native of [false, true]) {
     ];
     const currentFields = [...scopedFields];
     currentFields.splice(currentFields.indexOf("completed_at"), 0, "created_at");
+    const beforeSuperviseFields = [...currentFields];
+    currentFields.splice(currentFields.indexOf("claimed_by"), 0, "supervise_recommendation");
     assert.deepEqual(model.contract_fields, currentFields);
     const cleared = reduceCoordinationProjection(observed, head.goal_id, [{
       kind: "todo_upsert", todo: noteEdit,
@@ -578,6 +580,12 @@ for (const native of [false, true]) {
     ]);
     assert.deepEqual(validateCoordinationTodoReadModel(withCreationTime, head.goal_id).contract_fields, currentFields);
     assert.deepEqual(withCreationTime.todos, [timestamped]);
+
+    const beforeSupervise = {
+      ...withCreationTime,
+      todo_read_model: {...(withCreationTime.todo_read_model as JsonObject), contract_fields: beforeSuperviseFields},
+    };
+    assert.deepEqual(validateCoordinationTodoReadModel(beforeSupervise, head.goal_id).contract_fields, beforeSuperviseFields);
   });
 }
 

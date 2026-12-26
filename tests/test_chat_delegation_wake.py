@@ -598,19 +598,18 @@ def test_adapter_failure_after_acceptance_is_redispatched_not_recorded(mode, mon
 
 
 def test_failure_after_the_prepared_capsule_is_repaired_and_dispatched(mode, monkeypatch):  # noqa: F811
+    import os
     service, sid, repo, transport = _native(mode, monkeypatch)
     path = _write_record(service, session_id=sid)
-    real = service.store.append_message
-    failed = []
-
-    def append_message(*args, **kwargs):
-        if not failed:
-            failed.append(True)
-            raise OSError("transcript unavailable")
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(service.store, "append_message", append_message)
-    assert _pump(service, repo) == []
+    messages_path = service.store.sessions_root / sid / "messages.jsonl"
+    messages_path.touch(exist_ok=True)
+    hardlink = messages_path.with_name(f"{messages_path.name}.hardlink")
+    os.link(messages_path, hardlink)
+    try:
+        assert _pump(service, repo) == []
+    finally:
+        if hardlink.exists():
+            hardlink.unlink()
     [prepared] = _wake_turns(service, sid)
     assert "_acceptance" in prepared and transport.dispatches == []
     assert _wake(path)["state"] == "pending"
