@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,10 +12,19 @@ from typing import Any, BinaryIO
 from ...file_lock import exclusive_run_index_lock
 from .run_artifacts import run_file_stem
 from .run_index_duplicates import classify_index_duplicate_records, index_identity
+from .runtime_regular_file_io import (
+    open_exclusive_regular_write,
+    open_regular_binary_read,
+    read_regular_bytes,
+    read_regular_text,
+    reject_unsafe_write_target,
+)
 
 
 COLLISION_REBUILD_PLAN_SCHEMA = "artifact_identity_collision_rebuild_plan_v0"
 COLLISION_RECOVERY_ARTIFACT_SCHEMA = "artifact_identity_collision_recovery_v0"
+_MAX_INDEX_TEXT_BYTES = 64 * 1024 * 1024
+_MAX_RECOVERY_ARTIFACT_BYTES = 16 * 1024 * 1024
 
 
 def _canonical_json(value: Any) -> str:
@@ -81,7 +91,7 @@ def iter_physical_index_lines_with_offsets(
     the last record without synthesizing a trailing blank line.
     """
 
-    with index_path.open("rb") as handle:
+    with open_regular_binary_read(index_path) as handle:
         yield from _iter_physical_index_lines_from_handle(handle)
 
 
@@ -99,7 +109,7 @@ def stream_duplicate_index_groups(
     raw_count = 0
     first_seen: dict[tuple[str, str, str], tuple[int, int, int]] = {}
     duplicate_locations: dict[tuple[str, str, str], list[tuple[int, int, int]]] = {}
-    with index_path.open("rb") as handle:
+    with open_regular_binary_read(index_path) as handle:
         for (
             line_number,
             offset,
@@ -147,7 +157,9 @@ def stream_duplicate_index_groups(
 
 
 def read_index_rows(index_path: Path) -> tuple[list[str], list[tuple[int, dict[str, Any]]]]:
-    raw_lines = split_index_lines(index_path.read_text(encoding="utf-8"))
+    raw_lines = split_index_lines(
+        read_regular_text(index_path, max_bytes=_MAX_INDEX_TEXT_BYTES)
+    )
     rows: list[tuple[int, dict[str, Any]]] = []
     for line_number, line in enumerate(raw_lines, start=1):
         if not line.strip():
@@ -262,13 +274,20 @@ def _write_new_or_verify(path: Path, content: str | _StreamedIndexBackup) -> Non
         return
     encoded = content.encode("utf-8")
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        stream = open_exclusive_regular_write(path, mode=0o644)
     except FileExistsError:
-        if path.read_bytes() != encoded:
+        existing = read_regular_bytes(
+            path,
+            max_bytes=max(len(encoded), _MAX_RECOVERY_ARTIFACT_BYTES),
+            require_single_link=True,
+        )
+        if existing != encoded:
             raise ValueError(f"rebuild artifact already exists with different content: {path}")
         return
-    with os.fdopen(fd, "wb") as stream:
+    with stream:
         stream.write(encoded)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def _recovery_markdown(record: dict[str, Any]) -> str:
@@ -293,9 +312,9 @@ def _recovery_markdown(record: dict[str, Any]) -> str:
 
 def _write_new_or_verify_streamed_backup(index_path: Path, backup_path: Path) -> None:
     try:
-        fd = os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        stream = open_exclusive_regular_write(backup_path, mode=0o644)
     except FileExistsError:
-        with backup_path.open("rb") as existing:
+        with open_regular_binary_read(backup_path, require_single_link=True) as existing:
             for _, _, _, line_bytes in iter_physical_index_lines_with_offsets(index_path):
                 expected_line = line_bytes + b"\n"
                 if existing.read(len(expected_line)) != expected_line:
@@ -307,10 +326,12 @@ def _write_new_or_verify_streamed_backup(index_path: Path, backup_path: Path) ->
                     f"rebuild artifact already exists with different content: {backup_path}"
                 )
         return
-    with os.fdopen(fd, "wb") as stream:
+    with stream:
         for _, _, _, line_bytes in iter_physical_index_lines_with_offsets(index_path):
             stream.write(line_bytes)
             stream.write(b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def apply_reviewed_collision_rebuild(
@@ -401,24 +422,42 @@ def apply_reviewed_collision_rebuild(
             backup_path = index_path.with_name(
                 f"index.pre-collision-rebuild-{digest_prefix}.jsonl"
             )
+            reject_unsafe_write_target(
+                index_path,
+                allow_missing=False,
+                require_single_link=True,
+            )
             _write_new_or_verify(backup_path, _StreamedIndexBackup(index_path))
             tmp_path = index_path.with_name(
-                f"index.collision-rebuild-{digest_prefix}.tmp"
+                f".index.collision-rebuild-{digest_prefix}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
             )
-            with tmp_path.open("wb") as out_stream:
-                for line_number, _, _, line_bytes in iter_physical_index_lines_with_offsets(
-                    index_path
-                ):
-                    if line_number in replacements:
-                        out_stream.write(
-                            json.dumps(
-                                replacements[line_number], ensure_ascii=False
-                            ).encode("utf-8")
-                        )
-                    else:
-                        out_stream.write(line_bytes)
-                    out_stream.write(b"\n")
-            tmp_path.replace(index_path)
+            try:
+                with open_exclusive_regular_write(tmp_path, mode=0o644) as out_stream:
+                    for line_number, _, _, line_bytes in iter_physical_index_lines_with_offsets(
+                        index_path
+                    ):
+                        if line_number in replacements:
+                            out_stream.write(
+                                json.dumps(
+                                    replacements[line_number], ensure_ascii=False
+                                ).encode("utf-8")
+                            )
+                        else:
+                            out_stream.write(line_bytes)
+                        out_stream.write(b"\n")
+                    out_stream.flush()
+                    os.fsync(out_stream.fileno())
+                reject_unsafe_write_target(
+                    index_path,
+                    allow_missing=False,
+                    require_single_link=True,
+                )
+                os.replace(tmp_path, index_path)
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
             rebuilt_indexes.append(
                 {
                     "index_path": str(index_path),

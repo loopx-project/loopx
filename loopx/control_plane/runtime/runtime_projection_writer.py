@@ -5,6 +5,11 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
+from .runtime_regular_file_io import (
+    atomic_write_regular_bytes,
+    open_regular_binary_read,
+)
+
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "exclusive_run_index_lock": ("...file_lock", "exclusive_run_index_lock"),
     "_observe_run_artifacts": ("...history", "_observe_run_artifacts"),
@@ -60,7 +65,7 @@ def has_complete_runtime_projection(
 ) -> bool:
     """Stream ``index.jsonl`` and stat artifacts only for matching projection rows."""
     try:
-        stream = index_path.open("rb")
+        stream = open_regular_binary_read(index_path)
     except FileNotFoundError:
         return False
 
@@ -192,9 +197,11 @@ def write_compact_runtime_projection(
         )
         index_record["json_path"] = str(json_path)
         index_record["markdown_path"] = str(markdown_path)
-        json_path.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        atomic_write_regular_bytes(
+            json_path,
+            (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            mode=0o644,
+            require_single_link=True,
         )
         _resolve("create_exclusive_markdown")(markdown_path, markdown_renderer(record) + "\n")
         _resolve("append_run_index_record")(index_path, index_record)

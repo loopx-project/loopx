@@ -10,6 +10,7 @@ import re
 from typing import Any
 
 from .run_index_source import RunIndexSourceRevision, run_index_source_revision
+from .runtime_regular_file_io import open_regular_binary_read
 from .time import chronology_key
 
 PROMOTION_READINESS_CLASSIFICATION = "canary_promotion_readiness_smoke_group"
@@ -204,7 +205,7 @@ def _promotion_readiness_rows(
         if prefilter_tokens_bytes is not None and len(prefilter_tokens_bytes) == 1
         else None
     )
-    with index_path.open("rb") as handle:
+    with open_regular_binary_read(index_path) as handle:
         if (
             isinstance(handle, io.BufferedIOBase)
             and prefilter_tokens_bytes is not None
