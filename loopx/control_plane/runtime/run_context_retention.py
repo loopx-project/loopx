@@ -13,7 +13,9 @@ from enum import Enum
 from typing import Any, cast
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
-from ..work_items.autonomous_replan_ack import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, compact_autonomous_replan_ack
+from ..work_items.autonomous_replan_ack import (
+    AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, compact_autonomous_replan_ack, qualify_settlement_history,
+)
 from ..work_items.replan_history_codec import REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
 from .run_compaction import RUN_BASE_COMPACT_FIELDS, attach_run_recommendation, compact_replan_ack_feedback
 from .time import now_utc_iso
@@ -160,8 +162,32 @@ def _evaluate(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _semantic_indexes(
+    runs: list[dict[str, Any]], observed_at: str, saved: dict[str, object] | None,
+) -> dict[str, Any]:
+    if saved:
+        # Retry activity alone depends on the clock. Qualify even expired
+        # candidates again since a later read can observe an earlier time.
+        candidates = cast(list[int], saved["retry_candidate_indexes"])
+        active = qualify_settlement_history(
+            [runs[i] for i in candidates], observed_at=observed_at,
+        ).active_turn_retries
+        return {**saved, "active_blocked_retry_indexes": [candidates[i] for i in sorted(active)]}
+
+    result = _evaluate(
+        "select_semantic_history",
+        {"runs": _wire_runs(runs, _SEMANTIC_FIELDS), "observed_at": observed_at},
+    )
+    if saved is not None:
+        indexes = result.get("retry_candidate_indexes")
+        if not isinstance(indexes, list) or any(type(i) is not int or not 0 <= i < len(runs) for i in indexes):
+            raise ValueError("invalid retry candidate indexes")
+        saved.update({k: result[k] for k in ("agents", "latest_owner_correction_index", "retry_candidate_indexes")})
+    return result
+
+
 def goal_semantic_history_from_runs(
-    runs: list[dict[str, Any]],
+    runs: list[dict[str, Any]], *, _indexes: dict[str, object] | None = None,
 ) -> dict[str, Any]:
     """Select time-bounded control semantics from newest-first run history.
 
@@ -178,13 +204,7 @@ def goal_semantic_history_from_runs(
             "agents": [],
         }
 
-    result = _evaluate(
-        "select_semantic_history",
-        {
-            "runs": _wire_runs(runs, _SEMANTIC_FIELDS),
-            "observed_at": observed_at,
-        },
-    )
+    result = _semantic_indexes(runs, observed_at, _indexes)
 
     agents: list[dict[str, Any]] = []
     raw_agents = result.get("agents")

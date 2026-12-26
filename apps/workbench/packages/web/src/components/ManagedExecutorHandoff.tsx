@@ -53,7 +53,8 @@ export function HandoffTasks({ token, source }: { token: string; source: Handoff
 }
 
 const title = (options: HandoffDestination[]) => options.length === 1
-  ? t('loopx.switch.open', options[0].label) : t('loopx.switch.choose');
+  ? t(options[0].inPlace ? 'loopx.switch.openInPlace' : 'loopx.switch.open', options[0].label)
+  : t('loopx.switch.choose');
 type Props = {
   source: OriginalConversation;
   token: string;

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from loopx import codex_app_thread_activity
-from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry, steward_monitor_turns
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from test_managed_progress_recovery import _managed_progress
@@ -39,7 +39,7 @@ def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_
     assert refused["loopx_request"]["todo_id"] == task
     assert starts() == before
     assert continuation.advance_idle_session(service, actor) is None
-    monkeypatch.setattr(managed_retry, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
     session = store.load_session(sid)
     thread = session["upstream_thread_id"]
     trace = tmp_path / "observations.jsonl"

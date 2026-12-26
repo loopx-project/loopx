@@ -278,16 +278,21 @@ def admitted_replan_obligation_and_packet(plan: Mapping[str, Any]) -> tuple[Mapp
     return {}, {}
 
 
-def plan_requires_replan_successor(plan: Mapping[str, Any]) -> bool:
+def plan_requires_replan_successor(
+    plan: Mapping[str, Any], *, agent_vision: Mapping[str, Any] | None = None,
+) -> bool:
     """Return True when a Todo-less autonomous_replan requires successor materialization."""
     if not is_todoless_autonomous_replan_plan(plan):
         return False
     obligation, packet = admitted_replan_obligation_and_packet(plan)
+    if obligation.get("resolution_mode") == "todo_lifecycle_settlement":
+        # A host can settle the exact triggers during execution. Only the
+        # receipt-bound Quota preview and commit can prove that transition.
+        return not _mapping(agent_vision).get("path_delta")
     satisfying = obligation.get("satisfying_semantic_outcomes")
     required_any = _mapping(packet.get("uncovered_frontier")).get("required_any_of")
     return (
-        obligation.get("resolution_mode") == "todo_lifecycle_settlement"
-        or (isinstance(satisfying, list) and satisfying == ["new_runnable_successor"])
+        (isinstance(satisfying, list) and satisfying == ["new_runnable_successor"])
         or (isinstance(required_any, list) and required_any == ["new_runnable_successor"])
     )
 
@@ -417,5 +422,5 @@ def validate_autonomous_replan_host_contract(
     if not from_journal and is_todoless_autonomous_replan_plan(plan) and kind in _MATERIAL_KINDS:
         if kind is not LoopXTurnResultKind.REPLAN_REQUIRED:
             errors.append("autonomous_replan without a selected todo requires result_kind replan_required")
-        if plan_requires_replan_successor(plan) and replan_successor is None:
+        if replan_successor is None and plan_requires_replan_successor(plan, agent_vision=agent_vision):
             errors.append("autonomous_replan requiring new_runnable_successor requires replan_successor_json")

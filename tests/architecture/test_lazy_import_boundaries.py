@@ -346,7 +346,6 @@ LAZY_EXPORT_IDENTITY_BINDINGS: tuple[tuple[str, str, str, str | None], ...] = (
     ("loopx.hosts.dsh.native_operation", "operations", "loopx.control_plane.turn_driver.managed_operation_host", None),
     ("loopx.chat.todo_creation", "add_goal_todo", "loopx.control_plane.todos.mutation_api", "add_goal_todo"),
     ("loopx.extensions.lark.private_steward_triage", "verify_callback_card", "loopx.extensions.lark.card_callback", "verify_callback_card"),
-    ("loopx.capabilities.native_chat.managed_route", "managed_history", "loopx.capabilities.native_chat.managed_history", "managed_history"),
     ("loopx.extensions.lark.return_files", "attachment_reply", "loopx.extensions.lark.post_delivery", "attachment_reply"),
     ("loopx.cli_commands.support_control_supervisor", "collect_status", "loopx.status", "collect_status"),
     ("loopx.presentation.request_control_api", "control_request", "loopx.control_plane.collaboration.request_amendment", "control_request"),
@@ -417,7 +416,7 @@ def test_lazy_getattr_exports_resolve_to_exact_owning_targets() -> None:
     from loopx.capabilities.native_chat import managed_retry, managed_route
     from loopx.cli_commands import benchmark_concurrency, benchmark_dispatch
 
-    assert managed_route._LAST == f"{managed_retry.ADVANCEMENT_PROGRESS_STEP_PREFIX}7"
+    assert managed_route._legacy_last() == f"{managed_retry.ADVANCEMENT_PROGRESS_STEP_PREFIX}7"
     assert benchmark_concurrency.BENCHMARK_CONCURRENCY_PROJECT_COMMANDS <= (
         benchmark_dispatch.BENCHMARK_PROJECT_COMMANDS
     )

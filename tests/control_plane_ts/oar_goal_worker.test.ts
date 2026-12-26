@@ -2159,3 +2159,133 @@ test("runOarGoalWorker imposes no implicit per-turn or wall-clock duration timeo
   assert.equal(result.kind, "completed");
   assert.deepEqual(seenTimeouts, [undefined]);
 });
+
+test("goal worker reconciliation paginates multi-epoch streams via next_after_seq without looping", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "goal-worker-multi-epoch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  const workerStore = createGoalWorkerStateStore({ root: stateDir });
+  const inputId = "in-epoch-resume-1";
+  const sessionKey = "sess-multi-epoch";
+  const nativeSessionId = "native-multi-epoch";
+  await workerStore.write("goal-multi-epoch", {
+    schemaVersion: "loopx_oar_goal_worker_state_v1",
+    goalId: "goal-multi-epoch",
+    runtimeId: "scripted",
+    directory: dir,
+    turns: 0,
+    failures: 0,
+    dispatchFailures: 0,
+    nextCheckAtMs: null,
+    status: "paused",
+    lastStopReason: "transport_lost",
+    pendingTaskBody: "Finish multi-epoch task",
+    updatedAtMs: Date.now(),
+    inFlightDispatch: {
+      sessionKey,
+      sessionId: nativeSessionId,
+      inputId,
+      dispatchedAtMs: Date.now(),
+    },
+  } as never);
+
+  // Page 0 (epoch 0): native seq 0..1 with virtual next_after_seq = 1.
+  // Page 1 (epoch 1): native seq restarts at 0..1 with virtual next_after_seq = null.
+  // Old code reading page.records.at(-1).seq would loop or stop prematurely at epoch 1.
+  const seenAfterSeqs: number[] = [];
+  const hub = {
+    readRecords(params: { sessionKey: string; afterSeq?: number }) {
+      const after = params.afterSeq ?? -1;
+      seenAfterSeqs.push(after);
+      if (after === -1) {
+        return {
+          native_session_id: nativeSessionId,
+          last_seq: 3,
+          next_after_seq: 1,
+          persistence: { degraded: false },
+          records: [
+            {
+              seq: 0,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "request",
+              direction: "toRuntime",
+              id: "req-e0",
+              body: { kind: "prompt", input: "earlier turn", inputId: "in-earlier" },
+            },
+            {
+              seq: 1,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "frame",
+              body: { type: "frame", native: {}, events: [] },
+            },
+          ],
+        };
+      }
+      if (after === 1) {
+        return {
+          native_session_id: nativeSessionId,
+          last_seq: 3,
+          next_after_seq: 2,
+          persistence: { degraded: false },
+          records: [
+            {
+              seq: 0,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "request",
+              direction: "toRuntime",
+              id: "req-e1",
+              body: { kind: "prompt", input: "Finish multi-epoch task", inputId },
+            },
+          ],
+        };
+      }
+      if (after === 2) {
+        return {
+          native_session_id: nativeSessionId,
+          last_seq: 3,
+          next_after_seq: null,
+          persistence: { degraded: false },
+          records: [
+            {
+              seq: 1,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "frame",
+              body: {
+                type: "frame",
+                native: {},
+                events: [{ kind: "turn_ended", inputId, outcome: { kind: "completed" } }],
+              },
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected pagination cursor afterSeq=${after}`);
+    },
+    async closeSession() {
+      return { closed: true };
+    },
+    async disposeAll() {
+      return 0;
+    },
+  };
+
+  let probeCount = 0;
+  const result = await runOarGoalWorker({
+    hub: hub as never,
+    runtimeId: "scripted",
+    goalId: "goal-multi-epoch",
+    directory: dir,
+    stateDir,
+    forceResume: true,
+    quotaProbe: async () => (probeCount++ === 0 ? runNowDecision() : terminalDecision()),
+    sleepImpl: async () => {},
+  });
+
+  assert.deepEqual(seenAfterSeqs, [-1, 1, 2]);
+  assert.equal(result.kind, "completed");
+  assert.equal(result.turns, 1);
+});

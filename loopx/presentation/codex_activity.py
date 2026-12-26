@@ -452,6 +452,95 @@ def _oar_classify_tool(server: str | None, name: str) -> str:
     return "dynamicToolCall"
 
 
+_OAR_SUBAGENT_SPAWN_TOOLS = frozenset({"invoke_subagent", "spawn_agent", "spawnagent"})
+_SAFE_SUBAGENT_CONV_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{6,128}$")
+_CONVERSATION_ID_FIELD_RE = re.compile(r"^[ \t]*conversationId:[ \t]*([A-Za-z0-9._:-]{6,128})[ \t]*$", re.MULTILINE)
+
+
+def _safe_subagent_id(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or ".." in text or "/" in text or "\\" in text:
+        return None
+    return text if _SAFE_SUBAGENT_CONV_ID_RE.fullmatch(text) else None
+
+
+def _extract_conv_id_value(value: Any, *, depth: int = 0) -> str | None:
+    if depth > 3 or value is None:
+        return None
+    if isinstance(value, str):
+        if len(value) > 65536:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        for _ in range(4):
+            next_text = re.sub(r"^(?:Created At|Completed At):[^\r\n]*\r?\n", "", stripped)
+            if next_text == stripped:
+                break
+            stripped = next_text.strip()
+        created = re.match(r"^Created the following subagent:\s*([\s\S]+)$", stripped)
+        if created:
+            payload_text = re.sub(
+                r"\r?\nThe subagent will send you a message when it has completed its task or requires guidance\. There is no need to poll for its response\.$",
+                "",
+                created.group(1),
+            ).strip()
+            try:
+                return _extract_conv_id_value(json.loads(payload_text), depth=depth + 1)
+            except (TypeError, ValueError):
+                return None
+        match = _CONVERSATION_ID_FIELD_RE.search(stripped)
+        if match:
+            return _safe_subagent_id(match.group(1))
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                return _extract_conv_id_value(json.loads(stripped), depth=depth + 1)
+            except (TypeError, ValueError):
+                return None
+        return None
+    if isinstance(value, dict):
+        for key in ("conversationId", "conversation_id", "agentId", "agent_id"):
+            found = _safe_subagent_id(value.get(key))
+            if found:
+                return found
+        for key in ("receiverThreadIds", "receiver_thread_ids"):
+            seq = value.get(key)
+            if isinstance(seq, list):
+                for item in seq[:16]:
+                    found = _safe_subagent_id(item)
+                    if found:
+                        return found
+        nested_content = value.get("content")
+        if nested_content is not None:
+            return _extract_conv_id_value(nested_content, depth=depth + 1)
+        return None
+    if isinstance(value, list):
+        for item in value[:32]:
+            if isinstance(item, dict):
+                part = item.get("content") if item.get("type") == "content" else item
+                if isinstance(part, dict) and part.get("type") == "text":
+                    found = _extract_conv_id_value(part.get("text"), depth=depth + 1)
+                    if found:
+                        return found
+    return None
+
+
+def _oar_subagent_conversation_id(tool_name: str, event: dict[str, Any]) -> str | None:
+    # Align with TS subagent-tool.ts: strip namespace prefixes (ns/tool or default_api:tool).
+    base_name = tool_name.strip().rsplit("/", 1)[-1].rsplit(":", 1)[-1].lower()
+    if base_name not in _OAR_SUBAGENT_SPAWN_TOOLS:
+        return None
+    for key in ("output", "result", "response", "content"):
+        if key not in event:
+            continue
+        found = _extract_conv_id_value(event.get(key))
+        if found:
+            return found
+    return None
+
+
 def _oar_safe_tool_detail(raw_input: Any) -> str:
     parsed = _oar_parse_input(raw_input)
     if not isinstance(parsed, dict):
@@ -638,12 +727,18 @@ class OarActivitySteps:
                     step["title"] = cleaned_title
                     if cleaned_detail and cleaned_detail != cleaned_title:
                         step["detail"] = cleaned_detail
-        elif step.get("kind") == "tool" and not step.get("detail"):
-            summary = _oar_safe_tool_detail(state.get("input"))
-            if summary:
-                cleaned = self._steps._detail(summary)
-                if cleaned:
-                    step = {**step, "detail": cleaned}
+        elif step.get("kind") == "tool":
+            existing_detail = str(step.get("detail") or "").strip()
+            if not existing_detail:
+                summary = _oar_safe_tool_detail(state.get("input"))
+                if summary:
+                    existing_detail = self._steps._detail(summary) or ""
+            conv_id = state.get("subagent_conversation_id")
+            if isinstance(conv_id, str) and conv_id and f"ConversationId: {conv_id}" not in existing_detail:
+                combined = f"{existing_detail}\nConversationId: {conv_id}" if existing_detail else f"ConversationId: {conv_id}"
+                existing_detail = self._steps._detail(combined) or f"ConversationId: {conv_id}"
+            if existing_detail and existing_detail != step.get("detail"):
+                step = {**step, "detail": existing_detail}
         if step.get("state") == "running" and step.get("kind") in {"command", "tool"}:
             step_id = step.get("id")
             if isinstance(step_id, str) and step_id in self._steps._active:
@@ -777,6 +872,9 @@ class OarActivitySteps:
             raw_exit = event.get("exitCode")
             exit_code = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
             failed = event.get("result") == "failed" or (exit_code is not None and exit_code != 0)
+            conv_id = _oar_subagent_conversation_id(str(ended_state.get("name") or ""), event)
+            if conv_id:
+                ended_state["subagent_conversation_id"] = conv_id
             raw_changes = event.get("fileChanges")
             file_changes = (
                 [row for row in raw_changes if isinstance(row, dict)]

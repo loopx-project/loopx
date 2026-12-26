@@ -400,6 +400,24 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
         return project_native_turn_feedback([{**row, "wait_reason": "forged", **changes}], "s",
                                             lambda *_: turn, store=store, controller=object())[0]
 
+    # The runtime must use the same proof as the displayed reason, regardless
+    # of the saved message. A mid-size transcript alone cannot cause a reset.
+    from loopx.chat.oar_chat_adapter import should_rotate_bloated_agy_oar_thread
+
+    monkeypatch.setenv("LOOPX_AGY_BRAIN_ROOT", str(tmp_path))
+    monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
+    log = tmp_path / "thread-agy-001" / ".system_generated" / "logs" / "transcript.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text("x" * 400)
+    store.messages = lambda _: [row]
+    store.load_turn = lambda *_: turn
+
+    def rotates():
+        return should_rotate_bloated_agy_oar_thread(
+            SimpleNamespace(store=store), session=session, selected_agent="agy-cli", native_resume="thread-agy-001",
+        )
+
+    assert rotates() == (reason == "no_typed_host_result")
     view = project()
     assert view["wait_reason"] == ("wait" if phrase == "已暂停" else reason)
     assert phrase in view["text"] and "private" not in str(view)
@@ -410,6 +428,7 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
     assert "wait_reason" not in project(origin="native_loopx")
     assert "wait_reason" not in project(role="user")
     turn["response"]["message"] = "An actual answer"
+    assert rotates() == (reason == "no_typed_host_result")
     assert project(text="An actual answer")["text"] == "An actual answer"
     turn["response"]["message"] = message
     for obj, field, value in [(session, "managed_agent_id", "other"), (actor, "goal_instance_id", "new"),
@@ -420,6 +439,8 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
         obj[field] = value
         path.write_text(json.dumps(journal))
         assert project() == row
+        assert not rotates()
         obj[field] = original
     path.unlink()
+    assert not rotates()
     assert project() == row

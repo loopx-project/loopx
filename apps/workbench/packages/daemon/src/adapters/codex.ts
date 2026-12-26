@@ -27,6 +27,7 @@ import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mc
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
 import {
   CodexLiveSubagentStore,
+  findCodexSubagentFromDisk,
   mergeObservedCodexSubagents,
   observeCodexSubagentsFromDisk,
   projectCodexCollabEnd,
@@ -1288,6 +1289,17 @@ export class CodexAppServerAdapter implements AgentAdapter {
     // Live rows still identify those children during rotation. They cannot
     // settle any child last observed only in the unavailable disk snapshot.
     return { rows: mergeObservedCodexSubagents(diskRows ?? [], liveRows), complete: diskRows !== null };
+  }
+
+  async findSubagent(agentSessionId: string, cwd: string, conversationId: string) {
+    const { configDir } = await this.sessionLocation(agentSessionId, cwd);
+    const [diskRow, liveRows] = await Promise.all([
+      findCodexSubagentFromDisk(configDir, agentSessionId, conversationId),
+      this.liveSubagents.snapshot(agentSessionId),
+    ]);
+    const liveRow = liveRows.find(row => row.conversationId === conversationId) ?? null;
+    if (diskRow && liveRow) return mergeObservedCodexSubagents([diskRow], [liveRow])[0] ?? diskRow;
+    return liveRow ?? diskRow;
   }
 
   async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {

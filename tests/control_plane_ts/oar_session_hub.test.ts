@@ -41,6 +41,7 @@ import {
 import { nodeTypescriptFlags } from "../../loopx/control_plane/runtime/node_version.ts";
 import {
   OarSessionHub,
+  codexChatAnswerFromTextParts,
   decodeAnswerQuestionParams,
   decodeOpenSessionParams,
   decodeSendPromptParams,
@@ -2742,4 +2743,135 @@ test("normalizeOarError maps ResumeCwdError and cwd UnsupportedOptionError reaso
     option: "sandbox",
   });
   assert.equal(normalizeOarError(nonCwdUnsupported).code, "oar_unsupported_session_option");
+});
+
+test("codexChatAnswerFromTextParts filters commentary and unknown phases from public textParts", () => {
+  assert.equal(codexChatAnswerFromTextParts([]), undefined);
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Thinking out loud." },
+    ]),
+    "",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "final_answer", text: "Ready." },
+    ]),
+    "Ready.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", text: "Unphased final." },
+    ]),
+    "Unphased final.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "final_answer", text: "Primary answer." },
+      { messageId: "m2", phase: "commentary", text: "Trailing note." },
+    ]),
+    "Primary answer.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "status", text: "Noise." },
+    ]),
+    "",
+  );
+});
+
+test("OarSessionHub passes native maxTokens to dsh and maps maxTokens refusal to oar_dsh_output_token_limit_unsupported", async (t) => {
+  const cwd = await tempDir(t, "oar-dsh-max-tokens-");
+  const seenOptions: Record<string, unknown>[] = [];
+  const baseRuntime = scriptedRuntime({ turn() {} });
+  const fakeDsh = {
+    ...baseRuntime,
+    id: "dsh" as const,
+    execution: "process" as const,
+    refusedSessionOptions: {},
+    detect: async () => ({
+      kind: "available" as const,
+      via: "executable" as const,
+      command: process.execPath,
+      version: "0.2.1-rc.5",
+    }),
+    session: async (_installation: unknown, options: Record<string, unknown>) => {
+      seenOptions.push(options);
+      return baseRuntime.session(
+        { kind: "available", via: "in_process", description: "fixture" } as never,
+        options as never,
+      );
+    },
+  };
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => fakeDsh as never,
+  });
+  try {
+    const opened = await hub.openSession({
+      sessionKey: "dsh-native-budget",
+      runtimeId: "dsh",
+      cwd,
+      maxTokens: 1024,
+      permissionMode: "workspace_write",
+    });
+    assert.equal(opened.runtime_id, "dsh");
+    assert.equal(seenOptions.length, 1);
+    assert.equal(seenOptions[0]?.maxTokens, 1024);
+  } finally {
+    await hub.disposeAll();
+  }
+
+  const refusingDsh = {
+    ...fakeDsh,
+    refusedSessionOptions: { maxTokens: "DSH version lacks maxTokens" },
+  };
+  const refusingHub = new OarSessionHub({
+    runtimeResolver: async () => refusingDsh as never,
+  });
+  try {
+    await assert.rejects(
+      refusingHub.openSession({
+        sessionKey: "dsh-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await refusingHub.disposeAll();
+  }
+
+  const sessionErrorDsh = {
+    ...fakeDsh,
+    session: async () => {
+      throw Object.assign(new Error("DSH did not apply maxTokens 1024"), {
+        name: "UnsupportedOptionError",
+        option: "maxTokens",
+      });
+    },
+  };
+  const errorHub = new OarSessionHub({
+    runtimeResolver: async () => sessionErrorDsh as never,
+  });
+  try {
+    await assert.rejects(
+      errorHub.openSession({
+        sessionKey: "dsh-session-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await errorHub.disposeAll();
+  }
 });

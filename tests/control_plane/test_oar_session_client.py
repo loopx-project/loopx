@@ -255,6 +255,57 @@ def test_managed_open_socket_owns_only_its_workbench_session(
         observer.close_transport()
 
 
+@pytest.mark.parametrize("delivered", [False, True])
+def test_retiring_session_reconciles_a_lost_close(tmp_path: Path, monkeypatch, delivered: bool) -> None:
+    client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
+    exchange = client._exchange
+    calls = []
+
+    def interrupted(method, params, **kwargs):
+        if method in ("oar.close_session", "oar.session_telemetry"):
+            assert kwargs["existing_host_only"] and params["session_key"] == key
+            calls.append(method)
+            if len(calls) == 1:
+                if delivered:
+                    exchange(method, params, **kwargs)
+                raise ConnectionResetError("lost transport")
+        return exchange(method, params, **kwargs)
+
+    try:
+        options = {"runtimeId": "scripted", "cwd": str(tmp_path)}
+        key = str(client.open_session(options)["session_key"])
+        receiver = client.open_session(options)["session_key"]
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "_exchange", interrupted)
+            if delivered:
+                with pytest.raises(ConnectionResetError):
+                    client.close_session(key, existing_host_only=True)
+            else:
+                assert client.close_session(key, existing_host_only=True)["closed"] is True
+        assert calls == ["oar.close_session", "oar.session_telemetry"] + ([] if delivered else ["oar.close_session"])
+        assert [row["session_key"] for row in client.list_sessions()["sessions"]] == [receiver]
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+
+@pytest.mark.parametrize("key, state", [("other", "idle"), ("original", "running")])
+def test_retiring_session_requires_the_same_idle_handle(monkeypatch, key, state) -> None:
+    client = OarSessionClient()
+    calls = []
+
+    def exchange(method, params, **kwargs):
+        calls.append(method)
+        if method == "oar.close_session":
+            raise ConnectionResetError("lost transport")
+        return {"session_key": key, "status": {"kind": state}}
+
+    monkeypatch.setattr(client, "_exchange", exchange)
+    with pytest.raises(ConnectionResetError):
+        client.close_session("original", existing_host_only=True)
+    assert calls == ["oar.close_session", "oar.session_telemetry"]
+
+
 def test_status_only_never_restarts_a_lost_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime_dir = tmp_path / "oar"
     client = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)

@@ -73,14 +73,14 @@ test('only local owner views discover a ready Codex handoff, dropping late resul
   assert.equal(probes[0].aborted, true);
   assert.equal(ui.toJSON(), null);
   await act(async () => next.resolve(Response.json({ ok: true, adapters: [codex, adapter] })));
-  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
+  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.choose'));
   act(() => ui.unmount());
 });
 
 test('older Core, ambiguous or unreviewed adapters stay hidden and missing capabilities cannot execute', async ctx => {
   let adapters: unknown[] = [];
   ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, adapters: [codex, ...adapters] }));
-  const detect = async () => (await managedHandoffDestinations('codex', 'test', signal))[0] ?? null;
+  const detect = async () => (await managedHandoffDestinations('codex', 'test', signal)).find(d => d.id !== 'codex') ?? null;
   for (adapters of [[], [adapter, adapter], [{ ...adapter, managed_handoff_supported: undefined }],
     [{ ...adapter, trust_scope: 'other' }], [{ ...adapter, source: 'plugin' }], [{ ...adapter, adapter_kind: 'other' }]]) {
     assert.equal(await detect(), null);
@@ -94,7 +94,7 @@ test('older Core, ambiguous or unreviewed adapters stay hidden and missing capab
   assert.equal((await detect())?.available, true);
   setLoopxHostId('remote');
   try {
-    assert.equal(await detect(), null);
+    assert.deepEqual(await managedHandoffDestinations('codex', 'test', signal), []);
     assert.equal(managedHandoffSource(source), false);
     await assert.rejects(handoffManagedSession(source, destination, option, 'test', signal));
   } finally { setLoopxHostId(null); }
@@ -379,6 +379,8 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
       .some(node => node.props['aria-label'] === t('loopx.original.composerTools')), false,
     'choosing handoff closes the owning + Popover immediately');
     assert.ok(ui.root.findByType(ManagedHandoffReview), 'the review Dialog survives Popover children unmounting');
+    const targetBtn = ui.root.findAllByType('button').find(node => node.children.join('') === 'Antigravity CLI');
+    if (targetBtn) await act(async () => targetBtn.props.onClick());
     const picker = ui.root.findByType(HandoffChoice).props;
     act(() => picker.onChange(picker.items[0].id));
     return ui.root.findByType(Dialog).props;
@@ -412,7 +414,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   assert.match(JSON.stringify(ui.toJSON()), new RegExp(t('loopx.switch.done')));
   await openOriginalTools(ui);
   const handoffButton = ui.root.findByProps({ 'data-managed-handoff': 'true' });
-  assert.equal(handoffButton.props.title, t('loopx.switch.open', 'codex'));
+  assert.equal(handoffButton.props.title, t('loopx.switch.choose'));
   assert.equal(handoffButton.findByProps({ className: 'pop-item-label' }).children.join(''), t('loopx.switch.choose'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);
@@ -461,8 +463,58 @@ test('the same capability contract offers reverse handoff only for native endpoi
   assert.equal((await send(slot)).subscriptionSlot, slot);
   assert.deepEqual(posts, [expected, { ...expected, subscription_slot: slot }]);
   await assert.rejects(send());
-  for (adapters of [[native, adapter, adapter], [native, { ...adapter, source: 'registered' }], [native, native, adapter],
-    [native, { ...adapter, oar_runtime_id: 'pi' }], [adapter, { ...codex, managed_handoff_supported: undefined }]]) assert.deepEqual(await detect(), []);
+  for (adapters of [[native, adapter, adapter], [native, { ...adapter, source: 'registered' }],
+    [native, { ...adapter, oar_runtime_id: 'pi' }]]) assert.deepEqual(await detect(), []);
+  for (adapters of [[native, native, adapter], [adapter, { ...codex, managed_handoff_supported: undefined }]]) {
+    const found = await detect();
+    assert.deepEqual(found.map(d => d.id), ['agy-cli']);
+    assert.equal(found[0].inPlace, true);
+  }
+});
+
+test('same-harness in-place handoff discovers inPlace destination, formats new-thread label, and requires a newer session revision', async ctx => {
+  let reply: Record<string, unknown> = { ...session, updated_at: '2025-03-04T13:25:00Z' };
+  const posts: unknown[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [adapter] });
+    posts.push(JSON.parse(String(init.body)));
+    return Response.json({ ok: true, session: reply });
+  });
+  const destinations = await managedHandoffDestinations('agy-cli', 'test', signal);
+  assert.equal(destinations.length, 1);
+  assert.equal(destinations[0].id, 'agy-cli');
+  assert.equal(destinations[0].from, 'agy-cli');
+  assert.equal(destinations[0].inPlace, true);
+  assert.equal(destinations[0].available, true);
+
+  const current: OriginalConversation = { ...source, executorId: 'agy-cli', requiredMode: 'unrestricted_explicit' };
+  const ui = create(React.createElement(ManagedHandoffOwner.Provider, { value: true },
+    React.createElement(ManagedExecutorHandoff, { source: current, token: 'test', blocked: false, onPending() {}, onRead() {} })));
+  await act(async () => {});
+  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''),
+    t('loopx.switch.openInPlace', 'Antigravity CLI'));
+  act(() => ui.unmount());
+
+  // Multi-destination review shows explicit "(new thread)" suffix on the in-place option.
+  const reviewUi = create(React.createElement(ManagedHandoffReview, {
+    source: current, token: 'test', blocked: false,
+    destinations: [{ ...destination, from: 'agy-cli', id: 'codex', label: 'codex', unrestricted: false, reviewed: false, permissionMode: 'workspace_write', currentPermission: 'unrestricted_explicit', lowersPermission: true, subscriptions: true }, destinations[0]],
+    onPending() {}, onRead() {}, close() {},
+  }));
+  assert.ok(JSON.stringify(reviewUi.toJSON()).includes(t('loopx.switch.inPlaceOption', 'Antigravity CLI')));
+  act(() => reviewUi.unmount());
+
+  // In-place handoff succeeds when updated_at advances and rejects an unchanged updated_at echo.
+  const moved = await handoffManagedSession(current, destinations[0], option, 'test', signal);
+  assert.equal(moved.sessionId, current.sessionId);
+  assert.equal(moved.executorId, 'agy-cli');
+  assert.deepEqual(posts, [{
+    goal_id: 'site', goal_instance_id: 'first', managed_agent_id: 'writer', if_session_updated_at: current.updatedAt,
+    from_executor: 'agy-cli', executor: 'agy-cli', agent_model_id: 'carbon', agent_reasoning_effort: 'high',
+    if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true,
+  }]);
+  reply = { ...session, updated_at: current.updatedAt };
+  await assert.rejects(handoffManagedSession(current, destinations[0], option, 'test', signal));
 });
 
 test('permissions preserve the source when possible and do not infer a legacy or ambiguous grant', async ctx => {
@@ -480,7 +532,7 @@ test('permissions preserve the source when possible and do not infer a legacy or
   adapters = [codex, adapter];
   assert.equal((await detect('read_only'))[0].permissionMode, 'unrestricted_explicit');
   adapters = [codex, { ...scoped, managed_handoff_permissions: ['read_only', 'unrestricted_explicit'] }];
-  assert.deepEqual(await detect(), []);
+  assert.deepEqual((await detect()).filter(d => d.id !== 'codex'), []);
   for (const delta of [{ managed_handoff_permissions: [] }, { managed_handoff_permissions: undefined },
     { managed_handoff_permission: 'read_only' }, { managed_handoff_permissions: ['workspace_write', 'custom'] },
     { managed_handoff_supported: undefined }]) {

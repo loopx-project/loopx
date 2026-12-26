@@ -344,6 +344,12 @@ def _is_precommit_retryable_advancement_turn(
             and refusal.get("reason_code") == "autonomous_replan"
             and isinstance(effects, Mapping) and effects.get("host_invoked") is True
         )
+    # A rejected bound worker may already have acted. Only Core can open a
+    # fresh task window after checking its receipt against the original journal.
+    request = turn.get("loopx_request")
+    if (turn.get("_automatic_continuation") is True and isinstance(request, Mapping)
+            and request.get("todo_id") and nl.get("validation_stage") == "host_result_contract"):
+        return False
     return nl.get("status") == "failed" and nl.get("result_kind") in {"validation_failed", "host_failure"}
 
 

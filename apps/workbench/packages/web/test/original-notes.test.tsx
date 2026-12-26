@@ -108,7 +108,7 @@ test('incoming selection note renders a chip, is consumed once per nonce, and re
   assert.equal(changes.filter(c => c.length === 1).length >= 2, true);
 
   // Removing the chip reports an empty note list (highlights disappear).
-  await act(async () => { strip = ui.root.findByProps({ className: 'note-strip' }); strip.findByType('button').props.onClick(); });
+  await act(async () => { strip = ui.root.findByProps({ className: 'note-strip' }); strip.findByProps({ className: 'quote-remove' }).props.onClick(); });
   assert.equal(ui.root.findAllByProps({ className: 'note-strip' }).length, 0);
   assert.deepEqual(changes.at(-1), []);
 

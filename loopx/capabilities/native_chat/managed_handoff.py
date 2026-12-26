@@ -182,10 +182,10 @@ def handoff_managed_executor(
         selection = {**body, "session_id": session_id}
     elif (not isinstance(body, dict) or (not reconnect and set(body) not in (fields, fields | {"subscription_slot"}))
             or not isinstance(body["agent_model_id"], str) or not isinstance(body["executor"], str)
-            or not isinstance(body["from_executor"], str) or (not reconnect and body["from_executor"] == body["executor"])
+            or not isinstance(body["from_executor"], str)
             or type(body["confirm_unrestricted"]) is not bool or not isinstance(body["if_permission_mode"], str)
             or ("subscription_slot" in body and not _resolve("managed_subscription").valid_slot(body["subscription_slot"]))):
-        raise ValueError("Select the original member and a different managed executor.")
+        raise ValueError("Select the original member and a managed executor.")
     else:
         model = _resolve("normalize_agent_model_id")(body["agent_model_id"])
         effort = body["agent_reasoning_effort"]
@@ -233,7 +233,7 @@ def handoff_managed_executor(
                 return source
             if selection["executor"] == "codex":
                 binding["managed_permission_mode"] = selection["if_permission_mode"]
-            cutover = _prepare_core_executor_cutover(
+            cutover = prepare_core_executor_cutover(
                 controller, source=source, receiver={**source, **binding},
                 from_executor=selection["from_executor"], to_executor=selection["executor"],
             )
@@ -278,7 +278,7 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
     thread = opaque_id(binding["upstream_thread_id"], field="upstream_thread_id")
     history = row.get("upstream_context_history") or []
     if (row.get("session_mode") != managed_mode or not row.get("managed_agent_id")
-            or row["agent_id"] == binding["agent_id"] or row["upstream_thread_id"] == thread
+            or row["upstream_thread_id"] == thread
             or any(entry["thread_id"] == thread for entry in history)):
         raise ValueError("expected a new thread for the same managed member")
     # A default model can be unknown. Preserve the actual executor and
@@ -336,12 +336,12 @@ def _session_has_prior_native_work(store: Any, session: Mapping[str, Any]) -> bo
     return False
 
 
-def _prepare_core_executor_cutover(
+def prepare_core_executor_cutover(
     controller: Any, *, source: Mapping[str, Any], receiver: Mapping[str, Any],
-    from_executor: str, to_executor: str,
+    from_executor: str, to_executor: str, auto_rotation: bool = False,
 ) -> AbstractContextManager[Any]:
     from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
-    from .steward_commands import native_goal_source
+    from .project_context import native_goal_source
     from .steward_managed_mode import managed_session_host_for_session
 
     goal_id, agent_id, sid = str(receiver.get("goal_id") or ""), str(receiver.get("managed_agent_id") or ""), str(receiver.get("session_id") or "")
@@ -359,6 +359,7 @@ def _prepare_core_executor_cutover(
         host=managed_session_host_for_session(receiver), native_session_id=str(receiver.get("upstream_thread_id") or "") or None,
         prior_transcript_path=transcript if transcript.is_file() and not transcript.is_symlink() else None,
         has_prior_work=_session_has_prior_native_work(controller.store, source),
+        auto_rotation=auto_rotation,
     )
 
 
