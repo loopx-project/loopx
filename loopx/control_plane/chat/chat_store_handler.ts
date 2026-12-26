@@ -34,11 +34,63 @@ import {
   retainNativeResult,
   updateTurn,
 } from "./chat_turn_store.ts";
+import {
+  acceptManagedTurn,
+  appendMessage,
+  bindManagedWorktree,
+  claimNextQueuedTurn,
+  closeSessionIfIdle,
+  createSession,
+  handoffCheck,
+  handoffCommit,
+  invalidateSessionCaches,
+  iterSessionMetadata,
+  listSessions,
+  loadSession,
+  loadUnconsumedInitialInput,
+  markInitialInputConsumed,
+  prepareManagedSessionResume,
+  preparedManagedTurnRequest,
+  publicSession,
+  readHistoryMessage,
+  readMessages,
+  releaseActiveTurn,
+  reserveLoopxOutcomeRequest,
+  restoreManagedSessionIfIdle,
+  sessionCandidates,
+  sessionSnapshot,
+  updateSession,
+} from "./chat_session_store.ts";
 import { throwChatValueError } from "./chat_store_io.ts";
 
 type ChatStoreOp = (params: JsonObject) => Promise<JsonObject>;
 
 const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
+  "session.create": createSession,
+  "session.load": loadSession,
+  "session.update": updateSession,
+  "session.reserve_outcome_request": reserveLoopxOutcomeRequest,
+  "session.bind_managed_worktree": bindManagedWorktree,
+  "session.prepare_resume": prepareManagedSessionResume,
+  "session.restore_if_idle": restoreManagedSessionIfIdle,
+  "session.release_active_turn": releaseActiveTurn,
+  "session.candidates": sessionCandidates,
+  "session.list": listSessions,
+  "session.iter_metadata": iterSessionMetadata,
+  "session.public": publicSession,
+  "session.snapshot": sessionSnapshot,
+  "session.append_message": appendMessage,
+  "session.messages": readMessages,
+  "session.read_history_message": readHistoryMessage,
+  "session.invalidate_caches": invalidateSessionCaches,
+  "session.prepared_turn_request": preparedManagedTurnRequest,
+  "session.accept_managed_turn": acceptManagedTurn,
+  "session.claim_next_queued_turn": claimNextQueuedTurn,
+  "session.close_if_idle": closeSessionIfIdle,
+  "session.handoff_check": handoffCheck,
+  "session.handoff_commit": handoffCommit,
+  "session.load_initial_input": loadUnconsumedInitialInput,
+  "session.consume_initial_input": markInitialInputConsumed,
   "queue.list": queuedTurns,
   "queue.create": createQueuedTurn,
   "queue.mutate": mutateQueuedInput,
@@ -68,6 +120,13 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
 };
 
 const OPS_WITHOUT_SESSION_ID = new Set([
+  "session.create",
+  "session.bind_managed_worktree",
+  "session.handoff_check",
+  "session.candidates",
+  "session.list",
+  "session.iter_metadata",
+  "session.public",
   "event.compact_completed",
   "event.compact_rows",
   "event.list_completing",
@@ -75,6 +134,9 @@ const OPS_WITHOUT_SESSION_ID = new Set([
 ]);
 
 const OPS_WITH_TURN_ID = new Set([
+  "session.reserve_outcome_request",
+  "session.release_active_turn",
+  "session.consume_initial_input",
   "queue.mutate",
   "queue.complete_recovered_terminalization",
   "queue.fail_unrecoverable",

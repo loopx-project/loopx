@@ -104,6 +104,9 @@ export const CHAT_ERROR_CODES = {
   messageConflict: "chat_message_conflict",
   busy: "chat_session_busy",
   conflict: "chat_session_conflict",
+  turnReplayConflict: "chat_turn_replay_conflict",
+  turnPreconditionFailed: "chat_turn_precondition_failed",
+  fileExists: "chat_file_exists",
 } as const;
 
 export function throwChatKeyError(message: string): never {
@@ -140,6 +143,18 @@ export function throwChatMessageConflictError(messageId: string, field: string):
 
 export function throwChatConflictError(message: string): never {
   throw new EffectRuntimeConflictError(message, CHAT_ERROR_CODES.conflict);
+}
+
+export function throwChatTurnReplayConflictError(message: string): never {
+  throw new EffectRuntimeRequestError(message, CHAT_ERROR_CODES.turnReplayConflict);
+}
+
+export function throwChatTurnPreconditionFailedError(message: string): never {
+  throw new EffectRuntimeRequestError(message, CHAT_ERROR_CODES.turnPreconditionFailed);
+}
+
+export function throwChatFileExistsError(message: string): never {
+  throw new EffectRuntimeRequestError(message, CHAT_ERROR_CODES.fileExists);
 }
 
 export function isRecord(value: unknown): value is JsonObject {
@@ -1309,9 +1324,10 @@ export async function appendMessageUnderLock(
     origin?: string | null;
     messageId?: string | null;
     goalDraft?: JsonObject | null;
+    returnDispatchProvider?: string | null;
   },
   numbers?: SourceNumbers,
-): Promise<JsonObject> {
+): Promise<{ row: JsonObject; numbers: SourceNumbers; replayed: boolean }> {
   const mPath = messagesPath(paths, sessionId);
   const payload: JsonObject = {
     schema_version: CHAT_MESSAGE_SCHEMA_VERSION,
@@ -1323,19 +1339,22 @@ export async function appendMessageUnderLock(
     ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     ...(input.uploads && input.uploads.length > 0 ? { uploads: input.uploads } : {}),
     ...(input.goalDraft && input.role === "agent" ? { goal_draft: input.goalDraft } : {}),
+    ...(input.returnDispatchProvider && input.origin === "manager_followup" && input.role === "agent"
+      ? { return_dispatch_provider: opaqueId(input.returnDispatchProvider, "return_dispatch_provider") }
+      : {}),
     created_at: utcNowIso(),
   };
   if (input.messageId) {
-    const { rows } = await readJsonlParsed(mPath, { strict: false, raiseOnError: false, paths });
-    for (const existing of rows) {
+    const parsed = await readJsonlParsed(mPath, { strict: false, raiseOnError: false, paths });
+    for (const existing of parsed.rows) {
       if (existing.message_id === payload.message_id) {
-        requireMatchingMessageReplay(existing, payload);
-        return existing;
+        requireMatchingMessageReplay(existing, payload, parsed.numbers, numbers);
+        return { row: existing, numbers: parsed.numbers, replayed: true };
       }
     }
   }
   await appendJsonlRows(mPath, [payload], numbers, paths);
-  return payload;
+  return { row: payload, numbers: numbers ?? new WeakMap(), replayed: false };
 }
 
 export function loadSessionFromPath(path: string, paths: ChatStorePaths): Promise<JsonObject | null> {

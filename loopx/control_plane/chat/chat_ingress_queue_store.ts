@@ -242,7 +242,7 @@ async function readFirstEventLineIsQueued(targetEventPath: string): Promise<bool
   }
 }
 
-async function recoverQueuedTurnInputUnlocked(
+export async function recoverQueuedTurnInputUnlocked(
   paths: ChatStorePaths,
   sessionId: string,
   turn: JsonObject,
@@ -971,10 +971,11 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
   );
 }
 
-export async function settleExpiredQueuedTurns(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
-  const sessionId = requireNonEmptyString(params.session_id, "session_id");
-  const nowMs = parseInstantMs(params.now) ?? Date.now();
+export async function settleExpiredQueuedTurnsUnlocked(
+  paths: ChatStorePaths,
+  sessionId: string,
+  nowMs: number,
+): Promise<{ turns: JsonObject[]; numbers: SourceNumbers; droppedKeys: [string, string][] }> {
   const { rows: candidates } = await queuedTurnsUnlocked(paths, sessionId);
   const liveTurns: JsonObject[] = [];
   const liveNumbers: SourceNumbers = new WeakMap();
@@ -1014,6 +1015,15 @@ export async function settleExpiredQueuedTurns(params: JsonObject): Promise<Json
       droppedKeys.push([sessionId, turnId]);
     });
   }
+  return { turns: liveTurns, numbers: liveNumbers, droppedKeys };
+}
+
+export async function settleExpiredQueuedTurns(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(String(params.runtime_root));
+  const sessionId = String(params.session_id);
+  const nowMs = parseInstantMs(params.now) ?? Date.now();
+  const { turns: liveTurns, numbers: liveNumbers, droppedKeys } =
+    await settleExpiredQueuedTurnsUnlocked(paths, sessionId, nowMs);
   const out: JsonObject = { turns: liveTurns };
   return {
     ...out,
@@ -1022,19 +1032,20 @@ export async function settleExpiredQueuedTurns(params: JsonObject): Promise<Json
   };
 }
 
-export async function failUnrecoverableQueuedTurn(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
-  const sessionId = requireNonEmptyString(params.session_id, "session_id");
-  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
-  const errorCode = String(params.error_code ?? "");
-  const errorText = String(params.error ?? "");
+export async function failUnrecoverableQueuedTurnUnlocked(
+  paths: ChatStorePaths,
+  sessionId: string,
+  turnId: string,
+  errorCode: string,
+  errorText: string,
+): Promise<{ turn: JsonObject | null; numbers: SourceNumbers }> {
   const tPath = turnPath(paths, sessionId, turnId);
   const ePath = eventPath(paths, sessionId, turnId);
   return await withChatLocks(paths, [tPath, ePath], async () => {
     const parsed = await loadTurnFromPath(tPath, paths);
     const current = parsed?.value;
     if (!current || current.status !== "queued") {
-      return { turn: null };
+      return { turn: null, numbers: new WeakMap() };
     }
     const completed = utcNowIso();
     current.status = "failed";
@@ -1048,13 +1059,32 @@ export async function failUnrecoverableQueuedTurn(params: JsonObject): Promise<J
       paths,
     });
     await ensureTurnFailedEventUnlocked(paths, ePath, errorCode, errorText);
-    const out: JsonObject = { turn: current };
-    return {
-      ...out,
-      dropped_event_key: [sessionId, turnId],
-      source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
-    };
+    return { turn: current, numbers: parsed.numbers };
   });
+}
+
+export async function failUnrecoverableQueuedTurn(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(String(params.runtime_root));
+  const sessionId = String(params.session_id);
+  const turnId = String(params.turn_id);
+  const errorCode = String(params.error_code ?? "");
+  const errorText = String(params.error ?? "");
+  const { turn: current, numbers } = await failUnrecoverableQueuedTurnUnlocked(
+    paths,
+    sessionId,
+    turnId,
+    errorCode,
+    errorText,
+  );
+  if (!current) {
+    return { turn: null };
+  }
+  const out: JsonObject = { turn: current };
+  return {
+    ...out,
+    dropped_event_key: [sessionId, turnId],
+    source_number_tokens: collectOutputNumberTokens(out, numbers),
+  };
 }
 
 export function attachmentRecoveryErrorCode(): string {
