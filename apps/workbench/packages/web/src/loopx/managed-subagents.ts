@@ -31,6 +31,21 @@ export interface ManagedSessionSubagentsResponse {
   bySession: Record<string, ObservedHostSubagent[]>;
   observedSessionIds: string[];
   sessionMeta: Record<string, { goalId: string | null; managedAgentId: string | null }>;
+  complete?: boolean;
+}
+
+export type ManagedSubagentsStatus = 'idle' | 'ok' | 'incomplete' | 'error';
+
+export const MAX_MANAGED_SUBAGENT_RETRIES = 4;
+export const MANAGED_SUBAGENT_RETRY_BASE_MS = 3_000;
+export const MANAGED_SUBAGENT_RETRY_MAX_MS = 30_000;
+
+export function managedSubagentRetryDelayMs(failures: number): number {
+  if (failures <= 0) return MANAGED_SUBAGENT_RETRY_BASE_MS;
+  return Math.min(
+    MANAGED_SUBAGENT_RETRY_MAX_MS,
+    MANAGED_SUBAGENT_RETRY_BASE_MS * (2 ** Math.min(failures - 1, 4)),
+  );
 }
 
 const ASYNC_MANAGED_IDS = new Set(['agy', 'agy-cli', 'antigravity', 'codex', 'codex-cli']);
@@ -326,4 +341,39 @@ export function buildManagedSubagentEntries(
     out.set(goalId, list);
   }
   return out;
+}
+
+/** Dedupe key preferring conversationId, then callId/agentId, then entry id. */
+export function hostSubagentDedupeKey(
+  row: Pick<DispatchedAgentEntry, 'conversationId' | 'agentId' | 'id'> & { callId?: string | null },
+): string {
+  const conv = row.conversationId?.trim();
+  if (conv) return `conv:${conv}`;
+  const call = (row.callId ?? row.agentId)?.trim();
+  if (call) return `call:${call}`;
+  return `id:${row.id}`;
+}
+
+/** Merge thread-observed and managed-session subagents without duplicating rows lacking conversationId. */
+export function mergeHostSubagentsByGoal(
+  threadSubagentsByGoal: ReadonlyMap<string, readonly DispatchedAgentEntry[]>,
+  managedSubagentsByGoal: ReadonlyMap<string, readonly DispatchedAgentEntry[]>,
+): Map<string, DispatchedAgentEntry[]> {
+  const merged = new Map<string, DispatchedAgentEntry[]>();
+  for (const [goalId, rows] of threadSubagentsByGoal) {
+    merged.set(goalId, [...rows]);
+  }
+  for (const [goalId, managedRows] of managedSubagentsByGoal) {
+    const existing = merged.get(goalId) ?? [];
+    const seen = new Set(existing.map(hostSubagentDedupeKey));
+    const next = [...existing];
+    for (const row of managedRows) {
+      const key = hostSubagentDedupeKey(row);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      next.push(row);
+    }
+    merged.set(goalId, next);
+  }
+  return merged;
 }

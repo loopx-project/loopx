@@ -2,11 +2,11 @@ import { HttpError } from '../../errors.js';
 import type { ObservedHostSubagent } from '../../subagent-tool.js';
 import type { AgentAdapter, SubagentObservation } from '../types.js';
 import type { LoopxBinding } from './binding.js';
-import { coreJson } from './core.js';
+import { coreJson, CoreError } from './core.js';
 
 export const MANAGED_SUBAGENT_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/;
 export const MAX_MANAGED_SUBAGENT_SESSIONS = 64;
-const DEFAULT_CACHE_TTL_MS = 5_000;
+const DEFAULT_CACHE_TTL_MS = 15_000;
 const OBSERVATION_TIMEOUT_MS = 500;
 const STALE_READ_TTL_MS = 15_000;
 const MAX_INFLIGHT_READS = 128;
@@ -29,6 +29,7 @@ export interface ManagedSessionSubagentsResponse {
   bySession: Record<string, ObservedHostSubagent[]>;
   observedSessionIds: string[];
   sessionMeta: Record<string, ManagedSessionSubagentsMeta>;
+  complete?: boolean;
 }
 
 export interface ManagedSubagentHistoryResponse {
@@ -234,7 +235,7 @@ export class ManagedSessionSubagents {
   }
 
   async list(rawSessionIds?: readonly string[]): Promise<ManagedSessionSubagentsResponse> {
-    const empty: ManagedSessionSubagentsResponse = { bySession: {}, observedSessionIds: [], sessionMeta: {} };
+    const empty: ManagedSessionSubagentsResponse = { bySession: {}, observedSessionIds: [], sessionMeta: {}, complete: true };
     let requestedIds: string[] | undefined;
     if (rawSessionIds !== undefined) {
       const seen = new Set<string>();
@@ -256,9 +257,11 @@ export class ManagedSessionSubagents {
     let fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean };
     try {
       fetched = await this.fetchMetadata(false);
-    } catch {
-      if (this.cache) fetched = { sessions: this.cache.sessions, complete: true };
-      else return empty;
+    } catch (err) {
+      // Never mask upstream failures with an expired cache marked complete or a 200 empty payload.
+      const status = err instanceof CoreError && err.status === 503 ? 503 : 502;
+      const message = err instanceof Error && err.message ? err.message : 'LoopX Core unavailable';
+      throw new HttpError(status, message, { code: 'loopx_core_unavailable' });
     }
     const sessions = fetched.sessions;
     if (!fetched.complete && (requestedIds === undefined || requestedIds.some(id => !sessions.has(id)))) {
@@ -276,6 +279,7 @@ export class ManagedSessionSubagents {
 
     const sessionMeta: Record<string, ManagedSessionSubagentsMeta> = {};
     const reads: Array<{ meta: ManagedUpstreamSessionMeta; read: ObservationRead }> = [];
+    let observationComplete = true;
     for (const meta of selected) {
       sessionMeta[meta.coreSessionId] = { goalId: meta.goalId, managedAgentId: meta.managedAgentId };
       if (!isValidManagedSubagentId(meta.upstreamSessionId)) continue;
@@ -285,6 +289,7 @@ export class ManagedSessionSubagents {
       const cwd = this.resolveWorkspaceCwd(meta);
       const read = this.observeOne(meta, adapter, cwd);
       if (read) reads.push({ meta, read });
+      else observationComplete = false;
     }
 
     const pending = reads.filter(item => item.read.result === undefined);
@@ -307,17 +312,30 @@ export class ManagedSessionSubagents {
     const bySession: Record<string, ObservedHostSubagent[]> = {};
     const observedSessionIds: string[] = [];
     for (const { meta, read } of reads) {
-      if (read.result === undefined) continue;
+      if (read.result === undefined) {
+        observationComplete = false;
+        continue;
+      }
       if (this.reads.get(read.key) === read) this.reads.delete(read.key);
-      if (!read.result) continue;
+      if (!read.result) {
+        observationComplete = false;
+        continue;
+      }
       if (read.result.complete || read.result.rows.length > 0) {
         bySession[meta.coreSessionId] = read.result.rows;
       }
       if (read.result.complete) {
         observedSessionIds.push(meta.coreSessionId);
+      } else {
+        observationComplete = false;
       }
     }
-    return { bySession, observedSessionIds, sessionMeta };
+    return {
+      bySession,
+      observedSessionIds,
+      sessionMeta,
+      complete: fetched.complete && observationComplete,
+    };
   }
 
   async history(coreSessionId: string, conversationId: string): Promise<ManagedSubagentHistoryResponse> {

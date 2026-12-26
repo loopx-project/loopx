@@ -171,7 +171,7 @@ import { GoalDispatchOverview } from './components/GoalDispatchedAgentsStrip';
 import { GoalTaskConversation } from './components/GoalTaskConversation';
 import { extractHostSubagentsFromEvents, isAsyncSubagentHost, isDispatchEvent, type DispatchedAgentEntry } from './loopx/goal-dispatch-activity';
 import { useGoalSubagents, useManagedSessionSubagents } from './loopx/use-goal-subagents';
-import { buildManagedSubagentEntries } from './loopx/managed-subagents';
+import { buildManagedSubagentEntries, mergeHostSubagentsByGoal } from './loopx/managed-subagents';
 import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
@@ -1574,29 +1574,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
     return [...seen.values()];
   }, [originals, managedSessions]);
-  const observedManagedSubagents = useManagedSessionSubagents(api, allManagedSidebarSessions);
+  const managedSubagents = useManagedSessionSubagents(api, allManagedSidebarSessions);
   const managedSubagentsByGoal = useMemo(
-    () => buildManagedSubagentEntries(observedManagedSubagents, allManagedSidebarSessions),
-    [observedManagedSubagents, allManagedSidebarSessions],
+    () => buildManagedSubagentEntries(managedSubagents.data, allManagedSidebarSessions),
+    [managedSubagents.data, allManagedSidebarSessions],
   );
-  const hostSubagentsByGoal = useMemo(() => {
-    const merged = new Map<string, DispatchedAgentEntry[]>();
-    for (const [goalId, rows] of threadSubagentsByGoal) {
-      merged.set(goalId, [...rows]);
-    }
-    for (const [goalId, managedRows] of managedSubagentsByGoal) {
-      const existing = merged.get(goalId) ?? [];
-      const seenConv = new Set(existing.map(row => row.conversationId).filter(Boolean));
-      const next = [...existing];
-      for (const row of managedRows) {
-        if (row.conversationId && seenConv.has(row.conversationId)) continue;
-        if (row.conversationId) seenConv.add(row.conversationId);
-        next.push(row);
-      }
-      merged.set(goalId, next);
-    }
-    return merged;
-  }, [threadSubagentsByGoal, managedSubagentsByGoal]);
+  const hostSubagentsByGoal = useMemo(
+    () => mergeHostSubagentsByGoal(threadSubagentsByGoal, managedSubagentsByGoal),
+    [threadSubagentsByGoal, managedSubagentsByGoal],
+  );
   const openingOriginal = ownerView && !merging && !readerGoal && readerGoalId && goalRequest?.section === 'conversations'
     ? originals?.get(readerGoalId)?.find(row => row.sessionId === goalRequest.original?.sessionId
       && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)
@@ -4672,6 +4658,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           coreDirectory={goalReaderAvailable && !merging ? {
             delegationsByGoal, hostSubagentsByGoal,
             selectedSubagentId: subagentPeek?.entryId ?? null,
+            managedSubagentsNotice: managedSubagents.status === 'error' || managedSubagents.status === 'incomplete'
+              ? { status: managedSubagents.status, exhausted: managedSubagents.exhausted, onRetry: managedSubagents.retry }
+              : null,
             openSteward: readOnlySession ? undefined : id => openGoalDetailReader(id, 'steward'),
             openSubagent: openSubagentPeek,
             active: onGoals || Boolean(readerGoalId),
