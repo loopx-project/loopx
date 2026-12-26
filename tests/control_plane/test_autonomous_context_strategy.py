@@ -1680,7 +1680,9 @@ def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
         strategy_config={
             "mode": "auto",
             "enabled": True,
-            "exploratory_history_text": ("trace_step: plateau exploration log. " * 140),
+            # No synthetic exploratory_history_text: Core must use streamed last_context_input_tokens
+            # (244,476) as the conservative baseline lower bound to clear cold_prefill_amortization_tokens.
+            "cold_prefill_amortization_tokens": 1024,
         },
     )
     st = receipt["source_telemetry"]
@@ -1690,6 +1692,7 @@ def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
     assert st["last_context_input_tokens"] == 244_476
     assert st["last_context_cached_input_tokens"] == 240_128
     assert st["native_compaction_count"] == 1
+    assert receipt["core_adoption"]["metrics"]["baseline_history_tokens"] == 244_476, receipt
     assert receipt["core_adoption"]["adopted_operator"] == "EpochReset", receipt
 
     # Next turn's context_strategy_contract exposes the observed public-safe context telemetry
@@ -1713,3 +1716,51 @@ def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
     assert contract["observed_context_telemetry"]["rollout_oversized"] is True
     assert contract["handoff_receipt"] is not None
     assert contract["handoff_receipt"]["adopted_operator"] == "EpochReset"
+    instruction = produced["instructions"][0]
+    assert "observed_context_telemetry" in instruction
+    assert "native_compaction_count >= 2" in instruction
+    assert "KeepRaw" in instruction
+
+    # Negative bound: oversized rollout with only cumulative provider_input_tokens (no positive
+    # last_context_input_tokens) must NOT inflate baseline_history_tokens from cumulative totals.
+    zero_live_sid = "sess-long-zero-live"
+    _store_codex_cli_session(
+        runtime_root,
+        lineage={"goal_id": goal_id, "agent_id": "agent-zero-live", "todo_id": "todo_1"},
+        session_id=zero_live_sid,
+        session_scope="agent",
+        session_profile_digest="prof-1",
+        goal_ref={"goal_id": goal_id},
+    )
+    zero_live_path = sessions_dir / f"rollout-2026-12-26-{zero_live_sid}.jsonl"
+    zero_live_path.write_text(
+        "\n".join([
+            json.dumps({"type": "session_meta", "payload": {"id": zero_live_sid}}),
+            padding_line,
+            json.dumps({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {"input_tokens": 99_000_000, "cached_input_tokens": 90_000_000},
+                        "last_token_usage": {"input_tokens": 0, "cached_input_tokens": 0},
+                    },
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    zero_receipt = evaluate_and_commit_turn_context_strategy(
+        plan={**plan, "transaction": {"turn_key": "sha256:" + "c" * 64}},
+        result={**result, "turn_key": "sha256:" + "c" * 64},
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id="agent-zero-live",
+        project=workspace,
+        strategy_config={"mode": "auto", "enabled": True, "cold_prefill_amortization_tokens": 1024},
+    )
+    assert zero_receipt["source_telemetry"]["rollout_oversized"] is True
+    assert zero_receipt["source_telemetry"]["last_context_input_tokens"] is None
+    assert zero_receipt["core_adoption"]["metrics"]["baseline_history_tokens"] == zero_receipt["source_telemetry"]["ledger_tokens"]
+    assert zero_receipt["core_adoption"]["adopted_operator"] == "KeepRaw"

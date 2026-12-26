@@ -713,7 +713,11 @@ def _context_strategy_instruction() -> str:
         "Autonomous context-strategy selection is enabled on this continuation/settlement Turn "
         "(zero extra model calls). Leave context_strategy_proposal_json empty (\"\") to keep the "
         "current live prefix (KeepRaw, preserving KV-cache reuse) when active hypotheses, unverified "
-        "failures, or raw counterexample traces are still needed next. Otherwise emit compact JSON "
+        "failures, or raw counterexample traces are still needed next. Check "
+        "context_strategy_contract.observed_context_telemetry: when native_compaction_count >= 2 "
+        "or rollout_oversized is true and the current exploration phase has stalled or settled, "
+        "consider proposing EpochReset with boundary_kind=replan_checkpoint or exploration_exhausted "
+        "carrying distilled failure_facts and open_obligations. Otherwise emit compact JSON "
         '{"schema_version":"turn_context_strategy_proposal_v0",'
         '"proposed_operator":"KeepRaw|FoldToReceipt|EpochReset",'
         '"boundary_kind":"active_hypothesis|todo_settled|replan_checkpoint|exploration_exhausted",'
@@ -906,14 +910,25 @@ def _append_epoch_ledger_and_measure_baseline(
         # The ledger remains a bound source when the optional native one fails.
         rollout_meta = None
     baseline_tokens = ledger_tokens
-    if rollout_meta is not None and isinstance(rollout_meta.get("rollout_tokens"), int):
-        # Prefer the larger verified native rollout token count when Codex CLI rollout is present.
-        if baseline_tokens is None or int(rollout_meta["rollout_tokens"]) > baseline_tokens:
-            baseline_tokens = int(rollout_meta["rollout_tokens"])
-            source_ref = {
-                "path": str(rollout_meta["rollout_path"]),
-                "sha256": str(rollout_meta["rollout_sha256"]),
-            }
+    if rollout_meta is not None:
+        rollout_tokens = rollout_meta.get("rollout_tokens")
+        if isinstance(rollout_tokens, int) and not isinstance(rollout_tokens, bool) and rollout_tokens > 0:
+            # Prefer the larger verified native rollout token count when Codex CLI rollout is present.
+            if baseline_tokens is None or rollout_tokens > baseline_tokens:
+                baseline_tokens = rollout_tokens
+                source_ref = {
+                    "path": str(rollout_meta["rollout_path"]),
+                    "sha256": str(rollout_meta["rollout_sha256"]),
+                }
+        elif rollout_meta.get("rollout_oversized") is True:
+            # When full-file tokenization is skipped on oversized rollouts, use the
+            # provider-reported active context window (last_context_input_tokens, never
+            # cumulative provider_input_tokens) as a conservative lower bound while
+            # keeping source_ref bound to the digest-verified epoch ledger.
+            live_ctx = rollout_meta.get("last_context_input_tokens")
+            if isinstance(live_ctx, int) and not isinstance(live_ctx, bool) and live_ctx > 0:
+                if baseline_tokens is None or live_ctx > baseline_tokens:
+                    baseline_tokens = live_ctx
 
     parent_prefix_tokens = int(strategy_config.get("parent_prefix_tokens") or 0)
     if parent_prefix_tokens == 0:
