@@ -494,6 +494,7 @@ export function createEffectRuntimeHandlers(
     ["runtime.checkpoint_artifacts", lazyHandler(() => import("./runtime/checkpoint_artifacts.ts"), ({checkpointArtifacts}) => checkpointArtifacts)],
     ["runtime.reward_rendering.project", lazyHandler(() => import("./runtime/reward_rendering_policy.ts"), ({evaluateRewardRenderingPolicy}) => evaluateRewardRenderingPolicy)],
     ["runtime.run_context_retention.project", lazyHandler(() => import("./runtime/run_context_retention_policy.ts"), ({evaluateRunContextRetentionPolicy}) => evaluateRunContextRetentionPolicy)],
+    ["runtime.shared_material_projection.project", lazyHandler(() => import("./runtime/shared_runtime_material_projection_policy.ts"), ({evaluateSharedRuntimeMaterialProjectionPolicy}) => evaluateSharedRuntimeMaterialProjectionPolicy)],
     ["state.recovery.archive.verify", lazyHandler(() => import("./state_recovery.ts"), ({verifyStateRecoveryArchive}) => verifyStateRecoveryArchive)],
     ["state.recovery.manifest.verify", lazyHandler(() => import("./state_recovery.ts"), ({verifyStateRecoveryManifest}) => verifyStateRecoveryManifest)],
     ["state.recovery.audit.readback", lazyHandler(() => import("./state_recovery.ts"), ({verifySavedStateRecoveryAudit}) => verifySavedStateRecoveryAudit)],

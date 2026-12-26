@@ -1,21 +1,27 @@
+"""Python IO facade for TypeScript-owned shared-runtime material projections.
+
+Route resolution, registry synchronization, and atomic projection file writes
+stay owned here; allowlisted compaction (composing `run_compaction_policy.ts`
+in-process), deterministic SHA-256 marker generation, and Markdown rendering
+are delegated to the single TypeScript owner
+(`runtime/shared_runtime_material_projection_policy.ts`) under
+`runtime.shared_material_projection.project`.
+"""
+
 from __future__ import annotations
 
-import hashlib
-import json
+from collections.abc import Mapping
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ...global_registry import sync_project_registry_to_global
-from .run_compaction import (
-    compact_operator_gate,
-    compact_operator_gate_resume_contract,
-)
+from ..effect_runtime import effect_runtime_projection_result
 from .runtime_projection_route import (
     compact_runtime_projection_route,
     resolve_runtime_projection_route,
 )
 from .runtime_projection_writer import write_compact_runtime_projection
-
 
 SHARED_RUNTIME_MATERIAL_PROJECTION_SCHEMA_VERSION = (
     "shared_runtime_material_projection_v0"
@@ -26,6 +32,45 @@ MATERIAL_PROJECTION_KINDS = {
     "operator_gate_decision",
     "read_only_project_map",
 }
+
+SHARED_MATERIAL_PROJECTION_METHOD = "runtime.shared_material_projection.project"
+SHARED_MATERIAL_PROJECTION_REQUEST_SCHEMA = (
+    "shared_runtime_material_projection_policy_request_v0"
+)
+SHARED_MATERIAL_PROJECTION_RESULT_SCHEMA = (
+    "shared_runtime_material_projection_policy_result_v0"
+)
+
+
+def _wire_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return _wire_value(value.value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(key): _wire_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_wire_value(item) for item in value]
+    return value
+
+
+def _call_policy(operation: str, payload: dict[str, Any]) -> Any:
+    response = effect_runtime_projection_result(
+        SHARED_MATERIAL_PROJECTION_METHOD,
+        {
+            "schema_version": SHARED_MATERIAL_PROJECTION_REQUEST_SCHEMA,
+            "operation": operation,
+            **payload,
+        },
+    )
+    if (
+        not isinstance(response, Mapping)
+        or response.get("schema_version") != SHARED_MATERIAL_PROJECTION_RESULT_SCHEMA
+    ):
+        raise RuntimeError(
+            "TypeScript runtime.shared_material_projection.project returned an invalid response"
+        )
+    return response.get("result")
 
 
 def prepare_material_projection_route(
@@ -51,41 +96,15 @@ def prepare_material_projection_route(
 def _compact_dreaming_decision(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
-    compact = {
-        field: value[field]
-        for field in (
-            "schema_version",
-            "proposal_id",
-            "decision",
-            "reason_summary",
-            "promoted_to_delivery",
-            "promoted_todo_id",
-            "created_todo_id",
-            "todo_added",
-            "delivery_spend_allowed",
-            "quota_spent",
-        )
-        if field in value
-    }
-    return compact or None
+    result = _call_policy("compact_dreaming_decision", {"value": _wire_value(value)})
+    return cast(dict[str, Any], result) if isinstance(result, dict) else None
 
 
 def _compact_source_dreaming_proposal(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
-    compact = {
-        field: value[field]
-        for field in (
-            "generated_at",
-            "classification",
-            "proposal_id",
-            "proposal_type",
-            "evidence_window",
-            "summary",
-        )
-        if field in value
-    }
-    return compact or None
+    result = _call_policy("compact_source_dreaming_proposal", {"value": _wire_value(value)})
+    return cast(dict[str, Any], result) if isinstance(result, dict) else None
 
 
 def build_shared_runtime_material_projection(
@@ -100,82 +119,23 @@ def build_shared_runtime_material_projection(
             "projection_kind must be one of: "
             + ", ".join(sorted(MATERIAL_PROJECTION_KINDS))
         )
-
-    route = (
-        source_row.get("runtime_projection_route")
-        if isinstance(source_row.get("runtime_projection_route"), dict)
-        else {}
+    result = _call_policy(
+        "build_material_projection",
+        {
+            "source_row": _wire_value(source_row),
+            "projection_kind": projection_kind,
+        },
     )
-    marker: dict[str, Any] = {
-        "schema_version": SHARED_RUNTIME_MATERIAL_PROJECTION_SCHEMA_VERSION,
-        "projection_kind": projection_kind,
-        "source_generated_at": source_row.get("generated_at"),
-        "raw_artifacts_copied": False,
-        "recommended_action_copied": False,
-    }
-    if route.get("route_id"):
-        marker["runtime_projection_route_id"] = route["route_id"]
-
-    projection: dict[str, Any] = {
-        field: source_row[field]
-        for field in (
-            "generated_at",
-            "goal_id",
-            "classification",
-            "health_check",
-            "delivery_batch_scale",
-            "delivery_outcome",
-        )
-        if field in source_row
-    }
-    if projection_kind == "operator_gate_decision":
-        operator_gate = compact_operator_gate(source_row.get("operator_gate"))
-        if operator_gate:
-            projection["operator_gate"] = operator_gate
-        resume_contract = compact_operator_gate_resume_contract(
-            source_row.get("operator_gate_resume_contract")
-        )
-        if resume_contract:
-            resume_contract.pop("resulting_action", None)
-            projection["operator_gate_resume_contract"] = resume_contract
-    elif projection_kind == "read_only_project_map":
-        project_map = source_row.get("project_map")
-        if isinstance(project_map, dict):
-            projection["project_map"] = dict(project_map)
-    else:
-        dreaming_decision = _compact_dreaming_decision(
-            source_row.get("dreaming_decision")
-        )
-        if dreaming_decision:
-            projection["dreaming_decision"] = dreaming_decision
-        source_proposal = _compact_source_dreaming_proposal(
-            source_row.get("source_dreaming_proposal")
-        )
-        if source_proposal:
-            projection["source_dreaming_proposal"] = source_proposal
-
-    projection[SHARED_RUNTIME_MATERIAL_PROJECTION_MARKER] = marker
-    marker["source_projection_sha256_16"] = hashlib.sha256(
-        json.dumps(projection, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:16]
-    index_record = dict(projection)
-    return projection, index_record
+    return (
+        cast(dict[str, Any], result["record"]),
+        cast(dict[str, Any], result["index_record"]),
+    )
 
 
 def _render_projection_markdown(record: dict[str, Any]) -> str:
-    marker = record.get(SHARED_RUNTIME_MATERIAL_PROJECTION_MARKER) or {}
-    return "\n".join(
-        [
-            "# LoopX Shared Runtime Material Projection",
-            "",
-            f"- goal_id: `{record.get('goal_id')}`",
-            f"- classification: `{record.get('classification')}`",
-            f"- generated_at: `{record.get('generated_at')}`",
-            f"- projection_kind: `{marker.get('projection_kind')}`",
-            f"- raw_artifacts_copied: `{marker.get('raw_artifacts_copied')}`",
-            f"- recommended_action_copied: `{marker.get('recommended_action_copied')}`",
-            f"- runtime_projection_route_id: `{marker.get('runtime_projection_route_id')}`",
-        ]
+    return cast(
+        str,
+        _call_policy("render_projection_markdown", {"record": _wire_value(record)}),
     )
 
 
