@@ -602,6 +602,7 @@ def test_attached_completion_replays_closeout_after_restart(
         session_id,
         turn_id,
         response=store.load_turn(session_id, turn_id)["response"],  # type: ignore[index]
+        terminal_metadata={"delivery_mode": "attached_host", "completion_id": "attached-recovery-completion"},
     )
 
     assert store.load_turn(session_id, turn_id)["status"] == "completing"  # type: ignore[index]
