@@ -5,27 +5,26 @@
  * `applyLifecycle` 100% backward compatibility.
  */
 
+import {
+  CORE_ACTION_KINDS,
+  isCoreActionKind,
+  parseCoreActionCommonFields,
+  parseCoreActionGate,
+  sanitizeCoreActionParams,
+  type CoreActionGate,
+  type CoreActionKind,
+  type CoreActionRiskLevel,
+} from '../../../daemon/src/adapters/loopx/core-actions';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 
-export const CORE_ACTION_KINDS = [
-  'goal.acceptance.check',
-  'goal.create',
-  'goal.update',
-  'goal.lifecycle',
-  'todo.create',
-  'todo.update',
-  'agent.bind',
-  'heartbeat.bind',
-  'monitor.create',
-  'monitor.update',
-  'gate.resolve',
-  'run.correct',
-  'operation.execute',
-  'pr.merge',
-  'team.plan',
-] as const;
-
-export type CoreActionKind = (typeof CORE_ACTION_KINDS)[number];
+export {
+  CORE_ACTION_KINDS,
+  isCoreActionKind,
+  sanitizeCoreActionParams as sanitizeProposalParameters,
+  type CoreActionGate,
+  type CoreActionKind,
+  type CoreActionRiskLevel,
+};
 
 export const CORE_ACTION_STATUSES = [
   'preview_ready',
@@ -40,14 +39,7 @@ export const CORE_ACTION_STATUSES = [
 ] as const;
 
 export type CoreActionStatus = (typeof CORE_ACTION_STATUSES)[number] | (string & {});
-export type CoreActionRiskLevel = 'high' | 'medium' | 'low';
 export type LifecycleOperation = 'stop' | 'resume' | 'delete';
-
-export interface CoreActionGate {
-  kind: string;
-  summary: string;
-  nextAction: string | null;
-}
 
 export interface CoreActionStaleDetail {
   expectedStateFingerprint: string | null;
@@ -118,11 +110,6 @@ export interface CoreActionListFilter {
   status?: string;
   signal?: AbortSignal;
 }
-
-const CORE_ACTION_KIND_SET = new Set<string>(CORE_ACTION_KINDS);
-
-const SENSITIVE_KEY_RE =
-  /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
 
 export type CoreActionCardAction = 'apply' | 'reject' | 'defer' | 'cancel' | 'regenerate' | 'dismiss';
 
@@ -196,34 +183,6 @@ export function deriveCoreActionActions(
   return [];
 }
 
-export function isCoreActionKind(value: unknown): value is CoreActionKind {
-  return typeof value === 'string' && CORE_ACTION_KIND_SET.has(value);
-}
-
-/** Strip sensitive keys and clip oversized strings before rendering proposal parameters. */
-export function sanitizeProposalParameters(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const normalized = key.replace(/[^a-z0-9]+/gi, '_').toLowerCase();
-    if (!key || SENSITIVE_KEY_RE.test(normalized)) continue;
-    if (typeof value === 'string') {
-      out[key] = value.length > 240 ? `${value.slice(0, 239)}…` : value;
-    } else if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
-      out[key] = value;
-    } else if (Array.isArray(value)) {
-      out[key] = value.slice(0, 10).map((item) => {
-        if (typeof item === 'string') return item.length > 160 ? `${item.slice(0, 159)}…` : item;
-        if (typeof item === 'number' || typeof item === 'boolean' || item === null) return item;
-        return sanitizeProposalParameters(item);
-      });
-    } else if (typeof value === 'object') {
-      out[key] = sanitizeProposalParameters(value);
-    }
-  }
-  return out;
-}
-
 export class ActionError extends Error {
   readonly isStale: boolean;
   readonly isGated: boolean;
@@ -262,18 +221,6 @@ export class ActionError extends Error {
   }
 }
 
-function parseGate(raw: unknown): CoreActionGate | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const g = raw as Record<string, unknown>;
-  const summary = typeof g.summary === 'string' ? g.summary.trim() : '';
-  if (!summary) return null;
-  return {
-    kind: typeof g.kind === 'string' && g.kind.trim() ? g.kind.trim() : 'protected_action',
-    summary,
-    nextAction: typeof g.next_action === 'string' && g.next_action.trim() ? g.next_action.trim() : null,
-  };
-}
-
 function parseStaleDetail(raw: unknown): CoreActionStaleDetail | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const s = raw as Record<string, unknown>;
@@ -284,27 +231,6 @@ function parseStaleDetail(raw: unknown): CoreActionStaleDetail | null {
       typeof s.current_state_fingerprint === 'string' ? s.current_state_fingerprint : null,
     detectedAt: typeof s.detected_at === 'string' ? s.detected_at : null,
   };
-}
-
-function deriveRiskLevel(
-  actionKind: CoreActionKind,
-  permissionClassification: string | null,
-  parameters: Record<string, unknown>,
-  hasGate: boolean,
-): CoreActionRiskLevel {
-  if (
-    permissionClassification === 'protected' ||
-    actionKind === 'pr.merge' ||
-    actionKind === 'operation.execute' ||
-    (actionKind === 'goal.lifecycle' && parameters.operation === 'delete') ||
-    hasGate
-  ) {
-    return 'high';
-  }
-  if (permissionClassification === 'read_only' || actionKind === 'goal.acceptance.check') {
-    return 'low';
-  }
-  return 'medium';
 }
 
 export function parseCoreActionProposal(raw: unknown, rawTurn?: unknown): CoreActionProposal {
@@ -324,66 +250,11 @@ export function parseCoreActionProposal(raw: unknown, rawTurn?: unknown): CoreAc
   const status = typeof record.status === 'string' && record.status.trim() ? record.status.trim() : 'unknown';
   const context =
     record.context && typeof record.context === 'object' && !Array.isArray(record.context)
-      ? sanitizeProposalParameters(record.context)
+      ? sanitizeCoreActionParams(record.context)
       : {};
-  const parameters = sanitizeProposalParameters(record.normalized_parameters ?? record.parameters);
-  const goalId =
-    (typeof context.goal_id === 'string' && context.goal_id.trim()) ||
-    (typeof parameters.goal_id === 'string' && parameters.goal_id.trim()) ||
-    (typeof record.goal_id === 'string' && record.goal_id.trim()) ||
-    null;
-
-  const evidence = Array.isArray(record.validation_evidence)
-    ? record.validation_evidence.flatMap((item) => {
-        if (typeof item === 'string' && item.trim()) return [item.trim()];
-        if (item && typeof item === 'object' && typeof (item as { summary?: unknown }).summary === 'string') {
-          const text = (item as { summary: string }).summary.trim();
-          return text ? [text] : [];
-        }
-        return [];
-      })
-    : [];
-
-  const availableTransitions = Array.isArray(record.available_transitions)
-    ? record.available_transitions.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    : [];
-
-  const permissionClassification =
-    typeof record.permission_classification === 'string' && record.permission_classification.trim()
-      ? record.permission_classification.trim()
-      : null;
-
-  const gate = parseGate(record.gate);
+  const parameters = sanitizeCoreActionParams(record.normalized_parameters ?? record.parameters);
   const staleDetail = parseStaleDetail(record.stale);
-  const stale = status === 'stale' || (record.stale !== null && record.stale !== undefined && record.stale !== false);
-
-  const failureObj =
-    record.failure && typeof record.failure === 'object' && !Array.isArray(record.failure)
-      ? (record.failure as Record<string, unknown>)
-      : null;
-  const errorObj =
-    record.error && typeof record.error === 'object' && !Array.isArray(record.error)
-      ? (record.error as Record<string, unknown>)
-      : null;
-  const error =
-    (failureObj && typeof failureObj.message === 'string' && failureObj.message.trim()) ||
-    (errorObj && typeof errorObj.message === 'string' && errorObj.message.trim()) ||
-    (typeof record.error === 'string' && record.error.trim()) ||
-    null;
-
-  const rawRisk = typeof record.risk_level === 'string' ? record.risk_level.trim().toLowerCase() : '';
-  const riskLevel: CoreActionRiskLevel =
-    rawRisk === 'high' || rawRisk === 'medium' || rawRisk === 'low'
-      ? rawRisk
-      : deriveRiskLevel(rawKind, permissionClassification, parameters, gate !== null);
-
-  const requiresConfirmation =
-    typeof record.requires_confirmation === 'boolean'
-      ? record.requires_confirmation
-      : permissionClassification === 'protected' ||
-        permissionClassification === 'durable_write' ||
-        availableTransitions.includes('apply') ||
-        rawKind === 'operation.execute';
+  const common = parseCoreActionCommonFields(record, { actionKind: rawKind, status, context, parameters });
 
   const receipt = record.receipt && typeof record.receipt === 'object' && !Array.isArray(record.receipt)
     ? record.receipt as Record<string, unknown>
@@ -408,24 +279,21 @@ export function parseCoreActionProposal(raw: unknown, rawTurn?: unknown): CoreAc
     actionKind: rawKind,
     summary: typeof record.summary === 'string' ? record.summary : '',
     status,
-    goalId,
+    goalId: common.goalId,
     context,
     parameters,
-    evidence,
-    availableTransitions,
-    permissionClassification,
-    riskLevel,
-    requiresConfirmation,
-    stale,
+    evidence: common.evidence,
+    availableTransitions: common.availableTransitions,
+    permissionClassification: common.permissionClassification,
+    riskLevel: common.riskLevel,
+    requiresConfirmation: common.requiresConfirmation,
+    stale: common.stale,
     staleDetail,
-    gate,
-    error,
-    regeneratedFrom:
-      typeof record.regenerated_from === 'string' && record.regenerated_from.trim()
-        ? record.regenerated_from.trim()
-        : null,
-    createdAt: typeof record.created_at === 'string' ? record.created_at : null,
-    updatedAt: typeof record.updated_at === 'string' ? record.updated_at : null,
+    gate: common.gate,
+    error: common.error,
+    regeneratedFrom: common.regeneratedFrom,
+    createdAt: common.createdAt,
+    updatedAt: common.updatedAt,
     appliedAt: typeof record.applied_at === 'string' ? record.applied_at : null,
     rejectedAt: typeof record.rejected_at === 'string' ? record.rejected_at : null,
     deferredAt: typeof record.deferred_at === 'string' ? record.deferred_at : null,
@@ -480,7 +348,7 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
         parsedProposal = null;
       }
     }
-    const gate = parseGate(json.gate) ?? parsedProposal?.gate ?? null;
+    const gate = parseCoreActionGate(json.gate) ?? parsedProposal?.gate ?? null;
     const isStale =
       res.status === 409 &&
       (code === 'action_stale' ||

@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
 import { mergeQuestionCompanions } from './adapters/questions.js';
+import {
+  CORE_ACTION_KINDS,
+  isCoreActionKind,
+  parseCoreActionCommonFields,
+  sanitizeCoreActionParams,
+  type CoreActionKind,
+  type CoreActionRiskLevel,
+} from './adapters/loopx/core-actions.js';
 import { approvalReason, gateReason } from './adapters/loopx/inline-turns.js';
 import { coreJson } from './adapters/loopx/core.js';
 import type { LoopxService } from './adapters/loopx/service.js';
@@ -11,27 +19,13 @@ import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from
 import type { StewardReviewFinding, StewardSupervisionGrant, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
 
-export const CORE_ACTION_KINDS = [
-  'goal.acceptance.check',
-  'goal.create',
-  'goal.update',
-  'goal.lifecycle',
-  'todo.create',
-  'todo.update',
-  'agent.bind',
-  'heartbeat.bind',
-  'monitor.create',
-  'monitor.update',
-  'gate.resolve',
-  'run.correct',
-  'operation.execute',
-  'pr.merge',
-  'team.plan',
-] as const;
-export type CoreActionKind = (typeof CORE_ACTION_KINDS)[number];
-export type CoreActionRiskLevel = 'high' | 'medium' | 'low';
+export {
+  CORE_ACTION_KINDS,
+  sanitizeCoreActionParams,
+  type CoreActionKind,
+  type CoreActionRiskLevel,
+};
 
-const CORE_ACTION_KIND_SET = new Set<string>(CORE_ACTION_KINDS);
 const ACTIONABLE_CORE_PROPOSAL_STATUSES = new Set<string>([
   'preview_ready',
   'previewed',
@@ -41,57 +35,11 @@ const ACTIONABLE_CORE_PROPOSAL_STATUSES = new Set<string>([
   'stale',
   'failed',
 ]);
-const SENSITIVE_PARAM_KEY_RE =
-  /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
 const DEFAULT_CORE_ACTIONS_TIMEOUT_MS = 2000;
 export const STEWARD_REVIEW_RECENT_WINDOW_MS = 72 * 60 * 60_000;
 
 function reviewAgeBucket(since: string, nowMs: number): 'recent' | 'stale_backlog' {
   return nowMs - Date.parse(since) > STEWARD_REVIEW_RECENT_WINDOW_MS ? 'stale_backlog' : 'recent';
-}
-
-export function sanitizeCoreActionParams(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const norm = key.replace(/[^a-z0-9]+/gi, '_').toLowerCase();
-    if (!key || SENSITIVE_PARAM_KEY_RE.test(norm)) continue;
-    if (typeof value === 'string') {
-      out[key] = value.length > 240 ? `${value.slice(0, 239)}…` : value;
-    } else if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
-      out[key] = value;
-    } else if (Array.isArray(value)) {
-      out[key] = value.slice(0, 10).map((item) => {
-        if (typeof item === 'string') return item.length > 160 ? `${item.slice(0, 159)}…` : item;
-        if (typeof item === 'number' || typeof item === 'boolean' || item === null) return item;
-        return sanitizeCoreActionParams(item);
-      });
-    } else if (typeof value === 'object') {
-      out[key] = sanitizeCoreActionParams(value);
-    }
-  }
-  return out;
-}
-
-function deriveCoreActionRisk(
-  actionKind: CoreActionKind,
-  permissionClassification: string | null,
-  params: Record<string, unknown>,
-  hasGate: boolean,
-): CoreActionRiskLevel {
-  if (
-    permissionClassification === 'protected' ||
-    actionKind === 'pr.merge' ||
-    actionKind === 'operation.execute' ||
-    (actionKind === 'goal.lifecycle' && params.operation === 'delete') ||
-    hasGate
-  ) {
-    return 'high';
-  }
-  if (permissionClassification === 'read_only' || actionKind === 'goal.acceptance.check') {
-    return 'low';
-  }
-  return 'medium';
 }
 
 const AUTO_FILTERED_STALE_REASONS = new Set(['proposal_expired', 'target_todo_updated']);
@@ -104,7 +52,7 @@ function parseCoreActionCard(
   const r = raw as Record<string, unknown>;
   const proposalId = typeof r.proposal_id === 'string' ? r.proposal_id.trim() : '';
   const actionKind = typeof r.action_kind === 'string' ? r.action_kind.trim() : '';
-  if (!proposalId || !CORE_ACTION_KIND_SET.has(actionKind)) return null;
+  if (!proposalId || !isCoreActionKind(actionKind)) return null;
 
   const status = typeof r.status === 'string' ? r.status.trim() : '';
   if (!ACTIONABLE_CORE_PROPOSAL_STATUSES.has(status)) return null;
@@ -131,99 +79,37 @@ function parseCoreActionCard(
 
   const rawParams = r.normalized_parameters ?? r.parameters;
   const parameters = sanitizeCoreActionParams(rawParams);
-  const rawGoalId =
-    (typeof context.goal_id === 'string' && context.goal_id.trim()) ||
-    (typeof parameters.goal_id === 'string' && parameters.goal_id.trim()) ||
-    (typeof r.goal_id === 'string' && r.goal_id.trim()) ||
-    null;
   const contextKind =
     typeof context.kind === 'string' && context.kind.trim() ? context.kind.trim() : null;
   const sourceSessionId =
     (typeof context.session_id === 'string' && context.session_id.trim()) ||
     (typeof parameters.session_id === 'string' && parameters.session_id.trim()) ||
     null;
-
-  const evidence = Array.isArray(r.validation_evidence)
-    ? r.validation_evidence.flatMap((item) => {
-        if (typeof item === 'string' && item.trim()) return [item.trim()];
-        if (item && typeof item === 'object' && typeof (item as { summary?: unknown }).summary === 'string') {
-          const s = (item as { summary: string }).summary.trim();
-          return s ? [s] : [];
-        }
-        return [];
-      })
-    : [];
-
-  const availableTransitions = Array.isArray(r.available_transitions)
-    ? r.available_transitions.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    : [];
-
-  const permissionClassification =
-    typeof r.permission_classification === 'string' && r.permission_classification.trim()
-      ? r.permission_classification.trim()
-      : null;
-
-  const rawGate = r.gate && typeof r.gate === 'object' && !Array.isArray(r.gate)
-    ? (r.gate as Record<string, unknown>)
-    : null;
-  const gate =
-    rawGate && typeof rawGate.summary === 'string' && rawGate.summary.trim()
-      ? {
-          kind: typeof rawGate.kind === 'string' ? rawGate.kind : 'protected_action',
-          summary: rawGate.summary.trim(),
-          nextAction: typeof rawGate.next_action === 'string' && rawGate.next_action.trim() ? rawGate.next_action.trim() : null,
-        }
-      : null;
-
-  const rawFailure = r.failure && typeof r.failure === 'object' && !Array.isArray(r.failure)
-    ? (r.failure as Record<string, unknown>)
-    : null;
-  const rawError = r.error && typeof r.error === 'object' && !Array.isArray(r.error)
-    ? (r.error as Record<string, unknown>)
-    : null;
-  const error =
-    (rawFailure && typeof rawFailure.message === 'string' && rawFailure.message.trim()) ||
-    (rawError && typeof rawError.message === 'string' && rawError.message.trim()) ||
-    (typeof r.error === 'string' && r.error.trim()) ||
-    null;
-
-  const stale = status === 'stale' || (r.stale !== null && r.stale !== undefined && r.stale !== false);
-  const rawRisk = typeof r.risk_level === 'string' ? r.risk_level.trim().toLowerCase() : '';
-  const riskLevel: CoreActionRiskLevel =
-    rawRisk === 'high' || rawRisk === 'medium' || rawRisk === 'low'
-      ? rawRisk
-      : deriveCoreActionRisk(actionKind as CoreActionKind, permissionClassification, parameters, gate !== null);
-  const requiresConfirmation =
-    typeof r.requires_confirmation === 'boolean'
-      ? r.requires_confirmation
-      : permissionClassification === 'protected' ||
-        permissionClassification === 'durable_write' ||
-        availableTransitions.includes('apply') ||
-        actionKind === 'operation.execute';
+  const common = parseCoreActionCommonFields(r, { actionKind, status, context, parameters });
 
   return {
     id: `core_action:${proposalId}`,
     kind: 'core_action_proposal',
-    ...approvalReason(rawGate?.kind ?? r.reason, 'user_decision'),
+    ...approvalReason(common.gate?.kind ?? r.reason, 'user_decision'),
     proposalId,
-    actionKind: actionKind as CoreActionKind,
+    actionKind,
     summary: typeof r.summary === 'string' && r.summary.trim() ? r.summary.trim() : actionKind,
     status,
-    goalId: rawGoalId,
+    goalId: common.goalId,
     contextKind,
     sourceSessionId,
     parameters,
-    evidence,
-    availableTransitions,
-    permissionClassification,
-    riskLevel,
-    requiresConfirmation,
-    stale,
-    gate,
-    error,
-    regeneratedFrom: typeof r.regenerated_from === 'string' && r.regenerated_from.trim() ? r.regenerated_from.trim() : null,
-    createdAt: typeof r.created_at === 'string' ? r.created_at : null,
-    updatedAt: typeof r.updated_at === 'string' ? r.updated_at : null,
+    evidence: common.evidence,
+    availableTransitions: common.availableTransitions,
+    permissionClassification: common.permissionClassification,
+    riskLevel: common.riskLevel,
+    requiresConfirmation: common.requiresConfirmation,
+    stale: common.stale,
+    gate: common.gate,
+    error: common.error,
+    regeneratedFrom: common.regeneratedFrom,
+    createdAt: common.createdAt,
+    updatedAt: common.updatedAt,
   };
 }
 

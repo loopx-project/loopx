@@ -82,9 +82,35 @@ test('parses all 15 Core ACTION_KINDS, redacts secret parameters, and supports f
   }
 
   assert.deepEqual(
-    sanitizeProposalParameters({ ok: 'yes', token: 'secret', nested: { access_token: 'nope', keep: 42 } }),
-    { ok: 'yes', nested: { keep: 42 } },
+    sanitizeProposalParameters({
+      ok: 'yes',
+      token: 'secret',
+      accessToken: 'camel-secret',
+      clientSecret: 'camel-secret-2',
+      userPassword: 'camel-password',
+      apiKey: 'camel-api-key',
+      privateKey: 'camel-priv-key',
+      sessionCookie: 'camel-cookie',
+      tokenBudget: 4000,
+      maxTokens: 16000,
+      author: 'reviewer',
+      nested: { access_token: 'nope', refreshToken: 'nope-camel', keep: 42 },
+    }),
+    { ok: 'yes', tokenBudget: 4000, maxTokens: 16000, author: 'reviewer', nested: { keep: 42 } },
   );
+
+  // Blank gate.kind falls back consistently to 'protected_action' via the shared daemon/web owner.
+  const blankGateParsed = parseCoreActionProposal(
+    rawProposal('goal.update', {
+      status: 'gated',
+      gate: { kind: '   ', summary: 'Owner approval required', next_action: 'Approve in Goal' },
+    }),
+  );
+  assert.deepEqual(blankGateParsed.gate, {
+    kind: 'protected_action',
+    summary: 'Owner approval required',
+    nextAction: 'Approve in Goal',
+  });
 
   const savedFetch = globalThis.fetch;
   const calls: Array<{ url: string; method: string }> = [];
