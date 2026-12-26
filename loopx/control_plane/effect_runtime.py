@@ -30,6 +30,12 @@ from ..file_lock import (
     process_is_alive,
 )
 from .content_digest import BARE_SHA256_PATTERN
+from .effect_runtime_pure_projections import (
+    encode_pure_projection_result as _encode_pure_projection_result,
+    is_pure_request_scoped_method as _is_pure_request_scoped_method,
+    pure_projection_cache_key as _pure_projection_cache_key,
+    validate_todo_context_result as _validate_todo_context_result,
+)
 from .runtime.child_reaper import (
     linux_thread_group_is_zombie as _linux_thread_group_is_zombie,
     reap_exited_runtime_child as _reap_exited_runtime_child,
@@ -184,11 +190,11 @@ class _RequestRuntimeRevision:
         self._revision: _RuntimeRevision | None = None
         self._scope_count = 1
         self._closed = False
-        # The Todo context handler is a pure lens over supplied records. Share
-        # its exact results only inside this already revision-pinned request;
-        # authority reads, clocks, mutation and settlement never enter here.
-        self._todo_context: dict[bytes, bytes] = {}
-        self._todo_context_bytes = 0
+        # Pure synchronous TS policy handlers are deterministic lenses over
+        # supplied inputs. Share exact results only inside this revision-pinned
+        # request; authority reads, clocks, mutation and settlement never enter.
+        self._pure_projections: dict[bytes, bytes] = {}
+        self._pure_projection_bytes = 0
         self._runtime_info: dict[tuple[str, str], _RuntimeInfo] = {}
 
     def try_join(self) -> bool:
@@ -225,21 +231,21 @@ class _RequestRuntimeRevision:
             if self._scope_count == 0:
                 self._closed = True
                 self._revision = None
-                self._todo_context.clear()
-                self._todo_context_bytes = 0
+                self._pure_projections.clear()
+                self._pure_projection_bytes = 0
                 self._runtime_info.clear()
 
-    def todo_context_result(self, key: bytes) -> bytes | None:
+    def pure_projection_result(self, key: bytes) -> bytes | None:
         with self._lock:
-            return None if self._closed else self._todo_context.get(key)
+            return None if self._closed else self._pure_projections.get(key)
 
-    def remember_todo_context(self, key: bytes, result: bytes) -> None:
+    def remember_pure_projection(self, key: bytes, result: bytes) -> None:
         with self._lock:
             size = len(key) + len(result)
-            if (not self._closed and key not in self._todo_context
-                    and self._todo_context_bytes + size <= MAX_REQUEST_BYTES):
-                self._todo_context[key] = result
-                self._todo_context_bytes += size
+            if (not self._closed and key not in self._pure_projections
+                    and self._pure_projection_bytes + size <= MAX_REQUEST_BYTES):
+                self._pure_projections[key] = result
+                self._pure_projection_bytes += size
 
 
 _REQUEST_RUNTIME_REVISION: ContextVar[_RequestRuntimeRevision | None] = ContextVar(
@@ -1873,53 +1879,35 @@ def effect_runtime_result(
     retry_safe: bool = True,
     large_local_snapshot: bool = False,
 ) -> Any:
-    state = _REQUEST_RUNTIME_REVISION.get() if method == "todo.context.page" else None
-
-    def validate_result(result: object) -> object:
-        # A caller must explicitly request a bundle.
-        if set(params) == {"summary_display_views"}:
-            views = params["summary_display_views"]
-            if not isinstance(views, Mapping):
-                raise AttributeError("summary_display_views must be a mapping")
-            requested = views.get("view_names", ("summary", "planning", "terminal"))
-            if not isinstance(result, dict):
-                raise RuntimeError("invalid TypeScript Todo source views")
-            if not isinstance(requested, Iterable):
-                raise TypeError(f"{type(requested).__name__!r} object is not iterable")
-            if any(
-                not isinstance(result.get(view), list)
-                or any(not isinstance(row, dict) for row in result[view])
-                for view in requested
-            ):
-                raise RuntimeError("invalid TypeScript Todo source views")
-        return result
-
-    key = None
-    if state is not None:
-        # Preserve JSON order and scalar types, including bool/int, signed zero
-        # and exact integers. Do not infer equality from a digest or Todo id.
-        try:
-            key = json.dumps(
-                [params, timeout, retry_safe, large_local_snapshot],
-                ensure_ascii=False, allow_nan=False, separators=(",", ":"),
-            ).encode("utf-8")
-        except (TypeError, ValueError, OverflowError, UnicodeError, RecursionError):
-            pass  # Invalid/non-JSON input still reaches the original validator.
-        if key is not None:
-            prior = state.todo_context_result(key)
-            if prior is not None:
-                return validate_result(json.loads(prior))  # A caller cannot mutate another view.
+    state = (
+        _REQUEST_RUNTIME_REVISION.get()
+        if _is_pure_request_scoped_method(method)
+        else None
+    )
+    key = (
+        _pure_projection_cache_key(
+            method,
+            params,
+            timeout=timeout,
+            retry_safe=retry_safe,
+            large_local_snapshot=large_local_snapshot,
+        )
+        if state is not None
+        else None
+    )
+    if state is not None and key is not None:
+        prior = state.pure_projection_result(key)
+        if prior is not None:
+            # Return a fresh parsed copy so a caller cannot mutate another view.
+            return _validate_todo_context_result(method, params, json.loads(prior))
     result = effect_runtime_request(
         method, params, timeout=timeout, retry_safe=retry_safe, large_local_snapshot=large_local_snapshot,
     ).get("result")
-    validate_result(result)
-    if state is not None and key is not None and isinstance(result, dict):
-        try:
-            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError, OverflowError, UnicodeError, RecursionError):
-            pass
-        else:
-            state.remember_todo_context(key, encoded)
+    _validate_todo_context_result(method, params, result)
+    if state is not None and key is not None:
+        encoded = _encode_pure_projection_result(result)
+        if encoded is not None:
+            state.remember_pure_projection(key, encoded)
     return result
 
 

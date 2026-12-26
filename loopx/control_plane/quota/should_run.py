@@ -404,6 +404,7 @@ def _apply_selected_todo_guards(
     ):
         return route
 
+    initial_route = route
     selected_todo = selected_todo_projection(
         agent_lane_next_action=route.agent_lane_next_action,
         work_lane_contract=route.payload_work_lane_contract,
@@ -418,6 +419,8 @@ def _apply_selected_todo_guards(
         # The typed selection owner refused this choice before workspace checks.
         # A guard's legacy default fallback must not replace that refusal with
         # a repair for a different, unselected Todo.
+        route.projected_selected_todo = None
+        route.projected_selected_todo_resolved = True
         return route
     summary = prepared.agent_todo_summary or {}
     no_executable_work = not selected_todo and not any(
@@ -511,6 +514,9 @@ def _apply_selected_todo_guards(
             item_count=1 if selected_todo else 0,
         )
     if not workspace_guard:
+        if route is initial_route:
+            route.projected_selected_todo = selected_todo
+            route.projected_selected_todo_resolved = True
         return route
 
     prepared.workspace_guard = workspace_guard
