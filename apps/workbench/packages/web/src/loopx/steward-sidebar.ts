@@ -624,7 +624,7 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
   const blockedItems = allBlocked.filter(matchDispatch);
 
   const effectiveDispatchFilter: StewardSidebarDispatchFilter =
-    dispatchFilter === 'blocked' && allBlocked.length === 0 ? 'all' : dispatchFilter;
+    dispatchFilter === 'blocked' && blockedItems.length === 0 ? 'all' : dispatchFilter;
   const filteredDispatched =
     effectiveDispatchFilter === 'running'
       ? runningItems

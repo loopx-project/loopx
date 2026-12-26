@@ -964,6 +964,8 @@ test('F2 & F3: Steward search renders noMatch once, uses Steward placeholder, an
     });
     assert.equal(searchCalls, 0, 'onSearch must not be invoked in Steward mode');
 
+    const dispatchedEmpty = renderer.root.findByProps({ 'data-testid': 'steward-dispatched-empty' });
+    assert.equal(dispatchedEmpty.props.role, 'status');
     const fullText = textContent(renderer.root.findByProps({ 'data-testid': 'steward-sidebar' }));
     const occurrences = fullText.split(t('sidebar.noMatch')).length - 1;
     assert.equal(occurrences, 1, `expected sidebar.noMatch exactly once, got ${occurrences}`);
@@ -1049,6 +1051,23 @@ test('F9: blocked dispatched items expose a conditional filter pill without infl
     const rows = renderer.root.findAllByProps({ 'data-testid': 'steward-dispatch-row' });
     assert.equal(rows.length, 1);
     assert.equal(rows[0]!.props['data-dispatch-bucket'], 'blocked');
+
+    // Searching a running-only query while blocked is selected hides the blocked pill and falls back to 'all'.
+    await act(async () => { renderer.root.findByProps({ 'aria-label': t('sidebar.search') }).props.onClick(); });
+    const searchInput = renderer.root.findByProps({ className: 'sidebar-search' });
+    await act(async () => { searchInput.props.onChange({ target: { value: 'Active' } }); });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'steward-filter-blocked' }).length, 0);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'steward-filter-all' }).props['aria-pressed'], true);
+    const searchRows = renderer.root.findAllByProps({ 'data-testid': 'steward-dispatch-row' });
+    assert.equal(searchRows.length, 1);
+    assert.equal(searchRows[0]!.props['data-dispatch-bucket'], 'running');
+
+    // Clearing the search restores the blocked pill and preserves the prior 'blocked' selection.
+    await act(async () => { searchInput.props.onChange({ target: { value: '' } }); });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'steward-filter-blocked' }).props['aria-pressed'], true);
+    const restoredRows = renderer.root.findAllByProps({ 'data-testid': 'steward-dispatch-row' });
+    assert.equal(restoredRows.length, 1);
+    assert.equal(restoredRows[0]!.props['data-dispatch-bucket'], 'blocked');
 
     // When blocked count drops to 0, the pill hides and view falls back to all items.
     await act(async () => {

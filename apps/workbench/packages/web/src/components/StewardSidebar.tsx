@@ -311,7 +311,11 @@ export function StewardSidebar({
           ))}
 
         {showDispatchedEmpty && (
-          <p className="ssb-quiet-note" data-testid="steward-dispatched-empty">
+          <p
+            className="ssb-quiet-note"
+            role={model.isSearching ? 'status' : undefined}
+            data-testid="steward-dispatched-empty"
+          >
             {model.isSearching ? t('sidebar.noMatch') : t('sidebar.stewardNav.quietDispatched')}
           </p>
         )}

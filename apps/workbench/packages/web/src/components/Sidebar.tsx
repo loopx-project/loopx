@@ -1512,7 +1512,7 @@ export function Sidebar({
   ];
   const { shown: pagesShown, hidden: pagesHidden } = navOverflow(pages);
 
-  const searchTitle = stewardMode
+  const searchTitle = stewardPane
     ? t('sidebar.stewardNav.searchPlaceholder')
     : onSearch
       ? t('sidebar.searchAll')
