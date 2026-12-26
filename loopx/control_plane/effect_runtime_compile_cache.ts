@@ -1,5 +1,5 @@
-import { lstatSync, mkdirSync, type Stats } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { constants, lstatSync, mkdirSync, type Stats } from "node:fs";
+import { lstat, open, rm } from "node:fs/promises";
 import { enableCompileCache, flushCompileCache, getCompileCacheDir } from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
@@ -23,18 +23,56 @@ interface RetirementWatchdog {
   state: SharedArrayBuffer;
 }
 
+async function readSafeLocatorJson(infoPath: string): Promise<Record<string, unknown> | null> {
+  const maxBytes = 64 * 1024;
+  const before = await lstat(infoPath);
+  if (before.isSymbolicLink() || !before.isFile() ||
+      (process.platform !== "win32" && before.nlink > 1) || before.size > maxBytes) {
+    return null;
+  }
+  const handle = await open(
+    infoPath,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino ||
+        (process.platform !== "win32" && opened.nlink > 1) || opened.size > maxBytes) {
+      return null;
+    }
+    const buffer = Buffer.allocUnsafe(maxBytes + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) return null;
+    const after = await handle.stat();
+    if (!after.isFile() || (process.platform !== "win32" && after.nlink > 1) || after.size !== total) {
+      return null;
+    }
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, total)));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown> : null;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function locatorRetirement(locator: RuntimeLocator): Promise<() => Promise<void>> {
   // The main thread loads this before flushing so normal process exit cannot
   // write newly compiled helpers into a namespace its caller already removed.
   // The cache-disabled worker can load it only when retirement is needed.
   const { withFileMutationLock } = await import("./effect_runtime_io.ts");
   return () => withFileMutationLock(locator.infoPath, async () => {
-    let published: Record<string, unknown>;
+    let published: Record<string, unknown> | null;
     try {
-      published = JSON.parse(await readFile(locator.infoPath, "utf8"));
+      published = await readSafeLocatorJson(locator.infoPath);
     } catch {
       return;
     }
+    if (published === null) return;
     // Both retirement paths share the original fence and exact identity check.
     // An old runtime must never erase a replacement server's locator.
     if (published.token === locator.token && published.pid === locator.pid &&
