@@ -104,7 +104,11 @@ function progressHistory(params: JsonObject): JsonObject {
     const interrupted = !has(run, "receipt");
     const blockedNoSpend = (run.result_kind === "replan_required" || run.result_kind === "validated_progress")
       && run.quota_slot_spend_count === 0;
-    if (interrupted || blockedNoSpend) {
+    if (interrupted || blockedNoSpend || run.result_kind === "validation_failed") {
+      // One fresh reconciliation per rejection streak. A second malformed
+      // response without intervening work must not fund an endless chain.
+      if (run.result_kind === "validation_failed" && index > 0)
+        requireThat(object(runs[index - 1]).result_kind !== run.result_kind, "consecutive contract failures");
       // Keep a non-progress attempt in its slot. Only a later, independent
       // receipt can earn progress after the scheduler opens another window.
       const key = text(interrupted ? run.resume_turn_key : object(run.receipt).turn_key);
@@ -918,8 +922,16 @@ function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: Json
 // A repair or blocked no-spend writeback closes only its own slot, without progress credit.
 // A recovered writeback must still explain the original interrupted invocation.
 function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
-  if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedNoSpendWriteback(run))) return false;
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
+  if (run.result_kind === "validation_failed") {
+    const binding = unspentBinding(run, proof);
+    return !!todo && proof.bound_todo === todo && !has(run, "agent_selection")
+      && binding?.binding_kind === "todo" && binding.todo_id === todo
+      && proof.source === proof.journal_host && proof.source === proof.target
+      && run.status === "failed" && originalScheduledExecution(run, actor, false)
+      && repeatableTurnStart(run) && unspentWorkerFailure(run, proof);
+  }
+  if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedNoSpendWriteback(run))) return false;
   const eligibility = object(receipt.commit_eligibility), recorded = object(object(proof.inspection).recorded_effects);
   const original = run.replayed === true ? object(proof.interrupted) : run;
   return !!todo && proof.bound_todo === todo && !has(original, "agent_selection")
@@ -943,10 +955,13 @@ function isSelectionFailureCandidate(result: JsonObject): boolean {
 // The work host may already have acted. Only a fresh bound Turn can inspect
 // that work. Neither the original selection nor its rejected reply is replayed.
 function selectedUnspentFailure(result: JsonObject, proof: JsonObject): boolean {
+  return stoppedBeforeWriteback(result, proof) && unspentWorkerFailure(result, proof);
+}
+
+function unspentWorkerFailure(result: JsonObject, proof: JsonObject): boolean {
   const host = object(result.host), failure = object(result.host_failure);
   if (!isSelectionFailureCandidate(result) || proof.journal_host !== host.kind || !text(host.kind)
-      || host.executable !== "built-in" || !unspentFirstFailure(result, proof)
-      || !stoppedBeforeWriteback(result, proof)) return false;
+      || host.executable !== "built-in" || !unspentFirstFailure(result, proof)) return false;
   if (result.result_kind === "validation_failed") {
     return result.error_code == null && !has(result, "host_failure")
       && proof.automatic === true && isDeepStrictEqual(result.admission, proof.admission);
