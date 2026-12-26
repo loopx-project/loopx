@@ -966,6 +966,21 @@ def advance_idle_session(
                 **_inbox_binding_drift_facts(guard),
             )
             return None
+        # Quota may have removed a settled task before ranking the remaining
+        # offers. Rebuild the offer once after retirement, never bypass admission.
+        execution_holds: set[str] = set()
+        all_todos = None
+        if action in ("normal_run", "monitor_due") or (guard.get("agent_todo_summary") or {}).get("all_advancement_held"):
+            from .managed_progress import release_settled_holds
+
+            all_todos = native_agent_todos(service.controller, actor, execution_holds)
+            if execution_holds and release_settled_holds(service, actor, execution_holds):
+                actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
+                action = guard.get("effective_action")
+                cadence = guard.get("automation_cadence_readback") or {}
+                if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+                    return None
+                all_todos = None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
                 return material_review(guard)
@@ -1030,8 +1045,9 @@ def advance_idle_session(
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    execution_holds: set[str] = set()
-    all_todos = native_agent_todos(service.controller, actor, execution_holds)
+    if all_todos is None:
+        execution_holds.clear()
+        all_todos = native_agent_todos(service.controller, actor, execution_holds)
     candidates = _candidates(all_todos, agent, guard)
     if selected.get("task_class") == "continuous_monitor":
         from .managed_watch import observation_window, watch_source
