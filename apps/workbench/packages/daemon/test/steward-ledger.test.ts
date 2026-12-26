@@ -1292,3 +1292,113 @@ test('a warm ledger follows Goal title and attention changes with an unchanged C
   assert.equal(same.cacheHit, true);
   assert.equal(same.revision, waiting.revision);
 });
+
+test('Store internal-thread caches preserve exact semantics across append, setTurnDisplayText, copyEvents, rollback, and delete while ledger hoists summaryThreadIds and skips stale archived threads', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'store-internal-cache-'));
+  const cwd = join(dir, 'repo');
+  mkdirSync(cwd, { recursive: true });
+  const store = new Store(dir);
+  const dirs = new Workdirs([cwd], join(dir, 'dirs.json'), join(dir, 'scratch'));
+  const adapters = new Map<string, AgentAdapter>([['codex', new FakeCliAdapter([], {})]]);
+  const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(dir));
+  const ledger = new StewardLedgerService({ store, manager, dataDir: dir });
+  t.after(async () => {
+    await manager.shutdown();
+    ledger.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Fresh thread starts cached false; appending router/review events flips cache immediately without stale misses.
+  const tPlain = await manager.createThread({ agent: 'codex', cwd, title: 'Normal thread' });
+  assert.equal(store.isRouterThread(tPlain.id), false);
+  assert.equal(store.isReviewThread(tPlain.id), false);
+  store.appendEvent(tPlain.id, 'turn-1', 'turn.started', { text: 'ordinary prompt' });
+  assert.equal(store.isRouterThread(tPlain.id), false);
+  assert.equal(store.isReviewThread(tPlain.id), false);
+
+  const tRouter = await manager.createThread({ agent: 'codex', cwd, title: 'Router thread' });
+  store.appendEvent(tRouter.id, 'turn-r1', 'turn.started', {
+    hiddenPrompt: true,
+    text: 'prefix\n\n<loopx-context kind="personal-router">\npayload',
+  });
+  assert.equal(store.isRouterThread(tRouter.id), true);
+  assert.equal(store.isReviewThread(tRouter.id), false);
+
+  const tReview = await manager.createThread({ agent: 'codex', cwd, title: 'Review thread' });
+  store.appendEvent(tReview.id, 'turn-v1', 'turn.started', { review: true, text: 'review' });
+  assert.equal(store.isReviewThread(tReview.id), true);
+  assert.equal(store.isRouterThread(tReview.id), false);
+
+  // 2. setTurnDisplayText sets hiddenPrompt=true on an existing turn.started event; cache must invalidate and observe the flip.
+  const tDisplay = await manager.createThread({ agent: 'codex', cwd, title: 'Display repair thread' });
+  const ev = store.appendEvent(tDisplay.id, 'turn-d1', 'turn.started', {
+    text: 'prefix\n\n<loochat-personal-router>\npayload',
+  });
+  assert.equal(store.isRouterThread(tDisplay.id), false);
+  store.setTurnDisplayText(tDisplay.id, ev.seq, 'Clean display');
+  assert.equal(store.isRouterThread(tDisplay.id), true);
+
+  // 3. copyEvents invalidates destination cache (empty fork target -> inherits review event).
+  const tCopy = store.createThread({
+    id: 'copy-dest-thread',
+    agent: 'codex',
+    cwd,
+    title: 'Copy dest',
+    permissionMode: 'auto_edit',
+    model: null,
+    effort: null,
+  });
+  assert.equal(store.isReviewThread(tCopy.id), false);
+  store.copyEvents(tReview.id, tCopy.id);
+  assert.equal(store.isReviewThread(tCopy.id), true);
+
+  // 4. Rolled-back transaction must NOT leave stale true in router/review cache.
+  const tRollback = await manager.createThread({ agent: 'codex', cwd, title: 'Rollback thread' });
+  assert.equal(store.isReviewThread(tRollback.id), false);
+  assert.throws(() => {
+    store.transaction(() => {
+      store.appendEvent(tRollback.id, 'turn-rb', 'turn.started', { review: true, text: 'aborted review' });
+      assert.equal(store.isReviewThread(tRollback.id), true);
+      throw new Error('force_rollback');
+    });
+  }, /force_rollback/);
+  assert.equal(store.isReviewThread(tRollback.id), false);
+
+  // 5. deleteThread clears cached entries.
+  store.deleteThread(tCopy.id);
+  assert.equal(store.isReviewThread(tCopy.id), false);
+
+  // 6. Ledger snapshot hoists summaryThreadIds() to 1 call and skips isRouterThread/isReviewThread on old archived threads.
+  const oldIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const oldArchivedIds: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const oldT = await manager.createThread({ agent: 'codex', cwd, title: `Old archived ${i}` });
+    store.db.prepare('UPDATE threads SET archived_at = ?, updated_at = ? WHERE id = ?').run(oldIso, oldIso, oldT.id);
+    oldArchivedIds.push(oldT.id);
+  }
+  const origSummaryIds = store.summaryThreadIds.bind(store);
+  let summaryCalls = 0;
+  t.mock.method(store, 'summaryThreadIds', () => {
+    summaryCalls += 1;
+    return origSummaryIds();
+  });
+  const checkedRouterIds: string[] = [];
+  const origIsRouter = store.isRouterThread.bind(store);
+  t.mock.method(store, 'isRouterThread', (id: string) => {
+    checkedRouterIds.push(id);
+    return origIsRouter(id);
+  });
+
+  const snap = ledger.ledgerRead({ limit: 60 });
+  assert.equal(summaryCalls, 1, 'summaryThreadIds should be hoisted to once per ledgerRead');
+  for (const oldId of oldArchivedIds) {
+    assert.equal(checkedRouterIds.includes(oldId), false, `old archived thread ${oldId} must be skipped before isInternalThread`);
+  }
+  const visibleIds = new Set(snap.items.map((item) => item.id));
+  assert.equal(visibleIds.has(`thread:${tPlain.id}`), true);
+  assert.equal(visibleIds.has(`thread:${tRollback.id}`), true);
+  assert.equal(visibleIds.has(`thread:${tRouter.id}`), false);
+  assert.equal(visibleIds.has(`thread:${tReview.id}`), false);
+  assert.equal(visibleIds.has(`thread:${tDisplay.id}`), false);
+});

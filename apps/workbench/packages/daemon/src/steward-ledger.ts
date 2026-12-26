@@ -713,11 +713,15 @@ export class StewardLedgerService {
     rmSync(this.credentialPath, { force: true });
   }
 
-  private isInternalThread(thread: ThreadView): boolean {
-    const routerId = this.deps.manager.personal.router.status().threadId;
+  private isInternalThread(
+    thread: ThreadView,
+    precomputed?: { routerId: string | null; summaryIds: ReadonlySet<string> },
+  ): boolean {
+    const routerId = precomputed ? precomputed.routerId : this.deps.manager.personal.router.status().threadId;
     if (routerId && thread.id === routerId) return true;
+    const summaryIds = precomputed ? precomputed.summaryIds : this.deps.store.summaryThreadIds();
+    if (summaryIds.has(thread.id)) return true;
     if (this.deps.store.isRouterThread(thread.id) || this.deps.store.isReviewThread(thread.id)) return true;
-    if (this.deps.store.summaryThreadIds().has(thread.id)) return true;
     return false;
   }
 
@@ -942,10 +946,16 @@ export class StewardLedgerService {
     const doneBucket = includeDoneSince ? 0 : Math.floor(nowMs / 60_000);
 
     // Open work is NEVER dropped by age (>30d, >90d all stay visible until explicitly marked done/archived).
-    const activeThreads = this.deps.manager.listThreads({ archived: false }).filter((t) => !this.isInternalThread(t));
+    const internalCtx = {
+      routerId: this.deps.manager.personal.router.status().threadId,
+      summaryIds: this.deps.store.summaryThreadIds(),
+    };
+    const activeThreads = this.deps.manager
+      .listThreads({ archived: false })
+      .filter((t) => !this.isInternalThread(t, internalCtx));
     const recentArchived = this.deps.manager
       .listThreads({ archived: true })
-      .filter((t) => !this.isInternalThread(t) && (t.archivedAt ?? t.updatedAt) >= doneCutoffIso);
+      .filter((t) => (t.archivedAt ?? t.updatedAt) >= doneCutoffIso && !this.isInternalThread(t, internalCtx));
     const allCandidateThreads = [...activeThreads, ...recentArchived];
     const { health: lsHealth, coverage: lsCoverage, externalSessions } = this.computeLocalSessionsHealth(true);
     const stewardTasks = this.dispatch.listTasks({ limit: 200 });

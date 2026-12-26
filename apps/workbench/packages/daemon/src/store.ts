@@ -527,6 +527,20 @@ function snippetAround(text: string, terms: string[]): string {
   return `${start > 0 ? '…' : ''}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${end < text.length ? '…' : ''}`;
 }
 
+const PERSONAL_ROUTER_MARKERS = [
+  '\n\n<loopx-context kind="personal-router">\n',
+  '\n\n<loochat-personal-router>\n',
+] as const;
+
+function isRouterTurnStartData(data: Record<string, unknown>): boolean {
+  if ((data.hiddenPrompt !== true && data.hiddenPrompt !== 1) || typeof data.text !== 'string') return false;
+  return PERSONAL_ROUTER_MARKERS.some((marker) => (data.text as string).includes(marker));
+}
+
+function isReviewTurnStartData(data: Record<string, unknown>): boolean {
+  return data.review === true || data.review === 1;
+}
+
 export class Store {
   /** Shared with the services the store hosts (telemetry) and the machine's own metering. */
   readonly db: DatabaseSync;
@@ -539,6 +553,9 @@ export class Store {
   readonly toolJobs: ToolJobs;
   /** The event that records an edit and hides what came before it in the current conversation. */
   readonly messageEdits: MessageEdits;
+  /** Per-thread exact caches avoiding synchronous json_extract scans over large events tables. */
+  private readonly routerThreadCache = new Map<string, boolean>();
+  private readonly reviewThreadCache = new Map<string, boolean>();
 
   constructor(private readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
@@ -1191,6 +1208,8 @@ export class Store {
         t.workMode ?? 'execute',
         t.speed ?? null,
       );
+    this.routerThreadCache.set(t.id, false);
+    this.reviewThreadCache.set(t.id, false);
     return this.getThread(t.id)!;
   }
 
@@ -1235,6 +1254,8 @@ export class Store {
         'INSERT INTO events (thread_id, seq, turn_id, type, ts, data) SELECT ?, seq, turn_id, type, ts, data FROM events WHERE thread_id = ? AND seq <= ?',
       )
       .run(toThreadId, fromThreadId, upToSeq);
+    this.routerThreadCache.delete(toThreadId);
+    this.reviewThreadCache.delete(toThreadId);
     this.toolHistory.copy(fromThreadId, toThreadId, upToSeq);
     this.indexText(toThreadId);
   }
@@ -1249,6 +1270,8 @@ export class Store {
     } catch (err) {
       this.db.exec('ROLLBACK TO hub_write');
       this.db.exec('RELEASE hub_write');
+      this.routerThreadCache.clear();
+      this.reviewThreadCache.clear();
       throw err;
     }
   }
@@ -1256,6 +1279,8 @@ export class Store {
   /** Removes a thread and, through the foreign key, its event log. */
   deleteThread(id: string): void {
     this.db.prepare('DELETE FROM threads WHERE id = ?').run(id);
+    this.routerThreadCache.delete(id);
+    this.reviewThreadCache.delete(id);
   }
 
   saveQueuedUserText(threadId: string, id: string, text: string, workMode: 'execute' | 'plan'): void {
@@ -1419,13 +1444,17 @@ export class Store {
 
   /** Old Router conversations remain Router threads after a settings change creates a successor. */
   isRouterThread(threadId: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
+    const cached = this.routerThreadCache.get(threadId);
+    if (cached !== undefined) return cached;
+    const found = !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
       AND json_extract(data, '$.hiddenPrompt') = 1
       AND (instr(json_extract(data, '$.text'), ?) > 0 OR instr(json_extract(data, '$.text'), ?) > 0) LIMIT 1`).get(
       threadId,
-      '\n\n<loopx-context kind="personal-router">\n',
-      '\n\n<loochat-personal-router>\n',
+      PERSONAL_ROUTER_MARKERS[0],
+      PERSONAL_ROUTER_MARKERS[1],
     );
+    this.routerThreadCache.set(threadId, found);
+    return found;
   }
 
   /** A legacy import can have thousands of turns, all attributable to its host. */
@@ -1435,7 +1464,11 @@ export class Store {
   }
 
   isReviewThread(threadId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started' AND json_extract(data, '$.review') = 1 LIMIT 1").get(threadId);
+    const cached = this.reviewThreadCache.get(threadId);
+    if (cached !== undefined) return cached;
+    const found = !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started' AND json_extract(data, '$.review') = 1 LIMIT 1").get(threadId);
+    this.reviewThreadCache.set(threadId, found);
+    return found;
   }
 
   hasRunningReview(): boolean {
@@ -1942,6 +1975,10 @@ export class Store {
       this.history.record(event);
       this.telemetry.observe(event);
       this.db.exec('RELEASE history_event');
+      if (type === 'turn.started') {
+        if (isRouterTurnStartData(data)) this.routerThreadCache.set(threadId, true);
+        if (isReviewTurnStartData(data)) this.reviewThreadCache.set(threadId, true);
+      }
       return event;
     } catch (error) {
       this.db.exec('ROLLBACK TO history_event; RELEASE history_event');
@@ -1975,6 +2012,8 @@ export class Store {
         if (latest?.seq === seq) this.db.prepare('UPDATE threads SET preview=? WHERE id=?').run(askedText(displayText).slice(0, 80), threadId);
       }
     });
+    this.routerThreadCache.delete(threadId);
+    this.reviewThreadCache.delete(threadId);
   }
 
   /** Events after a sequence number, oldest first. A negative limit means all of them. */
