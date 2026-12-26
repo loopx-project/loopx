@@ -70,43 +70,17 @@ class _FailingChatAdapter(_HealthyChatAdapter):
         return False
 
 
-def _slow_new_turn_writes(monkeypatch) -> set[str]:
-    original_atomic_write = chat_store._atomic_write_json
-    turn_write_threads: set[str] = set()
-    condition = threading.Condition()
-
-    def slow_new_turn_write(
-        path: Path,
-        payload: dict[str, object],
-        *,
-        preserve_mode: bool = False,
-    ) -> None:
-        is_new_turn_file = (
-            path.parent.name == "turns"
-            and path.name.endswith(".json")
-            and not path.name.endswith(".events.json")
-            and not preserve_mode
-        )
-        if is_new_turn_file and threading.current_thread().name.startswith("creator-"):
-            with condition:
-                turn_write_threads.add(threading.current_thread().name)
-                condition.notify_all()
-                deadline = time.monotonic() + 0.25
-                while len(turn_write_threads) < 2 and time.monotonic() < deadline:
-                    condition.wait(timeout=deadline - time.monotonic())
-        original_atomic_write(path, payload, preserve_mode=preserve_mode)
-
-    monkeypatch.setattr(chat_store, "_atomic_write_json", slow_new_turn_write)
-    return turn_write_threads
-
-
 def _run_two_client_turn_creators(
     create_turn: Callable[[str], tuple[dict[str, object], bool]],
 ) -> tuple[list[tuple[str, str, bool]], list[str]]:
     results: list[tuple[str, str, bool]] = []
     errors: list[str] = []
 
+    # Race the callers at the public boundary. TypeScript owns persistence.
+    start = threading.Barrier(2, timeout=3)
+
     def create(client_turn_id: str) -> None:
+        start.wait()
         try:
             turn, created = create_turn(client_turn_id)
             results.append((client_turn_id, str(turn["turn_id"]), created))
@@ -135,12 +109,8 @@ def _create_chat_session(tmp_path: Path) -> tuple[ChatSessionStore, str]:
     return store, _bound_session_id(store)
 
 
-def test_concurrent_managed_turn_creation_claims_active_once(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
+def test_concurrent_managed_turn_creation_claims_active_once(tmp_path: Path) -> None:
     store, session_id = _create_chat_session(tmp_path)
-    turn_write_threads = _slow_new_turn_writes(monkeypatch)
     results, errors = _run_two_client_turn_creators(
         lambda client_turn_id: store.create_turn(
             session_id,
@@ -314,10 +284,11 @@ def _simulate_prepared_turn_crash(
             p = dict(params or {})
             sess_path = store._session_path(session_id)
             orig_session = json.loads(sess_path.read_text(encoding="utf-8"))
+            m_path = store._session_dir(session_id) / "messages.jsonl"
+            transcript = m_path.read_bytes() if m_path.exists() else None
             res = real_tx(runtime_root, op, p, **kwargs)
             tid = str(res["turn"]["turn_id"])
             t_path = store._turn_path(session_id, tid)
-            m_path = store._session_dir(session_id) / "messages.jsonl"
             e_path = store._event_path(session_id, tid)
             turn_doc = json.loads(t_path.read_text(encoding="utf-8"))
             msgs = [json.loads(line) for line in m_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -356,7 +327,10 @@ def _simulate_prepared_turn_crash(
             if boundary == "prepare_turn":
                 sess_path.write_text(json.dumps(orig_session, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
             if boundary in {"prepare_turn", "activate_session"}:
-                m_path.unlink(missing_ok=True)
+                if transcript is None:
+                    m_path.unlink(missing_ok=True)
+                else:
+                    m_path.write_bytes(transcript)
                 e_path.unlink(missing_ok=True)
             elif boundary == "append_message":
                 e_path.unlink(missing_ok=True)
@@ -913,10 +887,7 @@ def test_completed_turn_cannot_release_a_newer_active_turn(tmp_path: Path) -> No
     assert current["active_turn_id"] is None
 
 
-def test_concurrent_queued_turn_creation_is_atomic(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
+def test_concurrent_queued_turn_creation_is_atomic(tmp_path: Path) -> None:
     store, session_id = _create_chat_session(tmp_path)
     for index in range(SESSION_QUEUE_MAX_PENDING - 1):
         queued, created = store.create_queued_turn(
@@ -926,7 +897,6 @@ def test_concurrent_queued_turn_creation_is_atomic(
         )
         assert created
         assert queued["status"] == "queued"
-    turn_write_threads = _slow_new_turn_writes(monkeypatch)
     results, errors = _run_two_client_turn_creators(
         lambda client_turn_id: store.create_queued_turn(
             session_id,
@@ -947,35 +917,14 @@ def test_concurrent_queued_turn_creation_is_atomic(
     assert current["active_turn_id"] is None
 
 
-def test_concurrent_queued_turn_creation_is_idempotent(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
+def test_concurrent_queued_turn_creation_is_idempotent(tmp_path: Path) -> None:
     store, session_id = _create_chat_session(tmp_path)
-    turn_write_threads = _slow_new_turn_writes(monkeypatch)
-    results: list[tuple[str, str, bool]] = []
-
-    def create() -> None:
-        turn, created = store.create_queued_turn(
-            session_id,
-            client_turn_id="shared-client",
-            message="same message",
-        )
-        results.append((str(turn["turn_id"]), created))
-
-    threads = [
-        threading.Thread(target=create, name=f"creator-{index}")
-        for index in (1, 2)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=3)
-
-    assert not any(thread.is_alive() for thread in threads)
-    assert len(results) == 2
-    assert {created for _turn_id, created in results} == {True, False}
-    assert len({turn_id for turn_id, _created in results}) == 1
+    results, errors = _run_two_client_turn_creators(
+        lambda _: store.create_queued_turn(session_id, client_turn_id="shared-client", message="same message")
+    )
+    assert not errors and len(results) == 2
+    assert {created for _, _, created in results} == {True, False}
+    assert len({turn_id for _, turn_id, _ in results}) == 1
     assert [
         item["text"] for item in store.messages(session_id) if item["role"] == "user"
     ] == ["same message"]

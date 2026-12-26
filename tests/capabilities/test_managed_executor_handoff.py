@@ -67,7 +67,7 @@ def test_move_preserves_identity_history_and_checkout(steward, tmp_path, monkeyp
     for fields, code in [
         ({"if_session_updated_at": "old"}, 409), ({"goal_id": "other"}, 409), ({"goal_instance_id": "other"}, 409),
         ({"managed_agent_id": "peer"}, 409), ({"executor": "unknown"}, 409), ({"from_executor": "pi"}, 409),
-        ({"executor": "codex"}, 400), ({"confirm_unrestricted": False}, 409), ({"subscription_slot": "a"}, 409),
+        ({"from_executor": None}, 400), ({"confirm_unrestricted": False}, 409), ({"subscription_slot": "a"}, 409),
         ({"if_permission_mode": "workspace_write"}, 409), ({"if_permission_mode": None}, 400),
         ({"confirm_unrestricted": 1}, 400), ({"work_dir": str(tmp_path)}, 400), ({"agent_model_id": []}, 400),
     ]:
@@ -245,11 +245,11 @@ def test_reconnect_respects_even_unpublished_new_input(steward, tmp_path, monkey
     if change == "pause":
         store.update_session(sid, continue_goal=False)
     else:
-        def crash(*args):
-            raise OSError("interrupted after prepare")
+        from tests.test_chat_session_active_turn import _simulate_prepared_turn_crash
 
         with monkeypatch.context() as fault:
-            fault.setattr(store, "_remember_client_turn_hint", crash)
+            _simulate_prepared_turn_crash(store, fault, session_id=sid, boundary="prepare_turn",
+                                          error_message="interrupted after prepare")
             with pytest.raises(OSError, match="interrupted after prepare"):
                 store.accept_managed_turn(sid, client_turn_id="new", message="Keep this input.")
         assert store.load_session(sid) == before
@@ -602,6 +602,183 @@ def test_handoff_after_prior_native_work_triggers_core_replan_and_preserves_lane
         store, moved, adapter, "Governed turn", lane="native_loopx", runtime_root=runtime.coordination_runtime_root,
     )
     assert "Mandatory post-handoff checks before ordinary edits" in native_prompt
+
+
+def test_same_harness_in_place_handoff_preserves_identity_and_triggers_core_cutover(
+    steward, tmp_path, monkeypatch
+):
+    """Same-harness in-place handoff rotates to a new upstream_thread_id and writes Core pending_cutover."""
+    from loopx.capabilities.native_chat.managed_handoff import previous_context, replacement_session
+    from loopx.control_plane.turn_driver.session_recovery import (
+        pending_executor_handoff_replan_request,
+        render_executor_handoff_orientation,
+    )
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    store.append_message(sid, role="agent", text="Keep the original conversation history.")
+    assert post()[0] == 200
+    before = store.load_session(sid)
+    assert before["agent_id"] == "agy-cli"
+    worktree = observed_worktree(store, before)
+    assert worktree is not None
+    (worktree / "in_place.txt").write_text("keep worktree edits")
+    transcript = store.messages(sid)
+
+    # Record prior native work so explicit in-place handoff triggers Core replan + three-pillar orientation.
+    prior_turn = store.accept_managed_turn(
+        sid,
+        client_turn_id="managed.prior-inplace",
+        message="Advance work",
+        display_message="推进一次 LoopX 任务。",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request=service._request(sid, before["managed_agent_id"], "prior-inplace", todo),
+    ).turn
+    store.update_turn(
+        sid,
+        prior_turn["turn_id"],
+        status="completed",
+        completed_at="2026-12-25T10:00:00Z",
+        response={"message": "Done prior step", "native_loopx": {"ok": True, "status": "committed"}},
+    )
+    store.update_session(sid, status="ready", active_turn_id=None)
+
+    # Explicit same-harness in-place handoff: agy-cli -> agy-cli.
+    status, result = post(from_executor="agy-cli", executor="agy-cli")
+    assert status == 200, result
+    saved = store.load_session(sid)
+    assert saved["session_id"] == before["session_id"]
+    assert saved["agent_id"] == saved["executor_endpoint_id"] == "agy-cli"
+    assert saved["upstream_thread_id"] != before["upstream_thread_id"]
+    assert saved["upstream_context_history"][-1]["thread_id"] == before["upstream_thread_id"]
+    assert saved["upstream_context_history"][-1]["agent_id"] == "agy-cli"
+    assert observed_worktree(store, saved) == worktree
+    assert (worktree / "in_place.txt").read_text() == "keep worktree edits"
+    assert store.messages(sid)[: len(transcript)] == transcript
+
+    # Core ledger holds pending_cutover for same-executor in-place handoff with full three-pillar orientation.
+    agent = saved["managed_agent_id"]
+    pending = pending_executor_handoff_replan_request(
+        runtime.coordination_runtime_root, goal_id=saved["goal_id"], agent_id=agent, unbound=True,
+    )
+    assert pending is not None and pending["agent_id"] == agent
+    orientation = render_executor_handoff_orientation(
+        runtime.coordination_runtime_root, goal_id=saved["goal_id"], agent_id=agent,
+    )
+    assert "after an in-place thread handoff (oar:antigravity)" in orientation
+    assert "Mandatory post-handoff checks before ordinary edits" in orientation
+    assert str(store._session_dir(sid) / "messages.jsonl") in orientation
+    native_prompt = previous_context(
+        store, saved, runtime.adapters[sid], "Next turn", lane="native_loopx",
+        runtime_root=runtime.coordination_runtime_root,
+    )
+    assert "after an in-place thread handoff (oar:antigravity)" in native_prompt
+
+    # Fail-closed: replacement_session must still reject reusing the current or any historical thread_id.
+    same_binding = {
+        "agent_id": "agy-cli", "executor_endpoint_id": "agy-cli", "adapter_kind": "oar_runtime",
+        "upstream_thread_id": saved["upstream_thread_id"], "agent_model_id": "gemini-4-carbon",
+        "agent_reasoning_effort": "high", "requested_agent_model_id": "gemini-4-carbon",
+        "requested_agent_reasoning_effort": "high",
+    }
+    with pytest.raises(ValueError, match="expected a new thread"):
+        replacement_session(store, saved, same_binding)
+    with pytest.raises(ValueError, match="expected a new thread"):
+        replacement_session(store, saved, {**same_binding, "upstream_thread_id": before["upstream_thread_id"]})
+
+
+def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
+    steward, tmp_path, monkeypatch
+):
+    """Bloated managed agy-cli auto-rotation writes Core pending_cutover (replan_required=False) and injects 3-pillar orientation."""
+    from loopx.capabilities.native_chat.managed_handoff import previous_context
+    from loopx.control_plane.turn_driver.session_recovery import (
+        observe_turn_executor_activity,
+        pending_executor_handoff_replan_request,
+        render_executor_handoff_orientation,
+    )
+
+    store, runtime, *_ = steward
+    sid, client, post, _service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    store.append_message(sid, role="agent", text="Prior bloated thread answer.")
+    assert post()[0] == 200
+    before = store.load_session(sid)
+    worktree = observed_worktree(store, before)
+    assert worktree is not None
+    goal_id, agent = before["goal_id"], before["managed_agent_id"]
+
+    # Retire the initial codex -> agy-cli cutover so only auto-rotation creates the next pending_cutover.
+    observe_turn_executor_activity(
+        runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
+        host="oar", runtime_id="antigravity", native_session_id=before["upstream_thread_id"],
+        work_attempted=True, turn_committed=True,
+    )
+    assert render_executor_handoff_orientation(
+        runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
+    ) == ""
+
+    # Seed a canonical Turn journal receipt so orientation includes recent canonical Turn receipts.
+    turns_dir = runtime.coordination_runtime_root / "goals" / goal_id / "turns"
+    turns_dir.mkdir(parents=True, exist_ok=True)
+    (turns_dir / "turn-receipt-001.json").write_text(json.dumps({
+        "status": "committed",
+        "plan": {
+            "turn_envelope": {
+                "agent_identity": {"agent_id": agent},
+                "selected_todo": {"todo_id": todo},
+            }
+        },
+        "host_result": {"result_kind": "validated_progress", "summary": "Delivered Phase 5C slice"},
+    }), encoding="utf-8")
+
+    # Create a bloated transcript exceeding LOOPX_AGY_MAX_TRANSCRIPT_BYTES to trigger oar_bloat_rotated.
+    brain_root = tmp_path / "agy-brain"
+    transcript = brain_root / before["upstream_thread_id"] / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("x" * 2048, encoding="utf-8")
+    monkeypatch.setenv("LOOPX_AGY_BRAIN_ROOT", str(brain_root))
+    monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
+
+    # Drop live adapter and restore: _ensure_adapter triggers oar_bloat_rotated -> Core auto_rotation cutover.
+    runtime.adapters.pop(sid).close_session()
+    original_open = client.open_session
+    for stale in (None, before["upstream_thread_id"], before["upstream_context_history"][-1]["thread_id"]):
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "open_session", lambda *a, **kw: {**original_open(*a, **kw), "native_session_id": stale})
+            with pytest.raises(CodexChatAgentError):
+                runtime._ensure_adapter(before, work_dir=worktree, objective="Continue work")
+        assert sid not in runtime.adapters
+        assert store.load_session(sid)["upstream_thread_id"] == before["upstream_thread_id"]
+    rotated_adapter = runtime._ensure_adapter(before, work_dir=worktree, objective="Continue work")
+    after = store.load_session(sid)
+    assert after["upstream_thread_id"] == rotated_adapter.upstream_thread_id
+    assert after["upstream_thread_id"] != before["upstream_thread_id"]
+    assert after["upstream_context_history"][-1]["thread_id"] == before["upstream_thread_id"]
+
+    # Auto-rotation does NOT trigger an unbound replan stall, yet injects full 3-pillar orientation!
+    assert pending_executor_handoff_replan_request(
+        runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent, unbound=True,
+    ) is None
+    prompt = previous_context(
+        store, after, rotated_adapter, "Advance next slice",
+        lane="native_loopx", runtime_root=runtime.coordination_runtime_root,
+    )
+    assert "after an in-place thread handoff (oar:antigravity)" in prompt
+    assert "Mandatory post-handoff checks before ordinary edits" in prompt
+    assert "Recent canonical Turn receipts:" in prompt
+    assert "Delivered Phase 5C slice" in prompt
+    assert str(store._session_dir(sid) / "messages.jsonl") in prompt
+
+    # First committed turn on the rotated thread automatically clears pending_cutover.
+    observe_turn_executor_activity(
+        runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
+        host="oar", runtime_id="antigravity", native_session_id=after["upstream_thread_id"],
+        work_attempted=True, turn_committed=True,
+    )
+    assert render_executor_handoff_orientation(
+        runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent,
+    ) == ""
 
 
 def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unlock(

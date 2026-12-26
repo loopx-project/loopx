@@ -96,6 +96,15 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
     if (method === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       posts.push({ url, body });
+      if (url.endsWith('/queue/reorder')) {
+        const order = Array.isArray(body.turn_ids) ? body.turn_ids.map(String) : [];
+        const byId = new Map(queue.map(row => [String(row.turn_id), row]));
+        queue = [
+          ...order.map(id => byId.get(id)).filter((row): row is QueueRow => Boolean(row)),
+          ...queue.filter(row => !order.includes(String(row.turn_id))),
+        ];
+        return Response.json({ ok: true, session_id: 'second', turn_ids: queue.map(row => row.turn_id) });
+      }
       if (url.endsWith('/steer') && url.includes('/queue/')) {
         return Response.json({ ok: true, session_id: 'second', queued_turn_id: 'q-1',
           turn_id: body.target_turn_id, client_ingress_id: body.client_ingress_id,
@@ -314,22 +323,55 @@ test('agy-cli enables live insertion and the split steer menu instead of strict 
   assert.equal(env.posts.filter(post => post.url.includes(`/turns/${activeTurnId}/steer`)).length, 0);
 });
 
-test('an explicit steering:false agy-cli session stays strict FIFO', async ctx => {
+test('an explicit steering:false agy-cli session stays queue-only and hides strict-FIFO when reorderable', async ctx => {
   const env = await mountConversation(ctx, { executor: 'agy-cli', steering: false });
-  // The fallback already enables agy-cli; wait for the resolved explicit false
-  // capability to refine the verdict back to strict queue-only.
+  // Wait for the resolved explicit false capability to disable live steering.
   for (let i = 0; i < 8; i += 1) {
     await env.act(async () => { await env.flush(); });
-    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+    if (env.ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' }).length === 0
+      && env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length === 0) break;
   }
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length, 0);
-  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
+  // Two web queued items are reorderable, so the contradictory "strict FIFO" note is omitted.
+  assert.equal(env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length, 0);
   const textarea = env.ui.root.findByType('textarea');
   await env.act(async () => {
     textarea.props.onChange({ target: { value: 'Strict capability follow-up' } });
   });
   assert.equal(env.ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' }).length, 0);
   assert.equal(env.ui.root.findByProps({ 'data-split-send': 'true' }).props['data-send-mode'], 'queue');
+});
+
+test('non-reorderable steering:false session still shows the strict-FIFO note', async ctx => {
+  const env = await mountConversation(ctx, {
+    executor: 'agy-cli',
+    steering: false,
+    queue: [queueRow('q-1', 'Only queued task', 0)],
+  });
+  for (let i = 0; i < 8; i += 1) {
+    await env.act(async () => { await env.flush(); });
+    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+  }
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
+});
+
+test('mixed non-web origin queue hides drag handles and shows strict-FIFO when steering is disabled', async ctx => {
+  const env = await mountConversation(ctx, {
+    executor: 'agy-cli',
+    steering: false,
+    queue: [
+      queueRow('q-1', 'Web queued task', 0),
+      { ...queueRow('q-2', 'Lark queued task', 0), origin: 'lark', input_mutation_allowed: false },
+    ],
+  });
+  for (let i = 0; i < 8; i += 1) {
+    await env.act(async () => { await env.flush(); });
+    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+  }
+  await env.expandQueue();
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
 });
 
 test('a newly queued composer submission enters the tray immediately and never appears as delivered chat', async ctx => {
@@ -617,4 +659,40 @@ test('cancelled input reads cannot reopen an editor or write', async ctx => {
   });
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-edit-input': 'true' }).length, 0);
   assert.equal(env.posts.length, 0);
+});
+
+test('queued tray renders drag handles for multiple items and reorders via keyboard', async ctx => {
+  const env = await mountConversation(ctx, {
+    queue: [
+      queueRow('q-1', 'First waiting task', 0),
+      queueRow('q-2', 'Second waiting task', 0),
+      queueRow('q-3', 'Third waiting task', 0),
+    ],
+  });
+  await env.expandQueue();
+  const grips = env.ui.root.findAllByProps({ className: 'queue-grip' });
+  assert.equal(grips.length, 3);
+  assert.deepEqual(
+    env.ui.root.findAll(n => typeof n.props?.['data-queue-turn'] === 'string').map(n => n.props['data-queue-turn']),
+    ['q-1', 'q-2', 'q-3'],
+  );
+
+  // Move q-2 up with ArrowUp on its grip button.
+  await env.act(async () => {
+    grips[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+    await env.flush();
+    await env.flush();
+  });
+  assert.equal(env.posts.length, 1);
+  assert.equal(env.posts[0]!.url, `${queuePath}/reorder`);
+  assert.deepEqual(env.posts[0]!.body, { turn_ids: ['q-2', 'q-1', 'q-3'] });
+  assert.deepEqual(
+    env.ui.root.findAll(n => typeof n.props?.['data-queue-turn'] === 'string').map(n => n.props['data-queue-turn']),
+    ['q-2', 'q-1', 'q-3'],
+  );
+});
+
+test('single queued item hides the drag handle to stay quiet', async ctx => {
+  const env = await mountConversation(ctx, { queue: [queueRow('q-1', 'Sole queued task', 0)] });
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
 });

@@ -123,11 +123,13 @@ class ValidatedTurnReceipt:
     def from_execution(
         cls, execution_payload: Mapping[str, Any], *, request_identity: SettlementIdentity | None = None,
         interrupted: Mapping[str, Any] | None = None, original_task: Mapping[str, Any] | None = None,
+        retirement: Mapping[str, Any] | None = None,
     ) -> ValidatedTurnReceipt:
         value = _controller_result("receipt", execution=(
             dict(execution_payload) if isinstance(execution_payload, Mapping) else {}
         ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}),
            **({"original_task": dict(original_task)} if original_task is not None else {}),
+           **({"retirement": dict(retirement)} if retirement is not None else {}),
            **_interrupted_facts(interrupted))
         return cls._from_qualified(value)
 

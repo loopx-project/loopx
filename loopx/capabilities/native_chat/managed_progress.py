@@ -241,6 +241,7 @@ def _committed_no_spend_accounted(
 
 def _committed_progress(
     controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object],
+    *, held: Mapping[str, object] | None = None,
 ) -> ProgressReadback | None:
     """An independent repair needs both original effects in addition to the journal."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
@@ -253,15 +254,55 @@ def _committed_progress(
     registry, root, identity, journal = matched
     plan = journal["plan"]
     result = execution_payload(plan, journal, execute=True, replayed=True, effects=empty_turn_effects())
-    receipt = ValidatedTurnReceipt.from_execution(result, interrupted=failure, original_task=_original_task(turn, failure))
+    receipt = ValidatedTurnReceipt.from_execution(
+        result, interrupted=failure if failure.get("ok") is not True else None, original_task=_original_task(turn, failure),
+        retirement={"preparation": plan["work_contract"].get("execution_preparation"), "lease": held,
+                    "turn_instance_id": identity.turn_instance_id} if held is not None else None,
+    )
     if receipt.settlement_effect_id != identity.effect_id:
         return None
     evidence = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
     )
-    if _settled(evidence, identity) or _committed_no_spend_accounted(evidence, identity, journal):
+    # A pending Vision checkpoint still belongs to Quota. It needs no live
+    # executor after a committed receipt and both original effects are proven.
+    accounted = _accounted if held is not None else _settled
+    if accounted(evidence, identity) or _committed_no_spend_accounted(evidence, identity, journal):
         return ProgressReadback(result, _original_summary(journal, journal["turn_key"]))
     return None
+
+
+def release_settled_holds(service: Any, actor: dict[str, Any], todos: set[str]) -> bool:
+    """Reconcile by exact operation, even after a restart or unrelated later replies."""
+    from ...control_plane.turn_driver.lane_fence import agent_lane_lock
+    from ...managed_runtime.task_lease import release_execution_lease
+
+    changed = False
+    for todo in todos:
+        try:
+            lease = native_command(service.controller, [
+                "task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", todo,
+            ]).get("lease")
+            if not isinstance(lease, Mapping) or lease.get("status") != "active" or lease.get("owner") != actor["agent_id"]:
+                continue
+            key = lease["idempotency_key"]
+            if not isinstance(key, str) or not key.startswith("managed-session."):
+                continue
+            turn = service.store.turn_for_client(actor["session_id"], "managed." + key.removeprefix("managed-session."))
+            if not turn or not same_managed_session(turn, service.store):
+                continue
+            request = turn["loopx_request"]
+            result = turn["response"]["native_loopx"]
+            if request["turn_instance_id"] != key or not _committed_progress(service.controller, turn, result, held=lease):
+                continue
+            _, root = native_goal_source(service.controller, actor["goal_id"])
+            with agent_lane_lock(runtime_root=root, goal_id=actor["goal_id"], agent_id=actor["agent_id"]) as (_, lane):
+                if lane:
+                    changed |= release_execution_lease(service.controller, {**request, "todo_id": todo}, turn["turn_id"], lease)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # Missing or stale evidence leaves this lease held. Never suppress independent work.
+            continue
+    return changed
 
 
 def recovered_progress(
@@ -640,6 +681,8 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
             published = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
             ValidatedTurnReceipt.from_execution(published, original_task=_original_task(turn, failure))
+        if "lease" not in facts and (todo := facts["identity"].get("todo_id")):
+            release_settled_holds(service, actor, {todo})
         # An old reply at the tail would mask every newer request in the Chat index.
         if not later:
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,

@@ -255,7 +255,14 @@ def verify_held_frontier_bypass(
 def should_wake_managed_continuation(
     turn: Mapping[str, Any], *, store: object = None, recovered: Mapping[str, object] | None = None,
 ) -> bool:
-    """A fresh settlement can request one earlier admission check, never another budget."""
+    """A fresh result can request one earlier admission check, never another budget."""
+    request = turn.get("loopx_request")
+    if isinstance(request, Mapping):
+        kind = request.get("work_kind")
+        if kind == "owner_instruction":
+            return recovered is None and turn.get("status") == "completed"
+        if kind != "native_turn":
+            return False
     result = recovered if recovered is not None else _completed_native_execution(turn)
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
@@ -966,6 +973,21 @@ def advance_idle_session(
                 **_inbox_binding_drift_facts(guard),
             )
             return None
+        # Quota may have removed a settled task before ranking the remaining
+        # offers. Rebuild the offer once after retirement, never bypass admission.
+        execution_holds: set[str] = set()
+        all_todos = None
+        if action in ("normal_run", "monitor_due") or (guard.get("agent_todo_summary") or {}).get("all_advancement_held"):
+            from .managed_progress import release_settled_holds
+
+            all_todos = native_agent_todos(service.controller, actor, execution_holds)
+            if execution_holds and release_settled_holds(service, actor, execution_holds):
+                actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
+                action = guard.get("effective_action")
+                cadence = guard.get("automation_cadence_readback") or {}
+                if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+                    return None
+                all_todos = None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
                 return material_review(guard)
@@ -1030,8 +1052,9 @@ def advance_idle_session(
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    execution_holds: set[str] = set()
-    all_todos = native_agent_todos(service.controller, actor, execution_holds)
+    if all_todos is None:
+        execution_holds.clear()
+        all_todos = native_agent_todos(service.controller, actor, execution_holds)
     candidates = _candidates(all_todos, agent, guard)
     if selected.get("task_class") == "continuous_monitor":
         from .managed_watch import observation_window, watch_source

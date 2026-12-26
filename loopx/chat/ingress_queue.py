@@ -75,6 +75,19 @@ def mutate_queued_input(
     ).get("result"))
 
 
+def reorder_queued_turns(
+    host: IngressStoreHostProtocol, session_id: str,
+    request: Mapping[str, object], *, lock_fn: LockFileFn,
+) -> dict[str, object]:
+    """Persist an explicit FIFO order for queued Turns via the TypeScript store."""
+    del lock_fn
+    req = cast(dict[str, object], request) if isinstance(request, dict) else as_dict(request)
+    return as_dict(chat_store_transact(
+        host.root.parent, "queue.reorder", {"session_id": session_id, "request": req},
+        drop_cache=store_cache_dropper(host),
+    ).get("result"))
+
+
 def write_queue_steering(
     host: IngressStoreHostProtocol, session_id: str, turn: dict[str, object], plan: Mapping[str, object],
 ) -> dict[str, object]:

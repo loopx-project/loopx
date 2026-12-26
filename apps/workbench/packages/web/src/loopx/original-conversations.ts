@@ -669,7 +669,7 @@ export async function handoffManagedSession(
   token: string, signal: AbortSignal, slot?: string,
 ): Promise<OriginalConversation> {
   signal.throwIfAborted();
-  if (!managedHandoffSource(row) || row.executorId !== target.from || row.executorId === target.id
+  if (!managedHandoffSource(row) || row.executorId !== target.from
     || (row.requiredMode !== undefined && row.requiredMode !== target.currentPermission)
     || !knownPermission(target.permissionMode) || target.unrestricted !== (target.permissionMode === 'unrestricted_explicit')
     || !target.available || !target.supported || !modelValue(target.id)
@@ -694,7 +694,9 @@ export async function handoffManagedSession(
     || result.session.session_id !== row.sessionId || result.session.agent_id !== target.id
     || result.session.executor_endpoint_id !== target.id || (result.session.subscription_slot ?? undefined) !== slot
     || result.session.agent_model_id !== choice.value
-    || (choice.effort !== undefined && result.session.agent_reasoning_effort !== choice.effort)) {
+    || (choice.effort !== undefined && result.session.agent_reasoning_effort !== choice.effort)
+    || (target.id === target.from && (typeof result.session.updated_at !== 'string'
+      || !Number.isFinite(Date.parse(result.session.updated_at)) || result.session.updated_at === row.updatedAt))) {
     throw new ManagedDirectoryChanged();
   }
   return parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
@@ -1569,6 +1571,29 @@ export async function steerOriginalQueuedTurn(
     status: payload.status,
     ...(typeof payload.message_id === 'string' && payload.message_id ? { messageId: payload.message_id } : {}),
   };
+}
+
+/** Reorder persisted queued turns for an original conversation via `POST .../queue/reorder`. */
+export async function reorderOriginalQueuedTurns(
+  target: OriginalConversation,
+  token: string | undefined,
+  turnIds: readonly string[],
+  signal: AbortSignal,
+): Promise<string[]> {
+  if (!turnIds.length || turnIds.some((id) => !id.trim())) {
+    throw new Error('Invalid queued turn order');
+  }
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/reorder`;
+  const payload = await postQueueAction(target, token, path, { turn_ids: [...turnIds] }, signal);
+  if (
+    payload.session_id !== target.sessionId ||
+    !Array.isArray(payload.turn_ids) ||
+    payload.turn_ids.length === 0 ||
+    payload.turn_ids.some((id) => typeof id !== 'string' || !id.trim())
+  ) {
+    throw new Error('Unconfirmed queue reorder receipt');
+  }
+  return payload.turn_ids as string[];
 }
 
 export class OriginalSteerRefused extends Error {}

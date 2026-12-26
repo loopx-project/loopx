@@ -16,6 +16,7 @@ from typing import Any
 from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+from ...chat.ingress_common import ChatTurnPreconditionFailed
 from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...control_plane.turn_driver.command_validation import CanonicalTurnTaskValidation
@@ -565,7 +566,8 @@ class ManagedSessionTurn:
               frozen_contract_recovery: dict[str, Any] | None = None,
               repair: dict[str, Any] | None = None,
               progress_settlement: dict[str, Any] | None = None,
-              continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False) -> dict[str, Any]:
+              continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False,
+              returning: bool = False) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
         if self.controller.closed.is_set():
@@ -611,6 +613,8 @@ class ManagedSessionTurn:
                 "current_original_task": facts["current_original_task"]}
         checkout = renewal = None
         if not (repair and "missing_worktree" in repair):
+            validation = self._core_validation if returning else None
+            result_only = bool(validation and validation.observing_undeclared_task)
             if missing_checkout(self.store, session or {}):
                 from ...control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
                 from ...control_plane.todos.list_readback import list_goal_todos
@@ -620,6 +624,8 @@ class ManagedSessionTurn:
                     task = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root),
                         goal_id=actor["goal_id"], todo_id=request["todo_id"], role="agent").get("todo")
                     report["workspace_contract"] = build_delivery_workspace_causality(task)
+                    if result_only and validation:
+                        report["returned_workspace_contract"] = build_delivery_workspace_causality(validation.validation_basis)
             else:
                 checkout, renewal = verified_worktree(self.store, session or {})
         steward_recovery_basis: dict[str, Any] = {}
@@ -1003,11 +1009,12 @@ class ManagedSessionTurn:
                     return existing, False
             if _automatic:
                 row = self.store.load_session(session_id)
-                if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
+                if not row or row.get("continue_goal") is not True:
                     refusal = ManagedContinuationPaused if row and row.get("continue_goal") is False else ValueError
                     raise refusal("the original managed Session is unavailable for automatic continuation")
-                if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
-                    raise ValueError("the managed conversation advanced during admission")
+                if (row.get("active_turn_id") or self.store.queued_turns(session_id)
+                        or (_observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"))):
+                    raise ChatTurnPreconditionFailed("the managed conversation advanced during admission")
                 if _idle_delegation is not None:
                     if todo_id or not operation_id.startswith("replan."):
                         raise ValueError("intake requires an unbound review")
@@ -1114,7 +1121,10 @@ class ManagedSessionTurn:
                     if not self._creation_allowance(request):
                         raise ValueError("the original creation task has no current preparation admission")
                 accepted = self.store.accept_managed_turn(session_id, client_turn_id=client_id,
-                    expected_updated_at=if_session_updated_at, managed_wake_id=self._wake_id,
+                    # A pause or queued correction can win after admission. Use the same
+                    # locked Session precondition as first launch, before creating a Turn.
+                    expected_updated_at=row["updated_at"] if _automatic else if_session_updated_at,
+                    managed_wake_id=self._wake_id,
                     message="Advance the currently admitted native LoopX work.",
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else
@@ -1251,9 +1261,12 @@ class ManagedSessionTurn:
         """Delegate postcondition, undeclared-progress, and work-lane checks to Core `turn_driver`."""
         from ...cli_commands.lark_inbox import verify_material_review_work_lane
 
-        actor = request["actor"]
+        def recheck() -> None:
+            turn = self.store.load_turn(request["actor"]["session_id"], turn_id)
+            self.admit(request, turn=turn, returning=True)
+
         return self._core_task_validation(request).build_validator(
-            recheck_admission=lambda: self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id)),
+            recheck_admission=recheck,
             captured_material_page_state=captured_material_page_state,
             verify_work_lane=verify_material_review_work_lane if captured_material_page_state is not None else None,
         )

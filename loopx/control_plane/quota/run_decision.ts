@@ -233,14 +233,19 @@ function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boole
       && !facts.replan_execution_pending && work.requested === candidate.todo_id
       && work.binding === null && work.phase === null && work.receipt_action === null;
   }
+  if (work.bound !== candidate.todo_id || work.phase !== "open"
+      || work.receipt_replan_obligation_id !== work.replan_obligation_id) return false;
+  const admitted = work.receipt_delivery === true && !facts.replan_execution_pending;
+  // Direct Turn launch rechecks a frozen delivery grant without a CLI claim phase.
+  if (work.receipt_action === "turn_run_once") {
+    return work.binding === null && work.requires_separate_replan !== true && admitted;
+  }
   // A normal admission awaiting its projected claim must re-enter preparation.
   // Neither a planning-only receipt nor the claim itself grants execution.
   const claimPending = work.receipt_delivery === false && work.lease_required === true
     && typeof work.claim_epoch === "number" && Number.isSafeInteger(work.claim_epoch) && work.claim_epoch > 0;
-  return work.bound === candidate.todo_id && work.phase === "open" && work.binding === "heartbeat_receipt"
-    && work.receipt_action === EffectiveAction.NORMAL_RUN
-    && work.receipt_replan_obligation_id === work.replan_obligation_id
-    && (claimPending || (work.receipt_delivery === true && !facts.replan_execution_pending));
+  return work.binding === "heartbeat_receipt" && work.receipt_action === EffectiveAction.NORMAL_RUN
+    && (claimPending || admitted);
 }
 
 function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
@@ -252,8 +257,7 @@ function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
   const budgetAllowsReplan = !quotaExhausted || facts.replan_execution_pending || facts.replan_settlement_pending;
   const combined = replanSelected && !quotaExhausted && allowsPeriodicReplanWork(facts, decision);
   decision.replan_decision_allowed = replanSelected && budgetAllowsReplan && !combined;
-  if (combined) decision.reason = "Review the current evidence and record the required stride decision. "
-    + "If the selected Todo remains appropriate, execute and validate it in this Turn before one semantic closeout.";
+  if (combined) decision.reason = "Periodic review and the selected Todo share one Turn. Follow the writeback contract.";
   if (replanSelected && !budgetAllowsReplan) {
     clearExecutionLanes(decision);
     decision.should_run = false;
