@@ -153,6 +153,8 @@ Stage 1B: Tier-1 配对决策点在线回放 (2 个独立模型家族 + 零召�
 | M1 · Stage 1 配对决策点研究 | **开放** — 需在两个独立模型家族上通过隔离的 Workbench Unix 套接字在线回放底座完成评测，具备完整的 Provider 实报遥测与干净零召回哨兵 | 完成核心矩阵（`A0`、`A1` `T_gated`/`T_passive`、`D_oracle`、`A3`）+ 零召回哨兵的配对报告与明确 Go/No-Go 结论（通过前维持 `promptMode=off`） |
 | `v0` 之后（延后） | M1 通过 Go 门禁，且后续 RFC 申请 C4 默认开启或跨宿主扩展 | 可选 `A2a`/`A2b` 跨宿主面板及/或 Stage 2 `EdgeBench` Checkpoint 分叉与黄金集完整预算报告 |
 
+**2026-12-26 评估结论：暂不晋升。** [在线回放工具](../../../benchmark/microbench/m4_live_replay.py) 已随 #12364 合入。真实 Workbench 套接字和 CLI 测试验证了调用链。单模型家族试点采用估算 Token，无法证明两族各自达标或哨兵开销符合 §9。保持手动检索（`promptMode=off`）。确认性运行前按独立任务族冻结非劣界值、样本量和停止规则。两族分别提交五臂配对结果、Provider 实报用量和零召回哨兵开销后再评估。
+
 ## 12. 待决事项（已收敛）
 
 1. **团队共建长程轨迹提取格式对齐——已解决 / 收敛：** 公开长历史任务 Schema、证据移除对照规则与独立贡献者审阅现由 [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench) 与 [`benchmark/microbench/m4_cases/OPEN_EVALUATION.md`](../../../benchmark/microbench/m4_cases/OPEN_EVALUATION.md) 承载，`loopx` 仅负责 Workbench 专属的 Tier-0 检查与 Stage 1B Unix 套接字回放夹具。
