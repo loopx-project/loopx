@@ -1326,6 +1326,61 @@ export class LoopxService implements LoopxHooks {
    * - The Goal's registered project root must be readable from the configured registry, exist, and lie
    *   inside `allowedWorkdirs` (`isWithinWorkdirs`), and every supplied `cwd` must match that exact root.
    */
+  private async resolveGoalGitWorkspace(goalId: string): Promise<string> {
+    try {
+      return await this.resolveGoalWorkspace(goalId, [], { requireActive: false });
+    } catch (err) {
+      // Only fall back to a verified local binding when the Goal workspace is missing/unknown;
+      // never swallow permission or allowlist denials (e.g. workspace_not_allowed or 403).
+      if (
+        !(err instanceof HttpError) ||
+        err.status === 403 ||
+        err.details?.code !== 'goal_root_unknown'
+      ) {
+        throw err;
+      }
+      const fallback = this.bindings.joinDefaults(goalId)?.workspace;
+      if (fallback) {
+        try {
+          const resolved = realpathSync(fallback);
+          if (isWithinWorkdirs(resolved, this.deps.dirs.all())) return resolved;
+        } catch { /* fall through */ }
+      }
+      throw err;
+    }
+  }
+
+  /** Goal-scoped Git inspection & worktree operations under the Goal's verified workspace. */
+  async handleGoalGit(goalId: string, action: string, method: string, url: URL): Promise<unknown> {
+    const manager = this.manager;
+    if (!manager) throw new HttpError(503, 'LoopX adapter unavailable');
+    const workspace = await this.resolveGoalGitWorkspace(goalId);
+    const authorize = (dir: string) => {
+      if (!isWithinWorkdirs(dir, this.deps.dirs.all())) {
+        throw new HttpError(403, 'Path outside allowed workspaces', { gitCode: 'invalid_path' });
+      }
+    };
+    const worktree = url.searchParams.get('worktree');
+    if (method === 'GET' && action === 'worktrees') return { worktrees: await manager.git.worktreesForDir(workspace, authorize) };
+    if (method === 'GET' && action === 'status') return manager.git.statusForDir(workspace, authorize, worktree);
+    if (method === 'GET' && action === 'branch-diff') return manager.git.branchDiffForDir(workspace, authorize, worktree, url.searchParams.get('base'));
+    if (method === 'GET' && action === 'log') return manager.git.logForDir(workspace, authorize, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0), worktree);
+    if (method === 'GET' && action === 'commit') return manager.git.commitFilesForDir(workspace, authorize, url.searchParams.get('commit') ?? '', worktree);
+    if (method === 'GET' && action === 'diff') {
+      return manager.git.diffForDir(workspace, authorize, url.searchParams.get('path'), {
+        staged: url.searchParams.get('staged') === '1',
+        commit: url.searchParams.get('commit'),
+        base: url.searchParams.get('base'),
+        fromRef: url.searchParams.get('from'),
+        toRef: url.searchParams.get('to'),
+        worktree,
+      });
+    }
+    if (method === 'POST' && (action === 'fetch' || action === 'pull')) {
+      return manager.git.operateForDir(workspace, authorize, action, worktree);
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
   private async resolveGoalWorkspace(goalId: string, candidateCwds: unknown[], { requireActive = true } = {}): Promise<string> {
     const checkedCwds: string[] = [];
     for (const cwd of candidateCwds) {
@@ -2175,6 +2230,14 @@ export class LoopxService implements LoopxHooks {
     }
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
     if (path === '/api/loopx/launch/rebind' && method === 'POST') { send(res, 200, await this.rebindThread(await body(req, 4096))); return true; }
+    const goalGit = /^\/api\/loopx\/goals\/([^/]+)\/git\/(worktrees|status|branch-diff|log|commit|diff|fetch|pull)$/.exec(path);
+    if (goalGit) {
+      let id: string;
+      try { id = decodeURIComponent(goalGit[1]!); } catch { throw new HttpError(400, 'Invalid Goal id'); }
+      if (!/^[\w][\w.-]{0,159}$/.test(id)) throw new HttpError(400, 'Invalid Goal id');
+      send(res, 200, await this.handleGoalGit(id, goalGit[2]!, method, url));
+      return true;
+    }
     const inline = /^\/api\/loopx\/goals\/([^/]+)\/(inline-turns|gates\/([^/]+)\/resolve)$/.exec(path);
     if (inline) {
       if (!this.manager) throw new HttpError(503, 'LoopX adapter unavailable');

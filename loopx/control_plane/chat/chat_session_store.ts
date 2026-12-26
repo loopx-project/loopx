@@ -2018,6 +2018,10 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
     : null;
   const uploads = Array.isArray(params.uploads) ? (params.uploads as JsonObject[]) : null;
   const goalDraft = isRecord(params.goal_draft) ? params.goal_draft : null;
+  const gitChanges =
+    isRecord(params.git_changes) && Object.keys(params.git_changes).length > 0
+      ? params.git_changes
+      : null;
   const role = String(params.role ?? "");
   const turnId = typeof params.turn_id === "string" && params.turn_id ? params.turn_id : null;
   const returnDispatchProvider =
@@ -2048,6 +2052,7 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(uploads && uploads.length > 0 ? { uploads } : {}),
         ...(goalDraft && role === "agent" ? { goal_draft: goalDraft } : {}),
+        ...(gitChanges && role === "agent" ? { git_changes: gitChanges } : {}),
         ...(returnDispatchProvider && origin === "manager_followup" && role === "agent"
           ? { return_dispatch_provider: opaqueId(returnDispatchProvider, "return_dispatch_provider") }
           : {}),
@@ -2099,6 +2104,7 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
         origin,
         messageId: explicitMessageId,
         goalDraft,
+        gitChanges,
         returnDispatchProvider,
       },
       inputNumbers,

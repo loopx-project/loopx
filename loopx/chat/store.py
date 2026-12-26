@@ -369,12 +369,14 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         self, session_id: str, *, role: str, text: str, turn_id: str | None = None,
         attachments: list[dict[str, Any]] | None = None, uploads: list[dict[str, Any]] | None = None,
         origin: str | None = None, message_id: str | None = None, goal_draft: dict[str, Any] | None = None,
+        git_changes: dict[str, Any] | None = None,
         return_dispatch_provider: str | None = None, return_source_message_id: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "session_id": session_id, "role": role, "text": str(text), "turn_id": turn_id,
             "attachments": attachments, "uploads": normalize_turn_uploads(uploads, session_id) if uploads else None,
             "origin": origin, "message_id": message_id, "goal_draft": goal_draft,
+            "git_changes": git_changes,
             "return_dispatch_provider": return_dispatch_provider, "return_source_message_id": return_source_message_id,
         }
         if message_id and origin == "manager_followup":

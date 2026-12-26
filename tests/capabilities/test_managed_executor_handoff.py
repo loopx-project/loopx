@@ -245,11 +245,11 @@ def test_reconnect_respects_even_unpublished_new_input(steward, tmp_path, monkey
     if change == "pause":
         store.update_session(sid, continue_goal=False)
     else:
-        def crash(*args):
-            raise OSError("interrupted after prepare")
+        from tests.test_chat_session_active_turn import _simulate_prepared_turn_crash
 
         with monkeypatch.context() as fault:
-            fault.setattr(store, "_remember_client_turn_hint", crash)
+            _simulate_prepared_turn_crash(store, fault, session_id=sid, boundary="prepare_turn",
+                                          error_message="interrupted after prepare")
             with pytest.raises(OSError, match="interrupted after prepare"):
                 store.accept_managed_turn(sid, client_turn_id="new", message="Keep this input.")
         assert store.load_session(sid) == before

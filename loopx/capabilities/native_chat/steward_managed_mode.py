@@ -565,7 +565,8 @@ class ManagedSessionTurn:
               frozen_contract_recovery: dict[str, Any] | None = None,
               repair: dict[str, Any] | None = None,
               progress_settlement: dict[str, Any] | None = None,
-              continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False) -> dict[str, Any]:
+              continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False,
+              returning: bool = False) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
         if self.controller.closed.is_set():
@@ -611,7 +612,9 @@ class ManagedSessionTurn:
                 "current_original_task": facts["current_original_task"]}
         checkout = renewal = None
         if not (repair and "missing_worktree" in repair):
-            if missing_checkout(self.store, session or {}):
+            validation = self._core_validation if returning else None
+            result_only = bool(validation and validation.observing_undeclared_task)
+            if missing_checkout(self.store, session or {}, returning=result_only):
                 from ...control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
                 from ...control_plane.todos.list_readback import list_goal_todos
 
@@ -620,6 +623,8 @@ class ManagedSessionTurn:
                     task = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root),
                         goal_id=actor["goal_id"], todo_id=request["todo_id"], role="agent").get("todo")
                     report["workspace_contract"] = build_delivery_workspace_causality(task)
+                    if result_only and validation:
+                        report["returned_workspace_contract"] = build_delivery_workspace_causality(validation.validation_basis)
             else:
                 checkout, renewal = verified_worktree(self.store, session or {})
         steward_recovery_basis: dict[str, Any] = {}
@@ -1251,9 +1256,12 @@ class ManagedSessionTurn:
         """Delegate postcondition, undeclared-progress, and work-lane checks to Core `turn_driver`."""
         from ...cli_commands.lark_inbox import verify_material_review_work_lane
 
-        actor = request["actor"]
+        def recheck() -> None:
+            turn = self.store.load_turn(request["actor"]["session_id"], turn_id)
+            self.admit(request, turn=turn, returning=True)
+
         return self._core_task_validation(request).build_validator(
-            recheck_admission=lambda: self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id)),
+            recheck_admission=recheck,
             captured_material_page_state=captured_material_page_state,
             verify_work_lane=verify_material_review_work_lane if captured_material_page_state is not None else None,
         )

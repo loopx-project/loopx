@@ -300,6 +300,70 @@ test("messages: append, idempotent replay, >53-bit conflict, read_history_messag
     });
     assert.equal((single.message as JsonObject).message_id, "m-1");
 
+    // git_changes participates in explicit message_id replay conflict detection
+    const g1 = await transactChatStore({
+      op: "session.append_message",
+      runtime_root: root,
+      session_id: "sess-msg",
+      role: "agent",
+      text: "done",
+      message_id: "m-git",
+      git_changes: { branch: "main", added: 2, removed: 0 },
+    });
+    const gReplay = await transactChatStore({
+      op: "session.append_message",
+      runtime_root: root,
+      session_id: "sess-msg",
+      role: "agent",
+      text: "done",
+      message_id: "m-git",
+      git_changes: { branch: "main", added: 2, removed: 0 },
+    });
+    assert.equal(
+      (gReplay.message as JsonObject).created_at,
+      (g1.message as JsonObject).created_at,
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "session.append_message",
+          runtime_root: root,
+          session_id: "sess-msg",
+          role: "agent",
+          text: "done",
+          message_id: "m-git",
+          git_changes: { branch: "main", added: 9, removed: 1 },
+        }),
+      (err: unknown) => {
+        const record = err as { code?: string; message?: string };
+        return record?.code === "chat_message_conflict" && /git_changes/.test(String(record?.message));
+      },
+    );
+
+    // Empty {} git_changes normalizes to null on replay (no false conflict vs omitted or historical {})
+    const gOmitted = await transactChatStore({
+      op: "session.append_message",
+      runtime_root: root,
+      session_id: "sess-msg",
+      role: "agent",
+      text: "no-diff",
+      message_id: "m-git-empty",
+    });
+    assert.equal("git_changes" in (gOmitted.message as JsonObject), false);
+    const gEmptyReplay = await transactChatStore({
+      op: "session.append_message",
+      runtime_root: root,
+      session_id: "sess-msg",
+      role: "agent",
+      text: "no-diff",
+      message_id: "m-git-empty",
+      git_changes: {},
+    });
+    assert.equal(
+      (gEmptyReplay.message as JsonObject).created_at,
+      (gOmitted.message as JsonObject).created_at,
+    );
+
     // On-disk invalid JSONL triggers strict error, lenient skips
     const paths = chatStorePaths(root);
     await writeFile(messagesPath(paths, "sess-msg"), '{"message_id":"ok"}\nnot-json\n', "utf8");

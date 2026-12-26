@@ -90,6 +90,7 @@ const MESSAGE_PAYLOAD_FIELDS = [
   "attachments",
   "uploads",
   "goal_draft",
+  "git_changes",
 ] as const;
 
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -1195,6 +1196,19 @@ export function requireMatchingMessageReplay(
     if (field === "attachments" || field === "uploads") {
       existingValue = existingValue === null || existingValue === undefined ? [] : existingValue;
       candidateValue = candidateValue === null || candidateValue === undefined ? [] : candidateValue;
+    } else if (field === "git_changes") {
+      existingValue =
+        existingValue === null ||
+        existingValue === undefined ||
+        (isRecord(existingValue) && Object.keys(existingValue).length === 0)
+          ? null
+          : existingValue;
+      candidateValue =
+        candidateValue === null ||
+        candidateValue === undefined ||
+        (isRecord(candidateValue) && Object.keys(candidateValue).length === 0)
+          ? null
+          : candidateValue;
     }
     if (!jsonDeepEqualWithNumbers(existingValue, existingNumbers, candidateValue, candidateNumbers)) {
       throwChatMessageConflictError(asString(candidate.message_id), field);
@@ -1324,6 +1338,7 @@ export async function appendMessageUnderLock(
     origin?: string | null;
     messageId?: string | null;
     goalDraft?: JsonObject | null;
+    gitChanges?: JsonObject | null;
     returnDispatchProvider?: string | null;
   },
   numbers?: SourceNumbers,
@@ -1339,6 +1354,9 @@ export async function appendMessageUnderLock(
     ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     ...(input.uploads && input.uploads.length > 0 ? { uploads: input.uploads } : {}),
     ...(input.goalDraft && input.role === "agent" ? { goal_draft: input.goalDraft } : {}),
+    ...(input.gitChanges && Object.keys(input.gitChanges).length > 0 && input.role === "agent"
+      ? { git_changes: input.gitChanges }
+      : {}),
     ...(input.returnDispatchProvider && input.origin === "manager_followup" && input.role === "agent"
       ? { return_dispatch_provider: opaqueId(input.returnDispatchProvider, "return_dispatch_provider") }
       : {}),

@@ -1295,6 +1295,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     execution_dispatch="committed") is None:
                 return
             handoff_allowed: Callable[[], bool] | None = None
+            git_baseline: dict[str, Any] | None = None
             if instruction:
                 from ..managed_runtime import ManagedSessionTurn
                 response = ManagedSessionTurn(self).execute_instruction(
@@ -1402,6 +1403,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # Manager/native/external conversations have different execution
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
+                work_dir = getattr(adapter, "work_dir", None) or getattr(
+                    getattr(adapter, "session", None), "work_dir", None
+                )
+                if work_dir and os.environ.get("LOOPX_DISABLE_GIT_TURN_SNAPSHOT") != "1":
+                    try:
+                        from ..control_plane.effect_runtime import effect_runtime_result
+
+                        snap = effect_runtime_result("chat.turn.git_baseline", {"work_dir": str(work_dir)})
+                        git_baseline = snap.get("baseline") if isinstance(snap, dict) else None
+                    except Exception:  # noqa: BLE001 - git snapshot must fail open.
+                        git_baseline = None
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
                     from .attachments import local_goal_reply_route
                     if current_turn.get("uploads"):
@@ -1455,6 +1467,22 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             event_buffer.close()
             if execution_ended():
                 return
+            if git_baseline is not None:
+                try:
+                    from ..control_plane.effect_runtime import effect_runtime_result
+
+                    snap = effect_runtime_result("chat.turn.git_changes", {"baseline": git_baseline})
+                    git_changes = snap.get("git_changes") if isinstance(snap, dict) else None
+                    if isinstance(git_changes, dict) and git_changes:
+                        response = {**response, "git_changes": git_changes}
+                        self.store.append_event(
+                            session_id,
+                            turn_id,
+                            kind="git.changes",
+                            payload=git_changes,
+                        )
+                except Exception:  # noqa: BLE001 - git snapshot must fail open without breaking Turn completion.
+                    pass
             completed = utc_now()
             completed_turn = self.store.update_turn(
                 session_id,
