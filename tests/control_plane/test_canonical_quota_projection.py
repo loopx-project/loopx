@@ -27,9 +27,11 @@ def test_replan_transaction_retains_complete_terminal_rows_and_source_fences(tmp
                 f"successor_todo_ids=todo_terminal_{index + 1:03d} -->\n")
     fixture._initialize_fixture_authority(project, runtime, provider=provider)
     identity = {"agent_id": fixture.AGENT_ID}
-    replies = []
+    replies, snapshot_requests = [], []
     dispatch = runtime_owner.effect_runtime_request
     def observed(method, params, **kwargs):
+        if method == "todo.read" and kwargs.get("large_local_snapshot"):
+            snapshot_requests.append(params["kind"])
         result = dispatch(method, params, **kwargs)
         if method == "todo.read" and params.get("kind") == "quota_projection":
             replies.append((params, result))
@@ -48,6 +50,7 @@ def test_replan_transaction_retains_complete_terminal_rows_and_source_fences(tmp
         assert len(actual[2]) == 161
         assert actual[2][-1]["successor_todo_ids"] == ["todo_terminal_160"]
         assert len(replies) == 1
+        assert not snapshot_requests
         request, response = replies[0]
         assert all("source_reference" in row["summary_request"] for row in request["requests"])
         wires = response["result"]["quota_wires"]
