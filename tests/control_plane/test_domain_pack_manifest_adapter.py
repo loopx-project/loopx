@@ -387,3 +387,144 @@ def test_reserved_core_cli_commands_cover_live_core_cli_surface() -> None:
             if f"cli_tools[{idx}].command" not in rejected_fields
         ]
         assert not missing, f"Core CLI commands not reserved in manifest.ts: {missing}"
+
+
+def test_adapter_routes_through_persistent_effect_runtime_without_cold_subprocesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
+
+    # Ensure persistent Effect RPC is warm, then forbid any new subprocess.run calls.
+    warmup = adapter.validate_domain_pack_manifest(_sample_manifest())
+    assert warmup["ok"] is True
+
+    def _forbid_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"unexpected cold subprocess spawn: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    validated = adapter.validate_domain_pack_manifest(_sample_manifest())
+    assert validated["ok"] is True
+    assert validated["manifest_digest"] == warmup["manifest_digest"]
+
+    receipt = adapter.qualify_domain_pack_execution(
+        _sample_manifest(),
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+    )
+    assert receipt["qualified"] is True
+
+    # Transport error wrapping preserves DomainPackManifestTransportError contract.
+    monkeypatch.setattr(
+        adapter,
+        "effect_runtime_result",
+        lambda method, params: (_ for _ in ()).throw(
+            EffectRuntimeRemoteError(
+                "synthetic remote error",
+                error_kind="internal",
+                diagnostic_code="internal_error",
+            )
+        ),
+    )
+    with pytest.raises(adapter.DomainPackManifestTransportError, match="domain_pack.manifest.validate"):
+        adapter.validate_domain_pack_manifest(_sample_manifest())
+
+
+def test_microkernel_optional_wheel_split_and_rollback_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities import catalog
+
+    # Simulate standalone loopx-core without optional companion wheel installed.
+    monkeypatch.setattr(catalog, "monolithic_cli_available", lambda: False)
+    monkeypatch.setattr(
+        catalog,
+        "inspect_benchmark_toolkit_distribution",
+        lambda *, builtin_cli_present=False: {
+            "distribution": "loopx-capability-benchmark-toolkit",
+            "installed": False,
+            "ready": False,
+            "version": None,
+            "core_version": "2.4.5",
+            "reason": "not_installed",
+        },
+    )
+    core_only_obs = catalog.domain_pack_capability_observations()
+    by_id = {obs["capability_id"]: obs for obs in core_only_obs}
+    assert by_id["change-quality-qualification"]["ready"] is True
+    assert by_id["benchmark-toolkit"]["installed"] is False
+    assert by_id["benchmark-toolkit"]["ready"] is False
+
+    ready_guard = {
+        "ready": True,
+        "reason": "loopback_only",
+        "telemetry_suppressed": True,
+    }
+    # Optional split capability degrades cleanly when absent from microkernel.
+    optional_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "change-quality-qualification", "required": True},
+            {"capability_id": "benchmark-toolkit", "required": False},
+        ]
+    )
+    degraded = adapter.qualify_domain_pack_execution(
+        optional_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=core_only_obs,
+    )
+    assert degraded["qualified"] is True, degraded
+
+    # Required split capability fails closed when absent or after wheel rollback.
+    required_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "change-quality-qualification", "required": True},
+            {"capability_id": "benchmark-toolkit", "required": True},
+        ]
+    )
+    blocked = adapter.qualify_domain_pack_execution(
+        required_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=core_only_obs,
+    )
+    assert blocked["qualified"] is False
+    assert any(
+        v["code"] == "builtin_capability_not_ready"
+        and "benchmark-toolkit" in v["message"]
+        for v in blocked["violations"]
+    )
+
+    # Installing the companion wheel qualifies the required manifest; rolling it back fails closed again.
+    monkeypatch.setattr(
+        catalog,
+        "inspect_benchmark_toolkit_distribution",
+        lambda *, builtin_cli_present=False: {
+            "distribution": "loopx-capability-benchmark-toolkit",
+            "installed": True,
+            "ready": True,
+            "version": "2.4.5",
+            "core_version": "2.4.5",
+            "reason": None,
+        },
+    )
+    installed_obs = catalog.domain_pack_capability_observations()
+    qualified = adapter.qualify_domain_pack_execution(
+        required_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=installed_obs,
+    )
+    assert qualified["qualified"] is True, qualified

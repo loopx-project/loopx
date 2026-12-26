@@ -5,9 +5,17 @@ import {
   DOMAIN_PACK_MANIFEST_SCHEMA_VERSION,
   DOMAIN_PACK_QUALIFICATION_SCHEMA_VERSION,
   EXTERNAL_EVENT_LEDGER_CONTRACT_VERSION,
+  findForbiddenLocalPathKey,
+  isSafeRelativeEntrypoint,
   qualifyDomainPackExecution,
+  qualifyDomainPackExecutionFromRuntime,
   validateDomainPackManifest,
-} from "../../loopx/control_plane/domain_pack/manifest.ts";
+  validateDomainPackManifestFromRuntime,
+} from "../../loopx/control_plane/domain_pack/index.ts";
+import {
+  createEffectRuntimeHandlers,
+  dispatchEffectRuntimeMethod,
+} from "../../loopx/control_plane/effect_runtime_handlers.ts";
 
 function makeValidManifest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -731,4 +739,92 @@ test("builtin_capabilities validation and CapabilityRegistry qualification enfor
   assert.ok(badManifestCodes.has("builtin_capability_collides_with_custom_capability"));
   assert.ok(badManifestCodes.has("builtin_capability_forbidden_field"));
   assert.ok(badManifestCodes.has("duplicate_builtin_capability_id"));
+});
+
+test("rejects duplicate registered_capabilities observations and dispatches manifest handlers via Effect RPC", async () => {
+  const readyGuard = {
+    ready: true,
+    reason: "loopback_only",
+    telemetry_suppressed: true,
+  };
+  const manifest = makeValidManifest({
+    builtin_capabilities: [
+      { capability_id: "change-quality-qualification", required: true },
+    ],
+  });
+
+  const duplicateObs = qualifyDomainPackExecution({
+    manifest,
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: readyGuard,
+    registered_capabilities: [
+      {
+        capability_id: "change-quality-qualification",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: false,
+        requires_network: false,
+      },
+      {
+        capability_id: "change-quality-qualification",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: true,
+        requires_network: false,
+      },
+    ],
+  });
+  assert.equal(duplicateObs.qualified, false);
+  const dupCodes = new Set(duplicateObs.violations.map((v) => v.code));
+  assert.ok(dupCodes.has("duplicate_registered_capability_observation"));
+  assert.ok(dupCodes.has("builtin_capability_not_ready"));
+
+  // Barrel helper exports preserved for domain_pack consumers.
+  assert.equal(
+    findForbiddenLocalPathKey({ nested: { local_path: "/tmp/x" } }, "root"),
+    "root.nested.local_path",
+  );
+  assert.equal(isSafeRelativeEntrypoint("operators/run.ts"), true);
+  assert.equal(isSafeRelativeEntrypoint("../escape.ts"), false);
+
+  // Direct runtime handlers and Effect RPC lazy dispatch match canonical output.
+  const directValidated = validateDomainPackManifestFromRuntime({ manifest });
+  assert.equal(directValidated.ok, true);
+
+  const handlers = createEffectRuntimeHandlers({
+    fingerprint: "test-fingerprint",
+    requestShutdown: () => {},
+  });
+  const rpcValidated = (await dispatchEffectRuntimeMethod(
+    handlers,
+    "domain_pack.manifest.validate",
+    { manifest },
+  )) as Record<string, unknown>;
+  assert.deepEqual(rpcValidated, directValidated);
+
+  const qualifyParams = {
+    manifest,
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: readyGuard,
+    registered_capabilities: [
+      {
+        capability_id: "change-quality-qualification",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: true,
+        requires_network: false,
+      },
+    ],
+  };
+  const directQualified = qualifyDomainPackExecutionFromRuntime(qualifyParams);
+  const rpcQualified = (await dispatchEffectRuntimeMethod(
+    handlers,
+    "domain_pack.manifest.qualify",
+    qualifyParams,
+  )) as Record<string, unknown>;
+  assert.equal(rpcQualified.qualified, true);
+  assert.deepEqual(rpcQualified, directQualified);
 });
