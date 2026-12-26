@@ -732,18 +732,28 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
         || !(posix.isAbsolute(checkout) || win32.isAbsolute(checkout))))) {
     throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
   }
+  const returning = params.returned_workspace_contract !== undefined;
+  if (returning && (!absent || !turn || turn.status !== "running" || turn.origin !== "native_loopx")) {
+    throw new EffectRuntimeRequestError("only an active native Turn may return a workspace-independent result");
+  }
   if (absent) {
-    const contract = jsonObject(params.workspace_contract);
+    const contracts = returning ? [params.workspace_contract, params.returned_workspace_contract] : [params.workspace_contract];
     const preview = !turn && request.turn_instance_id === "managed-session.preview" && request.todo_id === null;
-    const independent = typeof request.todo_id === "string" && contract?.todo_id === request.todo_id
-      && contract.requirement === "not_required" && session.continue_goal === true;
+    const independent = typeof request.todo_id === "string" && session.continue_goal === true
+      && contracts.every(value => {
+        const contract = jsonObject(value);
+        return contract?.todo_id === request.todo_id && contract?.requirement === "not_required";
+      });
     if (restoring || params.observed_worktree !== undefined || !hasWorktreeRegistration(session)
         || request.work_kind !== "native_turn" || request.advancement_choices !== undefined
         || request.creation_request !== undefined || !(preview || independent)) {
       throw new EffectRuntimeRequestError("this task requires its original managed worktree");
     }
   }
-  const delivery = absent ? goal.workspace_path : checkout ?? goal.workspace_path;
+  // A return retains the original actor. The project fallback only applies
+  // when starting independent work after the checkout disappeared.
+  const delivery = absent && !(returning && actor.workspace_path === checkout)
+    ? goal.workspace_path : checkout ?? goal.workspace_path;
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
@@ -975,6 +985,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
+  if (returning) return {result_only: true};
   if (params.progress_settlement !== undefined) {
     const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
       ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))

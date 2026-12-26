@@ -85,6 +85,26 @@ test("a managed work identity is registration-bound and never chosen from the ex
   assert.equal(linked.workspace_path, path);
   assert.equal(linked.goal_workspace_path, goal.workspace_path);
   assert.throws(() => admitManagedSessionTurn({...scoped, request: {...scoped.request, goal_workspace_path: path}}));
+  const inspection = {...scoped.request, todo_id: "todo_review"};
+  const workspaceProof = {todo_id: inspection.todo_id, requirement: "not_required"};
+  const answering = {...scoped.session, managed_worktree_registration: "3".repeat(64),
+    continue_goal: true, active_turn_id: "current"};
+  const live = {turn_id: "current", session_id: session.session_id, status: "running",
+    origin: "native_loopx", loopx_execution: true, loopx_request: inspection};
+  const returned = {...params, request: inspection, session: answering, turn: live, absent_checkout: path,
+    workspace_contract: workspaceProof, returned_workspace_contract: workspaceProof};
+  // The receipt check grants neither a working directory nor a fresh launch.
+  assert.deepEqual(admitManagedSessionTurn(returned), {result_only: true});
+  for (const mismatch of [{turn: null}, {turn: {...live, status: "starting"}},
+    {turn: {...live, turn_id: "other"}}, {turn: {...live, loopx_request: request}},
+    {session: {...answering, continue_goal: false}}, {goal_active: false},
+    {goal: {...goal, goal_instance_id: "later"}}, {observed_worktree: path},
+    {workspace_contract: {...workspaceProof, requirement: "required"}},
+    {returned_workspace_contract: {...workspaceProof, requirement: "unknown"}},
+    {returned_workspace_contract: {...workspaceProof, todo_id: "todo_other"}},
+    {returned_workspace_contract: undefined}]) {
+    assert.throws(() => admitManagedSessionTurn({...returned, ...mismatch}));
+  }
   const repair = {...params, registered_repository: "git:example.test/org/project",
     workspace_repair: {should_run: true, effective_action: "agent_workspace_repair", workspace_repair_allowed: true,
       workspace_guard: {agent_id: request.actor.agent_id, action: "move_to_independent_worktree",
