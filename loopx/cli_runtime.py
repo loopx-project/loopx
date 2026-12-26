@@ -864,7 +864,10 @@ def _dispatch_common_command(
         from .cli_commands.registry_admin import handle_registry_admin_command
 
         return handle_registry_admin_command(
-            args, registry_path=registry_path, print_payload=print_payload,
+            args,
+            registry_path=registry_path,
+            print_payload=print_payload,
+            registry_was_supplied=bool(registry_was_configured),
         )
     if args.command == "host-mode-plan":
         from .cli_commands.host_mode_plan import handle_host_mode_plan_command

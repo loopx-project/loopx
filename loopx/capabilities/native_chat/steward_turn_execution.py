@@ -72,6 +72,15 @@ def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
     return not any(marker in lowered for marker in _INTERNAL_CONTROL_PAYLOAD_MARKERS)
 
 
+def _managed_answer(built: Mapping[str, object]) -> str:
+    from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
+
+    summary = str(built.get("summary") or "")
+    if built.get("result_kind") == "wait" and ENVELOPED_SHA256_PATTERN.fullmatch(summary):
+        return str(built.get("next_action") or "")
+    return summary
+
+
 def _resolve_live_steered_wait_answer(
     store: object,
     *,
@@ -436,25 +445,28 @@ def execute_steward_turn(
     def report_lease_proof() -> dict[str, object]:
         return host._task_lease_proof(request, report_lease)
 
-    def current_session(observed: dict[str, object] | None) -> None:
+    def current_session(observed: dict[str, object] | None, *, returning: bool = False) -> None:
         fresh = host.store.load_turn(session_id, turn_id)
-        host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
+        if returning and managed_turn is not None:
+            managed_turn.admit(request, turn=fresh, selection_recovery=selection_recovery, returning=True)
+        else:
+            host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
             raise ValueError("the original steward native thread changed")
 
     def current(
         observed: dict[str, object] | None = None,
         *,
-        allow_settled_self_release: bool = False,
+        after_reply: bool = False,
     ) -> None:
-        current_session(observed)
+        current_session(observed, returning=after_reply)
         if report_lease:
             report_lease_proof()
         if managed_lease and managed_lease_request is not None:
             host._task_lease_proof(
                 managed_lease_request,
                 managed_lease,
-                allow_settled_self_release=allow_settled_self_release,
+                allow_settled_self_release=after_reply and not report_work,
             )
 
     def observation_policy() -> dict[str, object]:
@@ -957,7 +969,7 @@ def execute_steward_turn(
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None, allow_settled_self_release=not report_work)
+        current(None, after_reply=True)
         if task_validation and task_validation.observing_undeclared_task:
             task_validation.recheck_observation()
         built, may_correct = _finalize_candidate_and_build_result(
@@ -998,7 +1010,7 @@ def execute_steward_turn(
             may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
                            and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
-            managed_answer = str(built.get("summary") or "")
+            managed_answer = _managed_answer(built)
         # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
@@ -1097,7 +1109,7 @@ def execute_steward_turn(
             )
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None, allow_settled_self_release=True)
+        current(None, after_reply=True)
         raw_kind = _remediation_raw_reply_matches_turn(
             str(response.get("message") or ""),
             expected_turn_key=str(native_request.get("turn_key") or ""),
@@ -1131,7 +1143,7 @@ def execute_steward_turn(
         if built.get("result_kind") != raw_kind:
             return None
         if managed_turn or steward_advancement:
-            managed_answer = str(built.get("summary") or "")
+            managed_answer = _managed_answer(built)
         if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
             next_action = built.get("next_action")
             stopped_answer = managed_answer if raw_kind == "user_action_required" else ""

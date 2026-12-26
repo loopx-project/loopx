@@ -97,8 +97,7 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     store = ChatSessionStore(tmp_path, startup_maintenance=False)
     assert current() == changed
     index = managed_history(store, sid, initial)
-    assert index.earlier_choices(store, sid, changed, []) == [stop]
-    assert index.earlier_choices(store, sid, changed, [stop]) == []
+    assert list(index.earlier_choices(store, sid, changed)) == [stop]
     # A later replan cannot grant another segment after a human stop or
     # retroactively qualify a use if the original replan loses its binding.
     replan(task)
@@ -112,11 +111,11 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     stop.pop("_automatic_continuation")
     path.write_text(json.dumps(stop))
     index = managed_history(store, sid, initial)
-    assert index.earlier_choices(store, sid, changed, []) == [stop]
+    assert list(index.earlier_choices(store, sid, changed)) == [stop]
     assert (task, changed[task]) not in index.first
     assert (task, changed[task]) not in index.last
     path.write_text(json.dumps({**stop, "_automatic_continuation": False}))
-    assert managed_history(store, sid, initial).earlier_choices(store, sid, changed, []) == []
+    assert list(managed_history(store, sid, initial).earlier_choices(store, sid, changed)) == []
 
     # Slot reconstruction uses the last observation before that slot.
     # A selected task locates a manual submission even without a request
@@ -140,6 +139,31 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     assert index.explicit_before(task, None) == later["turn_id"]
     assert index.explicit_before(other, None) is None
     assert index.explicit_before(task, {"created_at": "invalid"}) is None
+
+
+def test_cold_choice_index_retains_unresolved_stops_across_pages(tmp_path):
+    sid = "original"
+    store = ChatSessionStore(tmp_path)
+    revisions = {f"todo_{i}": f"advancement.{i:040x}" for i in range(65)}
+    for i, (task, revision) in enumerate(revisions.items()):
+        choices = {task: revision}
+        path = store._turn_path(sid, f"t{i}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": CHAT_TURN_SCHEMA_VERSION, "session_id": sid, "turn_id": path.stem,
+            "_automatic_continuation": True, "loopx_execution": True, "origin": "native_loopx",
+            "client_turn_id": "managed." + choice_operation(choices), "status": "completed",
+            "created_at": f"2025-01-01T00:{i // 60:02}:{i % 60:02}Z",
+            "loopx_request": {"advancement_choices": choices},
+            "response": {"native_loopx": {"status": "stopped", "result_kind": "wait",
+                         "agent_selection": {"todo_id": task, "host_invoked": True}}},
+        }))
+    store = ChatSessionStore(tmp_path, startup_maintenance=False)
+    index = managed_history(store, sid, revisions)
+    assert [t["turn_id"] for t in index.earlier_choices(store, sid, revisions)] == [f"t{i}" for i in range(65)]
+    store._turn_path(sid, "t0").unlink()
+    with pytest.raises(ValueError, match="unavailable"):
+        list(index.earlier_choices(store, sid, revisions))
 
 
 def test_long_reopened_chain_rechecks_changed_receipts_and_only_loads_the_frontier(tmp_path):

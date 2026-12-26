@@ -44,7 +44,7 @@ from .managed_retry import (
     _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
-    needs_settlement_journal, steered_wait, task_stop_observation, _owned_execution,
+    needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
 from .startup_timing import slow_startup
 from .steward_commands import (
@@ -507,6 +507,7 @@ def _next_advancement(
             break
         # Include the same bounded retries on later steps as on the first.
         primary = cache.get(operation)
+        precommit_checked = (operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX) in cache
         if (index is not None and index.unretried_progress(operation)
                 and (_completed_native_execution(primary) or {}).get("result_kind") == "validated_progress"):
             # The primary was just re-read. A speculative retry miss scans the entire session.
@@ -517,7 +518,10 @@ def _next_advancement(
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
         if (latest is not None and primary is not None
-                and (latest is primary or latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)):
+                and (latest is primary or (
+                    latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+                    and not precommit_checked
+                ))):
             # Read persisted retries even when binding a choice. Only the idle
             # pump can offer a missing attempt, never a read-only recheck.
             retry, resolved = retry_candidate(store, actor, operation, primary, probe)
@@ -537,12 +541,9 @@ def _next_advancement(
                 due_ms = quota_cooldown_due_ms(latest)
                 if controller is not None and due_ms is not None and due_ms > time.time_ns() // 1_000_000:
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
-        if (latest is not None and quota_recover is not None
-                and (latest_op != operation or not choices
-                     or latest.get("error_code") == "server_restarted"
-                     or latest.get("status") == "interrupted"
-                     or (_completed_native_execution(latest) or {}).get("error_code") == "lock_acquire_timeout")):
-            quota_retry = None if past else quota_recover(operation, latest_op, latest)
+        # Core checks the original attempt, including a choice that failed before selection.
+        if latest is not None and quota_recover is not None and not past:
+            quota_retry = quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
                     return None
@@ -593,11 +594,12 @@ def _next_advancement(
         elif result is None and len(todo_ids) == 1:
             result = progress_after_failed_start(store, actor, next(iter(todo_ids)), slot, first, turn, following)
             substituted = True
-        # Carry an interrupted bound attempt in its own slot. Its journal
+        # Carry an unsettled bound attempt in its own slot. Its journal
         # and a fresh wake must both qualify before we can offer more work.
-        interrupted = (result is None and original is not None and "status" not in original
-                       and not choices and max_turns is None and controller is not None and len(todo_ids) == 1)
-        if interrupted:
+        unsettled = (result is None and original is not None
+                     and ("status" not in original or original.get("result_kind") == "validation_failed")
+                     and not choices and max_turns is None and controller is not None and len(todo_ids) == 1)
+        if unsettled:
             result, substituted = original, False
         if result is None:
             # A missing earlier selection in an already advanced sequence
@@ -609,7 +611,7 @@ def _next_advancement(
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else {}
         if not isinstance(lineage, Mapping):
             return None
-        tid = next(iter(todo_ids)) if interrupted else lineage.get("todo_id")
+        tid = next(iter(todo_ids)) if unsettled else lineage.get("todo_id")
         if not isinstance(tid, str) or tid not in todo_ids:
             return None
         if substituted:
@@ -620,7 +622,7 @@ def _next_advancement(
             if newer is not None:
                 result = newer
                 recovered.add(tid)
-        if prefix and not interrupted:
+        if prefix and not unsettled:
             actual = result.get("receipt")
             if (not isinstance(actual, Mapping) or not isinstance(actual.get("turn_key"), str)
                     or not isinstance(actual.get("settlement_effect_id"), (str, type(None)))
@@ -628,14 +630,14 @@ def _next_advancement(
                     or actual.get("settlement_effect_id") in effects):
                 return None
         writeback = not choices and max_turns is None and needs_settlement_journal(result)
-        if controller is not None and (result.get("status") == "stopped" or writeback or interrupted) and not substituted:
+        if controller is not None and (result.get("status") == "stopped" or writeback or unsettled) and not substituted:
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
                 latest = i == len(attempts) - 1
                 observation = task_stop_observation(controller, session, owner, turn, result, latest=latest)
-                if interrupted and observation and (observation["turn_key"] in keys
+                if unsettled and observation and (observation["turn_key"] in keys
                         or observation["identity"].get("effect_id") in effects):
                     return None
                 if latest:
@@ -651,7 +653,9 @@ def _next_advancement(
     final_turn = attempts[-1][1]
     due = False
 
-    def observe_stop(receipt: ValidatedTurnReceipt | None) -> None:
+    def observe_stop(
+        receipt: ValidatedTurnReceipt | None, retry: Mapping[str, Any] | None = None,
+    ) -> None:
         # A journal can close an attempt without providing a progress receipt.
         nonlocal due
         if receipt is None or receipt.status == "stopped":
@@ -660,70 +664,41 @@ def _next_advancement(
                 return
             deadline = None
             if wake_decision and not choices and candidate_operation and max_turns is None:
-                from ...control_plane.runtime.time import parse_timestamp
                 from .managed_route import reviewed_after_wait
 
                 decision = wake_decision
-                stop_dt = parse_timestamp((proof or {}).get("stop")) or parse_timestamp(final_turn.get("completed_at"))
-                superseded_stop = (
-                    receipt is not None
-                    and receipt.result_kind in ("wait", "user_action_required")
-                    and (
-                        owner_wake
-                        or (
-                            getattr(index, "latest_stop_superseder", None) is not None
-                            and stop_dt is not None
-                            and index.latest_stop_superseder > stop_dt
-                        )
-                    )
+                reopened = receipt is not None and superseded_stop(
+                    last, owner_wake, index, (proof or {}).get("stop") or final_turn.get("completed_at"),
                 )
-                if (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
-                    # A malformed host reply is not an external dependency. Allow bounded
-                    # rechecks with exponential cooldown on consecutive empty replies so
-                    # transient CLI glitches recover without tight spin loops.
-                    consecutive_waits = 0
-                    for prior_exec in reversed(executions):
-                        if prior_exec.get("result_kind") == "wait":
-                            consecutive_waits += 1
-                        else:
-                            break
-                    incomplete = False
-                    if proof and proof.get("incomplete_result") is True and not proof.get("delivered_live_steer"):
-                        if consecutive_waits <= 1:
-                            incomplete = True
-                        elif consecutive_waits <= 4:
-                            if stop_dt is not None:
-                                cooldown_s = min(1800, 300 * (2 ** (consecutive_waits - 2)))
-                                retry_due_ms = int((stop_dt.timestamp() + cooldown_s) * 1000)
-                                if time.time_ns() // 1_000_000 >= retry_due_ms:
-                                    incomplete = True
-                                else:
-                                    deadline = retry_due_ms
-                    if (proof and receipt is None) or (receipt is not None and receipt.result_kind in ("wait", "user_action_required") and (
-                        (proof and incomplete) or superseded_stop or (
-                            proof and receipt.result_kind == "wait"
+                nominated = (decision.get("selected_todo") or {}).get("todo_id") == final_todo
+                if retry is not None and not reopened and not retry.get("recheck"):
+                    # Even a fresh nomination of this same task must honor the window.
+                    deadline = retry.get("next_eligible_at_ms")
+                else:
+                    if not nominated and (reopened or (proof and (
+                        receipt is None or retry is not None or (
+                            receipt.result_kind == "wait"
                             and reviewed_after_wait(store, controller, actor, index, final_turn, final_todo)
                         )
-                    )):
-                        candidate = recheck(final_todo)
-                        if not candidate:
+                    ))):
+                        decision = recheck(final_todo)
+                        if not decision:
                             return
-                        decision = candidate
-                if (superseded_stop and decision.get("should_run") is True
-                        and (decision.get("selected_todo") or {}).get("todo_id") == final_todo):
-                    due = True
-                    return
-                if proof:
-                    followup = scheduled_turn_followups(
-                        continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
-                    )
-                    if followup and followup[0].get("resume_todo_id") == final_todo:
-                        # A reopened bound task is eligible again. Only an
-                        # earlier explicit choice can restore a selection.
+                    if (reopened and decision.get("should_run") is True
+                            and (decision.get("selected_todo") or {}).get("todo_id") == final_todo):
                         due = True
                         return
-                    if followup:
-                        deadline = followup[0].get("next_eligible_at_ms")
+                    if proof:
+                        followup = scheduled_turn_followups(
+                            continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
+                        )
+                        if followup and followup[0].get("resume_todo_id") == final_todo:
+                            # A reopened bound task is eligible again. Only an
+                            # earlier explicit choice can restore a selection.
+                            due = True
+                            return
+                        if followup:
+                            deadline = followup[0].get("next_eligible_at_ms")
             if on_retained:
                 on_retained(previous, final_turn, False, proof)
             if on_user_action_stop and receipt is not None and receipt.result_kind == "user_action_required":

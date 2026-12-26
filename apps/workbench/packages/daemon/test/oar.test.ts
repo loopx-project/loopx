@@ -229,3 +229,70 @@ test('device authorization stays pending until the runtime confirms login; cance
   assert.equal(cancelled.state().status, 'cancelled');
   assert.equal(success, 1);
 });
+
+test('tool_call_input_delta parses JSON once when top-level object closes and handles nested braces/escapes', () => {
+  const originalParse = JSON.parse;
+  let parseCalls = 0;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parseCalls += 1;
+    return originalParse(...args);
+  }) as typeof JSON.parse;
+  try {
+    const events: EmittedEvent[] = [];
+    const text = new Map<string, string>();
+    const base = { seq: 1, sessionId: 'root', agentPath: [], callId: 'nested' };
+    const chunks = [
+      '{"note":"}',
+      '\\\\\\"still-str',
+      '","obj":{"k":',
+      '1},"tail":',
+      'true}',
+    ];
+    projectOarEvent({ ...base, kind: 'tool_call_started', tool: 'write' } as Event, hooks(events), 'root', text);
+    for (const delta of chunks) {
+      projectOarEvent({ ...base, kind: 'tool_call_input_delta', delta } as Event, hooks(events), 'root', text);
+    }
+    // Only the final closing delta triggers JSON.parse (note JSON.stringify in id does not call JSON.parse).
+    assert.equal(parseCalls, 1);
+    const updates = events.filter(e => e.type === 'tool.update');
+    for (let i = 0; i < chunks.length - 1; i += 1) {
+      assert.equal(updates[i].data.input, undefined);
+    }
+    assert.deepEqual(updates.at(-1)?.data.input, { note: '}\\"still-str', obj: { k: 1 }, tail: true });
+
+    // Trailing whitespace keeps parsed input without re-parsing; trailing garbage invalidates it.
+    projectOarEvent({ ...base, kind: 'tool_call_input_delta', delta: '   ' } as Event, hooks(events), 'root', text);
+    assert.equal(parseCalls, 1);
+    assert.deepEqual(events.at(-1)?.data.input, { note: '}\\"still-str', obj: { k: 1 }, tail: true });
+
+    projectOarEvent({ ...base, kind: 'tool_call_input_delta', delta: 'oops' } as Event, hooks(events), 'root', text);
+    assert.equal(parseCalls, 1);
+    assert.equal(events.at(-1)?.data.input, undefined);
+
+    // Authoritative replacement resets buffer cleanly.
+    projectOarEvent({ ...base, kind: 'tool_call_input', input: '{"ok":true}' } as Event, hooks(events), 'root', text);
+    assert.deepEqual(events.at(-1)?.data.input, { ok: true });
+    assert.equal(parseCalls, 2);
+  } finally {
+    JSON.parse = originalParse;
+  }
+});
+
+test('compaction_started and compaction_ended project root context.compaction events and reuse fallback ids', () => {
+  const events: EmittedEvent[] = [];
+  const text = new Map<string, string>();
+  const root = { sessionId: 'root', agentPath: [] as string[] };
+  projectOarEvent({ ...root, seq: 10, kind: 'compaction_started', trigger: 'auto' } as Event, hooks(events), 'root', text);
+  projectOarEvent({ sessionId: 'root', agentPath: ['child'], seq: 11, kind: 'compaction_started', compactionId: 'child-c' } as Event, hooks(events), 'root', text);
+  projectOarEvent({ ...root, seq: 11, kind: 'compaction_ended', outcome: 'unknown' as never } as Event, hooks(events), 'root', text);
+  projectOarEvent({ ...root, seq: 12, kind: 'compaction_ended', outcome: 'aborted', trigger: 'manual' } as Event, hooks(events), 'root', text);
+  projectOarEvent({ ...root, seq: 20, kind: 'compaction_started', compactionId: 'cmp-2' } as Event, hooks(events), 'root', text);
+  projectOarEvent({ ...root, seq: 21, kind: 'compaction_ended', compactionId: 'cmp-2', outcome: 'completed' } as Event, hooks(events), 'root', text);
+
+  assert.deepEqual(events, [
+    { type: 'context.compaction', data: { id: 'oar-compaction-10', status: 'in_progress', automatic: true } },
+    { type: 'context.compaction', data: { id: 'oar-compaction-10', status: 'cancelled', automatic: false } },
+    { type: 'context.compaction', data: { id: 'cmp-2', status: 'in_progress' } },
+    { type: 'context.compaction', data: { id: 'cmp-2', status: 'completed' } },
+  ]);
+});

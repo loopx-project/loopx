@@ -1596,7 +1596,7 @@ class ChatSessionLifecycleMixin:
             oar_bloat_rotated = bool(
                 resume_unrestricted_oar
                 and should_rotate_bloated_agy_oar_thread(
-                    self.store,
+                    self,
                     session=session,
                     selected_agent=str(selected_agent),
                     native_resume=native_resume,

@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import re
@@ -189,24 +190,18 @@ def oar_chat_model_options(
         flight.event.set()
 
 
-DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS = 420.0
 DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES = 12 * 1024 * 1024
 _AGY_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _AGY_STREAM_TIMEOUT_MARKERS = ("stream idle timeout", "context deadline exceeded")
 
 
-def managed_oar_antigravity_idle_timeout_seconds(configured: float | None) -> float | None:
-    """Bound silent upstream stream-timeout stalls on managed Antigravity OAR turns."""
-    if configured is not None:
-        return configured
-    raw = os.environ.get("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS")
-    if raw is not None and raw.strip():
-        try:
-            parsed = float(raw.strip())
-        except ValueError:
-            return DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS
-        return None if parsed <= 0 else parsed
-    return DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS
+def _agy_idle_override() -> float | None:
+    """Silence alone is not a failure. Honor an explicit operator limit."""
+    try:
+        seconds = float(os.environ.get("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "0"))
+    except ValueError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 def _agy_oar_max_transcript_bytes() -> int:
@@ -219,7 +214,7 @@ def _agy_oar_max_transcript_bytes() -> int:
     return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
 
 
-def _latest_terminal_managed_failure_or_untyped(store: Any, session: Mapping[str, Any]) -> bool:
+def _latest_terminal_managed_failure_or_untyped(controller: Any, session: Mapping[str, Any]) -> bool:
     if session.get("last_error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
         return True
     sid = str(session.get("session_id") or "")
@@ -227,6 +222,7 @@ def _latest_terminal_managed_failure_or_untyped(store: Any, session: Mapping[str
         return False
     from .store import TERMINAL_TURN_STATES
 
+    store = controller.store
     seen: set[str] = set()
     try:
         messages = store.messages(sid)
@@ -254,20 +250,21 @@ def _latest_terminal_managed_failure_or_untyped(store: Any, session: Mapping[str
             if nlx.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
                 return True
             if nlx.get("result_kind") == "wait":
-                host_res = nlx.get("host_result")
-                if isinstance(host_res, Mapping) and host_res.get("classification") == "no_typed_host_result":
-                    return True
-                rec = nlx.get("receipt")
-                if isinstance(rec, Mapping) and rec.get("result_kind") == "wait":
-                    msg = str((turn.get("response") or {}).get("message") or "")
-                    if "等待后续执行条件" in msg:
-                        return True
+                from ..capabilities.native_chat.managed_progress import stopped_wait_reason
+
+                # Older host-only results carry the explicit diagnostic inline.
+                if "receipt" not in nlx:
+                    host = nlx.get("host_result")
+                    return isinstance(host, Mapping) and host.get("classification") == "no_typed_host_result"
+                if turn.get("session_id") != sid:
+                    return False
+                return stopped_wait_reason(controller, store, turn, nlx) == "no_typed_host_result"
         return False
     return False
 
 
 def should_rotate_bloated_agy_oar_thread(
-    store: Any, *, session: Mapping[str, Any], selected_agent: str, native_resume: str | None,
+    controller: Any, *, session: Mapping[str, Any], selected_agent: str, native_resume: str | None,
 ) -> bool:
     """Rotate managed agy-cli OAR sessions off bloated or stream-stalled upstream threads."""
     if not (session.get("managed_agent_id") and selected_agent == "agy-cli" and native_resume):
@@ -290,7 +287,7 @@ def should_rotate_bloated_agy_oar_thread(
         size = 0
     if size >= max_bytes:
         return True
-    if not _latest_terminal_managed_failure_or_untyped(store, session):
+    if not _latest_terminal_managed_failure_or_untyped(controller, session):
         return False
     if size >= max(1, max_bytes // 3):
         return True
@@ -778,11 +775,9 @@ class OarChatAdapter:
                 session_primed=self._turn_prompt_primed,
             )
         )
-        effective_idle_timeout = (
-            managed_oar_antigravity_idle_timeout_seconds(self.idle_timeout_sec)
-            if self.runtime_id == "antigravity" and self.permission_mode == "unrestricted_explicit"
-            else self.idle_timeout_sec
-        )
+        idle_timeout = self.idle_timeout_sec
+        if idle_timeout is None and self.runtime_id == "antigravity" and self.permission_mode == "unrestricted_explicit":
+            idle_timeout = _agy_idle_override()
         try:
             prompt_result = turn.prompt(
                 client,
@@ -796,7 +791,7 @@ class OarChatAdapter:
                 },
                 on_event=on_stream_event,
                 timeout=self.hard_timeout_sec,
-                idle_timeout=effective_idle_timeout,
+                idle_timeout=idle_timeout,
                 launch_guard=launch_guard,
             )
         except OarHostError as exc:
