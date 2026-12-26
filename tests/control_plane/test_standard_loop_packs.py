@@ -176,6 +176,72 @@ def test_standard_loop_pack_runner_rejects_unknown_pack() -> None:
     assert rejected.returncode != 0
 
 
+def test_standard_loop_pack_runner_rejects_conflicting_flags_and_authority_escalation(
+    tmp_path: Path,
+) -> None:
+    valid_manifest = PACKS_ROOT / "issue-fix" / "manifest.json"
+    conflict_proc = subprocess.run(
+        [
+            sys.executable,
+            str(RUNNER),
+            "--manifest",
+            str(valid_manifest),
+            "--pack",
+            "issue-fix",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert conflict_proc.returncode == 2
+    assert "--manifest cannot be combined with --pack" in conflict_proc.stderr
+
+    escalating = json.loads(valid_manifest.read_text(encoding="utf-8"))
+    escalating["authority_policy"]["grants_merge_authority"] = True
+    escalating_path = tmp_path / "escalating.json"
+    escalating_path.write_text(json.dumps(escalating), encoding="utf-8")
+    esc_proc = subprocess.run(
+        [sys.executable, str(RUNNER), "--manifest", str(escalating_path), "--format", "json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert esc_proc.returncode == 1
+    esc_payload = json.loads(esc_proc.stdout)
+    assert esc_payload["ok"] is False
+    assert esc_payload["packs"][0]["stage"] == "manifest_validation"
+
+
+def test_standard_loop_pack_runner_live_byoc_fails_closed_without_host_isolation() -> None:
+    clean_env = dict(os.environ)
+    clean_env.pop("LOOPX_BYOC_ZERO_EGRESS", None)
+    live_proc = subprocess.run(
+        [
+            sys.executable,
+            str(RUNNER),
+            "--pack",
+            "exact-head-pr-review",
+            "--validate-only",
+            "--live-byoc",
+            "--format",
+            "json",
+        ],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert live_proc.returncode == 1
+    live_payload = json.loads(live_proc.stdout)
+    assert live_payload["ok"] is False
+    assert live_payload["byoc_observation_mode"] == "live_host_probe"
+    assert live_payload["packs"][0]["byoc_observation_mode"] == "live_host_probe"
+    assert live_payload["packs"][0]["stage"] == "qualification"
+
+
 def test_bilingual_standard_loop_pack_guides_declare_node24_and_stay_neutral() -> None:
     en_guide = (REPO_ROOT / "docs" / "guides" / "standard-loop-packs.md").read_text(
         encoding="utf-8"
@@ -188,3 +254,7 @@ def test_bilingual_standard_loop_pack_guides_declare_node24_and_stay_neutral() -
     assert "Node.js 22" not in en_guide
     assert "synthetic_offline_preview" in en_guide
     assert "synthetic_offline_preview" in zh_guide
+    assert "--live-byoc" in en_guide
+    assert "--live-byoc" in zh_guide
+    assert "live_host_probe" in en_guide
+    assert "live_host_probe" in zh_guide

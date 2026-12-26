@@ -23,6 +23,7 @@ Run a single pack, validate a custom manifest file, or emit machine-readable JSO
 uv run --extra test python examples/loop-packs/run-standard-packs.py --pack exact-head-pr-review --format json
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
 uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
 ```
 
 Every run:
@@ -31,7 +32,8 @@ Every run:
    files, and malformed JSON), validates it through the TypeScript single owner
    (`loopx/control_plane/domain_pack/manifest.ts`), and verifies non-escalating
    authority (`grants_goal_authority: false`, `grants_merge_authority: false`)
-   plus clearly labeled synthetic offline BYOC preview qualification.
+   plus clearly labeled synthetic offline BYOC preview qualification (or live
+   host BYOC probing when `--live-byoc` is passed).
 2. Executes each pack's verification smoke inside an isolated temporary `HOME`
    and `LOOPX_RUNTIME_ROOT` so your personal LoopX state is never touched.
 

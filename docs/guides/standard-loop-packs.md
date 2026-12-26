@@ -52,14 +52,17 @@ qualification without running subprocesses, or to validate your own custom
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
 uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
 ```
 
-> **Qualification boundary:** The starter runner evaluates manifests against a
-> clearly labeled synthetic offline BYOC guard preview
+> **Qualification boundary:** By default, the starter runner evaluates manifests
+> against a clearly labeled synthetic offline BYOC guard preview
 > (`byoc_observation_mode: "synthetic_offline_preview"`) so external
 > contributors can run all checks locally without modifying host networking.
-> For live host BYOC zero-egress enforcement, run inside an isolated
-> loopback-only environment with `LOOPX_BYOC_ZERO_EGRESS=1`.
+> Pass `--live-byoc` inside an isolated loopback-only environment with
+> `LOOPX_BYOC_ZERO_EGRESS=1` to run the live host probe
+> (`byoc_observation_mode: "live_host_probe"`), which fails closed when OS-level
+> zero-egress isolation is not ready.
 
 ## Anatomy of a Standard Pack
 

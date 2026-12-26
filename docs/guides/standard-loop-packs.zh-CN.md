@@ -46,12 +46,14 @@ uv run --extra test python examples/loop-packs/run-standard-packs.py --pack long
 ```bash
 uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --format json
 uv run --extra test python examples/loop-packs/run-standard-packs.py --manifest path/to/manifest.json --format json
+uv run --extra test python examples/loop-packs/run-standard-packs.py --validate-only --live-byoc --format json
 ```
 
-> **验证边界说明：** 样板运行器使用明确标注的离线合成 BYOC 预览守卫
+> **验证边界说明：** 样板运行器默认使用明确标注的离线合成 BYOC 预览守卫
 > （`byoc_observation_mode: "synthetic_offline_preview"`），方便外部贡献者在本地直接跑通；
 > 如需真实宿主 BYOC 零外发强制校验，请在隔离的 loopback-only 环境中设置
-> `LOOPX_BYOC_ZERO_EGRESS=1`。
+> `LOOPX_BYOC_ZERO_EGRESS=1` 并显式传入 `--live-byoc`
+> （`byoc_observation_mode: "live_host_probe"`，宿主隔离未就绪时将 fail-closed 拒绝）。
 
 ## 标准包结构
 

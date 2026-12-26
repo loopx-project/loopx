@@ -128,8 +128,12 @@ def verify_manifest_file(
     *,
     slug: str = "custom",
     check_repo_entrypoints: bool = False,
+    live_byoc: bool = False,
 ) -> dict[str, Any]:
-    """Validate and preview-qualify a single manifest JSON file fail-closed."""
+    """Validate and qualify a single manifest JSON file fail-closed."""
+    observation_mode = (
+        "live_host_probe" if live_byoc else "synthetic_offline_preview"
+    )
     try:
         raw_manifest = _load_manifest_regular_file(manifest_path)
     except ValueError as exc:
@@ -137,6 +141,7 @@ def verify_manifest_file(
             "slug": slug,
             "ok": False,
             "stage": "manifest_read",
+            "byoc_observation_mode": observation_mode,
             "error": str(exc),
         }
 
@@ -146,6 +151,7 @@ def verify_manifest_file(
             "slug": slug,
             "ok": False,
             "stage": "manifest_validation",
+            "byoc_observation_mode": observation_mode,
             "violations": validation.get("violations", []),
         }
 
@@ -162,38 +168,52 @@ def verify_manifest_file(
                 "slug": slug,
                 "ok": False,
                 "stage": "entrypoint_check",
+                "byoc_observation_mode": observation_mode,
                 "missing_entrypoints": missing_entrypoints,
             }
 
-    qualification = qualify_domain_pack_execution(
-        raw_manifest,
-        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
-        byoc_guard={
-            "ready": True,
-            "reason": "offline_preview_synthetic",
-            "telemetry_suppressed": True,
-        },
-        mounted_verify_tree_packs=[],
-        available_capabilities=capability_ids,
-    )
+    if live_byoc:
+        qualification = qualify_domain_pack_execution(
+            raw_manifest,
+            env=dict(os.environ),
+            mounted_verify_tree_packs=[],
+            available_capabilities=capability_ids,
+        )
+    else:
+        qualification = qualify_domain_pack_execution(
+            raw_manifest,
+            env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+            byoc_guard={
+                "ready": True,
+                "reason": "offline_preview_synthetic",
+                "telemetry_suppressed": True,
+            },
+            mounted_verify_tree_packs=[],
+            available_capabilities=capability_ids,
+        )
     if not qualification.get("qualified"):
         return {
             "slug": slug,
             "ok": False,
             "stage": "qualification",
-            "byoc_observation_mode": "synthetic_offline_preview",
+            "byoc_observation_mode": observation_mode,
             "violations": qualification.get("violations", []),
         }
 
+    authority_policy = manifest.get("authority_policy", {})
     return {
         "slug": slug,
         "pack_id": manifest["pack_id"],
         "title": manifest["title"],
         "manifest_digest": validation["manifest_digest"],
         "receipt_digest": qualification["receipt_digest"],
-        "byoc_observation_mode": "synthetic_offline_preview",
-        "grants_goal_authority": False,
-        "grants_merge_authority": False,
+        "byoc_observation_mode": observation_mode,
+        "grants_goal_authority": bool(
+            authority_policy.get("grants_goal_authority", False)
+        ),
+        "grants_merge_authority": bool(
+            authority_policy.get("grants_merge_authority", False)
+        ),
         "smoke_executed": False,
         "duration_seconds": 0.0,
         "ok": True,
@@ -201,7 +221,10 @@ def verify_manifest_file(
 
 
 def verify_standard_pack(
-    spec: StandardPackSpec, *, validate_only: bool = False
+    spec: StandardPackSpec,
+    *,
+    validate_only: bool = False,
+    live_byoc: bool = False,
 ) -> dict[str, Any]:
     manifest_path = REPO_ROOT / spec.manifest_relpath
     smoke_path = REPO_ROOT / spec.smoke_relpath
@@ -209,6 +232,7 @@ def verify_standard_pack(
         manifest_path,
         slug=spec.slug,
         check_repo_entrypoints=True,
+        live_byoc=live_byoc,
     )
     if not record["ok"]:
         return record
@@ -257,17 +281,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--pack",
         choices=("all", *STANDARD_PACK_BY_SLUG.keys()),
-        default="all",
+        default=None,
         help="Select one standard pack or 'all' (default: all).",
     )
     parser.add_argument(
         "--manifest",
-        help="Validate and offline-preview-qualify a single custom manifest.json file.",
+        help="Validate and qualify a single custom manifest.json file.",
     )
     parser.add_argument(
         "--validate-only",
         action="store_true",
-        help="Validate manifests and preview qualification receipts without running smokes.",
+        help="Validate manifests and qualification receipts without running smokes.",
+    )
+    parser.add_argument(
+        "--live-byoc",
+        action="store_true",
+        help=(
+            "Use the live host BYOC zero-egress probe (live_host_probe) "
+            "instead of the synthetic offline preview guard."
+        ),
     )
     parser.add_argument(
         "--format",
@@ -275,13 +307,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="text",
         help="Output format (default: text).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.manifest and args.pack is not None:
+        parser.error("--manifest cannot be combined with --pack")
+    if args.pack is None:
+        args.pack = "all"
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    live_byoc = bool(args.live_byoc)
+    observation_mode = (
+        "live_host_probe" if live_byoc else "synthetic_offline_preview"
+    )
     if args.manifest:
-        results = [verify_manifest_file(Path(args.manifest).expanduser(), slug="custom")]
+        results = [
+            verify_manifest_file(
+                Path(args.manifest).expanduser(),
+                slug="custom",
+                live_byoc=live_byoc,
+            )
+        ]
         validate_only = True
     else:
         selected = (
@@ -290,7 +337,11 @@ def main(argv: list[str] | None = None) -> int:
             else (STANDARD_PACK_BY_SLUG[args.pack],)
         )
         results = [
-            verify_standard_pack(spec, validate_only=args.validate_only)
+            verify_standard_pack(
+                spec,
+                validate_only=args.validate_only,
+                live_byoc=live_byoc,
+            )
             for spec in selected
         ]
         validate_only = args.validate_only
@@ -300,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         "schema_version": "loopx_standard_loop_packs_run_v0",
         "ok": all_ok,
         "validate_only": validate_only,
-        "byoc_observation_mode": "synthetic_offline_preview",
+        "byoc_observation_mode": observation_mode,
         "packs": results,
     }
     if args.format == "json":
