@@ -1380,6 +1380,7 @@ export class StewardSupervisionService {
       task.status === 'cancelled' ||
       task.status === 'completed' ||
       task.status === 'awaiting_approval' ||
+      task.status === 'dispatch_unconfirmed' ||
       task.status === 'user_intervened'
     ) {
       throw new HttpError(409, `task_not_supervisable:${task.status}`);
@@ -1721,6 +1722,7 @@ export class StewardSupervisionService {
       task.status === 'cancelled' ||
       task.status === 'completed' ||
       task.status === 'awaiting_approval' ||
+      task.status === 'dispatch_unconfirmed' ||
       task.status === 'user_intervened'
     ) {
       return null;

@@ -2536,3 +2536,45 @@ test('External Goal Overview ignores a delayed empty initial GET after manual re
     globalThis.fetch = saved;
   }
 });
+
+test('UnifiedVerifyTreeExplorer uses plain human-readable labels, monochrome not-run state, and avoids green chips on SHA-256 hashes', async () => {
+  const mounted = parseMountedVerifyTree({
+    schema_version: 'mounted_verify_tree_explorer_v0',
+    public_pack: {
+      pack_id: 'loopx-self-host',
+      tier: 'L0_L1_public',
+      suite_count: 2,
+      verified_suite_count: 2,
+      suites: [
+        { id: 'cli_entrypoint', domain: 'portable_cli', path: 'tests/verify_tree/test_cli.py', sha256_short: '888ba2906738', lines: 948, sha256_verified: true },
+        { id: 'quota_settlement', domain: 'portable_cli', path: 'tests/verify_tree/test_quota.py', sha256_short: '0f682de1bd28', lines: 2199, sha256_verified: false },
+      ],
+    },
+    external_packs: [],
+    total_external_packs: 0,
+    total_external_suites: 0,
+    unbound_external_pack_ids: [],
+  });
+  assert.ok(mounted);
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(UnifiedVerifyTreeExplorer, { mounted }));
+      await tick();
+    });
+    const statusPill = renderer!.root.findByProps({ 'data-testid': 'verify-tree-pack-status-loopx-self-host' });
+    assert.ok(JSON.stringify(statusPill.children).includes(t('loopx.accept.tree.notRun')));
+    const hint = renderer!.root.findByProps({ 'data-testid': 'verify-tree-pack-hint-loopx-self-host' });
+    assert.ok(JSON.stringify(hint.children).includes(t('loopx.accept.tree.packNotRunHint')));
+    // Never dress verified SHA-256 hashes in green acceptance chips (file integrity !== passing run).
+    const greenChips = renderer!.root.findAll(node => node.type === 'span' && String(node.props.className ?? '').includes('is-accepted'));
+    assert.equal(greenChips.length, 0);
+    // Technical diagnostics still preserve packId and SHA-256 prefixes inside collapsed technical details.
+    const dump = JSON.stringify(renderer!.toJSON());
+    assert.match(dump, /loopx-self-host/);
+    assert.match(dump, /888ba2906738/);
+    assert.match(dump, /0f682de1bd28/);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});

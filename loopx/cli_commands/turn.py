@@ -160,6 +160,8 @@ def _handle_turn_command_scoped(
             or native_session_binding_resolver is None
         ):
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
+        # An external command can validate its own output without a Todo declaration.
+        args.native_validation_scope = args.validation_command_scope if native_host_runner is not None else None
         cli_oar_runtime = args.oar_runtime if args.host == "oar" and native_host_runner is None else None
         if native_spend_confirmation_only and (native_host_runner is None or not args.execute
                                                or not getattr(args, "resume_turn_key", None)):

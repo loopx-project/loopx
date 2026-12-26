@@ -14,6 +14,7 @@ export interface SubagentPeekTarget {
   entryId?: string;
   threadId: string;
   conversationId: string;
+  source?: 'thread' | 'managed_session';
   displayName: string;
   role?: string | null;
   state?: DispatchedAgentState;
@@ -80,7 +81,7 @@ export function SubagentPeek({
     setLoaded(false);
     setError('');
     stickRef.current = true;
-  }, [api, target.threadId, target.conversationId, target.state, target.role]);
+  }, [api, target.source, target.threadId, target.conversationId, target.state, target.role]);
 
   // Keyboard navigation: focus panel on mount, Escape to close, restore focus on unmount.
   useEffect(() => {
@@ -114,11 +115,17 @@ export function SubagentPeek({
     const seq = ++requestSeqRef.current;
     if (!background) setRefreshing(true);
     try {
-      const response: SubagentHistoryResponse = await api.subagentHistory(
-        target.threadId,
-        target.conversationId,
-        controller.signal,
-      );
+      const response: SubagentHistoryResponse = target.source === 'managed_session'
+        ? await api.managedSessionSubagentHistory(
+          target.threadId,
+          target.conversationId,
+          controller.signal,
+        )
+        : await api.subagentHistory(
+          target.threadId,
+          target.conversationId,
+          controller.signal,
+        );
       if (controller.signal.aborted || requestSeqRef.current !== seq) return;
       setEvents(Array.isArray(response.events) ? response.events : []);
       setTruncated(Boolean(response.truncated));
@@ -134,7 +141,7 @@ export function SubagentPeek({
       if (inFlightRef.current === controller) inFlightRef.current = null;
       if (requestSeqRef.current === seq) setRefreshing(false);
     }
-  }, [api, target.threadId, target.conversationId, target.state]);
+  }, [api, target.source, target.threadId, target.conversationId, target.state]);
 
   // Initial fetch and manual refresh.
   useEffect(() => {
@@ -181,8 +188,8 @@ export function SubagentPeek({
   }, [events]);
 
   const loadFile = useCallback(
-    (path: string) => (api.demo ? rejectUnavailable() : api.threadFile(target.threadId, path)),
-    [api, target.threadId],
+    (path: string) => (api.demo || target.source === 'managed_session' ? rejectUnavailable() : api.threadFile(target.threadId, path)),
+    [api, target.source, target.threadId],
   );
 
   const title = target.displayName || resolvedRole || t('loopx.dispatch.host');

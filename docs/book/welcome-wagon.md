@@ -2,10 +2,15 @@
 
 <!-- welcome-wagon:small-first-outcome -->
 
-> **先完成一件真实的小事。** 你不需要读完 Dev Book、理解全部 CLI，或先修改
-> Kernel。选择下面一条路线，留下一个可验证结果，再决定是否继续深入。
+跑一个测试，再回到同一个 Goal 核对结果。也可以[选择其他参与方式](#choose-finish-line)。
 
-中文与英文页面是语义镜像；章节、行动、命令、链接目标或边界出现实质差异都属于文档缺陷。
+!!! tip "Highlights · v2.4.5 → v2.4.9"
+
+    **[For Agent](#for-agent)** · 接手托管会话后，核对工作目录，沿用上一轮已验证的结果。
+
+    **[For Human](#for-human)** · 在侧栏单独查看管家会话，拖动调整追问顺序，查看 Antigravity 子 Agent 的进展。
+
+    **[验收改动](#review-changes)** · 在 Loop 或 Goal 里对照本轮差异和测试报告。[已有项目如何升级？](#install-cli)
 
 <!-- welcome-wagon:four-routes -->
 
@@ -25,7 +30,7 @@
 
 -   :material-source-pull: **贡献一次**
 
-    认领一个有边界的任务，完成最小改动与验证。
+    选一个范围明确的任务，完成最小改动与验证。
 
     **约 45–60 分钟 · 产物：可审阅的 PR**
 
@@ -43,7 +48,7 @@
 | --- | --- | --- |
 | 判断 LoopX 是否适合自己的项目 | `doctor` 通过，项目状态可读，本地状态未进入 Git | [路线 A](#run-once) |
 | 告诉维护者哪里好用或卡住 | 留下最小、公开安全、可复现的反馈 | [路线 B](#share-feedback) |
-| 提交第一份代码或文档贡献 | 任务已认领，改动有界，验证与 DCO 完整 | [路线 C](#first-contribution) |
+| 提交第一份代码或文档贡献 | 目标明确，改动有界，验证与 DCO 完整 | [路线 C](#first-contribution) |
 | 参与方向和架构讨论 | 区分已发布事实与提案，并指出证据、风险或最小切片 | [路线 D](#review-path) |
 
 四条路线互不依赖。使用者不必成为贡献者；贡献也不只等于修改 Kernel。复现问题、改善文档、
@@ -53,7 +58,8 @@
 
 <!-- welcome-wagon:inspect-before-write -->
 
-先在目标项目根目录运行：
+还没装 CLI？从[安装](#install-cli)开始。已经有桌面版？直接看 [Workbench](#for-human)。
+已安装 CLI 的用户先在目标项目根目录运行：
 
 ```bash
 loopx --version
@@ -62,7 +68,7 @@ loopx doctor
 git status --short --branch
 ```
 
-此源码版本要求 Python 3.11+ 与 Node.js 24.21.0+。如果 `doctor` 失败，先按
+CLI 要求 Python 3.11+ 与 Node.js 24.21.0+。如果 `doctor` 失败，先按
 [安装指南](/loopx/docs/guides/installing-loopx/)修复安装，不要在错误环境里继续写项目状态。
 
 <!-- welcome-wagon:public-private-boundary -->
@@ -74,22 +80,32 @@ git status --short --branch
 
 <!-- welcome-wagon:run-first-goal -->
 
-### 1. 安装并检查
+### 1. 安装或升级 CLI {#install-cli}
 
 ```bash
 python3 -m pip install --upgrade loopx
 loopx workflow-skills --install
-loopx doctor
+loopx --version
+loopx doctor --deep --installation-only
 ```
 
-安装后重启 Agent Host，让它重新加载 workflow skill。需要验证 TypeScript Effect runtime 时运行
-`loopx doctor --deep`；该 runtime 由 LoopX 自动管理，不需要手工启动 daemon。
+重启宿主以重新加载技能。上面的深度检查只验证安装包和工具链。如果 `doctor` 提示普通版和 Core
+版安装重叠，先解决环境冲突再连接项目。
 
-### 2. 连接一个你熟悉的项目
+**从 v2.4.5 升到 v2.4.9？** 可以直接升级。在原项目运行 `loopx doctor` 和 `loopx status`。
+看到原来的 Goal 和待办就可以继续。如果没看到，先核对项目目录和 CLI 版本，避免重复创建。
+可选的 Node.js Chat 网关保持关闭即可。
+
+### 2. 首次连接项目
 
 ```bash
 cd /path/to/your-project
 loopx connect --dry-run
+```
+
+确认预览中的目标和拟写入内容无误后再继续：
+
+```bash
 loopx connect
 loopx status
 ```
@@ -100,7 +116,7 @@ loopx status
 $loopx <一个跨会话、可验证、完成条件明确的任务>
 ```
 
-Host 没有原生 `/loopx` 入口时，使用
+Codex 用 `$loopx`，Claude Code 用 `/loopx`。其他宿主参见
 [Newcomer Command Path](/loopx/docs/guides/newcomer-command-path/) 中的 guided route。
 
 <!-- welcome-wagon:verify-first-goal -->
@@ -112,12 +128,53 @@ Host 没有原生 `/loopx` 入口时，使用
 - `loopx doctor` 能检查发布物、skill 与 Effect runtime；需要 Host-specific
   检查时，先用 `loopx agent-onboard --list-agent-types` 选择准确类型，再运行
   `loopx doctor --agent-type <agent-type>`；
-- `loopx status` 能看到精确 Goal、当前 Gate 和下一项 Todo；
+- `loopx status` 能看到精确 Goal、当前进展和下一步（如有）；
 - `.loopx/`、`.loopx/goals/` 与 `.local/` 没有进入 Git；
 - 当前 Host 的 loop driver 已激活，或返回了明确的人工启动步骤；
 - 遇到 Goal 选择、identity takeover、凭据或外部写入时，流程停在 Gate。
 
 完整的 Agent 接入合同见[连接你的 Git 项目](chapters/05-connect-existing-project.md)。
+
+### For Agent · 留下别人能复核的结果 {#for-agent}
+
+沿用路线 A 的 Goal。第一次练习可以在宿主里发出这条请求：
+
+> 从项目文档里找出运行单个测试的命令，在项目根目录跑一个测试，告诉我实际跑了哪一条。不要改源码或依赖。
+
+用 `loopx status` 核对当前 Goal。在待办的交付报告里写明工作目录（相对项目根目录）、完整命令、
+测试名和实际结果。即使命令成功退出，若选中了 0 条测试，也要写清楚没跑到测试。缺依赖时，列出缺项，先询问再安装。
+
+在 [v2.4.9](https://github.com/loopx-project/loopx/releases/tag/v2.4.9) 接手托管会话时，
+先核对当前工作目录和上一轮已验证的记录。如果测试已经跑过，只缺测试名，先从已有输出里找，避免重复执行。
+
+### For Human · 在 Workbench 验收同一个 Goal {#for-human}
+
+**桌面版**直接打开 **LoopX.app**。
+
+**macOS 或 Linux CLI** 用户若尚未安装工作台，先按[安装指南](https://github.com/loopx-project/loopx/blob/main/apps/workbench/docs/install-agent.md)
+用 `--no-service` 单独安装。启动时运行 `loopx workbench start --with-core`，在本机打开输出的私密登录链接。
+不要把链接放进截图或反馈。
+
+1. 选择路线 A 的项目和 Goal。找不到目标时，先在项目目录运行 `loopx status`，核对工作台打开的项目，避免重复创建。
+2. 在主对话里对照任务检查待审批操作。比如，安装依赖就超出了这次练习的范围。
+3. 打开待办的交付报告，看看能否找到具体测试并复跑。如果只看到“通过”，就在原对话里追问：
+   “请补上完整命令、测试名和实际运行的测试数。”再回到报告核对结果。
+
+#### 对照报告检查改动 {#review-changes}
+
+从 [v2.4.8](https://github.com/loopx-project/loopx/releases/tag/v2.4.8) 起，
+Loop 和 Goal 视图都能查看这一轮的 Git 或工作树差异。检查源码和依赖是否被意外改动。
+差异为空也要核对测试输出，才能确认测试确实跑了。
+
+**在执行中补充要求。** [v2.4.9](https://github.com/loopx-project/loopx/releases/tag/v2.4.9)
+的侧栏把管家和普通会话分区显示。排队中的消息要等到出队才会写入对话记录。回到原会话，如果有两条追问在排队，可以把“核对跑了哪个测试”
+拖到“总结结果”前面。使用 Antigravity 时，还可以在 Loop 视图里查看子 Agent 的执行情况。
+
+**一起看多张截图。** 如果只有界面测试失败，可以把预期和实际画面放在同一条消息里，请管家指出第一处差异。
+从 [v2.4.6](https://github.com/loopx-project/loopx/releases/tag/v2.4.6) 起，管家、Core 聊天和 Lark
+每条消息最多支持 20 张图片，合计不超过 40 MiB。发送前先遮住敏感信息。
+
+Workbench 仍处于实验阶段。打开工作台不会接管原宿主的会话，界面卡住时可以回原宿主继续。
 
 ## B. 反馈一次真实体验 {#share-feedback}
 
@@ -152,22 +209,25 @@ Issue、Discussion、PR 或版本化文档。
 
 ### 1. 从当前任务开始
 
-依次阅读：
+复现后能独立修复的缺陷、已有共识的需求或目标明确的维护任务，可以直接提 PR。
+写清谁受影响、问题是什么、改完能做什么、如何验证。大改动或尚无共识的行为变化，先开 Issue 协调。
+
+如果想从社区任务开始，可以看：
 
 1. [Current Technical Directions](/loopx/docs/project/technical-directions/)：方向处于
-   shipped、incubating、research、draft 还是 held；
-2. [Contributor Task Board](/loopx/docs/development/contributor-tasks/)：选择 `Starter / Good First`
-   或已有共识的 bounded task；
+   已交付、孵化验证、研究、设计已接受待实现，还是暂缓；
+2. [Contributor Task Board](/loopx/docs/development/contributor-tasks/)：选择 `Available` 任务。
+   标为 `Needs design` 的任务先讨论方案；
 3. [CONTRIBUTING](https://github.com/loopx-project/loopx/blob/main/CONTRIBUTING.md)：安装、DCO、
    public/private boundary 和验证要求。
 
-任务板是动态事实源。本书不会复制“当前可认领任务”列表；如果任务没有关联 Issue，先用
+认领任务板上的任务时，优先使用关联 Issue。没有关联 Issue 时，用
 [Contributor task 表单](https://github.com/loopx-project/loopx/issues/new?template=contributor-task.yml)
 建立公开协作边界。
 
 <!-- welcome-wagon:claim-bounded-slice -->
 
-### 2. 留下一条认领评论
+### 2. 认领任务板上的任务
 
 一条有效认领应说明：
 
@@ -212,14 +272,14 @@ problem
 
 <!-- welcome-wagon:review-by-maturity -->
 
-先从 [RFC Index](/loopx/docs/architecture/rfcs/) 判断材料状态：
+从 [RFC Index](/loopx/docs/architecture/rfcs/) 找到设计归属，再看 **Delivery on `main`**
+和 **Current boundary**，分别核对实现证据和剩余工作。判断用户是否已经能用，还要查正式版说明。
 
-| 状态 | 可以做什么 | 不应该做什么 |
-| --- | --- | --- |
-| Accepted | 核对实现、补负例、修兼容与文档 | 重新发明另一套 semantic owner |
-| Active research | 改进实验设计、fixture、归因和边界 | 把实验结果直接写成默认产品能力 |
-| Draft | 评论问题、权威、非目标、最小切片和验证 | 未形成 bounded task 就开始大规模实现 |
-| Integration proposal | 做 parity、characterization 与 promotion evidence | 把 integration branch 当作 `main` 事实 |
+| 材料 | 评审重点 |
+| --- | --- |
+| 未合并提案（草稿或评审中） | 先明确问题、范围和验证方法。 |
+| 已接受且仍有效的 RFC（Accepted） | 对照设计检查实现，找出遗漏场景或测试。 |
+| 已取代、已退役或已拒绝的 RFC（Superseded、Retired、Rejected） | 仅作历史参考，认领前先找到当前有效设计。 |
 
 第一次 review 可以只回答六个问题：
 
@@ -260,5 +320,4 @@ problem
 - 想修改 LoopX：读[开发者贡献地图](chapters/source-protocol-map.md)；
 - 想深入 Kernel：进入 [Control-Plane Developer Course](chapters/12-control-plane-course.md)。
 
-完成一条路线以后再选择下一条。Welcome Wagon 的目标是让第一
-次真实行动足够安全、可验证，并且能被社区接住。
+完成一条路线以后再选择下一条。Welcome Wagon 的目标是让第一次真实行动足够安全、可验证，并且能被社区接住。

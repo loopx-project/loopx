@@ -538,6 +538,36 @@ test('conversation history and pending actions follow only the bound Core receiv
   } finally { await h.close(); }
 });
 
+test('completed handoff reads the registered member and exact receiver, never the executor', async () => {
+  const h = await inlineHarness();
+  try {
+    const parentThreadId = h.parent.id;
+    const route = 'inline-turns?parentThreadId=' + encodeURIComponent(parentThreadId);
+    const handoff = {
+      source: { goalId: 'g', goalInstanceId: 'instance', agentId: 'claude-code', host: 'codex-app' as const, sessionId: 'prior' },
+      model: 'model', effort: 'high', revision: 'rev', phase: 'completed' as const, sessionId: 'original', clientTurnId: 'turn',
+    };
+    h.loopx.bindings.update(parentThreadId, { goalInstanceId: null, goalAgentId: 'codex', managedAgentId: null, handoff });
+    h.core.proposal.context.session_id = 'sibling';
+    const read = await h.call(route);
+    assert.equal(read.coverage.sessionsInspected, 1);
+    assert.equal(read.permissions.goalInstanceId, 'instance');
+    assert.ok(read.turns.length && read.turns.every((t: { gate?: unknown }) => !t.gate));
+    assert.deepEqual(h.core.history.filter(r => r.path.startsWith('/api/chat/sessions?')).map(r => r.path),
+      ['/api/chat/sessions?goal_id=g&managed_agent_id=claude-code&session_id=original']);
+    await h.call('gates/action%3Aproposal/resolve', { parentThreadId, decision: 'approve' }, 409);
+    assert.equal(h.core.proposal.status, 'preview_ready');
+    h.loopx.bindings.update(parentThreadId, { handoff: { ...handoff, phase: 'activating' } });
+    assert.deepEqual((await h.call(route)).turns, []);
+    h.loopx.bindings.update(parentThreadId, { handoff: { ...handoff, source: { ...handoff.source, goalInstanceId: 'old' } } });
+    await h.call(route, undefined, 502);
+    h.loopx.bindings.update(parentThreadId, { handoff, goalInstanceId: 'other' });
+    await h.call(route, undefined, 502);
+    h.loopx.bindings.update(parentThreadId, { goalInstanceId: 'instance', managedAgentId: 'other' });
+    await h.call(route, undefined, 502);
+  } finally { await h.close(); }
+});
+
 test('inline turn reads bound session fan-out, report coverage, and share concurrent Core reads', async () => {
   const h = await inlineHarness();
   try {

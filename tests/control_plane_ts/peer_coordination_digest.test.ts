@@ -393,3 +393,62 @@ test("optional discovery uses spare bytes and never competes with facts or repea
     }
   }
 });
+
+test("managed file deltas inherit only identical advisory digests and refresh a changed opportunity in full", () => {
+  const request = {schema_version: PEER_COORDINATION_DIGEST_REQUEST_SCHEMA_VERSION,
+    goal_id: "goal-coord", agent_id: "agent-a", registered_agent_count: 2,
+    work_items: multiAgentWorkItems(), observed_at: OBSERVED_AT};
+  const first = projectPeerCoordinationDigest(request);
+  const original = first.digest as JsonObject;
+  const tight = projectPeerCoordinationDigest({...request, max_bytes: Number(first.serialized_delta_bytes) - 1});
+  const moved = structuredClone(request);
+  moved.work_items[1].todo_id = "todo_another_review";
+  const changed = projectPeerCoordinationDigest(moved);
+  assert.notDeepEqual(changed.displayed_opportunity_ids, first.displayed_opportunity_ids);
+  const scope = {goal_id: request.goal_id, agent_id: request.agent_id, session_id: "one", context_epoch: "epoch"};
+  const args = {scope, surface: "managed_model_input"};
+  const wrap = (digest: unknown) => ({instructions: "Stable instructions. ".repeat(300),
+    request: {detail_ref: {context_read: "current-reader"}, task_context: {
+      normal_delivery_allowed: false, unknown_control: "current-control",
+      ...(digest ? {peer_coordination_digest: digest} : {}),
+    }}});
+  const check = (previous: unknown, next: unknown, inherit = false) => {
+    const baseline = prepareContextDelivery({...args, capture_id: "first", context: wrap(previous)});
+    const input = {...args, capture_id: "next", context: wrap(next)};
+    const current = prepareContextDelivery(input);
+    const continuity = {basis: "captured_file", capture_bytes_verified: true, target: baseline.target};
+    const delivery = prepareContextDelivery({...input, baseline, continuity});
+    assert.equal(delivery.mode, "delta");
+    const wire = JSON.stringify(delivery.changes);
+    assert.match(wire, /current-reader/);
+    assert.match(wire, /current-control/);
+    assert.match(wire, /normal_delivery_allowed/);
+    if (inherit) assert.doesNotMatch(wire, /peer_coordination_digest|agent-directory|peer_digest_v0/);
+    else if (next) assert.ok(wire.includes(JSON.stringify(next)), wire);
+    const restored = restoreContextDelivery({delivery, baseline, current});
+    assert.deepEqual(restored.context, input.context);
+    assert.notEqual(restored.reason, "automatic_full_recovery");
+    return {baseline, input, delivery};
+  };
+  const {baseline, input, delivery} = check(original, structuredClone(original), true);
+  for (const next of [changed.digest, tight.digest, null]) {
+    check(original, next);
+    check(next, original);
+  }
+  const [item] = original.items as JsonObject[];
+  for (const invalid of [{...original, read_only: false}, {...original, grants_authority: true},
+    {...original, schema: "future"}, {...original, unknown_control: true},
+    {...original, items: [{...item, kind: "future"}]}, {...original, items: [{...item, extra: true}]}]) {
+    check(invalid, invalid);
+  }
+  const retained = prepareContextDelivery({...input, baseline, retained: {complete: true, target: baseline.target}});
+  assert.match(JSON.stringify(retained.changes), /agent-directory/);
+  for (const scopeChange of [{context_epoch: "new"}, {session_id: "other"}]) {
+    assert.equal(prepareContextDelivery({...input, scope: {...scope, ...scopeChange}, baseline,
+      continuity: {basis: "captured_file", capture_bytes_verified: true, target: baseline.target}}).mode, "full");
+  }
+  const current = prepareContextDelivery({...input, context: wrap(changed.digest)});
+  const recovery = restoreContextDelivery({baseline, current, delivery: {...delivery, target: current.target}});
+  assert.equal(recovery.reason, "automatic_full_recovery");
+  assert.deepEqual(recovery.context, current.context);
+});

@@ -415,7 +415,7 @@ def test_only_matching_failed_preparations_can_yield_to_later_settled_work(tmp_p
 
 
 def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_path, monkeypatch):
-    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
     actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "goal",
              "agent_id": "worker", "session_id": "original", "goal_instance_id": "first"}
@@ -436,7 +436,9 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     session = {"last_activity_at": direct["completed_at"], "continue_goal": True}
     monkeypatch.setattr(store, "load_session", lambda sid: session)
     answer = dict(direct)
-    monkeypatch.setattr(store, "load_turn", lambda sid, tid: answer if tid == answer["turn_id"] else None)
+    # The TypeScript store reads the original reply directly from the journal and Turn file.
+    reply = store._turn_path("original", "second")
+    reply.parent.mkdir(parents=True, exist_ok=True)
     messages = store._session_dir("original") / "messages.jsonl"
     messages.parent.mkdir(exist_ok=True)
     note = b'{"role":"agent","turn_id":"second","text":"wait"}\n'
@@ -444,6 +446,7 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     messages.write_bytes(b"x" * 600_000 + b"\n" + note)
 
     def located(prior=wait, next_turn=None):
+        reply.write_text(json.dumps({**answer, "schema_version": CHAT_TURN_SCHEMA_VERSION}))
         return continuation._progress_after_wait(store, actor, "todo_a", prior, next_turn)
 
     # The journal is a bounded record locator. It cannot qualify an incomplete settlement.
