@@ -191,7 +191,6 @@ CONSUMER_MODULES = (
     "loopx.capabilities.periodic_report.review",
     "loopx.capabilities.pr_review_queue.review_body",
     "loopx.capabilities.progress_review.receipt",
-    "loopx.chat.action_normalization",
     "loopx.chat.goal_lifecycle_actions",
     "loopx.chat.result_files_api",
     "loopx.chat.steward_uploads",
