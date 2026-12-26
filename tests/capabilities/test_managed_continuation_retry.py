@@ -1039,3 +1039,41 @@ def test_quota_recovery_distinguishes_partial_observation_from_uncertain_effects
     for key, value in (("degraded", None), ("ok", False), ("state_written", False), ("todo_write_performed", True)):
         with patch.dict(hook["readback"], {key: value}):
             assert retry()["retry_allowed"] is False
+
+
+def test_automatic_recovery_reads_only_the_adjacent_window(tmp_path, monkeypatch):
+    from loopx.chat import store_turns
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+
+    store = ChatSessionStore(tmp_path, startup_maintenance=False)
+    actor = {"session_id": "original"}
+    session = {"continue_goal": True, "last_activity_at": "2026-01-01T10:04:00Z"}
+    messages = store._session_dir("original") / "messages.jsonl"
+    store._turn_path("original", "t0").parent.mkdir(parents=True)
+    with messages.open("w") as stream:
+        for i in range(66):
+            tid = f"t{i}"
+            turn = {"schema_version": CHAT_TURN_SCHEMA_VERSION, **actor, "turn_id": tid,
+                    "client_turn_id": f"managed.advancement.{i}", "status": "completed",
+                    "loopx_request": {}, "response": {"native_loopx": {"ok": True}}}
+            store._turn_path("original", tid).write_text(json.dumps(turn))
+            for role in ("user", "agent"):
+                print(json.dumps({"turn_id": tid, "role": role}), file=stream)
+
+    sizes = []
+    transact = store_turns.chat_store_transact
+
+    def observe(*args, **kwargs):
+        result = transact(*args, **kwargs)
+        sizes.append(len(result["turns"]))
+        return result
+
+    monkeypatch.setattr(store_turns, "chat_store_transact", observe)
+    history = managed_retry.recent_automatic_turns(
+        store, session, actor, {"todo": "revision"}, before_turn_id="t65",
+    )
+    assert [row["turn_id"] for row in history] == [f"t{i}" for i in range(64, 0, -1)]
+    assert sizes == [64]
+    assert store.previous_reply_turn("original")["turn_id"] == "t65"
+    assert list(store.previous_reply_turns("original", errors_only=True, limit=2)) == []
+    assert sizes == [64, 1, 0]

@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -628,7 +627,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             return False
         if later:
             # Recheck the contiguous window under the same locks as settlement.
-            window = list(islice(store.previous_reply_turns(sid), len(later) + 1))
+            window = list(store.previous_reply_turns(sid, limit=len(later) + 1))
             if window != [*later, previous]:
                 return False
             turn = window[-1]
