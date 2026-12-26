@@ -12,7 +12,7 @@ import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 const completeBytes = MAX_LOCAL_SNAPSHOT_BYTES - 2 * 1024 * 1024;
 const pieceBytes = Math.floor(completeBytes / 4) * 3;
 const inlineBytes = MAX_INLINE_RESPONSE_BYTES - 4096;
-const quotaPieceBytes = Math.floor(inlineBytes / 4) * 3;
+const inlinePieceBytes = Math.floor(inlineBytes / 4) * 3;
 
 async function sourceFacts(value: unknown): Promise<JsonObject> {
   const ref = requireJsonObject(value, "Todo fact source reference");
@@ -32,7 +32,8 @@ async function sourceFacts(value: unknown): Promise<JsonObject> {
 }
 
 export async function readTodoRuntime(value: unknown): Promise<JsonObject> {
-  const request = requireJsonObject(value, "Todo read request");
+  const {inline_result, ...request} = requireJsonObject(value, "Todo read request");
+  const inline = inline_result === true;
   if (request.schema_version !== TODO_READ_REQUEST) throw new EffectRuntimeRequestError("Todo read request schema mismatch");
   let input = request;
   if (request.facts_ref !== undefined) {
@@ -45,20 +46,20 @@ export async function readTodoRuntime(value: unknown): Promise<JsonObject> {
   const clock = Date.parse(observed);
   if (!Number.isFinite(clock) || clock > Date.now()) throw new EffectRuntimeRequestError("invalid original Todo read observation");
   let result = await readTodo(input, observed);
-  if (result.rejection || (result.canonical && !result.fields && !result.payload)) return result;
-  if (input.kind === "group") {
+  if (result.rejection || (result.canonical && !result.fields && !result.payload)) {
+    if (!inline || Buffer.byteLength(JSON.stringify(result)) <= inlineBytes) return result;
+  } else if (input.kind === "group") {
     const {items, evaluations, orchestration, ...projection} = result;
     result = {...projection, selected_count: (items as unknown[]).length,
       ...(input.include_full_source === true ? {items, evaluations} : {}),
       ...(input.include_task_orchestration_authority === true ? {orchestration} : {})};
   }
   const decoded = Buffer.from(JSON.stringify(result), "utf8");
-  // Keep one complete source transaction for a large quota bundle. The
-  // lossless adapter codec changes no rows or selection/wait semantics.
-  // Reads beyond the existing complete-frame budget retain their old paging.
+  // A small source reference can resolve to a wide canonical view. Prefer one
+  // transaction, then page the encoded bytes within the negotiated frame.
   let bytes = decoded;
-  if (input.kind === "quota_projection" && decoded.length > inlineBytes && decoded.length <= completeBytes) {
-    bytes = gzipSync(decoded);
+  if ((inline || input.kind === "quota_projection") && decoded.length > inlineBytes && decoded.length <= completeBytes) {
+    bytes = gzipSync(decoded, input.kind === "quota_projection" ? {} : {level: 1});
   } else if (input.kind === "canonical_fields" && decoded.length >= 16 * 1024 && decoded.length <= completeBytes) {
     // Configured Goals expose the same acceptance document in both views.
     // Bound synchronous work and keep dense replies inline after base64 overhead.
@@ -70,8 +71,8 @@ export async function readTodoRuntime(value: unknown): Promise<JsonObject> {
     }
   }
   const compressed = bytes !== decoded;
-  const size = compressed ? quotaPieceBytes : pieceBytes;
-  if (page === null && !compressed && bytes.length <= completeBytes) return result;
+  const size = compressed || inline ? inlinePieceBytes : pieceBytes;
+  if (page === null && !compressed && bytes.length <= (inline ? inlineBytes : completeBytes)) return result;
   const digest = createHash("sha256").update(bytes).digest("hex");
   const offset = page === null ? 0 : page.offset;
   if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length || offset % size !== 0 ||

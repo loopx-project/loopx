@@ -1,6 +1,7 @@
 """Production RPC and CLI over real File/SQLite, including failed mixed reads."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -204,6 +205,12 @@ def test_real_rpc_keeps_budget_and_cli_recovers_complete_display(
     # The server caps a post-dispatch response by closing the connection. The
     # caller cannot classify that lost response as a safe rejection or retry.
     assert oversized.value.diagnostic_code == "runtime_response_ambiguous"
+    if os.environ.get("LOOPX_EFFECT_RUNTIME_TRANSPORT") == "stdio":
+        # An ambiguous pipe is discarded. The replacement must handle every
+        # subsequent read without restarting, just like the shared TCP runtime.
+        replacement = effect_runtime_result("runtime.ping", {})["pid"]
+        assert replacement != runtime_pid
+        runtime_pid = replacement
     measured = []
     private_sizes = []
     read_private = effect_runtime._read_local_snapshot_response
@@ -229,6 +236,30 @@ def test_real_rpc_keeps_budget_and_cli_recovers_complete_display(
     assert len(private_sizes) == 1
     assert MAX_RESPONSE_BYTES < private_sizes[0] <= effect_runtime.MAX_LOCAL_SNAPSHOT_BYTES
     assert result["todos"] == projection["todos"]
+
+    # A short reference can expand beyond the RPC limit. The summary read
+    # must preserve the same rows without provisioning a response file.
+    frames = []
+    dispatch = effect_runtime.effect_runtime_request
+
+    def record_read(method, params, **kwargs):
+        reply = dispatch(method, params, **kwargs)
+        if method == "todo.read":
+            assert not kwargs.get("large_local_snapshot")
+            frames.append(reply["result"]["result_piece"])
+        return reply
+
+    with monkeypatch.context() as patch:
+        patch.setattr(effect_runtime, "effect_runtime_request", record_read)
+        summary = local_authority.read_canonical_todos_if_promoted(
+            runtime_root=runtime, goal_id="goal-a", include_leases=True, include_summary=True
+        )
+    assert summary["todos"] == projection["todos"]
+    assert summary["provider_revision"] == result["provider_revision"]
+    assert len(frames) == 1 and frames[0]["next"] is None
+    assert frames[0]["decoded_byte_count"] > MAX_RESPONSE_BYTES
+    assert len(json.dumps(frames[0])) < MAX_RESPONSE_BYTES
+
     # The original wire-only endpoint keeps its exact bounds and complete
     # assembly contract. Both paths return the same immutable canonical facts.
     measured.clear()

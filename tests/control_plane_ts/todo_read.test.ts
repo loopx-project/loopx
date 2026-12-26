@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {randomBytes} from "node:crypto";
 import {appendFileSync, writeFileSync} from "node:fs";
 import fsPromises, {appendFile, mkdtemp, rm, writeFile} from "node:fs/promises";
 import {syncBuiltinESMExports} from "node:module";
@@ -806,6 +807,33 @@ for (const provider of ["file", "sqlite"] as const) {
     }
   });
 }
+
+test("inline Todo frames retain a wide result and reject a mismatched continuation", async () => {
+  // Leave more than one frame of data even after compression and base64.
+  const objective = randomBytes(7 * 1024 * 1024).toString("base64");
+  const request = {schema_version: TODO_READ_REQUEST, kind: "fields", todos: [],
+    observed_at: Date.parse(now) / 1000, evaluated_at: now, goal_acceptance_contract: {goal_objective: {objective}}};
+  const original = await readTodoRuntime(request);
+  const limit = 8 * 1024 * 1024;
+  assert.ok(original.fields && Buffer.byteLength(JSON.stringify(original)) > limit);
+  const bounded = {...request, inline_result: true};
+  const first = await readTodoRuntime(bounded);
+  const start = first.result_piece as JsonObject;
+  const next = start.next as JsonObject;
+  assert.ok(next && start.content_encoding === "gzip");
+  const second = await readTodoRuntime({...bounded, result_page: next});
+  const end = second.result_piece as JsonObject;
+  assert.equal(end.next, null);
+  assert.equal(end.sha256, start.sha256);
+  const blocks = [first, second].map(reply => {
+    assert.ok(Buffer.byteLength(JSON.stringify(reply)) < limit);
+    return Buffer.from((reply.result_piece as JsonObject).data as string, "base64");
+  });
+  assert.equal(blocks[0]!.length, end.offset);
+  assert.deepEqual(JSON.parse(gunzipSync(Buffer.concat(blocks)).toString()), original);
+  const stale = await readTodoRuntime({...bounded, result_page: {...next, sha256: "0".repeat(64)}});
+  assert.equal((stale.canonical as JsonObject).reason_code, "canonical_snapshot_changed");
+});
 
 test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", async t => {
   const root = await mkdtemp(join(tmpdir(), "loopx-todo-large-gzip-"));

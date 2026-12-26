@@ -29,6 +29,25 @@ def test_compressed_read_preserves_complete_unknown_fields(monkeypatch):
     assert project_todo_read({"kind": "source_fields"}) == expected
 
 
+def test_wide_utf8_request_retains_private_transport(monkeypatch):
+    objective = "完整🙂" * 900_000
+    assert len(objective) < runtime.MAX_REQUEST_BYTES < len(objective.encode())
+    calls = []
+    dispatch = runtime.effect_runtime_request
+
+    def record(method, params, **kwargs):
+        if method == "todo.read":
+            calls.append(kwargs.get("large_local_snapshot"))
+        return dispatch(method, params, **kwargs)
+
+    monkeypatch.setattr(runtime, "effect_runtime_request", record)
+    contract = {"goal_objective": {"objective": objective}}
+    result = project_todo_read({"kind": "fields", "todos": [], "goal_acceptance_contract": contract,
+                                "observed_at": 1797753600, "evaluated_at": "2026-12-20T08:00:00Z"})
+    assert result["fields"]["agent_todos"]["goal_acceptance_contract"] == contract
+    assert calls == [True]
+
+
 def test_legacy_uncompressed_read_keeps_the_existing_result(monkeypatch):
     expected = {"schema_version": "todo_read_result_v0", "fields": {"extra": [True, 1, 1.0, None]}}
     data = json.dumps(expected).encode()
