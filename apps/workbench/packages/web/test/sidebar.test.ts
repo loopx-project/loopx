@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, groupLoopsByGoal, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionLoopGoalGroups, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { ApiError, type ExternalSession, type Section, type Thread } from '../src/api.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalImportError, externalThreadRow, forkGroupsByRoot, groupLoopsByGoal, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionLoopGoalGroups, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
+import { t } from '../src/i18n/index.js';
 
 let clock = 0;
 function thread(id: string, over: Partial<Thread> = {}): Thread {
@@ -633,4 +634,31 @@ test('partitionLoopGoalGroups folds explicitly stopped Goals away from active an
   assert.deepEqual(partitioned.active.map(g => g.available), [true, false, false], 'unavailable or missing-binding Goals are never folded as stopped');
   assert.deepEqual(partitioned.stopped.map(g => g.goalId), ['g-stopped']);
   assert.equal(partitioned.stopped[0]?.available, true);
+});
+
+test('externalImportError surfaces backend reasons and omits retry on 409/403', () => {
+  const retry = () => {};
+  const dup = externalImportError('Demo', new ApiError('this session is already a thread', {}, 409), retry);
+  assert.equal(dup.retry, undefined);
+  assert.equal(dup.message, t('sidebar.externalAlreadyImported', 'Demo'));
+
+  const ro = externalImportError('Demo', new ApiError('read-only link token cannot perform write actions', {}, 403), retry);
+  assert.equal(ro.retry, undefined);
+  assert.equal(ro.message, t('sidebar.externalFailedReason', 'Demo', 'read-only link token cannot perform write actions'));
+
+  const roEmpty = externalImportError('Demo', new ApiError('   ', {}, 403), retry);
+  assert.equal(roEmpty.retry, undefined);
+  assert.equal(roEmpty.message, t('sidebar.externalFailed', 'Demo'));
+
+  const badDir = externalImportError('Demo', new ApiError('directory is too broad', {}, 400), retry);
+  assert.equal(badDir.retry, retry);
+  assert.equal(badDir.message, t('sidebar.externalFailedReason', 'Demo', 'directory is too broad'));
+
+  const missing = externalImportError('Demo', new ApiError('session not found, or it is outside the allowed workdirs', {}, 404), retry);
+  assert.equal(missing.retry, retry);
+  assert.equal(missing.message, t('sidebar.externalFailedReason', 'Demo', 'session not found, or it is outside the allowed workdirs'));
+
+  const unknown = externalImportError('Demo', new Error('network down'), retry);
+  assert.equal(unknown.retry, retry);
+  assert.equal(unknown.message, t('sidebar.externalFailed', 'Demo'));
 });
