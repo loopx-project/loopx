@@ -667,7 +667,7 @@ test("a Goal read releases a settled agent hold the Goal total counts", () => wi
     launch_bound: {unit: "tokens", amount: 60, source: "host", readback_id: "r1"},
   });
   assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
-  const settled = await manageSpendCeiling({
+  const settlement = {
     runtime_root: root, goal_id: goal, agent_id: "agent-a", operation: "settle",
     request_id: "req-agent", run_id: "run-agent", actual_amount: 60,
     terminal_evidence: "host run captured",
@@ -675,7 +675,14 @@ test("a Goal read releases a settled agent hold the Goal total counts", () => wi
       "": {unit: "tokens", observed: 0, coverage: "complete"},
       "agent-a": {unit: "tokens", observed: 0, coverage: "complete"},
     },
-  });
+  };
+  const store = spendCeilingStorePath(root, goal);
+  const before = await readFile(store);
+  await assert.rejects(manageSpendCeiling({
+    ...settlement, visible_run_usage: {"run-agent": {agent_id: "agent-b", tokens: 60}},
+  }), /agent/);
+  assert.deepEqual(await readFile(store), before);
+  const settled = await manageSpendCeiling(settlement);
   assert.equal((settled.reservation as Record<string, unknown>).usage_visible, false);
   // The row lands after settlement. A Goal read measures the same 60 and the
   // Goal observation covers every run, so it can release the agent's hold
