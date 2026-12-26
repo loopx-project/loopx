@@ -135,6 +135,83 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
   return { service, api, base, dataDir, repo, values: probeValue, closed: closed.promise, clock, alpha, models, generator };
 }
 
+async function progressApi(name: string) {
+  const dataDir = join(scratch, name);
+  const store = new Store(dataDir);
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  for (const id of ['main', 'sibling']) {
+    store.createThread({ id, agent: 'test', title: id, cwd: scratch, permissionMode: 'ask', model: null, effort: null });
+  }
+  bindings.set('main', { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId: null, workspace: scratch, permission: 'read_only' });
+  const { api } = await startApi(undefined, undefined, undefined, dataDir, { store, bindings });
+  return { store, api };
+}
+
+test('Goal surfaces show the last valid progress line from the bound answer', async t => {
+  const { store, api } = await progressApi('progress-line');
+  t.after(() => store.close());
+  const answer = store.db.prepare("INSERT INTO turn_text VALUES (?, 'turn', 'assistant', ?, ?)");
+  answer.run('sibling', '03', '[进度] 需要你：来自未绑定线程');
+  answer.run('main', '02', '[进度] 进行中：正在导出\n**[进度] 待验收：成片已导出**\n[进度] 已完成：不是验收事实');
+  const path = '/api/loopx/goal-surfaces';
+  const { goals } = await api(path + '?goal_id=g&goal_id=other');
+  const { dataModel } = await api(path + '/g');
+  for (const model of [goals[0], dataModel]) {
+    assert.equal(model.latestProgress, '待验收：成片已导出');
+    assert.equal(model.progressAt, '02', 'historical answers without events keep their indexed timestamp');
+  }
+  assert.equal(goals[1].latestProgress, undefined);
+  assert.equal(goals[1].progressAt, undefined);
+  const long = 'x'.repeat(4096) + '\n> [进度] 需要你：请看 /tmp/fixture/report，token=fixture-secret ' + '说明'.repeat(150);
+  store.db.prepare("UPDATE turn_text SET text = ? WHERE thread_id = 'main'").run(long);
+  const bounded = (await api(path + '/g')).dataModel.latestProgress;
+  assert.match(bounded, /^需要你：请看/);
+  assert.equal(bounded.length, 220);
+  assert.doesNotMatch(bounded, /fixture|\/tmp/);
+});
+
+test('long Goal answers preserve both the full protocol and historical excerpt boundaries', async t => {
+  const { store, api } = await progressApi('progress-window');
+  t.after(() => store.close());
+  const write = store.db.prepare("INSERT OR REPLACE INTO turn_text VALUES ('main', 'answer', 'assistant', '02', ?)");
+  const legacy = '\t[进度] 已验证：等待复核\n';
+  const cases = [
+    { name: 'the last protocol line lies between the head and tail', expected: '待验收：最终',
+      answer: '[进度] 进行中：早\n' + 'x'.repeat(2200) + '\n[进度] 待验收：最终\n' + 'y'.repeat(1200) },
+    { name: 'the historical tail starts within the indentation of a free-form line', expected: '已验证：等待复核',
+      answer: 'x'.repeat(3000) + '\n  ' + legacy.padEnd(1024, 'y') },
+  ];
+  for (const row of cases) await t.test(row.name, async () => {
+    write.run(row.answer);
+    assert.equal((await api('/api/loopx/goal-surfaces/g')).dataModel.latestProgress, row.expected);
+  });
+});
+
+test('Goal progress is dated by the last message event for that thread and turn', async t => {
+  const { store, api } = await progressApi('progress-clock');
+  t.after(() => store.close());
+  const event = store.db.prepare('INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES (?, ?, ?, ?, ?, ?)');
+  const at = (minute: string) => '2026-12-18T10:' + minute + ':00Z';
+  event.run('main', 1, 'answer', 'message.delta', at('00'), JSON.stringify({ text: '正在导出' }));
+  event.run('main', 2, 'answer', 'message.replace', at('02'), JSON.stringify({ previous: '正在导出', text: '[进度] 待验收：成片已导出' }));
+  event.run('main', 3, 'answer', 'turn.done', at('03'), '{}');
+  event.run('sibling', 1, 'answer', 'message.delta', at('04'), JSON.stringify({ text: 'unbound' }));
+  event.run('main', 4, 'other', 'message.delta', at('05'), JSON.stringify({ text: 'other turn' }));
+  store.indexText('main', 'answer');
+  const { dataModel } = await api('/api/loopx/goal-surfaces/g');
+  const { goals } = await api('/api/loopx/goal-surfaces?goal_id=g');
+  for (const model of [dataModel, goals[0]]) {
+    assert.equal(model.latestProgress, '待验收：成片已导出');
+    assert.equal(model.progressAt, at('02'));
+  }
+  const { goalPulse } = await import('../../web/src/loopx/goal-home.js');
+  const snapshot = { turns: [{ id: 'auto', turnNumber: 1, source: 'auto_turn', status: 'completed',
+    title: 'Automatic check', evidenceSummary: 'Still exporting', updatedAt: at('01') }], budget: {} };
+  assert.equal(goalPulse(null, snapshot, dataModel.latestProgress, Date.parse(at('06')), dataModel.progressAt).recent,
+    '待验收：成片已导出', 'the intervening automatic check must not displace the final delivery');
+  assert.equal(store.db.prepare("SELECT ts FROM turn_text WHERE role = 'assistant'").get()?.ts, at('00'));
+});
+
 test('live progress reads scoped dispatches and the bound answer with no Core acceptance writes', async t => {
   const dataDir = join(scratch, 'progress');
   const store = new Store(dataDir);

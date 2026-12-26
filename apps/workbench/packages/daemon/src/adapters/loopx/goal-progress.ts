@@ -1,4 +1,5 @@
 import { maskSecrets } from '../../mask-secrets.js';
+import { lastProgressLine } from '../../progress-report.js';
 import type { Store } from '../../store.js';
 import type { StewardTaskStatus } from '../../steward-dispatch.js';
 import type { LoopxBindings } from './binding.js';
@@ -198,7 +199,10 @@ export function progressText(value: unknown, limit: number): string {
     .replace(/^[#*> -]+|[\x60*]+/g, '').replace(/\s+/g, ' ').trim().slice(0, limit);
 }
 
-function excerpt(text: string) {
+function excerpt(text: string, markedAnswer: string | null) {
+  const report = markedAnswer && lastProgressLine(markedAnswer);
+  if (report) return progressText(report.note ? `${report.word}：${report.note}` : report.word, 220);
+  // Historical free-form markers and ordinary prose keep their bounded excerpts.
   const marked = text.match(/(?:^|\n)[ \t]*\[进度\][ \t]*([^\n]+)/u);
   if (marked) return progressText(marked[1], 220);
   const clean = progressText(text.replace(/<closeout\b[\s\S]*/i, ''), 220);
@@ -372,11 +376,14 @@ export class GoalProgressReader {
     const thread = this.threadFor(goalId);
     const progress: GoalActivity = {};
     if (thread) {
-      this.answer ??= this.store.db.prepare(`SELECT ts, substr(text,1,2048) head, substr(text,-1024) tail FROM turn_text
-        WHERE thread_id = ? AND role = 'assistant' ORDER BY ts DESC, rowid DESC LIMIT 1`);
-      const answer = this.answer.get(thread) as { ts: string; head: string; tail: string } | undefined;
+      this.answer ??= this.store.db.prepare(`SELECT coalesce((SELECT e.ts FROM events e
+        WHERE e.thread_id = tt.thread_id AND e.turn_id = tt.turn_id AND e.type IN ('message.delta', 'message.replace')
+        ORDER BY e.seq DESC LIMIT 1), tt.ts) AS ts,
+        CASE WHEN instr(tt.text, '[进度]') > 0 THEN tt.text END AS markedAnswer,
+        substr(tt.text,1,2048) head, substr(tt.text,-1024) tail FROM turn_text tt WHERE tt.thread_id = ? AND tt.role = 'assistant' ORDER BY tt.ts DESC, tt.rowid DESC LIMIT 1`);
+      const answer = this.answer.get(thread) as { ts: string; head: string; tail: string; markedAnswer: string | null } | undefined;
       if (answer) {
-        const text = excerpt(answer.tail.includes('[进度]') ? answer.tail : answer.head);
+        const text = excerpt(answer.tail.includes('[进度]') ? answer.tail : answer.head, answer.markedAnswer);
         if (text) { progress.latestProgress = text; progress.progressAt = answer.ts; }
       }
     }
