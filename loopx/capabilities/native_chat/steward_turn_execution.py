@@ -21,6 +21,7 @@ from ...control_plane.turn_driver.decision_capture import (
 from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
 from .steward_turn_common import (
     StewardTurnHostProtocol,
+    append_native_result,
     as_dict,
     as_dict_list,
     as_mapping,
@@ -304,27 +305,6 @@ def _remediation_raw_reply_matches_turn(
     if normalized_kind not in ACCEPTED_RESULT_KINDS:
         raise InvalidCorrectionFormat(RESULT_KIND_GUIDANCE)
     return normalized_kind
-
-
-def _append_native_result_with_readback(
-    host: StewardTurnHostProtocol,
-    *,
-    session_id: str,
-    turn_id: str,
-    result: Mapping[str, object],
-) -> None:
-    try:
-        host.store.append_event(session_id, turn_id, kind="native_loopx.result", payload=dict(result))
-    except OSError:
-        # The native transaction already owns execution and settlement.
-        # A lost Chat append acknowledgment must not discard its answer
-        # when this exact committed event is independently readable.
-        # Reuse the store's ordered readback without re-entering native work.
-        if result.get("ok") is not True or result.get("status") != "committed":
-            raise
-        recorded = [row for row in host.store.events_after(session_id, turn_id, None) if row.get("kind") == "native_loopx.result"]
-        if len(recorded) != 1 or recorded[0].get("payload") != result:
-            raise
 
 
 def execute_steward_turn(
@@ -1438,7 +1418,7 @@ def execute_steward_turn(
 
         delivered_context(adapter, lane="native_loopx")
     apply_receiver_actions(result)
-    _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
+    append_native_result(host.store, session_id, turn_id, result)
     return finalize_steward_execution_response(
         host,
         actor=actor,

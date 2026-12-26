@@ -16,7 +16,7 @@ from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_j
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
 from .steward_commands import native_command, native_goal_source
-from .steward_turn_common import committed_steward_result_matches_request
+from .steward_turn_common import append_native_result, committed_steward_result_matches_request
 
 if TYPE_CHECKING:
     from ...chat.runtime import ChatRuntimeController
@@ -727,7 +727,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         if not later:
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
                                  message_id="settled." + tid, text=saved["host_result"]["summary"])
-        store.append_event(sid, tid, kind="native_loopx.result", payload=published)
+        append_native_result(store, sid, tid, published)
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.

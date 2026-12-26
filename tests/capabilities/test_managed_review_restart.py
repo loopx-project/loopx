@@ -6,6 +6,8 @@ import pytest
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 from loopx.capabilities.native_chat.managed_progress import settle_interrupted_review
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+from loopx.chat import event_cache
+from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from loopx.control_plane.turn_driver import executor
 from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from test_managed_replan_refresh import _decision, _due_review, cli, steward as steward_fixture
@@ -80,7 +82,24 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
                     {"invocation": {**marker, "upstream_turn_id": "other"}}):
         facts = {**stale, "invocation": marker, **changed}
         assert not admit(request, progress_settlement=facts)["resume_progress"]
-    assert continuation.advance_idle_session(service, actor) is None
+    transact = event_cache.chat_store_transact
+    lost = []
+
+    def lose_first_result_ack(root, op, params, **kwargs):
+        response = transact(root, op, params, **kwargs)
+        if op == "event.append_batch" and params["turn_id"] == tid:
+            for event in params["events"]:
+                if event["kind"] == "native_loopx.result":
+                    lost.append(event["_append_id"])
+                    if len(lost) == 1:
+                        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+        return response
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_cache, "chat_store_transact", lose_first_result_ack)
+        assert continuation.advance_idle_session(service, actor) is None
+    assert lost and len(set(lost)) == 1
+    assert service.inspect(sid, agent_id=agent)["continuation"]["state"] == "checking"
     result = load_turn_journal(path)
     assert result["status"] == "committed" and result["result_kind"] == "replan_required"
     events = store.recovery_events(sid, tid)
@@ -94,3 +113,19 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
     assert not settle_interrupted_review(service, actor, packet)
     assert load_turn_journal(path) == result
     assert result["host_attempt_count"] == 1 and calls == ["readOnly"]
+
+
+def test_lost_ack_requires_one_matching_committed_result():
+    from unittest.mock import Mock
+
+    from loopx.capabilities.native_chat.steward_turn_common import append_native_result
+
+    result = {"ok": True, "status": "committed", "resume_turn_key": "original"}
+    for rows in ([], [result, result], [{**result, "resume_turn_key": "different"}]):
+        store = Mock()
+        store.append_event.side_effect = EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+        store.events_after.return_value = [{"kind": "native_loopx.result", "payload": row} for row in rows]
+        with pytest.raises(EffectRuntimeResponseAmbiguous):
+            append_native_result(store, "session", "turn", result)
+        store.append_event.assert_called_once()
+        store.events_after.assert_called_once_with("session", "turn", None)
