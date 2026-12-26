@@ -695,6 +695,12 @@ CLI_OUTPUT_COMMAND_CLASSIFICATIONS: tuple[CliOutputCommandClassification, ...] =
         rationale="configuration discovery command invoked explicitly",
     ),
     CliOutputCommandClassification(
+        command_id="domain-pack",
+        qualification="explicit_cold_path_exception",
+        surface_id=None,
+        rationale="explicit Standard Loop Pack discovery, scaffolding, validation, and BYOC qualification command family",
+    ),
+    CliOutputCommandClassification(
         command_id="machine-config",
         qualification="explicit_cold_path_exception",
         surface_id=None,

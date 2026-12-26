@@ -59,6 +59,10 @@ COMMAND_GROUPS: list[dict[str, object]] = [
                 "purpose": "Show beginner-safe and opt-in advanced loop start packets.",
             },
             {
+                "command": "loopx domain-pack list",
+                "purpose": "List neutral Standard Loop Packs (issue-fix, exact-head-pr-review, long-horizon-ablation).",
+            },
+            {
                 "command": "loopx ready-score --goal-id <goal-id>",
                 "purpose": "Score install, status, quota, scheduler, todo, and evidence readiness without writing badges.",
             },
@@ -311,6 +315,10 @@ COMMAND_GROUPS: list[dict[str, object]] = [
                 "purpose": "Record the exploration topology (nodes, edges, findings) and project it to a Feishu/Lark result board.",
             },
             {
+                "command": "loopx domain-pack",
+                "purpose": "List, scaffold, validate, and qualify neutral LoopX Domain Packs without escalating authority.",
+            },
+            {
                 "command": "loopx extension",
                 "purpose": "Inspect and manage doctor-verified subprocess extension activations.",
             },
@@ -521,6 +529,7 @@ def render_concise_help(
             "  loopx doctor                   Check install, PATH, release snapshot, and skills.",
             "  loopx slash-commands --install Refresh host slash-command skill files.",
             "  loopx preset list              Show safe preset start packets.",
+            "  loopx domain-pack list         List neutral Standard Loop Packs.",
             "  loopx ready-score --goal-id ID Score install/status/quota readiness.",
             "  loopx start-goal --guided --project . --goal-text \"<goal>\"",
             "                                  Preview the shell fallback for /loopx <goal>.",
