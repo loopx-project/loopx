@@ -1,0 +1,6 @@
+[
+  {"turn": "A", "action": "agent_workspace_repair", "repair": true, "observation": "not_applicable", "prior": []},
+  {"turn": "A", "action": "agent_workspace_repair", "repair": true, "observation": "not_applicable", "prior": []},
+  {"turn": "B", "action": "agent_workspace_repair", "repair": true, "observation": "workspace_guard_bounce_observed", "prior": ["A"]},
+  {"turn": "C", "action": "autonomous_replan_required", "repair": false, "observation": "workspace_guard_stall_escalated", "prior": ["B", "A"]}
+]

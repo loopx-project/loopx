@@ -250,6 +250,12 @@ Agent 自述只能提供线索，不能证明问题同源、通过独立验证�
 
 安全性断言必须在所有已探索轨迹前缀上成立；推进性断言必须显式列出成立前提（provider 最终可达、存在当前合法 owner、预算充足、消息最终送达及公平调度机会）。用户门禁未放行或 provider 永久不可达会使推进前提失效，此时必须保持可见阻塞状态，不得伪报为成功完成。有界探索用于验证声明调度下的可达性或捕获反例；无界最终活性结论需具备带公平性假设的形式证明及实现精化论证。
 
+**工作区修复重放（SYS-3、SYS-4）。** [四步轨迹](verify-tree-workspace-replay.json)从共享仓库主工作区中一项已认领的实现任务开始。固定 Goal、Agent 和 Todo，依次以 A、A、B、C 为 Turn ID 调用 `quota should-run --codex-app`，期间保持工作区不变，不提交进展。每行给出预期动作、修复权限、心跳观测，以及从新到旧排列的不同历史修复 Turn。
+
+重试 A 后，B 只能看到一个历史 Turn。按请求次数计数会让 B 过早升级。在调度再次满足准入条件且已有两份持久化的修复回执时，C 必须携带这两个 ID 请求重规划，并关闭工作区修复和恢复交付权限。全程禁止普通交付。每步都要读回准入回执并核对配额扣减为零。轨迹止于结算前。
+
+运行 `uv run --extra test python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k workspace_guard_replan` 验证 File 和 SQLite。替代适配器可自行初始化并读取回执，须保留新进程重试和最终读回。轨迹记录重写时必须保留的不变量（`rewrite_invariant`），当前工作区初始化方式和 CLI 参数属于 2.x 过渡适配器（`2x_transitional`）。
+
 ### Provider 合同
 
 同一语义场景必须在每个声称支持的存储后端上穿过真实持久化边界执行；各后端注入崩溃或未决状态的方式可因实现而异，但内存替身不能资格化 PostgreSQL、SQLite 或 File 存储。外部副作用保障仍归 [provider acceptance](provider-effect-acceptance-v0.zh-CN.md) 所有，领域独立 verifier 运行在求解者写边界之外。

@@ -603,6 +603,24 @@ run. Bounded exploration qualifies its declared schedule or finds a
 counterexample; unbounded liveness requires a fairness-annotated proof and an
 explicit implementation-refinement argument.
 
+**Workspace repair replay (SYS-3, SYS-4).** The [four-step trace](verify-tree-workspace-replay.json)
+starts with one claimed implementation Todo in a shared repository's canonical
+checkout. Keep the Goal, agent and Todo fixed. Request admission with
+`quota should-run --codex-app` for Turn IDs A, A, B, C without moving the
+checkout or committing progress. Each row gives the expected action, repair
+permission, heartbeat observation and distinct prior repair Turns, newest first.
+
+The retry of A must leave B with one prior Turn. Counting requests would
+escalate B too early. Given another eligible wake and two durable repair
+receipts, C must request replanning with both IDs and close repair and recovery
+delivery. Normal delivery stays closed throughout. Read the decision receipt
+after every step and verify zero quota debits. The trace ends before settlement.
+
+Run `uv run --extra test python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k workspace_guard_replan`
+on File and SQLite. A replacement adapter can use its own setup and receipt
+reader. Preserve the fresh-process retry and final readback. Keep the trace (`rewrite_invariant`)
+separate from the 2.x checkout setup and CLI spelling (`2x_transitional`).
+
 ### Provider contract
 
 Execute the same semantic scenarios against each claimed backend across its real
