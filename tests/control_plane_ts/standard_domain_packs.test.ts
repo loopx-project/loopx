@@ -178,20 +178,39 @@ test("planStandardLoopPackScaffold produces validated neutral files and rejects 
 test("stripDigestForFile removes manifest_digest while preserving optional CRD extension fields", () => {
   const catalog = listStandardLoopPacks();
   const baseManifest = catalog.packs[0].manifest;
+  const builtinCapabilities = [
+    { capability_id: "change-quality-qualification", required: true },
+  ] as const;
+  const domainStateProjection = {
+    storage_backend: "self_hosted_postgres" as const,
+    namespace: "domain_pack.demo",
+    projection_mode: "digest_only" as const,
+    core_schema_coupling: false as const,
+    zero_egress_required: true,
+  };
+  const cliTools = [
+    {
+      tool_id: "demo.cli.check",
+      command: "demo-check",
+      capability_id: baseManifest.capabilities[0].capability_id,
+      extension_id: null,
+      input_schema_version: "demo_v0",
+      side_effect: "read_only" as const,
+      requires_execute_flag: false,
+    },
+  ] as const;
   const extendedManifest = {
     ...baseManifest,
-    builtin_capabilities: ["workspace.read"],
-    domain_state_projection: { schema_version: "loopx_domain_state_projection_v0" },
-    cli_tools: [{ command: "demo-tool" }],
-  } as typeof baseManifest & Record<string, unknown>;
+    builtin_capabilities: builtinCapabilities,
+    domain_state_projection: domainStateProjection,
+    cli_tools: cliTools,
+  } as unknown as typeof baseManifest;
 
   const stripped = stripDigestForFile(extendedManifest);
   assert.equal("manifest_digest" in stripped, false);
-  assert.deepEqual(stripped.builtin_capabilities, ["workspace.read"]);
-  assert.deepEqual(stripped.domain_state_projection, {
-    schema_version: "loopx_domain_state_projection_v0",
-  });
-  assert.deepEqual(stripped.cli_tools, [{ command: "demo-tool" }]);
+  assert.deepEqual(stripped.builtin_capabilities, builtinCapabilities);
+  assert.deepEqual(stripped.domain_state_projection, domainStateProjection);
+  assert.deepEqual(stripped.cli_tools, cliTools);
 });
 
 test("Effect RPC handlers dispatch standard_packs list, show, and scaffold identically to direct exports", async () => {
