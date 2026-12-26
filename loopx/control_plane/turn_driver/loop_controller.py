@@ -318,9 +318,13 @@ def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) 
         if retry:
             facts.update({k: row.get(k) for k in ("schema_version", "phase", "status")})
             facts["has_error"] = row.get("error_code") is not None
+            if isinstance(row.get("agent_read_required"), bool):
+                facts["agent_read_required"] = row["agent_read_required"]
             readback = row.get("readback")
             if isinstance(readback, Mapping):
                 facts["readback"] = {k: readback.get(k) for k in ("ok", "state_written", "todo_write_performed")}
+                if isinstance(readback.get("degraded"), bool):
+                    facts["readback"]["degraded"] = readback["degraded"]
         return facts
 
     results = dispatch.get("results")

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import pytest
@@ -1007,3 +1007,38 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
     op_cap, re_cap, waits_cap = _run_case(5, aged_stop)
     assert op_cap is None and re_cap == []
     assert waits_cap == [(False, None)]
+
+
+def test_quota_recovery_distinguishes_partial_observation_from_uncertain_effects():
+    admit, base, _, session, goal, request, prior, native = _unbound_choice_fixture(
+        suffix=".quota-retry.1", error_code="quota_exhausted", local_hook_write=True,
+    )
+    hook = native["turn_start_capability_hook_dispatch"]["results"][0]
+    hook.update(status="partial", error_code="dependency_observation_unavailable", agent_read_required=False)
+    hook["readback"].update(degraded=True, results=[{"private": "omit"}])
+
+    now_ms = int(datetime(2026, 12, 25, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def retry(**changes):
+        event = managed_retry._retry_result(native)
+        row = event["turn_start_capability_hook_dispatch"]["results"][0]
+        assert "results" not in row["readback"] and "error_code" not in row
+        row.update(changes)
+        return admit("collaboration.session.managed_turn.admit", {
+            "session": session, "goal": goal, "goal_active": True, "queued_turn_count": 0, "request": request,
+            "continuation_retry": {
+                "quota_recovery": True, "prior": {**prior, "response": {"native_loopx": event}},
+                "journal": "absent", "now_ms": now_ms,
+                "selection_event": event, "selection_quota_exhausted": True,
+            },
+        })
+
+    assert retry()["retry_operation"] == f"{base}.quota-retry.2"
+    for change in (
+        {"agent_read_required": True}, {"agent_read_required": None}, {"status": "failed"},
+        {"has_error": False}, {"external_writes_performed": True},
+    ):
+        assert retry(**change)["retry_allowed"] is False
+    for key, value in (("degraded", None), ("ok", False), ("state_written", False), ("todo_write_performed", True)):
+        with patch.dict(hook["readback"], {key: value}):
+            assert retry()["retry_allowed"] is False
