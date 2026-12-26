@@ -22,7 +22,7 @@ from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
 from ...hosts.codex_rollout_file import codex_thread_idle_during
 from ...turn_identity import MANAGED_OPERATION_ID_RE
 from . import steward_monitor_turns
-from .steward_commands import native_goal_source
+from .project_context import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
     classify_native_payload_effects,
@@ -918,19 +918,22 @@ def automatic_advancement(turn: Mapping[str, Any]) -> bool:
 def retained_choice_owner(
     store: Any, row: Mapping[str, Any], actor: Mapping[str, Any], turn: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    """Recognize a prior project binding for historical reads only. Never replay it."""
+    """Use a verified Session's former workspace for history only, never for execution."""
     from .managed_worktree import observed_worktree
 
     request = turn.get("loopx_request")
     prior = request.get("actor") if isinstance(request, Mapping) else None
-    if (row.get("managed_worktree") and actor.get("workspace_path") == row.get("managed_workspace_path")
-            and row.get("session_id") == actor.get("session_id")
-            and prior == {**actor, "workspace_path": row["managed_worktree"]}):
+    project, bound = row.get("managed_workspace_path"), row.get("managed_worktree")
+    if (not bound or not isinstance(prior, Mapping) or prior == actor
+            or row.get("session_id") != actor.get("session_id")
+            or prior != {**actor, "workspace_path": prior.get("workspace_path")}):
+        return actor
+    here, then = actor.get("workspace_path"), prior.get("workspace_path")
+    if here == project and then == bound:
         return prior
-    if (isinstance(prior, Mapping) and row.get("managed_worktree")
-            and row.get("session_id") == actor.get("session_id")
-            and prior == {**actor, "workspace_path": row.get("managed_workspace_path")}
-            and str(observed_worktree(store, row)) == actor.get("workspace_path")):
+    if here == bound and isinstance(project, str) and (
+        then == project or then == str(Path(bound).with_name(Path(project).name))
+    ) and str(observed_worktree(store, row)) == here:
         return prior
     return actor
 
@@ -1683,6 +1686,22 @@ def superseded_stop(
     return owner_wake or (newer is not None and (end := parse_timestamp(stopped)) is not None and end < newer)
 
 
+def selected_choice_attempt(
+    turn: Mapping[str, Any], execution: Mapping[str, Any], revisions: Mapping[str, str],
+) -> tuple[str, str, dict[str, str]] | None:
+    """Locate a selected revision. Admission still verifies ownership and receipts."""
+    choices = turn["loopx_request"].get("advancement_choices")
+    selection = execution.get("agent_selection")
+    if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        return None
+    tid = selection.get("todo_id")
+    if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
+            or not all(isinstance(item, str) for item in choices.values())):
+        return None
+    operation = advancement_operation(turn.get("client_turn_id"), choice_operation(choices))
+    return (tid, operation, choices) if operation else None
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, index: ManagedHistory | None = None,
@@ -1699,17 +1718,12 @@ def held_choice_ids(
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:
             continue
-        choices, selection = request.get("advancement_choices"), execution.get("agent_selection")
-        if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        selected = selected_choice_attempt(turn, execution, revisions)
+        if not selected:
             continue
-        tid = selection.get("todo_id")
-        if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
-                or not all(isinstance(item, str) for item in choices.values())):
-            continue
-        base = choice_operation(choices)
+        tid, operation, choices = selected
         owner = retained_choice_owner(store, session, actor, turn)
-        operation = advancement_operation(turn.get("client_turn_id"), base)
-        if not operation or not _owned_execution(owner, turn, operation, choices):
+        if not _owned_execution(owner, turn, operation, choices):
             continue
         if superseded_stop(execution, owner_wake, index, turn.get("completed_at")):
             continue

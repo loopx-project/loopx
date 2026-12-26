@@ -93,7 +93,7 @@ export function awaitingScheduler(observation: JsonObject): boolean {
 
 export function interruptedSchedulerRead(failure: JsonObject): boolean {
   const observed = object(failure.journal_observation);
-  return failure.error_code === "quota_canonical_source_changed"
+  return (failure.error_code === "quota_canonical_source_changed" || failure.error_code === "lock_acquire_timeout")
     && failure.status === undefined && failure.result_kind === undefined
     && observed.scope === "original_turn" && observed.status === "observed" && awaitingScheduler(observed);
 }

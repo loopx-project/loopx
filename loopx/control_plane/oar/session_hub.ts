@@ -78,8 +78,20 @@ import {
   resumeReadbackOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
-import { oarRecordPage, remainingOarRecordBytes } from "./session_wire.ts";
-import { OarSessionSqliteStore, type PersistedOarSession, type PersistenceHealth } from "./session_sqlite_store.ts";
+import { encodeOarCollection, remainingOarRecordBytes } from "./session_wire.ts";
+import { OarSessionSqliteStore, type OarFlushError, type PersistedOarSession, type PersistenceHealth } from "./session_sqlite_store.ts";
+
+function isBufferedDeltaRecord(record: RawEvent): boolean {
+  if (record.kind !== "frame") return false;
+  const events = record.body?.events;
+  if (!Array.isArray(events) || events.length === 0) return false;
+  return events.every(
+    (event) =>
+      event.kind === "text_delta" ||
+      event.kind === "tool_call_input_delta" ||
+      event.kind === "reasoning",
+  );
+}
 
 export interface OpenOarSessionParams {
   readonly sessionKey?: string;
@@ -202,6 +214,7 @@ interface ManagedSessionEntry {
   turnBudgetError: EffectRuntimeRequestError | null;
   readonly persistence: PersistenceHealth;
   activeTurnPersistence: { count: number; seqs: number[] } | null;
+  readonly epochBase: number;
 }
 
 /**
@@ -839,6 +852,8 @@ export class OarSessionHub {
   private activeDisposeAllCount = 0;
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly degradedPersistenceBySession = new Map<string, PersistenceHealth>();
+  private readonly sessionFlushHandlers = new Map<string, (error: OarFlushError) => void>();
+  private unsubscribeFlushError: (() => void) | null = null;
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
   private readonly abortGraceMs: number;
@@ -867,6 +882,14 @@ export class OarSessionHub {
     this.abortGraceMs = Math.max(10, options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
     this.sessionStore = options.sessionStore ?? null;
     this.legacyChatSessionsDir = options.legacyChatSessionsDir;
+    this.ensureFlushErrorListener();
+  }
+
+  private ensureFlushErrorListener(): void {
+    if (this.unsubscribeFlushError || !this.sessionStore) return;
+    this.unsubscribeFlushError = this.sessionStore.addFlushErrorListener((error) => {
+      this.sessionFlushHandlers.get(error.sessionKey)?.(error);
+    });
   }
 
   get activeSessionCount(): number {
@@ -1213,6 +1236,7 @@ export class OarSessionHub {
         expectedMaxTokens: dshMaxTokens,
         persistence,
         activeTurnPersistence: null,
+        epochBase: 0,
       };
 
       // Read provider-owned reply fields before claiming an archive key. A failed
@@ -1245,10 +1269,55 @@ export class OarSessionHub {
         legacySessionId,
         openStream: true,
       });
-      if (this.sessionStore) persistedOpenHealth = persistence;
+      if (this.sessionStore) {
+        this.ensureFlushErrorListener();
+        persistedOpenHealth = persistence;
+        const activeEpoch = this.sessionStore.lastRecordSeq(sessionKey) >= 0
+          ? this.sessionStore.advanceStreamEpoch(sessionKey)
+          : this.sessionStore.activeStreamEpoch(sessionKey);
+        (entry as { epochBase: number }).epochBase = this.sessionStore.epochCursorBase(sessionKey, activeEpoch);
+      }
       if (priorHealth && !persistence.degraded) Object.assign(persistence, priorHealth);
 
       let failureNeedsFlush = false;
+      const flushPersistenceFailure = (): void => {
+        if (!failureNeedsFlush) return;
+        try {
+          this.sessionStore?.savePersistenceFailure(sessionKey, entry.persistence);
+          failureNeedsFlush = false;
+        } catch {
+          // A full database may also reject diagnostics. Retry on the next
+          // event, including a successful append, and again at normal close.
+        }
+      };
+      const recordPersistenceFailure = (seqs: readonly number[], error: unknown): void => {
+        if (seqs.length === 0) return;
+        // Persistence failure must never interrupt live session reduction,
+        // but callers MUST be able to observe which records failed to flush.
+        // Note: degraded is intentionally sticky so callers never assume archive
+        // completeness once any record failed to persist.
+        entry.persistence.degraded = true;
+        this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
+        entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + seqs.length;
+        const turnPersistence = entry.activeTurnPersistence;
+        if (turnPersistence) {
+          turnPersistence.count += seqs.length;
+        }
+        for (const seq of seqs) {
+          if (entry.persistence.failedRecordSeqs.length < 1_000) {
+            entry.persistence.failedRecordSeqs.push(seq);
+          }
+          if (turnPersistence && turnPersistence.seqs.length < 1_000) {
+            turnPersistence.seqs.push(seq);
+          }
+        }
+        entry.persistence.lastError = error instanceof Error ? error.message : String(error);
+        failureNeedsFlush = true;
+        flushPersistenceFailure();
+      };
+      this.sessionFlushHandlers.set(sessionKey, (flushError) => {
+        recordPersistenceFailure(flushError.failedSeqs, flushError.error);
+      });
       const unsub = session.rawEvents(
         (record: RawEvent) => {
           if (!observerActive) return;
@@ -1269,33 +1338,13 @@ export class OarSessionHub {
           entry.view = reduceSessionView(entry.view, sanitized, session.id);
           entry.tasks = reduceTaskState(entry.tasks, sanitized);
           try {
-            this.sessionStore?.appendRecord(sessionKey, session.id, sanitized);
+            this.sessionStore?.appendRecord(sessionKey, session.id, sanitized, {
+              buffered: isBufferedDeltaRecord(sanitized),
+            });
           } catch (error) {
-            // Persistence failure must never interrupt live session reduction,
-            // but callers MUST be able to observe which records failed to flush.
-            entry.persistence.degraded = true;
-            this.degradedPersistenceBySession.set(sessionKey, entry.persistence);
-            entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + 1;
-            if (entry.persistence.failedRecordSeqs.length < 1_000) {
-              entry.persistence.failedRecordSeqs.push(sanitized.seq);
-            }
-            const turnPersistence = entry.activeTurnPersistence;
-            if (turnPersistence) {
-              turnPersistence.count += 1;
-              if (turnPersistence.seqs.length < 1_000) turnPersistence.seqs.push(sanitized.seq);
-            }
-            entry.persistence.lastError = error instanceof Error ? error.message : String(error);
-            failureNeedsFlush = true;
+            recordPersistenceFailure([sanitized.seq], error);
           }
-          if (failureNeedsFlush) {
-            try {
-              this.sessionStore?.savePersistenceFailure(sessionKey, entry.persistence);
-              failureNeedsFlush = false;
-            } catch {
-              // A full database may also reject diagnostics. Retry on the next
-              // event, including a successful append, and again at normal close.
-            }
-          }
+          flushPersistenceFailure();
         },
         { sessionId: session.id, afterSeq: -1 },
       );
@@ -1326,12 +1375,14 @@ export class OarSessionHub {
       // Each resource gets its own cleanup attempt, including when a provider
       // throws synchronously. The caller must receive the original open error.
       try { await openedSession?.dispose(); } catch { /* continue cleanup */ }
-      if (persistedOpenHealth && this.sessionStore) {
-        try {
+      try {
+        if (persistedOpenHealth && this.sessionStore) {
           if (this.sessionStore.releaseFailedOpen(sessionKey, persistedOpenHealth)) {
             this.degradedPersistenceBySession.delete(sessionKey);
           }
-        } catch { /* preserve in-memory persistence diagnostics */ }
+        }
+      } catch { /* preserve in-memory persistence diagnostics */ } finally {
+        this.sessionFlushHandlers.delete(sessionKey);
       }
       try { await mcpBridge?.close(); } catch { /* preserve the opening failure */ }
       throw normalizeOarError(error);
@@ -1493,6 +1544,7 @@ export class OarSessionHub {
         ...(params.images !== undefined && params.images.length > 0 ? { images: params.images } : {}),
         signal: turnAbort.signal,
       });
+      this.sessionStore?.flush();
       if (entry.turnBudgetError) throw entry.turnBudgetError;
       const codexChatAnswer =
         params.codexChatAnswer && entry.runtimeId === "codex" && run.kind === "ended"
@@ -1525,6 +1577,7 @@ export class OarSessionHub {
       turnAbort.signal.removeEventListener("abort", onTurnAbort);
       unsubscribeRaw();
       unsubscribeEvents?.();
+      this.sessionStore?.flush();
       if (grant && entry.mcpBridge) {
         entry.mcpBridge.revokeGrantIfMatching(grant.grantId, "turn_completed");
       }
@@ -1853,14 +1906,24 @@ export class OarSessionHub {
     };
   }
 
-  private *liveRecordStream(entry: ManagedSessionEntry, afterSeq: number): Iterable<string | RawEvent> {
+  private *liveRecordStream(
+    entry: ManagedSessionEntry,
+    afterSeq: number,
+  ): Iterable<{ readonly cursor: number; readonly row: string | RawEvent }> {
     const first = entry.recordHead < entry.records.length ? entry.records[entry.recordHead] : undefined;
-    if (this.sessionStore && first && afterSeq < first.seq - 1) {
-      yield* this.sessionStore.recordJsonBetween(entry.sessionKey, afterSeq, first.seq - 1);
+    const firstCursor = first ? entry.epochBase + first.seq : undefined;
+    if (this.sessionStore) {
+      const storeUpperBound = firstCursor !== undefined ? firstCursor - 1 : entry.epochBase - 1;
+      if (afterSeq < storeUpperBound) {
+        for (const item of this.sessionStore.recordEntriesBetween(entry.sessionKey, afterSeq, storeUpperBound)) {
+          yield { cursor: item.cursor, row: item.recordJson };
+        }
+      }
     }
     for (let i = entry.recordHead; i < entry.records.length; i += 1) {
       const record = entry.records[i]!;
-      if (record.seq > afterSeq) yield record;
+      const cursor = entry.epochBase + record.seq;
+      if (cursor > afterSeq) yield { cursor, row: record };
     }
   }
 
@@ -1898,8 +1961,13 @@ export class OarSessionHub {
             ...(!params.includeView && params.includeConversation ? { conversation: resolvedConversation } : {}),
             ...(params.includeTasks ? { tasks } : {}),
           };
-          const rows = this.sessionStore.recordJsonBetween(params.sessionKey, afterSeq, lastSeq);
-          return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata, responseBudget)) };
+          const { records, next_after_seq } = this.sessionStore.readRecords(params.sessionKey, {
+            afterSeq,
+            limit,
+            maxSeq: lastSeq,
+            maxBytes: remainingOarRecordBytes(metadata, responseBudget),
+          });
+          return { ...metadata, records, next_after_seq };
         }
       }
       throw new EffectRuntimeRequestError(
@@ -1908,7 +1976,9 @@ export class OarSessionHub {
       );
     }
     entry.lastActivityMs = Date.now();
-    const lastSeq = entry.records.length > entry.recordHead ? entry.records[entry.records.length - 1]!.seq : -1;
+    const lastSeq = entry.records.length > entry.recordHead
+      ? entry.epochBase + entry.records[entry.records.length - 1]!.seq
+      : entry.epochBase - 1;
     const metadata = {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
@@ -1933,8 +2003,28 @@ export class OarSessionHub {
       ...(!params.includeView && params.includeConversation ? { conversation: entry.view.conversation } : {}),
       ...(params.includeTasks ? { tasks: entry.tasks } : {}),
     };
-    const rows = this.liveRecordStream(entry, afterSeq);
-    return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata, responseBudget)) };
+    const maxBytes = remainingOarRecordBytes(metadata, responseBudget);
+    const records: RawEvent[] = [];
+    let remaining = maxBytes;
+    let lastCursor: number | null = null;
+    for (const item of this.liveRecordStream(entry, afterSeq)) {
+      if (Number.isFinite(remaining)) {
+        const size = Buffer.byteLength(typeof item.row === "string" ? item.row : JSON.stringify(item.row, encodeOarCollection)) + 1;
+        if (size > remaining) {
+          if (records.length) break;
+          throw new EffectRuntimeRequestError("One OAR record cannot fit in the requested response", "response_too_large");
+        }
+        remaining -= size;
+      }
+      records.push(typeof item.row === "string" ? JSON.parse(item.row) as RawEvent : item.row);
+      lastCursor = item.cursor;
+      if (records.length >= limit) break;
+    }
+    return {
+      ...metadata,
+      records,
+      next_after_seq: lastCursor !== null && lastCursor < lastSeq ? lastCursor : null,
+    };
   }
 
   private archivePersistence(key: string) {
@@ -2031,6 +2121,8 @@ export class OarSessionHub {
               }
             } catch {
               // Best-effort status update during session disposal.
+            } finally {
+              this.sessionFlushHandlers.delete(sessionKey);
             }
           }
         }
@@ -2073,6 +2165,8 @@ export class OarSessionHub {
       this.activeDisposeAllCount -= 1;
       if (this.activeDisposeAllCount === 0) {
         this.pendingOpenScope = new AbortController();
+        this.unsubscribeFlushError?.();
+        this.unsubscribeFlushError = null;
       }
     }
   }

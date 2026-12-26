@@ -57,7 +57,7 @@ def _fixture(tmp_path, monkeypatch, provider):
     return project, runtime, registry, state, turn
 
 
-def _runner(root, candidate, *, follow=False, with_stride_decision=False, continue_work=False, cite_work=False):
+def _runner(root, candidate, *, follow=False, with_stride_decision=False, periodic_choice=None, cite_work=False):
     # Exercise semantic writeback after the existing execution-profile evidence
     # gate; the independent command below checks these actual Host artifacts.
     candidate = {**candidate, "work_evidence": ["artifact:answer.txt" if follow else "artifact:plan.json"],
@@ -92,11 +92,11 @@ def _runner(root, candidate, *, follow=False, with_stride_decision=False, contin
             "        'next_probe': {'scope': 'One plan and its consumer.', 'prediction': 'The retained task can use the plan.',\n"
             "            'minimum_evidence': 'Independent validation and the consumer result.',\n"
             "            'adoption_criterion': 'The original expected result is correct.', 'cost_bound': 'Two bounded fixture operations.'}}\n"
-            f"    if {continue_work!r}:\n"
+            f"    if {periodic_choice!r} is not None:\n"
             "        offer = packet['writeback_contract']['periodic_review']\n"
             "        vision['periodic_review'] = {k: offer[k] for k in ('reference_context_id', 'reference_obligation_id')}\n"
-            "        vision['periodic_review']['review'] = False\n"
-            "    else: vision['stride_decision'] = decision\n"
+            f"        vision['periodic_review']['review'] = {periodic_choice!r}\n"
+            f"    if {periodic_choice!r} is not False: vision['stride_decision'] = decision\n"
             "    candidate['agent_vision_json'] = json.dumps(vision)\n"
             if with_stride_decision else ""
         )
@@ -245,7 +245,7 @@ def _periodic_replan_fixture(tmp_path, monkeypatch, provider, *, hard=False):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(("entry", "blocked"), [
-    ("quota", None), ("turn", None), ("new", None), ("review", None), ("turn-continue", None),
+    ("quota", None), ("turn", None), ("new", None), ("review", None), ("turn-continue", None), ("turn-review", None),
     ("continue", None), ("continue", "bound"), ("continue", "sibling"),
 ])
 def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatch, provider, entry, blocked):
@@ -277,7 +277,7 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
             "observed_reality": "The sum passed independent validation.", "retained": ["Use both inputs."],
             "evidence_refs": ["artifact:answer.txt"]}}
     (project / "plan.json").write_text(json.dumps({"inputs": [17, 25]}))
-    if entry in {"turn", "turn-continue"}:
+    if entry in {"turn", "turn-continue", "turn-review"}:
         from loopx.capabilities.native_chat.managed_goal_continuation import _bound_continuation_decision
 
         managed = _bound_continuation_decision(
@@ -289,7 +289,7 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
         runner = _runner(tmp_path, {"result_kind": "validated_progress", "classification": "fixture_sum",
             "summary": "The retained task computed the sum.", "next_action": "Check remaining acceptance.",
             "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision)}, follow=True, with_stride_decision=True,
-            continue_work=entry == "turn-continue")
+            periodic_choice={"turn-review": True, "turn-continue": False}.get(entry))
         rc, result = _run_turn(project, runtime, registry, runner, turn=turn, follow_todo_id=chosen)
         assert rc == 0 and result["status"] == "committed", result
         assert result["validation"]["status"] == "passed" and result["result_kind"] == "validated_progress"
@@ -373,8 +373,8 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
     delta = work["autonomous_replan_ack"]["semantic_delta"]
     if entry in {"continue", "review"}:
         assert delta["periodic_review"] == vision["periodic_review"]
-    elif entry == "turn-continue":
-        assert delta["periodic_review"]["review"] is False
+    elif entry in {"turn-continue", "turn-review"}:
+        assert delta["periodic_review"]["review"] is (entry == "turn-review")
     else:
         assert "periodic_review" not in delta
     if entry in {"continue", "turn-continue"}:
@@ -382,6 +382,17 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
     else:
         assert work["agent_vision"]["stride_decision"]["reference_obligation_id"] == packet["obligation_id"]
     assert _classification_count(runtime, "quota_slot_spent") == 2
+
+    # Hold work and route fixed. Only the explicit decision to reassess varies.
+    # A legacy stride leaves intent unknown. Observe the next unhinted guard too.
+    if entry in {"turn", "turn-continue", "turn-review", "continue", "review"} and blocked is None:
+        assert work["agent_vision"]["path_delta"]["outcome"] == "continue"
+        rc, following = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *scope,
+                                 "--turn-instance-id", "after-cadence", cwd=project)
+        assert rc == 0 and following["effective_action"] == "normal_run", following
+        assert following["selected_todo"]["todo_id"] == chosen
+        assert not following.get("replan_action_packet")
+        assert _classification_count(runtime, "quota_slot_spent") == 2
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -486,7 +497,7 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
         if i == 4:
             runner = _runner(tmp_path, {"result_kind": "validated_progress", "classification": "fixture_repeat",
                 "summary": "Sum checked.", "next_action": "Check remaining inputs.", "path_delta_mode": "unchanged",
-                "agent_vision_json": json.dumps(vision)}, follow=True, with_stride_decision=True, continue_work=True,
+                "agent_vision_json": json.dumps(vision)}, follow=True, with_stride_decision=True, periodic_choice=False,
                 cite_work=True)
             rc, result = _run_turn(project, runtime, registry, runner, turn=turn, follow_todo_id=TODO_ID)
             assert rc == 0 and result["status"] == "committed", result

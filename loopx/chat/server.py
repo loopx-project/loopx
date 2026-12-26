@@ -1320,6 +1320,7 @@ class ChatRequestHandler(
                             "core_session_id": str(row.get("session_id") or ""),
                             "goal_id": str(row.get("goal_id") or "") or None,
                             "managed_agent_id": str(row.get("managed_agent_id") or "") or None,
+                            "executor_endpoint_id": str(row.get("executor_endpoint_id") or row.get("agent_id") or "") or None,
                             "adapter_kind": str(row.get("adapter_kind") or "") or None,
                         }
                     )

@@ -445,25 +445,28 @@ def execute_steward_turn(
     def report_lease_proof() -> dict[str, object]:
         return host._task_lease_proof(request, report_lease)
 
-    def current_session(observed: dict[str, object] | None) -> None:
+    def current_session(observed: dict[str, object] | None, *, returning: bool = False) -> None:
         fresh = host.store.load_turn(session_id, turn_id)
-        host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
+        if returning and managed_turn is not None:
+            managed_turn.admit(request, turn=fresh, selection_recovery=selection_recovery, returning=True)
+        else:
+            host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
             raise ValueError("the original steward native thread changed")
 
     def current(
         observed: dict[str, object] | None = None,
         *,
-        allow_settled_self_release: bool = False,
+        after_reply: bool = False,
     ) -> None:
-        current_session(observed)
+        current_session(observed, returning=after_reply)
         if report_lease:
             report_lease_proof()
         if managed_lease and managed_lease_request is not None:
             host._task_lease_proof(
                 managed_lease_request,
                 managed_lease,
-                allow_settled_self_release=allow_settled_self_release,
+                allow_settled_self_release=after_reply and not report_work,
             )
 
     def observation_policy() -> dict[str, object]:
@@ -966,7 +969,7 @@ def execute_steward_turn(
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None, allow_settled_self_release=not report_work)
+        current(None, after_reply=True)
         if task_validation and task_validation.observing_undeclared_task:
             task_validation.recheck_observation()
         built, may_correct = _finalize_candidate_and_build_result(
@@ -1106,7 +1109,7 @@ def execute_steward_turn(
             )
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None, allow_settled_self_release=True)
+        current(None, after_reply=True)
         raw_kind = _remediation_raw_reply_matches_turn(
             str(response.get("message") or ""),
             expected_turn_key=str(native_request.get("turn_key") or ""),
@@ -1167,9 +1170,6 @@ def execute_steward_turn(
         argv += ["--manual-interval-bypass-reason", "operator_manual_advance"]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
-    # Chat validates read-only governance separately from Todo delivery.
-    # Ask Quota for that route before claiming work or binding a receipt.
-    args.requires_separate_replan = True
     if isinstance(adapter, OarChatAdapter):
         args.oar_runtime = adapter.runtime_id
     if managed_native:
@@ -1205,6 +1205,7 @@ def execute_steward_turn(
         ) as entered_report_lease,
     ):
         report_lease = as_optional_dict(entered_report_lease)
+        args.requires_separate_replan = True
         if not report_work and request.get("todo_id") and not request.get("resume_turn_key"):
             from .steward_commands import native_command
 
@@ -1215,6 +1216,10 @@ def execute_steward_turn(
                 )
             )
             if selected.get("matched") is True:
+                # Only a selected task with a declared validator can carry both results.
+                # Core still rechecks the private declaration before host execution.
+                if managed_native and as_mapping(selected.get("todo")).get("completion_validation_required") is True:
+                    args.requires_separate_replan = False
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
 

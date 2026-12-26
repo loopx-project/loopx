@@ -653,29 +653,31 @@ def test_quarantined_queued_head_recovers_missing_failed_event_across_restart_an
     host_claim_id = "claim-attached-host" if session_mode == "attached_host" else None
 
     crashed_store = ChatSessionStore(runtime_root, startup_maintenance=False)
-    original_append_event = crashed_store.append_event
+    # Simulate a crash right after persisting status="failed" and before appending turn.failed.
+    import loopx.chat.store as store_mod
+
+    real_transact = store_mod.chat_store_transact
     injected_fault = {"raised": False}
 
-    def fail_on_turn_failed_append(
-        session_id: str,
-        turn_id: str,
-        *,
-        kind: str,
-        payload: dict[str, object],
-        buffered: bool = False,
-    ) -> dict[str, object]:
-        if session_id == sid and turn_id == first_id and kind == "turn.failed" and not injected_fault["raised"]:
-            injected_fault["raised"] = True
-            raise OSError("simulated I/O interruption after persisting failed status")
-        return original_append_event(
-            session_id,
-            turn_id,
-            kind=kind,
-            payload=payload,
-            buffered=buffered,
-        )
+    def fail_on_quarantine(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "session.claim_next_queued_turn" and not injected_fault["raised"]:
+            p = params or {}
+            if p.get("session_id") == sid:
+                injected_fault["raised"] = True
+                turn_path = crashed_store._turn_path(sid, first_id)
+                doc = json.loads(turn_path.read_text(encoding="utf-8"))
+                doc.update({
+                    "status": "failed",
+                    "error_code": QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+                    "error": QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+                    "completed_at": "2026-10-01T00:00:00Z",
+                    "last_activity_at": "2026-10-01T00:00:00Z",
+                })
+                turn_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+                raise OSError("simulated I/O interruption after persisting failed status")
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(crashed_store, "append_event", fail_on_turn_failed_append)
+    monkeypatch.setattr(store_mod, "chat_store_transact", fail_on_quarantine)
     with pytest.raises(OSError, match="simulated I/O interruption"):
         crashed_store.claim_next_queued_turn(sid, host_claim_id=host_claim_id)
     assert injected_fault["raised"] is True
@@ -782,3 +784,120 @@ def test_quarantined_queued_head_recovers_missing_failed_event_across_restart_an
         serving.join(timeout=5)
         server.server_close()
         reopened_runtime.close()
+
+
+def test_reorder_queued_turns_persists_fifo_claim_order_and_rejects_conflicts(tmp_path: Path) -> None:
+    store = ChatSessionStore(tmp_path / "chat")
+    session = store.create_session(
+        goal_id="g-reorder",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-reorder",
+    )
+    sid = str(session["session_id"])
+
+    active, _ = store.create_queued_turn(sid, client_turn_id="active", message="running", origin="web")
+    active_id = str(active["turn_id"])
+    claimed_active = store.claim_next_queued_turn(sid, host_claim_id="claim-active")
+    assert claimed_active is not None and claimed_active["turn_id"] == active_id
+
+    first, _ = store.create_queued_turn(sid, client_turn_id="q1", message="first", origin="web")
+    second, _ = store.create_queued_turn(sid, client_turn_id="q2", message="second", origin="web")
+    third, _ = store.create_queued_turn(sid, client_turn_id="q3", message="third", origin="web")
+    id1, id2, id3 = str(first["turn_id"]), str(second["turn_id"]), str(third["turn_id"])
+    assert [row["turn_id"] for row in store.queued_turns(sid)] == [id1, id2, id3]
+
+    # Reorder [id3, id1, id2]; verify queued_turns and claim_next_queued_turn honor it.
+    res = store.reorder_queued_turns(sid, {"turn_ids": [id3, id1, id2]})
+    assert res == {"session_id": sid, "turn_ids": [id3, id1, id2]}
+    assert [row["turn_id"] for row in store.queued_turns(sid)] == [id3, id1, id2]
+
+    # A newly enqueued turn lands after the reordered prefix.
+    fourth, _ = store.create_queued_turn(sid, client_turn_id="q4", message="fourth", origin="web")
+    id4 = str(fourth["turn_id"])
+    assert [row["turn_id"] for row in store.queued_turns(sid)] == [id3, id1, id2, id4]
+
+    # Partial reorder request keeps concurrently arrived trailing turns at the tail.
+    res2 = store.reorder_queued_turns(sid, {"turn_ids": [id2, id3, id1]})
+    assert res2 == {"session_id": sid, "turn_ids": [id2, id3, id1, id4]}
+
+    # Invalid payloads raise ValueError; already-started turn raises RuntimeError.
+    with pytest.raises(ValueError):
+        store.reorder_queued_turns(sid, {"turn_ids": [id2, id2]})
+    with pytest.raises(RuntimeError, match="queue_turn_already_started"):
+        store.reorder_queued_turns(sid, {"turn_ids": [active_id, id2]})
+
+    # Finish active turn and verify claim_next_queued_turn pops id2 first.
+    assert store.release_active_turn(sid, active_id)
+    store.update_turn(sid, active_id, status="completed")
+    next_claimed = store.claim_next_queued_turn(sid, host_claim_id="claim-next")
+    assert next_claimed is not None and next_claimed["turn_id"] == id2
+    assert [row["turn_id"] for row in store.queued_turns(sid)] == [id3, id1, id4]
+
+
+def test_http_queue_reorder_endpoint_roundtrips_and_enforces_errors(tmp_path: Path) -> None:
+    from urllib.error import HTTPError
+
+    runtime_root = tmp_path / "chat"
+    store = ChatSessionStore(runtime_root)
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    session = store.create_session(
+        goal_id="g-http-reorder",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-http-reorder",
+    )
+    sid = str(session["session_id"])
+    active, _ = store.create_queued_turn(sid, client_turn_id="a1", message="active", origin="web")
+    active_id = str(active["turn_id"])
+    assert store.claim_next_queued_turn(sid, host_claim_id="claim-a1") is not None
+    q1, _ = store.create_queued_turn(sid, client_turn_id="q1", message="first", origin="web")
+    q2, _ = store.create_queued_turn(sid, client_turn_id="q2", message="second", origin="web")
+    id1, id2 = str(q1["turn_id"]), str(q2["turn_id"])
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.chat_store = store
+    server.runtime_controller = runtime
+    server.verbose = False
+    server.runtime_root = runtime_root
+    server.registry_path = runtime_root / "registry.json"
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    base = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/{sid}/queue"
+    try:
+        req = Request(
+            f"{base}/reorder",
+            data=json.dumps({"turn_ids": [id2, id1]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body == {"ok": True, "session_id": sid, "turn_ids": [id2, id1]}
+        assert [row["turn_id"] for row in store.queued_turns(sid, strict=True, include_reserved=True)] == [id2, id1]
+
+        bad_req = Request(
+            f"{base}/reorder",
+            data=json.dumps({"turn_ids": [id1, id1]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as bad_exc:
+            urlopen(bad_req, timeout=5)
+        assert bad_exc.value.code == 400
+
+        conflict_req = Request(
+            f"{base}/reorder",
+            data=json.dumps({"turn_ids": [active_id, id1]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as conflict_exc:
+            urlopen(conflict_req, timeout=5)
+        assert conflict_exc.value.code == 409
+    finally:
+        server.shutdown()
+        serving.join(timeout=5)
+        server.server_close()
+        runtime.close()

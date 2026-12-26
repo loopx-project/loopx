@@ -1011,7 +1011,7 @@ test('schedules: restart requires a local terminal event for the exact scheduled
   assert.equal(store.getTodo(todo.id)?.followUpNoProgress, 0);
 });
 
-async function dailySchedule(t: TestContext, options: Record<string, unknown> = {}) {
+async function dailySchedule(t: TestContext, options: Record<string, unknown> = {}, reply?: Promise<void>) {
   const data = mkdtempSync(join(dataDir, 'daily-'));
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-01T08:50:00Z') });
   const at = (time: string) => t.mock.timers.setTime(Date.parse(time.includes('-') ? time : `2030-01-${time}Z`));
@@ -1019,7 +1019,7 @@ async function dailySchedule(t: TestContext, options: Record<string, unknown> = 
   const adapter: AgentAdapter = {
     ...stubAdapter,
     async start() {
-      return { ...stubSession(), async prompt(input) { sent.push(input.text); return { stopReason: 'end_turn' }; } };
+      return { ...stubSession(), async prompt(input) { sent.push(input.text); await reply; return { stopReason: 'end_turn' }; } };
     },
   };
   let hub = await openHub(data, adapter);
@@ -1029,7 +1029,7 @@ async function dailySchedule(t: TestContext, options: Record<string, unknown> = 
   }) });
   assert.equal(created.status, 201);
   const schedule = await created.json() as ScheduleJson;
-  assert.ok(!('recoveryFrom' in schedule));
+  assert.ok(!('recoveryFrom' in schedule) && !('pendingCatchUpId' in schedule));
   const { id } = schedule;
   const path = `/api/schedules/${id}`;
   async function reopen(stop: string, start: string, prepare?: (manager: ThreadManager) => void) {
@@ -1224,12 +1224,145 @@ for (const source of ['manual', 'automatic']) {
   });
 }
 
-async function pendingCatchUp(t: TestContext) {
-  const daily = await dailySchedule(t, { maxRuns: 1 });
+async function pendingCatchUp(t: TestContext, options: Record<string, unknown> = { maxRuns: 1 }) {
+  const daily = await dailySchedule(t, options);
   let release!: () => void;
   await daily.reopen('01T08:55:00', '01T09:05:00', manager => { release = holdRoots(t, manager); });
   return { daily, release };
 }
+
+for (const stage of ['roots', 'admission'] as const) {
+  test(`schedules: a second restart delivers the pending catch-up once (waiting for ${stage})`, async t => {
+    // No maxRuns cap: it must be the admission, not a disabled schedule, that prevents replay.
+    const daily = await dailySchedule(t);
+    let release!: () => void, entered: Promise<void> | undefined;
+    await daily.reopen('01T08:55:00', '01T09:05:00', manager => {
+      if (stage === 'roots') release = holdRoots(t, manager);
+      else ({ release, entered } = holdSetup(t, manager, 'admission'));
+    });
+    await entered;
+    const missed = { ...noRuns, statuses: ['missed'], missed: missedOnce };
+    assert.deepEqual(await daily.read(), missed);
+    assert.equal(daily.schedule().recoveryFrom, '2030-01-01T09:05:00.000Z');
+
+    daily.hub.scheduler.dispose();
+    release();
+    await daily.hub.startup;
+    const once = { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce };
+    assert.deepEqual(await daily.restart('01T09:05:10', '01T09:06:00'), once);
+    assert.deepEqual(await daily.restart('01T09:07:00', '01T09:08:00'), once);
+    const [run] = daily.hub.scheduler.runs(daily.schedule().id).filter(r => r.status === 'done');
+    assert.ok(run.threadId && run.turnId);
+    assert.equal(daily.hub.store.listTurnEvents(run.threadId, run.turnId).filter(e => e.type === 'turn.started').length, 1);
+  });
+}
+
+test('schedules: restarting the committed catch-up snapshot repairs the receipt, not the turn', async t => {
+  const finish = deferred();
+  const daily = await dailySchedule(t, {}, finish.promise);
+  t.after(finish.resolve);
+  await daily.reopen('01T08:55:00', '01T09:05:00');
+  const { id } = daily.schedule();
+  const run = daily.hub.store.runningScheduleRun(id);
+  assert.ok(run?.threadId && run.turnId);
+  const snapshot = mkdtempSync(join(dataDir, 'committed-catch-up-'));
+  daily.hub.store.db.prepare('VACUUM INTO ?').run(join(snapshot, 'hub.db'));
+  finish.resolve();
+  await daily.read();
+
+  daily.at('01T09:06:00');
+  const reopened = await openHub(snapshot, stubAdapter);
+  t.after(reopened.closeHub);
+  assert.equal(reopened.store.getSchedule(id)?.runCount, 1);
+  assert.deepEqual(reopened.scheduler.runs(id).map(r => r.status).sort(), ['error', 'missed']);
+  assert.equal(reopened.store.listEventsOfType(run.threadId, 'turn.started').length, 1);
+});
+
+test('schedules: a live cron tick can deliver a catch-up still waiting on project access', async t => {
+  const { daily, release } = await pendingCatchUp(t, { cron: '0,6 9 * * *' });
+  daily.at('01T09:06:00');
+  await daily.hub.scheduler.tick();
+  release();
+  await daily.hub.startup;
+  const once = { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce };
+  assert.deepEqual(await daily.read(), once);
+  assert.deepEqual(await daily.restart('01T09:06:10', '01T09:07:00'), once);
+});
+
+for (const liveTick of [false, true]) {
+  test(`schedules: busy manual setup retires a catch-up even across a later live tick (${liveTick})`, async t => {
+    const { daily, release } = await pendingCatchUp(t, liveTick ? { cron: '0,6 9 * * *' } : {});
+    const setup = holdSetup(t, daily.hub.manager);
+    const manual = daily.hub.scheduler.runNow(daily.schedule().id);
+    await setup.entered;
+    if (liveTick) {
+      daily.at('01T09:06:00');
+      await daily.hub.scheduler.tick();
+    }
+    release();
+    await daily.hub.startup;
+    setup.release();
+    await manual;
+    const once = { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce };
+    assert.deepEqual(await daily.read(), once);
+    assert.deepEqual(await daily.restart('01T09:06:10', '01T09:07:00'), once);
+  });
+}
+
+test('schedules: a busy live tick keeps the receipt owned by the catch-up already in setup', async t => {
+  const daily = await dailySchedule(t, { cron: '0,6 9 * * *' });
+  let setup!: ReturnType<typeof holdSetup>;
+  await daily.reopen('01T08:55:00', '01T09:05:00', manager => { setup = holdSetup(t, manager, 'admission'); });
+  await setup.entered;
+  daily.at('01T09:06:00');
+  await daily.hub.scheduler.tick();
+  setup.release();
+  await daily.hub.startup;
+  const once = { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce };
+  assert.deepEqual(await daily.read(), once);
+  assert.deepEqual(await daily.restart('01T09:06:10', '01T09:07:00'), once);
+});
+
+test('schedules: a rejected catch-up setup stays terminal after restart', async t => {
+  const { daily, release } = await pendingCatchUp(t, {});
+  const setup = holdSetup(t, daily.hub.manager, 'reject');
+  release();
+  await setup.entered;
+  setup.release();
+  await daily.hub.startup;
+  const failed = { ...noRuns, statuses: ['error', 'missed'], missed: missedOnce };
+  assert.deepEqual(await daily.read(), failed);
+  assert.deepEqual(await daily.restart('01T09:05:10', '01T09:06:00'), failed);
+});
+
+test('schedules: further missed windows still yield only one catch-up', async t => {
+  const { daily, release } = await pendingCatchUp(t, {});
+  daily.hub.scheduler.dispose();
+  release();
+  await daily.hub.startup;
+  const once = { prompts: 1, runCount: 1, statuses: ['done', 'missed', 'missed'], missed: [...missedOnce, ...missedOnce] };
+  assert.deepEqual(await daily.restart('01T09:05:10', '02T09:06:00'), once);
+  assert.deepEqual(await daily.restart('02T09:07:00', '02T09:08:00'), once);
+});
+
+test('schedules: an outstanding catch-up ends at its deadline', async t => {
+  const { daily, release } = await pendingCatchUp(t, { endAt: '2030-01-01T09:05:30Z' });
+  daily.hub.scheduler.dispose();
+  release();
+  await daily.hub.startup;
+  assert.deepEqual(await daily.restart('01T09:05:10', '01T09:06:00'), { ...noRuns, statuses: ['missed'], missed: missedOnce });
+  assert.equal(daily.schedule().enabled, false);
+});
+
+test('schedules: a maxRuns stop also retires an outstanding catch-up', async t => {
+  const { daily, release } = await pendingCatchUp(t);
+  await daily.hub.scheduler.runNow(daily.schedule().id);
+  release();
+  await daily.hub.startup;
+  const once = { prompts: 1, runCount: 1, statuses: ['done', 'missed'], missed: missedOnce };
+  assert.deepEqual(await daily.restart('01T09:05:10', '01T09:06:00'), once);
+  assert.equal(daily.schedule().enabled, false);
+});
 
 test('schedules: a pending catch-up survives a display name change', async t => {
   const { daily, release } = await pendingCatchUp(t);
@@ -1406,7 +1539,7 @@ for (const priorFire of [false, true]) {
     const lastFire = daily.schedule().lastFiredAt;
     const before = daily.hub.store.listScheduleRuns(daily.schedule().id);
     // Reopen the pre-upgrade schema: neither creation nor a past fire proves continuous enablement.
-    daily.hub.store.db.exec('ALTER TABLE schedules DROP COLUMN recovery_from');
+    daily.hub.store.db.exec('ALTER TABLE schedules DROP COLUMN recovery_from; ALTER TABLE schedules DROP COLUMN pending_catch_up_id');
     const count = Number(priorFire);
     const upgraded = await daily.restart(priorFire ? '01T09:10:00' : '01T08:55:00', '04T09:05:00');
     assert.deepEqual(upgraded, { prompts: count, runCount: count, statuses: priorFire ? ['done'] : [], missed: [] });
