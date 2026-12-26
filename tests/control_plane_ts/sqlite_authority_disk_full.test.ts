@@ -466,10 +466,11 @@ test("SQLite real ENOSPC on a bounded macOS volume fails closed and resumes afte
       {encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000}) as string;
     const attach = (): string => {
       const output = run(["attach", "-nobrowse", image]);
-      const line = output.trim().split("\n").at(-1)!.trim();
-      const parsed = line.split(/\s+/).slice(2).join(" ");
-      assert.ok(parsed.startsWith("/Volumes/"), `unexpected attach output: ${output.trim()}`);
-      return parsed;
+      // APFS may print partition metadata after the mounted volume.
+      const expected = join("/Volumes", volumeName);
+      const mounts = output.trim().split("\n").map(line => line.trim().split(/\s+/).slice(2).join(" "));
+      assert.ok(mounts.includes(expected), `unexpected attach output: ${output.trim()}`);
+      return expected;
     };
     const detach = (): void => {
       if (mount === null) return;

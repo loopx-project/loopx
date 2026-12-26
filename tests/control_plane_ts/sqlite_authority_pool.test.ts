@@ -329,3 +329,30 @@ test("pool evicts poisoned handles on protocol error, enforces LRU/TTL, and drai
   assert.equal(sqliteAuthorityPoolStats().idleCount, 0);
   assert.equal(closeAllSqliteAuthorityHandles(), 0);
 });
+
+test("SQLite waits for a writer without blocking its release or yielding a live transaction", async t => {
+  const store = new SqliteAuthorityStore(await tempDir(t), "busy-goal");
+  const seed = await store.commitAuthority(authorityStoreCommitFixture(null, "seed", 1, 1));
+  assert.equal(seed.status, "applied");
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const holder = new DatabaseSync(store.path);
+  try {
+    holder.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+    const pending = store.commitAuthority(authorityStoreCommitFixture(seed.provider_revision, "wait", 2, 2));
+    // A synchronous busy wait cannot service this release on the same event loop.
+    await sleep(0);
+    holder.exec("ROLLBACK");
+    const committed = await pending;
+    assert.equal(committed.status, "applied");
+    const next = store.commitAuthority(authorityStoreCommitFixture(committed.provider_revision, "next", 3, 3));
+    // Uncontended BEGIN through COMMIT must stay in the same synchronous section.
+    holder.exec("BEGIN IMMEDIATE");
+    holder.exec("ROLLBACK");
+    assert.equal((await next).status, "applied");
+    const loaded = await store.loadAuthority();
+    assert.equal(loaded.status, "loaded");
+    assert.equal(loaded.cursor, "3");
+  } finally {
+    holder.close();
+  }
+});
