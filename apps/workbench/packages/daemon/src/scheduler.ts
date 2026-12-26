@@ -12,7 +12,7 @@ import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 
 /** A schedule as the API returns it: the stored record plus what the page shows beside it. */
-export interface ScheduleView extends Omit<ScheduleRecord, 'recoveryFrom'> {
+export interface ScheduleView extends Omit<ScheduleRecord, 'recoveryFrom' | 'pendingCatchUpId'> {
   /** The cron expression in words. Empty when uncommon: the page shows the raw expression. */
   description: string;
   /** When this runs next. Null when disabled, or when the expression never matches again. */
@@ -36,6 +36,8 @@ interface RunOutcome {
 /** A PATCH invalidates work already waiting on project access, thread setup or turn admission. */
 interface ScheduleTick {
   edited: Set<string>;
+  /** Only startup delivery is tied to the receipt selected by recovery. */
+  catchUpId?: string;
 }
 
 function runOutcome(end: TurnEnd, quiet: boolean): RunOutcome {
@@ -129,8 +131,8 @@ export class Scheduler {
   private readonly listeners = new Set<ChangeListener>();
   /** Turn endings that arrived before (or without) a run row, keyed by turn id. */
   private readonly outcomes = new Map<string, RunOutcome>();
-  /** Covers async thread setup before a durable running row exists. */
-  private readonly firing = new Set<string>();
+  /** Schedule ID → missed receipt owned by an in-flight start, or null if it owns none. */
+  private readonly firing = new Map<string, string | null>();
   private readonly pendingTicks = new Set<ScheduleTick>();
 
   constructor(
@@ -207,7 +209,7 @@ export class Scheduler {
     if (this.outcomes.size > REMEMBERED_TURNS) this.outcomes.delete(this.outcomes.keys().next().value as string);
   }
 
-  private recover(now: Date): string[] {
+  private recover(now: Date): Map<string, string> {
     this.manager.personal.review.recover();
     this.manager.personal.proactive.recover();
     for (const run of this.store.runningScheduleRuns()) {
@@ -222,7 +224,7 @@ export class Scheduler {
       }
       this.store.updateScheduleRun(run.id, { status: 'error', finishedAt: now.toISOString(), message: 'daemon 重启时被打断' });
     }
-    const toCatchUp: string[] = [];
+    const toCatchUp = new Map<string, string>();
     // The startup tick owns the current minute, even when we start partway through it.
     const currentMinute = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
     for (const s of this.conversationSchedules()) {
@@ -234,12 +236,14 @@ export class Scheduler {
         continue;
       }
       const missed = s.recoveryFrom ? countCronFires(fields, new Date(s.recoveryFrom), currentMinute, s.timezone) : 0;
+      const receiptId = missed > 0 ? randomUUID() : null;
+      // Coalesce further downtime into one outstanding delivery; never replay the receipt history.
+      const pendingCatchUpId = s.catchUp ? s.pendingCatchUpId ?? receiptId : null;
       this.store.transaction(() => {
-        // A receipt and its recovery boundary must survive a second restart together.
-        this.store.updateSchedule(s.id, { recoveryFrom: now.toISOString() });
-        if (missed <= 0) return;
+        this.store.updateSchedule(s.id, { recoveryFrom: now.toISOString(), pendingCatchUpId });
+        if (!receiptId) return;
         this.store.insertScheduleRun({
-          id: randomUUID(),
+          id: receiptId,
           scheduleId: s.id,
           status: 'missed',
           threadId: null,
@@ -249,7 +253,7 @@ export class Scheduler {
           message: `停机期间错过了 ${missed} 次运行`,
         });
       });
-      if (missed > 0 && s.catchUp) toCatchUp.push(s.id);
+      if (pendingCatchUpId) toCatchUp.set(s.id, pendingCatchUpId);
     }
     return toCatchUp;
   }
@@ -259,13 +263,13 @@ export class Scheduler {
     return this.tickWithCurrentRoots(now);
   }
 
-  private async tickWithCurrentRoots(now: Date, catchUp?: string[]): Promise<void> {
+  private async tickWithCurrentRoots(now: Date, catchUp?: ReadonlyMap<string, string>): Promise<void> {
     const tick: ScheduleTick = { edited: new Set() };
     this.pendingTicks.add(tick);
     const run = async () => {
       if (!catchUp) return this.runTick(now, tick);
       if (this.stopped) return;
-      const starts = catchUp.map(id => this.fire(id, now, tick));
+      const starts = Array.from(catchUp, ([id, catchUpId]) => this.fire(id, now, { ...tick, catchUpId }));
       await Promise.all([...starts, this.runTick(now, tick)]);
     };
     try {
@@ -435,14 +439,19 @@ export class Scheduler {
     const s = tick ? this.store.getSchedule(id) : this.schedule(id);
     if (!s) return { status: 'skipped', message: '定时任务已删除' };
     if (tick) {
-      if (this.stopped || !s.enabled || tick.edited.has(id) || (s.recoveryFrom && Date.parse(s.recoveryFrom) > at.getTime())) {
+      if (this.stopped || !s.enabled || tick.edited.has(id) || (tick.catchUpId && s.pendingCatchUpId !== tick.catchUpId)
+        || (s.recoveryFrom && Date.parse(s.recoveryFrom) > at.getTime())) {
         return { status: 'skipped' };
       }
-      // Consume a busy minute too. This progress must not cancel an earlier start still in setup.
-      this.store.updateSchedule(id, { lastFiredAt: at.toISOString(), recoveryFrom: at.toISOString() });
+      // A busy tick spends the minute too. Preserve only the receipt the in-flight start already owns.
+      const inFlight = this.firing.get(id);
+      this.store.updateSchedule(id, { lastFiredAt: at.toISOString(), recoveryFrom: at.toISOString(),
+        ...(s.pendingCatchUpId && inFlight !== undefined && inFlight !== s.pendingCatchUpId ? { pendingCatchUpId: null } : {}),
+      });
     }
     if (this.firing.has(id)) return { status: 'skipped', message: '上一轮正在启动，这次跳过' };
-    this.firing.add(id);
+    // A live cron tick can win while startup is still waiting for project access.
+    this.firing.set(id, tick ? s.pendingCatchUpId ?? null : null);
     try {
       return await this.fireReady(s, at, tick);
     } finally {
@@ -457,10 +466,15 @@ export class Scheduler {
     }
     if (this.expired(s, at)) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
     const now = at.toISOString();
-    const superseded = () => tick?.edited.has(s.id) || !this.store.getSchedule(s.id);
+    const pendingId = tick ? s.pendingCatchUpId : null;
+    const superseded = (current = this.store.getSchedule(s.id)) => !current || tick?.edited.has(s.id)
+      || (pendingId && (this.stopped || current.pendingCatchUpId !== pendingId));
     const record = (status: 'skipped' | 'error', message: string, threadId: string | null = null): { status: 'skipped' | 'error'; message: string } => {
       if (superseded()) return { status: 'skipped', message: '定时任务已更新' };
-      this.store.insertScheduleRun({ id: randomUUID(), scheduleId: s.id, status, threadId, turnId: null, startedAt: now, finishedAt: now, message });
+      this.store.transaction(() => {
+        if (pendingId) this.store.updateSchedule(s.id, { pendingCatchUpId: null });
+        this.store.insertScheduleRun({ id: randomUUID(), scheduleId: s.id, status, threadId, turnId: null, startedAt: now, finishedAt: now, message });
+      });
       return { status, message };
     };
     if (this.store.runningScheduleRun(s.id)) return record('skipped', '上一轮还没有结束，这次跳过');
@@ -499,7 +513,7 @@ export class Scheduler {
         // rolls back both the reservation and run row; errors after a committed start still count.
         const current = this.schedule(s.id);
         this.checkTarget(current);
-        if (tick?.edited.has(s.id)) throw new HttpError(409, 'schedule changed');
+        if (superseded(current)) throw new HttpError(409, 'schedule changed');
         if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
         if (tick && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
         if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
@@ -508,6 +522,7 @@ export class Scheduler {
         // saved during setup belongs to the user and must survive a rejected start.
         this.store.updateSchedule(s.id, {
           runCount,
+          ...(pendingId ? { pendingCatchUpId: null } : {}),
           ...(created && !newThread && current.mode === 'same' && !current.threadId ? { threadId } : {}),
           ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}),
         });
@@ -563,7 +578,7 @@ export class Scheduler {
       }
       const expired = this.expired(s, new Date());
       const next = fields && s.enabled && !expired ? nextCron(fields, new Date(), s.timezone) : null;
-      const { recoveryFrom: _recoveryFrom, ...record } = s;
+      const { recoveryFrom: _recoveryFrom, pendingCatchUpId: _pendingCatchUpId, ...record } = s;
       return {
         ...record,
         enabled: s.enabled && !expired,
@@ -700,8 +715,9 @@ export class Scheduler {
     this.checkTarget(next);
     const now = new Date();
     const executionChanged = scheduleExecutionChanged(current, next);
-    if (next.enabled && executionChanged) {
-      patch.recoveryFrom = now.toISOString();
+    if (executionChanged) {
+      patch.pendingCatchUpId = null;
+      if (next.enabled) patch.recoveryFrom = now.toISOString();
     }
     this.store.updateSchedule(id, patch);
     // A pause and resume can share a timestamp. Invalidate pending ticks on effective edits
