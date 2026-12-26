@@ -4318,6 +4318,7 @@ export const en: Messages = {
   'loopx.goal.boundaryHint': 'e.g. only touch docs/',
   'loopx.goal.agent': 'Agent',
   'loopx.goal.newChat': 'New chat',
+  'loopx.goal.findChat': 'Find by conversation title or agent',
   'loopx.goal.conversations': (count: number) => `Conversations (${count})`,
   'loopx.newChat.title': 'New chat in Goal',
   'loopx.newChat.goalLabel': 'Goal',

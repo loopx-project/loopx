@@ -205,6 +205,13 @@
 .gs-conversations [role=img] { display: inline-flex; }
 .gs-conversations h3, .gs-conversation-title { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
 .gs-conversation-title { flex: 1; }
+.gs-conversations > input {
+  width: 100%; min-width: 0; min-height: 36px; margin: 4px 0; padding: 6px 10px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); font: inherit; font-size: 13px;
+}
+.gs-conversation-agent { max-width: 30%; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+.gs-conversations .gs-conversations-more { justify-content: center; color: var(--text); }
 .gs-conversations time { font-size: 12px; font-variant-numeric: tabular-nums; }
 .compact .gs-conversations button { min-height: 40px; }
 .gs-count { color: var(--gs-ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }

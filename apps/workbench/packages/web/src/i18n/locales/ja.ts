@@ -4314,6 +4314,7 @@ export const ja: Messages = {
   'loopx.goal.boundaryHint': '例：docs/ だけを変更する',
   'loopx.goal.agent': 'Agent',
   'loopx.goal.newChat': '新しいチャット',
+  'loopx.goal.findChat': '会話タイトルまたはエージェントで検索',
   'loopx.goal.conversations': (count: number) => `関連チャット (${count})`,
   'loopx.newChat.title': 'Goal に新しいチャットを作成',
   'loopx.newChat.goalLabel': '対象 Goal',

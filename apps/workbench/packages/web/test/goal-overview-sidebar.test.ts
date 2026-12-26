@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { Thread } from '../src/api.js';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel.js';
+import { GoalConversationsList } from '../src/components/GoalConversationsList.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
@@ -261,4 +262,45 @@ test('App wires GoalDetailPanel into dockOpen mutual exclusion, clearOverviewPan
   assert.match(app, /<DockPanel hidden=\{Boolean\(activeGoalPanel \|\| preview \|\| picture \|\| termOpen/);
   assert.match(app, /<GoalDetailPanel[\s\S]*?docked=\{!compact\}/);
   assert.match(app, /<LoopxGoalGroup[\s\S]*?onOpenDetail=\{/);
+});
+
+test('Goal conversation search finds older chats without hiding active work in the compact list', async context => {
+  const conversations = ['Plan', 'Draft', 'Notes', 'Questions', 'Mobile layout', 'Build', 'Feedback', 'Mobile copy']
+    .map((title, i) => ({ id: String(i), title, agent: i === 4 ? 'writer' : 'pi',
+      updatedAt: '2026-01-01', status: i === 5 ? 'running' : 'idle', waiting: i === 6 } as Thread));
+  const opened: Thread[] = [];
+  const page = (goalId: string, threads = conversations) => createElement(GoalConversationsList, {
+    goalId, conversations: threads, agents: [{ id: 'writer', label: 'Editor' }],
+    onSelectConversation: thread => opened.push(thread),
+  });
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(page('first')); });
+  context.after(() => act(async () => view.unmount()));
+  const titles = () => view.root.findAllByProps({ className: 'gs-conversation-title' }).map(row => row.children.join(''));
+  const toggle = () => view.root.findByProps({ className: 'gs-conversations-more' });
+  const search = async (value: string) => {
+    await act(async () => view.root.findByType('input').props.onChange({ target: { value } }));
+  };
+  const compact = ['Plan', 'Draft', 'Notes', 'Questions', 'Build', 'Feedback'];
+  assert.deepEqual(titles(), compact);
+  await act(async () => toggle().props.onClick());
+  assert.deepEqual(titles(), conversations.map(thread => thread.title));
+  await act(async () => toggle().props.onClick());
+  await search(' MOBILE ');
+  assert.deepEqual(titles(), ['Mobile layout', 'Mobile copy']);
+  await search('editor');
+  assert.deepEqual(titles(), ['Mobile layout']);
+  await act(async () => view.root.findByProps({ title: 'Mobile layout' }).props.onClick());
+  assert.deepEqual(opened, [conversations[4]]);
+  await search('missing');
+  assert.deepEqual(titles(), []);
+  assert.ok(view.root.findByProps({ role: 'status' }));
+  await search('');
+  assert.deepEqual(titles(), compact);
+  await search('notes');
+  await act(async () => view.update(page('second')));
+  assert.deepEqual(titles(), compact);
+  await act(async () => view.update(page('second', conversations.slice(0, 3))));
+  assert.equal(view.root.findAllByType('input').length, 0);
+  assert.deepEqual(titles(), compact.slice(0, 3));
 });
