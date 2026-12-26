@@ -1420,6 +1420,7 @@ export async function appendMessageUnderLock(
     returnDispatchProvider?: string | null;
     queueInputRevision?: number | null;
     errorCode?: string | null;
+    createdAt?: string | null;
   },
   numbers?: SourceNumbers,
 ): Promise<{ row: JsonObject; numbers: SourceNumbers; replayed: boolean }> {
@@ -1448,7 +1449,7 @@ export async function appendMessageUnderLock(
     ...(input.errorCode && input.role === "error"
       ? { error_code: opaqueId(input.errorCode, "error_code") }
       : {}),
-    created_at: utcNowIso(),
+    created_at: input.createdAt || utcNowIso(),
   };
   if (input.messageId) {
     const parsed = await readJsonlParsed(mPath, { strict: false, raiseOnError: false, paths });

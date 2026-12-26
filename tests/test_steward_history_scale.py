@@ -282,6 +282,12 @@ def test_socket_disconnect_during_response_does_not_emit_secondary_503() -> None
                 def queued_turns(_sid: str, **_kwargs: object) -> list[dict[str, object]]:
                     return []
 
+                @staticmethod
+                def queued_turns_with_mutation_allowed(
+                    _sid: str, **_kwargs: object
+                ) -> tuple[list[dict[str, object]], set[str]]:
+                    return [], set()
+
             class runtime_controller:
                 project_contexts = None
 

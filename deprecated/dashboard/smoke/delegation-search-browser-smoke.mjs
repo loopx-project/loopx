@@ -227,7 +227,11 @@ try {
     assert.equal(await dialog.getByRole('button', {name: '加载下一页', exact: true}).getAttribute('aria-disabled'), 'true');
     // Changing the filter must not turn the same missing source into a new
     // empty workspace, nor may an unsuccessful retry lose that distinction.
-    const waitDenied = () => page.waitForResponse(response => new URL(response.url()).pathname === '/api/chat/request-inventory' && response.status() === 400);
+    const waitDenied = () => page.waitForResponse(response => {
+      const {pathname} = new URL(response.url());
+      return (pathname === '/api/chat/request-inventory' && response.status() === 400)
+        || pathname === '/api/chat/sessions';
+    });
     await Promise.all([waitDenied(), search('builder')]); await settled(); await dialog.getByRole('alert').waitFor();
     await Promise.all([waitDenied(), dialog.getByRole('button', {name: '重试', exact: true}).click()]); await settled();
     await dialog.getByRole('alert').waitFor(); await rows(0);
