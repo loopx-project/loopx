@@ -1,0 +1,16 @@
+[
+  "work_item.context.project",
+  "work_item.yardstick.presentation",
+  "work_item.lifecycle.evaluate",
+  "work_item.interaction_reads.project",
+  "work_item.task_graph.goal_topology",
+  "work_item.task_graph.status",
+  "work_item.replan_semantics.project",
+  "work_item.autonomous_replan_ack_history.project",
+  "explore.yardstick_fidelity.evaluate",
+  "explore.counterfactual_continuation.evaluate",
+  "explore.evolutionary_population.evaluate",
+  "explore.trajectory_plateau.evaluate",
+  "explore.checkpoint_ratchet.evaluate",
+  "work_item.external_progress_review.evaluate"
+]

@@ -15,7 +15,7 @@ import {
   readPrivateJsonSnapshot,
   writePrivateResponse,
 } from "./effect_runtime_snapshot.ts";
-import localSnapshotMethods from "./effect_runtime_snapshot_methods.json" with { type: "json" };
+import { LOCAL_SNAPSHOT_METHODS } from "./effect_runtime_snapshot_registry.ts";
 import {
   requireJsonObject as requiredObject,
   requireNonEmptyString as requiredString,
@@ -24,8 +24,6 @@ import {
 const REQUEST_SCHEMA = "loopx_effect_runtime_request_v0";
 const RESPONSE_SCHEMA = "loopx_effect_runtime_response_v1";
 export const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
-// Transport eligibility stays shared with the caller. The selected handler owns authority.
-const LOCAL_SNAPSHOT_METHODS = new Set(localSnapshotMethods);
 
 function asParams(value: unknown): JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value)

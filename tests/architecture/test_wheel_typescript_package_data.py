@@ -51,3 +51,23 @@ def test_every_loopx_typescript_file_is_included_in_setuptools_package_data() ->
         "TypeScript files under loopx/ missing from [tool.setuptools.package-data] in pyproject.toml "
         "(would be omitted from built wheels): " + ", ".join(uncovered)
     )
+
+
+def test_every_effect_snapshot_manifest_is_included_in_setuptools_package_data() -> None:
+    pkg_data = _package_data_globs()
+    cp_root = LOOPX_ROOT / "control_plane"
+    manifests = sorted(
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (
+            *cp_root.glob("effect_runtime_snapshot_methods.json"),
+            *cp_root.glob("*/effect_snapshot_methods.json"),
+        )
+    )
+    assert manifests, "expected snapshot method manifests under loopx/control_plane/"
+    uncovered = [
+        rel for rel in manifests if not _is_covered_by_package_data(pathlib.PurePosixPath(rel), pkg_data)
+    ]
+    assert uncovered == [], (
+        "Effect runtime snapshot manifests missing from [tool.setuptools.package-data] in pyproject.toml "
+        "(would be omitted from built wheels): " + ", ".join(uncovered)
+    )
