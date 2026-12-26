@@ -263,6 +263,22 @@ independent verification and owner approval. A configured criterion cannot be
 bypassed by self-assessment; matching current checks and work coverage still
 supply its result. Todo closure alone supplies neither result.
 
+**Interpreting a requirement across views**
+
+In the full CLI and Chat API acceptance readback, a requirement that passes
+its configured check carries `verification_layer: "formal_verified"`. This
+records what the check established for the current work and observed artifacts.
+A real-use claim or user approval requires its own evidence. Older responses
+and compact planning reads can omit the field. Its absence conveys no approval.
+
+For example, two outcomes can both require an `export` check. When a validator
+covers only the first outcome, passing it leaves the second unresolved. Join
+on the Goal lifetime, outcome ID and requirement ID within one read. Use the
+requirement's projected status instead of looking up a global criterion by ID.
+Keep the receipt revision and digest with the check. An artifact can change
+without a new Goal revision, so refresh its observed state before reusing proof.
+An inherited review retains its original attribution and freshness separately.
+
 Review binds the cumulative requirements and linked work declarations. Changing
 these invalidates its basis. Evidence references are Agent assertions: v0 does
 not resolve or fingerprint the cited artifacts, so editing an artifact requires

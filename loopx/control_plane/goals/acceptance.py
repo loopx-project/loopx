@@ -274,6 +274,7 @@ def inspect_goal_acceptance(
         registry_path=resolved_registry,
         goal_id=goal_id,
         contract=raw_acceptance,
+        include_work_details=include_work_details,
         criteria=criteria,
         task_repository=cast(str | None, task_repo),
         delivery_workspace=delivery_workspace,

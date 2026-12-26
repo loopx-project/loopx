@@ -36,6 +36,7 @@ def observe_goal_acceptance_oracles(
     registry_path: Path | None,
     goal_id: str,
     contract: PayloadView,
+    include_work_details: bool = False,
     criteria: Sequence[PayloadView],
     task_repository: str | None = None,
     delivery_workspace: PayloadView | None = None,
@@ -77,7 +78,7 @@ def observe_goal_acceptance_oracles(
             Payload,
             effect_runtime_result(
                 "goal.acceptance.oracle.observe",
-                {"contract": dict(contract), "observations": observations},
+                {"contract": dict(contract), "observations": observations, "include_work_details": include_work_details},
             ),
         )
     return dict(contract)

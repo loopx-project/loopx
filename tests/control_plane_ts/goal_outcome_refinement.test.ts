@@ -5,6 +5,8 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
+import {openLocalAuthorityStore, selectLocalSqliteAuthority} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
+import {inspectLocalGoalAcceptance, commitLocalGoalAcceptanceVerification} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {readCanonicalSnapshotFromStore, CANONICAL_SNAPSHOT_PAGE_REQUEST} from "../../loopx/control_plane/coordination/canonical_snapshot_page.ts";
 import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
@@ -358,6 +360,60 @@ for (const provider of ["file", "sqlite"] as const) for (const bindBy of ["refin
   });
 
 
+for (const provider of ["file", "sqlite"] as const) test(`${provider}: full reads identify check evidence only on the scoped requirement`, async t => {
+  const root = await mkdtemp(join(tmpdir(), "outcome-evidence-")); t.after(() => rm(root, {recursive: true, force: true}));
+  if (provider === "sqlite") await selectLocalSqliteAuthority(root, goal, true);
+  const store = await openLocalAuthorityStore(root, goal);
+  await store.commitAuthority({operation_id: "seed", expected_provider_revision: null, next_projection: fixture(), events: [], receipts: []});
+  const route = {runtime_root: root, goal_id: goal};
+  const read = (include_work_details = true) => inspectLocalGoalAcceptance({...route, include_work_details});
+  const requirements = (response: JsonObject) => {
+    const contract = response.goal_acceptance_contract as JsonObject;
+    const declaration = contract.outcome_requirements as JsonObject;
+    return (declaration.outcomes as JsonObject[]).flatMap(o => o.requirements as JsonObject[]);
+  };
+  for (const id of ["tour", "appendix"]) {
+    const refinement = patch({outcome_id: id, review: [{id: "opening", conclusion: "met",
+      evidence_refs: ["artifact:tour"], note: "Opening retained"}]});
+    assert.equal((await refineGoalAcceptanceOutcome(store, {goal_id: goal, operation_id: id, actor_agent_id: "author",
+      expected_provider_revision: (await read()).provider_revision, refinement})).status, "applied");
+  }
+  const before = requirements(await read());
+  assert.equal(before.length, 2);
+  assert.ok(before.every(r => r.planning_satisfied && !r.verification_layer), "a current self-review can only settle planning");
+  const document = {outcome_id: "tour", criteria: [{id: "opening", validation_argv: ["python", "check.py"],
+    validation_files: [{path: "check.py", sha256: "a".repeat(64)}]}]};
+  assert.equal((await configureGoalAcceptance(store, {goal_id: goal, actor_agent_id: null, operation_id: "configure",
+    expected_provider_revision: (await read()).provider_revision, document})).status, "applied");
+  const verify = async (passed: boolean) => {
+    const basis = await read();
+    return commitLocalGoalAcceptanceVerification({...route, operation_id: "check-" + passed,
+      revision: basis.revision, contract_digest: basis.contract_digest, expected_provider_revision: basis.provider_revision,
+      results: [{criterion_id: "opening", passed, exit_code: passed ? 0 : 1}]});
+  };
+  const success = await verify(true);
+  assert.equal(success.status, "applied");
+  const saved = await store.loadAuthority();
+  for (const response of [success, await read()]) {
+    const [tour, appendix] = requirements(response);
+    assert.equal(tour.status, "accepted");
+    assert.equal(tour.verification_layer, "formal_verified");
+    assert.equal((tour.agent_review as JsonObject).independently_verified, false);
+    assert.equal(appendix.status, "unverified");
+    assert.equal(appendix.verification_layer, undefined, "same id and text under another outcome");
+  }
+  const thin = requirements(await read(false));
+  assert.equal(thin[0].status, "accepted");
+  assert.ok(thin.every(r => !Object.hasOwn(r, "verification_layer")));
+  assert.deepEqual(await store.loadAuthority(), saved);
+  assert.ok(!JSON.stringify(saved).includes("verification_layer"), "no stored field or receipt migration");
+  assert.equal((await verify(false)).status, "applied");
+  const failed = requirements(await read());
+  assert.equal(failed[0].status, "failed");
+  assert.equal(failed[0].planning_satisfied, false, "self-review cannot override the failed check");
+  assert.ok(failed.every(r => !Object.hasOwn(r, "verification_layer")));
+});
+
 test("host oracle freshness recomputes outcome evidence and unmet coverage", () => {
   const head = fixture(); head.goal_outcomes = refineGoalOutcome(head, goal, null, "author", patch());
   const evidence = {input_versions: [{ref: "input.txt", sha256: "a".repeat(64)}], output_versions: [{ref: "tour.txt", sha256: "b".repeat(64)}]};
@@ -369,6 +425,14 @@ test("host oracle freshness recomputes outcome evidence and unmet coverage", () 
     const outcomes = result.outcome_requirements as JsonObject;
     const requirement = ((outcomes.outcomes as JsonObject[])[0].requirements as JsonObject[])[0];
     assert.equal(requirement.status, current ? "accepted" : "unverified");
+    assert.equal(requirement.verification_layer, undefined);
+    const previous = structuredClone(contract);
+    const [first] = previous.outcome_requirements.outcomes as JsonObject[];
+    (first.requirements as JsonObject[])[0].verification_layer = "user_accepted";
+    const full = observeAcceptanceOracles({contract: previous, include_work_details: true,
+      observations: [{criterion_id: "opening", available: true, source_current: current, ...evidence}]});
+    const rows = (full.outcome_requirements as JsonObject).outcomes as JsonObject[];
+    assert.equal((rows[0].requirements as JsonObject[])[0].verification_layer, current ? "formal_verified" : undefined);
     assert.equal((outcomes.acceptance_gaps as unknown[]).length, current ? 0 : 1);
   }
 });

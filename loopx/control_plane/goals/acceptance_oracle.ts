@@ -6,7 +6,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 
-import {observeOutcomeRequirements} from "./outcome_requirements.ts";
+import {observeOutcomeRequirements, withOutcomeCheckEvidence} from "./outcome_requirements.ts";
 
 export type AcceptanceOracleState = "unverified" | "recorded" | "current" | "stale" | "failed" | "unavailable";
 
@@ -132,12 +132,13 @@ export function observeAcceptanceOracles(params: JsonObject): JsonObject {
     }
     return {...criterion, oracle: {...oracle, state}};
   })};
-  return contract.outcome_requirements ? {...observed,
+  const result = contract.outcome_requirements ? {...observed,
     outcome_requirements: observeOutcomeRequirements(contract.outcome_requirements as JsonObject, observed,
       (params.observations as JsonObject[]).map(facts => ({criterion_id: facts.criterion_id,
         available: facts.available === true, source_current: facts.source_current === true,
         ...(facts.available === true ? {input_versions: normalizeOracleVersions(facts.input_versions),
           output_versions: normalizeOracleVersions(facts.output_versions)} : {})})))} : observed;
+  return params.include_work_details === true ? withOutcomeCheckEvidence(result) : result;
 }
 
 export function planAcceptanceOracle(params: JsonObject): JsonObject {

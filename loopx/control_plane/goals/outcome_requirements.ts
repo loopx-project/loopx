@@ -596,6 +596,19 @@ export function outcomeContextNavigation(head: JsonObject, goalId: string, agent
       "Goal intent, required criteria, permissions, stops and verification obligations still apply."};
 }
 
+/** Public full readback only. An accepted requirement here came from a
+ * configured check. It cannot attest real usage or a user's decision.
+ * Never join on criterion id again: outcome scope and coverage are already
+ * resolved in observeOutcomeRequirements, including partially failed runs. */
+export function withOutcomeCheckEvidence(contract: JsonObject): JsonObject {
+  const declaration = contract.outcome_requirements as JsonObject | undefined;
+  if (declaration?.current_lifetime !== true || !contract.verification) return contract;
+  const outcomes = (declaration.outcomes as Outcome[]).map(outcome => ({...outcome,
+    requirements: outcome.requirements.map(row => row.status === "accepted"
+      ? {...row, verification_layer: "formal_verified"} : row)}));
+  return {...contract, outcome_requirements: {...declaration, outcomes}};
+}
+
 /** Re-use after the host observes oracle freshness; raw stored evidence cannot
  * become a current passing result without those observations. No state writes. */
 export function observeOutcomeRequirements(declaration: JsonObject, acceptance: JsonObject,
@@ -607,7 +620,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     acceptance.outcome_id === outcomeId || (acceptance.outcome_id === undefined && !goalScope)
       ? allCriteria : [];
   const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string; task_class?: string; waiting_without_successor?: boolean}[]})[]).map(o => ({...o,
-    requirements: o.requirements.map(r => {
+    requirements: o.requirements.map(({verification_layer: _previousLayer, ...r}) => {
       const criteria = criteriaForOutcome(o.id);
       const criterion = criteria.find(c => c.id === r.id && c.description === r.description);
       const covered = goalScope || o.todo_ids.length > 0 && o.todo_ids.every(key => tasks.some(t => t.todo_id === key && t.state === "ready" && (t.criterion_ids as string[]).includes(r.id)));

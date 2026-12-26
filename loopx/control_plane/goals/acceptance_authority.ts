@@ -1,3 +1,4 @@
+import {withOutcomeCheckEvidence} from "./outcome_requirements.ts";
 import {bindGoalOutcomesStateOwner, GoalOutcomeValidationError, goalOutcomeCheckBasis, refineGoalOutcome, handoffGoalOutcomes,
   outcomeContextNavigation, outcomePlanningReadback, serializeGoalOutcomes} from "./outcome_requirements.ts";
 /** Acceptance effects use the existing canonical head, CAS and operation journal.
@@ -1005,7 +1006,9 @@ async function local(
         ? commitGoalAcceptanceVerification(store, request)
         : transitionGoalAcceptanceLifecycle(store, request);
     };
-    return kind === "inspect" ? await run() : await withCanonicalWriter(root, goalId, request.dry_run === true, run);
+    const result = kind === "inspect" ? await run() : await withCanonicalWriter(root, goalId, request.dry_run === true, run);
+    if (!result.goal_acceptance_contract || (kind === "inspect" && request.include_work_details === false)) return result;
+    return {...result, goal_acceptance_contract: withOutcomeCheckEvidence(result.goal_acceptance_contract as JsonObject)};
   } catch (error) {
     // Preserve the canonical task guard's diagnosis on exact private reads.
     // An unbound/stale task must never look like an absent contract eligible
