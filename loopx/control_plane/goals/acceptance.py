@@ -44,7 +44,7 @@ _VALID_RESULT_STATUSES = frozenset(
 )
 _PUBLIC_ACCEPTANCE_KEYS: tuple[str, ...] = (
     "status", "goal_id", "provider_revision", "source_authority", "changed", "dry_run",
-    "operation_id", "goal_acceptance_contract", "objective_work_digest", "handoff",
+    "operation_id", "goal_acceptance_contract", "outcome_responsibility", "objective_work_digest", "handoff",
     "goal_objective_guard", "reason_code", "tree_evolution_status", "violations",
     "tree_execution_receipt",
 )
@@ -377,7 +377,7 @@ def public_goal_acceptance(value: PayloadView, *, include_contract: bool = True)
         **{
             key: value[key]
             for key in _PUBLIC_ACCEPTANCE_KEYS
-            if key in value and (include_contract or key != "goal_acceptance_contract")
+            if key in value and (include_contract or key not in ("goal_acceptance_contract", "outcome_responsibility"))
         },
     }
 

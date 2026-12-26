@@ -327,7 +327,7 @@ export function handoffGoalOutcomes(head: JsonObject, goalId: string, goalRef: W
   const transfer = canonicalAuthorityObject(document, "outcome handoff");
   keys(transfer, ["from_agent_id", "to_agent_id", "outcomes"]);
   const from = id(transfer.from_agent_id, "previous Agent"), to = id(transfer.to_agent_id, "receiving Agent");
-  requireValue(Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
+  requireValue(hasOutcomeRoster(registeredAgents)
     && !registeredAgents.includes(from) && registeredAgents.includes(to),
     "handoff requires a retired source and registered receiver in this Goal");
   const selected = new Map<string, number>();
@@ -423,6 +423,10 @@ export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[
   return changed ? {...acceptance, outcome_requirements: observeOutcomeRequirements({...declaration, outcomes}, acceptance)} : acceptance;
 }
 
+function hasOutcomeRoster(agents: unknown): agents is string[] {
+  return Array.isArray(agents) && agents.every(agent => typeof agent === "string");
+}
+
 /** Only the existing acceptance projection supplies check results. A matched
  * description alone is not evidence; work coverage and freshness also matter. */
 export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject, registeredAgents?: unknown): JsonObject | null {
@@ -432,7 +436,7 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
     : lifecycle.state === "active" && state.goal_ref !== null && sameExactGoalRef(lifecycle.goal_ref, state.goal_ref);
   // A receipt replay may lack a roster, and a later Goal lifetime has a different
   // roster. Neither observation can establish that an outcome owner is missing.
-  const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
+  const roster = current && hasOutcomeRoster(registeredAgents)
     ? new Set(registeredAgents) : null;
   const work = indexCoordinationProjectionTodos(head, goalId).todos;
   const waiting = (row: JsonObject) => waitingForTodoDependency(row, work);
@@ -464,6 +468,30 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
             ? waitEvidence(todo) : {})};
       })}; }),
     execution_authority_granted: false, goal_completion_assessed: false}, acceptance);
+}
+
+/** Reverse the same inspection's owner edges only. Registration says nothing
+ * about a claim, receiver acknowledgement or verification. The original owner
+ * survives multiple transfers, but does not describe intermediate owners. */
+export function outcomeResponsibility(acceptance: JsonObject, registeredAgents: unknown): JsonObject[] | undefined {
+  const declaration = acceptance.outcome_requirements as JsonObject | undefined;
+  if (declaration?.current_lifetime !== true || !hasOutcomeRoster(registeredAgents)) return undefined;
+  const members = new Map<string, {agent_id: string; registered_owner_of: string[];
+    missing_owner_of: string[]; handoff_origin_of: string[]}>();
+  function member(agent_id: string) {
+    let row = members.get(agent_id);
+    if (!row) {
+      row = {agent_id, registered_owner_of: [], missing_owner_of: [], handoff_origin_of: []};
+      members.set(agent_id, row);
+    }
+    return row;
+  }
+  for (const outcome of declaration.outcomes as Outcome[]) {
+    const owner = member(outcome.owner_agent_id);
+    (outcome.owner_registration_missing ? owner.missing_owner_of : owner.registered_owner_of).push(outcome.id);
+    if (outcome.declaration_owner_agent_id) member(outcome.declaration_owner_agent_id).handoff_origin_of.push(outcome.id);
+  }
+  return [...members.values()];
 }
 
 /** Structural first-plan readback, not evidence of comprehension or acceptance.

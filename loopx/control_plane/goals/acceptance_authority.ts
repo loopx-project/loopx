@@ -1,5 +1,5 @@
 import {bindGoalOutcomesStateOwner, GoalOutcomeValidationError, goalOutcomeCheckBasis, refineGoalOutcome, handoffGoalOutcomes,
-  outcomeContextNavigation, outcomePlanningReadback, serializeGoalOutcomes} from "./outcome_requirements.ts";
+  outcomeContextNavigation, outcomePlanningReadback, outcomeResponsibility, serializeGoalOutcomes} from "./outcome_requirements.ts";
 /** Acceptance effects use the existing canonical head, CAS and operation journal.
  * Only trusted local owner/host adapters may invoke these mutation exports. */
 import {isAbsolute} from "node:path";
@@ -615,7 +615,7 @@ export async function transitionGoalAcceptanceLifecycle(
   return replayWithCurrentProjection(store, committed, goalId);
 }
 
-/** Private readback. Only goal_acceptance_contract is safe to project publicly. */
+/** Private readback. Keep public inspection indexes separate from the acceptance contract and its digests. */
 export async function inspectGoalAcceptance(
   store: AuthorityStore,
   goalId: string,
@@ -647,6 +647,7 @@ export async function inspectGoalAcceptance(
       : {todo_id: key, state: "unbound", criterion_ids: [], applicable: false}),
   }));
   const contract = projectGoalAcceptance(head.head, goalId, registeredAgents);
+  const responsibility = includeWorkDetails ? outcomeResponsibility(contract, registeredAgents) : undefined;
   const context = !includeWorkDetails && contextAgentId !== undefined
     ? outcomeContextNavigation(head.head, goalId, contextAgentId, todoId ?? null, contract) : null;
   if (context && (!Array.isArray(registeredAgents) || !registeredAgents.includes(contextAgentId))) {
@@ -661,6 +662,7 @@ export async function inspectGoalAcceptance(
       completion_requirements: acceptanceCompletionRequirements(head.head, goalId, todoId)}),
     ...(agentId === undefined || currentGoalObjective(head.head) === null ? {} : {objective_work_digest: goalObjectiveWorkDigest(head.head, agentId),
       goal_objective_guard: goalObjectiveWorkGuard(head.head, agentId)}),
+    ...(responsibility === undefined ? {} : {outcome_responsibility: responsibility}),
     ...(context === null ? {} : {outcome_context: {...context, provider_revision: head.provider_revision}}),
     ...(agentId === undefined ? {} : {planning_requirements: outcomePlanningReadback(contract, agentId)}),
     goal_acceptance_contract: contract});

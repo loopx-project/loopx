@@ -8,7 +8,7 @@ import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_au
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {readCanonicalSnapshotFromStore, CANONICAL_SNAPSHOT_PAGE_REQUEST} from "../../loopx/control_plane/coordination/canonical_snapshot_page.ts";
 import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
-import {refineGoalOutcome, projectGoalOutcomes, observeOutcomePrWaits} from "../../loopx/control_plane/goals/outcome_requirements.ts";
+import {handoffGoalOutcomes, refineGoalOutcome, projectGoalOutcomes, observeOutcomePrWaits} from "../../loopx/control_plane/goals/outcome_requirements.ts";
 import {refineGoalAcceptanceOutcome, inspectGoalAcceptance, configureGoalAcceptance, transitionGoalAcceptanceLifecycle} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {observeAcceptanceOracles} from "../../loopx/control_plane/goals/acceptance_oracle.ts";
 import {projectGoalAcceptance} from "../../loopx/control_plane/goals/acceptance_contract.ts";
@@ -42,6 +42,43 @@ test("an outcome records missing registration only against the observed roster o
     assert.deepEqual(projected.acceptance_gaps, registered.acceptance_gaps);
   }
   assert.deepEqual(projectGoalOutcomes(head, goal, {}, ["author"]), unknown);
+});
+
+for (const provider of ["file", "sqlite"] as const) test(`${provider}: full inspection separates ownership from handoff history`, async t => {
+  const root = await mkdtemp(join(tmpdir(), "outcome-owners-")); t.after(() => rm(root, {recursive: true, force: true}));
+  const store = provider === "file" ? new FileAuthorityStore(root, goal) : new SqliteAuthorityStore(root, goal);
+  const base = fixture();
+  const review = {id: "opening", conclusion: "unmet", note: "Missing context", evidence_refs: ["artifact:check"]};
+  const first = {...base, goal_outcomes: refineGoalOutcome(base, goal, null, "author", patch({review: [review]}))};
+  // Both outcomes share a completed task and a requirement id. Only one moves.
+  const head = {...base, goal_outcomes: refineGoalOutcome(first, goal, null, "author", patch({outcome_id: "appendix"}))};
+  const transfer = {from_agent_id: "author", to_agent_id: "peer", outcomes: [{id: "tour", revision: 1}]};
+  assert.throws(() => handoffGoalOutcomes(head, goal, null, transfer, ["author", "peer"]), /retired source/);
+  const moved = {...base, goal_outcomes: handoffGoalOutcomes(head, goal, null, transfer, ["peer"])};
+  assert.equal((await store.commitAuthority({operation_id: "seed", expected_provider_revision: null,
+    next_projection: moved, events: [], receipts: []})).status, "applied");
+  const before = await store.loadAuthority();
+  const inspect = (roster: unknown, full = true) => inspectGoalAcceptance(store, goal, undefined, undefined, full, undefined, roster);
+  assert.equal((await inspect(undefined)).outcome_responsibility, undefined);
+  for (const invalid of [null, ["peer", 3]]) await assert.rejects(inspect(invalid), /registered_agents/);
+  assert.equal((await inspect(["peer"], false)).outcome_responsibility, undefined);
+  const current = await inspect(["peer", "idle"]);
+  assert.deepEqual(current.outcome_responsibility, [
+    {agent_id: "peer", registered_owner_of: ["tour"], missing_owner_of: [], handoff_origin_of: []},
+    {agent_id: "author", registered_owner_of: [], missing_owner_of: ["appendix"], handoff_origin_of: ["tour"]},
+  ]);
+  const contract = current.goal_acceptance_contract as JsonObject;
+  assert.deepEqual(contract, projectGoalAcceptance(moved, goal, ["peer", "idle"]));
+  const tour = ((contract.outcome_requirements as JsonObject).outcomes as JsonObject[]).find(o => o.id === "tour")!;
+  const requirement = (tour.requirements as JsonObject[])[0];
+  assert.equal(requirement.status, "unverified");
+  assert.equal((requirement.agent_review as JsonObject).recorded_for_agent_id, "author");
+  assert.deepEqual((requirement.agent_review as JsonObject).evidence_refs, review.evidence_refs);
+  assert.deepEqual((await inspect([])).outcome_responsibility, [
+    {agent_id: "peer", registered_owner_of: [], missing_owner_of: ["tour"], handoff_origin_of: []},
+    {agent_id: "author", registered_owner_of: [], missing_owner_of: ["appendix"], handoff_origin_of: ["tour"]},
+  ]);
+  assert.deepEqual(await store.loadAuthority(), before);
 });
 
 function outcomeAck(gaps: JsonObject[]): JsonObject {
@@ -303,6 +340,7 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: recreated
   const retiring = await inspectGoalAcceptance(store, goal, undefined, goalRef, true, undefined, ["peer"]);
   const historical = (retiring.goal_acceptance_contract as JsonObject).outcome_requirements as JsonObject;
   assert.equal(historical.current_lifetime, false);
+  assert.equal(retiring.outcome_responsibility, undefined);
   assert.equal((historical.outcomes as JsonObject[])[0].owner_registration_missing, undefined);
   assert.equal((await refineGoalAcceptanceOutcome(store, {...first, operation_id: "during-retirement",
     expected_provider_revision: retiring.provider_revision})).reason_code, "goal_acceptance_goal_retiring");
