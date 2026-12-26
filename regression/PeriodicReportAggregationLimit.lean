@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0 using
+Run with Lean 4.36.0 using
 `lean -DwarningAsError=true regression/PeriodicReportAggregationLimit.lean`.
 
 The model uses UTC instants in integer microseconds after parsing. Python

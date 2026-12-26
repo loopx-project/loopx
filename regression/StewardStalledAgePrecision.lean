@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardStalledAgePrecision.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardStalledAgePrecision.lean`.
 
 The model starts with parsed UTC timestamps and a positive rational cutoff
 expressed in microseconds from the configured decimal hours. The runtime

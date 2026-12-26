@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0 using
+Run with Lean 4.36.0 using
 `lean -DwarningAsError=true regression/ChatSessionRecency.lean`.
 
 The model combines the existing Goal, Agent, channel and resumability
@@ -45,7 +45,7 @@ def latest (scope : Scope) (instanceId : Option Nat) (sessions : List Session) :
 
 private theorem recency_sorted (sessions : List Session) :
     (sessions.mergeSort newerOrTied).Pairwise (fun a b => newerOrTied a b = true) := by
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · rintro ⟨s, i, x, a, ar, atie⟩ ⟨t, j, y, b, br, btie⟩ ⟨u, k, z, c, cr, ctie⟩ hab hbc
     cases a <;> cases b <;> cases c <;> simp [newerOrTied] at * <;> omega
   · rintro ⟨s, i, x, a, ar, atie⟩ ⟨t, j, y, b, br, btie⟩

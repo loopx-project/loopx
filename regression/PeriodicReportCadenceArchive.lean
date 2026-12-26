@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0 using
+Run with Lean 4.36.0 using
 `lean -DwarningAsError=true regression/PeriodicReportCadenceArchive.lean`.
 
 The model starts with a valid, unprepared cadence window and serializes each
@@ -133,5 +133,6 @@ theorem four_admissions_keep_three_distinct_predecessors :
 #print axioms replacement_retains_predecessor
 #print axioms old_window_key_conflicts
 #print axioms four_admissions_keep_three_distinct_predecessors
+#print axioms archive_readback
 
 end PeriodicReportCadenceArchive

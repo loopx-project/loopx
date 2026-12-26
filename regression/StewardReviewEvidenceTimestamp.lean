@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardReviewEvidenceTimestamp.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardReviewEvidenceTimestamp.lean`.
 
 This model starts with a parsed UTC instant in microseconds and the role already
 usable by the GitHub evidence owner. It checks the contribution of comments
@@ -53,7 +53,7 @@ theorem unreadable_comment_adds_no_evidence
     coverageComplete earlierPage anchor (comments ++ [⟨none, role⟩]) =
       coverageComplete earlierPage anchor comments := by
   simp [authorReplied, coverageComplete, postAnchorReply, reachedAnchor, List.filterMap_append,
-    List.any_append]
+    List.filterMap_cons, List.filterMap_nil, List.append_nil, List.any_append]
 
 theorem equal_anchor_reaches_coverage_without_a_reply :
     authorReplied 0 [⟨some 0, .author⟩] = false ∧
@@ -64,7 +64,7 @@ theorem later_maintainer_reply_supersedes_author :
     authorReplied 0 [⟨some 1, .author⟩, ⟨some 2, .maintainer⟩] = false ∧
     coverageComplete true 0 [⟨some 1, .author⟩, ⟨some 2, .maintainer⟩] = true := by
   simp [authorReplied, coverageComplete, postAnchorReply, reachedAnchor, replyBeforeOrAt,
-    rolePriority, List.mergeSort]
+    rolePriority]
 
 -- Rejecting the lowercase UTC comment previously erased this parsed evidence.
 theorem missing_valid_utc_instant_changes_both_results :
@@ -72,7 +72,8 @@ theorem missing_valid_utc_instant_changes_both_results :
     coverageComplete true 0 [⟨some 1, .author⟩] = true ∧
     authorReplied 0 [⟨none, .author⟩] = false ∧
     coverageComplete true 0 [⟨none, .author⟩] = false := by
-  simp [authorReplied, coverageComplete, postAnchorReply, reachedAnchor]
+  simp [authorReplied, coverageComplete, postAnchorReply, reachedAnchor, List.filterMap_cons,
+    List.filterMap_nil]
 
 #print axioms unreadable_comment_adds_no_evidence
 #print axioms equal_anchor_reaches_coverage_without_a_reply

@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0 using
+Run with Lean 4.36.0 using
 `lean -DwarningAsError=true regression/PeriodicReportCooldown.lean`.
 
 The model uses integer UTC microseconds for parsed instants and durations.

@@ -68,4 +68,15 @@ theorem exact_deadline_escalates (start : Int) (deadline : Nat) :
   simp [escalationDue]
   omega
 
+
+#print axioms retry_preserves_inbox
+#print axioms distinct_results_with_equal_text_remain_distinct
+#print axioms content_only_key_collapses_two_results
+#print axioms matching_text_cannot_confirm_wrong_route
+#print axioms expires_before_first_post_or_replay
+#print axioms exact_deadline_rejects_same_key_replay
+#print axioms stale_revision_cannot_start_an_effect
+#print axioms missing_start_cannot_date_a_case
+#print axioms backward_clock_keeps_age_unknown
+#print axioms exact_deadline_escalates
 end StewardReturnIdentity
