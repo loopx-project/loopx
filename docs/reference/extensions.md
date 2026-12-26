@@ -1201,3 +1201,59 @@ under `loopx.extensions.lark.presentation`; their compatibility CLI delegates
 require the installed, enabled, doctor-verified revision to declare
 `lark.projection_sink.use`. No additional agent-facing CLI arguments are
 required.
+
+## Domain Pack Extension Contract (CRD + Operator Boundary)
+
+Vertical domain integrations follow an Open-Core CRD + Operator boundary owned
+by TypeScript `loopx/control_plane/domain_pack/manifest.ts`
+(`loopx_domain_pack_manifest_v0`, bridged to Python via
+`loopx/control_plane/domain_pack_manifest.py`):
+
+- **General Task State vs. External Private Domain State (`domain_state_projection`):**
+  LoopX Core stores only domain-neutral Goal/Todo/Turn state and bounded
+  public-safe projection references (`projection_mode`: `digest_only` or
+  `opaque_summary_ref`). Private vertical state and held-out evaluation sets
+  remain in external storage (`storage_backend`: `self_hosted_postgres`,
+  `local_jsonl_ledger`, or `external_out_of_tree`) under an isolated pack
+  `namespace` with `core_schema_coupling: false`. Validation fails closed on
+  reserved Core/PostgreSQL schemas (`public`, `pg_*`, `information_schema`,
+  `loopx_core*`), embedded DSNs/URLs, or `local_path` leakage, and enforces
+  `LOOPX_BYOC_ZERO_EGRESS=1` whenever `zero_egress_required: true`.
+- **Atomic Domain Verifier Mounting (`verify_tree_pack`):**
+  Domain packs attach out-of-tree VerifyTree specifications (`L0_core`..`L3_held_out`)
+  and solver-isolated verifiers (`out_of_tree_oracle`, `out_of_tree_seal`) via
+  `loopx/control_plane/verify_tree/domain_pack_validation.ts` (`validateDomainPackTree`,
+  `runDomainPackOperator`). Optional private packs degrade cleanly to
+  `skipped_unmounted_public_contributor` for public contributors without faking
+  `passed`, while mounted checkouts verify pinned revision and SHA-256 digests.
+- **CLI Tool Registration (`cli_tools`):**
+  Domain packs declare structured CLI tools (`tool_id`, `command`,
+  `capability_id`, optional `extension_id`, `input_schema_version`,
+  `side_effect`, `requires_execute_flag`) mapped onto declared capabilities and
+  standalone `extension.toml` runtimes (`loopx extension run`). Validation fails
+  closed on reserved Core CLI command collisions, dangling capabilities,
+  side-effect escalation above the backing capability ceiling, or mutating tools
+  missing `requires_execute_flag: true`.
+- **Authoritative Built-In Capability Composition (`builtin_capabilities`):**
+  Domain packs can compose registered LoopX built-in capabilities (such as
+  `change-quality-qualification`, `public-safe-outbound`, `explore`,
+  `benchmark-toolkit`, `decision-context`, `reward-memory`, and
+  `reliability-diagnostics`) alongside pack-owned custom operators/verifiers
+  without creating a parallel capability registry. Outer callers project the
+  authoritative `CapabilityRegistry` via
+  `loopx.capabilities.catalog.domain_pack_capability_observations()` into
+  compact, path-free `registered_capabilities` observations; TypeScript
+  `qualifyDomainPackExecution` remains the sole qualification owner and fails
+  closed on missing registry proofs, missing/unready required built-ins,
+  extension origin spoofing, `local_path` leakage, or network-requiring
+  built-ins under `LOOPX_BYOC_ZERO_EGRESS=1`.
+- **Non-escalating Authority & Clean-Room Reference:**
+  Every manifest requires `grants_goal_authority: false` and
+  `grants_merge_authority: false`. Both `domain_state_projection` and
+  `cli_tools` fail closed on undeclared or sensitive fields (`dsn`,
+  `connection_string`, `password`, `secret`, `token`, `local_path`, `env`).
+  See the clean-room CRD manifest
+  `examples/byoc-domain-operator-template/domain-pack.manifest.json`, the
+  installable reference package `packages/loopx-domain-pack-reference/`, and
+  black-box smokes `examples/control_plane/domain-pack-byoc-zero-egress-smoke.py`
+  and `examples/control_plane/domain-pack-local-worktree-smoke.py`.

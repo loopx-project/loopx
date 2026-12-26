@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+import re
 from typing import Any
 
 import pytest
 
+from loopx import cli_runtime, help_surface
+from loopx.capabilities.catalog import domain_pack_capability_observations
 from loopx.control_plane import domain_pack_manifest as adapter
 
 
@@ -132,3 +137,394 @@ def test_qualify_domain_pack_execution_blocks_private_local_path_leak() -> None:
     assert any(
         item["code"] == "private_local_path_leaked" for item in receipt["violations"]
     )
+
+
+def test_validate_and_qualify_crd_state_projection_and_cli_tools_parity() -> None:
+    manifest = _sample_manifest(
+        domain_state_projection={
+            "storage_backend": "self_hosted_postgres",
+            "namespace": "domain_pack.private_eval",
+            "projection_mode": "digest_only",
+            "core_schema_coupling": False,
+            "zero_egress_required": True,
+        },
+        cli_tools=[
+            {
+                "tool_id": "sample.cli.run",
+                "command": "sample-run",
+                "capability_id": "sample.operator.run",
+                "extension_id": "loopx-domain-pack-reference",
+                "input_schema_version": "loopx_domain_pack_reference_request_v0",
+                "side_effect": "read_only",
+                "requires_execute_flag": False,
+            }
+        ],
+    )
+    validated = adapter.validate_domain_pack_manifest(manifest)
+    assert validated["ok"] is True
+    assert validated["manifest"]["domain_state_projection"]["storage_backend"] == (
+        "self_hosted_postgres"
+    )
+    assert validated["manifest"]["cli_tools"][0]["command"] == "sample-run"
+
+    rejected = adapter.validate_domain_pack_manifest(
+        _sample_manifest(
+            domain_state_projection={
+                "storage_backend": "self_hosted_postgres",
+                "namespace": "public",
+                "projection_mode": "digest_only",
+                "core_schema_coupling": True,
+                "zero_egress_required": True,
+            },
+            cli_tools=[
+                {
+                    "tool_id": "sample.cli.shadow",
+                    "command": "extension",
+                    "capability_id": "sample.operator.run",
+                    "extension_id": None,
+                    "input_schema_version": "sample_v0",
+                    "side_effect": "workspace_write",
+                    "requires_execute_flag": False,
+                }
+            ],
+        )
+    )
+    assert rejected["ok"] is False
+    codes = {item["code"] for item in rejected["violations"]}
+    assert "reserved_state_projection_namespace" in codes
+    assert "core_schema_coupling_forbidden" in codes
+    assert "cli_tool_reserved_command" in codes
+    assert "cli_tool_side_effect_escalation" in codes
+    assert "cli_tool_mutating_requires_execute_flag" in codes
+
+
+def test_clean_room_byoc_operator_template_manifest_and_fail_closed_hardening() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    template_manifest_path = (
+        repo_root / "examples" / "byoc-domain-operator-template" / "domain-pack.manifest.json"
+    )
+    raw_text = template_manifest_path.read_text(encoding="utf-8")
+    assert "lark" not in raw_text.lower()
+    raw = json.loads(raw_text)
+    validated = adapter.validate_domain_pack_manifest(raw)
+    assert validated["ok"] is True, validated
+    for cap in validated["manifest"]["capabilities"]:
+        assert (repo_root / cap["entrypoint"]).is_file(), cap["entrypoint"]
+
+    receipt = adapter.qualify_domain_pack_execution(
+        raw,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["example.allocation.operator.verify"],
+        registered_capabilities=domain_pack_capability_observations(),
+    )
+    assert receipt["qualified"] is True, receipt
+
+    # Rejects dotted reserved namespace, undeclared credential/path fields, and newer Core commands.
+    hardened_reject = adapter.validate_domain_pack_manifest(
+        _sample_manifest(
+            domain_state_projection={
+                "storage_backend": "self_hosted_postgres",
+                "namespace": "public.private_eval",
+                "projection_mode": "digest_only",
+                "core_schema_coupling": False,
+                "zero_egress_required": True,
+                "dsn": "postgresql://user:secret@127.0.0.1:5432/db",
+            },
+            cli_tools=[
+                {
+                    "tool_id": "sample.cli.shadow_dp",
+                    "command": "domain-pack",
+                    "capability_id": "sample.operator.run",
+                    "extension_id": None,
+                    "input_schema_version": "sample_v0",
+                    "side_effect": "read_only",
+                    "requires_execute_flag": False,
+                    "local_path": "/private/bin/tool",
+                }
+            ],
+        )
+    )
+    assert hardened_reject["ok"] is False
+    hardened_codes = {item["code"] for item in hardened_reject["violations"]}
+    assert "reserved_state_projection_namespace" in hardened_codes
+    assert "state_projection_forbidden_field" in hardened_codes
+    assert "cli_tool_reserved_command" in hardened_codes
+    assert "cli_tool_forbidden_field" in hardened_codes
+
+
+def test_builtin_capabilities_live_registry_qualification_and_zero_egress_enforcement() -> None:
+    observations = domain_pack_capability_observations()
+    assert len(observations) >= 20
+    by_id = {obs["capability_id"]: obs for obs in observations}
+    assert by_id["change-quality-qualification"]["requires_network"] is False
+    assert by_id["external-evidence-research"]["requires_network"] is True
+    assert all("local_path" not in obs for obs in observations)
+
+    offline_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "issue-fix", "required": True},
+            {"capability_id": "change-quality-qualification", "required": True},
+            {"capability_id": "anti-entropy-governance", "required": True},
+            {"capability_id": "public-safe-outbound", "required": True},
+            {"capability_id": "explore", "required": True},
+            {"capability_id": "benchmark-toolkit", "required": True},
+            {"capability_id": "performance-diagnosis", "required": True},
+            {"capability_id": "decision-context", "required": True},
+            {"capability_id": "reward-memory", "required": True},
+            {"capability_id": "reliability-diagnostics", "required": True},
+        ]
+    )
+    ok_receipt = adapter.qualify_domain_pack_execution(
+        offline_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=observations,
+    )
+    assert ok_receipt["qualified"] is True, ok_receipt
+
+    net_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "external-evidence-research", "required": True},
+            {"capability_id": "unknown-builtin-capability", "required": True},
+        ]
+    )
+    blocked_receipt = adapter.qualify_domain_pack_execution(
+        net_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=observations,
+    )
+    assert blocked_receipt["qualified"] is False
+    codes = {v["code"] for v in blocked_receipt["violations"]}
+    assert "byoc_zero_egress_builtin_capability_requires_network" in codes
+    assert "missing_builtin_capability" in codes
+
+
+def test_reserved_core_cli_commands_cover_live_core_cli_surface() -> None:
+    cmd_re = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
+    core_commands: set[str] = set()
+    for attr in (
+        "_REGISTRY_OPTIONAL_COMMANDS",
+        "_STATUS_COMMANDS",
+        "PROJECT_LIFECYCLE_COMMANDS",
+        "_REGISTRY_INSPECTION_COMMANDS",
+        "_SELECTED_COMMANDS",
+        "_WORKSPACE_COMMANDS",
+        "_CORE_UPDATE_COMMANDS",
+        "_CORE_BACKUP_COMMANDS",
+    ):
+        values = getattr(cli_runtime, attr, ())
+        for value in values:
+            if isinstance(value, str) and cmd_re.fullmatch(value):
+                core_commands.add(value)
+    for group in help_surface.COMMAND_GROUPS:
+        items = group.get("commands", ()) if isinstance(group, dict) else group[1]
+        for item in items:
+            raw = (
+                item.get("name") or item.get("command")
+                if isinstance(item, dict)
+                else (item[0] if isinstance(item, (list, tuple)) else item)
+            )
+            if not isinstance(raw, str):
+                continue
+            for part in raw.split("/"):
+                part = part.strip()
+                if part.startswith("loopx "):
+                    token = part[6:].strip().split()[0]
+                    if cmd_re.fullmatch(token):
+                        core_commands.add(token)
+                elif cmd_re.fullmatch(part):
+                    core_commands.add(part)
+
+    assert len(core_commands) >= 90
+    sorted_cmds = sorted(core_commands)
+    # Validate in batches of 32 (MAX_CLI_TOOLS) to confirm every Core CLI command is reserved.
+    for start in range(0, len(sorted_cmds), 32):
+        batch = sorted_cmds[start : start + 32]
+        result = adapter.validate_domain_pack_manifest(
+            _sample_manifest(
+                cli_tools=[
+                    {
+                        "tool_id": f"probe.cli.{idx}",
+                        "command": cmd,
+                        "capability_id": "sample.operator.run",
+                        "extension_id": None,
+                        "input_schema_version": "probe_v0",
+                        "side_effect": "read_only",
+                        "requires_execute_flag": False,
+                    }
+                    for idx, cmd in enumerate(batch)
+                ]
+            )
+        )
+        assert result["ok"] is False
+        rejected_fields = {
+            v["field"]
+            for v in result["violations"]
+            if v["code"] == "cli_tool_reserved_command"
+        }
+        missing = [
+            cmd
+            for idx, cmd in enumerate(batch)
+            if f"cli_tools[{idx}].command" not in rejected_fields
+        ]
+        assert not missing, f"Core CLI commands not reserved in manifest.ts: {missing}"
+
+
+def test_adapter_routes_through_persistent_effect_runtime_without_cold_subprocesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
+
+    # Ensure persistent Effect RPC is warm, then forbid any new subprocess.run calls.
+    warmup = adapter.validate_domain_pack_manifest(_sample_manifest())
+    assert warmup["ok"] is True
+
+    def _forbid_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"unexpected cold subprocess spawn: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    validated = adapter.validate_domain_pack_manifest(_sample_manifest())
+    assert validated["ok"] is True
+    assert validated["manifest_digest"] == warmup["manifest_digest"]
+
+    receipt = adapter.qualify_domain_pack_execution(
+        _sample_manifest(),
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+    )
+    assert receipt["qualified"] is True
+
+    # Transport error wrapping preserves DomainPackManifestTransportError contract.
+    monkeypatch.setattr(
+        adapter,
+        "effect_runtime_result",
+        lambda method, params: (_ for _ in ()).throw(
+            EffectRuntimeRemoteError(
+                "synthetic remote error",
+                error_kind="internal",
+                diagnostic_code="internal_error",
+            )
+        ),
+    )
+    with pytest.raises(adapter.DomainPackManifestTransportError, match="domain_pack.manifest.validate"):
+        adapter.validate_domain_pack_manifest(_sample_manifest())
+
+
+def test_microkernel_optional_wheel_split_and_rollback_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities import catalog
+
+    # Simulate standalone loopx-core without optional companion wheel installed.
+    monkeypatch.setattr(catalog, "monolithic_cli_available", lambda: False)
+    monkeypatch.setattr(
+        catalog,
+        "inspect_benchmark_toolkit_distribution",
+        lambda *, builtin_cli_present=False: {
+            "distribution": "loopx-capability-benchmark-toolkit",
+            "installed": False,
+            "ready": False,
+            "version": None,
+            "core_version": "2.4.5",
+            "reason": "not_installed",
+        },
+    )
+    core_only_obs = catalog.domain_pack_capability_observations()
+    by_id = {obs["capability_id"]: obs for obs in core_only_obs}
+    assert by_id["change-quality-qualification"]["ready"] is True
+    assert by_id["benchmark-toolkit"]["installed"] is False
+    assert by_id["benchmark-toolkit"]["ready"] is False
+
+    ready_guard = {
+        "ready": True,
+        "reason": "loopback_only",
+        "telemetry_suppressed": True,
+    }
+    # Optional split capability degrades cleanly when absent from microkernel.
+    optional_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "change-quality-qualification", "required": True},
+            {"capability_id": "benchmark-toolkit", "required": False},
+        ]
+    )
+    degraded = adapter.qualify_domain_pack_execution(
+        optional_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=core_only_obs,
+    )
+    assert degraded["qualified"] is True, degraded
+
+    # Required split capability fails closed when absent or after wheel rollback.
+    required_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "change-quality-qualification", "required": True},
+            {"capability_id": "benchmark-toolkit", "required": True},
+        ]
+    )
+    blocked = adapter.qualify_domain_pack_execution(
+        required_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=core_only_obs,
+    )
+    assert blocked["qualified"] is False
+    assert any(
+        v["code"] == "builtin_capability_not_ready"
+        and "benchmark-toolkit" in v["message"]
+        for v in blocked["violations"]
+    )
+
+    # Installing the companion wheel qualifies the required manifest; rolling it back fails closed again.
+    monkeypatch.setattr(
+        catalog,
+        "inspect_benchmark_toolkit_distribution",
+        lambda *, builtin_cli_present=False: {
+            "distribution": "loopx-capability-benchmark-toolkit",
+            "installed": True,
+            "ready": True,
+            "version": "2.4.5",
+            "core_version": "2.4.5",
+            "reason": None,
+        },
+    )
+    installed_obs = catalog.domain_pack_capability_observations()
+    qualified = adapter.qualify_domain_pack_execution(
+        required_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=installed_obs,
+    )
+    assert qualified["qualified"] is True, qualified

@@ -517,3 +517,49 @@ def render_capability_detail_markdown(payload: dict[str, Any]) -> str:
         lines.append(f"- {boundary}")
     lines.extend(["", "## Next Real Step", "", str(record.get("next_real_step"))])
     return "\n".join(lines).rstrip() + "\n"
+
+
+# Built-in capabilities that require external network access and therefore
+# fail closed when composed into a LOOPX_BYOC_ZERO_EGRESS=1 DomainPack.
+NETWORK_REQUIRING_BUILTIN_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        "connector-registry",
+        "deep-research",
+        "external-evidence-research",
+        "pull-request-review",
+        "value-connectors",
+    }
+)
+
+
+def domain_pack_capability_observations(
+    registry: CapabilityRegistry | None = None,
+) -> list[dict[str, str | bool]]:
+    """Project authoritative CapabilityRegistry records for DomainPack qualification.
+
+    Returns compact, public-safe observations (without machine-private paths)
+    consumed by the TypeScript ``qualifyDomainPackExecution`` owner.
+    """
+    resolved = build_capability_registry() if registry is None else registry
+    observations: list[dict[str, str | bool]] = []
+    for record in resolved.records():
+        provider_state = record.get("provider_state")
+        ps = provider_state if isinstance(provider_state, Mapping) else {}
+        cap_id = str(record["id"])
+        explicit_network = record.get("requires_network")
+        requires_network = (
+            bool(explicit_network)
+            if isinstance(explicit_network, bool)
+            else cap_id in NETWORK_REQUIRING_BUILTIN_CAPABILITIES
+        )
+        observations.append(
+            {
+                "capability_id": cap_id,
+                "origin": str(record["origin"]),
+                "installed": bool(ps.get("installed", False)),
+                "enabled": bool(ps.get("enabled", False)),
+                "ready": bool(ps.get("ready", False)),
+                "requires_network": requires_network,
+            }
+        )
+    return observations

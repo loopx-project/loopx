@@ -1016,6 +1016,14 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./verify_tree/frontier.ts"), ({projectVerifyTreeFrontierFromRuntime}) => projectVerifyTreeFrontierFromRuntime),
     ],
     [
+      "domain_pack.manifest.validate",
+      lazyHandler(() => import("./domain_pack/manifest.ts"), ({validateDomainPackManifestFromRuntime}) => validateDomainPackManifestFromRuntime),
+    ],
+    [
+      "domain_pack.manifest.qualify",
+      lazyHandler(() => import("./domain_pack/manifest.ts"), ({qualifyDomainPackExecutionFromRuntime}) => qualifyDomainPackExecutionFromRuntime),
+    ],
+    [
       "domain_pack.external_event_ledger.apply",
       lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({applyExternalEventLedgerFromRuntime}) => applyExternalEventLedgerFromRuntime),
     ],
