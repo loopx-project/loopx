@@ -654,22 +654,22 @@ def test_quarantined_queued_head_recovers_missing_failed_event_across_restart_an
 
     crashed_store = ChatSessionStore(runtime_root, startup_maintenance=False)
     # Simulate a crash right after persisting status="failed" and before appending turn.failed.
-    import loopx.chat.ingress_queue as ingress_queue_mod
+    import loopx.chat.store as store_mod
 
-    real_transact = ingress_queue_mod.chat_store_transact
+    real_transact = store_mod.chat_store_transact
     injected_fault = {"raised": False}
 
     def fail_on_quarantine(runtime_root: Path, op: str, params=None, **kwargs):
-        if op == "queue.fail_unrecoverable" and not injected_fault["raised"]:
+        if op == "session.claim_next_queued_turn" and not injected_fault["raised"]:
             p = params or {}
-            if p.get("session_id") == sid and p.get("turn_id") == first_id:
+            if p.get("session_id") == sid:
                 injected_fault["raised"] = True
                 turn_path = crashed_store._turn_path(sid, first_id)
                 doc = json.loads(turn_path.read_text(encoding="utf-8"))
                 doc.update({
                     "status": "failed",
-                    "error_code": p["error_code"],
-                    "error": p["error"],
+                    "error_code": QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+                    "error": QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
                     "completed_at": "2026-10-01T00:00:00Z",
                     "last_activity_at": "2026-10-01T00:00:00Z",
                 })
@@ -677,7 +677,7 @@ def test_quarantined_queued_head_recovers_missing_failed_event_across_restart_an
                 raise OSError("simulated I/O interruption after persisting failed status")
         return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(ingress_queue_mod, "chat_store_transact", fail_on_quarantine)
+    monkeypatch.setattr(store_mod, "chat_store_transact", fail_on_quarantine)
     with pytest.raises(OSError, match="simulated I/O interruption"):
         crashed_store.claim_next_queued_turn(sid, host_claim_id=host_claim_id)
     assert injected_fault["raised"] is True

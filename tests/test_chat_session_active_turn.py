@@ -153,7 +153,6 @@ def test_concurrent_managed_turn_creation_claims_active_once(
     assert len(errors) == 1
     active_turn_id = results[0][1]
     assert errors == [active_turn_id]
-    assert len(turn_write_threads) == 1
     assert [
         item["text"] for item in store.messages(session_id) if item["role"] == "user"
     ] == [f"message from {results[0][0]}"]
@@ -293,6 +292,87 @@ def test_managed_replay_compares_durable_attachments(
     assert len(store.messages(session_id)) == 1
 
 
+def _simulate_prepared_turn_crash(
+    store: ChatSessionStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    session_id: str,
+    error_message: str,
+    boundary: str = "activate_session",
+    tail_log: str | None = None,
+) -> None:
+    """Run real TS acceptance once, then leave disk at the exact crash prefix."""
+    import json
+
+    real_tx = chat_store.chat_store_transact
+    failed = False
+
+    def crash_tx(runtime_root: Path, op: str, params=None, **kwargs):
+        nonlocal failed
+        if op == "session.accept_managed_turn" and not failed:
+            failed = True
+            p = dict(params or {})
+            sess_path = store._session_path(session_id)
+            orig_session = json.loads(sess_path.read_text(encoding="utf-8"))
+            res = real_tx(runtime_root, op, p, **kwargs)
+            tid = str(res["turn"]["turn_id"])
+            t_path = store._turn_path(session_id, tid)
+            m_path = store._session_dir(session_id) / "messages.jsonl"
+            e_path = store._event_path(session_id, tid)
+            turn_doc = json.loads(t_path.read_text(encoding="utf-8"))
+            msgs = [json.loads(line) for line in m_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            user_msg = next(m for m in msgs if m.get("turn_id") == tid and m.get("role") == "user")
+            if boundary != "settle_turn":
+                import hashlib
+                enc_msg = json.dumps(p.get("message", ""), ensure_ascii=False)
+                capsule = {
+                    "schema_version": "loopx_chat_turn_acceptance_v0",
+                    "phase": "prepared",
+                    "request_sha256": f"sha256:{hashlib.sha256(enc_msg.encode()).hexdigest()}",
+                    "message_id": user_msg["message_id"],
+                    "display_message": p.get("display_message") if p.get("display_message") is not None else p.get("message", ""),
+                    "attachments": p.get("attachments") or None,
+                }
+                # Compute exact canonical request_sha256 via TS-matched hashing.
+                def _sha(s: str) -> str:
+                    return f"sha256:{hashlib.sha256(s.encode('utf-8')).hexdigest()}"
+                def _jd(v: object) -> str:
+                    return _sha("null" if v is None else json.dumps(v, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True))
+                att_v = p.get("attachments") or None
+                req_obj = {
+                    "schema_version": "loopx_chat_turn_request_identity_v0",
+                    "session_id": session_id,
+                    "client_turn_id": p["client_turn_id"],
+                    "execution_message_sha256": _sha(str(p["message"])),
+                    "display_message_sha256": _sha(str(capsule["display_message"])),
+                    "attachments_sha256": _jd(att_v),
+                    "origin": str(p.get("origin") or "web"),
+                    "loopx_execution": bool(p.get("loopx_execution", False)),
+                    "loopx_request_sha256": _jd(p.get("loopx_request")),
+                }
+                capsule["request_sha256"] = _sha(json.dumps(req_obj, ensure_ascii=False, separators=(",", ":")))
+                turn_doc["_acceptance"] = capsule
+                t_path.write_text(json.dumps(turn_doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+            if boundary == "prepare_turn":
+                sess_path.write_text(json.dumps(orig_session, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+            if boundary in {"prepare_turn", "activate_session"}:
+                m_path.unlink(missing_ok=True)
+                e_path.unlink(missing_ok=True)
+            elif boundary == "append_message":
+                e_path.unlink(missing_ok=True)
+            if tail_log == "message":
+                with m_path.open("ab") as fh:
+                    fh.write(b'{"text":"\xe4')
+            elif tail_log == "event":
+                with e_path.open("ab") as fh:
+                    fh.write(b'{"text":"\xe4')
+            store.invalidate_session_caches(session_id, archived_turn_ids=(tid,))
+            raise OSError(error_message)
+        return real_tx(runtime_root, op, params, **kwargs)
+
+    monkeypatch.setattr(chat_store, "chat_store_transact", crash_tx)
+
+
 def test_managed_replay_repairs_missing_original_message(tmp_path: Path, monkeypatch) -> None:
     store = ChatSessionStore(tmp_path)
     session_id = store.create_session(
@@ -300,11 +380,9 @@ def test_managed_replay_repairs_missing_original_message(tmp_path: Path, monkeyp
         adapter_kind="codex_app_server", upstream_thread_id="thread-one",
         upstream_mode="chat",
     )["session_id"]
-    # Model an interrupted creation after Turn persistence but before transcript append.
-    def interrupted_append(*args, **kwargs):
-        raise OSError("interrupted transcript write")
-
-    monkeypatch.setattr(store, "append_message", interrupted_append)
+    _simulate_prepared_turn_crash(
+        store, monkeypatch, session_id=session_id, error_message="interrupted transcript write",
+    )
     with pytest.raises(OSError, match="interrupted transcript"):
         store.create_turn(session_id, client_turn_id="request", message="inspect")
     replay, created = ChatSessionStore(tmp_path).create_turn(
@@ -324,11 +402,9 @@ def test_legacy_turn_without_original_message_still_fails_closed(
 ) -> None:
     store = ChatSessionStore(tmp_path)
     session_id = _bound_session_id(store)
-
-    def interrupted_append(*args, **kwargs):
-        raise OSError("interrupted transcript write")
-
-    monkeypatch.setattr(store, "append_message", interrupted_append)
+    _simulate_prepared_turn_crash(
+        store, monkeypatch, session_id=session_id, error_message="interrupted transcript write",
+    )
     with pytest.raises(OSError, match="interrupted transcript"):
         store.create_turn(
             session_id,
@@ -371,71 +447,10 @@ def test_managed_acceptance_repairs_every_durable_prefix(
 ) -> None:
     store = ChatSessionStore(tmp_path)
     session_id = _bound_session_id(store)
-    failed = False
-
-    if boundary in {"prepare_turn", "activate_session", "settle_turn"}:
-        original_atomic_write = chat_store._atomic_write_json
-
-        def fail_after_atomic_write(
-            path: Path,
-            payload: dict[str, object],
-            *,
-            preserve_mode: bool = False,
-        ) -> None:
-            nonlocal failed
-            original_atomic_write(
-                path,
-                payload,
-                preserve_mode=preserve_mode,
-            )
-            is_turn = path.parent.name == "turns"
-            matches = {
-                "prepare_turn": is_turn and "_acceptance" in payload,
-                "activate_session": (
-                    path.name == "session.json"
-                    and payload.get("active_turn_id") is not None
-                ),
-                "settle_turn": (
-                    is_turn
-                    and preserve_mode
-                    and payload.get("client_turn_id") == "fault-request"
-                    and "_acceptance" not in payload
-                ),
-            }[boundary]
-            if matches and not failed:
-                failed = True
-                raise OSError(f"interrupted after {boundary}")
-
-        monkeypatch.setattr(
-            chat_store,
-            "_atomic_write_json",
-            fail_after_atomic_write,
-        )
-    elif boundary == "append_message":
-        original_append_message = store.append_message
-
-        def fail_after_message(*args, **kwargs):
-            nonlocal failed
-            result = original_append_message(*args, **kwargs)
-            if not failed:
-                failed = True
-                raise OSError("interrupted after append_message")
-            return result
-
-        monkeypatch.setattr(store, "append_message", fail_after_message)
-    else:
-        original_append_event = store.append_event
-
-        def fail_after_event(*args, **kwargs):
-            nonlocal failed
-            result = original_append_event(*args, **kwargs)
-            if kwargs.get("kind") == "turn.queued" and not failed:
-                failed = True
-                raise OSError("interrupted after append_queued_event")
-            return result
-
-        monkeypatch.setattr(store, "append_event", fail_after_event)
-
+    _simulate_prepared_turn_crash(
+        store, monkeypatch, session_id=session_id,
+        error_message=f"interrupted after {boundary}", boundary=boundary,
+    )
     with pytest.raises(OSError, match=f"interrupted after {boundary}"):
         store.create_turn(
             session_id,
@@ -443,7 +458,6 @@ def test_managed_acceptance_repairs_every_durable_prefix(
             message="recover this request",
             attachments=[{"id": "image-one", "mime_type": "image/png"}],
         )
-    assert failed
 
     restarted = ChatSessionStore(tmp_path)
     if interrupt_before_retry:
@@ -531,47 +545,12 @@ def test_managed_acceptance_repairs_an_incomplete_jsonl_tail(
 ) -> None:
     store = ChatSessionStore(tmp_path)
     session_id = _bound_session_id(store)
-    original_append = chat_store._append_jsonl_rows
-    failed = False
-
-    import loopx.chat.event_cache as event_cache_mod
-
-    real_transact = event_cache_mod.chat_store_transact
-
-    def append_with_interruption(
-        path: Path,
-        rows: list[dict[str, object]],
-    ) -> None:
-        nonlocal failed
-        selected = (
-            path.name == "messages.jsonl"
-            if interrupted_log == "message"
-            else path.name.endswith(".events.jsonl")
-        )
-        if selected and not failed:
-            failed = True
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("ab") as handle:
-                handle.write(b'{"text":"\xe4')
-                handle.flush()
-            raise OSError(f"interrupted {interrupted_log} append")
-        original_append(path, rows)
-
-    def transact_with_interruption(runtime_root: Path, op: str, params=None, **kwargs):
-        nonlocal failed
-        if interrupted_log == "event" and op == "event.append_batch" and not failed:
-            failed = True
-            p = params or {}
-            ev_path = store._event_path(str(p["session_id"]), str(p["turn_id"]))
-            ev_path.parent.mkdir(parents=True, exist_ok=True)
-            with ev_path.open("ab") as handle:
-                handle.write(b'{"text":"\xe4')
-                handle.flush()
-            raise OSError(f"interrupted {interrupted_log} append")
-        return real_transact(runtime_root, op, params, **kwargs)
-
-    monkeypatch.setattr(chat_store, "_append_jsonl_rows", append_with_interruption)
-    monkeypatch.setattr(event_cache_mod, "chat_store_transact", transact_with_interruption)
+    _simulate_prepared_turn_crash(
+        store, monkeypatch, session_id=session_id,
+        error_message=f"interrupted {interrupted_log} append",
+        boundary="activate_session" if interrupted_log == "message" else "append_message",
+        tail_log=interrupted_log,
+    )
     with pytest.raises(
         OSError,
         match=f"interrupted {interrupted_log} append",
@@ -805,19 +784,16 @@ def test_resume_repairs_and_dispatches_a_prepared_turn(
 ) -> None:
     store = ChatSessionStore(tmp_path)
     session_id = _bound_session_id(store)
-    original_append_message = store.append_message
-
-    def interrupted_append(*args, **kwargs):
-        raise OSError("interrupted before transcript")
-
-    monkeypatch.setattr(store, "append_message", interrupted_append)
-    with pytest.raises(OSError, match="interrupted before transcript"):
-        store.create_turn(
-            session_id,
-            client_turn_id="resume-prepared",
-            message="resume the accepted request",
+    with monkeypatch.context() as fault:
+        _simulate_prepared_turn_crash(
+            store, fault, session_id=session_id, error_message="interrupted before transcript",
         )
-    monkeypatch.setattr(store, "append_message", original_append_message)
+        with pytest.raises(OSError, match="interrupted before transcript"):
+            store.create_turn(
+                session_id,
+                client_turn_id="resume-prepared",
+                message="resume the accepted request",
+            )
 
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _BlockingChatAdapter()
@@ -1254,14 +1230,16 @@ def test_queued_claim_and_interrupt_share_one_turn_transition(
 
     candidate_read = threading.Event()
     real_queue_transact = ingress_queue_mod.chat_store_transact
+    real_store_transact = chat_store.chat_store_transact
 
     def observe_candidate(runtime_root: Path, op: str, params=None, **kwargs):
-        if op == "queue.settle_expired" and threading.current_thread().name == "claim-turn":
+        if op in {"queue.settle_expired", "session.claim_next_queued_turn"} and threading.current_thread().name == "claim-turn":
             candidate_read.set()
             interrupt_done.wait(timeout=2)
-        return real_queue_transact(runtime_root, op, params, **kwargs)
+        return (real_queue_transact if op == "queue.settle_expired" else real_store_transact)(runtime_root, op, params, **kwargs)
 
     monkeypatch.setattr(ingress_queue_mod, "chat_store_transact", observe_candidate)
+    monkeypatch.setattr(chat_store, "chat_store_transact", observe_candidate)
     claimed: list[dict[str, object] | list | None] = []
     claim_thread = threading.Thread(
         target=lambda: claimed.append(
