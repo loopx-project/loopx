@@ -1068,28 +1068,40 @@ def test_managed_progress_follows_only_quota_replan_cadence(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("review", [False, True])
-def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, monkeypatch, provider, review):
+@pytest.mark.parametrize("review,check", [
+    (False, "command"), (True, "command"), (True, "progress"), (True, "goal"),
+    (True, "reject"), (True, "downgrade"),
+])
+def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, monkeypatch, provider, review, check):
     import subprocess
     import sys
 
     service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     agent = owner["agent_id"]
+    from test_native_steward_turn_host import configure_native_goal_check
+
+    actor = service._request(sid, agent, "preview")["actor"]
+    command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
     task = cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
         "--text", "Check the remaining readiness source.", "--claimed-by", agent, "--action-kind", "validate",
-        "--validation-command-json", json.dumps([sys.executable, "-c",
-        "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]), "--execute")["todo_id"]
+        *(["--validation-command-json", json.dumps(command)] if check == "command" else []), "--execute")["todo_id"]
+    if check in ("goal", "reject"):
+        configure_native_goal_check(runtime, actor, task, Path(actor["workspace_path"]) / "managed-source.txt",
+                                    reject=check == "reject")
     # Preclaim before preview. The actual launch still needs its own current proof.
     cli(runtime, "todo", "claim", "--goal-id", owner["goal_id"], "--todo-id", task,
         "--agent-id", agent, "--claimed-by", agent)
     preview = continuation._bound_continuation_decision(
-        runtime, actor=owner, session=store.load_session(sid), todo_id=task,
+        runtime, actor=actor, session=store.load_session(sid), todo_id=task,
         turn_instance_id="preview", allowed_reply_routes=[])
     assert preview and preview["effective_action"] == "normal_run"
     assert preview["normal_delivery_allowed"]
     assert preview["execution_preparation"]["state"] == "ready"
     assert preview["execution_preparation"]["todo_id"] == task
+    if check == "downgrade":
+        store.handoff_managed_session(store.load_session(sid), {"managed_permission_mode": "read_only"},
+                                      before_publish=lambda: None)
     before = capture.stat().st_size
     finalize = steward_turn_execution._finalize_candidate_and_build_result
 
@@ -1113,6 +1125,7 @@ def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, mo
                 "evidence_refs": ["managed-source.txt"]}}
         if review:
             vision["stride_decision"] = packet["stride_control"]["minimal_example"]
+        result["validation_evidence"] = ["Checked the readiness signal in managed-source.txt."]
         result.update(result_kind="validated_progress", path_delta_mode="unchanged", vision_unchanged_reason="", agent_vision_json=json.dumps(vision))
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(result)}})
 
@@ -1121,6 +1134,15 @@ def test_selected_managed_work_can_answer_cadence_in_place(steward, tmp_path, mo
     assert created
     done = finish(runtime, pending)
     native = done["response"]["native_loopx"]
+    if check in ("reject", "downgrade"):
+        assert native["result_kind"] == ("wait" if check == "downgrade" else "validation_failed")
+        assert not native["effects"]["state_written"] and not native["effects"]["quota_spent"]
+        if check == "downgrade":
+            start, = [json.loads(line)["params"] for line in capture.read_bytes()[before:].splitlines()
+                      if json.loads(line)["method"] == "turn/start"]
+            assert start["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+        assert cli(runtime, "todo", "list", "--goal-id", owner["goal_id"], "--todo-id", task)["todo"]["status"] == "open"
+        return
     assert native["result_kind"] == "validated_progress" and native["status"] == "committed", native
     assert native["quota_slot_spend_count"] == 1
     assert not any(row["kind"] == "native_loopx.replan_result" for row in store.events_after(sid, pending["turn_id"], None))

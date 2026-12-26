@@ -227,10 +227,12 @@ function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boole
       || typeof candidate.todo_id !== "string" || !candidate.todo_id.trim()
       || typeof work.replan_obligation_id !== "string" || !work.replan_obligation_id.trim()
       || !onlyPeriodic(work)) return false;
-  // The host supplies the scope of its validator, never a routing decision.
-  // Whole-result validators cannot independently check a combined response.
+  // Only combine native work already owned by the selected agent. The task
+  // validator checks the current Goal criteria, command or lifecycle evidence
+  // at execution. A Todo command alone cannot tell us which checks apply.
   const compatible = work.native_validation_scope == null ||
-    (work.native_validation_scope === "selected_todo" && work.completion_validation_required === true);
+    (work.native_validation_scope === "selected_todo" && typeof candidate.agent_id === "string"
+      && candidate.agent_id.trim() !== "" && candidate.claimed_by === candidate.agent_id);
   if (work.bound === null) {
     return compatible
       && !facts.replan_execution_pending && work.requested === candidate.todo_id
