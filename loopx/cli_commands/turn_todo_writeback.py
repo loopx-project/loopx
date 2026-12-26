@@ -384,6 +384,150 @@ def defer_staged_replan_successor(
     raise RuntimeError("unreachable defer_staged_replan_successor loop exit")
 
 
+def write_turn_stop_resume_when(
+    *,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity,
+    todo_id: str,
+    resume_when: str,
+    reason: str | None = None,
+    task_lease_idempotency_key: str | None = None,
+    task_lease_expected_version: int | None = None,
+) -> dict[str, Any]:
+    """Persist a validated Core resume_when onto the bound Todo for a stop result (zero quota spend)."""
+    from ..control_plane.todos.contract import normalize_supported_todo_resume_when
+
+    normalized_resume = normalize_supported_todo_resume_when(resume_when.strip())
+    if normalized_resume is None:
+        return {
+            "ok": False,
+            "changed": False,
+            "todo_id": todo_id,
+            "resume_when": resume_when,
+            "reason_code": "unsupported_resume_when",
+            "reason": "resume_when must be a supported Core resume condition",
+        }
+    if normalized_resume == f"todo_done:{todo_id}":
+        return {
+            "ok": False,
+            "changed": False,
+            "todo_id": todo_id,
+            "resume_when": normalized_resume,
+            "reason_code": "self_reference_resume_when",
+            "reason": "bound Todo cannot wait on itself",
+        }
+    bounded_reason = (
+        redact_public_text(reason.strip(), limit=240)
+        if isinstance(reason, str) and reason.strip()
+        else "Turn stopped with typed Core resume_when condition."
+    )
+    for attempt in range(_MAX_DEFER_CAS_ATTEMPTS):
+        matched, expected_provider_revision = _read_active_todo_snapshot(
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id,
+            todo_id=todo_id,
+        )
+        current_status = str(matched.get("status") or "") if isinstance(matched, Mapping) else None
+        if matched is None or current_status not in {"open", "deferred"}:
+            return {
+                "ok": True,
+                "changed": False,
+                "status": "already_non_runnable",
+                "current_status": current_status,
+                "todo_id": todo_id,
+                "resume_when": normalized_resume,
+            }
+        existing_resume = matched.get("resume_when")
+        if isinstance(existing_resume, str) and existing_resume.strip() == normalized_resume:
+            return {
+                "ok": True,
+                "changed": False,
+                "status": "already_waiting",
+                "current_status": current_status,
+                "todo_id": todo_id,
+                "resume_when": normalized_resume,
+            }
+        try:
+            updated = update_goal_todo(
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id,
+                todo_id=todo_id,
+                role="agent",
+                agent_id=settlement_identity.agent_id,
+                status=current_status,
+                resume_when=normalized_resume,
+                reason=bounded_reason,
+                update_operation_id=f"turn-stop-resume-when:{settlement_identity.effect_id}:{attempt}",
+                update_expected_provider_revision=expected_provider_revision or None,
+                task_lease_idempotency_key=task_lease_idempotency_key,
+                task_lease_expected_version=task_lease_expected_version,
+            )
+            return {
+                "ok": True,
+                "changed": True,
+                "status": "resume_when_written",
+                "current_status": current_status,
+                "todo_id": todo_id,
+                "resume_when": normalized_resume,
+                **(
+                    {"provider_revision": updated.get("provider_revision")}
+                    if isinstance(updated, Mapping) and updated.get("provider_revision")
+                    else {}
+                ),
+            }
+        except LocalCoordinationAuthorityRejection as exc:
+            after_matched, after_revision = _read_active_todo_snapshot(
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id,
+                todo_id=todo_id,
+            )
+            after_status = (
+                str(after_matched.get("status") or "")
+                if isinstance(after_matched, Mapping)
+                else None
+            )
+            if after_matched is None or after_status not in {"open", "deferred"}:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "status": "already_non_runnable",
+                    "current_status": after_status,
+                    "todo_id": todo_id,
+                    "resume_when": normalized_resume,
+                }
+            if (
+                exc.code == "provider_revision_mismatch"
+                and after_revision != expected_provider_revision
+                and attempt + 1 < _MAX_DEFER_CAS_ATTEMPTS
+            ):
+                continue
+            return _rejection_payload(
+                exc,
+                changed=False,
+                todo_id=todo_id,
+                resume_when=normalized_resume,
+            )
+        except (ValueError, EffectRuntimeRemoteError) as exc:
+            return _rejection_payload(
+                exc,
+                changed=False,
+                todo_id=todo_id,
+                resume_when=normalized_resume,
+            )
+    return {
+        "ok": False,
+        "changed": False,
+        "todo_id": todo_id,
+        "resume_when": normalized_resume,
+        "reason_code": "provider_revision_mismatch",
+        "reason": "stop resume_when writeback exhausted CAS retries",
+    }
+
+
 def cleanup_staged_replan_successor_on_abort(
     *,
     registry_path: Path,

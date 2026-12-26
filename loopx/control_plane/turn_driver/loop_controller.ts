@@ -568,6 +568,17 @@ function closedTaskWindow(run: JsonObject, proof: JsonObject): boolean {
       : proof.bound_todo === binding.todo_id);
 }
 
+function stopWritebackApplied(result: JsonObject): boolean {
+  const stopWriteback = object(result.stop_writeback);
+  const lineage = object(object(result.receipt).lineage);
+  return (result.result_kind === "wait" || result.result_kind === "user_action_required")
+    && stopWriteback.ok === true
+    && stopWriteback.changed === true
+    && text(stopWriteback.todo_id) !== ""
+    && stopWriteback.todo_id === lineage.todo_id
+    && text(stopWriteback.resume_when) !== "";
+}
+
 function unspentStop(result: JsonObject, evidence: unknown): boolean {
   const receipt = object(result.receipt), effects = object(result.effects);
   return result.status === "stopped" && result.quota_slot_spend_count === 0
@@ -575,7 +586,9 @@ function unspentStop(result: JsonObject, evidence: unknown): boolean {
     && object(receipt.commit_eligibility).writeback === false && object(receipt.commit_eligibility).quota_spend === false
     && (effects.state_written === false
       || (effects.state_written === true
-        && (stoppedBeforeWriteback(result, evidence) || hookStoppedBeforeWriteback(result, evidence))));
+        && (stoppedBeforeWriteback(result, evidence)
+          || hookStoppedBeforeWriteback(result, evidence)
+          || stopWritebackApplied(result))));
 }
 
 /** A resumed settlement has no second host call or selection. Keep the

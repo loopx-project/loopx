@@ -63,6 +63,7 @@ from .turn_todo_writeback import (
     publish_settled_replan_successor as publish_settled_replan_successor,
     refresh_turn_candidate,
     resolve_codex_completion_lease,
+    write_turn_stop_resume_when,
     write_turn_validated_completion,
 )
 from .turn_run_once_host_wiring import (
@@ -784,6 +785,30 @@ def execute_turn_run_once(
             require_isolated_codex_writeback()
             return writeback(result, effect_ref=effect_ref)
 
+        def stop_writeback(result: Mapping[str, Any]) -> dict[str, Any]:
+            require_isolated_codex_writeback()
+            if goal_admission is not None:
+                goal_admission.require_running(operation="turn_stop_resume_when_writeback")
+            todo_id = str(selected_todo.get("todo_id") or "")
+            resume_when = str(result.get("resume_when") or "").strip()
+            if not todo_id or not resume_when:
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "reason": "stop resume_when writeback requires a selected Todo and resume_when",
+                }
+            lease_proof = resolve_completion_lease()
+            return write_turn_stop_resume_when(
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+                settlement_identity=settlement_identity,
+                todo_id=todo_id,
+                resume_when=resume_when,
+                reason=str(result.get("summary") or result.get("next_action") or "").strip() or None,
+                task_lease_idempotency_key=lease_proof.get("task_lease_idempotency_key"),
+                task_lease_expected_version=lease_proof.get("task_lease_expected_version"),
+            )
+
         (
             completion_readback,
             writeback_resolver,
@@ -905,6 +930,11 @@ def execute_turn_run_once(
             cli_start_replay=cli_start_replay,
             terminal_role_replay=terminal_role_replay,
             task_validator=task_validator,
+            stop_writeback=(
+                stop_writeback
+                if args.execute and bool(selected_todo.get("todo_id"))
+                else None
+            ),
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,
             writeback=(
