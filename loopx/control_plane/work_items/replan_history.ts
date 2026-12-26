@@ -306,23 +306,39 @@ function singleTodoStreak(
   const seenTurns = new Set<string>();
   let consecutiveTurns = 0;
   let reviewWindows = 1;
-  let crossedAck = false;
+  let pendingAckBoundary = false;
+  let ackBoundaryKey: string | null = null;
   for (const run of request.runs) {
     if (run.agent && run.agent !== lane) continue;
     const key = run.turn ? JSON.stringify([run.agent ?? lane, run.turn]) : null;
     const isAck = run.ack || (run.agent === lane && key !== null && ackTurns.has(key));
-    if (isAck) crossedAck = true;
-    if (!isCountablePeriodicWork(run, request, qualified)) continue;
+    if (!isCountablePeriodicWork(run, request, qualified)) {
+      if (isAck) {
+        pendingAckBoundary = true;
+        ackBoundaryKey = key;
+      }
+      continue;
+    }
     if (key && seenTurns.has(key)) continue;
     if (key) seenTurns.add(key);
     const runTodo = boundTodo(run);
-    if (isAck && run.agent === lane && runTodo === null) continue;
+    if (isAck && run.agent === lane && runTodo === null) {
+      pendingAckBoundary = true;
+      ackBoundaryKey = key;
+      continue;
+    }
     if (run.agent !== lane || runTodo !== todo) break;
-    if (crossedAck && consecutiveTurns > 0) {
+    const sameTurnAsAck = key !== null && ackBoundaryKey !== null && key === ackBoundaryKey;
+    if (pendingAckBoundary && !sameTurnAsAck && consecutiveTurns > 0) {
       reviewWindows += 1;
-      crossedAck = false;
+      pendingAckBoundary = false;
+      ackBoundaryKey = null;
     }
     consecutiveTurns += 1;
+    if (isAck) {
+      pendingAckBoundary = true;
+      ackBoundaryKey = key;
+    }
   }
   return reviewWindows >= 2 ? { consecutiveTurns, reviewWindows } : null;
 }
