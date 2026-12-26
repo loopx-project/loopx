@@ -1515,12 +1515,25 @@ export function createHttpServer(deps: HttpDeps): Server {
       }));
     }
 
+    const approvalDetail = /^\/api\/steward\/plans\/([^/]+)$/.exec(path);
+    if (method === 'GET' && approvalDetail) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
+      return sendJson(res, 200, deps.stewardLedger.inbox.readApprovalPlan(decodeURIComponent(approvalDetail[1]!), {
+        goalId: url.searchParams.get('goalId'), parentThreadId: url.searchParams.get('parentThreadId'),
+      }));
+    }
+
     const stewardPlanMatch = /^\/api\/steward\/plans\/([^/]+)\/(approve|reject)$/.exec(path);
     if (method === 'POST' && stewardPlanMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
       const planId = decodeURIComponent(stewardPlanMatch[1]!);
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid_plan_decision');
+      const detailVersion = body.detailVersion;
+      if (detailVersion !== undefined && (typeof detailVersion !== 'string' || !detailVersion.trim())) {
+        throw new HttpError(400, 'invalid_detail_version');
+      }
       if (stewardPlanMatch[2] === 'approve') {
-        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
         const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
         const rememberScope = body.rememberScope !== undefined
           ? (body.rememberScope as 'none' | 'thread' | 'global')
@@ -1531,14 +1544,15 @@ export function createHttpServer(deps: HttpDeps): Server {
           res,
           200,
           await deps.stewardLedger.dispatch.approvePlan(planId, overrides, {
+            detailVersion,
             rememberScope,
             rememberPresetId,
             rememberPresetName,
           }),
         );
       }
-      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
-      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, reason, detailVersion));
     }
 
     if (method === 'POST' && path === '/api/steward/handoff') {
@@ -1603,6 +1617,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         res,
         200,
         await deps.stewardLedger.inbox.surface({
+          ...(url.searchParams.get('planDetails') === 'summary' ? { planDetails: 'summary' } : {}),
           ...(core !== undefined ? { coreUrl: core } : {}),
           ...(goalId ? { goalId } : {}),
           ...(parentThreadId ? { parentThreadId } : {}),
@@ -2460,6 +2475,17 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.removeQueued(threadId, parts[4]));
       }
 
+      // POST /api/threads/:id/queue/reorder: reorder messages waiting behind the running turn
+      if (method === 'POST' && sub === 'queue' && parts[4] === 'reorder' && !parts[5]) {
+        const body = await readJson(req);
+        const ids = body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as Record<string, unknown>).ids
+          : undefined;
+        manager.reorderQueued(threadId, ids);
+        res.writeHead(204).end();
+        return;
+      }
+
       // POST /api/threads/:id/queue/:queuedId/now: interrupt the running turn and send this one next
       if (method === 'POST' && sub === 'queue' && parts[4] && parts[5] === 'now') {
         await manager.sendQueuedNow(threadId, parts[4]);
@@ -2512,14 +2538,22 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, { url: `/api/threads/${threadId}/download?${query}`, name: file.name, size: file.size, mimeType: file.mimeType });
       }
 
-      // Git is scoped to the authenticated thread's current checkout. Heavy details are separate reads.
+      // Git is scoped to the authenticated thread's current checkout (or an authorized sibling worktree).
       if (sub === 'git' && !parts[5]) {
         const action = parts[4];
-        if (method === 'GET' && action === 'status') return sendJson(res, 200, await manager.git.status(threadId));
-        if (method === 'GET' && action === 'log') return sendJson(res, 200, await manager.git.log(threadId, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0)));
-        if (method === 'GET' && action === 'commit') return sendJson(res, 200, await manager.git.commitFiles(threadId, url.searchParams.get('commit') ?? ''));
-        if (method === 'GET' && action === 'diff') return sendJson(res, 200, await manager.git.diff(threadId, url.searchParams.get('path'), url.searchParams.get('staged') === '1', url.searchParams.get('commit')));
-        if (method === 'POST' && (action === 'fetch' || action === 'pull')) return sendJson(res, 200, await manager.git.operate(threadId, action));
+        const worktree = url.searchParams.get('worktree');
+        if (method === 'GET' && action === 'worktrees') return sendJson(res, 200, { worktrees: await manager.git.worktrees(threadId) });
+        if (method === 'GET' && action === 'status') return sendJson(res, 200, await manager.git.status(threadId, worktree));
+        if (method === 'GET' && action === 'branch-diff') return sendJson(res, 200, await manager.git.branchDiff(threadId, worktree, url.searchParams.get('base')));
+        if (method === 'GET' && action === 'log') return sendJson(res, 200, await manager.git.log(threadId, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0), worktree));
+        if (method === 'GET' && action === 'commit') return sendJson(res, 200, await manager.git.commitFiles(threadId, url.searchParams.get('commit') ?? '', worktree));
+        if (method === 'GET' && action === 'diff') return sendJson(res, 200, await manager.git.diff(threadId, url.searchParams.get('path'), url.searchParams.get('staged') === '1', url.searchParams.get('commit'), {
+          worktree,
+          base: url.searchParams.get('base'),
+          fromRef: url.searchParams.get('from'),
+          toRef: url.searchParams.get('to'),
+        }));
+        if (method === 'POST' && (action === 'fetch' || action === 'pull')) return sendJson(res, 200, await manager.git.operate(threadId, action, worktree));
       }
 
       // GET /api/threads/:id/roots: the folders the file browser can stand on, for the root switcher

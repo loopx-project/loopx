@@ -8,6 +8,7 @@ import {LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA,
   LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA} from "../coordination/coordination_state_contract.generated.ts";
 import {includeTodoAcceptance, projectCompletionEvidence, projectCanonicalTodoFields, selectTodoReadFields, projectTodoReadGroup, TODO_READ_RESULT} from "./read_projection.ts";
 import {id, canonicalTodoReadItems, structureCanonicalTodo} from "./read_codec.ts";
+import {normalizeTodoSuperviseRecommendation} from "./supervise_plan.ts";
 import {compactTodoReadSummary, compactThinTodoRead, compactTodoQueueSummary, todoReadProjectionContract} from "./read_presentation.ts";
 import {projectTodoContextPage, SUMMARY_SOURCES, PLANNING_SOURCES} from "./context_projection.ts";
 import {SOURCE_KEYS as RESUME_SOURCES} from "./resume_planning.ts";
@@ -528,6 +529,15 @@ async function todoListPayload(input: JsonObject, original: JsonObject[], fields
       const source = bodies.get(identity(item));
       if (!source) throw new Error("Todo detail cannot recover an unambiguous full source body");
       item.text = String(source.text ?? "");
+      if (Object.hasOwn(source, "supervise_recommendation") && !Object.hasOwn(item, "supervise_recommendation")) {
+        // read_codec strips malformed supervise_recommendation to avoid leaking raw payloads;
+        // preserve a boolean invalid marker on full_text reads so consumers fail closed.
+        try {
+          normalizeTodoSuperviseRecommendation(source.supervise_recommendation);
+        } catch {
+          item.supervise_recommendation_invalid = true;
+        }
+      }
     }
   } else if (query.todo_id && todos.length === 1) {
     const item = todos[0]!;

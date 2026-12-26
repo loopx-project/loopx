@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { handoffTasks, type HandoffTaskSource } from '../loopx/launch';
 import { getLoopxHostId } from '../loopx/host-url';
 import {
-  canPrepareHandoffTree, changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource, prepareHandoffTree,
+  changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   OriginalConversationReadError, type HandoffDestination, type OriginalConversation,
 } from '../loopx/original-conversations';
 import { modes, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
@@ -53,7 +53,8 @@ export function HandoffTasks({ token, source }: { token: string; source: Handoff
 }
 
 const title = (options: HandoffDestination[]) => options.length === 1
-  ? t('loopx.switch.open', options[0].label) : t('loopx.switch.choose');
+  ? t(options[0].inPlace ? 'loopx.switch.openInPlace' : 'loopx.switch.open', options[0].label)
+  : t('loopx.switch.choose');
 type Props = {
   source: OriginalConversation;
   token: string;
@@ -73,7 +74,7 @@ export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { sourc
   const [destinations, setDestinations] = useState<HandoffDestination[]>([]);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [review, setReview] = useState<OriginalConversation>();
+  const [review, setReview] = useState<{ source: OriginalConversation; preferredDestinationId?: string }>();
   const eligible = Boolean(source && owner && managedHandoffSource(source));
   useLayoutEffect(() => {
     setDestinations([]);
@@ -89,8 +90,8 @@ export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { sourc
   }, [eligible, attempt, token, source?.goalId, source?.instance, source?.agentId, source?.sessionId, source?.executorId, source?.requiredMode]);
   const available = destinations.some(option => option.available);
   const reviewDialog = review && source && destinations.length ? <ManagedHandoffReview {...props}
-    source={review} destinations={destinations}
-    blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} /> : null;
+    source={review.source} destinations={destinations} preferredDestinationId={review.preferredDestinationId}
+    blocked={blocked || review.source.updatedAt !== source.updatedAt} close={() => setReview(undefined)} /> : null;
   return {
     source,
     eligible,
@@ -103,7 +104,7 @@ export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { sourc
     unavailableReason: !available && destinations.length
       ? t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')
       : '',
-    openReview: () => { if (source) setReview(source); },
+    openReview: (preferredDestinationId?: string) => { if (source) setReview({ source, preferredDestinationId }); },
     closeReview: () => setReview(undefined),
     reviewDialog,
   };
@@ -118,7 +119,7 @@ export function ManagedExecutorHandoff(props: Props) {
   if (!handoff.eligible || !handoff.destinations.length) return null;
   return <>
     <button type="button" className="ghost" data-managed-handoff="true"
-      disabled={blocked || !handoff.available} onClick={handoff.openReview}>
+      disabled={blocked || !handoff.available} onClick={() => handoff.openReview()}>
       {handoff.buttonLabel}
     </button>
     {handoff.unavailableReason && <span className="original-control-reason">
@@ -337,48 +338,13 @@ function ManagedPermissionCard({ source, token, blocked, running, onPending, onR
   </div>;
 }
 
-function HandoffConflict({ source, token }: Pick<Props, 'source' | 'token'>) {
-  const owner = useContext(ManagedHandoffOwner);
-  const [available, setAvailable] = useState(false);
-  const [message, setMessage] = useState('');
-  const request = useRef<AbortController>();
-  useLayoutEffect(() => {
-    setAvailable(false);
-    setMessage('');
-    if (!owner) return;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
-    void canPrepareHandoffTree(source, token, signal).then(allowed => {
-      if (!signal.aborted) setAvailable(allowed);
-    }).catch(() => { /* Keep the original conflict. */ });
-    return () => {
-      controller.abort();
-      request.current?.abort();
-      request.current = undefined;
-    };
-  }, [owner, source, token]);
-
-  const prepare = async () => {
-    if (!owner || !available || request.current) return;
-    const controller = request.current = new AbortController();
-    setMessage(t('loopx.handoff.preparing'));
-    try {
-      await prepareHandoffTree(source, token, AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]));
-      if (!controller.signal.aborted) setMessage(t('loopx.switch.treeReady'));
-    } catch {
-      if (!controller.signal.aborted) setMessage(t('loopx.switch.treeUnconfirmed'));
-    }
-  };
-  if (!available) return <p role="alert">{t('loopx.switch.changed')}</p>;
-  if (message) return <p className="agent-handoff-note" role="status">{message}</p>;
-  return <>
-    <p role="alert">{t('loopx.switch.checkTree')}</p>
-    <button type="button" className="ghost" onClick={prepare}>{t('loopx.switch.prepareTree')}</button>
-  </>;
-}
-
-export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead, continuation }: Props & { destinations: HandoffDestination[]; close: () => void }) {
-  const [selection, setSelection] = useState<HandoffSelection>({ id: destinations.length === 1 ? destinations[0].id : '' });
+export function ManagedHandoffReview({ source, destinations, preferredDestinationId, token, blocked, close, onPending, onRead, continuation }: Props & {
+  destinations: HandoffDestination[]; preferredDestinationId?: string; close: () => void;
+}) {
+  const initialDestinationId = preferredDestinationId && destinations.some(option => option.id === preferredDestinationId && option.available)
+    ? preferredDestinationId
+    : destinations.length === 1 ? destinations[0].id : '';
+  const [selection, setSelection] = useState<HandoffSelection>({ id: initialDestinationId });
   const { choice, slot } = selection;
   const endpoint = destinations.find(option => option.id === selection.id);
   const permission = selection.permission;
@@ -432,7 +398,6 @@ export function ManagedHandoffReview({ source, destinations, token, blocked, clo
       <p className="agent-handoff-note">{t('loopx.switch.effects')}</p>
       {source.subscriptionSlot && <p className="agent-handoff-note">{t('loopx.switch.account')}</p>}
     </div>
-    {conflict ? <HandoffConflict source={source} token={token} />
-      : problem && <p role="alert">{problem}</p>}
+    {problem && <p role="alert">{problem}</p>}
   </Dialog>;
 }

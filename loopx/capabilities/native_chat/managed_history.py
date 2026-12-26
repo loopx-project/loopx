@@ -217,20 +217,14 @@ class ManagedHistory:
                 return key
         return None
 
-    def earlier_choices(
-        self, store: Any, session: str, revisions: Mapping[str, str], window: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Supplement retained waits only. This must never extend a recovery window."""
-        visible = {row["turn_id"] for row in window}
-        older = []
+    def earlier_choices(self, store: Any, session: str, revisions: Mapping[str, str]) -> Iterable[dict[str, Any]]:
+        """Stream the original selected Turn per current revision, independent of the Chat page."""
         for pair in revisions.items():
-            key = self.last_choice.get(pair)
-            if key and key not in visible:
+            if key := self.last_choice.get(pair):
                 prior = store.load_turn(session, key)
                 if not prior or prior.get("turn_id") != key:
                     raise ValueError("selected automatic Turn is unavailable")
-                older.append(prior)
-        return older
+                yield prior
 
 
 def managed_history(

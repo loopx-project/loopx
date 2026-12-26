@@ -93,6 +93,9 @@
       "dict_any_count": 0,
       "lines": 280
     },
+    "loopx/control_plane/goals/acceptance_tree.ts": {
+      "lines": 3327
+    },
     "loopx/control_plane/goals/goal_frontier/__init__.py": {
       "any_count": 0,
       "dict_any_count": 0,
@@ -118,6 +121,9 @@
       "any_count": 0,
       "dict_any_count": 0
     },
+    "loopx/control_plane/oar/session_hub.ts": {
+      "lines": 2191
+    },
     "loopx/control_plane/quota/heartbeat_recommendation.py": {
       "any_count": 0,
       "dict_any_count": 0,
@@ -127,6 +133,15 @@
       "any_count": 0,
       "dict_any_count": 0,
       "lines": 697
+    },
+    "loopx/control_plane/quota/progressive_context.ts": {
+      "lines": 2292
+    },
+    "loopx/control_plane/quota/settlement_readback.ts": {
+      "lines": 2250
+    },
+    "loopx/control_plane/quota/turn_envelope.ts": {
+      "lines": 2641
     },
     "loopx/control_plane/todos/contract.py": {
       "any_count": 0,

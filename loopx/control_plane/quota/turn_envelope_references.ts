@@ -9,6 +9,7 @@ import { assertSupportedQuotaPacket, SETTLEMENT_PLAN_SCHEMA_VERSION } from "../e
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, requireJsonObject, requireStringLiteral, type JsonObject } from "../runtime_decode.ts";
 import { assertInteractionRequiredReads, decodeInteractionContract, selectedWorkTodoId } from "../work_items/interaction_contract.ts";
+import { onlyPeriodic } from "../work_items/replan_semantics.ts";
 import { REPLAN_SETTLEMENT_CONTRACT_SCHEMA } from "../work_items/replan_settlement.ts";
 import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../work_items/stride_policy.ts";
 import {
@@ -420,8 +421,7 @@ function replanReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<str
   if (!Array.isArray(triggers) || !triggers.length ||
       object(object(payload.interaction_contract).cli_channel).selection_required === true ||
       !Object.keys(identity).length) return null;
-  const periodicTodoReview = selectedTodoId !== null && identity.todo_id === selectedTodoId &&
-    triggers.length === 1 && object(triggers[0]).kind === "periodic_review_due";
+  const periodicTodoReview = selectedTodoId !== null && identity.todo_id === selectedTodoId && onlyPeriodic(obligation);
   const agentId = payload.agent_id ?? object(payload.agent_identity).agent_id;
   const replanId = object(payload.replan_action_packet).obligation_id;
   const agentGapReview = outcomes.size > SCOPED_OUTCOME_THRESHOLD &&

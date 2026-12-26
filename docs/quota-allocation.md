@@ -157,9 +157,11 @@ for the agent. Another runnable Todo cannot substitute for it. Other triggers
 keep their existing gates.
 Validate and settle the work once. Retry the original effect on interruption.
 A recommendation, planning-only receipt or outstanding settlement grants no delivery authority.
-Chat uses separate validators for read-only governance and Todo delivery.
-It requests a replan before binding the Todo and can resume the selected
-work in the same Chat turn once governance clears.
+Managed Chat can answer a periodic review and validate a selected Todo in
+one invocation when the task has a declared validator. Launch rechecks the
+same open Todo, obligation and explicit delivery grant. A missing grant
+cannot authorize work. Without a selected, independently verifiable task,
+Chat retains the read-only governance path.
 
 The receipt's `autonomous_replan_ack.semantic_delta.periodic_review` records the
 observed choice. An older full stride without a choice remains valid with

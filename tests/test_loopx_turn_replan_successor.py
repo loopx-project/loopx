@@ -156,6 +156,8 @@ def test_retry_guidance_tracks_admitted_successor_requirement(required_by: str |
     assert "path_delta.outcome=replan" in guidance
     assert ("create_successor" in guidance) is (required_by is not None)
     assert ("settle_no_followup" in guidance) is (required_by is not None)
+    if required_by == "lifecycle":
+        assert "every trigger already settled by its original completion key" in guidance
     if required_by is None:
         assert 'replan_successor_json=""' in guidance
     assert guidance in _render_prompt({
@@ -187,6 +189,7 @@ def test_replan_successor_schema_prompts_and_host_result_contract() -> None:
     codex_prompt = _render_prompt(request, checked=None)
     assert "replan_successor_json" in codex_prompt
     assert "settle_no_followup" in codex_prompt
+    assert "every trigger already settled by its original completion key" in codex_prompt
     assert "path_delta_mode=unchanged" in codex_prompt
 
     dsh_prompt = render_prompt({
@@ -284,6 +287,11 @@ def test_replan_successor_schema_prompts_and_host_result_contract() -> None:
     assert not validate_loopx_turn_host_result(plan, material(plan, "replan", close))["ok"]
     closed = validate_loopx_turn_host_result(plan, material(plan, "stop", close))
     assert closed["ok"], closed["errors"]
+
+    # A fresh path cannot replace an unrelated successor-only requirement.
+    required = _replan_plan(resolution_mode="receipt_bound_replan_settlement")
+    rejected = validate_loopx_turn_host_result(required, material(required, "replan", ""))
+    assert not rejected["ok"] and "replan_successor_json" in " ".join(rejected["errors"])
 
     # Ending one route can still leave Goal work, with or without a new Todo.
     alternatives = ["fresh_vision_path_outcome", "new_runnable_successor"]
@@ -2878,3 +2886,85 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     assert restored is not None and restored.session_id == "native-assigned-session"
     assert restored.confirm_resume is not None
     restored.confirm_resume()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("settled", [3, 2, 0])
+def test_receipted_lifecycle_replan_without_duplicate_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, settled: int,
+) -> None:
+    ids = ["todo_fixture0001", "todo_fixture0002", "todo_fixture0003"]
+    extra = tuple(line for key in ids[1:] for line in (
+        f"- [ ] Verify {key}.",
+        f"  <!-- loopx:todo todo_id={key} status=open task_class=advancement_task "
+        "action_kind=fixture claimed_by=codex-fixture priority=P0 -->",
+    ))
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, extra_agent_todo_lines=extra)
+    workspace = project / "isolated-host-workspace"
+    workspace.mkdir()
+    cli = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    actor = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture"]
+    keys = {}
+    for todo in ids:
+        rc, done = _cli_json([*cli, "todo", "complete", *actor, "--todo-id", todo,
+                              "--evidence", "Initial verification.", "--execute"])
+        assert rc == 0, done
+        keys[todo] = done["completion_identity_key"]
+    reviews = []
+
+    def review(req, _prompt, _schema):
+        packet = req["work_contract"]["replan_action_packet"]
+        reviews.append(packet["obligation_id"])
+        for todo in ids[:settled]:
+            rc, closed = _cli_json([
+                *cli, "todo", "complete", *actor, "--todo-id", todo,
+                "--completion-identity-key", keys[todo], "--no-follow-up", "--execute",
+            ])
+            assert rc == 0, closed
+        vision = {
+            "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+            "vision_patch": {"acceptance_summary": "The completed slice needs no follow-up. Review remaining goals."},
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0", "outcome": "replan",
+                "prior_assumption": "The original slice may need more work.",
+                "observed_reality": "The original slice is verified.",
+                "stopped": ["Repeating the verified work."], "evidence_refs": ["fixture:verification"],
+            },
+            "stride_decision": packet["stride_control"]["minimal_example"],
+        }
+        return {
+            **_base_material_result({"transaction": req}),
+            "recommended_action": "Reassess remaining scope.",
+            "summary": "Reviewed completed work.", "next_action": "Reassess remaining scope.",
+            "path_delta_mode": "material_replan", "vision_unchanged_reason": "",
+            "agent_vision_json": json.dumps(vision), "replan_successor_json": "",
+            "work_evidence": ["fixture:verification"], "validation_evidence": ["fixture:readback"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, review)
+    run = [*cli, "turn", "run-once", "--host", "codex-cli", *actor, "--project", str(workspace),
+           "--no-global-sync", "--execute"]
+    rc, out = _cli_json([*run, "--turn-instance-id", "review-lifecycle"])
+    assert len(reviews) == 1
+    if settled < len(ids):
+        assert rc != 0 and out["quota_slot_spend_count"] == 0
+        assert out["validation_stage"] == "task_postcondition"
+        assert "semantic replan preview rejected" in out["reason"]
+    else:
+        assert rc == 0 and out["status"] == "committed", out
+        assert out["quota_slot_spend_count"] == 1
+        rc, replay = _cli_json([*run, "--resume-turn-key", out["resume_turn_key"]])
+        assert rc == 0 and replay["replayed"] and len(reviews) == 1
+    _, listing = _list_fixture_todos(registry, runtime)
+    assert {item["todo_id"] for item in listing["todos"]} == set(ids)
+    assert {item["todo_id"] for item in listing["todos"] if item.get("no_followup")} == set(ids[:settled])
+    index = runtime / "goals/loopx-turn-fixture/runs/index.jsonl"
+    entries = [json.loads(line) for line in index.read_text().splitlines()] if index.exists() else []
+    if settled == len(ids):
+        writeback, debit = entries
+        assert debit["classification"] == "quota_slot_spent"
+        assert writeback["replan_obligation_id"] == debit["replan_obligation_id"] == reviews[0]
+        delta = writeback["autonomous_replan_ack"]["semantic_delta"]
+        assert delta["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
+    else:
+        assert not entries

@@ -281,3 +281,67 @@ test('a hidden sender cancels its upload and a late receipt cannot replace the r
   assert.deepEqual(turns[2]?.uploads, ['c'.repeat(32)]);
   assert.notEqual(turns[2]?.client_turn_id, turns[0]?.client_turn_id);
 });
+
+test('Steward image attachments accept up to 20 images / 40 MB and reject 21 images or >40 MB', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useStewardAttachments } = await import('../src/components/StewardAttachments');
+  const fourPointFiveMiBBase64 = 'A'.repeat(Math.ceil((4.5 * 1024 * 1024) / 3) * 4);
+  let largePayload = false;
+  const stubs = {
+    Image: class {
+      naturalWidth = 1;
+      naturalHeight = 1;
+      onload?: () => void;
+      set src(_url: string) { this.onload?.(); }
+    },
+    FileReader: class {
+      result = '';
+      onload?: () => void;
+      async readAsDataURL(file: File) {
+        const b64 = largePayload
+          ? fourPointFiveMiBBase64
+          : Buffer.from(await file.arrayBuffer()).toString('base64');
+        this.result = `data:${file.type};base64,${b64}`;
+        this.onload?.();
+      }
+    },
+  };
+  for (const [key, value] of Object.entries(stubs)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    ctx.after(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key));
+  }
+
+  let latest!: ReturnType<typeof useStewardAttachments>;
+  function Harness() {
+    latest = useStewardAttachments('tok');
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(Harness)); });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const smallFiles = (count: number) => Array.from({ length: count }, (_, i) =>
+    new File([new Uint8Array([1, 2, 3])], `steward-${i + 1}.png`, { type: 'image/png' }));
+
+  await act(async () => { await latest.addImages(smallFiles(20)); });
+  assert.equal(latest.images.length, 20);
+  assert.equal(latest.error, null);
+
+  await act(async () => { await latest.addImages(smallFiles(1)); });
+  assert.equal(latest.images.length, 20);
+  assert.match(latest.error ?? '', /20/);
+
+  await act(async () => { latest.remove({ images: [...latest.images], uploads: [] }); });
+  assert.equal(latest.images.length, 0);
+
+  largePayload = true;
+  await act(async () => { await latest.addImages(smallFiles(8)); });
+  assert.equal(latest.images.length, 8);
+  assert.equal(latest.error, null);
+
+  await act(async () => { await latest.addImages(smallFiles(1)); });
+  assert.equal(latest.images.length, 8);
+  assert.match(latest.error ?? '', /40 MB/);
+});

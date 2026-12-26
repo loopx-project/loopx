@@ -626,24 +626,28 @@ Paired diffs do not certify translation accuracy.
     shipped as an integrated path.
 - [SQLite-Backed Multi-Agent Collaboration Inbox and Outbox v0](sqlite-collaboration-mailbox-v0.md)
   ([中文版](sqlite-collaboration-mailbox-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; candidate Core peer mailbox SQLite
-    storage, offline bidirectional conversion, and bounded recovery/latency
-    measurements are under review in open PR
-    [#9880](https://github.com/loopx-project/loopx/pull/9880) (not yet merged
-    to `main`).
+  - **Delivery on `main`:** Core peer mailbox SQLite storage (`#9880`, default
+    for new Core peer messages in `peer-mailbox-v1/messages.sqlite3` with
+    rollback journaling and FULL synchronization) and atomic local peer return
+    routes (`#9911`) merged, along with follow-up recovery and routing fixes
+    (`#9991`, `#10426`, `#10432`, `#10466`).
   - **Current boundary:** Single-host Core peer requests and result returns
-    with rollback journaling and FULL synchronization remain proposed; live
-    admission fencing, production-scale migration, WAL concurrency
-    qualification, and default promotion remain open.
+    default to SQLite with legacy File replay preserved; production-scale
+    historical migration, optional WAL concurrency qualification, repeatable
+    per-Goal admission throttling, and multi-runtime scaling remain
+    deferred/open.
 - [Provider-Neutral Worker Session Retrieval v0](worker-session-retrieval-v0.md)
   ([中文版](worker-session-retrieval-v0.zh-CN.md))
-  - **Delivery on `main`:** Opt-in Workbench manual slice implemented (`#10814`).
+  - **Delivery on `main`:** Opt-in Workbench manual slice (`#10814`),
+    decoupled `promptMode` (`off | gated | passive`) and `--todo-id` /
+    `--event-kind` selectors (`#11513`), and CLI hardening (`f1d3985a4b`)
+    implemented; `promptMode` defaults to `off`.
   - **Current boundary:** TypeScript `workbench-session-store` and preview-first
     `loopx-context session` (`locate` / `timeline` / `search` / `read-slice`)
     ship default-off across `workers`, `handover`, and same-Goal `peers` with
-    zero new Python Core modules; prompt-trigger gating (`off | gated | passive`)
-    and out-of-process cross-host adapters remain deferred behind paired benchmark
-    qualification.
+    zero new Python Core modules; promoting `promptMode` beyond `off` and
+    adding out-of-process cross-host adapters remain gated on two-model-family
+    Stage 1B paired qualification.
 
 ## Operator Experience And Observability
 
@@ -723,14 +727,16 @@ Paired diffs do not certify translation accuracy.
     scoped trial for net human attention savings.
 - [Bounded Session Retrieval Mechanism Study and Evaluation Plan v0](session-retrieval-benchmark-study-v0.md)
   ([中文版](session-retrieval-benchmark-study-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only.
-  - **Current boundary:** Preregisters a self-contained Stage 1 paired study of
-    shipped Workbench bounded retrieval (`#10814`, `A1`) against control-state
-    only (`A0`), a minimal-evidence discovery/utilization diagnostic (`D_oracle`),
-    and cache-stratified full-history ceilings (`A3`) over trajectory-derived
-    frozen decision points after decoupling prompt-trigger mode from backend
-    enablement; external Obelisk CLI arms and `EdgeBench` runs are optional /
-    post-`v0` gates.
+  - **Delivery on `main`:** Partial: M0 shipped via Workbench `promptMode`
+    decoupling (`#11513`) and M4 Tier-0 harness (`#11515`); long-history tasks
+    routed to standalone [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench)
+    (`6a1a018d14`, `1ee79a88dd`).
+  - **Current boundary:** M0 offline verification and `LoopX-SessionBench`
+    co-authoring are live; Stage 1B two-model-family paired live qualification
+    over Workbench Unix sockets remains open (with `repeated_dead_end_rate`
+    locked as the primary efficiency endpoint and `<= 5%` zero-recall sentinel
+    overhead as guardrail). External Obelisk CLI arms and `EdgeBench` remain
+    optional / post-`v0` gates.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.

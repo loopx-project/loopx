@@ -1724,6 +1724,7 @@ export class ThreadManager {
     const history = await adapter.readSubagentHistory(conversationId, thread.cwd, {
       threadId: id,
       running: subagent.status === 'running',
+      ...(thread.agentSessionId ? { parentSessionId: thread.agentSessionId } : {}),
     });
     return {
       threadId: id,
@@ -3896,7 +3897,8 @@ export class ThreadManager {
     const fromUser = Boolean(input.fromUser && !delivery && this.coordination?.isMember(threadId));
     // A resent prompt (a retry, a handover) carries its blocks already: they are not attached twice.
     const gate: InjectionGate = (kind, block) => !rawText.includes(`<loopx-context kind="${kind}">`) && !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
-    const coordinated = slashCommand ? rawText : rawText ? (this.coordination?.instructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) ?? rawText) : '';
+    const prepared = !slashCommand && rawText ? this.coordination?.prepareInstructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) : undefined;
+    const coordinated = prepared?.text ?? rawText;
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
     const interruptedContext = !bare && !slashCommand && Boolean(rawText) && !input.voiceSummary && !input.handover
@@ -3978,7 +3980,7 @@ export class ThreadManager {
     if (askProgress) this.reportTurns.add(turnId);
     const restoreSeat = input.handoverFrom ? this.coordination?.handoverCheckpoint(input.handoverFrom) : undefined;
     try {
-      this.store.transaction(() => {
+      const publishDirectNotice = this.store.transaction(() => {
         if (input[routerSignalKeys]?.length) {
           this.lark.checkRouterAdmission(threadId, input[routerSignalKeys]);
           this.store.routerSignals.record(input[routerSignalKeys], threadId, turnId, 'started', thread.cwd);
@@ -4006,7 +4008,7 @@ export class ThreadManager {
           this.store.updateThread(threadId, { title });
           this.store.setTitleBy(threadId, 'default');
         }
-        this.emitThreadEvent(threadId, turnId, 'turn.started', {
+        const started = this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
           ...(input.channel ? { channel: input.channel } : {}),
           ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}),
@@ -4030,7 +4032,9 @@ export class ThreadManager {
           ...(input.review === true ? { review: true } : {}),
           ...(input.proactive === true ? { proactive: true } : {}),
         });
+        if (prepared?.direct) return this.coordination?.recordDirectNotice(started, prepared.direct);
       });
+      publishDirectNotice?.();
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
     void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
@@ -4241,6 +4245,33 @@ export class ThreadManager {
     this.setQueue(threadId, queue.filter((q) => q.id !== queuedId));
     this.startNextQueued(threadId);
     return { text: taken.displayText ?? taken.text, images: taken.images, ...(videos.length ? { videos } : {}), ...(taken.mentions ? { mentions: taken.mentions } : {}) };
+  }
+
+  /** Changes the order of waiting messages in this thread without starting or interrupting turns. */
+  reorderQueued(threadId: string, ids: unknown): void {
+    this.getThread(threadId);
+    if (!Array.isArray(ids) || ids.length === 0) throw new HttpError(400, 'ids must be a non-empty array');
+    const seen = new Set<string>();
+    const requested: string[] = [];
+    for (const raw of ids) {
+      if (typeof raw !== 'string' || !raw.trim() || raw !== raw.trim() || seen.has(raw)) {
+        throw new HttpError(400, 'ids must contain unique non-empty strings');
+      }
+      seen.add(raw);
+      requested.push(raw);
+    }
+    const queue = this.queues.get(threadId) ?? [];
+    const byId = new Map(queue.map((q) => [q.id, q]));
+    for (const id of requested) {
+      if (!byId.has(id)) throw new HttpError(409, 'waiting message is no longer queued');
+    }
+    const next = [
+      ...requested.map((id) => byId.get(id)!),
+      ...queue.filter((q) => !seen.has(q.id)),
+    ];
+    const durableIds = next.filter((q) => q.durable).map((q) => q.id);
+    if (durableIds.length > 1) this.store.reorderQueuedUserText(threadId, durableIds);
+    this.setQueue(threadId, next);
   }
 
   private nonInterruptingQueue(thread: ThreadRecord, q: QueuedTurn): boolean {
@@ -5345,7 +5376,7 @@ export class ThreadManager {
     };
   }
 
-  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): void {
+  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): StoredEvent {
     if (turnId && (type === 'turn.done' || type === 'turn.error')) this.approvalTurns.delete(turnId);
     if (type === 'turn.done' && turnId && this.quietTurns.has(turnId) && data.stopReason !== 'cancelled') data = { ...data, quiet: true };
     if (type === 'turn.started') {
@@ -5363,6 +5394,7 @@ export class ThreadManager {
     // Turn timing is computed once, when the turn ends; a deferred task keeps it off the turn's tail.
     if (turnId && (type === 'turn.done' || type === 'turn.error') && !data.imported && !data.fromTerminal) this.recordTurnStats(threadId, turnId);
     for (const l of this.listeners) l(stored);
+    return stored;
   }
 
   /** Store a finished turn's timing in the background; a failed run is recomputed on the next read. */

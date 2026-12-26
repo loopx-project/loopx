@@ -63,6 +63,7 @@ class _FakeOarClient:
         self.stream_events = list(stream_events or [])
         self.opens: list[dict[str, object]] = []
         self.prompts: list[dict[str, object]] = []
+        self.stream_limits: list[tuple[float | None, float | None]] = []
         self.steers: list[dict[str, object]] = []
         self.closed: list[str] = []
         self.live_sessions: set[str] = set()
@@ -95,7 +96,8 @@ class _FakeOarClient:
         params: Any,
         *,
         on_event: Any,
-        timeout: float | None = None,
+        timeout: float | None,
+        idle_timeout: float | None = None,
         launch_guard: Any = None,
     ) -> dict[str, object]:
         if launch_guard is not None:
@@ -103,6 +105,7 @@ class _FakeOarClient:
                 resolved = params() if callable(params) else dict(params)
         else:
             resolved = params() if callable(params) else dict(params)
+        self.stream_limits.append((timeout, idle_timeout))
         self.prompts.append(dict(resolved))
         session_key = str(resolved.get("sessionKey") or resolved.get("session_key") or "")
         native_id = self._native_ids.get(session_key, "native-agy-1")
@@ -669,9 +672,17 @@ def test_pi_and_opencode_stay_fail_closed_for_ordinary_chat_but_admit_managed_un
     assert fake_client.prompts[-1]["input"] == "Run task."
 
 
+@pytest.mark.parametrize(("override", "configured", "expected"), [
+    (None, None, None), ("invalid", None, None), ("nan", None, None), ("inf", None, None),
+    ("0", None, None), ("180", None, 180.0), ("180", 90.0, 90.0),
+])
 def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricted_disclosure(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override, configured, expected,
 ) -> None:
+    if override is None:
+        monkeypatch.delenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", override)
     client = _FakeOarClient(responses=['{"result_kind": "wait", "summary": "Observed."}'])
     adapter = OarChatAdapter.start(
         runtime_id="antigravity",
@@ -680,7 +691,7 @@ def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricte
         model="gemini-4-carbon",
         reasoning_effort="high",
         permission_mode="unrestricted_explicit",
-        oar_client=client,
+        oar_client=client, idle_timeout_sec=configured,
     )
     valid_policy = {
         "type": "unrestricted_explicit",
@@ -739,6 +750,7 @@ def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricte
             lambda kind, payload: events.append((kind, payload)),
             valid_policy,
         )
+        assert client.stream_limits == [(None, expected)]
         assert guard_events == ["enter", "exit"]
         assert len(client.prompts) == 1
         assert client.prompts[0]["input"] == "RAW_NATIVE_PROMPT"
@@ -989,14 +1001,14 @@ def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_pa
     adapter.close_session()
 
 
-@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("declared,echo", [(True, False), (False, False), pytest.param(True, True, id="echo")])
 @pytest.mark.parametrize("provider,endpoint,runtime_id", [
     ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
     ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
 ])
 def test_managed_session_turn_executes_and_commits_on_oar(
     steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
-    declared: bool,
+    declared: bool, echo: bool,
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
@@ -1148,6 +1160,11 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     assert created
     assert finish(runtime, observed)["response"]["native_loopx"]["effects"]["host_invoked"]
 
+    if echo:
+        # A background tool finishes after the first answer. The host
+        # repeats the entire answer within the same root text stream.
+        answer = json.dumps(candidate)
+        fake_client.stream_events = [{"kind": "text_delta", "text": part} for part in (answer[:12], answer[12:])]
     accepted, created = service.submit(
         session["session_id"],
         agent_id=actor["agent_id"],
@@ -1156,7 +1173,9 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     )
     assert created
     completed = finish(runtime, accepted)
+    fake_client.stream_events = []
     result = completed["response"]["native_loopx"]
+    assert result["quota_slot_spend_count"] == 1
     assert result["status"] == "committed", json.dumps(result)
     assert result["effects"]["host_invoked"] is True
     assert result["effects"]["quota_spent"] is True
@@ -1167,6 +1186,9 @@ def test_managed_session_turn_executes_and_commits_on_oar(
 
     cold, warm = [str(row["input"]) for row in fake_client.prompts[-2:]]
     assert "Turn request:" in cold and '"context_read":' in cold
+    assert "omit path_delta_mode and agent_vision_json" in cold
+    assert "omit progress_observation_json" in cold
+    assert "one JSON object with result_kind" in warm and "--select /instructions" in warm
     assert '"continuity_basis":"captured_file"' in warm
     assert len(warm.encode()) < len(cold.encode())
 

@@ -753,7 +753,6 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == selected
             if mode == "selection-gap" and step == 1:
                 from loopx.capabilities.native_chat.managed_goal_continuation import continuation_status
-                from loopx.chat import event_cache
 
                 # Preserve the original phase in new histories. Reproduce the
                 # old startup cleanup only after a later slot actually settled.
@@ -761,9 +760,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 store.compact_completed_events(older_than_hours=0)
                 history = store.events_after(sid, first["turn_id"], None)
                 assert [e["sequence"] for e in history] == [1, 2, 3, 4, 5]
-                with monkeypatch.context() as legacy:
-                    legacy.setattr(event_cache, "_preserve_native_preparation", lambda _: False)
-                    assert store.compact_completed_events(older_than_hours=0) == 1
+                legacy = store._tx("event.compact_completed", {
+                    "older_than_hours": 0, "preserve_native_preparation": False,
+                })
+                assert legacy["compacted"] == 1
                 history = store.events_after(sid, first["turn_id"], None)
                 assert [(e["kind"], e["sequence"]) for e in history] == [
                     ("turn.queued", 1), ("manager.context", 3), ("native_loopx.result", 4), ("turn.completed", 5),
@@ -1036,7 +1036,8 @@ def test_a_refused_model_is_named_in_the_managed_reply_and_stops_the_chain(
 def _check_agent_advance(controller, stopped, direct, task, monkeypatch):
     """Keep a real committed receipt. Vary only the observed handoff and request evidence."""
     from loopx.capabilities.native_chat.managed_history import managed_history
-    from loopx.capabilities.native_chat.managed_retry import _progress_after_wait
+    from loopx.capabilities.native_chat.managed_retry import _progress_after_wait, _retry_across_executors
+    from loopx.chat.session_open import rotated_thread_history_changes
 
     store = controller.store
     sid = direct["session_id"]
@@ -1053,6 +1054,20 @@ def _check_agent_advance(controller, stopped, direct, task, monkeypatch):
             return _progress_after_wait(store, actor, task, wait, None, controller=controller, index=index)
 
     assert qualifies([cutover]) == direct["response"]["native_loopx"]
+    # A context rotation changes the thread, not the executor that received the task.
+    row = {**session, "upstream_context_history": [cutover], "upstream_thread_id": "old-thread"}
+    for target in ("middle-thread", session["upstream_thread_id"]):
+        row.update(rotated_thread_history_changes(row, target))
+        assert qualifies(row["upstream_context_history"]) == direct["response"]["native_loopx"]
+    history = row["upstream_context_history"]
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "load_session", lambda _: row)
+        assert not _retry_across_executors(store, actor, wait["loopx_request"], None)
+    assert not qualifies(history[1:])
+    assert not qualifies([{**cutover, "handoff_at": stopped["completed_at"]}, *history[1:]])
+    for change in ({"agent_id": "unknown"}, {"handoff_at": None}, {"manager_context_version": True},
+                   {"thread_id": ""}, {"thread_id": session["upstream_thread_id"]}, {"thread_id": "old-thread"}):
+        assert not qualifies([*history[:-1], {**history[-1], **change}])
     assert not qualifies([])
     assert not qualifies([{**cutover, "agent_id": "codex"}])
     assert not qualifies([{**cutover, "handoff_at": stopped["completed_at"]}])
@@ -1116,7 +1131,7 @@ def _check_choice_retry(controller, first, dispatches, monkeypatch, mode):
     assert rejected["error_code"] == "action_selection_required" and rejected["agent_selection"]["todo_id"] is None
     assert rejected["effects"]["state_written"] and not rejected["effects"]["quota_spent"]
     with monkeypatch.context() as patch:
-        patch.setattr(retry, "_selection_journal", lambda *_: "unknown")
+        patch.setattr(retry, "_attempt_journal", lambda *_: "unknown")
         assert resolve() is None
     recovered = operation + ".precommit-retry.admission-retry"
     assert resolve() == recovered == resolve()

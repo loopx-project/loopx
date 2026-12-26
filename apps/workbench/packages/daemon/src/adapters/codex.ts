@@ -27,6 +27,7 @@ import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mc
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
 import {
   CodexLiveSubagentStore,
+  findCodexSubagentFromDisk,
   mergeObservedCodexSubagents,
   observeCodexSubagentsFromDisk,
   projectCodexCollabEnd,
@@ -49,6 +50,7 @@ import type {
   SkillDir,
   SlashCommand,
   StartOptions,
+  SubagentHistory,
   SystemPrompt,
   TurnHooks,
   TurnInput,
@@ -1290,9 +1292,36 @@ export class CodexAppServerAdapter implements AgentAdapter {
     return { rows: mergeObservedCodexSubagents(diskRows ?? [], liveRows), complete: diskRows !== null };
   }
 
-  async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {
-    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
-    return readCodexSubagentHistory(configDir, conversationId, opts);
+  async findSubagent(agentSessionId: string, cwd: string, conversationId: string) {
+    const { configDir } = await this.sessionLocation(agentSessionId, cwd);
+    const [diskRow, liveRows] = await Promise.all([
+      findCodexSubagentFromDisk(configDir, agentSessionId, conversationId),
+      this.liveSubagents.snapshot(agentSessionId),
+    ]);
+    const liveRow = liveRows.find(row => row.conversationId === conversationId) ?? null;
+    if (diskRow && liveRow) return mergeObservedCodexSubagents([diskRow], [liveRow])[0] ?? diskRow;
+    return liveRow ?? diskRow;
+  }
+
+  async readSubagentHistory(
+    conversationId: string,
+    cwd: string,
+    opts?: { threadId?: string; maxEvents?: number; running?: boolean; parentSessionId?: string },
+  ) {
+    if (opts?.parentSessionId) {
+      const { configDir, sessionPath } = await this.sessionLocation(opts.parentSessionId, cwd);
+      if (sessionPath) {
+        return readCodexSubagentHistory(configDir, conversationId, opts);
+      }
+    }
+    const homes = await codexCandidateHomes(this.env, cwd);
+    let last: SubagentHistory = { events: [], truncated: false, unavailable: 'transcript_not_found' };
+    for (const configDir of homes) {
+      const result = await readCodexSubagentHistory(configDir, conversationId, opts);
+      if (result.unavailable !== 'transcript_not_found') return result;
+      last = result;
+    }
+    return last;
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */

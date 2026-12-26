@@ -691,9 +691,14 @@ export function repeatableTurnStart(
     const row = jsonObject(raw);
     if (row?.local_private_state_mutated === false) return true;
     const readback = jsonObject(row?.readback);
-    return row?.schema_version === TURN_START_HOOK_RESULT_SCHEMA_VERSION && row.phase === "turn_start"
-      && row.status === "observed" && row.error_code == null && row.has_error !== true
-      && readback?.ok === true && readback.state_written === true && readback.todo_write_performed === false;
+    if (row?.schema_version !== TURN_START_HOOK_RESULT_SCHEMA_VERSION || row.phase !== "turn_start"
+        || readback?.ok !== true || readback.state_written !== true || readback.todo_write_performed !== false)
+      return false;
+    // Incomplete evidence can still have a complete write receipt. Re-run
+    // the observation on fresh admission without treating it as task progress.
+    if (row.status === "partial")
+      return readback.degraded === true && row.agent_read_required === false && row.has_error === true;
+    return row.status === "observed" && row.error_code == null && row.has_error !== true;
   });
 }
 

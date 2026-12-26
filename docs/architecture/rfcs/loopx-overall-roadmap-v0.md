@@ -381,6 +381,45 @@ To make long-horizon Managed LoopX runs self-healing without shadow-scheduler sp
   2. **Owner-Wake & Superseder Parity:** Explicit manual Retry (`owner_wake`) and newer owner input or committed replan turns supersede stale non-quota `wait` and `user_action_required` stops instead of failing with `409: no eligible work`, while preserving active subscription `quota_exhausted` cooldowns, failed/repair holds, and uncertain-effect guards.
 - **Phase 5B — Next-Step Subtraction & Thin Workbench Alignment (planned):** Retire `writeback: false` `user_action_required` shadow stops by projecting scoped blockers onto canonical Todo `resume_when` / `blocked_by` at settlement time; migrate remaining `managed_goal_continuation` / `managed_retry` transcript archaeology into `loopx/managed_runtime/` over `ManagedAttemptLedger` with net LOC reduction; keep `apps/workbench` a thin observation, steering, and approval host over Core/Daemon (no parallel Steward wake relays or shadow task authorities); and lock every recovered anti-stall invariant plus negative safety boundary in out-of-tree `VerifyTree` suites.
 
+##### Decision ownership and recovery for Managed, Turn and Quota
+
+**The same facts should yield one decision.** Core owns the rules below. An external host drives Attached and LoopX drives Managed. Both use the same work eligibility and settlement rules. Managed also handles executor handoff. This Phase 5B plan extends the [controller and executor contract](controller-executor-unified-contract-v0.md) and [Turn protocol](../../reference/protocols/loopx-turn-v0.md). Implementation is partial.
+
+| Question | Sole decision source | Caller responsibility |
+| --- | --- | --- |
+| Who may work and on what? | Core Goal, Todo, approval and lease records supply facts. Quota `should-run` produces the current grant | Both entries consume it. Recheck pause, ownership, budget and capabilities before fresh work. A wake only requests evaluation |
+| How far did the last Turn get? | The original Core Turn journal and `turn_journal_effect_readback.ts` determine effects and the next legal phase | `managed_progress.ts` verifies session and executor binding. Python locks, reads originals and performs the permitted step |
+| Was progress recorded or a slot charged? | Quota `settlement_readback.ts` checks the original settlement identity. `spend_commit.ts` commits an idempotent debit | Match Goal, Agent, Todo or replan obligation, Turn instance and effect ID. Chat completion, timeout or a missing reply proves neither payment nor absence of payment |
+| May a retry or successor start? | Core `managed_attempt_ledger.ts` interprets attempt numbers. `loop_controller.ts` determines continuation windows from qualified history and current Quota | Managed locates records, binds sessions, wakes and delivers. Workbench, Steward and CLI show the reason, next check or required action. Display text carries no authority |
+
+**Reconcile the original Turn before considering new work.** Under the original lock, reread journal and settlement evidence on every recovery. Follow the current phase. On contradiction, preserve identity and identify missing evidence. Never replay operations with unknown effects from the beginning.
+
+| Verified facts | Next action | Negative case and acceptance |
+| --- | --- | --- |
+| Host never received the task or absence of task effects is proven | Recheck current eligibility and backoff for the original request, allowing one eligible start | Concurrent wakes, duplicate delivery and handoff leave one executor. Reject stale owners and wrong sessions |
+| Host ran but a writeback or debit receipt was lost | Look up the original identity and resume only the missing legal phase. Check pending external operations with their provider first | No second model call. A confirmed uncharged wait stays uncharged. A missing receipt cannot prove zero effects |
+| Writeback and debit are confirmed, journal at `scheduler_apply` | Finish only scheduler acknowledgement. Cover both contention at writeback followed by progress and contention first observed at acknowledgement | Require compatible original and current observations. Reject mismatched identity, missing debit and phase regression. Repeated recovery leaves one execution, one debit and one acknowledgement |
+| Settled result missing in the UI or task waiting for input | Rebuild display and return settled results to the original destination. Scope waits to the Todo, recheck on new evidence and allow independent work | Manual retry cannot waive unknown effects or quota cooldown. Respect pause, global user gates and budget |
+
+**Delivery order.** Unify scheduler acknowledgement for paid Turns first, then retries and backoff, then waits, history and display. Delete replaced branches in each step. Exercise restart, duplicate delivery and injected failures on isolated file and SQLite backends. Compare grants, original receipts, invocation and debit counts on equivalent Attached and Managed inputs. Report recovery rate, manual interventions, median and P95 time from eligibility to first action, sample sizes and unfinished cases. Revert the slice on duplicate work, double debit or lost stops. Preserve journals and settled effects.
+
+Targets below use `f649b02f2c8e` and physical lines from `git show <commit>:<path> | wc -l` under `loopx/capabilities/native_chat/`. Count each listed decision once, only when every caller uses the same Core implementation and the old decision is gone. File moves, renaming and deleting tests earn no credit.
+
+| Python module | Baseline | First cut (remove) | Final ceiling | Independent decisions leaving Python |
+| --- | ---: | ---: | ---: | --- |
+| `managed_retry.py` | 1740 | 520 | 560 | 4 covering pre-launch refusal, retry ordinal, cooldown expiry and stop supersession |
+| `managed_goal_continuation.py` | 1258 | 340 | 450 | 3 covering candidate exclusion, replan timing and continuation window |
+| `managed_progress.py` | 649 | 170 | 250 | 2 covering settlement completion and permitted recovery phase |
+| `managed_route.py` | 250 | 80 | 80 | 1 covering replan qualification for a persisted revision |
+| `managed_history.py` | 263 | 40 | 150 | 0. Simplify index reads and retain legacy session lookup |
+| `steward_monitor_turns.py` | 606 | 0 | 460 | 1 covering whether a new signal can rearm an exhausted follow-up |
+| `control_plane/turn_driver/loop_controller.py` (under `loopx/`) | 654 | 0 | 380 | 1 covering whether validated progress can cross a replan into the next bounded Turn |
+| Total | 5420 | 1150 | 2330 | 12 |
+
+**Cumulative targets.** First remove 1150 lines from the first five modules, allowing 250 net additions elsewhere for at least 900 fewer production lines. Ultimately remove 3090 lines from the seven modules (57%). Cap net growth across all other production paths in the series at 590 lines including bridges, for **at least 2500 fewer production lines**. Within this allowance keep the five TypeScript files named below at or below 3100 lines combined (2897 today).
+
+**Verify removal in both languages.** Under `loopx/control_plane/`, audit `collaboration/{managed_progress,managed_session_admission,managed_attempt_ledger}.ts` and `turn_driver/{turn_journal_effect_readback,loop_controller}.ts`. Trace scheduler interruptions, pre-host refusals, retry numbering, unbound selection rejection, cooldown and continuation through every caller. These are checks within the 12 decisions. Require one rule per question and zero parallel classifiers, including within TypeScript. Retain I/O, locks and evidence collection in adapters. Each PR names removed branches, surviving callers and the shared rule, and separates production and test deltas. Retire historical readers only after replay passes. Revise estimates openly if needed and preserve safety checks.
+
 ### App-first conversation delivery
 
 The installed App is the primary interaction and qualification surface; Lark

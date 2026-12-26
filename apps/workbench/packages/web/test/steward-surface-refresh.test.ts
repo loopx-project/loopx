@@ -8,11 +8,14 @@ import { useStewardSurface, type StewardSurfaceState } from '../src/loopx/stewar
 function deferredApi() {
   const api = new Api('fixture');
   const reads: { signal: AbortSignal; finish: (label: string) => void; fail: () => void }[] = [];
-  api.stewardSurface = input => new Promise((resolve, reject) => reads.push({
-    signal: input as AbortSignal,
-    finish: generatedAt => resolve({ generatedAt } as StewardSurfaceSnapshot),
-    fail: () => reject(new Error('offline')),
-  }));
+  api.stewardSurface = input => {
+    assert.ok(input && !(input instanceof AbortSignal) && input.signal && input.planDetails === 'summary');
+    const signal = input.signal;
+    return new Promise((resolve, reject) => reads.push({
+      signal, finish: generatedAt => resolve({ generatedAt } as StewardSurfaceSnapshot),
+      fail: () => reject(new Error('offline')),
+    }));
+  };
   return { api, reads };
 }
 

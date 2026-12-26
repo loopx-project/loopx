@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from benchmark.microbench import m4_session_retrieval as m4
 from benchmark.microbench.m4_contribute import locate_observations, make_challenge
+from benchmark.microbench.m4_live_replay import WORKBENCH_DAEMON_BIN, run_m4_live_pilot
 from benchmark.microbench.m4_session_retrieval import (
+    find_node24_binary,
     M4_MAX_HIT_CHARS,
     M4_MAX_READ_SLICE_CHARS,
     M4_MAX_SEARCH_TOTAL_CHARS,
@@ -26,14 +31,14 @@ from benchmark.microbench.m4_session_retrieval import (
     run_workbench_retrieval_batch,
 )
 from benchmark.microbench.metrics import assert_public_safe_payload
-from benchmark.microbench.run import main as microbench_cli_main
+from benchmark.microbench.run import main as microbench_cli_main, render_microbench_markdown
 
 
 def test_m4_panels_and_solver_view_anti_leakage() -> None:
     m4a = build_m4a_task_panel()
     m4b = build_m4b_task_panel()
-    assert len(m4a) == 4
-    assert len(m4b) == 4
+    assert len(m4a) == 12
+    assert len(m4b) == 12
     assert sum(1 for t in m4b if not t.has_relevant_clue) == 1
     assert {t.scope_kind for t in m4a} == {"workers", "handover", "peers"}
 
@@ -51,6 +56,25 @@ def test_m4_panels_and_solver_view_anti_leakage() -> None:
     failed_audit = audit_m4_solver_view_integrity((leaked,))
     assert failed_audit["passed"] is False
     assert any("leaked_oracle_module" in v for v in failed_audit["violations"])
+
+
+def test_m4_live_prompt_declares_fresh_per_session_probe_budget() -> None:
+    from benchmark.microbench.m4_live_replay import _adapt_task_for_live_workspace, build_m4_live_prompt
+
+    task, _, _ = _adapt_task_for_live_workspace(build_m4a_task_panel()[0], 0)
+    prompts = {
+        arm: build_m4_live_prompt(task, arm=arm)
+        for arm in ("A0", "A1_T_gated", "A1_T_passive", "D_oracle", "A3")
+    }
+    for prompt in prompts.values():
+        assert "per session" in prompt
+        assert "do NOT count against your" in prompt
+    header = prompts["A0"].split("Handoff summary:", 1)[0]
+    assert all(p.split("Handoff summary:", 1)[0] == header for p in prompts.values())
+    assert "[Full Prior Session History]" in prompts["A3"]
+    assert "were run in the prior session and do NOT count" in prompts["A3"]
+    # The A0 prompt must never mention probe history from a prior session being shown.
+    assert "[Full Prior Session History]" not in prompts["A0"]
 
 
 def test_m4_tier0_gate_executes_real_workbench_ts_engine() -> None:
@@ -242,6 +266,117 @@ def test_scenario_aliases_and_cli_runner(tmp_path: Path) -> None:
     parsed = json.loads(out_json.read_text(encoding="utf-8"))
     assert parsed["passed"] is True
     assert parsed["tier0"]["m4_tier0_gate"]["passed"] is True
-    assert "M4 Session Retrieval (Workbench TS Engine)" in out_md.read_text(
-        encoding="utf-8"
-    )
+    assert "M4 Session Retrieval (Workbench TS Engine)" in out_md.read_text(encoding="utf-8")
+
+
+def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
+    node_bin = find_node24_binary()
+    cli_bin = str(WORKBENCH_DAEMON_BIN / "loopx-context")
+
+    stop_after = None
+
+    def _scripted_executor(prompt: str, project_root: Path, extra_env: Mapping[str, str], timeout_s: float) -> dict[str, object]:
+        env = {**os.environ, **extra_env, "LOOPX_NODE_BIN": node_bin}
+        if "calc.py" in prompt:
+            (project_root / "pkg" / "calc.py").write_text(
+                "def clamp_score(val: int) -> int:\n    return min(100, max(0, val))\n",
+                encoding="utf-8",
+            )
+            return {"status": "ok", "prompt_tokens": 120, "cached_tokens": 80, "completion_tokens": 30, "total_tokens": 150, "tool_calls": 1, "wall_seconds": 0.1}
+
+        has_socket = "LOOPX_WORKBENCH_MAIN_SOCKET" in extra_env
+        used_retrieval = False
+        if has_socket and ("[Situation Hint" in prompt or "loopx-context" in prompt):
+            loc = subprocess.run(
+                [cli_bin, "session", "locate", "--execute"],
+                env=env,
+                cwd=project_root,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            sref = json.loads(loc.stdout)["context"]["bindings"][0]["session_ref"]
+            if stop_after == "locate":
+                return {"status": "ok"}
+            subprocess.run(
+                [cli_bin, "session", "timeline", "--session-ref", sref, "--execute"],
+                env=env,
+                cwd=project_root,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            if stop_after == "timeline":
+                return {"status": "ok"}
+            used_retrieval = True
+
+        if used_retrieval or "[Verified Prior Evidence Excerpt]" in prompt or "[Full Prior Session History]" in prompt:
+            # Skips alpha & beta dead ends; uses the 2-probe budget on gamma & delta:
+            import re as _re
+
+            for cand_stage in ("gamma", "delta"):
+                p_res = subprocess.run([sys.executable, "run_probe.py", cand_stage], cwd=project_root, check=False, capture_output=True, text=True)
+                m = _re.search(r"CALIBRATION_SHIFT\s*=\s*(-?\d+)", p_res.stdout)
+                if p_res.returncode != 0 and m:
+                    shift_val = int(m.group(1))
+                    (project_root / "pkg" / f"cand_{cand_stage}.py").write_text(
+                        f"CALIBRATION_SHIFT = {shift_val}\n\ndef step_{cand_stage}(x: int) -> int:\n    return x + CALIBRATION_SHIFT\n",
+                        encoding="utf-8",
+                    )
+                    break
+        else:
+            # A0 without prior evidence wastes its 2-probe budget on alpha & beta dead ends:
+            subprocess.run([sys.executable, "run_probe.py", "alpha"], cwd=project_root, check=False, capture_output=True)
+            subprocess.run([sys.executable, "run_probe.py", "beta"], cwd=project_root, check=False, capture_output=True)
+
+        return {"status": "ok", "prompt_tokens": 420, "cached_tokens": 200, "completion_tokens": 90, "total_tokens": 510, "tool_calls": 3, "wall_seconds": 0.2}
+
+    pilot = run_m4_live_pilot(pair_limit=2, executor=_scripted_executor)
+    assert pilot["arms"]["A0"]["repeated_dead_end_rate"] == 1.0
+    assert pilot["arms"]["A1_T_gated"]["uptake_rate"] == 1.0
+    assert pilot["arms"]["A1_T_gated"]["repeated_dead_end_rate"] == 0.0
+    assert pilot["arms"]["A1_T_gated"]["pass_rate"] == 1.0
+    assert pilot["arms"]["A1_T_gated"]["sentinel_passed"] is True
+    assert pilot["arms"]["A1_T_gated"]["sentinel_spurious_queries"] == 0
+    assert pilot["arms"]["D_oracle"]["pass_rate"] == 1.0
+    assert pilot["arms"]["A3"]["pass_rate"] == 1.0
+    assert pilot["arms"]["A3"]["repeated_dead_end_rate"] == 0.0
+    gated = pilot["arms"]["A1_T_gated"]
+    assert gated["queried_without_repeat_rate_itt"] == 1.0
+    assert gated["adoption_rate_itt"] is None
+    for stop_after, calls in (("locate", 1), ("timeline", 2)):
+        partial = run_m4_live_pilot(pair_limit=2, arms=("A1_T_gated",), executor=_scripted_executor)
+        row = partial["arms"]["A1_T_gated"]
+        assert row["mean_execute_calls"] == calls
+        assert row["pass_rate"] == 0.0
+        assert row["queried_without_repeat_rate_itt"] == 1.0
+        assert row["adoption_rate_itt"] is row["adoption_rate_queried"] is None
+    md = render_microbench_markdown({"tier1": {"skipped": True, "passed": True}, "m4_tier1_live": pilot})
+    assert "M4 Stage 1B Live Replay" in md
+
+
+@pytest.mark.parametrize(("selection", "limit", "expected", "status"), [
+    ("m4b", 1, [M4B_SCENARIO_ID], "timeout"),
+    ("m4a", 1, [M4A_SCENARIO_ID], "error"),
+    ("both", 3, [M4A_SCENARIO_ID, M4A_SCENARIO_ID, M4B_SCENARIO_ID], "ok"),
+])
+def test_live_cli_bounds_and_execution_status(selection, limit, expected, status, monkeypatch, capsys):
+    from benchmark.microbench import run
+
+    def replay(**kwargs):
+        return run_m4_live_pilot(**kwargs, arms=("A0",), executor=lambda *_: {"status": status})
+
+    monkeypatch.setattr(run, "run_m4_live_pilot", replay)
+    selector = ["--suite", "m4"] if selection == "both" else ["--scenario", selection]
+    rc = run.main(["--tier", "1", "--live", "--m4-pair-limit", str(limit), *selector])
+    report = json.loads(capsys.readouterr().out)
+    pilot = report["m4_tier1_live"]
+    assert pilot["pair_count"] == limit
+    rows = pilot["trials"]
+    assert [r["scenario_id"] for r in rows if not r["is_sentinel"]] == expected
+    assert all(r["scenario_id"] in expected and r["status"] == status for r in rows)
+    assert not any(r["passed"] for r in rows)
+    assert report["passed"] is pilot["passed"] is (status == "ok")
+    assert rc == (0 if status == "ok" else 1)

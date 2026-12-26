@@ -2,23 +2,23 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** 无
-- **交付成熟度：** Proposal
+- **交付成熟度：** Partial（M0 Tier-0 套件与 `promptMode` 解耦已在 `#11513` / `#11515` 合入；独立仓库 `LoopX-SessionBench` 已发布；Stage 1B 双模型家族 Go 门禁开放）
 - **作者 / 责任人：** LoopX Research 与 Benchmark Toolkit 维护者
 - **创建：** 2026-12-11
-- **最近规范修订：** 2026-12-17
-- **实现基线：** `300f8eef60`
-- **相关契约：** [Worker Session 检索能力](worker-session-retrieval-v0.zh-CN.md) · [长程研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#6-测量模型) · [Obelisk Session 证据 Provider](obelisk-session-evidence-provider-v0.zh-CN.md) · [显式 Todo 接续：阶段 A](cross-session-memory-substrate-v0.zh-CN.md) · [结果后记忆效用归因](post-outcome-memory-utility-attribution-v0.zh-CN.md)
+- **最近规范修订：** 2026-12-24
+- **实现基线：** `fe528b4beb`
+- **相关契约：** [Worker Session 检索能力](worker-session-retrieval-v0.zh-CN.md) · [长程研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#6-测量模型) · [Obelisk Session 证据 Provider](obelisk-session-evidence-provider-v0.zh-CN.md) · [显式 Todo 接续：阶段 A](cross-session-memory-substrate-v0.zh-CN.md) · [结果后记忆效用归因](post-outcome-memory-utility-attribution-v0.zh-CN.md) · [LoopX-SessionBench](https://github.com/loopx-project/LoopX-SessionBench)（[Agentic 检索 RFC](https://github.com/loopx-project/LoopX-SessionBench/blob/main/docs/AGENTIC_RETRIEVAL_RFC.zh-CN.md)）
 - **语言镜像：** 本文与 [English](session-retrieval-benchmark-study-v0.md) 互为语义镜像。
 
 ## 文档地图与维护约定
 
-第 1–10 节定义收敛后的 `v0` 研究契约与验收标准，第 4 节说明 `main`（`300f8eef60`）已有基线与前置对齐项，第 11 节定义分阶段门禁，第 12 节记录待决事项。本文为纯文档机制研究契约（`交付成熟度：Proposal`）：不改变任何运行时默认开关，不开启默认关闭的 Provider，在配对实验完成前不构成能力增益声明。
+第 1–10 节定义收敛后的 `v0` 研究契约与验收标准，第 4 节说明 `main`（`fe528b4beb`）已有基线，第 11 节定义分阶段门禁，第 12 节记录待决事项。本机制研究契约（`交付成熟度：Partial`）记录已合入的 M0 工具链，同时维持运行时默认值不变（`promptMode=off`），在双模型家族 Stage 1B 配对实验通过第 9 节门禁前不构成能力增益声明。
 
 ## 1. 决策摘要
 
 1. **将 `v0` 机制研究收敛为面向已合入 Workbench 有界检索（`#10814`）、基于真实长程轨迹决策点的自包含配对评测。** 在将 `worker-session-retrieval` 从默认关闭的手动排障工具推进到自动提示准入之前，在从复杂长程轨迹提取的冻结决策点上检验：有界检索（`A1`）相比仅控制状态（`A0`）与全量历史注入（`A3`），能否在通过率非劣、完整成本受控的前提下显著降低重复死路率或上下文重建开销。
-2. **将核心 `v0` 评测与尚未构建的外部跨宿主桥接解耦。** 在当前 `main`（`300f8eef60`）上，`WorkbenchSessionRetrievalProvider`（`#10814`）已合入，而 `packages/loopx-obelisk` 目前仅服务于 `decision-context` 的单任务召回（`host-session:codex:<thread-id>`），尚未对接 `worker-session-retrieval` 四步 SPI。因此 `A0`、`A1`、`A3` 与最小人工核验证据诊断臂（`D_oracle`）构成 `v0` 必测核心矩阵；外部 `@obelisk-apps/cli` 对照臂（`A2a` / `A2b`）及多小时 Linux `EdgeBench` 运行降级为可选/后续扩展项，不再阻塞 `v0` 评测落地。
-3. **拆开归因“信息发现瓶颈”、“信息使用瓶颈”、“触发策略”与“KV-Cache 成本结构”。** 在把 Workbench 提示词注入与后端开关解耦后，对比 `A1` 在类型化情境门控（`T_gated`）与常驻被动提示（`T_passive`）下的表现；用 `D_oracle` 区分“没搜到/未发起查询”与“拿到证据仍未采纳”；并按“同执行器前缀 KV-Cache 复用”与“跨执行器零共享缓存交接”分层核算 `A3` 成本。
+2. **将核心 `v0` 评测与尚未构建的外部跨宿主桥接解耦。** 在当前 `main`（`fe528b4beb`）上，`WorkbenchSessionRetrievalProvider`（`#10814`）已合入，而 `packages/loopx-obelisk` 目前仅服务于 `decision-context` 的单任务召回（`host-session:codex:<thread-id>`），尚未对接 `worker-session-retrieval` 四步 SPI。因此 `A0`、`A1`、`A3` 与最小人工核验证据诊断臂（`D_oracle`）构成 `v0` 必测核心矩阵；外部 `@obelisk-apps/cli` 对照臂（`A2a` / `A2b`）及多小时 Linux `EdgeBench` 运行降级为可选/后续扩展项，不再阻塞 `v0` 评测落地。
+3. **拆开归因“信息发现瓶颈”、“信息使用瓶颈”、“触发策略”与“KV-Cache 成本结构”。** 基于 `#11513` 已完成的 Workbench 提示词注入与后端开关解耦，对比 `A1` 在类型化情境门控（`T_gated`）与常驻被动提示（`T_passive`）下的表现；用 `D_oracle` 区分“没搜到/未发起查询”与“拿到证据仍未采纳”；并按“同执行器前缀 KV-Cache 复用”与“跨执行器零共享缓存交接”分层核算 `A3` 成本。
 4. **严格执行行动前决策点冻结、有害采纳记账与零开销哨兵门禁。** 在接手方采取行动前冻结决策点，物理隔离本地私有 `.local/` 轨迹回放与脱敏公开合成题，显式统计采信过期/错误旧诊断的有害采纳率，并要求无需历史召回的常规哨兵任务在 `T_gated` 下保持零提示词抖动。
 
 ## 2. 问题与动机
@@ -48,12 +48,12 @@
 - 不将安装外部 AGPL `@obelisk-apps/cli`、开发跨宿主 Obelisk 四步 SPI 桥接器或运行 18 小时 Linux `EdgeBench` 集群实验设为完成 `v0` Stage 1 评测的前置阻塞项。
 - 不复制或引入 Obelisk 代码，不直读 `~/.obelisk` SQLite 文件，也不向仓库提交私有本地轨迹。
 
-## 4. `main`（`300f8eef60`）已有基线与前置对齐项
+## 4. `main`（`fe528b4beb`）已有基线
 
 - **测量与比较权威：** [长程 Harness Benchmark 与研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md)已定义最小比较身份（§5.1）、`Raw-Artifact Reset Baseline`（§5.2）、含缓存效应的完整成本记账（§6.2）及结果后记忆效用归因（[`post-outcome-memory-utility-attribution-v0.zh-CN.md`](post-outcome-memory-utility-attribution-v0.zh-CN.md)）。
-- **已合入的 Workbench 有界检索（`#10802`、`#10814`）：** `apps/workbench/packages/daemon/src/worker-session-retrieval.ts` 与 `bin/loopx-context session` 已在 Workbench SQLite `events` 上实现覆盖 `workers`、`handover`、`peers` 的默认关闭有界检索。启动确认性评测前需在代码侧对齐两项现状：
-  1. `adapters/loopx/context.ts` 当前在 `workerSessionRetrieval` 开启时会无条件向每轮 Goal 消息注入常驻提示行；评测 `T_gated` 对 `T_passive` 前，必须将提示词模式（`off | gated | passive`）与后端 `enabled` 开关解耦。
-  2. `benchmark/microbench/models.py`（`DoubaoExecToolClient` / `execute_loopx_cli`）仅执行 Core `loopx` CLI 结构化判定（`M1–M3`），而 `loopx-context session` 通过 Workbench 守护进程 Unix 套接字通信；因此 `M4` 在线决策点实验须挂载隔离的 Workbench 守护进程套接字回放底座（同时保留 `M1–M3` 及常规零召回修复题作为回归哨兵）。
+- **已合入的 Workbench 有界检索与 M0 卫生检查（`#10802`、`#10814`、`#11513`、`f1d3985a4b`）：** `apps/workbench/packages/daemon/src/worker-session-retrieval.ts` 与 `bin/loopx-context session` 已在 Workbench SQLite `events` 上实现覆盖 `workers`、`handover`、`peers` 的默认关闭有界检索。`#11513`（`f9c9c022b1`）已将 `promptMode`（`off | gated | passive`，默认 `off`）与后端 `enabled` 开关解耦，并补齐 `--todo-id` 与多值 `--event-kind` 对等性；`f1d3985a4b` 加固了远程 CLI 参数解析、类型转换与实时吊销校验。
+- **已合入的 M0 Tier-0 套件（`#11515`，`2f6099a1b2`）：** `benchmark/microbench/m4_session_retrieval.py`、`m4_workbench_harness.mjs`、`m4_contribute.py`、`m4_cases/` 与 `benchmark/tests/test_m4_session_retrieval_microbench.py` 已实现确定性离线 Tier-0 检查（`python -m benchmark.microbench.run --tier 0 --suite m4`）。由于 `benchmark/microbench/models.py`（`DoubaoExecToolClient` / `execute_loopx_cli`）仅执行 Core `loopx` CLI 结构化判定（`M1–M3`）而不挂载 Workbench Unix 套接字，Stage 1B 在线决策点实验仍须挂载隔离的 Workbench 守护进程套接字回放底座（同时保留 `M1–M3` 及常规零召回修复题作为回归哨兵）。
+- **独立长历史基准仓库（[`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench)）：** 由 `benchmark/microbench/m4_cases/OPEN_EVALUATION.md`（`6a1a018d14`、`1ee79a88dd`）路由引流。`LoopX-SessionBench` 负责公开长历史 Core/Long/Native 任务面板、证据移除对照审阅规则与多阶段 Agentic 检索器构建 RFC（[`docs/AGENTIC_RETRIEVAL_RFC.zh-CN.md`](https://github.com/loopx-project/LoopX-SessionBench/blob/main/docs/AGENTIC_RETRIEVAL_RFC.zh-CN.md)）；`loopx/benchmark/microbench/` 负责 Workbench Provider Tier-0 检查与隔离的 Workbench Unix 套接字 Stage 1B 配对决策点回放。
 - **相邻召回表面：** [`turn-memory`](../../../loopx/capabilities/turn_memory/README.zh-CN.md)（`#10828`）与 [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md)（`decision-context` 单任务召回）作为独立可选扩展存在，目前在 `main` 上均尚无配对在线基准数据。
 
 ## 5. 实验设计：对照臂、诊断臂与触发方式
@@ -131,13 +131,13 @@ Stage 1B: Tier-1 配对决策点在线回放 (2 个独立模型家族 + 零召�
 | 发现 vs. 使用四阶漏斗 | `eligible_situations` -> `uptake_rate` -> `adoption_rate` -> `attributed_uplift`（联合对照 `A1`、`D_oracle`、`A0`） | 同时报告全样本意向分析（ITT）与实际查询子集 |
 | 区分缓存的完整成本 | `total_processed_tokens`（拆分 `cached_prefix_tokens`、`uncached_input_tokens`、`output_tokens`）、`peak_context_tokens`、单次返回字符数、`latency_ms`、`100%` 越界拒绝率 | 分层报告同执行器前缀缓存复用与跨执行器零缓存交接成本 |
 
-**统计协议：** 将首批 `12` 对 `M4a` 样本作为探索试点，在确认性实验前按独立任务家族冻结非劣界值、两个模型共用的单一主要效率指标（`repeated_dead_end_rate` 或完整处理 Token 数）、样本量与停止规则。二值通过率采用配对精确 McNemar 检验与 95% Bootstrap 置信区间；连续成本与死路率采用配对 Wilcoxon 符号秩检验与配对 Bootstrap CI。零查询、负结果与超时运行全部保留在分母中。
+**统计协议：** 在两个模型家族上统一锁定 **`repeated_dead_end_rate`** 为唯一预注册的主要效率指标。当 `A0` 提前失败而 `A1/T_gated` 借助有界检索成功完成任务时，成功运行天然比提前中止的 `A0` 处理更多 Token，因此相对失败 `A0` 的绝对 Token 数受通过率混杂。将完整处理 Token 数、分层缓存输入 Token 与墙钟耗时保留为强制次级成本护栏（对比 `A1/T_gated` 与 `A1/T_passive`、`A3`，并要求零召回哨兵的 Token/墙钟开销 `<= 5%`）。将首批 `12` 对 `M4a` 样本作为探索试点，在确认性实验前按独立任务家族冻结非劣界值、样本量与停止规则。二值通过率采用配对精确 McNemar 检验与 95% Bootstrap 置信区间；连续成本与死路率采用配对 Wilcoxon 符号秩检验与配对 Bootstrap CI。零查询、负结果与超时运行全部保留在分母中。
 
 ### Go / No-Go 门禁
 
 | 决策门禁 | 必需验收证据 | 未达标或证据不足时的后果 |
 | --- | --- | --- |
-| `v0` Stage 1（`M2` 情境门控准入就绪度） | Tier-0 离线检查 100% 通过；在两个评测模型家族上各自独立检验，`A1/T_gated` 相对同模型配对 `A0` 通过率均非劣（置信下界高于负非劣界值），且预先选定的单一主要效率指标显著改善；越界拒绝率 `100%`；零召回哨兵通过率零回退且 Token/墙钟开销增幅 `<= 5%`（`A1/T_passive` 仅作触发诊断报告，禁止择优刷分） | `worker-session-retrieval` 维持纯手动模式（`promptMode=off`），不推进自动门控提示，也不进入 Stage 2 |
+| `v0` Stage 1（`M2` 情境门控准入就绪度） | Tier-0 离线检查 100% 通过；在两个评测模型家族上各自独立检验，`A1/T_gated` 相对同模型配对 `A0` 通过率均非劣（置信下界高于负非劣界值），预注册主要效率指标 `repeated_dead_end_rate` 显著下降，且具备完整的 Provider 实报遥测；越界拒绝率 `100%`；零召回哨兵通过率零回退且 Token/墙钟开销增幅 `<= 5%`（次级成本护栏对比 `A1/T_gated` 与 `A1/T_passive`、`A3`；`A1/T_passive` 仅作触发诊断报告，禁止择优刷分） | `worker-session-retrieval` 维持纯手动模式（`promptMode=off`），不推进自动门控提示，也不进入 Stage 2 |
 | 可选跨宿主 SPI 评估（`A2b` vs `A1` / `A2a`） | `A2b` 在准确率/Token 上优于 `A2a`，且提供 `A1` 无法覆盖的跨宿主冷召回净收益 | 不开发、不推进跨宿主 Obelisk 自动会话接入 |
 | 产品默认开启考量（C4，`v0` 之后） | Stage 1 通过 + 延后的 Stage 2 `EdgeBench` 增益复现（`N >= 5` 单元）且哨兵零退化 + 独立维护者 RFC 审批 | 能力维持默认关闭 |
 
@@ -149,21 +149,22 @@ Stage 1B: Tier-1 配对决策点在线回放 (2 个独立模型家族 + 零召�
 
 | 里程碑 | 准入条件 | 准出证据 |
 | --- | --- | --- |
-| M0 · 评测前解耦卫生与 Tier-0 夹具 | 在 Workbench 中解耦 `promptMode`（`off \| gated \| passive`）与后端 `enabled`；冻结轨迹转决策点夹具 Schema | Tier-0 离线检查（路由、越界拒绝、混合退出码、切片翻页、求解器防泄漏、公开安全载荷扫描）在 `<15s` 内全绿 |
-| M1 · Stage 1 配对决策点研究 | 冻结 M0 清单 + 跨两个模型家族的隔离 Workbench 守护进程回放底座就绪 | 完成核心矩阵（`A0`、`A1` `T_gated`/`T_passive`、`D_oracle`、`A3`）+ 零召回哨兵的配对报告与明确 Go/No-Go 结论 |
+| M0 · 评测前解耦卫生与 Tier-0 夹具 | **已在 `main` 落地（`#11513`、`#11515`）** — `promptMode`（`off \| gated \| passive`，默认 `off`）已与后端 `enabled` 解耦；M4 Tier-0 夹具套件与 `LoopX-SessionBench` 协作分流已合入 | `python -m benchmark.microbench.run --tier 0 --suite m4` 与 `benchmark/tests/test_m4_session_retrieval_microbench.py` 在 `<15s` 内全绿（路由、越界拒绝、混合退出码、切片翻页、求解器防泄漏、公开安全载荷扫描） |
+| M1 · Stage 1 配对决策点研究 | **开放** — 需在两个独立模型家族上通过隔离的 Workbench Unix 套接字在线回放底座完成评测，具备完整的 Provider 实报遥测与干净零召回哨兵 | 完成核心矩阵（`A0`、`A1` `T_gated`/`T_passive`、`D_oracle`、`A3`）+ 零召回哨兵的配对报告与明确 Go/No-Go 结论（通过前维持 `promptMode=off`） |
 | `v0` 之后（延后） | M1 通过 Go 门禁，且后续 RFC 申请 C4 默认开启或跨宿主扩展 | 可选 `A2a`/`A2b` 跨宿主面板及/或 Stage 2 `EdgeBench` Checkpoint 分叉与黄金集完整预算报告 |
 
 ## 12. 待决事项（已收敛）
 
-1. **团队共建长程轨迹提取格式对齐：** 将 `.local/` 真实长程轨迹转冻结决策点的提取 Schema 与后续团队级自建 Session 检索 Benchmark RFC 对齐，使多 Agent 交接、跨订阅接力与 Peer 交叉核验共用同一套决策点格式。
-2. **确认性 `M1` 签收的最小值得投入效应量：** 建议在满足第 9 节预注册主指标统计显著性的基础上，要求通过率非劣且 `repeated_dead_end_rate` 相对下降 `>= 20%` 或完整处理 Token 数下降 `>= 15%`。
+1. **团队共建长程轨迹提取格式对齐——已解决 / 收敛：** 公开长历史任务 Schema、证据移除对照规则与独立贡献者审阅现由 [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench) 与 [`benchmark/microbench/m4_cases/OPEN_EVALUATION.md`](../../../benchmark/microbench/m4_cases/OPEN_EVALUATION.md) 承载，`loopx` 仅负责 Workbench 专属的 Tier-0 检查与 Stage 1B Unix 套接字回放夹具。
+2. **确认性 `M1` 签收的最小值得投入效应量：** 建议在满足第 9 节 `repeated_dead_end_rate` 统计显著性的基础上，要求通过率非劣且 `repeated_dead_end_rate` 相对下降 `>= 20%`，零召回哨兵开销 `<= 5%`，且次级成本相对 `A1/T_passive` 与 `A3` 有界受控。
 
 ---
 
 ## 附录 A. 决策与执行记录
 
 - **2026-12-16（`#10853`）：** 接受初始有界 Session 检索机制研究契约。
-- **2026-12-17（本次修订）：** 同步基线至 `main@300f8eef60`（反映已合入的 `#10814` Workbench 检索与 `#10828` `turn-memory`）；将 `v0` 必测矩阵收敛为基于长程轨迹冻结决策点的自包含 `A0` / `A1` / `D_oracle` / `A3` 对照；明确 Workbench 提示词解耦与守护进程套接字回放前置条件；将外部 Obelisk CLI 对照臂（`A2a`/`A2b`）与 Linux `EdgeBench` 长程实验调整为可选/`v0` 之后门禁。
+- **2026-12-17（`#11512`）：** 同步基线至 `main@300f8eef60`（反映已合入的 `#10814` Workbench 检索与 `#10828` `turn-memory`）；将 `v0` 必测矩阵收敛为基于长程轨迹冻结决策点的自包含 `A0` / `A1` / `D_oracle` / `A3` 对照；明确 Workbench 提示词解耦与守护进程套接字回放前置条件；将外部 Obelisk CLI 对照臂（`A2a`/`A2b`）与 Linux `EdgeBench` 长程实验调整为可选/`v0` 之后门禁。
+- **2026-12-24（本次修订）：** 同步基线至 `main@fe528b4beb`：标记 M0 已合入（`#11513` 提示词模式解耦、`#11515` Tier-0 M4 套件），关联独立仓库 [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench)（`6a1a018d14`、`1ee79a88dd`）并关闭待决事项 #1，在第 9 节将 `repeated_dead_end_rate` 锁定为唯一预注册主效率指标（完整/缓存分层 Token 与墙钟耗时作为次级成本护栏并保留哨兵 `<= 5%` 约束），在双模型家族 Stage 1B 资格确认完成前维持 `promptMode=off`。
 
 ## 附录 B. 被拒备选方案
 

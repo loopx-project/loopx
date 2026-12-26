@@ -750,15 +750,22 @@ def _looks_like_turn_result(candidate: Mapping[str, Any]) -> bool:
     return "result_kind" in candidate or candidate.get("schema_version") == LOOPX_TURN_RESULT_SCHEMA
 
 
-def _try_parse_json_object(raw: str, *, allow_repair: bool = False) -> dict[str, Any] | None:
+def _try_parse_json_object(raw: str) -> dict[str, Any] | None:
     try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return parsed
+        parsed, end = json.JSONDecoder().raw_decode(raw)
     except json.JSONDecodeError:
         pass
-    if not allow_repair:
-        return None
+    else:
+        if not isinstance(parsed, dict):
+            return None
+        if end == len(raw):
+            return parsed
+        # A host can repeat its final answer after a background tool exits.
+        # Consume only exact copies of the entire Turn, never pick a winner.
+        if _looks_like_turn_result(parsed):
+            gaps = raw.split(raw[:end])
+            if all(not gap.strip(" \t\r\n") for gap in gaps):
+                return parsed
     repaired = _repair_minor_json_delimiters(raw)
     if repaired is None:
         return None
@@ -792,10 +799,10 @@ def parse_model_json(text: str) -> dict[str, Any] | None:
 
     # Tier 1: whole-message JSON or a single fenced JSON block.
     if value.startswith("{"):
-        return _try_parse_json_object(value, allow_repair=True)
+        return _try_parse_json_object(value)
     fenced = _unwrap_single_fence(value)
     if fenced is not None:
-        return _try_parse_json_object(fenced, allow_repair=True) if fenced.startswith("{") else None
+        return _try_parse_json_object(fenced) if fenced.startswith("{") else None
 
     # Tier 2: prose wrapping a Turn result JSON object (raw or fenced).
     decoder = json.JSONDecoder()
@@ -830,13 +837,13 @@ def parse_model_json(text: str) -> dict[str, Any] | None:
     for block in reversed(re.findall(r"```[^\n]*\n(.*?)```", value, flags=re.DOTALL)):
         body = block.strip()
         if body.startswith("{"):
-            parsed = _try_parse_json_object(body, allow_repair=True)
+            parsed = _try_parse_json_object(body)
             if parsed is not None and _looks_like_turn_result(parsed):
                 return parsed
     start = value.find("{")
     end = value.rfind("}")
     if start != -1 and end > start and not (start > 0 and value[start - 1] == "`"):
-        parsed = _try_parse_json_object(value[start : end + 1], allow_repair=True)
+        parsed = _try_parse_json_object(value[start : end + 1])
         if parsed is not None and _looks_like_turn_result(parsed):
             return parsed
     return None

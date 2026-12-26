@@ -417,6 +417,32 @@ def _require_retained_turn_guard(
         raise HeartbeatReceiptIdentityConflictError("Turn heartbeat receipt belongs to another capability guard")
 
 
+def _turn_review_admission(
+    identity: SettlementIdentity, obligation_id: str | None, decision: Mapping[str, object],
+) -> dict[str, object]:
+    """Freeze interaction facts only for the admitted review and its own work."""
+    review = replan_review_receipt_details(
+        decision.get("autonomous_replan_obligation"), agent_id=identity.agent_id,
+        semantic_replan_obligation_id=obligation_id,
+    )
+    if not review or decision.get("goal_id") != identity.goal_id:
+        return review
+    plan = heartbeat_plan_identity(decision)
+    if identity.todo_id is None:
+        if identity.replan_obligation_id == obligation_id and plan == identity.as_dict():
+            review.update(heartbeat_interaction_details(decision))
+    # Direct Turn admission can omit the CLI settlement plan. Never import a
+    # sibling's grant or derive it from a matching lease alone.
+    elif (not plan or plan == identity.as_dict()) and (
+        mapping_or_empty(decision.get("agent_identity")).get("agent_id") == identity.agent_id
+        and mapping_or_empty(decision.get("selected_todo")).get("todo_id") == identity.todo_id
+        and decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+        and decision.get("normal_delivery_allowed") is True
+    ):
+        review["delivery_allowed"] = heartbeat_interaction_details(decision)["delivery_allowed"]
+    return review
+
+
 def ensure_turn_heartbeat_settlement_receipt(
     runtime_root: Path,
     identity: SettlementIdentity,
@@ -558,19 +584,9 @@ def ensure_turn_heartbeat_settlement_receipt(
             # Freeze the admitted review before host work. Only Quota requalification
             # may upgrade an already bound receipt from a fresh decision.
             if semantic_replan_guard_scoped and semantic_replan_capability_guard is None and decision_at_admission:
-                review = replan_review_receipt_details(
-                    decision_at_admission.get("autonomous_replan_obligation"),
-                    agent_id=identity.agent_id,
-                    semantic_replan_obligation_id=normalized_semantic_replan_obligation_id,
-                )
-                details.update(review)
-                # The typed readback decides whether a review may still create a
-                # successor. Only carry interaction facts from this exact plan.
-                if (review and identity.todo_id is None
-                        and identity.replan_obligation_id == normalized_semantic_replan_obligation_id
-                        and decision_at_admission.get("goal_id") == identity.goal_id
-                        and heartbeat_plan_identity(decision_at_admission) == identity.as_dict()):
-                    details.update(heartbeat_interaction_details(decision_at_admission))
+                details.update(_turn_review_admission(
+                    identity, normalized_semantic_replan_obligation_id, decision_at_admission,
+                ))
             details.update(heartbeat_admission_resume_details(
                 todo_id=identity.todo_id, selected_todo=selected_todo_at_admission,
             ))
