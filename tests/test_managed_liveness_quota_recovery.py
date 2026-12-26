@@ -964,6 +964,26 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
                   effects_scope="current_invocation", error_code="lock_acquire_timeout")
     parent["response"] = {"native_loopx": native}
     assert effect_runtime_result(method, review_pair)["retry_operation"] == slot + ".quota-retry.1"
+
+    # Moving between two OAR endpoints preserves the host and request.
+    # The refusal, not just the failed resume, must belong to the receiver.
+    handoff = {"agent_id": "pi", "thread_id": "outgoing", "handoff_at": parent["created_at"]}
+    receiver = {**review_pair["session"], "upstream_thread_id": "incoming"}
+
+    def after_move(move, original=parent):
+        return effect_runtime_result(method, {
+            **review_pair, "session": {**receiver, "upstream_context_history": [move]},
+            "continuation_retry": {**proof, "preparation_source": original},
+        })
+
+    assert after_move(handoff)["retry_operation"] == slot + ".quota-retry.1"
+    for cutover in (None, "invalid", "2026-01-15T09:58:01Z", "2026-01-15T09:59:00Z", "2026-01-15T10:00:30Z"):
+        assert after_move({**handoff, "handoff_at": cutover}) == {"retry_allowed": False}
+    for invalid in ({"thread_id": "incoming"}, {"agent_id": "unknown"}):
+        assert after_move({**handoff, **invalid}) == {"retry_allowed": False}
+    for created in (None, "2026-01-15T09:58:16Z"):
+        assert after_move(handoff, {**parent, "created_at": created}) == {"retry_allowed": False}
+
     numbered = make_params(now_ms=completed_ms + 120_000, op=slot + ".quota-retry.1")
     numbered["request"]["todo_id"] = None
     retry = numbered["continuation_retry"]

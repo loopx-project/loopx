@@ -653,29 +653,31 @@ def test_quarantined_queued_head_recovers_missing_failed_event_across_restart_an
     host_claim_id = "claim-attached-host" if session_mode == "attached_host" else None
 
     crashed_store = ChatSessionStore(runtime_root, startup_maintenance=False)
-    original_append_event = crashed_store.append_event
+    # Simulate a crash right after persisting status="failed" and before appending turn.failed.
+    import loopx.chat.store as store_mod
+
+    real_transact = store_mod.chat_store_transact
     injected_fault = {"raised": False}
 
-    def fail_on_turn_failed_append(
-        session_id: str,
-        turn_id: str,
-        *,
-        kind: str,
-        payload: dict[str, object],
-        buffered: bool = False,
-    ) -> dict[str, object]:
-        if session_id == sid and turn_id == first_id and kind == "turn.failed" and not injected_fault["raised"]:
-            injected_fault["raised"] = True
-            raise OSError("simulated I/O interruption after persisting failed status")
-        return original_append_event(
-            session_id,
-            turn_id,
-            kind=kind,
-            payload=payload,
-            buffered=buffered,
-        )
+    def fail_on_quarantine(runtime_root: Path, op: str, params=None, **kwargs):
+        if op == "session.claim_next_queued_turn" and not injected_fault["raised"]:
+            p = params or {}
+            if p.get("session_id") == sid:
+                injected_fault["raised"] = True
+                turn_path = crashed_store._turn_path(sid, first_id)
+                doc = json.loads(turn_path.read_text(encoding="utf-8"))
+                doc.update({
+                    "status": "failed",
+                    "error_code": QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+                    "error": QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+                    "completed_at": "2026-10-01T00:00:00Z",
+                    "last_activity_at": "2026-10-01T00:00:00Z",
+                })
+                turn_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+                raise OSError("simulated I/O interruption after persisting failed status")
+        return real_transact(runtime_root, op, params, **kwargs)
 
-    monkeypatch.setattr(crashed_store, "append_event", fail_on_turn_failed_append)
+    monkeypatch.setattr(store_mod, "chat_store_transact", fail_on_quarantine)
     with pytest.raises(OSError, match="simulated I/O interruption"):
         crashed_store.claim_next_queued_turn(sid, host_claim_id=host_claim_id)
     assert injected_fault["raised"] is True
