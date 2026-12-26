@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .change_quality_regular_file_io import lstat_regular_file
 from .oracles import build_change_quality_validation_plan
 from .scope import resolve_git_root
 
@@ -84,7 +85,13 @@ def _relevant_directories(changed_paths: list[PurePosixPath]) -> list[PurePosixP
 
 def _existing_repo_ref(repo_root: Path, path: PurePosixPath) -> str | None:
     candidate = repo_root / path.as_posix()
-    if candidate.is_file():
+    info = lstat_regular_file(
+        candidate,
+        allow_missing=True,
+        reject_hardlinks=False,
+        raise_on_invalid=False,
+    )
+    if info is not None:
         return path.as_posix()
     return None
 

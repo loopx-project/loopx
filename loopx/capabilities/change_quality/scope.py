@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from ...control_plane.effect_runtime import (
     effect_runtime_result,
 )
 from ...extensions.process_runtime import retire_owned_process
+from .change_quality_regular_file_io import open_regular_binary_read
 
 CHANGE_QUALITY_SCOPE_SCHEMA_VERSION = "change_quality_scope_v0"
 
@@ -176,13 +178,18 @@ def _hash_untracked_file(digest: Any, repo_root: Path, relative_path: str) -> No
     path = repo_root / relative_path
     digest.update(relative_path.encode("utf-8"))
     digest.update(b"\0")
-    if path.is_symlink():
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
         digest.update(b"symlink\0")
         digest.update(path.readlink().as_posix().encode("utf-8"))
         digest.update(b"\0")
         return
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(
+            f"untracked path is not a regular file or symlink: {relative_path}"
+        )
     digest.update(b"file\0")
-    with path.open("rb") as handle:
+    with open_regular_binary_read(path, reject_hardlinks=False) as handle:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     digest.update(b"\0")
