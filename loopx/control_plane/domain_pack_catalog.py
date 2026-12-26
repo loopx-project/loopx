@@ -53,10 +53,25 @@ def _invoke_standard_packs_runtime(
     return result
 
 
+def _ensure_no_symlinked_parents(path: Path, *, label: str) -> None:
+    """Reject symlinked parent directories (preserving POSIX OS root aliases)."""
+    abs_path = Path(os.path.abspath(path))
+    for ancestor in abs_path.parents:
+        if ancestor == ancestor.parent:
+            break
+        if ancestor.is_symlink():
+            if len(ancestor.parts) == 2 and ancestor.as_posix() in _OS_ROOT_SYMLINK_ALIASES:
+                continue
+            raise ValueError(f"{label} parent must not traverse a symlink")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"{label} parent exists and is not a directory")
+
+
 def load_domain_pack_manifest_file(
     path: Path, *, max_bytes: int = MAX_DOMAIN_PACK_MANIFEST_BYTES
 ) -> dict[str, Any]:
-    """Read a DomainPack manifest JSON object fail-closed (no symlinks/FIFOs/oversized)."""
+    """Read a DomainPack manifest JSON object fail-closed (no symlinks/hard links/FIFOs/oversized)."""
+    _ensure_no_symlinked_parents(path, label="manifest")
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -72,6 +87,8 @@ def load_domain_pack_manifest_file(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("manifest path must be a regular file")
+        if st.st_nlink > 1:
+            raise ValueError("manifest path must not be a hard link")
         if st.st_size > max_bytes:
             raise ValueError(
                 f"manifest file exceeds the {max_bytes}-byte size ceiling"
@@ -101,15 +118,20 @@ def load_domain_pack_manifest_file(
     return parsed
 
 
-def _write_new_regular_file(path: Path, content: str) -> None:
+def _write_new_regular_file(
+    path: Path | str, content: str, *, dir_fd: int | None = None
+) -> None:
     open_flags = (
         os.O_WRONLY
         | os.O_CREAT
         | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    fd = os.open(path, open_flags, 0o644)
+    fd = os.open(path, open_flags, 0o644, dir_fd=dir_fd)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError("refusing to write non-regular or hard-linked scaffold target")
         data = content.encode("utf-8")
         view = memoryview(data)
         written = 0
@@ -126,15 +148,7 @@ def _ensure_safe_target_directory(target_dir: Path) -> None:
         raise ValueError("destination must not be a symlink")
     if abs_target.exists() and not abs_target.is_dir():
         raise ValueError("destination exists and is not a directory")
-    for ancestor in abs_target.parents:
-        if ancestor == ancestor.parent:
-            break
-        if ancestor.is_symlink():
-            if len(ancestor.parts) == 2 and ancestor.as_posix() in _OS_ROOT_SYMLINK_ALIASES:
-                continue
-            raise ValueError("destination parent must not traverse a symlink")
-        if ancestor.exists() and not ancestor.is_dir():
-            raise ValueError("destination parent exists and is not a directory")
+    _ensure_no_symlinked_parents(abs_target, label="destination")
 
 
 def list_standard_loop_packs() -> dict[str, Any]:
@@ -222,12 +236,26 @@ def scaffold_standard_loop_pack(
         raise ValueError("destination must be a real directory")
 
     written_files: list[str] = []
-    for rel_name in planned_names:
-        content = raw_files[rel_name]
-        if not isinstance(content, str):
-            raise ValueError(f"scaffold content for {rel_name} must be text")
-        _write_new_regular_file(target_dir / rel_name, content)
-        written_files.append(rel_name)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    use_dir_fd = os.open in getattr(os, "supports_dir_fd", set())
+    if use_dir_fd:
+        dir_fd = os.open(target_dir, dir_flags)
+        try:
+            for rel_name in planned_names:
+                content = raw_files[rel_name]
+                if not isinstance(content, str):
+                    raise ValueError(f"scaffold content for {rel_name} must be text")
+                _write_new_regular_file(rel_name, content, dir_fd=dir_fd)
+                written_files.append(rel_name)
+        finally:
+            os.close(dir_fd)
+    else:
+        for rel_name in planned_names:
+            content = raw_files[rel_name]
+            if not isinstance(content, str):
+                raise ValueError(f"scaffold content for {rel_name} must be text")
+            _write_new_regular_file(target_dir / rel_name, content)
+            written_files.append(rel_name)
 
     return {
         **base_response,
@@ -255,16 +283,9 @@ def qualify_domain_pack_manifest_file(
 ) -> dict[str, Any]:
     """Qualify a manifest file via TypeScript manifest.ts (live probe by default)."""
     raw_manifest = load_domain_pack_manifest_file(path)
-    resolved_capabilities: Sequence[str] | None = available_capabilities
-    if resolved_capabilities is None:
-        raw_caps = raw_manifest.get("capabilities")
-        if isinstance(raw_caps, list):
-            resolved_capabilities = [
-                str(cap["capability_id"])
-                for cap in raw_caps
-                if isinstance(cap, Mapping) and isinstance(cap.get("capability_id"), str)
-            ]
 
+    # Never synthesize available_capabilities from the untrusted manifest itself;
+    # forward only caller-supplied capability inventories to manifest.ts.
     extra_kwargs: dict[str, Any] = {}
     if (
         registered_capabilities is not None
@@ -282,7 +303,7 @@ def qualify_domain_pack_manifest_file(
                 "telemetry_suppressed": True,
             },
             mounted_verify_tree_packs=[],
-            available_capabilities=resolved_capabilities,
+            available_capabilities=available_capabilities,
             **extra_kwargs,
         )
         observation_mode = "synthetic_offline_preview"
@@ -290,7 +311,7 @@ def qualify_domain_pack_manifest_file(
         receipt = qualify_domain_pack_execution(
             raw_manifest,
             mounted_verify_tree_packs=[],
-            available_capabilities=resolved_capabilities,
+            available_capabilities=available_capabilities,
             **extra_kwargs,
         )
         observation_mode = "live_host_probe"

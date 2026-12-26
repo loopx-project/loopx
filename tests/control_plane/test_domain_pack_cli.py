@@ -396,3 +396,75 @@ def test_domain_pack_cli_runs_without_registry_when_both_default_registries_exis
     cli_payload = json.loads(cli_res.stdout)
     assert cli_payload["ok"] is True
     assert cli_payload["pack_count"] == 3
+
+
+def test_domain_pack_manifest_read_rejects_hard_links_and_symlinked_parents(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane import domain_pack_catalog as catalog_adapter
+
+    scaffold = catalog_adapter.scaffold_standard_loop_pack(
+        template="issue-fix",
+        destination=tmp_path / "pack",
+        execute=True,
+    )
+    assert scaffold["ok"] is True
+    manifest = tmp_path / "pack" / "manifest.json"
+
+    # Hard-linked manifest must fail closed.
+    hard_link = tmp_path / "manifest-hardlink.json"
+    os.link(manifest, hard_link)
+    with pytest.raises(ValueError, match="hard link"):
+        catalog_adapter.load_domain_pack_manifest_file(hard_link)
+
+    # Symlinked parent directory must fail closed.
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir()
+    isolated_manifest = real_dir / "manifest.json"
+    isolated_manifest.write_text(manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    link_dir = tmp_path / "link-dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        catalog_adapter.load_domain_pack_manifest_file(link_dir / "manifest.json")
+
+
+def test_domain_pack_qualify_does_not_self_certify_manifest_capabilities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import domain_pack_catalog as catalog_adapter
+
+    catalog_adapter.scaffold_standard_loop_pack(
+        template="issue-fix",
+        destination=tmp_path / "pack",
+        execute=True,
+    )
+    manifest = tmp_path / "pack" / "manifest.json"
+
+    captured: list[dict[str, object]] = []
+    original_qualify = catalog_adapter.qualify_domain_pack_execution
+
+    def _spy_qualify(*args: object, **kwargs: object) -> dict[str, object]:
+        captured.append(dict(kwargs))
+        return original_qualify(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(catalog_adapter, "qualify_domain_pack_execution", _spy_qualify)
+
+    # Without caller-supplied allow list, available_capabilities must remain None (never self-granted).
+    receipt = catalog_adapter.qualify_domain_pack_manifest_file(
+        manifest, offline_preview=True
+    )
+    assert receipt["ok"] is True
+    assert captured[-1]["available_capabilities"] is None
+
+    # Explicit caller allow list with missing capability must fail closed.
+    denied = catalog_adapter.qualify_domain_pack_manifest_file(
+        manifest,
+        available_capabilities=["standard.issue_fix.operator.loop"],
+        offline_preview=True,
+    )
+    assert denied["ok"] is False
+    assert any(
+        v.get("code") == "missing_runtime_capability"
+        for v in denied.get("violations", [])
+    )
