@@ -92,7 +92,13 @@ def _managed_poll(monkeypatch, members):
 
     monkeypatch.setattr(managed_inbox_steering, "reconcile_pending_managed_inbox_deliveries", lambda *a, **kw: None)
     monkeypatch.setattr(managed_inbox_steering, "steer_running_inbox", lambda *a, **kw: None)
+    def preview(request, **kwargs):
+        from loopx.chat.ingress_common import ChatTurnPreconditionFailed
+        if store.queued_turns(request["actor"]["session_id"]):
+            raise ChatTurnPreconditionFailed("queued input")
+
     service = Mock()
+    service.admit.side_effect = preview
     service._request.side_effect = lambda sid, *_: {"actor": {"session_id": sid}}
     monkeypatch.setattr(steward_managed_mode, "ManagedSessionTurn", lambda _: service)
     monkeypatch.setattr(pump, "native_goal_periodic_report_config", lambda *_: {})
@@ -905,8 +911,10 @@ def test_pump_backs_off_idle_and_scheduled_sessions_and_resets_on_wake(monkeypat
     assert pump.pump_managed_session_monitors(runtime) == []
     assert len(calls) == 2
     clock[0] += 61.0
-    # Still inside 120s backoff -> skipped without hammering quota_guard!
+    # A skipped poll must not even enumerate the session's historical Turns.
+    runtime.store.queued_turns.reset_mock()
     assert pump.pump_managed_session_monitors(runtime) == []
+    runtime.store.queued_turns.assert_not_called()
     assert len(calls) == 2
     # Explicit wake resets idle backoff immediately.
     pump.clear_steward_monitor_check_hints(runtime, "idle-sess")
@@ -1039,3 +1047,25 @@ def test_quota_recovery_distinguishes_partial_observation_from_uncertain_effects
     for key, value in (("degraded", None), ("ok", False), ("state_written", False), ("todo_write_performed", True)):
         with patch.dict(hook["readback"], {key: value}):
             assert retry()["retry_allowed"] is False
+
+
+def test_only_confirmed_idle_contention_is_a_launch_precondition():
+    from loopx.capabilities.native_chat.conversation_binding_contracts import core_effect
+    from loopx.chat.ingress_common import ChatTurnPreconditionFailed
+
+    _, _, _, session, goal, request, prior, _ = _unbound_choice_fixture(
+        suffix=".precommit-retry", error_code="quota_exhausted",
+    )
+    facts = {"session": session, "goal": goal, "goal_active": True, "request": request}
+    op = "collaboration.session.managed_turn.admit"
+    busy = {**session, "active_turn_id": "current"}
+    for fields in ({"queued_turn_count": 1}, {"session": busy, "queued_turn_count": 0}):
+        with pytest.raises(ChatTurnPreconditionFailed):
+            core_effect(op, {**facts, **fields})
+
+    for fields in ({}, {"queued_turn_count": -1}, {"queued_turn_count": "1"},
+                   {"session": busy, "turn": prior, "queued_turn_count": 1},
+                   {"goal_active": False, "queued_turn_count": 1}):
+        with pytest.raises(ValueError) as rejected:
+            core_effect(op, {**facts, **fields})
+        assert not isinstance(rejected.value, ChatTurnPreconditionFailed)

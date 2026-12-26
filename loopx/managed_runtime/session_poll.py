@@ -194,7 +194,7 @@ def _dead_local_execution_lock(controller: Any, session_id: str, turn_id: str) -
 def idle_for_poll(
     controller: Any, session: Mapping[str, object], observations: dict[str, Any],
 ) -> bool:
-    """Reconcile active work first. Queued or running input owns the next turn."""
+    """Reconcile live work even between polls. Due polls check queued input at Core admission."""
     if not session.get("managed_agent_id") or session.get("status") == "closed":
         return False
     session_id, active = str(session["session_id"]), session.get("active_turn_id")
@@ -219,4 +219,4 @@ def idle_for_poll(
             return False
     if session.get("continue_goal") is True:
         reconcile_inbox(controller, session_id)
-    return not controller.store.queued_turns(session_id)
+    return True

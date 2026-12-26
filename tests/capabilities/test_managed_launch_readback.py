@@ -277,8 +277,8 @@ def test_queued_instructions_keep_the_linked_checkout_and_order(steward, tmp_pat
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("pause", [False, True])
-def test_automatic_launch_yields_to_owner_before_reservation(steward, tmp_path, monkeypatch, provider, pause):
+@pytest.mark.parametrize("stage", ["preview", "admission", "commit", "pause"])
+def test_automatic_launch_yields_to_owner_before_reservation(steward, tmp_path, monkeypatch, provider, stage):
     from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 
     store, runtime, *_ = steward
@@ -292,25 +292,39 @@ def test_automatic_launch_yields_to_owner_before_reservation(steward, tmp_path, 
                   if_permission_mode="workspace_write", goal_instance_id=session.get("goal_instance_id"))
     attempts = []
 
-    def input_before_commit(*args, **kwargs):
-        attempts.append(kwargs["client_turn_id"])
-        if pause:
+    def intervene(client_id):
+        attempts.append(client_id)
+        if stage == "pause":
             store.update_session(sid, continue_goal=False)
         else:
             status, receipt = post(**params)
             assert status == 202 and receipt["status"] == "queued", receipt
+
+    admit = ManagedSessionTurn.admit
+
+    def input_before_admission(self, request, **kwargs):
+        instance = request["turn_instance_id"]
+        if request["work_kind"] == "native_turn" and (instance == "managed-session.preview") == (stage == "preview"):
+            intervene("managed." + instance.removeprefix("managed-session."))
+        return admit(self, request, **kwargs)
+
+    def input_before_commit(*args, **kwargs):
+        intervene(kwargs["client_turn_id"])
         return accept(*args, **kwargs)
 
     with monkeypatch.context() as held:
         held.setattr(runtime, "resume_session_queue", lambda **_kw: None)
-        held.setattr(store, "accept_managed_turn", input_before_commit)
+        if stage in ("preview", "admission"):
+            held.setattr(ManagedSessionTurn, "admit", input_before_admission)
+        else:
+            held.setattr(store, "accept_managed_turn", input_before_commit)
         assert not pump_managed_session_monitors(runtime)
     attempt, = attempts
     assert not runtime._steward_monitor_failure_state
     assert store.turn_for_client(sid, attempt) is None
     assert not store.load_session(sid).get("active_turn_id")
     assert capture.stat().st_size == offset
-    if pause:
+    if stage == "pause":
         assert store.load_session(sid)["continue_goal"] is False
         return
     queued, = store.queued_turns(sid)

@@ -1016,7 +1016,7 @@ class ManagedSessionTurn:
                 if not row or row.get("continue_goal") is not True:
                     refusal = ManagedContinuationPaused if row and row.get("continue_goal") is False else ValueError
                     raise refusal("the original managed Session is unavailable for automatic continuation")
-                if (row.get("active_turn_id") or self.store.queued_turns(session_id)
+                if (row.get("active_turn_id")
                         or (_observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"))):
                     raise ChatTurnPreconditionFailed("the managed conversation advanced during admission")
                 if _idle_delegation is not None:
@@ -1059,6 +1059,9 @@ class ManagedSessionTurn:
             selection_recovery = None
             client_id = "managed." + operation_id
             if existing is not None:
+                # Replays can return before Core admission checks the queue.
+                if _automatic and self.store.queued_turns(session_id):
+                    raise ChatTurnPreconditionFailed("the managed conversation advanced during admission")
                 frozen = dict(existing.get("loopx_request") or {})
                 if monitor_deadline is not None:
                     # The original attempt owns its captured lease generation.

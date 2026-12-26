@@ -386,6 +386,9 @@ def core_effect(
             large_local_snapshot=large_local_snapshot,
         )
     except EffectRuntimeRejected as exc:
+        if exc.diagnostic_code == "chat_turn_precondition_failed":
+            from ...chat.ingress_common import ChatTurnPreconditionFailed
+            raise ChatTurnPreconditionFailed(str(exc)) from exc
         raise ValueError(str(exc)) from exc
     if not isinstance(result, dict):
         raise ValueError("conversation authority returned an invalid result")

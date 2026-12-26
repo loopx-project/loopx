@@ -1072,7 +1072,13 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || !(["starting", "running"].includes(String(turn.status)) || queuedCreation) || turn.origin !== "native_loopx"
       || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))
     : session.active_turn_id || params.queued_turn_count !== 0) {
-    throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work");
+    // An occupied idle slot is a lost launch race. A conflicting execution
+    // identity or missing queue evidence must still fail admission.
+    const count = params.queued_turn_count;
+    const busy = !turn && typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+      && (count > 0 || (typeof session.active_turn_id === "string" && session.active_turn_id.length > 0));
+    throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work",
+      busy ? "chat_turn_precondition_failed" : "invalid_request");
   }
   if (restoring) {
     if (turn !== null || session.continue_goal !== true || params.observed_worktree !== undefined
